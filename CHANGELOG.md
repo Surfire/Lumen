@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.7.1（build 46）
+
+- **剪贴板上下文 60 秒智能新鲜度与消费防复活**：`SelectionContextBridge` 后台仅跟踪剪贴板变更计数与类型元数据（绝不后台静默读取剪贴板正文）；启动前或锁屏恢复前的既有剪贴板内容记为基线不自动代入；外部新复制的非敏感纯文本保留 60 秒有效窗口，一旦被 `tr` / `qa` / 网页快捷搜索 / 带参脚本消耗，或经由 `⌘⇧⌫` / 点击 `×` 主动剥离，即抑制当前变更计数，下次呼出不再反复复活打扰，直至产生新的外部复制。
+- **修复 Electron / Antigravity（AGY）等应用划词感知**：`NativeSelectionAXAdapter` 新增按 PID 懒激活一次 `AXManualAccessibility`（同进程后续呼出零额外延迟），支持三层文本读取（`kAXSelectedTextAttribute`、`AXSelectedTextMarkerRange`/`AXStringForTextMarkerRange`、`kAXSelectedTextRangeAttribute`/`AXStringForRangeParameterizedAttribute`）、最多 16 层祖先链回溯及有界焦点窗口 `AXWebArea` 查找（深度 8 / 节点 64），只读来源自动标记不可原位替换；聚焦于密码框或其嵌套子元素时在激活无障碍树或剪贴板回退前立即硬终止。
+- **中英文 README 全面改版与实机截图/真机录屏升级**：采用倒金字塔结构重写 `README.md` 与 `README.en.md`，新增隐私与安全边界章节及 3 步首次上手配置引导，补齐 Quick Switch 文件弹窗秒切与划词翻译原位替换两支真机录屏 GIF，并将静态展示图全部替换为真实 `Lumen.app` 实机截图及标准 `Log10`/线性实测图表。
+
 ## 0.7.0（build 45）
 
 - **macOS 文件弹窗快速切换（Quick Switch）**：在任意应用（Chrome / Edge / 微信 / 文本编辑 / 预览等）的「打开 / 保存」系统文件弹窗（含沙盒 `openAndSavePanelService`）中呼出 Lumen，顶部自动进入快速切换模式并置顶当前打开的访达窗口目录与固定目录；支持全盘毫秒搜目录/文件并按回车一键跳转，打开模式直达并选中文件，保存模式自动仅切目录、绝不覆盖原文件名；全程零剪贴板污染、零 `osascript` 子进程，并在焦点未回到弹窗时安全中止、绝不向宿主主窗口误发快捷键。

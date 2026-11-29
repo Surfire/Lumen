@@ -5,8 +5,8 @@
 <h1 align="center">Lumen</h1>
 
 <p align="center">
-  <strong>Millisecond whole-disk search, Open/Save dialog Quick Switch, selection pass-through, and private local AI for macOS.</strong><br>
-  Built natively in Rust and AppKit/SwiftUI—unifying million-file instant lookup, matched-page PDF highlighting, permanent Snippets, and adaptive window tiling.
+  <strong>Everything-speed whole-disk search meets Open/Save Quick Switch and free offline AI on macOS.</strong><br>
+  One native Rust + AppKit/SwiftUI hotkey replaces Spotlight lag—unifying ~1 ms search across 1.6M+ files, Open/Save folder jumping, cross-app translation, permanent Snippets, and local image/document AI with zero subscriptions.
 </p>
 
 <p align="center">
@@ -20,10 +20,11 @@
 <p align="center">
   <a href="#see-it-in-action">Live Demos</a> ·
   <a href="#try-it-in-30-seconds">30-Second Tour</a> ·
-  <a href="#why-replace-spotlight-with-lumen">Core Capabilities</a> ·
+  <a href="#six-everyday-workflows-solved-in-one-bar">Core Workflows</a> ·
   <a href="#interface-gallery">Gallery</a> ·
-  <a href="#verified-performance-and-comparison">Benchmarks &amp; Comparison</a> ·
-  <a href="#privacy-and-safety-guarantees">Privacy</a> ·
+  <a href="#head-to-head-comparison">Comparison</a> ·
+  <a href="#verified-benchmarks">Benchmarks</a> ·
+  <a href="#four-hard-privacy-and-safety-boundaries">Privacy</a> ·
   <a href="#quick-install-and-docs">Install &amp; Setup</a> ·
   <a href="README.md">简体中文</a>
 </p>
@@ -31,6 +32,10 @@
 <p align="center">
   <img src="assets/readme/lumen-hero-en.png" width="100%" alt="Lumen for macOS: instant whole-disk search, Open/Save Quick Switch, selection pass-through, and local AI">
 </p>
+
+| **0.79 ms** · Pinyin &amp; keystroke hits | **144.7 MiB** · For 1.67M real files | **$0 · MIT** · 100% open source, zero sub | **0 silent pulls** · Online cloud files stay safe |
+| :---: | :---: | :---: | :---: |
+| 6×+ faster p95 than `mdfind`, never stalls | Lean resident memory footprint | No Pro paywalls or cloud lock-in | iCloud / OneDrive placeholders never download unasked |
 
 ---
 
@@ -82,33 +87,39 @@
 
 ---
 
-## Why Replace Spotlight with Lumen
+## Six Everyday Workflows Solved in One Bar
 
-### 1. ~1 ms Whole-Disk Search &amp; Matched-Page Visual Preview
-- **Custom In-Memory Rust Engine**: Independent of Spotlight's `mds` daemon lag. Across **1,667,692 real disk items**, lookups stay in **144.7 MiB** of RAM—returning pinyin initials in **0.79 ms**, Chinese 2-char queries in **0.85–0.93 ms**, and clearing empty misses in **1.75 ms**.
-- **Native Pinyin &amp; Private Affinity**: Built-in full pinyin, initials, and app abbreviations (`vsc`, `ps`, `wx`) work out of the box, paired with hashed local query learning (zero plaintext queries or paths persisted) that boosts installed apps and active work over old archives.
-- **Unified Multi-Format Preview**: Press **`⌘Y`** for inline preview or **`Space`** for an adaptive floating window—instantly rendering offline Markdown (local relative images &amp; light/dark media, never spinning on external network badges), Word/RTF, multi-sheet Excel (auto-jumping to the matching worksheet), source code, and **amber-highlighted PDF pages**. Matches inside `.srt`/`.vtt` subtitles can jump straight to the sibling video or audio file.
+### 01 · Whole-Disk ~1 ms Lookup Without Fighting Spotlight
+- **Custom In-Memory Engine for 1.67M+ Files**: Say goodbye to Spotlight's `mds` stalls and missing hits. Across **1,667,692 real disk items**, lookups fit inside **144.7 MiB** of RAM—returning pinyin initials in **0.79 ms**, Chinese 2-char queries in **0.85–0.93 ms**, and clearing misses in **1.75 ms**.
+- **Built-In Pinyin & Private Local Affinity**: Full pinyin, initials, and shorthand aliases (`vsc`, `ps`, `wx`) work out of the box, paired with hashed local usage learning (zero plaintext paths stored) that ranks active projects above old archives.
+- **Inspect Any Format Before Opening It**: Press **`⌘Y`** for inline preview or **`Space`** for an adaptive floating window—rendering offline Markdown (local images &amp; light/dark media, never hanging on external badges), Word/RTF, multi-sheet Excel tabs, code, and **amber-highlighted PDF match pages**. Subtitle hits (`.srt`/`.vtt`) link straight to the sibling video/audio file.
 
-### 2. Built Specifically to Fix macOS File Pain Points
-- **Open/Save Dialog Quick Switch**: Summon Lumen inside Chrome, Edge, WeChat, TextEdit, or any macOS Open/Save panel to pin open Finder folders or search whole-disk directories on the fly—highlighting targets in Open mode and switching folders without overwriting your filename in Save mode, with zero clipboard side effects.
-- **`Tab` Folder Scoping &amp; Project Aliases**: Press **`Tab`** on any directory to lock search into compact, space-safe breadcrumbs (`Backspace` pops up a level, `Esc` clears), or bind short aliases like `kh quote` to jump straight into a client workspace.
-- **`⌘K` Complete File Toolkit**: Copy real file objects onto the pasteboard (strictly blocked for non-downloaded cloud placeholders), open in Ghostty / Warp / iTerm2 / WezTerm / Alacritty / Terminal, launch via lazy-loaded **Open With**, or narrow search into the enclosing folder.
+### 02 · Dialog Quick Switch & Tab Folder Scope: Stop Dragging Folders Around
+- **Open / Save Quick Switch**: Summon Lumen inside Chrome, Edge, WeChat, TextEdit, or any macOS file sheet to pin open Finder windows or search folders across your disk—switching paths instantly while keeping your Save filename intact and your clipboard untouched.
+- **`Tab` Folder Scoping & Project Aliases**: Hit **`Tab`** on any directory to lock search into space-safe breadcrumbs (`Backspace` pops up, `Esc` exits), or bind short aliases like `kh quote` to jump straight to one project.
+- **`⌘K` Complete File Toolkit**: Copy real file objects (blocked for online-only cloud files), open in Ghostty / Warp / iTerm2 / WezTerm / Alacritty / Terminal, launch via lazy-loaded **Open With**, or search inside the enclosing folder.
 
-### 3. Selection Pass-Through, 60s-Fresh Clipboard &amp; Permanent Snippets
-- **Cross-App Selection Incl. Electron / Antigravity**: Captures frontmost selected text or up to 32 Finder items on summon without touching file contents—supporting native macOS controls, web browsers, and Electron/Chromium apps (including Antigravity and VS Code) via lazy one-time accessibility wake-up and multi-strategy hierarchy extraction.
-- **Restrained 60-Second Clipboard Freshness**: Only new external plain-text copies made within the last **60 seconds** qualify for clipboard context fallback—ignoring pre-existing clipboard contents on startup/wake and never resurrecting a copy once consumed (`tr` / `qa` / quicklink / script) or stripped with **`⌘⇧⌫`**.
-- **Dedicated Snippets Library (`Settings → Snippets`)**: Stores permanent phrase templates safely outside clipboard history eviction (`snippets.json`), with short alias triggers, live previews, optional empty-bar pinning, and single-pass `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}` variables.
+### 03 · Selection Pass-Through & 60s-Fresh Clipboard: Context Without Clutter
+- **Native, Browser & Electron Selection**: Captures up to 32 selected Finder items or frontmost text on summon without reading file contents—spanning native macOS apps, browsers, and **Electron / Chromium apps (Antigravity, VS Code)**. Type `tr` to translate and hit **`⌘↵`** to replace editable text in place.
+- **Zero Stale-Clipboard Nagging**: Background checks inspect only change counters, never silently reading text. Only new external plain-text copies within **60 seconds** trigger the context banner, and once used (`tr` / `qa` / quicklink / script) or stripped with **`⌘⇧⌫`**, old clipboard items stay silent.
 
-### 4. Free Offline AI &amp; Everyday Native Toolkit
-- **1-Click Built-In Gemma 2 or Local oMLX / Ollama**: Download and verify built-in **Gemma 2** text and multimodal image search models directly in Settings (supporting HuggingFace and **HF-Mirror**), or point Lumen at local `127.0.0.1` **oMLX / Ollama** endpoints for text embeddings and `tr`/`qa` while keeping Gemma 2 image search independent.
-- **Thermal Pacing &amp; Noise Suppression**: Automatically paces background AI work around Mac thermal state and battery power, skips noisy dev/runtime folders (`node_modules`, `target`, Python `venv`, local model caches), and protects personal note vaults (`Obsidian`, `Notes`, `Wiki`).
-- **Complete Native Suite**: Orientation-aware window tiling (`win`) with anti-overlap reflow and batch restore, opt-in clipboard history (`cb`), `⌘Space` takeover (after disabling OS Spotlight shortcut), prefix-free Dictionary, 0 ms cached FX &amp; unit conversions, multi-browser bookmarks, opt-in Contacts/Calendar/Reminders, and signed 24-hour auto-updates with rollback.
+### 04 · Dedicated Permanent Snippets: Keep Templates Out of Clipboard Eviction
+- **Stored Safely Apart From Clipboard History**: Manage daily updates, email signatures, SQL snippets, and boilerplate replies inside **Settings → Snippets**, saved independently with automatic legacy migration.
+- **Aliases, Live Previews & Dynamic Variables**: Trigger by short alias (`ribao`, `sig`), preview expanded output inline, optionally pin top snippets on an empty bar, and inject single-pass `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}` variables.
+
+### 05 · Free Offline AI & Image Search: Work Disconnected, Search by Visual Memory
+- **1-Click Built-In Gemma 2 or Local `oMLX` / `Ollama`**: Download and checksum-verify **Gemma 2** text and image-search models right inside Settings (HuggingFace and **HF-Mirror** supported), or point semantic search and `tr`/`qa` to local `127.0.0.1` **oMLX / Ollama** endpoints while keeping local image search independent.
+- **Find Screenshots by Description**: Run `img query` or natural queries directly from the main bar to retrieve matching local photos and screenshots; indexing automatically paces itself around Mac thermals and battery while skipping `node_modules`, `target`, and `venv` yet protecting `Obsidian`, `Notes`, and `Wiki`.
+
+### 06 · Built-In Daily Utilities: One Native App Replaces Half a Dozen Plugins
+- **Orientation-Aware Window Tiling (`win`)**: Anti-overlap split layouts adapt automatically across landscape and portrait monitors, complete with one-click batch restore.
+- **Complete Everyday Kit**: Private clipboard history (`cb`), prefix-free macOS Dictionary, 0 ms cached FX &amp; unit math (`$100 to cny`), Chrome/Edge/Arc/Brave/Safari bookmarks, opt-in Contacts/Calendar (1-click join links)/Reminders, and signed 24-hour auto-updates with rollback.
 
 ---
 
 ## Interface Gallery
 
-### Visual-First Search &amp; Unified Document Previews (Light &amp; Dark)
+### Visual-First Search & Unified Document Previews (Light & Dark)
 
 <p align="center">
   <picture>
@@ -118,13 +129,13 @@
   </picture>
 </p>
 
-### Flagship Workflows Overview (Quick Switch · Selection &amp; 60s Clipboard · Snippets · Tiling)
+### Flagship Workflows Overview (Quick Switch · Selection & 60s Clipboard · Snippets · Tiling)
 
 <p align="center">
   <img src="assets/readme/workflows-showcase-en.png" width="96%" alt="Lumen workflows showcase: Quick Switch, selection and 60s clipboard pass-through, dedicated Snippets, and adaptive tiling">
 </p>
 
-### Native Settings Center &amp; Dedicated Snippets Tab (Light &amp; Dark Real Captures)
+### Native Settings Center & Dedicated Snippets Tab (Light & Dark Real Captures)
 
 <p align="center">
   <picture>
@@ -136,7 +147,34 @@
 
 ---
 
-## Verified Performance and Comparison
+## Head-to-Head Comparison
+
+<p align="center">
+  <img src="assets/readme/comparison-en.png" width="96%" alt="Visual comparison of Lumen vs Spotlight, Raycast, Alfred, and Oil Find across core workflows">
+</p>
+
+- **👉 Pick Lumen** if you want a **100% MIT open-source, $0/mo, zero-telemetry native bar** uniting ~1 ms whole-disk search, Open/Save Quick Switch, cross-app translation, permanent Snippets, offline AI, and adaptive tiling.
+- **Pick Raycast / Alfred** if your daily work depends heavily on hundreds of third-party SaaS integrations (Linear, Jira, Notion, Figma).
+- **Pick Oil Find / DigUp** if you strictly want a minimal filename-only locator (Oil Find) or a dedicated multimodal research tool (DigUp).
+
+<details>
+<summary>Expand Searchable Comparison Matrix (incl. DigUp)</summary>
+
+| Dimension | **Lumen** | **Spotlight** | **Raycast** | **Alfred** | **Oil Find** | **DigUp** |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Filename Engine** | **Custom native in-memory index** (no Spotlight dependency) | OS `mds` | Relies on Spotlight | Relies on Spotlight | Custom C native scan | Passage-focused lookup |
+| **Million-File RAM &amp; Pinyin** | **~138–145 MiB**, built-in pinyin/initials/aliases | OS daemons | Community extensions | Third-party workflows | Minimal RAM + built-in pinyin | Scales with vectors/models |
+| **Local AI &amp; PDF Page Jump** | **Free built-in** Office/subtitles + Gemma 2/oMLX, **highlighted PDF jump** | Keywords + basic preview | Paid Pro cloud AI | Paid Powerpack | Pro tier for content/images | **Free open-source** multimodal search |
+| **Dialog Quick Switch &amp; `Tab` Scope** | **Built-in** (zero clipboard side effects, filename safe) | No | Partial via extensions | Via workflows | No | No |
+| **Selection (60s Fresh) &amp; Snippets** | **Native + Browser + Electron**, `⌘↵` replace, `⌘⇧⌫` dismiss, dedicated Snippets | No | Built-in snippets | Requires Powerpack | No | No |
+| **Cloud Safety &amp; Tiling/Clipboard** | **Zero silent cloud downloads**, USB/NAS separation, `win` tiling, `cb` history | OS defaults | Huge extension store | Mature Workflows | Focus on file locating | Focus on deep retrieval |
+| **License &amp; Pricing** | **100% Free MIT Open Source ($0)** | Proprietary | Free core / Pro subscription | Free core / Paid Powerpack | File index MIT / Pro paid | **Free Open Source** |
+
+</details>
+
+---
+
+## Verified Benchmarks
 
 > **Reproducible Benchmarks**: All metrics below were recorded on Apple Silicon (M5 Max · 128 GiB) using repository benchmark scripts. Full methodology: [Benchmark Protocol](docs/BENCHMARK.md), [Spotlight Comparison](benchmarks/v0.5.1-spotlight.md), and [1M-File Baseline](benchmarks/v0.4-baseline.md).
 
@@ -161,29 +199,13 @@
 | **Large-Scale Vector Scoring** | **699,050 × 768 vectors** | **5.65 ms** median (**38× faster**), vector RAM halved to **1,024 MiB** | Millisecond semantic recall at scale |
 | **Large Office &amp; Quiet Indexing** | **21 MB `.pptx` / 1.67M corpus** | 21 MB deck extracted in **11.8 ms** (**10.7 MiB** peak RAM); model RAM cut **>50%** | Fast deck ingestion, quiet background pacing |
 
-### 3. Detailed Comparison
-
-| Dimension | **Lumen** | **Spotlight** | **Raycast** | **Alfred** | **Oil Find** | **DigUp** |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Filename Engine** | **Custom native in-memory index** (no Spotlight dependency) | OS `mds` | Relies on Spotlight | Relies on Spotlight | Custom C native scan | Passage-focused lookup |
-| **Million-File RAM &amp; Pinyin** | **~138–145 MiB**, built-in pinyin/initials/aliases | OS daemons | Community extensions | Third-party workflows | Minimal RAM + built-in pinyin | Scales with vectors/models |
-| **Local AI &amp; PDF Page Jump** | **Free built-in** Office/subtitles + Gemma 2/oMLX, **highlighted PDF jump** | Keywords + basic preview | Paid Pro cloud AI | Paid Powerpack | Pro tier for content/images | **Free open-source** multimodal search |
-| **Dialog Quick Switch &amp; `Tab` Scope** | **Built-in** (zero clipboard side effects, filename safe) | No | Partial via extensions | Via workflows | No | No |
-| **Selection (60s Fresh) &amp; Snippets** | **Native + Browser + Electron**, `⌘↵` replace, `⌘⇧⌫` dismiss, dedicated Snippets | No | Built-in snippets | Requires Powerpack | No | No |
-| **Cloud Safety &amp; Tiling/Clipboard** | **Zero silent cloud downloads**, USB/NAS separation, `win` tiling, `cb` history | OS defaults | Huge extension store | Mature Workflows | Focus on file locating | Focus on deep retrieval |
-| **License &amp; Pricing** | **100% Free MIT Open Source** | Proprietary | Free core / Pro subscription | Free core / Paid Powerpack | File index MIT / Pro paid | **Free Open Source** |
-
-- **Pick Lumen** if you want a **100% open-source, private, lightweight native launcher** uniting ~1 ms whole-disk search, Open/Save Quick Switch, smart selection pass-through + dedicated Snippets, free offline AI &amp; matched-page PDF highlighting, and adaptive tiling.
-- **Pick Raycast / Alfred** if your daily workflow depends heavily on hundreds of third-party SaaS integrations (Linear, Jira, Notion, Figma).
-- **Pick Oil Find / DigUp** if you strictly want a minimal file-only locator (Oil Find) or a dedicated multimodal research tool (DigUp).
-
 ---
 
-## Privacy and Safety Guarantees
+## Four Hard Privacy and Safety Boundaries
 
-1. **100% Local-First &amp; Zero Telemetry**: Zero analytics, tracking, or background uploads. Query affinity uses irreversible local hashes, and AI requests only leave your Mac when you explicitly submit `tr`/`qa` to an endpoint you configured.
-2. **Never Silently Downloads Cloud Files &amp; Zero Stored NAS Passwords**: Online-only files in iCloud Drive and OneDrive are indexed strictly by metadata without triggering downloads (explicit preview opens a live cancellable progress ring). Physical drives stay separated from SMB/NFS/AFP/WebDAV shares without saving credentials.
-3. **Hard Password-Field &amp; Clipboard Boundaries**: Focused password fields (including nested nodes) and 5 password-manager markers hard-abort before touching AX trees or clipboard fallback. Background clipboard monitoring tracks only `changeCount` and pasteboard type metadata—never reading text contents silently—and obeys the **60-second freshness** + post-use suppression rules.
+1. **100% Local-First & Zero Telemetry**: Zero analytics, tracking, or background uploads. Query affinity uses irreversible local hashes, and AI requests only leave your Mac when you explicitly submit `tr`/`qa` to an endpoint you configured.
+2. **Never Silently Downloads Cloud Files & Zero Stored NAS Passwords**: Online-only files in iCloud Drive and OneDrive are indexed strictly by metadata without triggering downloads (explicit preview opens a live cancellable progress ring). Physical drives stay separated from SMB/NFS/AFP/WebDAV shares without saving credentials.
+3. **Hard Password-Field & Clipboard Boundaries**: Focused password fields and 5 password-manager markers hard-abort before touching selection or clipboard fallback. Background clipboard monitoring tracks only change counters and pasteboard types—never reading text contents silently—and obeys the **60-second freshness** + post-use suppression rules.
 4. **Minimal Permissions**: Search, previews, Snippets, Dictionary, and FX conversions work immediately without extra permissions. Accessibility is used only for Quick Switch, selection pass-through, and window tiling; Contacts/Calendar/Reminders remain opt-in and off by default.
 
 ---
@@ -210,7 +232,7 @@ Formula at [`packaging/homebrew/Casks/lumen.rb`](packaging/homebrew/Casks/lumen.
 
 1. **Take over `⌘Space`** (optional): Disable macOS Spotlight's `⌘Space` shortcut in System Settings → Keyboard Shortcuts → Spotlight, then bind `⌘Space` inside Lumen Settings → General.
 2. **Grant Accessibility once** (for power features): Approve Lumen when using Quick Switch, Selection Pass-Through, or Window Tiling. Source builders can sign with a persistent local certificate so upgrades preserve permissions.
-3. **Personalize Snippets &amp; AI**: Add a template under **Settings → Snippets** (`{{date}}`, `{{clipboard}}`), and optionally download **Gemma 2** or configure local **oMLX / Ollama** under **Settings → AI &amp; Models**.
+3. **Personalize Snippets & AI**: Add a template under **Settings → Snippets** (`{{date}}`, `{{clipboard}}`), and optionally download **Gemma 2** or configure local **oMLX / Ollama** under **Settings → AI & Models**.
 
 ### 4. Build from Source
 
@@ -225,10 +247,10 @@ python3 scripts/install-app.py install target/Lumen.app
 open -a "$HOME/Applications/Lumen.app"
 ```
 
-### 5. Further Documentation &amp; Verification Gates
+### 5. Further Documentation & Verification Gates
 
-- **User Guides**: [Offline Semantics](docs/offline-gemma.md) · [Multimodal Image Search](docs/offline-image-search.md) · [Translation &amp; Q&amp;A Providers](docs/TRANSLATION.md) · [Upgrading &amp; Rollback](docs/UPGRADING.md)
-- **Engineering &amp; Benchmarks**: [Architecture](docs/ARCHITECTURE.md) · [Benchmark Protocol](docs/BENCHMARK.md) · [Compatibility](docs/COMPATIBILITY.md) · [Releasing Guide](docs/RELEASING.md) · [Changelog](CHANGELOG.md) · [Third-Party Licenses](THIRD_PARTY.md)
+- **User Guides**: [Offline Semantics](docs/offline-gemma.md) · [Multimodal Image Search](docs/offline-image-search.md) · [Translation & Q&A Providers](docs/TRANSLATION.md) · [Upgrading & Rollback](docs/UPGRADING.md)
+- **Engineering & Benchmarks**: [Architecture](docs/ARCHITECTURE.md) · [Benchmark Protocol](docs/BENCHMARK.md) · [Compatibility](docs/COMPATIBILITY.md) · [Releasing Guide](docs/RELEASING.md) · [Changelog](CHANGELOG.md) · [Third-Party Licenses](THIRD_PARTY.md)
 
 <details>
 <summary>Expand local lint, unit test, and GUI smoke verification commands</summary>

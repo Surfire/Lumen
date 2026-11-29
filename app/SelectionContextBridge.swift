@@ -1,6 +1,8 @@
 import AppKit
 import ApplicationServices
+import Combine
 import Foundation
+import os
 
 /// On-demand context captured from the frontmost application or pasteboard when opening Lumen.
 enum CapturedContext: Equatable, Sendable {
@@ -76,83 +78,74 @@ protocol SelectionAXAdapter: Sendable {
     func selectedFileURLs(in pid: pid_t, limit: Int) -> [URL]
 }
 
-/// Live macOS Accessibility adapter with a bounded 0.15s IPC timeout.
-struct NativeSelectionAXAdapter: SelectionAXAdapter {
-    static let messagingTimeoutSeconds: Float = 0.15
-    private static let secureTextFieldIdentifier = "AXSecureTextField"
-    private static let webAreaRole = "AXWebArea"
-    private static let editableAttribute = "AXEditable"
+/// Opaque Accessibility node handle abstracting `AXUIElement` so `NativeSelectionAXAdapter` is testable.
+enum SelectionAXNode: Hashable, @unchecked Sendable {
+    case native(AXUIElement)
+    case mock(String)
+
+    static func == (lhs: SelectionAXNode, rhs: SelectionAXNode) -> Bool {
+        switch (lhs, rhs) {
+        case (.mock(let a), .mock(let b)):
+            return a == b
+        case (.native(let a), .native(let b)):
+            return CFEqual(a, b)
+        default:
+            return false
+        }
+    }
+
+    func hash(into hasher: inout Hasher) {
+        switch self {
+        case .native(let element):
+            hasher.combine(0)
+            hasher.combine(CFHash(element))
+        case .mock(let id):
+            hasher.combine(1)
+            hasher.combine(id)
+        }
+    }
+
+    var axElement: AXUIElement? {
+        if case .native(let element) = self { return element }
+        return nil
+    }
+}
+
+/// Narrow OS Accessibility bridge backing `NativeSelectionAXAdapter`.
+protocol SelectionAXSystemBridge: Sendable {
+    func isTrusted() -> Bool
+    func applicationElement(for pid: pid_t) -> SelectionAXNode?
+    func roleAndSubrole(of node: SelectionAXNode) -> (String?, String?)
+    func elementAttribute(_ attribute: String, of node: SelectionAXNode) -> SelectionAXNode?
+    func stringAttribute(_ attribute: String, of node: SelectionAXNode) -> String?
+    func boolAttribute(_ attribute: String, of node: SelectionAXNode) -> Bool?
+    func urlAttribute(_ attribute: String, of node: SelectionAXNode) -> URL?
+    func elementArrayAttribute(_ attribute: String, of node: SelectionAXNode) -> [SelectionAXNode]?
+    func parameterizedStringAttribute(_ attribute: String, parameterAttribute: String, of node: SelectionAXNode) -> String?
+    func isAttributeSettable(_ attribute: String, of node: SelectionAXNode) -> Bool
+    func setBoolAttribute(_ attribute: String, value: Bool, on node: SelectionAXNode) -> Bool
+}
+
+struct LiveSelectionAXSystemBridge: SelectionAXSystemBridge {
+    let messagingTimeoutSeconds: Float
+
+    init(messagingTimeoutSeconds: Float = NativeSelectionAXAdapter.messagingTimeoutSeconds) {
+        self.messagingTimeoutSeconds = messagingTimeoutSeconds
+    }
 
     func isTrusted() -> Bool {
         AXIsProcessTrusted()
     }
 
-    func focusedElementState(in pid: pid_t) -> SelectionAXElementState? {
-        guard pid > 0, let focused = focusedElement(in: pid) else { return nil }
-        let (role, subrole) = roleAndSubrole(of: focused)
-        // Hard privacy boundary: abort before touching kAXSelectedTextAttribute on password fields.
-        if role == Self.secureTextFieldIdentifier || subrole == Self.secureTextFieldIdentifier {
-            return SelectionAXElementState(
-                role: role,
-                subrole: subrole,
-                selectedText: nil,
-                isSelectedTextSettable: false,
-                isEditable: false
-            )
-        }
-        guard let selectedText = copyStringAttribute(kAXSelectedTextAttribute as String, of: focused),
-              !selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return SelectionAXElementState(
-                role: role,
-                subrole: subrole,
-                selectedText: nil,
-                isSelectedTextSettable: false,
-                isEditable: false
-            )
-        }
-        let settable = isAttributeSettable(kAXSelectedTextAttribute as String, of: focused)
-        let editable = role == Self.webAreaRole ? (copyBoolAttribute(Self.editableAttribute, of: focused) ?? false) : false
-        return SelectionAXElementState(
-            role: role,
-            subrole: subrole,
-            selectedText: selectedText,
-            isSelectedTextSettable: settable,
-            isEditable: editable
-        )
-    }
-
-    func selectedFileURLs(in pid: pid_t, limit: Int) -> [URL] {
-        guard pid > 0, limit > 0, let focused = focusedElement(in: pid) else { return [] }
-        let selectedChildren = copyElementArrayAttribute(kAXSelectedChildrenAttribute as String, of: focused) ?? []
-        let items = selectedChildren.isEmpty
-            ? (copyElementArrayAttribute(kAXSelectedRowsAttribute as String, of: focused) ?? [])
-            : selectedChildren
-        var urls: [URL] = []
-        urls.reserveCapacity(min(items.count, limit))
-        for item in items.prefix(limit) {
-            AXUIElementSetMessagingTimeout(item, Self.messagingTimeoutSeconds)
-            if let url = copyURLAttribute(kAXURLAttribute as String, of: item) {
-                urls.append(url)
-            }
-        }
-        return urls
-    }
-
-    private func focusedElement(in pid: pid_t) -> AXUIElement? {
+    func applicationElement(for pid: pid_t) -> SelectionAXNode? {
+        guard pid > 0 else { return nil }
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, Self.messagingTimeoutSeconds)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
-              let value,
-              CFGetTypeID(value) == AXUIElementGetTypeID() else {
-            return nil
-        }
-        let element = value as! AXUIElement
-        AXUIElementSetMessagingTimeout(element, Self.messagingTimeoutSeconds)
-        return element
+        AXUIElementSetMessagingTimeout(app, messagingTimeoutSeconds)
+        return .native(app)
     }
 
-    private func roleAndSubrole(of element: AXUIElement) -> (String?, String?) {
+    func roleAndSubrole(of node: SelectionAXNode) -> (String?, String?) {
+        guard let element = node.axElement else { return (nil, nil) }
         let names = [kAXRoleAttribute as String, kAXSubroleAttribute as String]
         var result: CFArray?
         if AXUIElementCopyMultipleAttributeValues(element, names as CFArray, [], &result) == .success,
@@ -160,57 +153,397 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
             return (values[0] as? String, values[1] as? String)
         }
         return (
-            copyStringAttribute(kAXRoleAttribute as String, of: element),
-            copyStringAttribute(kAXSubroleAttribute as String, of: element)
+            stringAttribute(kAXRoleAttribute as String, of: node),
+            stringAttribute(kAXSubroleAttribute as String, of: node)
         )
     }
 
-    private func copyStringAttribute(_ attribute: String, of element: AXUIElement) -> String? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
-        return value as? String
+    func elementAttribute(_ attribute: String, of node: SelectionAXNode) -> SelectionAXNode? {
+        guard let value = rawAttribute(attribute, of: node),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let child = value as! AXUIElement
+        AXUIElementSetMessagingTimeout(child, messagingTimeoutSeconds)
+        return .native(child)
     }
 
-    private func copyBoolAttribute(_ attribute: String, of element: AXUIElement) -> Bool? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
-        return value as? Bool
+    func stringAttribute(_ attribute: String, of node: SelectionAXNode) -> String? {
+        rawAttribute(attribute, of: node) as? String
     }
 
-    private func copyURLAttribute(_ attribute: String, of element: AXUIElement) -> URL? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value else { return nil }
+    func boolAttribute(_ attribute: String, of node: SelectionAXNode) -> Bool? {
+        rawAttribute(attribute, of: node) as? Bool
+    }
+
+    func urlAttribute(_ attribute: String, of node: SelectionAXNode) -> URL? {
+        guard let value = rawAttribute(attribute, of: node) else { return nil }
         if let url = value as? URL { return url }
         if let string = value as? String { return URL(string: string) }
         return nil
     }
 
-    private func copyElementArrayAttribute(_ attribute: String, of element: AXUIElement) -> [AXUIElement]? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let objects = value as? [AnyObject] else { return nil }
+    func elementArrayAttribute(_ attribute: String, of node: SelectionAXNode) -> [SelectionAXNode]? {
+        guard let objects = rawAttribute(attribute, of: node) as? [AnyObject] else { return nil }
         let typeID = AXUIElementGetTypeID()
         return objects.compactMap { item in
             let ref = item as CFTypeRef
             guard CFGetTypeID(ref) == typeID else { return nil }
-            return (ref as! AXUIElement)
+            let element = ref as! AXUIElement
+            AXUIElementSetMessagingTimeout(element, messagingTimeoutSeconds)
+            return .native(element)
         }
     }
 
-    private func isAttributeSettable(_ attribute: String, of element: AXUIElement) -> Bool {
+    func parameterizedStringAttribute(_ attribute: String, parameterAttribute: String, of node: SelectionAXNode) -> String? {
+        guard let element = node.axElement,
+              let parameter = rawAttribute(parameterAttribute, of: node) else {
+            return nil
+        }
+        var value: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(element, attribute as CFString, parameter, &value) == .success else {
+            return nil
+        }
+        return value as? String
+    }
+
+    func isAttributeSettable(_ attribute: String, of node: SelectionAXNode) -> Bool {
+        guard let element = node.axElement else { return false }
         var settable: DarwinBoolean = false
         return AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success && settable.boolValue
     }
+
+    func setBoolAttribute(_ attribute: String, value: Bool, on node: SelectionAXNode) -> Bool {
+        guard let element = node.axElement else { return false }
+        return AXUIElementSetAttributeValue(
+            element,
+            attribute as CFString,
+            value ? kCFBooleanTrue : kCFBooleanFalse
+        ) == .success
+    }
+
+    private func rawAttribute(_ attribute: String, of node: SelectionAXNode) -> CFTypeRef? {
+        guard let element = node.axElement else { return nil }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+        return value
+    }
 }
 
-/// Captures active selection, Finder file selection, or non-sensitive clipboard text on demand,
+/// Live macOS Accessibility adapter with a bounded 0.15s IPC timeout and lazy Electron/WebArea support.
+struct NativeSelectionAXAdapter: SelectionAXAdapter {
+    static let messagingTimeoutSeconds: Float = 0.15
+    private static let manualAccessibilityAttribute = "AXManualAccessibility"
+    private static let selectedTextMarkerRangeAttribute = "AXSelectedTextMarkerRange"
+    private static let stringForTextMarkerRangeAttribute = "AXStringForTextMarkerRange"
+    private static let secureTextFieldIdentifier = "AXSecureTextField"
+    private static let webAreaRole = "AXWebArea"
+    private static let editableAttribute = "AXEditable"
+    private static let maxManualAXTrackedPIDs = 64
+    private static let maxParentWalkHops = 16
+    private static let maxWindowTraversalDepth = 8
+    private static let maxWindowTraversalNodes = 64
+    private static let skippedContainerRoles: Set<String> = [
+        kAXTableRole as String,
+        kAXOutlineRole as String,
+        kAXToolbarRole as String,
+        kAXMenuBarRole as String,
+        kAXListRole as String,
+    ]
+
+    private let bridge: SelectionAXSystemBridge
+    private let manualAXWakeDelayMicroseconds: useconds_t
+    private let activatedManualAXPIDs = OSAllocatedUnfairLock(initialState: Set<pid_t>())
+
+    init(
+        bridge: SelectionAXSystemBridge = LiveSelectionAXSystemBridge(),
+        manualAXWakeDelayMicroseconds: useconds_t = 45_000
+    ) {
+        self.bridge = bridge
+        self.manualAXWakeDelayMicroseconds = manualAXWakeDelayMicroseconds
+    }
+
+    func isTrusted() -> Bool {
+        bridge.isTrusted()
+    }
+
+    func focusedElementState(in pid: pid_t) -> SelectionAXElementState? {
+        guard pid > 0, let app = bridge.applicationElement(for: pid) else { return nil }
+
+        if let focused = focusedElement(in: app) {
+            let (role, subrole) = bridge.roleAndSubrole(of: focused)
+            // Hard privacy boundary: abort before touching kAXSelectedTextAttribute or AXManualAccessibility on password fields.
+            if isSecureField(role: role, subrole: subrole) {
+                return SelectionAXElementState(
+                    role: role,
+                    subrole: subrole,
+                    selectedText: nil,
+                    isSelectedTextSettable: false,
+                    isEditable: false
+                )
+            }
+            if let state = selectionStateFromHierarchy(app: app, focused: focused, role: role, subrole: subrole) {
+                return state
+            }
+            if wakeManualAccessibilityIfNeeded(pid: pid, app: app) {
+                if let wokenFocused = focusedElement(in: app) {
+                    let (wokenRole, wokenSubrole) = bridge.roleAndSubrole(of: wokenFocused)
+                    if isSecureField(role: wokenRole, subrole: wokenSubrole) {
+                        return SelectionAXElementState(
+                            role: wokenRole,
+                            subrole: wokenSubrole,
+                            selectedText: nil,
+                            isSelectedTextSettable: false,
+                            isEditable: false
+                        )
+                    }
+                    if let wokenState = selectionStateFromHierarchy(
+                        app: app,
+                        focused: wokenFocused,
+                        role: wokenRole,
+                        subrole: wokenSubrole
+                    ) {
+                        return wokenState
+                    }
+                    return SelectionAXElementState(
+                        role: wokenRole,
+                        subrole: wokenSubrole,
+                        selectedText: nil,
+                        isSelectedTextSettable: false,
+                        isEditable: false
+                    )
+                }
+                if let wokenFallback = selectionStateFromFocusedWindowWebArea(app: app) {
+                    return wokenFallback
+                }
+            }
+            return SelectionAXElementState(
+                role: role,
+                subrole: subrole,
+                selectedText: nil,
+                isSelectedTextSettable: false,
+                isEditable: false
+            )
+        }
+
+        if wakeManualAccessibilityIfNeeded(pid: pid, app: app) {
+            if let wokenFocused = focusedElement(in: app) {
+                let (wokenRole, wokenSubrole) = bridge.roleAndSubrole(of: wokenFocused)
+                if isSecureField(role: wokenRole, subrole: wokenSubrole) {
+                    return SelectionAXElementState(
+                        role: wokenRole,
+                        subrole: wokenSubrole,
+                        selectedText: nil,
+                        isSelectedTextSettable: false,
+                        isEditable: false
+                    )
+                }
+                if let wokenState = selectionStateFromHierarchy(
+                    app: app,
+                    focused: wokenFocused,
+                    role: wokenRole,
+                    subrole: wokenSubrole
+                ) {
+                    return wokenState
+                }
+            }
+            if let fallbackState = selectionStateFromFocusedWindowWebArea(app: app) {
+                return fallbackState
+            }
+        }
+        return selectionStateFromFocusedWindowWebArea(app: app)
+    }
+
+    func selectedFileURLs(in pid: pid_t, limit: Int) -> [URL] {
+        guard pid > 0, limit > 0,
+              let app = bridge.applicationElement(for: pid),
+              let focused = focusedElement(in: app) else {
+            return []
+        }
+        let selectedChildren = bridge.elementArrayAttribute(kAXSelectedChildrenAttribute as String, of: focused) ?? []
+        let items = selectedChildren.isEmpty
+            ? (bridge.elementArrayAttribute(kAXSelectedRowsAttribute as String, of: focused) ?? [])
+            : selectedChildren
+        return items.prefix(limit).compactMap { bridge.urlAttribute(kAXURLAttribute as String, of: $0) }
+    }
+
+    private func isSecureField(role: String?, subrole: String?) -> Bool {
+        role == Self.secureTextFieldIdentifier || subrole == Self.secureTextFieldIdentifier
+    }
+
+    private func selectionStateFromHierarchy(
+        app: SelectionAXNode,
+        focused: SelectionAXNode,
+        role: String?,
+        subrole: String?
+    ) -> SelectionAXElementState? {
+        if let selectedText = extractSelectedText(from: focused) {
+            let settable = bridge.isAttributeSettable(kAXSelectedTextAttribute as String, of: focused)
+            let editable = role == Self.webAreaRole ? (bridge.boolAttribute(Self.editableAttribute, of: focused) ?? false) : false
+            return SelectionAXElementState(
+                role: role,
+                subrole: subrole,
+                selectedText: selectedText,
+                isSelectedTextSettable: settable,
+                isEditable: editable
+            )
+        }
+        if let ancestorState = selectionStateFromAncestors(of: focused) {
+            return ancestorState
+        }
+        return selectionStateFromFocusedWindowWebArea(app: app)
+    }
+
+    private func selectionStateFromAncestors(of element: SelectionAXNode) -> SelectionAXElementState? {
+        var cursor: SelectionAXNode? = element
+        for _ in 0..<Self.maxParentWalkHops {
+            guard let parent = cursor.flatMap({ bridge.elementAttribute(kAXParentAttribute as String, of: $0) }) else {
+                break
+            }
+            let (role, subrole) = bridge.roleAndSubrole(of: parent)
+            if isSecureField(role: role, subrole: subrole) {
+                return SelectionAXElementState(
+                    role: role,
+                    subrole: subrole,
+                    selectedText: nil,
+                    isSelectedTextSettable: false,
+                    isEditable: false
+                )
+            }
+            if role == kAXApplicationRole || role == kAXWindowRole {
+                break
+            }
+            let selectedText: String?
+            if role == Self.webAreaRole || role == kAXTextAreaRole || role == kAXTextFieldRole {
+                selectedText = extractSelectedText(from: parent)
+            } else if let direct = bridge.stringAttribute(kAXSelectedTextAttribute as String, of: parent),
+                      !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                selectedText = direct
+            } else {
+                selectedText = nil
+            }
+            if let selectedText {
+                return SelectionAXElementState(
+                    role: role,
+                    subrole: subrole,
+                    selectedText: selectedText,
+                    isSelectedTextSettable: false,
+                    isEditable: false
+                )
+            }
+            cursor = parent
+        }
+        return nil
+    }
+
+    private func selectionStateFromFocusedWindowWebArea(app: SelectionAXNode) -> SelectionAXElementState? {
+        let windows = [
+            bridge.elementAttribute(kAXFocusedWindowAttribute as String, of: app),
+            bridge.elementAttribute(kAXMainWindowAttribute as String, of: app),
+        ].compactMap { $0 }
+        var seenWindows: [SelectionAXNode] = []
+        for window in windows where !seenWindows.contains(window) {
+            seenWindows.append(window)
+            var queue: [(element: SelectionAXNode, depth: Int)] = [(window, 0)]
+            var head = 0
+            var visitedCount = 0
+
+            while head < queue.count, visitedCount < Self.maxWindowTraversalNodes {
+                let current = queue[head]
+                head += 1
+                visitedCount += 1
+
+                let (role, subrole) = bridge.roleAndSubrole(of: current.element)
+                if isSecureField(role: role, subrole: subrole) {
+                    continue
+                }
+                if role == Self.webAreaRole,
+                   let selectedText = extractSelectedText(from: current.element) {
+                    return SelectionAXElementState(
+                        role: Self.webAreaRole,
+                        subrole: subrole,
+                        selectedText: selectedText,
+                        isSelectedTextSettable: false,
+                        isEditable: false
+                    )
+                }
+                if let role, current.depth > 0, Self.skippedContainerRoles.contains(role) {
+                    continue
+                }
+                if current.depth < Self.maxWindowTraversalDepth,
+                   let children = bridge.elementArrayAttribute(kAXChildrenAttribute as String, of: current.element) {
+                    for child in children {
+                        queue.append((child, current.depth + 1))
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func extractSelectedText(from element: SelectionAXNode) -> String? {
+        if let direct = bridge.stringAttribute(kAXSelectedTextAttribute as String, of: element),
+           !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return direct
+        }
+        if let markerText = bridge.parameterizedStringAttribute(
+            Self.stringForTextMarkerRangeAttribute,
+            parameterAttribute: Self.selectedTextMarkerRangeAttribute,
+            of: element
+        ),
+           !markerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return markerText
+        }
+        if let rangedText = bridge.parameterizedStringAttribute(
+            kAXStringForRangeParameterizedAttribute as String,
+            parameterAttribute: kAXSelectedTextRangeAttribute as String,
+            of: element
+        ),
+           !rangedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return rangedText
+        }
+        return nil
+    }
+
+    private func wakeManualAccessibilityIfNeeded(pid: pid_t, app: SelectionAXNode) -> Bool {
+        let shouldAttempt = activatedManualAXPIDs.withLock { tracked -> Bool in
+            guard !tracked.contains(pid) else { return false }
+            if tracked.count >= Self.maxManualAXTrackedPIDs, let first = tracked.first {
+                tracked.remove(first)
+            }
+            tracked.insert(pid)
+            return true
+        }
+        guard shouldAttempt else { return false }
+        guard bridge.setBoolAttribute(Self.manualAccessibilityAttribute, value: true, on: app) else {
+            return false
+        }
+        if manualAXWakeDelayMicroseconds > 0 {
+            usleep(manualAXWakeDelayMicroseconds)
+        }
+        return true
+    }
+
+    private func focusedElement(in app: SelectionAXNode) -> SelectionAXNode? {
+        bridge.elementAttribute(kAXFocusedUIElementAttribute as String, of: app)
+    }
+}
+
+/// Captures active selection, Finder file selection, or fresh non-sensitive clipboard text on demand,
 /// and resolves command payloads against the captured context.
 @MainActor
 final class SelectionContextBridge {
+    private struct PasteboardFreshnessState {
+        var baselineChangeCount: Int
+        var lastFreshChange: (changeCount: Int, changedAt: Date)?
+        var suppressedChangeCount: Int?
+    }
+
     static let maximumTextBytes = LumenCommandCatalog.maximumQuestionBytes
     static let maximumSelectedFiles = 32
     static let finderBundleID = "com.apple.finder"
+    nonisolated static let defaultClipboardFreshnessTTL: TimeInterval = 60
+    private static let maxTrackedPasteboards = 16
 
     static let excludedPasteboardTypes: Set<NSPasteboard.PasteboardType> = [
         .init("org.nspasteboard.ConcealedType"),
@@ -218,6 +551,7 @@ final class SelectionContextBridge {
         .init("org.nspasteboard.AutoGeneratedType"),
         .init("com.apple.is-sensitive"),
         .init("com.agilebits.onepassword"),
+        ClipboardManager.internalType,
     ]
 
     private static let secureTextFieldRole = "AXSecureTextField"
@@ -230,15 +564,149 @@ final class SelectionContextBridge {
     ]
 
     private let axAdapter: SelectionAXAdapter
+    private let clipboardFreshnessTTL: TimeInterval
+    private let now: () -> Date
+    private var freshnessStates: [ObjectIdentifier: PasteboardFreshnessState] = [:]
+    private var monitoredPasteboard: NSPasteboard?
+    private var monitorTimer: Timer?
+    private var sessionObservers: [AnyCancellable] = []
+    private var sessionActive = true
+    private var sessionCenter: NotificationCenter?
+    private var isConsoleSessionActive: () -> Bool = ClipboardManager.isOnConsole
 
-    init(axAdapter: SelectionAXAdapter = NativeSelectionAXAdapter()) {
+    init(
+        axAdapter: SelectionAXAdapter = NativeSelectionAXAdapter(),
+        clipboardFreshnessTTL: TimeInterval = SelectionContextBridge.defaultClipboardFreshnessTTL,
+        now: @escaping () -> Date = Date.init
+    ) {
         self.axAdapter = axAdapter
+        self.clipboardFreshnessTTL = max(0, clipboardFreshnessTTL)
+        self.now = now
+    }
+
+    deinit {
+        monitorTimer?.invalidate()
+    }
+
+    func startMonitoringClipboard(
+        pasteboard: NSPasteboard = .general,
+        sessionCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        isConsoleSessionActive: @escaping () -> Bool = ClipboardManager.isOnConsole
+    ) {
+        stopMonitoringClipboard()
+        self.monitoredPasteboard = pasteboard
+        self.sessionCenter = sessionCenter
+        self.isConsoleSessionActive = isConsoleSessionActive
+        // Pre-existing clipboard contents before Lumen starts are treated as stale.
+        primeClipboardBaseline(for: pasteboard)
+        sessionObservers = [
+            observeSession(NSWorkspace.sessionDidResignActiveNotification, active: false, in: sessionCenter),
+            observeSession(NSWorkspace.sessionDidBecomeActiveNotification, active: true, in: sessionCenter),
+        ]
+        sessionActive = isConsoleSessionActive()
+        configureMonitorTimer()
+    }
+
+    func stopMonitoringClipboard() {
+        monitorTimer?.invalidate()
+        monitorTimer = nil
+        sessionObservers.removeAll()
+        monitoredPasteboard = nil
+        sessionCenter = nil
+    }
+
+    func primeClipboardBaseline(for pasteboard: NSPasteboard = .general) {
+        let key = ObjectIdentifier(pasteboard)
+        if freshnessStates[key] == nil, freshnessStates.count >= Self.maxTrackedPasteboards,
+           let oldest = freshnessStates.keys.first {
+            freshnessStates.removeValue(forKey: oldest)
+        }
+        freshnessStates[key] = PasteboardFreshnessState(
+            baselineChangeCount: pasteboard.changeCount,
+            lastFreshChange: nil,
+            suppressedChangeCount: nil
+        )
+    }
+
+    func observePasteboardChange(pasteboard: NSPasteboard = .general) {
+        let key = ObjectIdentifier(pasteboard)
+        let count = pasteboard.changeCount
+        let types = pasteboard.types
+        let isEligibleTypes = types.map { Self.excludedPasteboardTypes.isDisjoint(with: $0) && $0.contains(.string) } ?? false
+
+        if var existing = freshnessStates[key] {
+            guard count != existing.baselineChangeCount else { return }
+            existing.baselineChangeCount = count
+            existing.lastFreshChange = isEligibleTypes ? (changeCount: count, changedAt: now()) : nil
+            if existing.suppressedChangeCount != count {
+                existing.suppressedChangeCount = nil
+            }
+            freshnessStates[key] = existing
+            return
+        }
+
+        if freshnessStates.count >= Self.maxTrackedPasteboards, let oldest = freshnessStates.keys.first {
+            freshnessStates.removeValue(forKey: oldest)
+        }
+        freshnessStates[key] = PasteboardFreshnessState(
+            baselineChangeCount: count,
+            lastFreshChange: isEligibleTypes ? (changeCount: count, changedAt: now()) : nil,
+            suppressedChangeCount: nil
+        )
+    }
+
+    func markClipboardContextHandled(for context: CapturedContext?, pasteboard: NSPasteboard = .general) {
+        guard case .clipboardText? = context else { return }
+        observePasteboardChange(pasteboard: pasteboard)
+        let key = ObjectIdentifier(pasteboard)
+        let count = pasteboard.changeCount
+        var state = freshnessStates[key] ?? PasteboardFreshnessState(
+            baselineChangeCount: count,
+            lastFreshChange: nil,
+            suppressedChangeCount: nil
+        )
+        state.suppressedChangeCount = count
+        if state.lastFreshChange?.changeCount == count {
+            state.lastFreshChange = nil
+        }
+        freshnessStates[key] = state
+    }
+
+    private func observeSession(_ name: Notification.Name, active: Bool, in center: NotificationCenter) -> AnyCancellable {
+        let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.sessionActive = active
+                if active, let pasteboard = self.monitoredPasteboard {
+                    self.primeClipboardBaseline(for: pasteboard)
+                }
+                self.configureMonitorTimer()
+            }
+        }
+        return AnyCancellable {
+            center.removeObserver(observer)
+        }
+    }
+
+    private func configureMonitorTimer() {
+        monitorTimer?.invalidate()
+        monitorTimer = nil
+        guard sessionActive, monitoredPasteboard != nil, !sessionObservers.isEmpty else { return }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let pasteboard = self.monitoredPasteboard else { return }
+                self.observePasteboardChange(pasteboard: pasteboard)
+            }
+        }
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        monitorTimer = timer
     }
 
     /// Single-shot on-demand capture in strict priority order:
     /// 1) Focused selected text (hard-aborting without clipboard fallback on secure fields)
     /// 2) Selected Finder file URLs (local `file://` paths only, never materializing or reading bytes)
-    /// 3) Non-sensitive plain-text clipboard fallback
+    /// 3) Fresh, non-sensitive, non-consumed plain-text clipboard fallback
     func capture(frontmostApp: NSRunningApplication?, pasteboard: NSPasteboard = .general) -> CapturedContext? {
         capture(
             pid: frontmostApp.flatMap { $0.processIdentifier > 0 ? $0.processIdentifier : nil },
@@ -289,8 +757,15 @@ final class SelectionContextBridge {
     }
 
     private func captureClipboardText(from pasteboard: NSPasteboard) -> CapturedContext? {
+        observePasteboardChange(pasteboard: pasteboard)
+        let key = ObjectIdentifier(pasteboard)
         let count = pasteboard.changeCount
-        guard let types = pasteboard.types,
+        guard let state = freshnessStates[key],
+              let fresh = state.lastFreshChange,
+              fresh.changeCount == count,
+              state.suppressedChangeCount != count,
+              now().timeIntervalSince(fresh.changedAt) <= clipboardFreshnessTTL,
+              let types = pasteboard.types,
               Self.excludedPasteboardTypes.isDisjoint(with: types),
               types.contains(.string),
               pasteboard.changeCount == count,

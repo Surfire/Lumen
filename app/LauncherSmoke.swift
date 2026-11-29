@@ -8807,6 +8807,159 @@ final class LauncherSmoke {
                   == .clipboardText(text: "plain clipboard text"),
                   "SelectionContextBridge did not fall back to plain clipboard text")
 
+        // Clipboard freshness (60s TTL, pre-launch baseline, internalType exclusion, consumed/dismissed suppression).
+        let freshPB = NSPasteboard.withUniqueName()
+        defer { freshPB.clearContents() }
+        var fakeClock = Date(timeIntervalSince1970: 1_700_000_000)
+        let freshnessBridge = SelectionContextBridge(
+            axAdapter: selectionAXAdapter,
+            clipboardFreshnessTTL: 60,
+            now: { fakeClock }
+        )
+        freshPB.clearContents()
+        freshPB.setString("pre-existing stale text", forType: .string)
+        freshnessBridge.primeClipboardBaseline(for: freshPB)
+        try check(freshnessBridge.capture(pid: testPID, bundleIdentifier: "com.test.app", appName: "App", pasteboard: freshPB) == nil,
+                  "primed baseline did not ignore pre-existing stale clipboard text")
+
+        // New external copy within 60s captures cleanly.
+        freshPB.clearContents()
+        freshPB.setString("fresh copy within ttl", forType: .string)
+        try check(freshnessBridge.capture(pid: testPID, bundleIdentifier: "com.test.app", appName: "App", pasteboard: freshPB)
+                  == .clipboardText(text: "fresh copy within ttl"),
+                  "freshly copied text within 60s was not captured")
+
+        // Advancing clock past 60s expires clipboard context.
+        fakeClock = fakeClock.addingTimeInterval(61)
+        try check(freshnessBridge.capture(pid: testPID, bundleIdentifier: "com.test.app", appName: "App", pasteboard: freshPB) == nil,
+                  "clipboard context older than 60s did not expire")
+
+        // Internal Lumen write is never captured back as clipboard context.
+        freshPB.clearContents()
+        try check(ClipboardManager.writeInternalString("internal lumen copy", to: freshPB),
+                  "writeInternalString failed in freshness regression")
+        try check(freshnessBridge.capture(pid: testPID, bundleIdentifier: "com.test.app", appName: "App", pasteboard: freshPB) == nil,
+                  "SelectionContextBridge re-captured Lumen internalType pasteboard write")
+
+        // Consumed / dismissed clipboard suppresses same changeCount until next copy.
+        freshPB.clearContents()
+        freshPB.setString("use once clipboard", forType: .string)
+        let consumedContext = freshnessBridge.capture(pid: testPID, bundleIdentifier: "com.test.app", appName: "App", pasteboard: freshPB)
+        try check(consumedContext == .clipboardText(text: "use once clipboard"),
+                  "new copy after internal write was not captured")
+        freshnessBridge.markClipboardContextHandled(for: consumedContext, pasteboard: freshPB)
+        try check(freshnessBridge.capture(pid: testPID, bundleIdentifier: "com.test.app", appName: "App", pasteboard: freshPB) == nil,
+                  "handled clipboard changeCount resurrected on subsequent capture")
+        freshPB.clearContents()
+        freshPB.setString("second fresh copy", forType: .string)
+        try check(freshnessBridge.capture(pid: testPID, bundleIdentifier: "com.test.app", appName: "App", pasteboard: freshPB)
+                  == .clipboardText(text: "second fresh copy"),
+                  "new copy after handled changeCount did not clear suppression")
+
+        // Electron / Chromium NativeSelectionAXAdapter regressions (AXManualAccessibility wake-up,
+        // AXSelectedTextMarkerRange, AXSelectedTextRange, ancestor & window AXWebArea fallback, AXSecureTextField guard).
+        let electronSystemBridge = SmokeSelectionAXSystemBridge()
+        let nativeElectronAdapter = NativeSelectionAXAdapter(bridge: electronSystemBridge, manualAXWakeDelayMicroseconds: 0)
+        let electronContextBridge = SelectionContextBridge(axAdapter: nativeElectronAdapter)
+        let electronPID: pid_t = 91_001
+        let electronAppNode = SelectionAXNode.mock("app-91001")
+        let electronWindowNode = SelectionAXNode.mock("win-91001")
+        let electronWebAreaNode = SelectionAXNode.mock("webarea-91001")
+        let electronLeafNode = SelectionAXNode.mock("leaf-91001")
+        let electronSecureNode = SelectionAXNode.mock("secure-91001")
+        let electronTableNoise = SelectionAXNode.mock("table-91001")
+        let electronTableRow = SelectionAXNode.mock("tablerow-91001")
+
+        electronSystemBridge.apps[electronPID] = electronAppNode
+        // Before AXManualAccessibility, focusedElement is nil and window has no AXWebArea.
+        electronSystemBridge.configureWhenManualAX(enabled: false, app: electronAppNode, window: electronWindowNode)
+        // After AXManualAccessibility = true, focusedElement is leaf inside AXWebArea whose text uses marker range.
+        electronSystemBridge.nodes[electronWindowNode] = SmokeSelectionAXSystemBridge.NodeData(
+            role: "AXWindow",
+            children: [electronTableNoise, electronWebAreaNode]
+        )
+        electronSystemBridge.nodes[electronTableNoise] = SmokeSelectionAXSystemBridge.NodeData(role: "AXTable", children: [electronTableRow])
+        electronSystemBridge.nodes[electronTableRow] = SmokeSelectionAXSystemBridge.NodeData(role: "AXWebArea", markerText: "noise inside table")
+        electronSystemBridge.nodes[electronWebAreaNode] = SmokeSelectionAXSystemBridge.NodeData(
+            role: "AXWebArea",
+            parent: electronWindowNode,
+            markerText: "Antigravity selected reply"
+        )
+        electronSystemBridge.nodes[electronLeafNode] = SmokeSelectionAXSystemBridge.NodeData(
+            role: "AXStaticText",
+            parent: electronWebAreaNode
+        )
+        electronSystemBridge.wokenFocused[electronAppNode] = electronLeafNode
+        electronSystemBridge.wokenWindow[electronAppNode] = electronWindowNode
+
+        let electronCaptured = electronContextBridge.capture(
+            pid: electronPID,
+            bundleIdentifier: "com.google.antigravity",
+            appName: "Antigravity",
+            pasteboard: contextPB
+        )
+        try check(electronCaptured == .selectedText(text: "Antigravity selected reply", appName: "Antigravity", canReplace: false),
+                  "NativeSelectionAXAdapter failed AXManualAccessibility + marker-range capture: \(String(describing: electronCaptured))")
+        try check(electronSystemBridge.manualAXSetCount(for: electronAppNode) == 1,
+                  "AXManualAccessibility was not set once on Electron wake-up")
+
+        // Second summon on same PID skips AXManualAccessibility wake-up and succeeds immediately (including focused-window BFS).
+        electronSystemBridge.wokenFocused[electronAppNode] = nil
+        let secondElectronCaptured = electronContextBridge.capture(
+            pid: electronPID,
+            bundleIdentifier: "com.google.antigravity",
+            appName: "Antigravity",
+            pasteboard: contextPB
+        )
+        try check(secondElectronCaptured == .selectedText(text: "Antigravity selected reply", appName: "Antigravity", canReplace: false) &&
+                  electronSystemBridge.manualAXSetCount(for: electronAppNode) == 1,
+                  "Second Electron summon re-triggered AXManualAccessibility or missed focused-window AXWebArea BFS")
+
+        // Editable AXTextArea using AXSelectedTextRange + AXStringForRange yields canReplace: true.
+        let editorPID: pid_t = 91_002
+        let editorAppNode = SelectionAXNode.mock("app-91002")
+        let editorAreaNode = SelectionAXNode.mock("editor-91002")
+        electronSystemBridge.apps[editorPID] = editorAppNode
+        electronSystemBridge.initialFocused[editorAppNode] = editorAreaNode
+        electronSystemBridge.nodes[editorAreaNode] = SmokeSelectionAXSystemBridge.NodeData(role: "AXTextArea", rangedText: "monaco line selection")
+        let monacoCaptured = electronContextBridge.capture(
+            pid: editorPID,
+            bundleIdentifier: "com.microsoft.VSCode",
+            appName: "Code",
+            pasteboard: contextPB
+        )
+        try check(monacoCaptured == .selectedText(text: "monaco line selection", appName: "Code", canReplace: true),
+                  "AXSelectedTextRange fallback did not yield editable selection: \(String(describing: monacoCaptured))")
+
+        // AXSecureTextField aborts before AXManualAccessibility, AXWebArea fallback, and clipboard fallback.
+        let securePID: pid_t = 91_003
+        let secureAppNode = SelectionAXNode.mock("app-91003")
+        electronSystemBridge.apps[securePID] = secureAppNode
+        electronSystemBridge.initialFocused[secureAppNode] = electronSecureNode
+        electronSystemBridge.initialWindow[secureAppNode] = electronWindowNode
+        electronSystemBridge.nodes[electronSecureNode] = SmokeSelectionAXSystemBridge.NodeData(
+            role: "AXSecureTextField",
+            parent: electronWebAreaNode,
+            directText: "top-secret-password"
+        )
+        try check(electronContextBridge.capture(pid: securePID, bundleIdentifier: "com.google.antigravity", appName: "Antigravity", pasteboard: contextPB) == nil &&
+                  electronSystemBridge.manualAXSetCount(for: secureAppNode) == 0,
+                  "AXSecureTextField triggered AXManualAccessibility or leaked WebArea/clipboard fallback")
+
+        let nestedSecureLeaf = SelectionAXNode.mock("secure-leaf-91004")
+        let nestedSecurePID: pid_t = 91_004
+        let nestedSecureApp = SelectionAXNode.mock("app-91004")
+        electronSystemBridge.apps[nestedSecurePID] = nestedSecureApp
+        electronSystemBridge.initialFocused[nestedSecureApp] = nestedSecureLeaf
+        electronSystemBridge.initialWindow[nestedSecureApp] = electronWindowNode
+        electronSystemBridge.nodes[nestedSecureLeaf] = SmokeSelectionAXSystemBridge.NodeData(
+            role: "AXStaticText",
+            parent: electronSecureNode
+        )
+        try check(electronContextBridge.capture(pid: nestedSecurePID, bundleIdentifier: "com.google.antigravity", appName: "Antigravity", pasteboard: contextPB) == nil &&
+                  electronSystemBridge.manualAXSetCount(for: nestedSecureApp) == 0,
+                  "Nested child of AXSecureTextField triggered AXManualAccessibility or leaked fallback")
+
         // End-to-end AppDelegate integration for P1-A (tr + Cmd+Return replace, qa, web quicklink, script, × dismissal).
         let loopbackHTTP = try SmokeLoopbackHTTPServer(replyText: "你好世界")
         defer { loopbackHTTP.stop() }
@@ -8948,6 +9101,22 @@ final class LauncherSmoke {
                   app.searchField.stringValue == "qa 总结" &&
                   app.commands.resolution == .question("总结"),
                   "Cmd+Shift+ForwardDelete did not clear activeContext cleanly")
+        app.dismissSearch()
+
+        // End-to-end AppDelegate clipboard freshness & non-resurrection after Cmd+Shift+Delete dismissal.
+        selectionAXAdapter.focusedByPID.removeValue(forKey: testPID)
+        selectionAXAdapter.selectedFileURLsByPID.removeValue(forKey: testPID)
+        contextPB.clearContents()
+        contextPB.setString("dismissed clipboard context", forType: .string)
+        app.showSearch()
+        try check(model.activeContext == .clipboardText(text: "dismissed clipboard context"),
+                  "showSearch did not capture fresh clipboard fallback context")
+        try key(kVK_Delete, "\u{7f}", in: app, throughPanel: true, flags: [.command, .shift])
+        try check(model.activeContext == nil, "Cmd+Shift+Delete did not clear clipboard context")
+        app.dismissSearch()
+        app.showSearch()
+        try check(model.activeContext == nil,
+                  "dismissed clipboard context resurrected on next showSearch without a new copy")
         app.dismissSearch()
         contextCaptureEnabled = false
         simulatedFrontmostApp = nil
@@ -9756,6 +9925,130 @@ final class SmokeSelectionAXAdapter: SelectionAXAdapter, @unchecked Sendable {
     func focusedElementState(in pid: pid_t) -> SelectionAXElementState? { lock.withLock { focusedStates[pid] } }
     func selectedFileURLs(in pid: pid_t, limit: Int) -> [URL] {
         lock.withLock { Array((selectedFiles[pid] ?? []).prefix(limit)) }
+    }
+}
+
+final class SmokeSelectionAXSystemBridge: SelectionAXSystemBridge, @unchecked Sendable {
+    struct NodeData {
+        var role: String?
+        var subrole: String?
+        var parent: SelectionAXNode?
+        var children: [SelectionAXNode] = []
+        var directText: String?
+        var markerText: String?
+        var rangedText: String?
+        var settable = false
+        var editable = false
+    }
+
+    private let lock = NSLock()
+    var apps: [pid_t: SelectionAXNode] = [:]
+    var nodes: [SelectionAXNode: NodeData] = [:]
+    var initialFocused: [SelectionAXNode: SelectionAXNode] = [:]
+    var initialWindow: [SelectionAXNode: SelectionAXNode] = [:]
+    var wokenFocused: [SelectionAXNode: SelectionAXNode] = [:]
+    var wokenWindow: [SelectionAXNode: SelectionAXNode] = [:]
+    private var manualAXEnabled: Set<SelectionAXNode> = []
+    private var manualAXCounts: [SelectionAXNode: Int] = [:]
+
+    func configureWhenManualAX(enabled: Bool, app: SelectionAXNode, window: SelectionAXNode) {
+        lock.withLock {
+            if enabled {
+                manualAXEnabled.insert(app)
+                wokenWindow[app] = window
+            } else {
+                manualAXEnabled.remove(app)
+            }
+        }
+    }
+
+    func manualAXSetCount(for app: SelectionAXNode) -> Int {
+        lock.withLock { manualAXCounts[app] ?? 0 }
+    }
+
+    func isTrusted() -> Bool { true }
+
+    func applicationElement(for pid: pid_t) -> SelectionAXNode? {
+        lock.withLock { apps[pid] }
+    }
+
+    func roleAndSubrole(of node: SelectionAXNode) -> (String?, String?) {
+        lock.withLock {
+            let data = nodes[node]
+            return (data?.role, data?.subrole)
+        }
+    }
+
+    func elementAttribute(_ attribute: String, of node: SelectionAXNode) -> SelectionAXNode? {
+        lock.withLock {
+            switch attribute {
+            case kAXFocusedUIElementAttribute:
+                return manualAXEnabled.contains(node) ? wokenFocused[node] : initialFocused[node]
+            case kAXFocusedWindowAttribute:
+                return manualAXEnabled.contains(node) ? wokenWindow[node] : initialWindow[node]
+            case kAXParentAttribute:
+                return nodes[node]?.parent
+            default:
+                return nil
+            }
+        }
+    }
+
+    func stringAttribute(_ attribute: String, of node: SelectionAXNode) -> String? {
+        lock.withLock { () -> String? in
+            guard attribute == (kAXSelectedTextAttribute as String) else { return nil }
+            return nodes[node]?.directText
+        }
+    }
+
+    func boolAttribute(_ attribute: String, of node: SelectionAXNode) -> Bool? {
+        lock.withLock { () -> Bool? in
+            guard attribute == "AXEditable" else { return nil }
+            return nodes[node]?.editable
+        }
+    }
+
+    func urlAttribute(_ attribute: String, of node: SelectionAXNode) -> URL? { nil }
+
+    func elementArrayAttribute(_ attribute: String, of node: SelectionAXNode) -> [SelectionAXNode]? {
+        lock.withLock { () -> [SelectionAXNode]? in
+            guard attribute == (kAXChildrenAttribute as String) else { return nil }
+            return nodes[node]?.children
+        }
+    }
+
+    func parameterizedStringAttribute(_ attribute: String, parameterAttribute: String, of node: SelectionAXNode) -> String? {
+        lock.withLock {
+            guard let data = nodes[node] else { return nil }
+            if attribute == "AXStringForTextMarkerRange", parameterAttribute == "AXSelectedTextMarkerRange" {
+                return data.markerText
+            }
+            if attribute == (kAXStringForRangeParameterizedAttribute as String),
+               parameterAttribute == (kAXSelectedTextRangeAttribute as String) {
+                return data.rangedText
+            }
+            return nil
+        }
+    }
+
+    func isAttributeSettable(_ attribute: String, of node: SelectionAXNode) -> Bool {
+        lock.withLock {
+            guard attribute == (kAXSelectedTextAttribute as String) else { return false }
+            return nodes[node]?.settable ?? false
+        }
+    }
+
+    func setBoolAttribute(_ attribute: String, value: Bool, on node: SelectionAXNode) -> Bool {
+        lock.withLock {
+            guard attribute == "AXManualAccessibility" else { return false }
+            manualAXCounts[node, default: 0] += 1
+            if value {
+                manualAXEnabled.insert(node)
+            } else {
+                manualAXEnabled.remove(node)
+            }
+            return true
+        }
     }
 }
 

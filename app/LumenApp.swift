@@ -42,6 +42,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         .general
         #endif
     }
+    private var selectionContextPasteboard: NSPasteboard {
+        #if LUMEN_SMOKE
+        smoke?.contextPasteboard ?? targetPasteboard
+        #else
+        targetPasteboard
+        #endif
+    }
     let applicationIcons = ResultIconDisplay()
     let contextActions = ContextActions()
     let commands = LauncherCommands()
@@ -445,6 +452,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
         }.store(in: &cancellables)
         clipboard.start()
+        #if LUMEN_SMOKE
+        if smoke == nil { selectionContextBridge.startMonitoringClipboard(pasteboard: selectionContextPasteboard) }
+        #else
+        selectionContextBridge.startMonitoringClipboard(pasteboard: selectionContextPasteboard)
+        #endif
         model.snippets.migrateLegacyClipboardTemplates(from: clipboard.store)
         windowManagement.$issue.removeDuplicates().dropFirst().sink { [weak self] _ in
             self?.schedulePresentationUpdate()
@@ -652,6 +664,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         localPreview?.close()
         translation.cancel()
         clipboard.stop()
+        selectionContextBridge.stopMonitoringClipboard()
         commands.cancelExecution()
         scriptCatalog.close()
         imageSearch.stop(refreshStatus: false)
@@ -678,9 +691,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 #if LUMEN_SMOKE
                 let captured = smoke != nil
                     ? smoke?.captureSelectionContext(using: selectionContextBridge, frontmostApp: frontmostApp)
-                    : selectionContextBridge.capture(frontmostApp: frontmostApp, pasteboard: targetPasteboard)
+                    : selectionContextBridge.capture(frontmostApp: frontmostApp, pasteboard: selectionContextPasteboard)
                 #else
-                let captured = selectionContextBridge.capture(frontmostApp: frontmostApp, pasteboard: targetPasteboard)
+                let captured = selectionContextBridge.capture(frontmostApp: frontmostApp, pasteboard: selectionContextPasteboard)
                 #endif
                 model.setActiveContext(captured)
             }
@@ -915,14 +928,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if case .answer(let output) = commands.answer {
                 if ClipboardManager.writeInternalString(output, to: targetPasteboard) { commands.noteCopied() }
             } else if commands.answer != .loading, let ask = translation.answerWithSavedProvider() {
+                selectionContextBridge.markClipboardContextHandled(for: model.activeContext, pasteboard: selectionContextPasteboard)
                 commands.submit(question, using: ask)
             }
         case .web(_, _, let url):
             #if LUMEN_SMOKE
-            if let smoke { smoke.dispatchedQuicklinks.append(url); dismissSearch(); return }
+            if let smoke {
+                selectionContextBridge.markClipboardContextHandled(for: model.activeContext, pasteboard: selectionContextPasteboard)
+                smoke.dispatchedQuicklinks.append(url)
+                dismissSearch()
+                return
+            }
             #endif
-            if NSWorkspace.shared.open(url) { dismissSearch() }
-            else { commands.recordWebFailure() }
+            if NSWorkspace.shared.open(url) {
+                selectionContextBridge.markClipboardContextHandled(for: model.activeContext, pasteboard: selectionContextPasteboard)
+                dismissSearch()
+            } else { commands.recordWebFailure() }
         default: break
         }
     }
@@ -979,6 +1000,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func dismissSelectionContext() {
+        selectionContextBridge.markClipboardContextHandled(for: model.activeContext, pasteboard: selectionContextPasteboard)
         model.setActiveContext(nil)
         searchFieldAction()
         updatePresentation()
@@ -1734,6 +1756,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func runExecutable(_ command: LauncherExecutable, argument: String?) {
         guard commands.canStartExecutable, scriptCatalog.contains(command) else { return }
+        if argument != nil {
+            selectionContextBridge.markClipboardContextHandled(for: model.activeContext, pasteboard: selectionContextPasteboard)
+        }
         if command.mode == .silent { dismissSearch() }
         else { focusSearch() }
         commands.run(command, argument: argument, catalog: scriptCatalog)
@@ -2490,6 +2515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func activateTranslation() {
         guard searchPresented, translation.activity == nil, let command = translation.command, searchText == command.raw,
               (panel.firstResponder as? NSTextView)?.hasMarkedText() != true else { return }
+        selectionContextBridge.markClipboardContextHandled(for: model.activeContext, pasteboard: selectionContextPasteboard)
         if translation.output.isEmpty {
             translation.translate()
         } else {

@@ -1,11 +1,11 @@
 cask "lumen" do
-  # Release template: replace version and sha256 from lumen-update.json / SHA256SUMS.txt before publishing.
+  # Synced with Surfire/homebrew-tap Casks/lumen.rb on release.
   version "0.7.1"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "8c825aa9ecd6c3eef7deeb45fb2e12aa70018541013378b1ffe198b7d0401965"
 
   url "https://github.com/Surfire/Lumen/releases/download/v#{version}/Lumen-macos-arm64.zip"
   name "Lumen"
-  desc "Native macOS fast file, pinyin, and offline semantic search launcher"
+  desc "Millisecond macOS whole-disk search, Open/Save Quick Switch, and offline AI launcher"
   homepage "https://github.com/Surfire/Lumen"
 
   livecheck do
@@ -20,7 +20,9 @@ cask "lumen" do
 
   caveats <<~EOS
     Community ad-hoc builds (without Apple Developer ID notarization) may trigger
-    macOS Gatekeeper on first launch. If blocked, run once:
+    macOS Gatekeeper on first launch. Install with:
+      brew install --cask --no-quarantine surfire/tap/lumen
+    Or remove quarantine once after install:
       xattr -dr com.apple.quarantine "/Applications/Lumen.app"
   EOS
 

@@ -1,0 +1,39 @@
+name: Feature Request
+description: Suggest a workflow improvement, file preview format, or native launcher enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an open-ended idea or want to brainstorm a workflow first? Feel free to post in [GitHub Discussions](https://github.com/Surfire/Lumen/discussions).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Workflow Problem
+      description: Describe the friction or missing capability in your daily macOS workflow.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: How should Lumen behave (shortcuts, preview UI, CLI behavior, or defaults)?
+    validations:
+      required: true
+  - type: textarea
+    id: coexistence
+    attributes:
+      label: Alternatives or Coexistence Notes (Optional)
+      description: Any relevant notes on workarounds, Spotlight, Raycast, or Alfred.
+    validations:
+      required: false
+  - type: checkboxes
+    id: alignment
+    attributes:
+      label: Project Alignment
+      options:
+        - label: I checked existing Issues and Discussions to avoid duplicates.
+          required: true
+        - label: This fits Lumen's local-first, zero-telemetry, zero-silent-cloud-download boundaries.
+          required: true

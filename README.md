@@ -18,6 +18,13 @@
 </p>
 
 <p align="center">
+  <strong>简体中文</strong> ·
+  <a href="README.en.md">English</a> ·
+  <a href="https://surfire.github.io/Lumen/">官网主页</a> ·
+  <a href="https://github.com/Surfire/Lumen/discussions">社区讨论 Discussions</a>
+</p>
+
+<p align="center">
   <a href="#高频效率动图演示">动图演示</a> ·
   <a href="#30-秒快速上手">30 秒上手</a> ·
   <a href="#六大核心痛点一次搞定">核心能力</a> ·
@@ -25,8 +32,7 @@
   <a href="#竞品横向对比">竞品对比</a> ·
   <a href="#实测性能表现">性能实测</a> ·
   <a href="#4-条硬性隐私与安全底线">隐私底线</a> ·
-  <a href="#快速安装与文档">安装与文档</a> ·
-  <a href="README.en.md">English</a>
+  <a href="#快速安装与文档">安装与文档</a>
 </p>
 
 <p align="center">
@@ -156,6 +162,7 @@
 - **👉 什么时候直接选 Lumen？**：想要 **100% MIT 免费开源、0 订阅、零上传**，在一个原生入口里同时搞定「毫秒全盘秒搜 + 弹窗秒切 + 划词翻译/问答 + 独立短语 + 离线 AI + 智能分屏」。
 - **何时选 Raycast / Alfred？**：你的工作流重度依赖 Linear、Jira、Notion、Figma 等数百个第三方 SaaS 扩展生态。
 - **何时选 Oil Find / DigUp？**：只需要极简纯文件名查找器（Oil Find），或专攻多模态复杂文档深搜研究（DigUp）。
+- **与 Raycast / Alfred 共存**：不需要推翻顺手的 SaaS 插件习惯——保留 Raycast / Alfred 处理云端扩展，将 Lumen 绑定为 `⌥Space`，专注承担百万级全盘与拼音秒搜、文件弹窗 Quick Switch、Office/PDF 原页预览与本地免费 AI。
 
 <details>
 <summary>展开可检索对比明细表（含 DigUp）</summary>
@@ -177,6 +184,8 @@
 ## 实测性能表现
 
 > **可复现基准说明**：以下数据均在 Apple Silicon（M5 Max · 128 GiB）实机通过仓库公开基准脚本测量。详见 [基准协议](docs/BENCHMARK.md)、[Spotlight 对照报告](benchmarks/v0.5.1-spotlight.md) 与 [百万文件基线](benchmarks/v0.4-baseline.md)。
+>
+> **16GB / 24GB Apple Silicon 机型内存说明**：仅使用核心全盘文件名秒搜、弹窗 Quick Switch、预览与常用短语时**无需加载任何 AI 模型**，167 万真实文件仅占 **144.7 MiB** 内存（`< 64 GiB` 机型名称索引硬上限 `256 MiB`），16GB 机型轻松常驻；开启可选离线语义与以文搜图后，向量缓存按本机物理内存自动按比例封顶（文本向量上限为物理内存 **2.5%**——16GB 约 `410 MiB` / 24GB 约 `614 MiB`，最高 `1,024 MiB`；图像向量上限 **1%**——16GB 约 `164 MiB` / 24GB 约 `246 MiB`，最高 `512 MiB`）。
 
 <p align="center">
   <img src="assets/readme/benchmark-chart-zh.png" width="96%" alt="Lumen 与 Spotlight 实测检索耗时（Log10 对数刻度）及百万文件线性内存图表">
@@ -228,7 +237,11 @@ Lumen 把隐私克制与系统稳定性做成工程硬边界，而不是一纸�
 
 ### 2. Homebrew Cask
 
-仓库提供 [`packaging/homebrew/Casks/lumen.rb`](packaging/homebrew/Casks/lumen.rb)（升级可执行 `brew upgrade --cask lumen`，完全卸载可加 `--zap` 清理索引与配置）。
+```sh
+brew install --cask --no-quarantine surfire/tap/lumen
+```
+
+升级可执行 `brew upgrade --cask --no-quarantine surfire/tap/lumen`（完全卸载可加 `--zap` 清理索引与配置）；仓库内模板 [`packaging/homebrew/Casks/lumen.rb`](packaging/homebrew/Casks/lumen.rb) 随发版与 `Surfire/homebrew-tap` 自动同步。
 
 ### 3. 推荐的 3 步首次上手配置（约 1 分钟）
 
@@ -251,6 +264,7 @@ open -a "$HOME/Applications/Lumen.app"
 
 ### 5. 进阶文档与开发验证门禁
 
+- **主页与开源协作**：[Lumen 官网主页](https://surfire.github.io/Lumen/) · [社区讨论 Discussions](https://github.com/Surfire/Lumen/discussions) · [贡献指南 CONTRIBUTING](CONTRIBUTING.md)
 - **使用与配置**：[离线语义配置](docs/offline-gemma.md) · [多模态以文搜图](docs/offline-image-search.md) · [翻译与问答配置](docs/TRANSLATION.md) · [升级与回滚](docs/UPGRADING.md)
 - **架构与基准**：[系统架构设计](docs/ARCHITECTURE.md) · [性能基准协议](docs/BENCHMARK.md) · [兼容性说明](docs/COMPATIBILITY.md) · [发布指南](docs/RELEASING.md) · [更新日志](CHANGELOG.md) · [第三方许可](THIRD_PARTY.md)
 

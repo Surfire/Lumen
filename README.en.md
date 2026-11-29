@@ -18,6 +18,13 @@
 </p>
 
 <p align="center">
+  <strong>English</strong> ·
+  <a href="README.md">简体中文</a> ·
+  <a href="https://surfire.github.io/Lumen/">Website</a> ·
+  <a href="https://github.com/Surfire/Lumen/discussions">Discussions</a>
+</p>
+
+<p align="center">
   <a href="#see-it-in-action">Live Demos</a> ·
   <a href="#try-it-in-30-seconds">30-Second Tour</a> ·
   <a href="#six-everyday-workflows-solved-in-one-bar">Core Workflows</a> ·
@@ -25,8 +32,7 @@
   <a href="#head-to-head-comparison">Comparison</a> ·
   <a href="#verified-benchmarks">Benchmarks</a> ·
   <a href="#four-hard-privacy-and-safety-boundaries">Privacy</a> ·
-  <a href="#quick-install-and-docs">Install &amp; Setup</a> ·
-  <a href="README.md">简体中文</a>
+  <a href="#quick-install-and-docs">Install &amp; Setup</a>
 </p>
 
 <p align="center">
@@ -156,6 +162,7 @@
 - **👉 Pick Lumen** if you want a **100% MIT open-source, $0/mo, zero-telemetry native bar** uniting ~1 ms whole-disk search, Open/Save Quick Switch, cross-app translation, permanent Snippets, offline AI, and adaptive tiling.
 - **Pick Raycast / Alfred** if your daily work depends heavily on hundreds of third-party SaaS integrations (Linear, Jira, Notion, Figma).
 - **Pick Oil Find / DigUp** if you strictly want a minimal filename-only locator (Oil Find) or a dedicated multimodal research tool (DigUp).
+- **Coexists with Raycast / Alfred**: Keep Raycast or Alfred on `⌘Space` for SaaS plugins—bind Lumen to `⌥Space` for whole-disk files, Open/Save Quick Switch, matched-page document previews, and private offline AI.
 
 <details>
 <summary>Expand Searchable Comparison Matrix (incl. DigUp)</summary>
@@ -177,6 +184,8 @@
 ## Verified Benchmarks
 
 > **Reproducible Benchmarks**: All metrics below were recorded on Apple Silicon (M5 Max · 128 GiB) using repository benchmark scripts. Full methodology: [Benchmark Protocol](docs/BENCHMARK.md), [Spotlight Comparison](benchmarks/v0.5.1-spotlight.md), and [1M-File Baseline](benchmarks/v0.4-baseline.md).
+>
+> **Memory Note for 16GB–24GB Macs**: Pure filename search, Quick Switch, previews, and Snippets run **without loading any AI model**—holding 1.67M real files inside **144.7 MiB** RAM (capped at `256 MiB` on Macs under 64 GiB). When optional offline semantic or image search is enabled, vector budgets scale automatically to host physical RAM: text vectors cap at **2.5%** of RAM (~`410 MiB` on 16GB / ~`614 MiB` on 24GB, max `1,024 MiB`), and image vectors cap at **1%** (~`164 MiB` on 16GB / ~`246 MiB` on 24GB, max `512 MiB`).
 
 <p align="center">
   <img src="assets/readme/benchmark-chart-en.png" width="96%" alt="Lumen vs Spotlight verified Log10 latency and linear RAM scaling chart">
@@ -226,7 +235,11 @@ Requires **Apple Silicon (M1 or newer)** and **macOS 14 Sonoma+**.
 
 ### 2. Homebrew Cask
 
-Formula at [`packaging/homebrew/Casks/lumen.rb`](packaging/homebrew/Casks/lumen.rb) (`brew upgrade --cask lumen`; pass `--zap` on uninstall to clean indexes and preferences).
+```sh
+brew install --cask --no-quarantine surfire/tap/lumen
+```
+
+Upgrade with `brew upgrade --cask --no-quarantine surfire/tap/lumen` (pass `--zap` on uninstall to clean indexes and preferences). The in-repo template at [`packaging/homebrew/Casks/lumen.rb`](packaging/homebrew/Casks/lumen.rb) stays synced with `Surfire/homebrew-tap` on release.
 
 ### 3. Recommended 3-Step First-Run Setup (~1 Minute)
 
@@ -249,6 +262,7 @@ open -a "$HOME/Applications/Lumen.app"
 
 ### 5. Further Documentation & Verification Gates
 
+- **Site & Community**: [Landing Page](https://surfire.github.io/Lumen/) · [GitHub Discussions](https://github.com/Surfire/Lumen/discussions) · [Contributing Guide](CONTRIBUTING.md)
 - **User Guides**: [Offline Semantics](docs/offline-gemma.md) · [Multimodal Image Search](docs/offline-image-search.md) · [Translation & Q&A Providers](docs/TRANSLATION.md) · [Upgrading & Rollback](docs/UPGRADING.md)
 - **Engineering & Benchmarks**: [Architecture](docs/ARCHITECTURE.md) · [Benchmark Protocol](docs/BENCHMARK.md) · [Compatibility](docs/COMPATIBILITY.md) · [Releasing Guide](docs/RELEASING.md) · [Changelog](CHANGELOG.md) · [Third-Party Licenses](THIRD_PARTY.md)
 

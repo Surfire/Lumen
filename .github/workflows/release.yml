@@ -65,6 +65,7 @@ jobs:
           HAS_PASS: ${{ secrets.APPLE_CERT_PASSWORD != '' }}
           HAS_ID: ${{ secrets.LUMEN_SIGN_IDENTITY != '' }}
           HAS_MANIFEST_KEY: ${{ secrets.LUMEN_MANIFEST_KEY_PEM != '' }}
+          HAS_HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           VERSION="${TAG#v}"
@@ -79,6 +80,11 @@ jobs:
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$HAS_HOMEBREW_TAP_TOKEN" = "true" ]; then
+            echo "has_homebrew_tap_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_homebrew_tap_token=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Import Developer ID certificate and setup notarytool (Path A)
@@ -157,3 +163,53 @@ jobs:
           else
             gh release create "$TAG" dist/* --title "Lumen $TAG" --notes-file /tmp/release-body.md
           fi
+
+      - name: Skip Homebrew tap sync when token is unset
+        if: steps.meta.outputs.has_homebrew_tap_token != 'true'
+        run: |
+          echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Surfire/homebrew-tap Casks/lumen.rb sync."
+
+      - name: Checkout Surfire/homebrew-tap
+        if: steps.meta.outputs.has_homebrew_tap_token == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Surfire/homebrew-tap
+          ref: main
+          path: homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Sync Casks/lumen.rb to Surfire/homebrew-tap
+        if: steps.meta.outputs.has_homebrew_tap_token == 'true'
+        run: |
+          python3 -c '
+          import json, pathlib, re
+          manifest = json.loads(pathlib.Path("dist/lumen-update.json").read_text(encoding="utf-8"))
+          version = str(manifest["version"]).strip()
+          sha256 = str(manifest["sha256"]).strip().lower()
+          if not version or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+              raise SystemExit(f"Invalid manifest version/sha256: {version!r} / {sha256!r}")
+          sums = pathlib.Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+          expected = f"{sha256}  Lumen-macos-arm64.zip"
+          if expected not in sums:
+              raise SystemExit(f"Expected entry missing in SHA256SUMS.txt: {expected}")
+          cask_path = pathlib.Path("homebrew-tap/Casks/lumen.rb")
+          text = cask_path.read_text(encoding="utf-8")
+          q = chr(34)
+          text, v_count = re.subn(r"^(\s*version\s+)" + q + r"[^" + q + r"]*" + q, r"\g<1>" + q + version + q, text, count=1, flags=re.MULTILINE)
+          text, s_count = re.subn(r"^(\s*sha256\s+)" + q + r"[^" + q + r"]*" + q, r"\g<1>" + q + sha256 + q, text, count=1, flags=re.MULTILINE)
+          if v_count != 1 or s_count != 1:
+              raise SystemExit(f"Unexpected cask field replacement counts: version={v_count}, sha256={s_count}")
+          cask_path.write_text(text, encoding="utf-8")
+          print(f"Updated Casks/lumen.rb to v{version} ({sha256})")
+          '
+          ruby -c homebrew-tap/Casks/lumen.rb
+          if git -C homebrew-tap diff --quiet -- Casks/lumen.rb; then
+            echo "::notice::Surfire/homebrew-tap Casks/lumen.rb already matches v${{ steps.meta.outputs.version }}; skipping push."
+            exit 0
+          fi
+          VERSION="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("dist/lumen-update.json").read_text(encoding="utf-8"))["version"])')"
+          git -C homebrew-tap config user.name "github-actions[bot]"
+          git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C homebrew-tap add Casks/lumen.rb
+          git -C homebrew-tap commit -m "chore: update lumen cask to v${VERSION}"
+          git -C homebrew-tap push origin HEAD:main

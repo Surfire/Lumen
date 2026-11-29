@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lumen — macOS 毫秒全盘搜、弹窗秒切与免费本地 AI</title>
+  <meta name="description" content="Lumen 是专为 Apple Silicon macOS 打造的 MIT 开源极速启动器：167 万文件 ~1 ms 毫秒秒搜、文件弹窗 Quick Switch、划词翻译替换、永久常用短语与免费离线 AI。">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" type="image/png" href="./assets/readme/lumen-logo.png">
+  <link rel="stylesheet" href="./styles.css">
+  <script>
+    (function () {
+      try {
+        var params = new URLSearchParams(window.location.search);
+        var qLang = params.get("lang");
+        var storedLang = localStorage.getItem("lumen-lang");
+        var lang = qLang === "en" || qLang === "zh" ? qLang : (storedLang === "en" || storedLang === "zh" ? storedLang : (/^zh\b/i.test(navigator.language || "") ? "zh" : "en"));
+        document.documentElement.dataset.lang = lang;
+        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+        var qTheme = params.get("theme");
+        var storedTheme = localStorage.getItem("lumen-theme");
+        if (qTheme === "light" || qTheme === "dark") {
+          document.documentElement.dataset.theme = qTheme;
+        } else if (storedTheme === "light" || storedTheme === "dark") {
+          document.documentElement.dataset.theme = storedTheme;
+        }
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="skip">跳到主要内容</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="Lumen">
+        <img src="./assets/readme/lumen-logo.png" alt="Lumen" width="30" height="30">
+        <span class="brand-name">Lumen</span>
+      </a>
+
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="#demos" data-i18n="navDemos">实机演示</a>
+        <a href="#pillars" data-i18n="navPillars">核心能力</a>
+        <a href="#benchmarks" data-i18n="navBenchmarks">性能实测</a>
+        <a href="#coexist" data-i18n="navCoexist">生态共存</a>
+        <a href="#privacy" data-i18n="navPrivacy">隐私底线</a>
+      </nav>
+
+      <div class="header-actions">
+        <a class="icon-link" href="https://github.com/Surfire/Lumen" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+
+        <button type="button" class="toggle-btn" id="theme-toggle" aria-label="切换浅色/深色外观">
+          <svg class="theme-icon-sun" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+            <circle cx="10" cy="10" r="3.5"/>
+            <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"/>
+          </svg>
+          <svg class="theme-icon-moon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16.2 12.6A6.8 6.8 0 0 1 7.4 3.8a6.8 6.8 0 1 0 8.8 8.8Z"/>
+          </svg>
+        </button>
+
+        <button type="button" class="toggle-btn lang-btn" id="lang-toggle" aria-label="Switch language">
+          <span id="lang-toggle-label">EN</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="container">
+        <div class="hero-copy">
+          <div class="hero-meta">
+            <img src="./assets/readme/lumen-logo.png" alt="Lumen icon" width="44" height="44" class="hero-logo">
+            <div class="meta-text">
+              <span class="meta-badge" data-i18n="heroBadge">v0.7.1 · Apple Silicon · macOS 14+ · MIT 开源</span>
+              <span class="meta-stack" data-i18n="heroStack">Rust 引擎 + AppKit / SwiftUI 原生界面</span>
+            </div>
+          </div>
+
+          <h1 class="hero-title" data-i18n="heroTitle">Mac 终于不用再羡慕 Everything 和 Listary 了 —— 还免费送你本地 AI。</h1>
+          <p class="hero-subtitle" data-i18n="heroSubtitle">把 167 万文件 ~1 ms 秒搜、打开/保存弹窗秒切目录、划词直译与原位替换、永久常用短语以及离线多模态 AI，收进一个零订阅的原生热键里。</p>
+
+          <div class="hero-ctas">
+            <a class="btn btn-primary" href="https://github.com/Surfire/Lumen/releases/latest/download/Lumen-macos-arm64.dmg">
+              <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
+              </svg>
+              <span data-i18n="ctaDownload">下载 Lumen-macos-arm64.dmg</span>
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/Surfire/Lumen" target="_blank" rel="noopener noreferrer">
+              <span data-i18n="ctaRepo">查看 GitHub 源码</span>
+            </a>
+          </div>
+
+          <div class="brew-shell">
+            <div class="brew-row">
+              <span class="brew-prompt" aria-hidden="true">$</span>
+              <code id="brew-command">brew install --cask --no-quarantine surfire/tap/lumen</code>
+              <button type="button" class="copy-btn" id="copy-brew-btn" aria-live="polite">
+                <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="6" y="6" width="9" height="9" rx="2"/>
+                  <path d="M4 12H3.5A1.5 1.5 0 0 1 2 10.5v-7A1.5 1.5 0 0 1 3.5 2h7A1.5 1.5 0 0 1 12 3.5V4"/>
+                </svg>
+                <span id="copy-brew-label" data-i18n="copyBtn">复制命令</span>
+              </button>
+            </div>
+            <p class="brew-note" data-i18n="brewNote">适用于 Apple Silicon（M1 及以上）与 macOS 14 Sonoma+。社区版未付费公证；若直接下载 DMG 首次提示“无法验证开发者”，在终端执行一次 xattr -dr com.apple.quarantine "/Applications/Lumen.app" 即可。</p>
+          </div>
+        </div>
+
+        <figure class="media-frame hero-media">
+          <img
+            src="./assets/readme/lumen-hero-zh.png"
+            data-src-zh="./assets/readme/lumen-hero-zh.png"
+            data-src-en="./assets/readme/lumen-hero-en.png"
+            alt="Lumen：macOS 原生极速检索、文件弹窗 Quick Switch、划词直通与本地 AI"
+            data-alt-zh="Lumen：macOS 原生极速检索、文件弹窗 Quick Switch、划词直通与本地 AI"
+            data-alt-en="Lumen for macOS: instant whole-disk search, Open/Save Quick Switch, selection pass-through, and local AI"
+            width="2400"
+            height="860">
+        </figure>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="demos">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="demosTitle">真实 macOS 录屏，所见即所得</h2>
+          <p data-i18n="demosLead">不靠概念渲染图。下面两段均来自真实桌面环境录制，展示文件弹窗秒切与跨应用划词替换。</p>
+        </div>
+
+        <div class="demo-grid">
+          <article class="demo-item">
+            <figure class="media-frame">
+              <img src="./assets/readme/demo-quick-switch.gif" alt="打开/保存弹窗 Quick Switch 秒切目标目录实机录屏" width="960" height="662">
+            </figure>
+            <div class="demo-caption">
+              <h3 data-i18n="demo1Title">打开 / 保存弹窗秒切（Quick Switch）</h3>
+              <p data-i18n="demo1Desc">在 Chrome、微信、文本编辑等系统文件弹窗里呼出 Lumen，置顶访达开着的路径或全盘模糊搜目录，回车直切弹窗路径——另存为严格保留原文件名，零剪贴板污染。</p>
+            </div>
+          </article>
+
+          <article class="demo-item">
+            <figure class="media-frame">
+              <img src="./assets/readme/demo-selection-context.gif" alt="划词感知、即时翻译与 Command+Return 原位替换实机录屏" width="960" height="662">
+            </figure>
+            <div class="demo-caption">
+              <h3 data-i18n="demo2Title">划词直通 &amp; ⌘↵ 原位替换</h3>
+              <p data-i18n="demo2Desc">支持原生应用、浏览器与 Electron / Antigravity 选区；直敲 tr 翻译后按 ⌘↵ 原位替换原文。剪贴板仅采纳运行期间 60 秒内新复制，用过或按 ⌘⇧⌫ 剥离即静默。</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="pillars">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="pillarsTitle">三大核心支柱，把零散效率工具收进一个原生入口</h2>
+          <p data-i18n="pillarsLead">从找文件、看全文、切弹窗到翻译与搜图，全部基于统一 Rust 索引核与 AppKit/SwiftUI 原生界面。</p>
+        </div>
+
+        <div class="pillars-grid">
+          <article class="pillar">
+            <div class="pillar-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="7"/>
+                <path d="m20 20-3.5-3.5M11 8v6M8 11h6"/>
+              </svg>
+            </div>
+            <h3 data-i18n="pillar1Title">~1 ms 全盘秒搜 &amp; 命中页精读预览</h3>
+            <p data-i18n="pillar1Body">彻底摆脱 Spotlight mds 假死与漏搜。开箱支持全拼、首字母与 vsc/wx/ps 缩写，按 ⌘Y 内嵌预览或按空格弹浮窗，直接渲染 Markdown、Word、多工作表 Excel 与琥珀色高亮的 PDF 命中页。</p>
+          </article>
+
+          <article class="pillar">
+            <div class="pillar-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7Z"/>
+                <path d="m10 13 4-4m0 0h-3m3 0v3"/>
+              </svg>
+            </div>
+            <h3 data-i18n="pillar2Title">弹窗 Quick Switch &amp; Tab 目录作用域</h3>
+            <p data-i18n="pillar2Body">在打开/保存面板一键跳入目标目录。日常搜索选中文件夹按 Tab 锁进带空格安全的面包屑作用域（Backspace 退级、Esc 退出），或用短别名限定项目，配合 ⌘K 复制真实文件实体与终端直达。</p>
+          </article>
+
+          <article class="pillar">
+            <div class="pillar-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/>
+                <circle cx="12" cy="12" r="3.5"/>
+              </svg>
+            </div>
+            <h3 data-i18n="pillar3Title">免费离线 AI + 60s 划词与永久短语</h3>
+            <p data-i18n="pillar3Body">内置 Gemma 2（支持 HF-Mirror）或对接本机回环 oMLX / Ollama，实现断网 qa 问答、tr 划词翻译与 img 以文搜图；独立永久常用短语库（{{date}} / {{clipboard}}）永不被剪贴板历史冲掉。</p>
+          </article>
+        </div>
+
+        <figure class="media-frame showcase-frame">
+          <img
+            id="search-preview-img"
+            src="./assets/readme/search-light.png"
+            data-src-light="./assets/readme/search-light.png"
+            data-src-dark="./assets/readme/search-dark.png"
+            alt="Lumen 全格式统一视觉预览与 PDF 命中页高亮展示"
+            data-alt-zh="Lumen 全格式统一视觉预览与 PDF 命中页高亮展示"
+            data-alt-en="Lumen visual-first search, Tab folder scope, and matched-page PDF preview showcase"
+            width="2200"
+            height="1320">
+          <figcaption class="frame-caption" data-i18n="showcaseCaption">实机截图：Tab 目录面包屑下钻、上下文操作菜单与 PDF 命中页琥珀色高亮内嵌预览（自动随系统深浅色切换）。</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="benchTitle">可复现的实测性能，诚实标明内存边界</h2>
+          <p data-i18n="benchLead">数据在 Apple Silicon（M5 Max · 128 GiB）通过仓库基准脚本实测，同时对 16GB / 24GB 主流内存机型自动做硬上限保护。</p>
+        </div>
+
+        <div class="stats-strip">
+          <div class="stat-cell">
+            <div class="stat-value">0.79–0.93 ms</div>
+            <div class="stat-label" data-i18n="stat1Label">1,667,692 真实磁盘文件拼音/中文命中，空查询 1.75 ms 排空</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-value">144.7 MiB</div>
+            <div class="stat-label" data-i18n="stat2Label">167 万全盘文件名引擎常驻内存（合成 100 万文件 137.6 MiB）</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-value" data-i18n="stat3Val">快 6× p95</div>
+            <div class="stat-label" data-i18n="stat3Label">冷启动 CLI 7.76 ms 对比 Spotlight mdfind 46.51 ms；GUI 常驻 0.031 ms</div>
+          </div>
+          <div class="stat-cell">
+            <div class="stat-value">5.65 ms</div>
+            <div class="stat-label" data-i18n="stat4Label">699,050 × 768 维紧凑 f16 向量评分（1,024 MiB 向量内存，NEON 38× 加速）</div>
+          </div>
+        </div>
+
+        <figure class="media-frame chart-frame">
+          <img
+            src="./assets/readme/benchmark-chart-zh.png"
+            data-src-zh="./assets/readme/benchmark-chart-zh.png"
+            data-src-en="./assets/readme/benchmark-chart-en.png"
+            alt="Lumen 与 Spotlight 实测检索耗时（Log10 对数刻度）及百万文件线性内存图表"
+            data-alt-zh="Lumen 与 Spotlight 实测检索耗时（Log10 对数刻度）及百万文件线性内存图表"
+            data-alt-en="Lumen vs Spotlight verified Log10 latency and linear RAM scaling chart"
+            width="2200"
+            height="980">
+        </figure>
+
+        <div class="memory-note">
+          <div class="memory-note-head">
+            <h3 data-i18n="memTitle">16GB / 24GB Apple Silicon 机型内存说明</h3>
+            <span class="memory-pill" data-i18n="memPill">动态物理内存预算</span>
+          </div>
+          <p data-i18n="memBody">如果只使用核心全盘秒搜、弹窗 Quick Switch、预览与常用短语，Lumen 仅加载文件名内存引擎，实测约 31–145 MiB（小于 64 GB 内存的 Mac 硬上限 256 MiB），16GB 机型毫无压力。开启可选离线语义与以文搜图后，向量缓存按物理内存自动按比例封顶：文本向量取物理内存 2.5%（16GB 约 410 MiB / 24GB 约 614 MiB，上限 1,024 MiB），图像向量取 1%（16GB 约 164 MiB / 24GB 约 246 MiB，上限 512 MiB），后台嵌入并随温控与电池自动降速静音。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="coexist">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="coexistTitle">不必二选一：与 Raycast / Alfred 和平共存</h2>
+          <p data-i18n="coexistLead">不需要推翻你顺手的 SaaS 插件工作流。把专业的事留给各自擅长的入口。</p>
+        </div>
+
+        <div class="coexist-grid">
+          <div class="coexist-panel">
+            <div class="shortcut-row">
+              <span class="kbd-combo">⌘ Space</span>
+              <span class="role-tag" data-i18n="coexistOtherTag">保留 Raycast / Alfred</span>
+            </div>
+            <h3 data-i18n="coexistOtherTitle">继续处理你的云端与商店生态</h3>
+            <p data-i18n="coexistOtherBody">Linear、Jira、Notion、Figma、GitHub PR 通知与数百款社区 SaaS 扩展照常放在 ⌘Space，完全不用迁移习惯。</p>
+          </div>
+
+          <div class="coexist-panel coexist-lumen">
+            <div class="shortcut-row">
+              <span class="kbd-combo kbd-accent">⌥ Space</span>
+              <span class="role-tag role-accent" data-i18n="coexistLumenTag">绑定 Lumen</span>
+            </div>
+            <h3 data-i18n="coexistLumenTitle">接管全盘文件、弹窗与本地隐私工作流</h3>
+            <p data-i18n="coexistLumenBody">负责 Spotlight 经常漏搜的百万级全盘与中文拼音检索、打开/保存弹窗 Quick Switch、Office/PDF 原页预览、划词翻译替换，以及零外传的本地 AI 问答与搜图。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="privacy">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="privacyTitle">4 条写进工程边界的隐私与系统底线</h2>
+          <p data-i18n="privacyLead">不靠一纸免责声明，所有底线直接锚定在 macOS 内核标记与权限隔离上。</p>
+        </div>
+
+        <div class="boundary-grid">
+          <article class="boundary-item">
+            <div class="boundary-tag">SF_DATALESS · NoMaterialization</div>
+            <h3 data-i18n="priv1Title">云盘占位文件零偷下载，NAS 不存密码</h3>
+            <p data-i18n="priv1Body">内核级禁用 dataless 物化。iCloud Drive / OneDrive “仅在线”文件仅索引元数据绝不静默拉取，仅当你主动按 ⌘Y 预览才展示可取消进度环；外置盘与 SMB/NFS/AFP/WebDAV 共享独立管理且不落盘凭据。</p>
+          </article>
+
+          <article class="boundary-item">
+            <div class="boundary-tag" data-i18n="priv2Tag">零遥测 · 100% 本地优先</div>
+            <h3 data-i18n="priv2Title">零账号绑定，无搜索记录上传</h3>
+            <p data-i18n="priv2Body">没有分析埋点、不收集搜索历史；使用频率偏好仅以本地不可逆哈希记录；AI 翻译与问答仅在你主动回车提交时发往你指定的本机回环或自定义端点。</p>
+          </article>
+
+          <article class="boundary-item">
+            <div class="boundary-tag" data-i18n="priv3Tag">密码框硬中止 · 60s 剪贴板</div>
+            <h3 data-i18n="priv3Title">敏感焦点立即退避，告别陈年剪贴板打扰</h3>
+            <p data-i18n="priv3Body">焦点处于密码框或 5 类密码管理器标记时立即硬中止，不碰选区也不碰剪贴板；后台仅看变更计数而不偷读正文，只接管运行期间最近 60 秒内新复制的纯文本。</p>
+          </article>
+
+          <article class="boundary-item">
+            <div class="boundary-tag" data-i18n="priv4Tag">最小权限 · 按需授权</div>
+            <h3 data-i18n="priv4Title">核心搜索开箱即用，通讯录与日历默认关闭</h3>
+            <p data-i18n="priv4Body">全盘检索、文件预览、常用短语、词典与汇率无需额外隐私弹窗；仅弹窗 Quick Switch、划词与分屏请求一次辅助功能权限；通讯录、日历与提醒事项默认全关且零主动 TCC 弹窗。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="./assets/readme/lumen-logo.png" alt="Lumen" width="24" height="24">
+        <span>Lumen · MIT License</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/Surfire/Lumen" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/Surfire/Lumen/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="footReleases">下载 Releases</a>
+        <a href="https://github.com/Surfire/Lumen/discussions" target="_blank" rel="noopener noreferrer" data-i18n="footDiscussions">社区讨论 Discussions</a>
+        <a href="https://github.com/Surfire/Lumen/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer" data-i18n="footContributing">贡献指南</a>
+        <a href="https://github.com/Surfire/Lumen/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" data-i18n="footChangelog">更新日志</a>
+        <a href="https://github.com/Surfire/Lumen/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>

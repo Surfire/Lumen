@@ -6,7 +6,7 @@ Lumen 支持 **Path B（无付费苹果开发者账号的社区分发）** 与 *
 
 ## 1. Path B：无开发者账号直接发版（当前默认）
 
-1. 更新 [`scripts/build-app.sh`](../scripts/build-app.sh) 中的 `CFBundleShortVersionString` 与 `CFBundleVersion`。
+1. 同步更新 [`scripts/build-app.sh`](../scripts/build-app.sh) 中的 `CFBundleShortVersionString` / `CFBundleVersion`，以及 [`Cargo.toml`](../Cargo.toml) 和 [`Cargo.lock`](../Cargo.lock) 中的 `version`。
 2. 推送版本标签（或手动在 Actions 运行 `Release` 工作流）：
    ```sh
    git tag v0.5.1
@@ -46,7 +46,7 @@ Path A 发布产物会额外包含 **`lumen-update.json.cms`**。用户侧已签
 
 ---
 
-## 3. 本机干跑与 Homebrew Cask 模板同步
+## 3. 本机干跑与 Homebrew Tap（`Surfire/homebrew-tap`）自动同步
 
 在本地 Apple Silicon Mac 上干跑校验打包产出：
 
@@ -56,4 +56,13 @@ LUMEN_ALLOW_UNSIGNED=1 scripts/package-release.sh /tmp/lumen-dist /tmp/lumen-not
 (cd /tmp/lumen-dist && shasum -a 256 -c SHA256SUMS.txt)
 ```
 
-发布后如需同步 [`packaging/homebrew/Casks/lumen.rb`](../packaging/homebrew/Casks/lumen.rb)，将 `version` 与 `sha256` 更新为 `lumen-update.json`（或 `SHA256SUMS.txt`）中 `Lumen-macos-arm64.zip` 对应的值即可。
+### Homebrew Tap 自动同步（`Surfire/homebrew-tap`）
+
+官方 Homebrew Cask 发布于 [`Surfire/homebrew-tap`](https://github.com/Surfire/homebrew-tap)（用户安装命令：`brew install --cask --no-quarantine surfire/tap/lumen`）。
+
+在 GitHub Repository Secrets 中配置可选密钥 `HOMEBREW_TAP_TOKEN`（仅需授予 `Surfire/homebrew-tap` 仓库 `Contents: Read and write` 权限的 Fine-grained PAT）：
+
+- **已配置 `HOMEBREW_TAP_TOKEN`**：`Release` 工作流在完成 GitHub Release 上传后，会自动拉取 `Surfire/homebrew-tap`，从 `dist/lumen-update.json` 与 `dist/SHA256SUMS.txt` 读取 `version` 和 `Lumen-macos-arm64.zip` 的 SHA-256 更新 `Casks/lumen.rb`，执行 `ruby -c` 语法校验并自动提交推送至 `main`（无变更时静默跳过）。
+- **未配置 `HOMEBREW_TAP_TOKEN`**：工作流仅输出 notice 日志并安全跳过，**不会**导致发版任务失败。
+
+发版时也请同步保持仓库内模板 [`packaging/homebrew/Casks/lumen.rb`](../packaging/homebrew/Casks/lumen.rb) 的 `version` 与 `sha256` 一致（可用 `ruby -c packaging/homebrew/Casks/lumen.rb` 校验）。

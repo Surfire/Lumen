@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: GitHub Discussions (Q&A & Ideas)
+    url: https://github.com/Surfire/Lumen/discussions
+    about: Ask setup questions, share shortcuts or snippets, and discuss feature ideas.
+  - name: Lumen Website & Quick Setup
+    url: https://surfire.github.io/Lumen/
+    about: Overview, install commands, memory guidance, and privacy boundaries.

@@ -1,0 +1,69 @@
+name: Bug Report
+description: Report a crash, incorrect search behavior, preview glitch, or packaging issue in Lumen
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For general questions, usage tips, or workflow ideas, please start a thread in [GitHub Discussions](https://github.com/Surfire/Lumen/discussions).
+
+        **Privacy reminder**: Never paste private file paths, personal document excerpts, API keys, or screenshots containing sensitive personal data.
+  - type: input
+    id: lumen_version
+    attributes:
+      label: Lumen Version & Build
+      description: Found in Lumen Settings → Status & About (or Info.plist).
+      placeholder: e.g. v0.7.1 (build 46)
+    validations:
+      required: true
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS Version
+      description: Lumen requires macOS 14 Sonoma or newer.
+      placeholder: e.g. macOS 15.3.1
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Apple Silicon Chip & Memory
+      placeholder: e.g. MacBook Pro M2 Pro, 16 GB
+    validations:
+      required: true
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Installation Method
+      options:
+        - Homebrew Cask (surfire/tap/lumen)
+        - GitHub Release DMG / ZIP
+        - Built from source
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro_steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open ...
+        2. Summon Lumen and type ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized Logs or Diagnostics (Optional)
+      description: Paste sanitized `lumen status` / `lumen diagnose` output or relevant Console crash excerpts (redact usernames/private paths).
+      render: text
+    validations:
+      required: false

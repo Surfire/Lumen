@@ -333,6 +333,15 @@ pub fn truncate_selection_text(text: &str) -> &str {
     truncate_utf8_boundary(text, MAX_SELECTION_TEXT_BYTES)
 }
 
+/// Permits `ValuePattern::SetValue` ONLY when a non-empty `TextPattern` selection covers 100%
+/// of the control's current value, preventing partial multi-word selections from being overwritten.
+pub(crate) fn value_pattern_covers_entire_field(
+    selected: Option<&str>,
+    current_value: Option<&str>,
+) -> bool {
+    matches!((selected, current_value), (Some(sel), Some(val)) if !sel.is_empty() && sel == val)
+}
+
 #[cfg(windows)]
 mod win32 {
     use super::*;
@@ -356,17 +365,18 @@ mod win32 {
         UIA_TextPatternId, UIA_ValuePatternId,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-        VIRTUAL_KEY, VK_CONTROL, VK_V,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+        VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
     };
     use windows::Win32::UI::Shell::{
         IShellBrowser, IShellItemArray, IShellWindows, IWebBrowserApp, SID_STopLevelBrowser,
         SIGDN_FILESYSPATH, SVGIO_SELECTION, ShellWindows,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GUITHREADINFO, GetClassNameW, GetGUIThreadInfo, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindow, OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-        SetForegroundWindow, WM_GETOBJECT,
+        GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, OBJID_CLIENT,
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, WM_GETOBJECT,
     };
     use windows_core::{BSTR, Interface, PWSTR};
 
@@ -607,7 +617,7 @@ mod win32 {
             let Some((hwnd, pid)) = validate_target_window(target_hwnd) else {
                 return Ok(false);
             };
-            if !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+            if !wait_for_foreground_window(hwnd) {
                 return Ok(false);
             }
 
@@ -618,7 +628,7 @@ mod win32 {
                 && let Some(focused) = focused_element_for_target(&automation, hwnd, pid)
             {
                 let is_pw = unsafe { focused.CurrentIsPassword() }.is_ok_and(|b| b.as_bool());
-                if is_pw {
+                if is_pw || is_explicitly_read_only_element(&focused) {
                     return Ok(false);
                 }
 
@@ -628,7 +638,7 @@ mod win32 {
             }
 
             // Fallback: write replacement safely to clipboard, suppress tracker re-capture,
-            // and synthesize Ctrl+V so only the active selection is replaced.
+            // release any held modifier keys, and synthesize Ctrl+V so only the active selection is replaced.
             let seq = write_clipboard_text_with_seq(replacement)?;
             if let Some(tracker_lock) = &self.clipboard_tracker
                 && let Ok(mut tracker) = tracker_lock.lock()
@@ -636,6 +646,7 @@ mod win32 {
                 tracker.mark_self_write(seq);
             }
 
+            release_held_modifiers();
             let inputs = [
                 keyboard_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
                 keyboard_input(VK_V, KEYBD_EVENT_FLAGS(0)),
@@ -645,6 +656,69 @@ mod win32 {
             let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
             Ok(sent == inputs.len() as u32)
         }
+    }
+
+    fn wait_for_foreground_window(hwnd: HWND) -> bool {
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let target_root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        let expected_root = if target_root.0.is_null() {
+            hwnd
+        } else {
+            target_root
+        };
+        for _ in 0..12 {
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.0.is_null() {
+                let fg_root = unsafe { GetAncestor(fg, GA_ROOT) };
+                let actual_root = if fg_root.0.is_null() { fg } else { fg_root };
+                if fg == hwnd || actual_root == expected_root {
+                    return true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn release_held_modifiers() {
+        let mut ups = Vec::new();
+        for vk in [
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_SHIFT,
+            VK_LMENU,
+            VK_RMENU,
+            VK_MENU,
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_CONTROL,
+            VK_LWIN,
+            VK_RWIN,
+        ] {
+            if unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0 {
+                ups.push(keyboard_input(vk, KEYEVENTF_KEYUP));
+            }
+        }
+        if !ups.is_empty() {
+            unsafe {
+                let _ = SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+    }
+
+    fn is_explicitly_read_only_element(focused: &IUIAutomationElement) -> bool {
+        if unsafe { focused.CurrentIsEnabled() }.is_ok_and(|b| !b.as_bool()) {
+            return true;
+        }
+        if let Ok(vp) =
+            unsafe { focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            && unsafe { vp.CurrentIsReadOnly() }.is_ok_and(|b| b.as_bool())
+        {
+            return true;
+        }
+        false
     }
 
     fn try_value_pattern_replace(focused: &IUIAutomationElement, replacement: &str) -> bool {
@@ -663,15 +737,14 @@ mod win32 {
             return false;
         }
 
-        // Only replace via `ValuePattern::SetValue` when no partial TextPattern sub-selection
-        // exists, so multi-line/partial selections aren't overwritten whole.
-        if let Some(selected) = (LiveUiaElement { elem: focused }).read_selected_text()
-            && let Ok(current_bstr) = (unsafe { vp.CurrentValue() })
-        {
-            let current_val = String::from_utf16_lossy(&current_bstr);
-            if selected != current_val {
-                return false;
-            }
+        // Only replace via `ValuePattern::SetValue` when we can prove `TextPattern` selection
+        // covers 100% of `CurrentValue()`, so multi-word input boxes aren't overwritten whole.
+        let selected = (LiveUiaElement { elem: focused }).read_selected_text();
+        let current_val = unsafe { vp.CurrentValue() }
+            .ok()
+            .map(|bstr| String::from_utf16_lossy(&bstr));
+        if !value_pattern_covers_entire_field(selected.as_deref(), current_val.as_deref()) {
+            return false;
         }
 
         let bstr = BSTR::from(replacement);
@@ -1172,5 +1245,23 @@ mod tests {
             "ancestor walk MUST abort immediately when focused element is a password field"
         );
         assert!(!leaf_password.pattern_accessed.get());
+    }
+
+    #[test]
+    fn value_pattern_replace_guard_rejects_partial_or_unproven_selections() {
+        assert!(!value_pattern_covers_entire_field(
+            None,
+            Some("hello world")
+        ));
+        assert!(!value_pattern_covers_entire_field(
+            Some("world"),
+            Some("hello world")
+        ));
+        assert!(!value_pattern_covers_entire_field(Some(""), Some("")));
+        assert!(!value_pattern_covers_entire_field(Some("hello"), None));
+        assert!(value_pattern_covers_entire_field(
+            Some("hello world"),
+            Some("hello world")
+        ));
     }
 }

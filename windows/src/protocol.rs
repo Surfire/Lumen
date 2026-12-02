@@ -51,9 +51,11 @@ pub enum UiToHost {
     },
     PopFolderScope,
     ToggleInlinePreview,
+    CloseInlinePreview,
     OpenFloatingPreview,
     CloseFloatingPreview,
     ClosePanel,
+    DismissCard,
     QuickSwitchSelect {
         path: String,
         is_dir: bool,
@@ -215,6 +217,9 @@ pub enum UiToHost {
     CancelGemmaDownload,
     TriggerGemmaIndex,
     OpenGemmaDir,
+    SetAutoCheckUpdates {
+        enabled: bool,
+    },
     CheckForUpdates,
     DownloadVerifiedUpdate,
     OpenReleasesPage,
@@ -249,6 +254,9 @@ pub enum HostToUi {
     },
     InlinePreviewUpdate {
         state: PreviewUiState,
+    },
+    SelectionUpdate {
+        selected_index: usize,
     },
     ContextMenuUpdate {
         open: bool,
@@ -798,9 +806,11 @@ mod tests {
             },
             UiToHost::PopFolderScope,
             UiToHost::ToggleInlinePreview,
+            UiToHost::CloseInlinePreview,
             UiToHost::OpenFloatingPreview,
             UiToHost::CloseFloatingPreview,
             UiToHost::ClosePanel,
+            UiToHost::DismissCard,
             UiToHost::QuickSwitchSelect {
                 path: r"C:\Users\alice\Downloads".to_string(),
                 is_dir: true,
@@ -941,6 +951,7 @@ mod tests {
             UiToHost::CancelGemmaDownload,
             UiToHost::TriggerGemmaIndex,
             UiToHost::OpenGemmaDir,
+            UiToHost::SetAutoCheckUpdates { enabled: false },
             UiToHost::CheckForUpdates,
             UiToHost::DownloadVerifiedUpdate,
             UiToHost::OpenReleasesPage,
@@ -1265,6 +1276,7 @@ mod tests {
 
         let mut messages = vec![
             state_update,
+            HostToUi::SelectionUpdate { selected_index: 3 },
             HostToUi::ContextMenuUpdate {
                 open: true,
                 items: vec![ContextActionItem {

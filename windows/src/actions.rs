@@ -33,6 +33,37 @@ pub enum ActionOutcome {
         target_lang: Option<String>,
     },
     OpenUrl(String),
+    EmptyRecycleBin,
+}
+
+/// Outcome of calling the Windows Recycle Bin shell API off the UI thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecycleBinOutcome {
+    Emptied,
+    AlreadyEmpty,
+    Cancelled,
+}
+
+/// Classifies Win32 `SHEmptyRecycleBinW` HRESULT codes, treating `E_UNEXPECTED` (`0x8000FFFF`)
+/// as an already-empty Recycle Bin rather than an error.
+pub(crate) fn classify_empty_recycle_bin_hresult(
+    hr: i32,
+) -> std::result::Result<RecycleBinOutcome, i32> {
+    const HRESULT_S_OK: i32 = 0;
+    const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+    const HRESULT_E_UNEXPECTED: i32 = 0x8000_FFFF_u32 as i32;
+
+    match hr {
+        HRESULT_S_OK => Ok(RecycleBinOutcome::Emptied),
+        HRESULT_ERROR_CANCELLED => Ok(RecycleBinOutcome::Cancelled),
+        HRESULT_E_UNEXPECTED => Ok(RecycleBinOutcome::AlreadyEmpty),
+        other => Err(other),
+    }
+}
+
+/// Empties the Windows Recycle Bin; MUST be called off the UI thread (not inside `HostCore` borrow).
+pub fn empty_recycle_bin() -> Result<RecycleBinOutcome> {
+    windows_impl::empty_recycle_bin()
 }
 
 fn is_folder_row(row: &ResultRow) -> bool {
@@ -500,12 +531,7 @@ pub fn execute_action(action_id: &str, path: &str) -> Result<ActionOutcome> {
             Ok(ActionOutcome::DismissPanel)
         }
         "system:empty_trash" | "system:empty-trash" | "empty_trash" => {
-            let emptied = windows_impl::empty_recycle_bin()?;
-            if emptied {
-                Ok(ActionOutcome::DismissPanel)
-            } else {
-                Ok(ActionOutcome::NoOp)
-            }
+            Ok(ActionOutcome::EmptyRecycleBin)
         }
         "system:mute" | "mute" => {
             windows_impl::set_system_mute(true)?;
@@ -633,7 +659,7 @@ mod windows_impl {
         bail!("System sleep is only supported on Windows")
     }
 
-    pub fn empty_recycle_bin() -> Result<bool> {
+    pub fn empty_recycle_bin() -> Result<super::RecycleBinOutcome> {
         bail!("Empty Recycle Bin is only supported on Windows")
     }
 
@@ -663,9 +689,7 @@ mod windows_impl {
         SHEmptyRecycleBinW, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW,
     };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows_core::{BOOL, HRESULT, IUnknown, PCWSTR};
-
-    const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+    use windows_core::{BOOL, IUnknown, PCWSTR};
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -804,12 +828,15 @@ mod windows_impl {
         Ok(())
     }
 
-    pub fn empty_recycle_bin() -> Result<bool> {
+    pub fn empty_recycle_bin() -> Result<super::RecycleBinOutcome> {
+        let _co = CoInitGuard::apartment();
         let res = unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), 0) };
         match res {
-            Ok(()) => Ok(true),
-            Err(err) if err.code() == HRESULT(HRESULT_ERROR_CANCELLED) => Ok(false),
-            Err(err) => Err(err).context("SHEmptyRecycleBinW failed"),
+            Ok(()) => Ok(super::RecycleBinOutcome::Emptied),
+            Err(err) => match super::classify_empty_recycle_bin_hresult(err.code().0) {
+                Ok(outcome) => Ok(outcome),
+                Err(_) => Err(err).context("SHEmptyRecycleBinW failed"),
+            },
         }
     }
 
@@ -1274,5 +1301,37 @@ mod tests {
             let zh = build_context_actions_localized(&sample, DefaultFileAction::Open, true);
             assert_eq!(zh[0].label, expected_first, "kind={kind:?}");
         }
+    }
+
+    #[test]
+    fn empty_trash_returns_off_borrow_effect_and_treats_e_unexpected_as_already_empty() {
+        let trash_row = row(
+            ResultKind::SystemAction,
+            "system:empty_trash",
+            "Empty Recycle Bin",
+            Some("system:empty_trash"),
+            Some("System"),
+        );
+        assert_eq!(
+            activate_result(&trash_row, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::EmptyRecycleBin
+        );
+        assert_eq!(
+            execute_action("system:empty_trash", "system:empty_trash").unwrap(),
+            ActionOutcome::EmptyRecycleBin
+        );
+        assert_eq!(
+            classify_empty_recycle_bin_hresult(0),
+            Ok(RecycleBinOutcome::Emptied)
+        );
+        assert_eq!(
+            classify_empty_recycle_bin_hresult(0x8000_FFFF_u32 as i32),
+            Ok(RecycleBinOutcome::AlreadyEmpty)
+        );
+        assert_eq!(
+            classify_empty_recycle_bin_hresult(0x8007_04C7_u32 as i32),
+            Ok(RecycleBinOutcome::Cancelled)
+        );
+        assert!(classify_empty_recycle_bin_hresult(0x8007_0005_u32 as i32).is_err());
     }
 }

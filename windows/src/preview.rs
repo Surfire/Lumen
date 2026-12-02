@@ -33,6 +33,7 @@ const MAX_DOCX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DOCX_TOTAL_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HIGHLIGHT_MARKS: usize = 200;
 const MAX_REGISTRY_ENTRIES: usize = 256;
+const MAX_REGISTRY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Win32 `FILE_ATTRIBUTE_REPARSE_POINT`.
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -98,6 +99,7 @@ pub enum HydrationEvent {
 pub struct PreviewResourceRegistry {
     entries: HashMap<String, (String, Vec<u8>)>,
     order: VecDeque<String>,
+    total_bytes: usize,
 }
 
 impl PreviewResourceRegistry {
@@ -105,16 +107,39 @@ impl PreviewResourceRegistry {
         Self::default()
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
     pub fn insert(&mut self, token: String, mime_type: String, bytes: Vec<u8>) {
-        if !self.entries.contains_key(&token) {
-            while self.entries.len() >= MAX_REGISTRY_ENTRIES {
-                let Some(oldest) = self.order.pop_front() else {
-                    break;
-                };
-                self.entries.remove(&oldest);
+        if let Some((_, old_bytes)) = self.entries.remove(&token) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes.len());
+            if let Some(pos) = self.order.iter().position(|existing| existing == &token) {
+                self.order.remove(pos);
             }
-            self.order.push_back(token.clone());
         }
+        let incoming_len = bytes.len();
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_REGISTRY_ENTRIES
+                || self.total_bytes.saturating_add(incoming_len) > MAX_REGISTRY_BYTES)
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, evicted)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(incoming_len);
+        self.order.push_back(token.clone());
         self.entries.insert(token, (mime_type, bytes));
     }
 
@@ -127,6 +152,7 @@ impl PreviewResourceRegistry {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.total_bytes = 0;
     }
 }
 
@@ -770,12 +796,138 @@ pub fn render_preview_with_synthetic_attrs(
     }
 }
 
+/// Returns `Some(reason)` when `path` has a file extension or type that Lumen preview does not
+/// support (e.g. `.mp4`, `.zip`, `.iso`), checked passively without opening or hydrating the file.
+pub fn unsupported_preview_reason(path: &Path) -> Option<String> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ext.is_empty() {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if is_supported_extensionless_text_name(&name) {
+            return None;
+        }
+        return Some("Preview is not supported for this file type".to_string());
+    }
+    if is_supported_preview_extension(&ext) {
+        return None;
+    }
+    Some(format!("Preview is not supported for .{ext} files"))
+}
+
+fn is_supported_extensionless_text_name(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "readme"
+            | "license"
+            | "licence"
+            | "changelog"
+            | "authors"
+            | "contributors"
+            | "notice"
+            | "makefile"
+            | "dockerfile"
+            | "procfile"
+            | "rakefile"
+            | "gemfile"
+            | "vagrantfile"
+            | "justfile"
+            | ".gitignore"
+            | ".gitattributes"
+            | ".gitmodules"
+            | ".editorconfig"
+            | ".dockerignore"
+            | ".env"
+    )
+}
+
+fn is_supported_preview_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "md" | "markdown"
+            | "mdx"
+            | "html"
+            | "htm"
+            | "docx"
+            | "xlsx"
+            | "csv"
+            | "tsv"
+            | "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "txt"
+            | "text"
+            | "rst"
+            | "tex"
+            | "bib"
+            | "org"
+            | "adoc"
+            | "asciidoc"
+            | "srt"
+            | "vtt"
+            | "svg"
+            | "env"
+            | "gitignore"
+            | "gitattributes"
+            | "dockerignore"
+            | "editorconfig"
+            | "lock"
+            | "jsonl"
+            | "ndjson"
+            | "properties"
+            | "kdl"
+            | "ron"
+            | "nix"
+            | "tf"
+            | "tfvars"
+            | "hcl"
+            | "scala"
+            | "clj"
+            | "cljs"
+            | "groovy"
+            | "pl"
+            | "pm"
+            | "jl"
+            | "nim"
+            | "asm"
+            | "s"
+            | "diff"
+            | "patch"
+    ) || is_code_extension(ext)
+}
+
 /// Renders a non-hydrating preview package for `path`.
 pub fn render_preview(
     path: &Path,
     query: Option<&str>,
     registry: &mut PreviewResourceRegistry,
     sheet_index: usize,
+) -> PreviewOutcome {
+    render_preview_with_engine(path, query, registry, sheet_index, None)
+}
+
+/// Renders a non-hydrating preview package for `path`, reusing `engine` for indexed PDF excerpts
+/// when available so preview never spawns a `lumen-names` background thread.
+pub fn render_preview_with_engine(
+    path: &Path,
+    query: Option<&str>,
+    registry: &mut PreviewResourceRegistry,
+    sheet_index: usize,
+    engine: Option<&crate::engine::EngineHandle>,
 ) -> PreviewOutcome {
     let path_str = path.display().to_string();
     let title = file_display_name(path);
@@ -787,7 +939,7 @@ pub fn render_preview(
 
     let format = PreviewFormat::from_extension(&ext);
     match format {
-        PreviewFormat::Pdf => render_pdf_preview(path, &title, &path_str, query, registry),
+        PreviewFormat::Pdf => render_pdf_preview(path, &title, &path_str, query, registry, engine),
         PreviewFormat::Image => render_image_preview(path, &title, &path_str, &ext, registry),
         PreviewFormat::Docx => render_docx_preview(path, &title, &path_str, query, registry),
         PreviewFormat::Xlsx => {
@@ -1706,6 +1858,7 @@ fn render_pdf_preview(
     path_str: &str,
     query: Option<&str>,
     registry: &mut PreviewResourceRegistry,
+    engine: Option<&crate::engine::EngineHandle>,
 ) -> PreviewOutcome {
     let (header, total_len) = match verify_resident_header_only(path, 32) {
         ResidentRead::Header { bytes, total_len } => (bytes, total_len),
@@ -1729,7 +1882,10 @@ fn render_pdf_preview(
     };
 
     let pdf_version = parse_pdf_version(&header);
-    let excerpt = lookup_pdf_excerpt(path_str, query);
+    let excerpt = match engine {
+        Some(eng) => eng.excerpt(path_str, query, None, 1800),
+        None => lookup_pdf_excerpt(path_str, query),
+    };
     let needles = extract_query_needles(query);
     let mut active_set = false;
     let mut match_count = 0usize;
@@ -1788,7 +1944,7 @@ fn lookup_pdf_excerpt(path_str: &str, query: Option<&str>) -> Option<String> {
     if !db_path.is_file() {
         return None;
     }
-    let session = lumen::SearchSession::open(&db_path).ok()?;
+    let session = lumen::SearchSession::open_with_names(&db_path, false).ok()?;
     session.excerpt(path_str, query, None, 1800).ok().flatten()
 }
 
@@ -5887,6 +6043,70 @@ mod tests {
             std::os::unix::fs::symlink(&resident, &symlink_path).unwrap();
             let sym_res = hydrate_cloud_placeholder(&symlink_path, &AtomicBool::new(false), |_| {});
             assert!(matches!(sym_res, HydrationEvent::Failed(_)));
+        }
+    }
+
+    #[test]
+    fn registry_evicts_oldest_when_exceeding_64mib_cap() {
+        let mut reg = PreviewResourceRegistry::new();
+        let chunk = vec![0xAB_u8; 20 * 1024 * 1024]; // 20 MiB each
+        reg.insert(
+            "t1".into(),
+            "application/octet-stream".into(),
+            chunk.clone(),
+        );
+        reg.insert(
+            "t2".into(),
+            "application/octet-stream".into(),
+            chunk.clone(),
+        );
+        reg.insert(
+            "t3".into(),
+            "application/octet-stream".into(),
+            chunk.clone(),
+        );
+        assert_eq!(reg.len(), 3);
+        assert_eq!(reg.total_bytes(), 60 * 1024 * 1024);
+
+        // Inserting a 4th 20 MiB entry pushes total to 80 MiB > 64 MiB -> evicts t1.
+        reg.insert("t4".into(), "application/octet-stream".into(), chunk);
+        assert!(reg.total_bytes() <= MAX_REGISTRY_BYTES);
+        assert!(reg.get("t1").is_none());
+        assert!(reg.get("t2").is_some());
+        assert!(reg.get("t3").is_some());
+        assert!(reg.get("t4").is_some());
+    }
+
+    #[test]
+    fn unsupported_preview_reason_rejects_binary_media_and_archives_without_io() {
+        for name in [
+            "movie.mp4",
+            "archive.zip",
+            "ubuntu.iso",
+            "setup.exe",
+            "deck.pptx",
+        ] {
+            assert!(
+                unsupported_preview_reason(Path::new(name)).is_some(),
+                "{name} should be rejected as unsupported"
+            );
+        }
+        for name in [
+            "notes.md",
+            "report.pdf",
+            "spec.docx",
+            "budget.xlsx",
+            "data.csv",
+            "main.rs",
+            "photo.png",
+            "plain.txt",
+            "README",
+            ".gitignore",
+        ] {
+            assert!(
+                unsupported_preview_reason(Path::new(name)).is_none(),
+                "{name} should be previewable"
+            );
         }
     }
 }

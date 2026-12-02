@@ -20,8 +20,8 @@ use crate::mft::{
 };
 use crate::preview::{
     HydrationEvent, PreviewOutcome, PreviewResourceRegistry, hydrate_with_driver,
-    is_allowed_webview_url, preview_xlsx_via_ffi, render_preview,
-    render_preview_with_synthetic_attrs,
+    is_allowed_webview_url, preview_xlsx_via_ffi, render_preview, render_preview_with_engine,
+    render_preview_with_synthetic_attrs, unsupported_preview_reason,
 };
 use crate::protocol::{
     ContextActionItem, FileDiagnosisView, FileDialogBanner, HostToUi, HotKeyStatusView,
@@ -34,14 +34,17 @@ use crate::quick_switch::{
     DialogAdapter, DialogContext, DialogKind, SwitchOutcome, open_explorer_folders,
 };
 use crate::scripts::{ScriptCatalog, ScriptEntry};
-use crate::search::{QueryState, SearchServices, evaluate_search, evaluate_search_with_services};
+use crate::search::{
+    QueryState, SearchServices, evaluate_search, evaluate_search_with_services,
+    resolve_translation_target_lang,
+};
 use crate::security::SecretStore;
 use crate::selection::{
     CapturedContext, SelectionAdapter, SelectionProbe, capture_context_with_fallback,
 };
-use crate::settings::{WinSettings, get_launch_at_login, set_launch_at_login};
+use crate::settings::{WinSettings, get_launch_at_login};
 use crate::snippets::{SnippetLibrary, expand_template_now};
-use crate::translation::{parse_ai_query, stream_prompt, validate_endpoint};
+use crate::translation::{stream_prompt, validate_endpoint};
 use crate::updater::{
     UpdateCheckOutcome, WindowsReleaseManifest, is_newer_version, parse_release_manifest,
     verify_file_sha256,
@@ -76,18 +79,27 @@ pub fn run(smoke: bool) -> Result<()> {
 
 /// Runs the launcher host or `--smoke` self-check with optional CLI parameters.
 pub fn run_with_options(smoke: bool, onedrive_sample: Option<PathBuf>) -> Result<()> {
+    run_with_launch_options(smoke, onedrive_sample, false)
+}
+
+/// Runs the launcher host or `--smoke` self-check with optional CLI parameters and `--background`/`--hidden`.
+pub fn run_with_launch_options(
+    smoke: bool,
+    onedrive_sample: Option<PathBuf>,
+    start_hidden: bool,
+) -> Result<()> {
     if smoke {
         return run_smoke(onedrive_sample.as_deref());
     }
 
     #[cfg(windows)]
     {
-        windows_host::run_desktop_shell()
+        windows_host::run_desktop_shell(start_hidden)
     }
 
     #[cfg(not(windows))]
     {
-        let _ = onedrive_sample;
+        let _ = (onedrive_sample, start_hidden);
         anyhow::bail!("lumen-win desktop shell is only supported on Windows")
     }
 }
@@ -128,11 +140,13 @@ pub struct PreviewHydrationMsg {
 pub enum HostEffect {
     SendToUi(HostToUi),
     SendToSettings(HostToUi),
+    PushSelectionUpdate(usize),
     ResizePanel,
     HidePanel,
     ShowFloatingPreview(PreviewPayload),
     HideFloatingPreview,
     RebindHotKey(HotKeyConfig),
+    EmptyRecycleBin,
     OpenSettingsWindow(Option<String>),
     UpdateTheme(bool),
     UpdateLocale(bool),
@@ -299,6 +313,7 @@ pub struct HostCore {
     update_status: UpdateStatusView,
     update_manifest: Option<WindowsReleaseManifest>,
     update_cancel: Arc<AtomicBool>,
+    settings_window_visible: bool,
 }
 
 impl HostCore {
@@ -420,6 +435,7 @@ impl HostCore {
             },
             update_manifest: None,
             update_cancel: Arc::new(AtomicBool::new(false)),
+            settings_window_visible: true,
         };
         core.refresh_results();
         core
@@ -451,6 +467,25 @@ impl HostCore {
 
     pub fn set_hotkey_status(&mut self, status: HotKeyStatus) {
         self.hotkey_status = status;
+    }
+
+    pub fn set_settings_window_visible(&mut self, visible: bool) {
+        self.settings_window_visible = visible;
+    }
+
+    pub fn handle_hotkey_rebind_failed(
+        &mut self,
+        previous: HotKeyConfig,
+        status: HotKeyStatus,
+        conflict_toast: String,
+    ) -> Vec<HostEffect> {
+        self.settings.hotkey = previous;
+        self.hotkey_status = status;
+        let mut effects = self.persist_settings();
+        effects.push(toast_error(conflict_toast));
+        effects.push(self.state_update_effect());
+        self.push_settings_snapshot_into(&mut effects);
+        effects
     }
 
     pub fn effective_dark_mode(&self) -> bool {
@@ -680,7 +715,7 @@ impl HostCore {
             default_file_action: self.settings.default_file_action,
             dark_mode: self.effective_dark_mode(),
             locale: self.locale.clone(),
-            index_status: self.engine.status(),
+            index_status: self.engine.cached_status(),
             captured_context: self.captured_context.as_ref().map(|c| c.to_view(is_zh)),
             pinned_snippets: self.snippets.pinned_views(),
             theme_mode: self.settings.theme_mode.clone(),
@@ -813,6 +848,12 @@ impl HostCore {
         )))
     }
 
+    fn push_settings_snapshot_into(&self, effects: &mut Vec<HostEffect>) {
+        if self.settings_window_visible {
+            effects.push(self.settings_snapshot_effect());
+        }
+    }
+
     fn file_dialog_banner(&self) -> Option<FileDialogBanner> {
         self.active_dialog.as_ref().map(|dialog| FileDialogBanner {
             app_name: dialog.app_name.clone(),
@@ -844,6 +885,7 @@ impl HostCore {
             UiToHost::PushFolderScope { path, name } => self.handle_push_folder_scope(path, name),
             UiToHost::PopFolderScope => self.handle_pop_folder_scope(),
             UiToHost::ToggleInlinePreview => self.handle_toggle_inline_preview(),
+            UiToHost::CloseInlinePreview => self.handle_close_inline_preview(),
             UiToHost::OpenFloatingPreview => self.handle_open_floating_preview(),
             UiToHost::CloseFloatingPreview => {
                 self.floating_preview_open = false;
@@ -852,6 +894,23 @@ impl HostCore {
             UiToHost::ClosePanel => {
                 self.dismiss_transient_state();
                 vec![HostEffect::HideFloatingPreview, HostEffect::HidePanel]
+            }
+            UiToHost::DismissCard => {
+                let was_ai = self.ai_card_open;
+                self.cancel_ai_prompt();
+                self.ai_card_open = false;
+                self.script_card_open = false;
+                let mut effects = Vec::new();
+                if was_ai {
+                    effects.push(HostEffect::SendToUi(HostToUi::AiStreamUpdate(
+                        TranslationStateView {
+                            status: "idle".to_string(),
+                            ..TranslationStateView::default()
+                        },
+                    )));
+                }
+                effects.push(HostEffect::ResizePanel);
+                effects
             }
             UiToHost::QuickSwitchSelect { path, is_dir } => {
                 if let Some(dialog) = self.active_dialog.clone() {
@@ -982,19 +1041,24 @@ impl HostCore {
                 effects.push(toast_info("Updated display language"));
                 effects
             }
-            UiToHost::SetLaunchAtLogin { enabled } => match set_launch_at_login(enabled) {
-                Ok(()) => vec![
-                    self.settings_snapshot_effect(),
-                    toast_info(if enabled {
+            UiToHost::SetLaunchAtLogin { enabled } => match set_launch_at_login_background(enabled)
+            {
+                Ok(()) => {
+                    let mut effects = vec![toast_info(if enabled {
                         "Enabled launch at sign-in"
                     } else {
                         "Disabled launch at sign-in"
-                    }),
-                ],
-                Err(err) => vec![
-                    self.settings_snapshot_effect(),
-                    toast_error(format!("Failed to update launch at sign-in: {err}")),
-                ],
+                    })];
+                    self.push_settings_snapshot_into(&mut effects);
+                    effects
+                }
+                Err(err) => {
+                    let mut effects = vec![toast_error(format!(
+                        "Failed to update launch at sign-in: {err}"
+                    ))];
+                    self.push_settings_snapshot_into(&mut effects);
+                    effects
+                }
             },
             UiToHost::SetClipboardConfig { enabled, limit } => {
                 self.settings.set_clipboard_config(enabled, limit);
@@ -1173,7 +1237,13 @@ impl HostCore {
             UiToHost::CancelAiPrompt => {
                 self.cancel_ai_prompt();
                 self.ai_card_open = false;
-                vec![HostEffect::ResizePanel]
+                vec![
+                    HostEffect::SendToUi(HostToUi::AiStreamUpdate(TranslationStateView {
+                        status: "cancelled".to_string(),
+                        ..TranslationStateView::default()
+                    })),
+                    HostEffect::ResizePanel,
+                ]
             }
             UiToHost::ApplyAiResult { action, text } => self.handle_apply_ai_result(&action, text),
             UiToHost::SetScriptsConfig { enabled, folder } => {
@@ -1264,6 +1334,12 @@ impl HostCore {
                 ]
             }
             UiToHost::OpenGemmaDir => vec![HostEffect::OpenGemmaDir(default_gemma_home())],
+            UiToHost::SetAutoCheckUpdates { enabled } => {
+                self.settings.auto_check_updates = enabled;
+                let mut effects = self.persist_settings();
+                self.push_settings_snapshot_into(&mut effects);
+                effects
+            }
             UiToHost::CheckForUpdates => {
                 if self.update_status.state == "checking"
                     || self.update_status.state == "downloading"
@@ -1379,8 +1455,16 @@ impl HostCore {
         let mut effects = Vec::new();
         if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
             effects.extend(self.refresh_inline_preview_for_selection());
+        } else if self.floating_preview_open {
+            if let Some(path) = self.selected_preview_path() {
+                self.preview_sheet_index = 0;
+                effects.extend(self.open_floating_preview_for_path(path, false));
+            } else {
+                self.floating_preview_open = false;
+                effects.push(HostEffect::HideFloatingPreview);
+            }
         }
-        effects.push(self.state_update_effect());
+        effects.push(HostEffect::PushSelectionUpdate(self.selected_index));
         effects
     }
 
@@ -1510,32 +1594,31 @@ impl HostCore {
         vec![self.state_update_effect(), HostEffect::ResizePanel]
     }
 
+    fn handle_close_inline_preview(&mut self) -> Vec<HostEffect> {
+        self.cancel_preview_hydration();
+        self.overlay = OverlayState::None;
+        self.preview_state = PreviewUiState::Hidden;
+        vec![
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: PreviewUiState::Hidden,
+            }),
+            self.state_update_effect(),
+            HostEffect::ResizePanel,
+        ]
+    }
+
     fn handle_toggle_inline_preview(&mut self) -> Vec<HostEffect> {
-        if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
-            if let PreviewUiState::Placeholder { path, .. } = &self.preview_state {
-                let target_path = path.clone();
-                let mut effects = self.open_inline_preview_for_path(target_path, true);
-                effects.push(self.state_update_effect());
-                effects.push(HostEffect::ResizePanel);
-                return effects;
-            }
-            self.cancel_preview_hydration();
-            self.overlay = OverlayState::None;
-            self.preview_state = PreviewUiState::Hidden;
-            return vec![
-                HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
-                    state: PreviewUiState::Hidden,
-                }),
-                self.state_update_effect(),
-                HostEffect::ResizePanel,
-            ];
+        if matches!(self.overlay, OverlayState::InlinePreview { .. })
+            || !matches!(self.preview_state, PreviewUiState::Hidden)
+        {
+            return self.handle_close_inline_preview();
         }
 
         let Some(path) = self.selected_preview_path() else {
             return Vec::new();
         };
         self.preview_sheet_index = 0;
-        let mut effects = self.open_inline_preview_for_path(path, true);
+        let mut effects = self.open_inline_preview_for_path(path, false);
         effects.push(self.state_update_effect());
         effects.push(HostEffect::ResizePanel);
         effects
@@ -1553,6 +1636,17 @@ impl HostCore {
         path: String,
         allow_cloud_download: bool,
     ) -> Vec<HostEffect> {
+        if let Some(reason) = unsupported_preview_reason(Path::new(&path)) {
+            let state = PreviewUiState::Unavailable {
+                path,
+                reason: reason.clone(),
+            };
+            self.preview_state = state.clone();
+            return vec![
+                HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                toast_error(reason),
+            ];
+        }
         let outcome = self.render_preview_outcome(Path::new(&path), self.preview_sheet_index);
         match outcome {
             PreviewOutcome::Ready(payload) => {
@@ -1813,6 +1907,14 @@ impl HostCore {
                     HostEffect::OpenUrl(url),
                 ]
             }
+            Ok(ActionOutcome::EmptyRecycleBin) => {
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::HideFloatingPreview,
+                    HostEffect::HidePanel,
+                    HostEffect::EmptyRecycleBin,
+                ]
+            }
             Err(err) => vec![toast_error(err.to_string())],
         }
     }
@@ -1840,6 +1942,17 @@ impl HostCore {
         path: String,
         allow_cloud_download: bool,
     ) -> Vec<HostEffect> {
+        if let Some(reason) = unsupported_preview_reason(Path::new(&path)) {
+            let state = PreviewUiState::Unavailable {
+                path: path.clone(),
+                reason,
+            };
+            self.overlay = OverlayState::InlinePreview { path };
+            self.preview_state = state.clone();
+            return vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state,
+            })];
+        }
         let outcome = self.render_preview_outcome(Path::new(&path), self.preview_sheet_index);
         match outcome {
             PreviewOutcome::Ready(payload) => {
@@ -1937,7 +2050,13 @@ impl HostCore {
     fn render_preview_outcome(&self, path: &Path, sheet_index: usize) -> PreviewOutcome {
         let query = (!self.query.trim().is_empty()).then_some(self.query.trim());
         match self.preview_registry.lock() {
-            Ok(mut registry) => render_preview(path, query, &mut registry, sheet_index),
+            Ok(mut registry) => render_preview_with_engine(
+                path,
+                query,
+                &mut registry,
+                sheet_index,
+                Some(&self.engine),
+            ),
             Err(_) => PreviewOutcome::Unavailable {
                 path: path.display().to_string(),
                 reason: "Preview registry unavailable".to_string(),
@@ -2328,7 +2447,11 @@ impl HostCore {
             .map(str::to_string)
             .unwrap_or_else(|| {
                 if is_tr {
-                    parse_ai_query(&self.query, true, &self.settings.translation_target_lang).1
+                    resolve_translation_target_lang(
+                        &self.query,
+                        &resolved_text,
+                        &self.settings.translation_target_lang,
+                    )
                 } else {
                     self.settings.translation_target_lang.clone()
                 }
@@ -2468,7 +2591,9 @@ impl HostCore {
         }
         self.gemma_progress_pct = pct;
         self.gemma_status_msg = Some(message);
-        vec![self.settings_snapshot_effect()]
+        let mut effects = Vec::new();
+        self.push_settings_snapshot_into(&mut effects);
+        effects
     }
 
     /// Processes Gemma asset download completion/cancellation/error on the host state machine.
@@ -2480,30 +2605,28 @@ impl HostCore {
         self.gemma_downloading = false;
         self.gemma_progress_pct = None;
         self.refresh_gemma_cache();
+        let mut effects = Vec::new();
+        self.push_settings_snapshot_into(&mut effects);
         match result {
             Ok(()) => {
                 self.gemma_status_msg =
                     Some("EmbeddingGemma 2 weights verified and ready".to_string());
-                vec![
-                    self.settings_snapshot_effect(),
-                    toast_info("EmbeddingGemma 2 models downloaded and verified"),
-                ]
+                effects.push(toast_info(
+                    "EmbeddingGemma 2 models downloaded and verified",
+                ));
             }
             Err(_) if cancelled => {
                 self.gemma_status_msg = Some("Download cancelled".to_string());
-                vec![
-                    self.settings_snapshot_effect(),
-                    toast_info("Cancelled EmbeddingGemma 2 download"),
-                ]
+                effects.push(toast_info("Cancelled EmbeddingGemma 2 download"));
             }
             Err(err) => {
                 self.gemma_status_msg = Some(format!("Download failed: {err}"));
-                vec![
-                    self.settings_snapshot_effect(),
-                    toast_error(format!("EmbeddingGemma 2 download failed: {err}")),
-                ]
+                effects.push(toast_error(format!(
+                    "EmbeddingGemma 2 download failed: {err}"
+                )));
             }
         }
+        effects
     }
 
     /// Processes background Gemma semantic/image batch indexing completion.
@@ -2513,32 +2636,40 @@ impl HostCore {
     ) -> Vec<HostEffect> {
         self.gemma_indexing = false;
         self.refresh_gemma_cache();
+        let mut effects = Vec::new();
         match result {
             Ok((chunks, images)) => {
                 self.gemma_status_msg = Some(format!(
                     "Indexed {chunks} semantic chunks and {images} images"
                 ));
-                vec![
-                    self.settings_snapshot_effect(),
-                    toast_info(format!(
-                        "Gemma index complete ({chunks} chunks, {images} images)"
-                    )),
-                ]
+                self.push_settings_snapshot_into(&mut effects);
+                effects.push(toast_info(format!(
+                    "Gemma index complete ({chunks} chunks, {images} images)"
+                )));
             }
             Err(err) => {
                 self.gemma_status_msg = Some(err.clone());
-                vec![
-                    self.settings_snapshot_effect(),
-                    toast_error(format!("Gemma indexing failed: {err}")),
-                ]
+                self.push_settings_snapshot_into(&mut effects);
+                effects.push(toast_error(format!("Gemma indexing failed: {err}")));
             }
         }
+        effects
     }
 
     /// Processes background update feed check results.
     pub fn handle_update_check_completed(
         &mut self,
         outcome: UpdateCheckOutcome,
+    ) -> Vec<HostEffect> {
+        self.handle_update_check_completed_with_mode(outcome, false)
+    }
+
+    /// Processes background update feed check results; when `silent` is `true` (startup auto-check),
+    /// only new-version availability emits a toast while up-to-date and transient errors stay silent.
+    pub fn handle_update_check_completed_with_mode(
+        &mut self,
+        outcome: UpdateCheckOutcome,
+        silent: bool,
     ) -> Vec<HostEffect> {
         match outcome {
             UpdateCheckOutcome::Available(manifest) => {
@@ -2554,10 +2685,9 @@ impl HostCore {
                     sha256_verified: false,
                     error: None,
                 };
-                vec![
-                    self.settings_snapshot_effect(),
-                    toast_info(format!("Lumen v{ver} is available")),
-                ]
+                let mut effects = vec![toast_info(format!("Lumen v{ver} is available"))];
+                self.push_settings_snapshot_into(&mut effects);
+                effects
             }
             UpdateCheckOutcome::UpToDate { latest, .. } => {
                 self.update_manifest = None;
@@ -2566,21 +2696,25 @@ impl HostCore {
                     latest_version: Some(latest),
                     ..UpdateStatusView::default()
                 };
-                vec![
-                    self.settings_snapshot_effect(),
-                    toast_info("Lumen is up to date"),
-                ]
+                let mut effects = Vec::new();
+                self.push_settings_snapshot_into(&mut effects);
+                if !silent {
+                    effects.push(toast_info("Lumen is up to date"));
+                }
+                effects
             }
             UpdateCheckOutcome::Error(err) => {
+                if silent {
+                    return Vec::new();
+                }
                 self.update_status = UpdateStatusView {
                     state: "error".to_string(),
                     error: Some(err.clone()),
                     ..UpdateStatusView::default()
                 };
-                vec![
-                    self.settings_snapshot_effect(),
-                    toast_error(format!("Update check failed: {err}")),
-                ]
+                let mut effects = vec![toast_error(format!("Update check failed: {err}"))];
+                self.push_settings_snapshot_into(&mut effects);
+                effects
             }
         }
     }
@@ -2823,10 +2957,145 @@ pub fn compute_panel_window_rect(
     (x, y, phys_w, phys_h)
 }
 
+/// Computes `(x, y, width, height)` when dynamically resizing the launcher panel inside
+/// `work_area`, re-centering horizontally around the monitor center when width expands
+/// (e.g. 680 -> 860px preview) and clamping bottom/right edges strictly inside `rcWork`.
+pub fn compute_resized_window_rect(
+    work_area: (i32, i32, i32, i32),
+    current_top: Option<i32>,
+    logical_size: (i32, i32),
+    dpi: u32,
+) -> (i32, i32, i32, i32) {
+    let (left, top, right, bottom) = work_area;
+    let avail_w = (right - left).max(320);
+    let avail_h = (bottom - top).max(240);
+
+    let phys_w = scale_logical_px(logical_size.0, dpi).min(avail_w);
+    let phys_h = scale_logical_px(logical_size.1, dpi).min(avail_h);
+
+    let max_x = (right - phys_w).max(left);
+    let x = (left + (avail_w - phys_w) / 2).clamp(left, max_x);
+
+    let preferred_y = top + ((avail_h as f64) * 0.20) as i32;
+    let raw_y = current_top.unwrap_or(preferred_y);
+    let max_y = (bottom - phys_h).max(top);
+    let y = raw_y.clamp(top, max_y);
+
+    (x, y, phys_w, phys_h)
+}
+
+/// Formats the `HKCU\...\Run\Lumen` command line so Windows sign-in starts Lumen silently in tray.
+pub fn format_launch_at_login_command(exe: &Path) -> String {
+    format!("\"{}\" --background", exe.display())
+}
+
+/// Enables or disables launching Lumen silently (`--background`) at Windows sign-in (`HKCU\...\Run\Lumen`).
+fn set_launch_at_login_background(enabled: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+            RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+        };
+        use windows::core::{HRESULT, PCWSTR, w};
+
+        struct RegKeyGuard(HKEY);
+        impl Drop for RegKeyGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = RegCloseKey(self.0);
+                    }
+                }
+            }
+        }
+
+        const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+
+        if enabled {
+            let exe = std::env::current_exe().context("failed to resolve current executable")?;
+            let command = format_launch_at_login_command(&exe);
+            let bytes: Vec<u8> = command
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+
+            let mut hkey = HKEY::default();
+            let status = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    RUN_SUBKEY,
+                    None,
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut hkey,
+                    None,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                    status.0,
+                )))
+                .context("RegCreateKeyExW failed for HKCU Run key");
+            }
+            let _guard = RegKeyGuard(hkey);
+
+            let set_status =
+                unsafe { RegSetValueExW(hkey, w!("Lumen"), None, REG_SZ, Some(&bytes)) };
+            if set_status != ERROR_SUCCESS {
+                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                    set_status.0,
+                )))
+                .context("RegSetValueExW failed for Lumen launch-at-login value");
+            }
+        } else {
+            let mut hkey = HKEY::default();
+            let status = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    RUN_SUBKEY,
+                    None,
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                )
+            };
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            if status != ERROR_SUCCESS {
+                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                    status.0,
+                )))
+                .context("RegOpenKeyExW failed for HKCU Run key");
+            }
+            let _guard = RegKeyGuard(hkey);
+
+            let del_status = unsafe { RegDeleteValueW(hkey, w!("Lumen")) };
+            if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                    del_status.0,
+                )))
+                .context("RegDeleteValueW failed for Lumen launch-at-login value");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        anyhow::bail!("Launch at login is only supported on Windows")
+    }
+}
+
 #[cfg(windows)]
 mod windows_host {
     use super::*;
-    use crate::actions::open_validated_url;
+    use crate::actions::{RecycleBinOutcome, open_validated_url};
     use crate::clipboard::{
         is_current_clipboard_sensitive, last_internal_clipboard_seq, read_clipboard_text_if_safe,
         write_clipboard_text_with_seq,
@@ -2835,7 +3104,8 @@ mod windows_host {
     use crate::gemma_runtime::{
         GEMMA_MODEL_FILENAME, GEMMA_MODEL_SHA256, GEMMA_MODEL_SIZE, GEMMA_PROJECTOR_FILENAME,
         GEMMA_PROJECTOR_SHA256, GEMMA_PROJECTOR_SIZE, GemmaMirror, download_verified_file,
-        model_download_url, projector_download_url, verify_file_size_and_sha256,
+        install_verified_runtime_archive, model_download_url, projector_download_url,
+        runtime_archive_spec, verify_file_size_and_sha256,
     };
     use crate::hotkey::HotKeyRegistration;
     use crate::icons::load_embedded_app_icon;
@@ -2867,7 +3137,7 @@ mod windows_host {
     };
     use windows::Win32::Graphics::Gdi::{
         CreateSolidBrush, DeleteObject, GetMonitorInfoW, HBRUSH, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
-        MONITORINFO, MonitorFromPoint,
+        MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     };
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::DataExchange::{
@@ -2884,24 +3154,30 @@ mod windows_host {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-        VIRTUAL_KEY, VK_CONTROL, VK_V,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL,
+        VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+        VK_UP, VK_V,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         EVENT_SYSTEM_FOREGROUND, FindWindowW, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA,
         GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-        GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible,
-        LoadCursorW, MSG, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
-        SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
-        WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
-        WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-        WM_NCCREATE, WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
-        WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IDC_ARROW, IsChild,
+        IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
+        OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW,
+        SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+        WM_ENDSESSION, WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+        WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFOCUS,
+        WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
-    use windows::core::{PCWSTR, PWSTR, w};
+    use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+    const TRAY_NIN_SELECT: u32 = 0x0400;
 
     const HOTKEY_ID: i32 = 0x4C55;
     const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -2971,7 +3247,9 @@ mod windows_host {
         },
         GemmaSessionWarmed,
         UpdateCheckCompleted(UpdateCheckOutcome),
+        AutoUpdateCheckCompleted(UpdateCheckOutcome),
         UpdateDownloadCompleted(Result<PathBuf, String>),
+        EmptyRecycleBinFinished(Result<RecycleBinOutcome, String>),
     }
 
     struct SingleInstanceGuard(HANDLE);
@@ -3060,6 +3338,46 @@ mod windows_host {
             )
         } else {
             (0, 0, 1920, 1080)
+        }
+    }
+
+    fn window_monitor_work_area(hwnd: HWND) -> (i32, i32, i32, i32) {
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
+            (
+                info.rcWork.left,
+                info.rcWork.top,
+                info.rcWork.right,
+                info.rcWork.bottom,
+            )
+        } else {
+            cursor_monitor_work_area()
+        }
+    }
+
+    fn show_fatal_error_dialog(owner: Option<HWND>, is_zh: bool, err: &anyhow::Error) {
+        let title = if is_zh {
+            "Lumen 启动失败"
+        } else {
+            "Lumen Startup Error"
+        };
+        let body = if is_zh {
+            format!(
+                "无法初始化 Microsoft Edge WebView2 运行时，Lumen 无法启动。\n\n请安装 Evergreen WebView2 Runtime 后重试：\nhttps://developer.microsoft.com/microsoft-edge/webview2/\n\n详细信息：{err}"
+            )
+        } else {
+            format!(
+                "Lumen failed to initialize the Microsoft Edge WebView2 runtime.\n\nPlease install the Evergreen WebView2 Runtime and try again:\nhttps://developer.microsoft.com/microsoft-edge/webview2/\n\nDetails: {err}"
+            )
+        };
+        let title_h = HSTRING::from(title);
+        let body_h = HSTRING::from(body);
+        unsafe {
+            let _ = MessageBoxW(owner, &body_h, &title_h, MB_OK | MB_ICONERROR);
         }
     }
 
@@ -3169,8 +3487,8 @@ mod windows_host {
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
-    fn send_ctrl_v() {
-        let keyboard_input = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+    fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+        INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
@@ -3181,7 +3499,61 @@ mod windows_host {
                     dwExtraInfo: 0,
                 },
             },
+        }
+    }
+
+    fn wait_for_foreground_hwnd(target: HWND) -> bool {
+        unsafe {
+            let _ = SetForegroundWindow(target);
+        }
+        let target_root = unsafe { GetAncestor(target, GA_ROOT) };
+        let expected_root = if target_root.0.is_null() {
+            target
+        } else {
+            target_root
         };
+        for _ in 0..12 {
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.0.is_null() {
+                let fg_root = unsafe { GetAncestor(fg, GA_ROOT) };
+                let actual_root = if fg_root.0.is_null() { fg } else { fg_root };
+                if fg == target || actual_root == expected_root {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn release_held_modifiers() {
+        let mut ups = Vec::new();
+        for vk in [
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_SHIFT,
+            VK_LMENU,
+            VK_RMENU,
+            VK_MENU,
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_CONTROL,
+            VK_LWIN,
+            VK_RWIN,
+        ] {
+            if unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0 {
+                ups.push(keyboard_input(vk, KEYEVENTF_KEYUP));
+            }
+        }
+        if !ups.is_empty() {
+            unsafe {
+                let _ = SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+    }
+
+    fn send_ctrl_v() {
+        release_held_modifiers();
         let inputs = [
             keyboard_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
             keyboard_input(VK_V, KEYBD_EVENT_FLAGS(0)),
@@ -3261,8 +3633,12 @@ mod windows_host {
         currency_refreshing: Cell<bool>,
         gemma_warming: Cell<bool>,
         last_bookmarks_refresh: Cell<Option<Instant>>,
+        last_inactive_hide_at: Cell<Option<Instant>>,
+        last_active_hotkey: Cell<Option<HotKeyConfig>>,
         user_data_dir: PathBuf,
         shutting_down: Cell<bool>,
+        quitting: Cell<bool>,
+        shutdown_flag: Arc<AtomicBool>,
     }
 
     impl ShellRuntime {
@@ -3280,23 +3656,61 @@ mod windows_host {
             let Some(hwnd) = self.main_hwnd() else {
                 return;
             };
+            let prev_cfg = self.last_active_hotkey.get();
             // Drop previous registration before attempting the new shortcut.
             *self.hotkey.borrow_mut() = None;
             let reg = HotKeyRegistration::register(Some(hwnd), HOTKEY_ID, config);
             let mut status = reg.status().clone();
-            *self.hotkey.borrow_mut() = Some(reg);
-            if self.core.borrow().is_zh()
-                && let Some(raw) = status.conflict.as_deref()
-            {
-                let zh_msg = if raw.contains("already registered") {
-                    format!(
-                        "{} 已被其他程序或远程桌面占用，请更换快捷键（如 Ctrl+Space）",
-                        status.shortcut
-                    )
+            if !status.active {
+                if self.core.borrow().is_zh()
+                    && let Some(raw) = status.conflict.as_deref()
+                {
+                    let zh_msg = if raw.contains("already registered") {
+                        format!(
+                            "{} 已被其他程序或远程桌面占用，请更换快捷键（如 Ctrl+Space）",
+                            status.shortcut
+                        )
+                    } else {
+                        format!("注册快捷键 {} 失败：{raw}", status.shortcut)
+                    };
+                    status.conflict = Some(zh_msg);
+                }
+
+                if let Some(prev) = prev_cfg
+                    && prev != config
+                {
+                    drop(reg);
+                    let prev_reg = HotKeyRegistration::register(Some(hwnd), HOTKEY_ID, prev);
+                    if prev_reg.status().active {
+                        let prev_status = prev_reg.status().clone();
+                        *self.hotkey.borrow_mut() = Some(prev_reg);
+                        self.last_active_hotkey.set(Some(prev));
+                        let conflict = status.conflict.unwrap_or_else(|| {
+                            format!("Failed to register {}", config.format_shortcut())
+                        });
+                        let toast = if self.core.borrow().is_zh() {
+                            format!("{conflict}，已恢复为 {}", prev.format_shortcut())
+                        } else {
+                            format!("{conflict} — reverted to {}", prev.format_shortcut())
+                        };
+                        self.core
+                            .borrow_mut()
+                            .set_settings_window_visible(self.settings_window.is_visible());
+                        let effects = self.core.borrow_mut().handle_hotkey_rebind_failed(
+                            prev,
+                            prev_status,
+                            toast,
+                        );
+                        self.execute_effects_without_rebind(effects);
+                        return;
+                    }
+                    *self.hotkey.borrow_mut() = Some(prev_reg);
                 } else {
-                    format!("注册快捷键 {} 失败：{raw}", status.shortcut)
-                };
-                status.conflict = Some(zh_msg);
+                    *self.hotkey.borrow_mut() = Some(reg);
+                }
+            } else {
+                *self.hotkey.borrow_mut() = Some(reg);
+                self.last_active_hotkey.set(Some(config));
             }
             self.core.borrow_mut().set_hotkey_status(status.clone());
             if let Some(conflict) = status.conflict {
@@ -3305,6 +3719,14 @@ mod windows_host {
             let state_msg = self.core.borrow().state_update_message();
             self.send_to_ui(state_msg);
             self.push_settings_snapshot();
+        }
+
+        fn execute_effects_without_rebind(self: &Rc<Self>, effects: Vec<HostEffect>) {
+            for effect in effects {
+                if !matches!(effect, HostEffect::RebindHotKey(_)) {
+                    self.execute_effects(vec![effect]);
+                }
+            }
         }
 
         fn send_to_ui(&self, msg: HostToUi) {
@@ -3324,7 +3746,7 @@ mod windows_host {
         }
 
         fn push_settings_snapshot(&self) {
-            if self.settings_window.hwnd().is_some() {
+            if self.settings_window.is_visible() {
                 let snap = self.core.borrow().settings_snapshot();
                 self.settings_window
                     .send_to_ui(&HostToUi::SettingsSnapshot(Box::new(snap)));
@@ -3352,6 +3774,7 @@ mod windows_host {
                 tab,
             ) {
                 Ok(()) => {
+                    self.core.borrow_mut().set_settings_window_visible(true);
                     let snap = self.core.borrow().settings_snapshot();
                     self.settings_window
                         .send_to_ui(&HostToUi::SettingsSnapshot(Box::new(snap)));
@@ -3384,22 +3807,43 @@ mod windows_host {
             };
             let logical = self.core.borrow().current_logical_size();
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-            let phys_w = scale_logical_px(logical.0, dpi);
-            let phys_h = scale_logical_px(logical.1, dpi);
+            let work = window_monitor_work_area(hwnd);
+            let mut cur = RECT::default();
+            let current_top = unsafe { GetWindowRect(hwnd, &mut cur).is_ok() }.then_some(cur.top);
+            let (x, y, phys_w, phys_h) =
+                compute_resized_window_rect(work, current_top, logical, dpi);
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    0,
-                    0,
+                    x,
+                    y,
                     phys_w,
                     phys_h,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
             if let Some(wv) = self.main_webview.borrow().as_ref() {
                 let _ = wv.resize(phys_w, phys_h);
             }
+        }
+
+        fn is_main_or_floating_family(&self, candidate: HWND) -> bool {
+            if candidate.0.is_null() {
+                return false;
+            }
+            let root = unsafe { GetAncestor(candidate, GA_ROOT) };
+            let target = if root.0.is_null() { candidate } else { root };
+            for own in [self.main_hwnd(), self.floating_hwnd()]
+                .into_iter()
+                .flatten()
+            {
+                if candidate == own || target == own || unsafe { IsChild(own, candidate).as_bool() }
+                {
+                    return true;
+                }
+            }
+            false
         }
 
         fn is_own_window(&self, hwnd: HWND) -> bool {
@@ -3529,8 +3973,12 @@ mod windows_host {
         }
 
         fn hide_panel(&self) {
-            self.core.borrow_mut().cancel_preview_hydration();
-            self.hide_floating_preview();
+            {
+                let mut core = self.core.borrow_mut();
+                core.cancel_preview_hydration();
+                core.set_ime_composing(false);
+            }
+            self.hide_floating_preview(false);
             if let Some(hwnd) = self.main_hwnd() {
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -3578,15 +4026,24 @@ mod windows_host {
                 return;
             };
 
-            let dpi = unsafe { GetDpiForWindow(floating_hwnd) }.max(96);
+            let anchor = self.main_hwnd().unwrap_or(floating_hwnd);
+            let dpi = unsafe { GetDpiForWindow(anchor) }.max(96);
             let logical_w = 820;
             let logical_h = (payload.viewport_height + 44).clamp(360, 760);
-            let work = cursor_monitor_work_area();
+            let work = window_monitor_work_area(anchor);
             let (x, y, w, h) = compute_panel_window_rect(work, (logical_w, logical_h), dpi);
+            let was_visible = unsafe { IsWindowVisible(floating_hwnd).as_bool() };
             unsafe {
-                let _ = SetWindowPos(floating_hwnd, None, x, y, w, h, SWP_NOZORDER);
-                let _ = ShowWindow(floating_hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(floating_hwnd);
+                let flags = if was_visible {
+                    SWP_NOZORDER | SWP_NOACTIVATE
+                } else {
+                    SWP_NOZORDER
+                };
+                let _ = SetWindowPos(floating_hwnd, None, x, y, w, h, flags);
+                if !was_visible {
+                    let _ = ShowWindow(floating_hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(floating_hwnd);
+                }
             }
 
             let needs_create = self.floating_webview.borrow().is_none();
@@ -3625,7 +4082,7 @@ mod windows_host {
             }
         }
 
-        fn hide_floating_preview(&self) {
+        fn hide_floating_preview(&self, restore_main_focus: bool) {
             self.core.borrow_mut().set_floating_preview_open(false);
             if let Some(wv) = self.floating_webview.borrow().as_ref() {
                 let _ = wv.set_visible(false);
@@ -3635,7 +4092,8 @@ mod windows_host {
                     let _ = ShowWindow(floating_hwnd, SW_HIDE);
                 }
             }
-            if let Some(main_hwnd) = self.main_hwnd()
+            if restore_main_focus
+                && let Some(main_hwnd) = self.main_hwnd()
                 && unsafe { IsWindowVisible(main_hwnd).as_bool() }
             {
                 unsafe {
@@ -3868,6 +4326,7 @@ mod windows_host {
                 .name("lumen-win-gemma-dl".to_string())
                 .spawn(move || {
                     let home = default_gemma_home();
+                    let status = inspect_gemma_home(&home);
                     let mut assets = vec![(
                         "text model",
                         home.join(GEMMA_MODEL_FILENAME),
@@ -3886,7 +4345,16 @@ mod windows_host {
                             projector_download_url(GemmaMirror::HfMirror),
                         ));
                     }
-                    let total_all: u64 = assets.iter().map(|a| a.2).sum();
+                    let runtime_spec = if !status.has_runtime {
+                        Some(runtime_archive_spec(cached_hardware_capability()))
+                    } else {
+                        None
+                    };
+                    let total_all: u64 = assets
+                        .iter()
+                        .map(|a| a.2)
+                        .sum::<u64>()
+                        .saturating_add(runtime_spec.map_or(0, |(_, sz, _)| sz));
                     let mut completed: u64 = 0;
                     let mut last_pct: Option<u8> = None;
                     let mut last_emit = Instant::now() - Duration::from_secs(1);
@@ -3960,6 +4428,57 @@ mod windows_host {
                             }
                             completed = completed.saturating_add(size);
                         }
+
+                        if let Some((runtime_url, runtime_size, runtime_sha256)) = runtime_spec {
+                            if cancel.load(Ordering::Relaxed) {
+                                anyhow::bail!("download cancelled");
+                            }
+                            let archive_dest = home.join("runtime-archive.zip");
+                            let mut emit_runtime_progress = |dl: u64, _total: u64| {
+                                let overall = completed.saturating_add(dl);
+                                let pct =
+                                    ((overall.saturating_mul(100)) / total_all.max(1)).min(100) as u8;
+                                if last_pct != Some(pct)
+                                    && last_emit.elapsed() >= Duration::from_millis(200)
+                                {
+                                    last_pct = Some(pct);
+                                    last_emit = Instant::now();
+                                    let mb_done = overall / (1024 * 1024);
+                                    let mb_total = total_all / (1024 * 1024);
+                                    let _ = tx.send(AuxHostEvent::GemmaDownloadProgress {
+                                        pct: Some(pct),
+                                        message: format!(
+                                            "Downloading llama.cpp runtime: {mb_done}/{mb_total} MB ({pct}%)"
+                                        ),
+                                    });
+                                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                                }
+                            };
+                            let dl_res = download_verified_file(
+                                runtime_url,
+                                &archive_dest,
+                                runtime_size,
+                                runtime_sha256,
+                                &cancel,
+                                false,
+                                &mut emit_runtime_progress,
+                            );
+                            if let Err(err) = dl_res {
+                                let _ = fs::remove_file(&archive_dest);
+                                return Err(err);
+                            }
+                            let _ = tx.send(AuxHostEvent::GemmaDownloadProgress {
+                                pct: Some(99),
+                                message: "Installing llama.cpp runtime...".to_string(),
+                            });
+                            post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                            let install_res = install_verified_runtime_archive(
+                                &archive_dest,
+                                &home.join("runtime"),
+                            );
+                            let _ = fs::remove_file(&archive_dest);
+                            install_res?;
+                        }
                         Ok(())
                     };
 
@@ -3969,6 +4488,18 @@ mod windows_host {
                         result: res.map_err(|e| e.to_string()),
                         cancelled,
                     });
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
+        fn spawn_empty_recycle_bin(&self) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-empty-trash".to_string())
+                .spawn(move || {
+                    let result = crate::actions::empty_recycle_bin().map_err(|e| e.to_string());
+                    let _ = tx.send(AuxHostEvent::EmptyRecycleBinFinished(result));
                     post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
                 });
         }
@@ -4104,11 +4635,18 @@ mod windows_host {
                     if target_hwnd != 0 {
                         let target = HWND(target_hwnd as *mut core::ffi::c_void);
                         if unsafe { IsWindow(Some(target)).as_bool() }
-                            && unsafe { SetForegroundWindow(target).as_bool() }
+                            && wait_for_foreground_hwnd(target)
                         {
                             send_ctrl_v();
+                            return;
                         }
                     }
+                    let msg = if self.core.borrow().is_zh() {
+                        "已复制到剪贴板（目标窗口未就绪，请按 Ctrl+V 粘贴）"
+                    } else {
+                        "Copied to clipboard (press Ctrl+V to paste)"
+                    };
+                    self.send_toast(msg, false);
                 }
                 Err(err) => {
                     self.send_toast(format!("Failed to write clipboard: {err}"), true);
@@ -4139,16 +4677,21 @@ mod windows_host {
                     self.core.borrow_mut().mark_clipboard_consumed_or_stripped();
                 }
                 Ok(false) | Err(_) => {
-                    self.copy_text_with_toast(
-                        text,
-                        Some("Copied result (foreground control is read-only)".to_string()),
-                    );
+                    let msg = if self.core.borrow().is_zh() {
+                        "已复制到剪贴板（当前控件为只读或不支持原地替换）"
+                    } else {
+                        "Copied result (foreground control is read-only)"
+                    };
+                    self.copy_text_with_toast(text, Some(msg.to_string()));
                 }
             }
         }
 
         fn drain_inbound_messages(self: &Rc<Self>) {
             while let Ok(msg) = self.inbound_rx.try_recv() {
+                self.core
+                    .borrow_mut()
+                    .set_settings_window_visible(self.settings_window.is_visible());
                 let effects = self.core.borrow_mut().handle_ui_message(msg);
                 self.execute_effects(effects);
             }
@@ -4248,35 +4791,94 @@ mod windows_host {
                         self.resize_main_only();
                     }
                     AuxHostEvent::UpdateCheckCompleted(outcome) => {
+                        self.core
+                            .borrow_mut()
+                            .set_settings_window_visible(self.settings_window.is_visible());
                         let effects = self
                             .core
                             .borrow_mut()
-                            .handle_update_check_completed(outcome);
+                            .handle_update_check_completed_with_mode(outcome, false);
+                        self.execute_effects(effects);
+                    }
+                    AuxHostEvent::AutoUpdateCheckCompleted(outcome) => {
+                        self.core
+                            .borrow_mut()
+                            .set_settings_window_visible(self.settings_window.is_visible());
+                        let effects = self
+                            .core
+                            .borrow_mut()
+                            .handle_update_check_completed_with_mode(outcome, true);
                         self.execute_effects(effects);
                     }
                     AuxHostEvent::UpdateDownloadCompleted(result) => {
+                        self.core
+                            .borrow_mut()
+                            .set_settings_window_visible(self.settings_window.is_visible());
                         let effects = self
                             .core
                             .borrow_mut()
                             .handle_update_download_completed(result);
                         self.execute_effects(effects);
                     }
+                    AuxHostEvent::EmptyRecycleBinFinished(res) => {
+                        let is_zh = self.core.borrow().is_zh();
+                        match res {
+                            Ok(RecycleBinOutcome::Emptied) => {
+                                let msg = if is_zh {
+                                    "已清空回收站"
+                                } else {
+                                    "Emptied Recycle Bin"
+                                };
+                                self.send_toast(msg, false);
+                            }
+                            Ok(RecycleBinOutcome::AlreadyEmpty) => {
+                                let msg = if is_zh {
+                                    "回收站已为空"
+                                } else {
+                                    "Recycle Bin is already empty"
+                                };
+                                self.send_toast(msg, false);
+                            }
+                            Ok(RecycleBinOutcome::Cancelled) => {}
+                            Err(err) => {
+                                let msg = if is_zh {
+                                    format!("清空回收站失败：{err}")
+                                } else {
+                                    format!("Failed to empty Recycle Bin: {err}")
+                                };
+                                self.send_toast(msg, true);
+                            }
+                        }
+                    }
                 }
             }
         }
 
         fn execute_effects(self: &Rc<Self>, effects: Vec<HostEffect>) {
+            let hiding_panel = effects
+                .iter()
+                .any(|e| matches!(e, HostEffect::HidePanel | HostEffect::OpenSettingsWindow(_)));
             for effect in effects {
                 match effect {
                     HostEffect::SendToUi(msg) => self.send_to_ui(msg),
-                    HostEffect::SendToSettings(msg) => self.settings_window.send_to_ui(&msg),
+                    HostEffect::SendToSettings(msg) => {
+                        if self.settings_window.is_visible()
+                            || !matches!(msg, HostToUi::SettingsSnapshot(_))
+                        {
+                            self.settings_window.send_to_ui(&msg);
+                        }
+                    }
+                    HostEffect::PushSelectionUpdate(selected_index) => {
+                        self.send_to_ui(HostToUi::SelectionUpdate { selected_index });
+                    }
                     HostEffect::ResizePanel => self.resize_main_only(),
                     HostEffect::HidePanel => self.hide_panel(),
                     HostEffect::ShowFloatingPreview(payload) => {
                         self.show_floating_preview(payload);
                     }
-                    HostEffect::HideFloatingPreview => self.hide_floating_preview(),
+                    HostEffect::HideFloatingPreview => self.hide_floating_preview(!hiding_panel),
                     HostEffect::RebindHotKey(cfg) => self.register_hotkey(cfg),
+                    HostEffect::EmptyRecycleBin => self.spawn_empty_recycle_bin(),
                     HostEffect::OpenSettingsWindow(tab) => {
                         self.open_settings_window(tab.as_deref());
                     }
@@ -4456,14 +5058,18 @@ mod windows_host {
                     HostEffect::LaunchVerifiedUpdate {
                         path,
                         expected_sha256,
-                    } => {
-                        if let Err(err) = launch_verified_installer(&path, &expected_sha256) {
+                    } => match launch_verified_installer(&path, &expected_sha256) {
+                        Ok(()) => {
+                            self.quitting.set(true);
+                            unsafe { PostQuitMessage(0) };
+                        }
+                        Err(err) => {
                             self.send_toast(
                                 format!("Failed to launch verified update: {err}"),
                                 true,
                             );
                         }
-                    }
+                    },
                     HostEffect::ExecuteQuickSwitch {
                         dialog,
                         path,
@@ -4479,6 +5085,7 @@ mod windows_host {
             if self.shutting_down.replace(true) {
                 return;
             }
+            self.shutdown_flag.store(true, Ordering::Release);
             let hook_raw = self.win_event_hook.replace(0);
             if hook_raw != 0 {
                 unsafe {
@@ -4516,7 +5123,7 @@ mod windows_host {
         }
     }
 
-    pub fn run_desktop_shell() -> Result<()> {
+    pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         let Some(_instance_guard) = SingleInstanceGuard::acquire()? else {
             if let Ok(existing) = unsafe { FindWindowW(MAIN_CLASS_NAME, MAIN_WINDOW_TITLE) }
                 && !existing.0.is_null()
@@ -4623,8 +5230,12 @@ mod windows_host {
             currency_refreshing: Cell::new(false),
             gemma_warming: Cell::new(false),
             last_bookmarks_refresh: Cell::new(None),
+            last_inactive_hide_at: Cell::new(None),
+            last_active_hotkey: Cell::new(None),
             user_data_dir: user_data_dir.clone(),
             shutting_down: Cell::new(false),
+            quitting: Cell::new(false),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
         });
 
         let runtime_ptr = Rc::as_ptr(&runtime) as *const core::ffi::c_void;
@@ -4670,9 +5281,9 @@ mod windows_host {
         let hotkey_cfg = runtime.core.borrow().hotkey_config();
         runtime.register_hotkey(hotkey_cfg);
 
-        // Embed locked-down WebView2 UI surface.
+        // Embed locked-down WebView2 UI surface; show native MessageBoxW if WebView2 init fails.
         let registry = runtime.core.borrow().preview_registry();
-        let webview_host = WebViewHost::create(WebViewConfig {
+        let webview_host = match WebViewHost::create(WebViewConfig {
             parent_hwnd: hwnd,
             user_data_dir,
             initial_url: UI_ORIGIN.to_string(),
@@ -4681,7 +5292,16 @@ mod windows_host {
             inbound_tx,
             notify_msg: WM_APP_WEB_MESSAGE,
         })
-        .context("create launcher WebView2 host")?;
+        .context("create launcher WebView2 host")
+        {
+            Ok(host) => host,
+            Err(err) => {
+                let is_zh = runtime.core.borrow().is_zh();
+                show_fatal_error_dialog(Some(hwnd), is_zh, &err);
+                runtime.shutdown();
+                return Err(err);
+            }
+        };
         *runtime.main_webview.borrow_mut() = Some(webview_host);
 
         // Start in-process background scanner + watcher notifying UI thread via PostMessageW.
@@ -4690,11 +5310,61 @@ mod windows_host {
             post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
         });
 
-        // Show panel initially on launch and kick off background bookmark/FX refresh if enabled.
-        runtime.show_panel();
+        // Show panel initially unless launched with `--background` / `--hidden`.
+        if !start_hidden {
+            runtime.show_panel();
+        }
+
+        // Schedule a single delayed (~5s) silent update check when `auto_check_updates` is enabled.
+        if runtime.core.borrow().settings().auto_check_updates {
+            let tx = runtime.aux_tx.clone();
+            let stop = Arc::clone(&runtime.shutdown_flag);
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-auto-update".to_string())
+                .spawn(move || {
+                    for _ in 0..50 {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let outcome = check_for_updates(None, env!("CARGO_PKG_VERSION"));
+                    let _ = tx.send(AuxHostEvent::AutoUpdateCheckCompleted(outcome));
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
 
         let mut msg = MSG::default();
         while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
+            if msg.message == WM_KEYDOWN
+                && (msg.wParam.0 == VK_UP.0 as usize || msg.wParam.0 == VK_DOWN.0 as usize)
+                && let Some(fh) = runtime.floating_hwnd()
+                && (msg.hwnd == fh || unsafe { IsChild(fh, msg.hwnd).as_bool() })
+                && unsafe {
+                    GetAsyncKeyState(i32::from(VK_CONTROL.0)) >= 0
+                        && GetAsyncKeyState(i32::from(VK_MENU.0)) >= 0
+                        && GetAsyncKeyState(i32::from(VK_SHIFT.0)) >= 0
+                }
+            {
+                let delta = if msg.wParam.0 == VK_UP.0 as usize {
+                    -1
+                } else {
+                    1
+                };
+                runtime
+                    .core
+                    .borrow_mut()
+                    .set_settings_window_visible(runtime.settings_window.is_visible());
+                let effects = runtime
+                    .core
+                    .borrow_mut()
+                    .handle_ui_message(UiToHost::MoveSelection { delta });
+                runtime.execute_effects(effects);
+                continue;
+            }
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -4760,6 +5430,22 @@ mod windows_host {
                 LRESULT(0)
             }
             WM_APP_TRAY => {
+                let event = (lparam.0 as u32) & 0xFFFF;
+                if event == WM_RBUTTONUP {
+                    runtime.last_inactive_hide_at.set(None);
+                } else if event == WM_LBUTTONUP || event == TRAY_NIN_SELECT {
+                    if let Some(hidden_at) = runtime.last_inactive_hide_at.get()
+                        && hidden_at.elapsed() <= Duration::from_millis(250)
+                    {
+                        runtime.last_inactive_hide_at.set(None);
+                        return LRESULT(0);
+                    }
+                    runtime.last_inactive_hide_at.set(None);
+                    if event == TRAY_NIN_SELECT {
+                        runtime.show_panel();
+                        return LRESULT(0);
+                    }
+                }
                 let is_zh = runtime.core.borrow().is_zh();
                 runtime
                     .tray
@@ -4788,14 +5474,14 @@ mod windows_host {
                 LRESULT(0)
             }
             WM_APP_ENGINE_EVENT => {
+                let idx_status = runtime.core.borrow().engine().refresh_cached_status();
                 runtime.core.borrow_mut().refresh_results();
-                if runtime.settings_window.hwnd().is_some() {
+                if runtime.settings_window.is_visible() {
                     runtime.core.borrow_mut().refresh_gemma_cache();
                 }
                 let msg = runtime.core.borrow().state_update_message();
                 runtime.send_to_ui(msg);
                 runtime.push_settings_snapshot();
-                let idx_status = runtime.core.borrow().engine().status();
                 let tip = if idx_status.indexing {
                     "Lumen (Indexing...)".to_string()
                 } else {
@@ -4817,6 +5503,7 @@ mod windows_host {
                         });
                     }
                     CMD_TRAY_QUIT => {
+                        runtime.quitting.set(true);
                         runtime.shutdown();
                         unsafe { PostQuitMessage(0) };
                     }
@@ -4835,14 +5522,12 @@ mod windows_host {
             WM_ACTIVATE => {
                 let state = (wparam.0 & 0xFFFF) as u32;
                 if state == WA_INACTIVE {
-                    let keep_open = {
-                        let core = runtime.core.borrow();
-                        core.ime_composing() || core.floating_preview_open()
-                    };
-                    let activating_floating = runtime
-                        .floating_hwnd()
-                        .is_some_and(|fh| fh.0 as isize == lparam.0);
-                    if !keep_open && !activating_floating {
+                    let ime_composing = runtime.core.borrow().ime_composing();
+                    let other = HWND(lparam.0 as *mut core::ffi::c_void);
+                    if !ime_composing && !runtime.is_main_or_floating_family(other) {
+                        if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                            runtime.last_inactive_hide_at.set(Some(Instant::now()));
+                        }
                         runtime.hide_panel();
                     }
                 }
@@ -4882,8 +5567,25 @@ mod windows_host {
                 runtime.push_settings_snapshot();
                 LRESULT(0)
             }
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    runtime.quitting.set(true);
+                    runtime.shutdown();
+                    unsafe { PostQuitMessage(0) };
+                }
+                LRESULT(0)
+            }
             WM_CLOSE => {
-                runtime.hide_panel();
+                let is_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+                let is_fg = unsafe { GetForegroundWindow() } == hwnd;
+                if runtime.quitting.get() || !is_visible || !is_fg {
+                    runtime.quitting.set(true);
+                    runtime.shutdown();
+                    unsafe { PostQuitMessage(0) };
+                } else {
+                    runtime.hide_panel();
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -4921,6 +5623,40 @@ mod windows_host {
         let runtime = unsafe { Rc::from_raw(ptr) };
 
         match msg {
+            WM_ACTIVATE => {
+                let state = (wparam.0 & 0xFFFF) as u32;
+                if state == WA_INACTIVE {
+                    let other = HWND(lparam.0 as *mut core::ffi::c_void);
+                    let ime_composing = runtime.core.borrow().ime_composing();
+                    let fg = unsafe { GetForegroundWindow() };
+                    let stays_internal = runtime.is_main_or_floating_family(other)
+                        || runtime.is_main_or_floating_family(fg);
+                    if !ime_composing && !stays_internal {
+                        runtime.hide_panel();
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if wparam.0 == VK_UP.0 as usize || wparam.0 == VK_DOWN.0 as usize {
+                    let delta = if wparam.0 == VK_UP.0 as usize { -1 } else { 1 };
+                    runtime
+                        .core
+                        .borrow_mut()
+                        .set_settings_window_visible(runtime.settings_window.is_visible());
+                    let effects = runtime
+                        .core
+                        .borrow_mut()
+                        .handle_ui_message(UiToHost::MoveSelection { delta });
+                    runtime.execute_effects(effects);
+                    return LRESULT(0);
+                }
+                if wparam.0 == VK_ESCAPE.0 as usize {
+                    runtime.hide_floating_preview(true);
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_SIZE => {
                 let mut rect = RECT::default();
                 unsafe {
@@ -4932,7 +5668,7 @@ mod windows_host {
                 LRESULT(0)
             }
             WM_CLOSE => {
-                runtime.hide_floating_preview();
+                runtime.hide_floating_preview(true);
                 LRESULT(0)
             }
             WM_NCDESTROY => {
@@ -6496,13 +7232,16 @@ mod tests {
         )));
 
         let moved = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
-        assert!(moved.iter().any(|e| matches!(
-            e,
-            HostEffect::SendToUi(HostToUi::StateUpdate {
-                selected_index: 0,
-                ..
-            })
-        )));
+        assert!(
+            moved
+                .iter()
+                .any(|e| matches!(e, HostEffect::PushSelectionUpdate(0)))
+        );
+        assert!(
+            !moved
+                .iter()
+                .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+        );
 
         let inline = core.handle_ui_message(UiToHost::ToggleInlinePreview);
         assert!(inline.iter().any(|e| matches!(
@@ -7335,5 +8074,223 @@ mod tests {
                     && items.iter().any(|i| i.label == "在资源管理器中显示")
                     && !items.iter().any(|i| i.label == "Reveal in Explorer")
         )));
+    }
+
+    #[test]
+    fn wave_a_regressions_zero_hydration_selection_ai_updates_and_layout() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+
+        // 1. CloseInlinePreview & ToggleInlinePreview on Placeholder NEVER hydrate.
+        let cloud_doc = temp.0.join("OneDrive").join("Specs.docx");
+        fs::create_dir_all(cloud_doc.parent().unwrap()).unwrap();
+        fs::write(&cloud_doc, b"placeholder").unwrap();
+        core.overlay = OverlayState::InlinePreview {
+            path: cloud_doc.display().to_string(),
+        };
+        core.preview_state = PreviewUiState::Placeholder {
+            name: "Specs.docx".to_string(),
+            path: cloud_doc.display().to_string(),
+            provider: "OneDrive".to_string(),
+        };
+        let toggled_placeholder = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+        assert!(
+            !toggled_placeholder
+                .iter()
+                .any(|e| matches!(e, HostEffect::StartPreviewHydration { .. })),
+            "ToggleInlinePreview on an open placeholder MUST NOT hydrate"
+        );
+        assert!(toggled_placeholder.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: PreviewUiState::Hidden
+            })
+        )));
+
+        // CloseInlinePreview always closes safely without hydrating.
+        core.overlay = OverlayState::InlinePreview {
+            path: cloud_doc.display().to_string(),
+        };
+        core.preview_state = PreviewUiState::Placeholder {
+            name: "Specs.docx".to_string(),
+            path: cloud_doc.display().to_string(),
+            provider: "OneDrive".to_string(),
+        };
+        let closed_inline = core.handle_ui_message(UiToHost::CloseInlinePreview);
+        assert!(
+            !closed_inline
+                .iter()
+                .any(|e| matches!(e, HostEffect::StartPreviewHydration { .. }))
+        );
+        assert!(closed_inline.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: PreviewUiState::Hidden
+            })
+        )));
+
+        // Opening inline preview via ToggleInlinePreview (Ctrl+Y) uses allow_cloud_download=false.
+        let note_file = temp.0.join("local.txt");
+        fs::write(&note_file, b"hello").unwrap();
+        core.results = vec![
+            ResultRow {
+                id: "f1".to_string(),
+                title: "local.txt".to_string(),
+                subtitle: temp.0.display().to_string(),
+                path: Some(note_file.display().to_string()),
+                kind: ResultKind::File,
+                availability: Some("local".to_string()),
+                category_badge: Some("TXT".to_string()),
+                icon_data_uri: None,
+                symbol: None,
+                snippet: None,
+                has_preview: true,
+                highlight_ranges: Vec::new(),
+            },
+            ResultRow {
+                id: "f2".to_string(),
+                title: "movie.mp4".to_string(),
+                subtitle: temp.0.display().to_string(),
+                path: Some(
+                    temp.0
+                        .join("OneDrive")
+                        .join("movie.mp4")
+                        .display()
+                        .to_string(),
+                ),
+                kind: ResultKind::File,
+                availability: Some("placeholder".to_string()),
+                category_badge: Some("MP4".to_string()),
+                icon_data_uri: None,
+                symbol: None,
+                snippet: None,
+                has_preview: false,
+                highlight_ranges: Vec::new(),
+            },
+        ];
+        core.selected_index = 0;
+
+        // 2. MoveSelection emits lightweight PushSelectionUpdate (no StateUpdate rebuild).
+        let move_eff = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+        assert_eq!(core.selected_index, 1);
+        assert!(
+            move_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::PushSelectionUpdate(1)))
+        );
+        assert!(
+            !move_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+        );
+
+        // 3. OpenFloatingPreview on unsupported extension (.mp4/.zip/.iso) returns Unavailable without hydration.
+        let float_mp4 = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+        assert!(
+            !float_mp4
+                .iter()
+                .any(|e| matches!(e, HostEffect::StartPreviewHydration { .. }))
+        );
+        assert!(float_mp4.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: PreviewUiState::Unavailable { .. }
+            })
+        )));
+
+        // 4. EmptyRecycleBin emits off-borrow HostEffect::EmptyRecycleBin.
+        let trash_eff = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "system:empty_trash".to_string(),
+            path: "system:empty_trash".to_string(),
+        });
+        assert!(
+            trash_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::EmptyRecycleBin))
+        );
+        assert!(trash_eff.iter().any(|e| matches!(e, HostEffect::HidePanel)));
+
+        // 5. AI CancelAiPrompt emits "cancelled" + ResizePanel, and DismissCard resets card height.
+        let cancel_ai = core.handle_ui_message(UiToHost::CancelAiPrompt);
+        assert!(cancel_ai.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::AiStreamUpdate(st)) if st.status == "cancelled"
+        )));
+        assert!(
+            cancel_ai
+                .iter()
+                .any(|e| matches!(e, HostEffect::ResizePanel))
+        );
+
+        core.set_script_card_open(true);
+        let dismiss = core.handle_ui_message(UiToHost::DismissCard);
+        assert!(dismiss.iter().any(|e| matches!(e, HostEffect::ResizePanel)));
+
+        // 6. SetAutoCheckUpdates persists & silent startup update check stays quiet on UpToDate/Error.
+        let auto_off = core.handle_ui_message(UiToHost::SetAutoCheckUpdates { enabled: false });
+        assert!(!core.settings().auto_check_updates);
+        assert!(auto_off.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if !s.auto_check_updates
+        )));
+        let silent_up_to_date = core.handle_update_check_completed_with_mode(
+            UpdateCheckOutcome::UpToDate {
+                latest: "0.8.0-rc.1".to_string(),
+                current: "0.8.0-rc.1".to_string(),
+            },
+            true,
+        );
+        assert!(
+            !silent_up_to_date
+                .iter()
+                .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::Toast { .. })))
+        );
+        let silent_err = core.handle_update_check_completed_with_mode(
+            UpdateCheckOutcome::Error("timeout".into()),
+            true,
+        );
+        assert!(silent_err.is_empty());
+
+        // 7. Closed SettingsWindow skips SettingsSnapshot pushes; RequestSettingsSnapshot still responds.
+        core.set_settings_window_visible(false);
+        let hidden_prog = core.handle_gemma_download_finished(Ok(()), false);
+        assert!(
+            !hidden_prog
+                .iter()
+                .any(|e| matches!(e, HostEffect::SendToSettings(HostToUi::SettingsSnapshot(_))))
+        );
+
+        // 8. Hotkey rollback restores prior hotkey & emits error toast.
+        let prev_hk = HotKeyConfig {
+            modifiers: 0x0002,
+            vk: 0x20,
+        };
+        let rollback = core.handle_hotkey_rebind_failed(
+            prev_hk,
+            HotKeyStatus {
+                active: true,
+                shortcut: prev_hk.format_shortcut(),
+                conflict: None,
+            },
+            "Conflict".to_string(),
+        );
+        assert_eq!(core.hotkey_config(), prev_hk);
+        assert!(rollback.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )));
+
+        // 9. Resize geometry re-centers horizontally and clamps inside rcWork, and launch command uses --background.
+        let (rx, ry, rw, rh) =
+            compute_resized_window_rect((0, 0, 1280, 720), Some(600), (860, 500), 96);
+        assert_eq!(rw, 860);
+        assert_eq!(rh, 500);
+        assert_eq!(rx, (1280 - 860) / 2);
+        assert!(rx >= 0 && rx + rw <= 1280);
+        assert!(ry >= 0 && ry + rh <= 720);
+        assert_eq!(
+            format_launch_at_login_command(Path::new(r"C:\Program Files\Lumen\lumen-win.exe")),
+            r#""C:\Program Files\Lumen\lumen-win.exe" --background"#
+        );
     }
 }

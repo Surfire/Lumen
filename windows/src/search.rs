@@ -124,7 +124,12 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
         if let Some(quicklink) = match_web_quicklink(raw_trimmed, is_zh) {
             return vec![quicklink];
         }
-        if let Some(rows) = match_clipboard_command(raw_trimmed, services.clipboard, is_zh) {
+        if let Some(rows) = match_clipboard_command(
+            raw_trimmed,
+            services.clipboard,
+            services.settings.clipboard_enabled,
+            is_zh,
+        ) {
             return rows;
         }
         if let Some(rows) = match_snippet_command(raw_trimmed, services.snippets) {
@@ -832,9 +837,13 @@ fn collapse_single_line(text: &str, max_chars: usize) -> String {
 fn match_clipboard_command(
     raw: &str,
     clipboard: Option<&ClipboardHistoryStore>,
+    enabled: bool,
     is_zh: bool,
 ) -> Option<Vec<ResultRow>> {
     let rest = split_command_prefix(raw, &["cb", "clip", "剪贴板"])?;
+    if !enabled {
+        return Some(Vec::new());
+    }
     let Some(store) = clipboard else {
         return Some(Vec::new());
     };
@@ -1183,6 +1192,29 @@ fn is_tr_command(raw: &str) -> bool {
     false
 }
 
+/// Resolves the AI translation target language after `resolved_text` is known, ensuring
+/// Chinese source text (including captured selection/clipboard) defaults to `"english"`
+/// instead of `"simplified_chinese"` unless the query explicitly requested a language.
+pub(crate) fn resolve_translation_target_lang(
+    raw_query: &str,
+    resolved_text: &str,
+    default_target: &str,
+) -> String {
+    let (_, parsed_lang) = translation::parse_ai_query(raw_query, true, default_target);
+    let has_explicit_lang = translation::parse_ai_query(raw_query, true, "english").1
+        == translation::parse_ai_query(raw_query, true, "japanese").1;
+    if !has_explicit_lang
+        && parsed_lang == "simplified_chinese"
+        && resolved_text
+            .chars()
+            .any(|c| ('\u{3400}'..='\u{9FFF}').contains(&c))
+    {
+        "english".to_string()
+    } else {
+        parsed_lang
+    }
+}
+
 fn match_translation_command(
     raw: &str,
     settings: &WinSettings,
@@ -1192,7 +1224,7 @@ fn match_translation_command(
     if !is_tr_command(raw) {
         return None;
     }
-    let (parsed_text, target_lang) =
+    let (parsed_text, _) =
         translation::parse_ai_query(raw, true, &settings.translation_target_lang);
     let mut from_context = false;
     let text = if !parsed_text.is_empty() {
@@ -1203,6 +1235,8 @@ fn match_translation_command(
     } else {
         String::new()
     };
+    let target_lang =
+        resolve_translation_target_lang(raw, &text, &settings.translation_target_lang);
 
     let lang_label = format_target_lang_label(&target_lang, is_zh);
     let (title, subtitle) = if !text.is_empty() {
@@ -2620,6 +2654,78 @@ mod tests {
         assert!(
             zh_img_rows[0].title.contains("前往 AI 与模型设置"),
             "system locale zh-CN with settings.locale=None must localize prompt rows: {zh_img_rows:?}"
+        );
+
+        // Disabled clipboard history blocks `cb` / `clip` / `剪贴板` commands.
+        let mut disabled_clip_settings = settings.clone();
+        disabled_clip_settings.clipboard_enabled = false;
+        let disabled_clip_services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &disabled_clip_settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("en-US"),
+        };
+        for q in ["cb", "clip", "剪贴板"] {
+            let blocked_rows = evaluate_search_with_services(
+                &QueryState {
+                    query: q.to_string(),
+                    ..Default::default()
+                },
+                &disabled_clip_services,
+            );
+            assert!(
+                blocked_rows.is_empty(),
+                "clipboard_enabled=false must block `{q}`, got {blocked_rows:?}"
+            );
+        }
+
+        // Captured Chinese text with `tr` defaults target language to English (not zh-CN -> zh-CN).
+        let zh_ctx = CapturedContext::SelectedText {
+            text: "你好，世界".to_string(),
+            app_name: Some("Notepad".to_string()),
+            can_replace: true,
+        };
+        let zh_tr_services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: Some(&zh_ctx),
+            resolved_locale: Some("zh-CN"),
+        };
+        let tr_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "tr".to_string(),
+                ..Default::default()
+            },
+            &zh_tr_services,
+        );
+        assert_eq!(tr_rows.len(), 1);
+        assert_eq!(tr_rows[0].kind, ResultKind::Translation);
+        assert!(
+            tr_rows[0].title.contains("英语"),
+            "Chinese captured text must default translate target to English, got: {}",
+            tr_rows[0].title
+        );
+        assert_eq!(
+            resolve_translation_target_lang("tr", "你好，世界", "zh-CN"),
+            "english"
+        );
+        assert_eq!(
+            resolve_translation_target_lang("tr ja", "你好，世界", "zh-CN"),
+            "japanese"
         );
 
         let _ = fs::remove_dir_all(&root);

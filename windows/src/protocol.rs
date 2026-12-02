@@ -200,6 +200,24 @@ pub enum UiToHost {
     },
     RefreshScripts,
     OpenDataDir,
+    SetMftAcceleration {
+        enabled: bool,
+    },
+    SetGemmaSemanticEnabled {
+        enabled: bool,
+    },
+    RefreshGemmaStatus,
+    DownloadGemmaAssets {
+        #[serde(default = "default_true_flag")]
+        include_projector: bool,
+    },
+    CancelGemmaDownload,
+    TriggerGemmaIndex,
+    OpenGemmaDir,
+    CheckForUpdates,
+    DownloadVerifiedUpdate,
+    OpenReleasesPage,
+    LaunchVerifiedUpdate,
 }
 
 /// Messages pushed from the native Rust host to the WebView2 UI.
@@ -496,8 +514,12 @@ pub struct FileDiagnosisView {
     pub error: Option<String>,
 }
 
+fn default_true_flag() -> bool {
+    true
+}
+
 /// Configurable file-name and content indexing scope.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IndexScopeView {
     pub roots: Vec<String>,
@@ -505,12 +527,95 @@ pub struct IndexScopeView {
     pub deny: Vec<String>,
     pub documents: bool,
     pub content_roots: Vec<String>,
+    #[serde(default)]
+    pub image_ocr: bool,
+    #[serde(default = "default_true_flag")]
+    pub enable_images: bool,
+}
+
+impl Default for IndexScopeView {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            allow: Vec::new(),
+            deny: Vec::new(),
+            documents: false,
+            content_roots: Vec::new(),
+            image_ocr: false,
+            enable_images: true,
+        }
+    }
+}
+
+/// Hardware acceleration, asset presence, and vector coverage for local EmbeddingGemma 2.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalGemmaStatusView {
+    pub vulkan_available: bool,
+    pub gpu_name: Option<String>,
+    pub vram_mb: u64,
+    pub avx2_available: bool,
+    pub recommended_backend: String,
+    pub home_dir: String,
+    pub has_model: bool,
+    pub has_projector: bool,
+    pub has_runtime: bool,
+    pub semantic_chunks: u64,
+    pub image_vectors: u64,
+    pub downloading: bool,
+    pub indexing: bool,
+    pub download_progress_pct: Option<u8>,
+    pub status_message: Option<String>,
+}
+
+/// Offline `Windows.Media.Ocr` availability and installed recognizer languages.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageOcrStatusView {
+    pub available: bool,
+    pub languages: Vec<String>,
+}
+
+/// Non-elevated NTFS MFT access state for one fixed Windows drive.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MftVolumeView {
+    pub drive_letter: String,
+    pub root_path: String,
+    pub volume_label: String,
+    pub filesystem: String,
+    pub mft_accessible: bool,
+    pub access_state: String,
+    pub fallback_reason: Option<String>,
+}
+
+/// Opt-in NTFS MFT fast indexing status and per-drive diagnostics.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MftStatusView {
+    pub enabled: bool,
+    pub volumes: Vec<MftVolumeView>,
+}
+
+/// Windows release update check, SHA-256 verification, and installer readiness state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateStatusView {
+    pub state: String,
+    pub latest_version: Option<String>,
+    pub notes: Option<String>,
+    pub download_url: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub installer_path: Option<String>,
+    pub sha256_verified: bool,
+    pub error: Option<String>,
 }
 
 /// Complete settings state snapshot pushed to the native Settings WebView2 window.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SettingsSnapshot {
+    pub app_version: String,
     pub theme_mode: String,
     pub dark_mode: bool,
     pub locale: Option<String>,
@@ -539,6 +644,13 @@ pub struct SettingsSnapshot {
     pub scripts_folder: Option<String>,
     pub scripts: Vec<ScriptEntryView>,
     pub data_dir: String,
+    pub gemma_status: LocalGemmaStatusView,
+    pub ocr_status: ImageOcrStatusView,
+    pub mft_status: MftStatusView,
+    pub mft_acceleration_enabled: bool,
+    pub gemma_semantic_enabled: bool,
+    pub auto_check_updates: bool,
+    pub update_status: UpdateStatusView,
 }
 
 /// Rendered preview package metadata served over the isolated virtual origin.
@@ -762,6 +874,8 @@ mod tests {
                     deny: vec![r"C:\Users\alice\Documents\Private".to_string()],
                     documents: true,
                     content_roots: vec![r"C:\Users\alice\Documents".to_string()],
+                    image_ocr: true,
+                    enable_images: false,
                 },
             },
             UiToHost::TriggerReindex,
@@ -814,6 +928,22 @@ mod tests {
             },
             UiToHost::RefreshScripts,
             UiToHost::OpenDataDir,
+            UiToHost::SetMftAcceleration { enabled: true },
+            UiToHost::SetGemmaSemanticEnabled { enabled: true },
+            UiToHost::RefreshGemmaStatus,
+            UiToHost::DownloadGemmaAssets {
+                include_projector: true,
+            },
+            UiToHost::DownloadGemmaAssets {
+                include_projector: false,
+            },
+            UiToHost::CancelGemmaDownload,
+            UiToHost::TriggerGemmaIndex,
+            UiToHost::OpenGemmaDir,
+            UiToHost::CheckForUpdates,
+            UiToHost::DownloadVerifiedUpdate,
+            UiToHost::OpenReleasesPage,
+            UiToHost::LaunchVerifiedUpdate,
         ];
 
         for msg in messages {
@@ -835,6 +965,40 @@ mod tests {
 
         let open_settings: UiToHost = serde_json::from_str(r#"{"type":"open_settings"}"#).unwrap();
         assert_eq!(open_settings, UiToHost::OpenSettings { tab: None });
+
+        let dl_default: UiToHost =
+            serde_json::from_str(r#"{"type":"download_gemma_assets"}"#).unwrap();
+        assert_eq!(
+            dl_default,
+            UiToHost::DownloadGemmaAssets {
+                include_projector: true
+            }
+        );
+
+        let default_scope = IndexScopeView::default();
+        assert!(!default_scope.image_ocr);
+        assert!(default_scope.enable_images);
+        let legacy_scope: IndexScopeView = serde_json::from_str(
+            r#"{"roots":["C:\\Users\\alice"],"allow":[],"deny":[],"documents":true,"content_roots":[]}"#,
+        )
+        .unwrap();
+        assert!(!legacy_scope.image_ocr);
+        assert!(legacy_scope.enable_images);
+
+        let legacy_snapshot: SettingsSnapshot = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_snapshot.app_version, "");
+        assert!(!legacy_snapshot.mft_acceleration_enabled);
+        assert!(!legacy_snapshot.gemma_semantic_enabled);
+        assert!(!legacy_snapshot.auto_check_updates);
+        assert!(legacy_snapshot.index_scope.enable_images);
+        assert!(!legacy_snapshot.index_scope.image_ocr);
+        assert_eq!(
+            legacy_snapshot.gemma_status,
+            LocalGemmaStatusView::default()
+        );
+        assert_eq!(legacy_snapshot.ocr_status, ImageOcrStatusView::default());
+        assert_eq!(legacy_snapshot.mft_status, MftStatusView::default());
+        assert_eq!(legacy_snapshot.update_status, UpdateStatusView::default());
     }
 
     #[test]
@@ -957,6 +1121,7 @@ mod tests {
         ];
 
         let snapshot = SettingsSnapshot {
+            app_version: "1.0.0".to_string(),
             theme_mode: "system".to_string(),
             dark_mode: false,
             locale: Some("en-US".to_string()),
@@ -1002,6 +1167,8 @@ mod tests {
                 deny: vec![r"C:\Users\alice\AppData".to_string()],
                 documents: true,
                 content_roots: vec![r"C:\Users\alice\Documents".to_string()],
+                image_ocr: true,
+                enable_images: true,
             },
             index_status: Some(IndexStatusView {
                 ready: true,
@@ -1047,6 +1214,52 @@ mod tests {
                 argument: Some("target".to_string()),
             }],
             data_dir: r"C:\Users\alice\AppData\Local\Lumen".to_string(),
+            gemma_status: LocalGemmaStatusView {
+                vulkan_available: true,
+                gpu_name: Some("NVIDIA GeForce RTX 4070".to_string()),
+                vram_mb: 12288,
+                avx2_available: true,
+                recommended_backend: "vulkan".to_string(),
+                home_dir: r"C:\Users\alice\AppData\Local\Lumen\Gemma2".to_string(),
+                has_model: true,
+                has_projector: true,
+                has_runtime: true,
+                semantic_chunks: 42,
+                image_vectors: 15,
+                downloading: false,
+                indexing: false,
+                download_progress_pct: None,
+                status_message: None,
+            },
+            ocr_status: ImageOcrStatusView {
+                available: true,
+                languages: vec!["en-US".to_string(), "zh-Hans-CN".to_string()],
+            },
+            mft_status: MftStatusView {
+                enabled: true,
+                volumes: vec![MftVolumeView {
+                    drive_letter: "C:".to_string(),
+                    root_path: r"C:\".to_string(),
+                    volume_label: "Windows".to_string(),
+                    filesystem: "NTFS".to_string(),
+                    mft_accessible: false,
+                    access_state: "requires_elevation".to_string(),
+                    fallback_reason: Some("MFT access requires elevation".to_string()),
+                }],
+            },
+            mft_acceleration_enabled: true,
+            gemma_semantic_enabled: true,
+            auto_check_updates: true,
+            update_status: UpdateStatusView {
+                state: "available".to_string(),
+                latest_version: Some("1.0.1".to_string()),
+                notes: Some("Bug fixes".to_string()),
+                download_url: Some("https://github.com/Surfire/Lumen/releases/download/v1.0.1/Lumen-Setup-1.0.1.exe".to_string()),
+                expected_sha256: Some("a".repeat(64)),
+                installer_path: None,
+                sha256_verified: false,
+                error: None,
+            },
         };
 
         let mut messages = vec![

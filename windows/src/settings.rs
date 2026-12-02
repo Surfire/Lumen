@@ -70,6 +70,12 @@ pub struct WinSettings {
     pub active_ai_provider_id: Option<String>,
     #[serde(default = "default_translation_target_lang")]
     pub translation_target_lang: String,
+    #[serde(default)]
+    pub mft_acceleration_enabled: bool,
+    #[serde(default)]
+    pub gemma_semantic_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for WinSettings {
@@ -91,6 +97,9 @@ impl Default for WinSettings {
             ai_providers: Vec::new(),
             active_ai_provider_id: None,
             translation_target_lang: default_translation_target_lang(),
+            mft_acceleration_enabled: false,
+            gemma_semantic_enabled: false,
+            auto_check_updates: true,
         }
     }
 }
@@ -615,6 +624,9 @@ mod tests {
         assert!(loaded.currency_auto_refresh);
         assert!(loaded.scripts_enabled);
         assert_eq!(loaded.translation_target_lang, "zh-CN");
+        assert!(!loaded.mft_acceleration_enabled);
+        assert!(!loaded.gemma_semantic_enabled);
+        assert!(loaded.auto_check_updates);
         assert!(!WinSettings::default_path().as_os_str().is_empty());
         assert_eq!(
             Some(WinSettings::data_dir().as_path()),
@@ -700,6 +712,21 @@ mod tests {
         assert!(loaded.currency_auto_refresh);
         assert!(loaded.scripts_enabled);
         assert_eq!(loaded.translation_target_lang, "zh-CN");
+        assert!(!loaded.mft_acceleration_enabled);
+        assert!(!loaded.gemma_semantic_enabled);
+        assert!(loaded.auto_check_updates);
+
+        // Phase 4 fields roundtrip cleanly when explicitly set.
+        let mut p4 = loaded.clone();
+        p4.mft_acceleration_enabled = true;
+        p4.gemma_semantic_enabled = true;
+        p4.auto_check_updates = false;
+        let p4_path = dir.join("phase4.json");
+        p4.save(&p4_path).expect("save phase4 settings");
+        let p4_loaded = WinSettings::load(&p4_path).expect("load phase4 settings");
+        assert!(p4_loaded.mft_acceleration_enabled);
+        assert!(p4_loaded.gemma_semantic_enabled);
+        assert!(!p4_loaded.auto_check_updates);
 
         // Clamping lower and upper bounds on load + setter.
         let low_limit_json = r#"{ "clipboard_limit": 3, "theme_mode": "INVALID" }"#;

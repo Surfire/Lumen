@@ -156,6 +156,11 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
         ) {
             return rows;
         }
+        if let Some(rows) =
+            match_image_command(raw_trimmed, services.engine, services.file_icons, is_zh)
+        {
+            return rows;
+        }
     }
 
     // 2. Folder alias expansion (`@alias` or exact `<alias>` when unscoped).
@@ -302,8 +307,12 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
         }
     }
 
+    let mut seen_file_paths = HashSet::with_capacity(hits.len());
+    let lexical_hit_count = hits.len();
     for hit in hits {
-        if matched_app_paths.contains(&normalize_cmp_path(&hit.path)) {
+        let cmp = normalize_cmp_path(&hit.path);
+        seen_file_paths.insert(cmp.clone());
+        if matched_app_paths.contains(&cmp) {
             continue;
         }
         let score = if hit.matched_by == "path" { 62 } else { 79 };
@@ -313,6 +322,29 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
             hit_to_row(hit, &highlight_terms, services.file_icons),
         ));
         seq += 1;
+    }
+
+    if services.settings.gemma_semantic_enabled
+        && !file_query.is_filtered()
+        && lexical_hit_count < 5
+        && is_descriptive_semantic_query(&engine_query)
+        && lumen::query_allows_semantic(&engine_query)
+        && let Some(sem_hits) = services
+            .engine
+            .try_search_semantic_cached(&engine_query, MAX_RESULTS)
+    {
+        for hit in sem_hits {
+            let cmp = normalize_cmp_path(&hit.path);
+            if matched_app_paths.contains(&cmp) || !seen_file_paths.insert(cmp) {
+                continue;
+            }
+            ranked.push((
+                68,
+                seq,
+                hit_to_row(hit, &highlight_terms, services.file_icons),
+            ));
+            seq += 1;
+        }
     }
 
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -982,6 +1014,109 @@ fn match_window_command(raw: &str, is_zh: bool) -> Option<Vec<ResultRow>> {
         })
         .collect();
     Some(rows)
+}
+
+fn is_descriptive_semantic_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split_whitespace().count() >= 2
+        || (trimmed.chars().count() >= 4 && contains_cjk(trimmed))
+}
+
+fn match_image_command(
+    raw: &str,
+    engine: &EngineHandle,
+    file_icons: &FileIconCache,
+    is_zh: bool,
+) -> Option<Vec<ResultRow>> {
+    let subquery = split_command_prefix(raw, &["img", "图"])?;
+    if subquery.is_empty() {
+        return Some(vec![image_settings_prompt_row(is_zh, false, None)]);
+    }
+
+    match engine.search_images(subquery, MAX_RESULTS) {
+        Ok(hits) if !hits.is_empty() => {
+            let terms: Vec<String> = subquery.split_whitespace().map(str::to_string).collect();
+            let rows = hits
+                .into_iter()
+                .map(|hit| {
+                    let mut row = hit_to_row(hit, &terms, file_icons);
+                    row.category_badge = Some("IMG".to_string());
+                    row.has_preview = row.availability.as_deref() != Some("placeholder");
+                    row.symbol = Some("image".to_string());
+                    row
+                })
+                .collect();
+            Some(rows)
+        }
+        Ok(_) => {
+            if !engine.image_search_ready() {
+                Some(vec![image_settings_prompt_row(is_zh, true, None)])
+            } else {
+                Some(Vec::new())
+            }
+        }
+        Err(err) => Some(vec![image_settings_prompt_row(
+            is_zh,
+            true,
+            Some(&err.to_string()),
+        )]),
+    }
+}
+
+fn image_settings_prompt_row(
+    is_zh: bool,
+    with_query: bool,
+    error_detail: Option<&str>,
+) -> ResultRow {
+    let (title, subtitle) = if with_query {
+        let title = if is_zh {
+            "本地以文搜图尚未就绪 — 前往 AI 与模型设置".to_string()
+        } else {
+            "Offline Image Search Not Ready — Open AI & Models Settings".to_string()
+        };
+        let subtitle = if let Some(err) = error_detail {
+            if is_zh {
+                format!("EmbeddingGemma 2 图像检索暂不可用（{err}）· 按 Enter 配置")
+            } else {
+                format!("EmbeddingGemma 2 unavailable ({err}) · Press Enter to configure")
+            }
+        } else if is_zh {
+            "需在「AI 与模型」下载 EmbeddingGemma 2 与图像投影权重并建立图片向量索引".to_string()
+        } else {
+            "Download EmbeddingGemma 2 + Image Projector and index local images in AI & Models"
+                .to_string()
+        };
+        (title, subtitle)
+    } else if is_zh {
+        (
+            "以文搜图：输入 `img <关键词>` 或 `图 <关键词>`".to_string(),
+            "基于本地 EmbeddingGemma 2 离线搜索图片 · 按 Enter 打开 AI 与模型设置".to_string(),
+        )
+    } else {
+        (
+            "Search Images Offline: `img <keywords>` or `图 <keywords>`".to_string(),
+            "Powered by local EmbeddingGemma 2 · Press Enter to open AI & Models settings"
+                .to_string(),
+        )
+    };
+
+    ResultRow {
+        id: "open-settings:ai".to_string(),
+        title,
+        subtitle,
+        path: Some("open-settings:ai".to_string()),
+        kind: ResultKind::Settings,
+        availability: None,
+        category_badge: Some("IMG".to_string()),
+        icon_data_uri: None,
+        symbol: Some("image".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    }
 }
 
 fn is_tr_command(raw: &str) -> bool {
@@ -2391,6 +2526,38 @@ mod tests {
                 "expected Settings row for `{q}`"
             );
         }
+
+        // Phase 4: `img` / `图` prefix prompts and non-hijacking of normal filenames.
+        for q in ["img", "图", "img sunset beach", "图 日落海滩"] {
+            let img_rows = evaluate_search_with_services(
+                &QueryState {
+                    query: q.to_string(),
+                    ..Default::default()
+                },
+                &services,
+            );
+            assert_eq!(img_rows.len(), 1, "query `{q}`: {img_rows:?}");
+            assert_eq!(img_rows[0].kind, ResultKind::Settings);
+            assert_eq!(img_rows[0].id, "open-settings:ai");
+            assert_eq!(img_rows[0].category_badge.as_deref(), Some("IMG"));
+        }
+
+        let normal_img_name = root.join("image-notes.txt");
+        fs::write(&normal_img_name, "normal file").unwrap();
+        engine.index_directory(&root, false).unwrap();
+        let non_command_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "image-notes".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert!(
+            non_command_rows
+                .iter()
+                .any(|r| r.kind == ResultKind::File && r.title == "image-notes.txt"),
+            "normal filename `image-notes` must not be hijacked by img command: {non_command_rows:?}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

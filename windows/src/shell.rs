@@ -6,8 +6,16 @@ use crate::bookmarks::BookmarkLibrary;
 use crate::clipboard::{ClipboardHistoryStore, ClipboardTracker};
 use crate::currency::CurrencyRateStore;
 use crate::engine::EngineHandle;
+use crate::gemma_runtime::{
+    GemmaHomeStatus, HardwareCapability, Sha256, default_gemma_home, detect_hardware_capability,
+    inspect_gemma_home,
+};
 use crate::hotkey::{HotKeyConfig, HotKeyStatus};
 use crate::icons::FileIconCache;
+use crate::mft::{
+    MftAccessState, MftScanOutcome, NtfsVolumeInfo, detect_ntfs_volumes, enumerate_ntfs_mft,
+    parse_usn_enum_buffer,
+};
 use crate::preview::{
     HydrationEvent, PreviewOutcome, PreviewResourceRegistry, hydrate_with_driver,
     is_allowed_webview_url, preview_xlsx_via_ffi, render_preview,
@@ -15,9 +23,10 @@ use crate::preview::{
 };
 use crate::protocol::{
     ContextActionItem, FileDiagnosisView, FileDialogBanner, HostToUi, HotKeyStatusView,
-    IndexScopeView, OverlayState, PanelGeometry, PreviewPayload, PreviewUiState, QuickSwitchFolder,
-    ResultKind, ResultRow, ScopeBreadcrumb, SettingsSnapshot, TranslationProviderView,
-    TranslationStateView, UiToHost,
+    ImageOcrStatusView, IndexScopeView, LocalGemmaStatusView, MftStatusView, MftVolumeView,
+    OverlayState, PanelGeometry, PreviewPayload, PreviewUiState, QuickSwitchFolder, ResultKind,
+    ResultRow, ScopeBreadcrumb, SettingsSnapshot, TranslationProviderView, TranslationStateView,
+    UiToHost, UpdateStatusView,
 };
 use crate::quick_switch::{
     DialogAdapter, DialogContext, DialogKind, SwitchOutcome, execute_quick_switch,
@@ -32,6 +41,10 @@ use crate::selection::{
 use crate::settings::{WinSettings, get_launch_at_login, set_launch_at_login};
 use crate::snippets::{SnippetLibrary, expand_template_now};
 use crate::translation::{parse_ai_query, stream_prompt, validate_endpoint};
+use crate::updater::{
+    UpdateCheckOutcome, WindowsReleaseManifest, is_newer_version, parse_release_manifest,
+    verify_file_sha256,
+};
 use crate::webview::{PREVIEW_ORIGIN, UI_ORIGIN, resolve_virtual_request};
 use crate::window_mgmt::{
     DisplayWorkArea, RectPx, WindowCommand, WindowController, WindowLayoutPlanner,
@@ -44,9 +57,16 @@ use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+const RELEASES_PAGE_URL: &str = "https://github.com/Surfire/Lumen/releases";
+
+fn cached_hardware_capability() -> &'static HardwareCapability {
+    static HW: OnceLock<HardwareCapability> = OnceLock::new();
+    HW.get_or_init(detect_hardware_capability)
+}
 
 /// Runs the interactive Windows launcher message loop or `--smoke` self-check.
 pub fn run(smoke: bool) -> Result<()> {
@@ -153,6 +173,23 @@ pub enum HostEffect {
     IndexExternalVolume(PathBuf),
     OpenDataDir(PathBuf),
     OpenUrl(String),
+    StartGemmaDownload {
+        include_projector: bool,
+        cancel: Arc<AtomicBool>,
+    },
+    TriggerGemmaIndex,
+    WarmGemmaSession,
+    OpenGemmaDir(PathBuf),
+    CheckForUpdates,
+    DownloadVerifiedUpdate {
+        manifest: WindowsReleaseManifest,
+        dest_dir: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
+    LaunchVerifiedUpdate {
+        path: PathBuf,
+        expected_sha256: String,
+    },
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -225,6 +262,18 @@ pub struct HostCore {
     preview_hydration_cancel: Arc<AtomicBool>,
     ai_request_gen: u64,
     ai_cancel: Arc<AtomicBool>,
+    cached_mft_volumes: Vec<NtfsVolumeInfo>,
+    cached_ocr_languages: Vec<String>,
+    cached_gemma_home: Option<GemmaHomeStatus>,
+    cached_gemma_counts: (u64, u64),
+    gemma_downloading: bool,
+    gemma_indexing: bool,
+    gemma_progress_pct: Option<u8>,
+    gemma_status_msg: Option<String>,
+    gemma_cancel: Arc<AtomicBool>,
+    update_status: UpdateStatusView,
+    update_manifest: Option<WindowsReleaseManifest>,
+    update_cancel: Arc<AtomicBool>,
 }
 
 impl HostCore {
@@ -331,6 +380,21 @@ impl HostCore {
             preview_hydration_cancel: Arc::new(AtomicBool::new(false)),
             ai_request_gen: 0,
             ai_cancel: Arc::new(AtomicBool::new(false)),
+            cached_mft_volumes: Vec::new(),
+            cached_ocr_languages: Vec::new(),
+            cached_gemma_home: None,
+            cached_gemma_counts: (0, 0),
+            gemma_downloading: false,
+            gemma_indexing: false,
+            gemma_progress_pct: None,
+            gemma_status_msg: None,
+            gemma_cancel: Arc::new(AtomicBool::new(false)),
+            update_status: UpdateStatusView {
+                state: "idle".to_string(),
+                ..UpdateStatusView::default()
+            },
+            update_manifest: None,
+            update_cancel: Arc::new(AtomicBool::new(false)),
         };
         core.refresh_results();
         core
@@ -598,6 +662,17 @@ impl HostCore {
         }
     }
 
+    pub fn refresh_gemma_cache(&mut self) {
+        self.cached_gemma_home = Some(inspect_gemma_home(&default_gemma_home()));
+        self.cached_gemma_counts = self.engine.gemma_coverage_counts();
+    }
+
+    pub fn refresh_settings_probes(&mut self) {
+        self.cached_mft_volumes = detect_ntfs_volumes();
+        self.cached_ocr_languages = lumen::available_ocr_languages();
+        self.refresh_gemma_cache();
+    }
+
     pub fn settings_snapshot(&self) -> SettingsSnapshot {
         let active_id = self.settings.active_ai_provider().map(|p| p.id.as_str());
         let ai_providers = self
@@ -614,7 +689,48 @@ impl HostCore {
             })
             .collect();
 
+        let hw = cached_hardware_capability();
+        let gemma_home = self
+            .cached_gemma_home
+            .clone()
+            .unwrap_or_else(|| inspect_gemma_home(&default_gemma_home()));
+        let (semantic_chunks, image_vectors) = if self.cached_gemma_home.is_some() {
+            self.cached_gemma_counts
+        } else {
+            self.engine.gemma_coverage_counts()
+        };
+        let gemma_status = LocalGemmaStatusView {
+            vulkan_available: hw.vulkan_available,
+            gpu_name: hw.gpu_name.clone(),
+            vram_mb: hw.vram_mb,
+            avx2_available: hw.avx2_available,
+            recommended_backend: hw.recommended_backend.clone(),
+            home_dir: gemma_home.home.to_string_lossy().into_owned(),
+            has_model: gemma_home.has_model,
+            has_projector: gemma_home.has_projector,
+            has_runtime: gemma_home.has_runtime,
+            semantic_chunks,
+            image_vectors,
+            downloading: self.gemma_downloading,
+            indexing: self.gemma_indexing,
+            download_progress_pct: self.gemma_progress_pct,
+            status_message: self.gemma_status_msg.clone(),
+        };
+        let ocr_status = ImageOcrStatusView {
+            available: !self.cached_ocr_languages.is_empty(),
+            languages: self.cached_ocr_languages.clone(),
+        };
+        let mft_status = MftStatusView {
+            enabled: self.settings.mft_acceleration_enabled,
+            volumes: self
+                .cached_mft_volumes
+                .iter()
+                .map(mft_volume_to_view)
+                .collect(),
+        };
+
         SettingsSnapshot {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             theme_mode: self.settings.theme_mode.clone(),
             dark_mode: self.effective_dark_mode(),
             locale: self.settings.locale.clone(),
@@ -652,6 +768,13 @@ impl HostCore {
                 .map(|p| p.to_string_lossy().into_owned()),
             scripts: self.scripts.views(),
             data_dir: self.data_dir.to_string_lossy().into_owned(),
+            gemma_status,
+            ocr_status,
+            mft_status,
+            mft_acceleration_enabled: self.settings.mft_acceleration_enabled,
+            gemma_semantic_enabled: self.settings.gemma_semantic_enabled,
+            auto_check_updates: self.settings.auto_check_updates,
+            update_status: self.update_status.clone(),
         }
     }
 
@@ -775,13 +898,17 @@ impl HostCore {
             UiToHost::CancelPreviewHydration => self.handle_cancel_preview_hydration(),
             UiToHost::OpenSettings { tab } => {
                 self.dismiss_transient_state();
+                self.refresh_settings_probes();
                 vec![
                     HostEffect::HideFloatingPreview,
                     HostEffect::HidePanel,
                     HostEffect::OpenSettingsWindow(tab),
                 ]
             }
-            UiToHost::RequestSettingsSnapshot => vec![self.settings_snapshot_effect()],
+            UiToHost::RequestSettingsSnapshot => {
+                self.refresh_settings_probes();
+                vec![self.settings_snapshot_effect()]
+            }
             UiToHost::StripCapturedContext => {
                 self.captured_context = None;
                 self.mark_clipboard_consumed_or_stripped();
@@ -1029,6 +1156,120 @@ impl HostCore {
                 ]
             }
             UiToHost::OpenDataDir => vec![HostEffect::OpenDataDir(self.data_dir.clone())],
+            UiToHost::SetMftAcceleration { enabled } => {
+                self.settings.mft_acceleration_enabled = enabled;
+                self.refresh_settings_probes();
+                let mut effects = self.persist_settings();
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(if enabled {
+                    "Enabled opt-in NTFS MFT indexing (non-elevated)"
+                } else {
+                    "Disabled NTFS MFT indexing"
+                }));
+                effects
+            }
+            UiToHost::SetGemmaSemanticEnabled { enabled } => {
+                self.settings.gemma_semantic_enabled = enabled;
+                self.refresh_gemma_cache();
+                let mut effects = self.persist_settings();
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(if enabled {
+                    "Enabled local EmbeddingGemma 2 semantic search"
+                } else {
+                    "Disabled local semantic search"
+                }));
+                effects
+            }
+            UiToHost::RefreshGemmaStatus => {
+                self.refresh_settings_probes();
+                vec![self.settings_snapshot_effect()]
+            }
+            UiToHost::DownloadGemmaAssets { include_projector } => {
+                if self.gemma_downloading {
+                    return vec![toast_info("EmbeddingGemma 2 download already in progress")];
+                }
+                self.gemma_downloading = true;
+                self.gemma_progress_pct = Some(0);
+                self.gemma_status_msg = Some("Starting EmbeddingGemma 2 download...".to_string());
+                self.gemma_cancel = Arc::new(AtomicBool::new(false));
+                let cancel = Arc::clone(&self.gemma_cancel);
+                vec![
+                    self.settings_snapshot_effect(),
+                    HostEffect::StartGemmaDownload {
+                        include_projector,
+                        cancel,
+                    },
+                ]
+            }
+            UiToHost::CancelGemmaDownload => {
+                self.gemma_cancel.store(true, Ordering::Release);
+                if self.gemma_downloading {
+                    self.gemma_status_msg = Some("Cancelling download...".to_string());
+                }
+                vec![self.settings_snapshot_effect()]
+            }
+            UiToHost::TriggerGemmaIndex => {
+                if self.gemma_indexing {
+                    return vec![toast_info("EmbeddingGemma indexing already in progress")];
+                }
+                self.gemma_indexing = true;
+                self.gemma_status_msg =
+                    Some("Verifying EmbeddingGemma 2 assets and indexing...".to_string());
+                vec![
+                    self.settings_snapshot_effect(),
+                    HostEffect::TriggerGemmaIndex,
+                ]
+            }
+            UiToHost::OpenGemmaDir => vec![HostEffect::OpenGemmaDir(default_gemma_home())],
+            UiToHost::CheckForUpdates => {
+                if self.update_status.state == "checking"
+                    || self.update_status.state == "downloading"
+                {
+                    return vec![self.settings_snapshot_effect()];
+                }
+                self.update_status.state = "checking".to_string();
+                self.update_status.error = None;
+                vec![self.settings_snapshot_effect(), HostEffect::CheckForUpdates]
+            }
+            UiToHost::DownloadVerifiedUpdate => {
+                if self.update_status.state == "downloading" {
+                    return vec![toast_info("Update download already in progress")];
+                }
+                let Some(manifest) = self.update_manifest.clone() else {
+                    return vec![toast_error("Check for updates first before downloading")];
+                };
+                self.update_status.state = "downloading".to_string();
+                self.update_status.error = None;
+                self.update_status.sha256_verified = false;
+                self.update_status.installer_path = None;
+                self.update_cancel = Arc::new(AtomicBool::new(false));
+                vec![
+                    self.settings_snapshot_effect(),
+                    HostEffect::DownloadVerifiedUpdate {
+                        manifest,
+                        dest_dir: self.data_dir.join("Updates"),
+                        cancel: Arc::clone(&self.update_cancel),
+                    },
+                ]
+            }
+            UiToHost::OpenReleasesPage => {
+                vec![HostEffect::OpenUrl(RELEASES_PAGE_URL.to_string())]
+            }
+            UiToHost::LaunchVerifiedUpdate => {
+                let Some(path) = self.update_status.installer_path.clone() else {
+                    return vec![toast_error("Download and verify an update installer first")];
+                };
+                let Some(expected_sha256) = self.update_status.expected_sha256.clone() else {
+                    return vec![toast_error("Missing expected SHA-256 for installer")];
+                };
+                if !self.update_status.sha256_verified {
+                    return vec![toast_error("Installer SHA-256 has not been verified")];
+                }
+                vec![HostEffect::LaunchVerifiedUpdate {
+                    path: PathBuf::from(path),
+                    expected_sha256,
+                }]
+            }
         }
     }
 
@@ -1058,9 +1299,28 @@ impl HostCore {
         if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
             effects.extend(self.refresh_inline_preview_for_selection());
         }
+        if self.settings.gemma_semantic_enabled && self.should_warm_semantic_for_query() {
+            effects.push(HostEffect::WarmGemmaSession);
+        }
         effects.push(self.state_update_effect());
         effects.push(HostEffect::ResizePanel);
         effects
+    }
+
+    fn should_warm_semantic_for_query(&self) -> bool {
+        let trimmed = self.query.trim();
+        if !self.scope_stack.is_empty() || trimmed.is_empty() || self.engine.is_gemma_session_warm()
+        {
+            return false;
+        }
+        let multi_term = trimmed.split_whitespace().count() >= 2
+            || (trimmed.chars().count() >= 4
+                && trimmed
+                    .chars()
+                    .any(|c| ('\u{3400}'..='\u{9FFF}').contains(&c)));
+        multi_term
+            && lumen::query_allows_semantic(trimmed)
+            && self.engine.is_gemma_semantic_searchable()
     }
 
     fn handle_move_selection(&mut self, delta: i32) -> Vec<HostEffect> {
@@ -2165,6 +2425,181 @@ impl HostCore {
             self.scripts = ScriptCatalog::default();
         }
     }
+
+    /// Processes Gemma download progress ticks pushed from the WinHTTP background thread.
+    pub fn handle_gemma_download_progress(
+        &mut self,
+        pct: Option<u8>,
+        message: String,
+    ) -> Vec<HostEffect> {
+        if !self.gemma_downloading {
+            return Vec::new();
+        }
+        self.gemma_progress_pct = pct;
+        self.gemma_status_msg = Some(message);
+        vec![self.settings_snapshot_effect()]
+    }
+
+    /// Processes Gemma asset download completion/cancellation/error on the host state machine.
+    pub fn handle_gemma_download_finished(
+        &mut self,
+        result: Result<(), String>,
+        cancelled: bool,
+    ) -> Vec<HostEffect> {
+        self.gemma_downloading = false;
+        self.gemma_progress_pct = None;
+        self.refresh_gemma_cache();
+        match result {
+            Ok(()) => {
+                self.gemma_status_msg =
+                    Some("EmbeddingGemma 2 weights verified and ready".to_string());
+                vec![
+                    self.settings_snapshot_effect(),
+                    toast_info("EmbeddingGemma 2 models downloaded and verified"),
+                ]
+            }
+            Err(_) if cancelled => {
+                self.gemma_status_msg = Some("Download cancelled".to_string());
+                vec![
+                    self.settings_snapshot_effect(),
+                    toast_info("Cancelled EmbeddingGemma 2 download"),
+                ]
+            }
+            Err(err) => {
+                self.gemma_status_msg = Some(format!("Download failed: {err}"));
+                vec![
+                    self.settings_snapshot_effect(),
+                    toast_error(format!("EmbeddingGemma 2 download failed: {err}")),
+                ]
+            }
+        }
+    }
+
+    /// Processes background Gemma semantic/image batch indexing completion.
+    pub fn handle_gemma_index_finished(
+        &mut self,
+        result: Result<(usize, usize), String>,
+    ) -> Vec<HostEffect> {
+        self.gemma_indexing = false;
+        self.refresh_gemma_cache();
+        match result {
+            Ok((chunks, images)) => {
+                self.gemma_status_msg = Some(format!(
+                    "Indexed {chunks} semantic chunks and {images} images"
+                ));
+                vec![
+                    self.settings_snapshot_effect(),
+                    toast_info(format!(
+                        "Gemma index complete ({chunks} chunks, {images} images)"
+                    )),
+                ]
+            }
+            Err(err) => {
+                self.gemma_status_msg = Some(err.clone());
+                vec![
+                    self.settings_snapshot_effect(),
+                    toast_error(format!("Gemma indexing failed: {err}")),
+                ]
+            }
+        }
+    }
+
+    /// Processes background update feed check results.
+    pub fn handle_update_check_completed(
+        &mut self,
+        outcome: UpdateCheckOutcome,
+    ) -> Vec<HostEffect> {
+        match outcome {
+            UpdateCheckOutcome::Available(manifest) => {
+                let ver = manifest.version.clone();
+                self.update_manifest = Some(manifest.clone());
+                self.update_status = UpdateStatusView {
+                    state: "available".to_string(),
+                    latest_version: Some(ver.clone()),
+                    notes: (!manifest.notes.trim().is_empty()).then_some(manifest.notes),
+                    download_url: Some(manifest.url),
+                    expected_sha256: Some(manifest.sha256),
+                    installer_path: None,
+                    sha256_verified: false,
+                    error: None,
+                };
+                vec![
+                    self.settings_snapshot_effect(),
+                    toast_info(format!("Lumen v{ver} is available")),
+                ]
+            }
+            UpdateCheckOutcome::UpToDate { latest, .. } => {
+                self.update_manifest = None;
+                self.update_status = UpdateStatusView {
+                    state: "up_to_date".to_string(),
+                    latest_version: Some(latest),
+                    ..UpdateStatusView::default()
+                };
+                vec![
+                    self.settings_snapshot_effect(),
+                    toast_info("Lumen is up to date"),
+                ]
+            }
+            UpdateCheckOutcome::Error(err) => {
+                self.update_status = UpdateStatusView {
+                    state: "error".to_string(),
+                    error: Some(err.clone()),
+                    ..UpdateStatusView::default()
+                };
+                vec![
+                    self.settings_snapshot_effect(),
+                    toast_error(format!("Update check failed: {err}")),
+                ]
+            }
+        }
+    }
+
+    /// Processes verified installer download completion.
+    pub fn handle_update_download_completed(
+        &mut self,
+        result: Result<PathBuf, String>,
+    ) -> Vec<HostEffect> {
+        match result {
+            Ok(path) => {
+                self.update_status.state = "downloaded".to_string();
+                self.update_status.sha256_verified = true;
+                self.update_status.installer_path = Some(path.to_string_lossy().into_owned());
+                self.update_status.error = None;
+                vec![
+                    self.settings_snapshot_effect(),
+                    toast_info("Verified update installer is ready to install"),
+                ]
+            }
+            Err(err) => {
+                self.update_status.state = "error".to_string();
+                self.update_status.sha256_verified = false;
+                self.update_status.installer_path = None;
+                self.update_status.error = Some(err.clone());
+                vec![
+                    self.settings_snapshot_effect(),
+                    toast_error(format!("Update download failed: {err}")),
+                ]
+            }
+        }
+    }
+}
+
+fn mft_volume_to_view(vol: &NtfsVolumeInfo) -> MftVolumeView {
+    let access_state = match vol.access_state {
+        MftAccessState::Available => "available",
+        MftAccessState::RequiresElevation => "requires_elevation",
+        MftAccessState::NotNtfs => "not_ntfs",
+        MftAccessState::Unavailable => "unavailable",
+    };
+    MftVolumeView {
+        drive_letter: vol.drive_letter.clone(),
+        root_path: vol.root_path.clone(),
+        volume_label: vol.volume_label.clone(),
+        filesystem: vol.filesystem.clone(),
+        mft_accessible: vol.mft_accessible,
+        access_state: access_state.to_string(),
+        fallback_reason: vol.fallback_reason.clone(),
+    }
 }
 
 fn ai_provider_secret_key(provider_id: &str) -> String {
@@ -2366,6 +2801,11 @@ mod windows_host {
         write_clipboard_text_with_seq,
     };
     use crate::engine::EngineEvent;
+    use crate::gemma_runtime::{
+        GEMMA_MODEL_FILENAME, GEMMA_MODEL_SHA256, GEMMA_MODEL_SIZE, GEMMA_PROJECTOR_FILENAME,
+        GEMMA_PROJECTOR_SHA256, GEMMA_PROJECTOR_SIZE, GemmaMirror, download_verified_file,
+        model_download_url, projector_download_url, verify_file_size_and_sha256,
+    };
     use crate::hotkey::HotKeyRegistration;
     use crate::icons::load_embedded_app_icon;
     use crate::preview::hydrate_cloud_placeholder;
@@ -2377,6 +2817,9 @@ mod windows_host {
     use crate::translation::{list_models, test_provider};
     use crate::tray::{
         CMD_TRAY_QUIT, CMD_TRAY_REINDEX, CMD_TRAY_SETTINGS, CMD_TRAY_SHOW, TrayController,
+    };
+    use crate::updater::{
+        check_for_updates, download_verified_installer, launch_verified_installer,
     };
     use crate::webview::{WebViewConfig, WebViewHost};
     use std::cell::{Cell, RefCell};
@@ -2480,6 +2923,20 @@ mod windows_host {
             name: String,
             result: Result<(), String>,
         },
+        GemmaDownloadProgress {
+            pct: Option<u8>,
+            message: String,
+        },
+        GemmaDownloadFinished {
+            result: Result<(), String>,
+            cancelled: bool,
+        },
+        GemmaIndexFinished {
+            result: Result<(usize, usize), String>,
+        },
+        GemmaSessionWarmed,
+        UpdateCheckCompleted(UpdateCheckOutcome),
+        UpdateDownloadCompleted(Result<PathBuf, String>),
     }
 
     struct SingleInstanceGuard(HANDLE);
@@ -2723,6 +3180,7 @@ mod windows_host {
         aux_tx: Sender<AuxHostEvent>,
         bookmarks_refreshing: Cell<bool>,
         currency_refreshing: Cell<bool>,
+        gemma_warming: Cell<bool>,
         last_bookmarks_refresh: Cell<Option<Instant>>,
         user_data_dir: PathBuf,
         shutting_down: Cell<bool>,
@@ -3246,6 +3704,180 @@ mod windows_host {
                 });
         }
 
+        fn spawn_gemma_download(&self, include_projector: bool, cancel: Arc<AtomicBool>) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-gemma-dl".to_string())
+                .spawn(move || {
+                    let home = default_gemma_home();
+                    let mut assets = vec![(
+                        "text model",
+                        home.join(GEMMA_MODEL_FILENAME),
+                        GEMMA_MODEL_SIZE,
+                        GEMMA_MODEL_SHA256,
+                        model_download_url(GemmaMirror::HuggingFace),
+                        model_download_url(GemmaMirror::HfMirror),
+                    )];
+                    if include_projector {
+                        assets.push((
+                            "image projector",
+                            home.join(GEMMA_PROJECTOR_FILENAME),
+                            GEMMA_PROJECTOR_SIZE,
+                            GEMMA_PROJECTOR_SHA256,
+                            projector_download_url(GemmaMirror::HuggingFace),
+                            projector_download_url(GemmaMirror::HfMirror),
+                        ));
+                    }
+                    let total_all: u64 = assets.iter().map(|a| a.2).sum();
+                    let mut completed: u64 = 0;
+                    let mut last_pct: Option<u8> = None;
+                    let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+                    let mut run = || -> Result<()> {
+                        ensure_private_dir(&home)?;
+                        for (label, dest, size, sha256, primary_url, mirror_url) in assets {
+                            if cancel.load(Ordering::Relaxed) {
+                                anyhow::bail!("download cancelled");
+                            }
+                            if verify_file_size_and_sha256(&dest, size, sha256).is_ok() {
+                                completed = completed.saturating_add(size);
+                                let pct = ((completed.saturating_mul(100)) / total_all.max(1)).min(100) as u8;
+                                last_pct = Some(pct);
+                                let _ = tx.send(AuxHostEvent::GemmaDownloadProgress {
+                                    pct: Some(pct),
+                                    message: format!("Verified {label} ({pct}%)"),
+                                });
+                                post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                                continue;
+                            }
+
+                            let mut emit_progress = |dl: u64, _total: u64| {
+                                let overall = completed.saturating_add(dl);
+                                let pct =
+                                    ((overall.saturating_mul(100)) / total_all.max(1)).min(100) as u8;
+                                if last_pct != Some(pct)
+                                    && last_emit.elapsed() >= Duration::from_millis(200)
+                                {
+                                    last_pct = Some(pct);
+                                    last_emit = Instant::now();
+                                    let mb_done = overall / (1024 * 1024);
+                                    let mb_total = total_all / (1024 * 1024);
+                                    let _ = tx.send(AuxHostEvent::GemmaDownloadProgress {
+                                        pct: Some(pct),
+                                        message: format!(
+                                            "Downloading {label}: {mb_done}/{mb_total} MB ({pct}%)"
+                                        ),
+                                    });
+                                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                                }
+                            };
+
+                            let primary_res = download_verified_file(
+                                primary_url,
+                                &dest,
+                                size,
+                                sha256,
+                                &cancel,
+                                false,
+                                &mut emit_progress,
+                            );
+                            if let Err(primary_err) = primary_res {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err(primary_err);
+                                }
+                                download_verified_file(
+                                    mirror_url,
+                                    &dest,
+                                    size,
+                                    sha256,
+                                    &cancel,
+                                    false,
+                                    &mut emit_progress,
+                                )
+                                .with_context(|| {
+                                    format!(
+                                        "primary mirror failed ({primary_err}); fallback mirror failed"
+                                    )
+                                })?;
+                            }
+                            completed = completed.saturating_add(size);
+                        }
+                        Ok(())
+                    };
+
+                    let res = run();
+                    let cancelled = cancel.load(Ordering::Relaxed);
+                    let _ = tx.send(AuxHostEvent::GemmaDownloadFinished {
+                        result: res.map_err(|e| e.to_string()),
+                        cancelled,
+                    });
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
+        fn spawn_gemma_index(&self) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let engine = self.core.borrow().engine().clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-gemma-idx".to_string())
+                .spawn(move || {
+                    let result = engine.run_gemma_index_now().map_err(|e| e.to_string());
+                    let _ = tx.send(AuxHostEvent::GemmaIndexFinished { result });
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
+        fn spawn_warm_gemma_session(&self) {
+            if self.gemma_warming.replace(true) {
+                return;
+            }
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let engine = self.core.borrow().engine().clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-gemma-warm".to_string())
+                .spawn(move || {
+                    let _ = engine.warm_gemma_session();
+                    let _ = tx.send(AuxHostEvent::GemmaSessionWarmed);
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
+        fn spawn_check_for_updates(&self) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-update-check".to_string())
+                .spawn(move || {
+                    let outcome = check_for_updates(None, env!("CARGO_PKG_VERSION"));
+                    let _ = tx.send(AuxHostEvent::UpdateCheckCompleted(outcome));
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
+        fn spawn_download_verified_update(
+            &self,
+            manifest: WindowsReleaseManifest,
+            dest_dir: PathBuf,
+            cancel: Arc<AtomicBool>,
+        ) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-update-dl".to_string())
+                .spawn(move || {
+                    let res = ensure_private_dir(&dest_dir)
+                        .and_then(|()| {
+                            download_verified_installer(&manifest, &dest_dir, &cancel, false)
+                        })
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(AuxHostEvent::UpdateDownloadCompleted(res));
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
         fn execute_window_command(&self, cmd_id: &str, target_hwnd: isize) {
             self.hide_panel();
             let Some(cmd) = parse_window_command_id(cmd_id) else {
@@ -3351,7 +3983,7 @@ mod windows_host {
             }
         }
 
-        fn drain_aux_events(&self) {
+        fn drain_aux_events(self: &Rc<Self>) {
             while let Ok(event) = self.aux_rx.try_recv() {
                 match event {
                     AuxHostEvent::CurrencyUpdated {
@@ -3396,6 +4028,45 @@ mod windows_host {
                             self.send_toast(format!("AI test failed ({name}): {err}"), true)
                         }
                     },
+                    AuxHostEvent::GemmaDownloadProgress { pct, message } => {
+                        let effects = self
+                            .core
+                            .borrow_mut()
+                            .handle_gemma_download_progress(pct, message);
+                        self.execute_effects(effects);
+                    }
+                    AuxHostEvent::GemmaDownloadFinished { result, cancelled } => {
+                        let effects = self
+                            .core
+                            .borrow_mut()
+                            .handle_gemma_download_finished(result, cancelled);
+                        self.execute_effects(effects);
+                    }
+                    AuxHostEvent::GemmaIndexFinished { result } => {
+                        let effects = self.core.borrow_mut().handle_gemma_index_finished(result);
+                        self.execute_effects(effects);
+                    }
+                    AuxHostEvent::GemmaSessionWarmed => {
+                        self.gemma_warming.set(false);
+                        self.core.borrow_mut().refresh_results();
+                        let msg = self.core.borrow().state_update_message();
+                        self.send_to_ui(msg);
+                        self.resize_main_only();
+                    }
+                    AuxHostEvent::UpdateCheckCompleted(outcome) => {
+                        let effects = self
+                            .core
+                            .borrow_mut()
+                            .handle_update_check_completed(outcome);
+                        self.execute_effects(effects);
+                    }
+                    AuxHostEvent::UpdateDownloadCompleted(result) => {
+                        let effects = self
+                            .core
+                            .borrow_mut()
+                            .handle_update_download_completed(result);
+                        self.execute_effects(effects);
+                    }
                 }
             }
         }
@@ -3560,6 +4231,45 @@ mod windows_host {
                             self.send_toast(err.to_string(), true);
                         }
                     }
+                    HostEffect::StartGemmaDownload {
+                        include_projector,
+                        cancel,
+                    } => {
+                        self.spawn_gemma_download(include_projector, cancel);
+                    }
+                    HostEffect::TriggerGemmaIndex => {
+                        self.spawn_gemma_index();
+                    }
+                    HostEffect::WarmGemmaSession => {
+                        self.spawn_warm_gemma_session();
+                    }
+                    HostEffect::OpenGemmaDir(dir) => {
+                        let _ = ensure_private_dir(&dir);
+                        if let Err(err) = execute_action("open", &dir.to_string_lossy()) {
+                            self.send_toast(format!("Failed to open Gemma folder: {err}"), true);
+                        }
+                    }
+                    HostEffect::CheckForUpdates => {
+                        self.spawn_check_for_updates();
+                    }
+                    HostEffect::DownloadVerifiedUpdate {
+                        manifest,
+                        dest_dir,
+                        cancel,
+                    } => {
+                        self.spawn_download_verified_update(manifest, dest_dir, cancel);
+                    }
+                    HostEffect::LaunchVerifiedUpdate {
+                        path,
+                        expected_sha256,
+                    } => {
+                        if let Err(err) = launch_verified_installer(&path, &expected_sha256) {
+                            self.send_toast(
+                                format!("Failed to launch verified update: {err}"),
+                                true,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -3568,8 +4278,13 @@ mod windows_host {
             if self.shutting_down.replace(true) {
                 return;
             }
-            self.core.borrow_mut().cancel_preview_hydration();
-            self.core.borrow_mut().cancel_ai_prompt();
+            {
+                let mut core = self.core.borrow_mut();
+                core.cancel_preview_hydration();
+                core.cancel_ai_prompt();
+                core.gemma_cancel.store(true, Ordering::Release);
+                core.update_cancel.store(true, Ordering::Release);
+            }
             self.tray.borrow_mut().remove();
             if let Some(mut hk) = self.hotkey.borrow_mut().take() {
                 hk.unregister();
@@ -3698,6 +4413,7 @@ mod windows_host {
             aux_tx,
             bookmarks_refreshing: Cell::new(false),
             currency_refreshing: Cell::new(false),
+            gemma_warming: Cell::new(false),
             last_bookmarks_refresh: Cell::new(None),
             user_data_dir: user_data_dir.clone(),
             shutting_down: Cell::new(false),
@@ -3849,6 +4565,9 @@ mod windows_host {
             }
             WM_APP_ENGINE_EVENT => {
                 runtime.core.borrow_mut().refresh_results();
+                if runtime.settings_window.hwnd().is_some() {
+                    runtime.core.borrow_mut().refresh_gemma_cache();
+                }
                 let msg = runtime.core.borrow().state_update_message();
                 runtime.send_to_ui(msg);
                 runtime.push_settings_snapshot();
@@ -4008,6 +4727,7 @@ mod windows_host {
 struct SmokeReport {
     ok: bool,
     platform: &'static str,
+    app_version: String,
     dpi_and_geometry: serde_json::Value,
     hotkey: serde_json::Value,
     app_catalog: serde_json::Value,
@@ -4027,6 +4747,16 @@ struct SmokeReport {
     fx_offline_31_currencies_ok: bool,
     bookmarks_incremental_ok: bool,
     translation_loopback_sse_ok: bool,
+    ocr_languages: Vec<String>,
+    ocr_roundtrip_ok: bool,
+    wic_thumbnail_ok: bool,
+    gemma_vulkan_available: bool,
+    gemma_gpu_name: Option<String>,
+    gemma_avx2_available: bool,
+    gemma_backend: String,
+    mft_ntfs_volumes: usize,
+    mft_fallback_ok: bool,
+    updater_sha256_ok: bool,
 }
 
 struct SmokeTempDir(PathBuf);
@@ -4941,6 +5671,16 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
         "explorer_folders_count": explorer_folders.len(),
     });
 
+    // Phase 4 checks: OCR, WIC thumbnail, Gemma hardware probe, MFT fallback, Updater SHA-256.
+    let ocr_languages = lumen::available_ocr_languages();
+    let (ocr_roundtrip_ok, wic_thumbnail_ok) =
+        verify_phase4_ocr_and_wic(&smoke_root, &ocr_languages)?;
+
+    let hw = cached_hardware_capability();
+    let mft_volumes = detect_ntfs_volumes();
+    let mft_fallback_ok = verify_phase4_mft_fallback(&mft_volumes)?;
+    let updater_sha256_ok = verify_phase4_updater_sha256(&smoke_root)?;
+
     let report = SmokeReport {
         ok: true,
         platform: if cfg!(windows) {
@@ -4948,6 +5688,7 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
         } else {
             "non_windows"
         },
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         dpi_and_geometry,
         hotkey,
         app_catalog,
@@ -4967,6 +5708,16 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
         fx_offline_31_currencies_ok,
         bookmarks_incremental_ok,
         translation_loopback_sse_ok,
+        ocr_languages,
+        ocr_roundtrip_ok,
+        wic_thumbnail_ok,
+        gemma_vulkan_available: hw.vulkan_available,
+        gemma_gpu_name: hw.gpu_name.clone(),
+        gemma_avx2_available: hw.avx2_available,
+        gemma_backend: hw.recommended_backend.clone(),
+        mft_ntfs_volumes: mft_volumes.len(),
+        mft_fallback_ok,
+        updater_sha256_ok,
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -5037,6 +5788,16 @@ fn build_minimal_smoke_xlsx() -> Result<Vec<u8>> {
 }
 
 fn build_minimal_png(width: u32, height: u32) -> Vec<u8> {
+    let mut rgb = vec![0u8; (width as usize) * (height as usize) * 3];
+    for pixel in rgb.chunks_exact_mut(3) {
+        pixel[0] = 0x9A;
+        pixel[1] = 0x62;
+        pixel[2] = 0x20;
+    }
+    encode_rgb_png(width, height, &rgb)
+}
+
+fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
         for &byte in data {
@@ -5074,27 +5835,37 @@ fn build_minimal_png(width: u32, height: u32) -> Vec<u8> {
     ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
 
-    let row_bytes = 1 + (width as usize) * 3;
+    let row_rgb = (width as usize) * 3;
+    let row_bytes = 1 + row_rgb;
     let mut raw = vec![0u8; row_bytes * (height as usize)];
     for y in 0..height as usize {
         let row_start = y * row_bytes;
         raw[row_start] = 0; // filter None
-        for x in 0..width as usize {
-            let px = row_start + 1 + x * 3;
-            raw[px] = 0x9A;
-            raw[px + 1] = 0x62;
-            raw[px + 2] = 0x20;
+        let src_start = y * row_rgb;
+        if src_start + row_rgb <= rgb.len() {
+            raw[row_start + 1..row_start + row_bytes]
+                .copy_from_slice(&rgb[src_start..src_start + row_rgb]);
         }
     }
 
-    // Stored-block zlib stream (valid DEFLATE with zero external crate needed).
-    let len = raw.len() as u16;
-    let nlen = !len;
-    let mut zlib = Vec::with_capacity(2 + 5 + raw.len() + 4);
-    zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
-    zlib.extend_from_slice(&len.to_le_bytes());
-    zlib.extend_from_slice(&nlen.to_le_bytes());
-    zlib.extend_from_slice(&raw);
+    // Stored-block zlib stream supporting arbitrarily large uncompressed images.
+    const MAX_STORED_BLOCK: usize = 65_535;
+    let total_chunks = raw.len().div_ceil(MAX_STORED_BLOCK).max(1);
+    let mut zlib = Vec::with_capacity(2 + total_chunks * 5 + raw.len() + 4);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    if raw.is_empty() {
+        zlib.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    } else {
+        for (idx, chunk) in raw.chunks(MAX_STORED_BLOCK).enumerate() {
+            let is_final = idx + 1 == total_chunks;
+            zlib.push(if is_final { 0x01 } else { 0x00 });
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&nlen.to_le_bytes());
+            zlib.extend_from_slice(chunk);
+        }
+    }
     zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
 
     let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -5102,6 +5873,350 @@ fn build_minimal_png(width: u32, height: u32) -> Vec<u8> {
     push_chunk(&mut png, b"IDAT", &zlib);
     push_chunk(&mut png, b"IEND", &[]);
     png
+}
+
+fn verify_phase4_ocr_and_wic(smoke_root: &Path, ocr_languages: &[String]) -> Result<(bool, bool)> {
+    #[cfg(windows)]
+    {
+        let ocr_png = render_smoke_ocr_banner_png(320, 96, "Lumen 2026 测试")?;
+        let wic_ok = verify_wic_png_decode_and_scale(&ocr_png, 320, 96);
+        if !wic_ok {
+            anyhow::bail!("WIC PNG decode and IWICBitmapScaler smoke check failed");
+        }
+
+        let ocr_ok = if ocr_languages.is_empty() {
+            lumen::ocr_image_bytes(&ocr_png).is_err()
+        } else {
+            let text = lumen::ocr_image_bytes(&ocr_png)
+                .context("WinRT ocr_image_bytes failed on synthetic GDI banner")?;
+            if !text.to_ascii_lowercase().contains("lumen") {
+                anyhow::bail!("WinRT OCR did not recognize 'Lumen' in banner: {text:?}");
+            }
+            let ocr_dir = smoke_root.join("ocr-smoke");
+            fs::create_dir_all(&ocr_dir)?;
+            let banner_path = ocr_dir.join("ocr-banner.png");
+            fs::write(&banner_path, &ocr_png)?;
+            let ocr_db = smoke_root.join("ocr-smoke.sqlite");
+            let scope = lumen::Scope {
+                roots: vec![ocr_dir.clone()],
+                ..lumen::Scope::default()
+            };
+            lumen::scan(&ocr_db, &scope)?;
+            lumen::apply_content_scope_with_image_ocr(&ocr_db, vec![ocr_dir], false, true)?;
+            lumen::index_content(&ocr_db, 16)?;
+            let hits = lumen::search(&ocr_db, "Lumen", lumen::Mode::Text, 10)?;
+            if !hits.iter().any(|h| h.name == "ocr-banner.png") {
+                anyhow::bail!("OCR-indexed banner missing from FTS5 search hits: {hits:?}");
+            }
+            true
+        };
+        Ok((ocr_ok, wic_ok))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (smoke_root, ocr_languages);
+        let white = vec![0xFFu8; 64 * 32 * 3];
+        let png = encode_rgb_png(64, 32, &white);
+        let wic_ok = png.starts_with(b"\x89PNG\r\n\x1a\n");
+        let ocr_ok = lumen::ocr_image_bytes(&png).is_err();
+        if !wic_ok || !ocr_ok {
+            anyhow::bail!("non-Windows Phase 4 PNG/OCR fallback smoke check failed");
+        }
+        Ok((ocr_ok, wic_ok))
+    }
+}
+
+#[cfg(windows)]
+fn render_smoke_ocr_banner_png(width: u32, height: u32, text: &str) -> Result<Vec<u8>> {
+    use std::mem::size_of;
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{
+        ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
+        CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
+        DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+        SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+    };
+    use windows::core::w;
+
+    struct DcGuard(HDC);
+    impl Drop for DcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    struct SelectedGuard {
+        hdc: HDC,
+        prev: HGDIOBJ,
+        owned: HGDIOBJ,
+    }
+    impl Drop for SelectedGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.prev.is_invalid() {
+                    let _ = SelectObject(self.hdc, self.prev);
+                }
+                if !self.owned.is_invalid() {
+                    let _ = DeleteObject(self.owned);
+                }
+            }
+        }
+    }
+
+    let hdc = DcGuard(unsafe { CreateCompatibleDC(None) });
+    anyhow::ensure!(!hdc.0.is_invalid(), "CreateCompatibleDC failed");
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits_ptr: *mut core::ffi::c_void = core::ptr::null_mut();
+    let hbm: HBITMAP = unsafe {
+        CreateDIBSection(Some(hdc.0), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+            .context("CreateDIBSection failed")?
+    };
+    let prev_bm = unsafe { SelectObject(hdc.0, HGDIOBJ::from(hbm)) };
+    let _bm_guard = SelectedGuard {
+        hdc: hdc.0,
+        prev: prev_bm,
+        owned: HGDIOBJ::from(hbm),
+    };
+    anyhow::ensure!(!bits_ptr.is_null(), "CreateDIBSection returned null buffer");
+
+    let pixel_count = (width as usize) * (height as usize);
+    let bgra_len = pixel_count * 4;
+    let bgra = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), bgra_len) };
+    bgra.fill(0xFF);
+
+    let font: HFONT = unsafe {
+        CreateFontW(
+            40,
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            0,
+            w!("Segoe UI"),
+        )
+    };
+    let prev_font = if !font.is_invalid() {
+        unsafe { SelectObject(hdc.0, HGDIOBJ::from(font)) }
+    } else {
+        HGDIOBJ::default()
+    };
+    let _font_guard = SelectedGuard {
+        hdc: hdc.0,
+        prev: prev_font,
+        owned: HGDIOBJ::from(font),
+    };
+
+    unsafe {
+        let _ = SetBkMode(hdc.0, TRANSPARENT);
+        let _ = SetTextColor(hdc.0, COLORREF(0x0000_0000));
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let _ = TextOutW(hdc.0, 20, 26, &wide);
+        let _ = GdiFlush();
+    }
+
+    let mut rgb = Vec::with_capacity(pixel_count * 3);
+    let (chunks, _) = bgra.as_chunks::<4>();
+    for px in chunks {
+        rgb.push(px[2]); // R
+        rgb.push(px[1]); // G
+        rgb.push(px[0]); // B
+    }
+    Ok(encode_rgb_png(width, height, &rgb))
+}
+
+#[cfg(windows)]
+fn verify_wic_png_decode_and_scale(png_bytes: &[u8], expected_w: u32, expected_h: u32) -> bool {
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, IWICImagingFactory, WICBitmapInterpolationModeFant,
+        WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = if hr == S_OK || hr == S_FALSE {
+        ComGuard(true)
+    } else if hr == RPC_E_CHANGED_MODE {
+        ComGuard(false)
+    } else {
+        return false;
+    };
+
+    let Ok(factory) = (unsafe {
+        CoCreateInstance::<_, IWICImagingFactory>(
+            &CLSID_WICImagingFactory,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+    }) else {
+        return false;
+    };
+    let Some(stream) = (unsafe { SHCreateMemStream(Some(png_bytes)) }) else {
+        return false;
+    };
+    let Ok(decoder) = (unsafe {
+        factory.CreateDecoderFromStream(&stream, core::ptr::null(), WICDecodeMetadataCacheOnDemand)
+    }) else {
+        return false;
+    };
+    let Ok(frame) = (unsafe { decoder.GetFrame(0) }) else {
+        return false;
+    };
+    let (mut w, mut h) = (0u32, 0u32);
+    if unsafe { frame.GetSize(&mut w, &mut h) }.is_err() || w != expected_w || h != expected_h {
+        return false;
+    }
+    let Ok(scaler) = (unsafe { factory.CreateBitmapScaler() }) else {
+        return false;
+    };
+    if unsafe { scaler.Initialize(&frame, 80, 24, WICBitmapInterpolationModeFant) }.is_err() {
+        return false;
+    }
+    let (mut sw, mut sh) = (0u32, 0u32);
+    unsafe { scaler.GetSize(&mut sw, &mut sh) }.is_ok() && sw == 80 && sh == 24
+}
+
+fn verify_phase4_mft_fallback(mft_volumes: &[NtfsVolumeInfo]) -> Result<bool> {
+    if parse_usn_enum_buffer(&[]).is_ok() {
+        anyhow::bail!("parse_usn_enum_buffer unexpectedly accepted empty buffer");
+    }
+
+    // Construct a minimal valid USN_RECORD_V2 enum page (`next_frn = 42`, file = "test.txt").
+    let name_utf16: Vec<u16> = "test.txt".encode_utf16().collect();
+    let name_bytes_len = name_utf16.len() * 2;
+    let rec_len = (60 + name_bytes_len).div_ceil(8) * 8;
+    let mut page = vec![0u8; 8 + rec_len];
+    page[..8].copy_from_slice(&42u64.to_le_bytes());
+    let rec = &mut page[8..];
+    rec[0..4].copy_from_slice(&(rec_len as u32).to_le_bytes());
+    rec[4..6].copy_from_slice(&2u16.to_le_bytes()); // MajorVersion = 2
+    rec[6..8].copy_from_slice(&0u16.to_le_bytes()); // MinorVersion = 0
+    rec[8..16].copy_from_slice(&100u64.to_le_bytes()); // FileReferenceNumber
+    rec[16..24].copy_from_slice(&5u64.to_le_bytes()); // ParentFileReferenceNumber
+    rec[52..56].copy_from_slice(&crate::mft::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.to_le_bytes());
+    rec[56..58].copy_from_slice(&(name_bytes_len as u16).to_le_bytes());
+    rec[58..60].copy_from_slice(&60u16.to_le_bytes());
+    for (idx, code_unit) in name_utf16.iter().enumerate() {
+        rec[60 + idx * 2..62 + idx * 2].copy_from_slice(&code_unit.to_le_bytes());
+    }
+
+    let parsed = parse_usn_enum_buffer(&page)?;
+    if parsed.next_file_reference_number != 42
+        || parsed.records.len() != 1
+        || parsed.records[0].file_name != "test.txt"
+        || !parsed.records[0].flags.is_cloud_placeholder
+    {
+        anyhow::bail!("USN enum buffer smoke check failed");
+    }
+
+    let invalid_fallback = matches!(
+        enumerate_ntfs_mft("invalid", &AtomicBool::new(false)),
+        MftScanOutcome::FallbackToStandard { .. }
+    );
+    let cancelled_ok = matches!(
+        enumerate_ntfs_mft(r"C:\", &AtomicBool::new(true)),
+        MftScanOutcome::Cancelled
+    );
+    let unused_drive_fallback = (b'D'..=b'Z')
+        .map(|b| b as char)
+        .find(|ch| {
+            let letter = format!("{ch}:");
+            !mft_volumes
+                .iter()
+                .any(|v| v.drive_letter.eq_ignore_ascii_case(&letter))
+        })
+        .is_none_or(|ch| {
+            matches!(
+                enumerate_ntfs_mft(&format!("{ch}:\\"), &AtomicBool::new(false)),
+                MftScanOutcome::FallbackToStandard { .. }
+            )
+        });
+
+    let ok = invalid_fallback && cancelled_ok && unused_drive_fallback;
+    if !ok {
+        anyhow::bail!("MFT fallback smoke check failed");
+    }
+    Ok(ok)
+}
+
+fn verify_phase4_updater_sha256(smoke_root: &Path) -> Result<bool> {
+    let payload = b"lumen-smoke-installer-payload-v1";
+    let mut hasher = Sha256::new();
+    hasher.update(payload);
+    let expected_hex = hasher.finalize_hex();
+
+    let installer_path = smoke_root.join("Lumen-Setup-Smoke.exe");
+    fs::write(&installer_path, payload)?;
+
+    let pass_ok = verify_file_sha256(&installer_path, &expected_hex).is_ok();
+    let tamper_rejected = verify_file_sha256(&installer_path, &"0".repeat(64)).is_err();
+    let semver_ok = is_newer_version("1.1.0", env!("CARGO_PKG_VERSION"))
+        && !is_newer_version(env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_VERSION"));
+
+    let valid_manifest_json = serde_json::json!({
+        "version": "1.1.0",
+        "build": "1001",
+        "url": "https://github.com/Surfire/Lumen/releases/download/v1.1.0/Lumen-Setup-1.1.0.exe",
+        "sha256": expected_hex,
+        "size": payload.len() as u64,
+        "notes": "Smoke test release"
+    });
+    let valid_ok =
+        parse_release_manifest(valid_manifest_json.to_string().as_bytes(), false).is_ok();
+    let http_rejected_json = serde_json::json!({
+        "version": "1.1.0",
+        "build": "1001",
+        "url": "http://example.com/Lumen-Setup-1.1.0.exe",
+        "sha256": expected_hex,
+        "size": payload.len() as u64,
+        "notes": "Insecure"
+    });
+    let http_rejected =
+        parse_release_manifest(http_rejected_json.to_string().as_bytes(), false).is_err();
+
+    let ok = pass_ok && tamper_rejected && semver_ok && valid_ok && http_rejected;
+    if !ok {
+        anyhow::bail!("updater SHA-256 smoke check failed");
+    }
+    Ok(ok)
 }
 
 #[cfg(test)]
@@ -5716,5 +6831,159 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected parse_window_command_id({id}) to succeed"));
             assert_eq!(parsed.id(), id);
         }
+    }
+
+    #[test]
+    fn phase4_host_core_gemma_mft_ocr_and_updater_transitions() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+
+        // Snapshot defaults on Phase 4 fields.
+        let snap_eff = core.handle_ui_message(UiToHost::RequestSettingsSnapshot);
+        let initial_snap = snap_eff
+            .iter()
+            .find_map(|e| match e {
+                HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) => Some(s.as_ref()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(initial_snap.app_version, env!("CARGO_PKG_VERSION"));
+        assert!(!initial_snap.mft_acceleration_enabled);
+        assert!(!initial_snap.gemma_semantic_enabled);
+        assert!(initial_snap.auto_check_updates);
+        assert_eq!(initial_snap.update_status.state, "idle");
+        assert!(!initial_snap.gemma_status.recommended_backend.is_empty());
+
+        // MFT + Gemma semantic toggles persist and reflect in snapshots.
+        let mft_eff = core.handle_ui_message(UiToHost::SetMftAcceleration { enabled: true });
+        assert!(mft_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.mft_acceleration_enabled && s.mft_status.enabled
+        )));
+        let sem_eff = core.handle_ui_message(UiToHost::SetGemmaSemanticEnabled { enabled: true });
+        assert!(sem_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if s.gemma_semantic_enabled
+        )));
+
+        // RefreshGemmaStatus & OpenGemmaDir
+        let refresh_eff = core.handle_ui_message(UiToHost::RefreshGemmaStatus);
+        assert!(
+            refresh_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::SendToSettings(HostToUi::SettingsSnapshot(_))))
+        );
+        let open_dir_eff = core.handle_ui_message(UiToHost::OpenGemmaDir);
+        assert!(
+            open_dir_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::OpenGemmaDir(_)))
+        );
+
+        // Gemma download start -> progress -> cancel -> finish state transitions.
+        let dl_eff = core.handle_ui_message(UiToHost::DownloadGemmaAssets {
+            include_projector: true,
+        });
+        let dl_cancel = dl_eff
+            .iter()
+            .find_map(|e| match e {
+                HostEffect::StartGemmaDownload {
+                    include_projector: true,
+                    cancel,
+                } => Some(Arc::clone(cancel)),
+                _ => None,
+            })
+            .expect("expected StartGemmaDownload effect");
+        let prog_eff =
+            core.handle_gemma_download_progress(Some(45), "Downloading text model".to_string());
+        assert!(prog_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.gemma_status.downloading && s.gemma_status.download_progress_pct == Some(45)
+        )));
+        let _ = core.handle_ui_message(UiToHost::CancelGemmaDownload);
+        assert!(dl_cancel.load(Ordering::Acquire));
+        let done_eff = core.handle_gemma_download_finished(Err("cancelled".into()), true);
+        assert!(done_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if !s.gemma_status.downloading && s.gemma_status.download_progress_pct.is_none()
+        )));
+
+        // Gemma index start -> finish state transitions.
+        let idx_eff = core.handle_ui_message(UiToHost::TriggerGemmaIndex);
+        assert!(
+            idx_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::TriggerGemmaIndex))
+        );
+        let idx_done = core.handle_gemma_index_finished(Ok((12, 4)));
+        assert!(idx_done.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if !s.gemma_status.indexing
+                    && s.gemma_status
+                        .status_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("12"))
+        )));
+
+        // Updater state machine: unverified launch blocked -> check -> download -> verified launch.
+        let blocked_launch = core.handle_ui_message(UiToHost::LaunchVerifiedUpdate);
+        assert!(blocked_launch.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )));
+        let check_eff = core.handle_ui_message(UiToHost::CheckForUpdates);
+        assert!(
+            check_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::CheckForUpdates))
+        );
+
+        let fake_installer = temp.0.join("Lumen-Setup-1.1.0.exe");
+        fs::write(&fake_installer, b"installer").unwrap();
+        let sha = "a".repeat(64);
+        let manifest = WindowsReleaseManifest {
+            version: "1.1.0".to_string(),
+            build: "1100".to_string(),
+            url: "https://github.com/Surfire/Lumen/releases/download/v1.1.0/Lumen-Setup-1.1.0.exe"
+                .to_string(),
+            sha256: sha.clone(),
+            size: 9,
+            notes: "Release notes".to_string(),
+        };
+        let avail_eff = core.handle_update_check_completed(UpdateCheckOutcome::Available(manifest));
+        assert!(avail_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.update_status.state == "available"
+                    && s.update_status.latest_version.as_deref() == Some("1.1.0")
+        )));
+
+        let dl_upd = core.handle_ui_message(UiToHost::DownloadVerifiedUpdate);
+        assert!(dl_upd.iter().any(|e| matches!(
+            e,
+            HostEffect::DownloadVerifiedUpdate { dest_dir, .. } if dest_dir.ends_with("Updates")
+        )));
+        let dl_done = core.handle_update_download_completed(Ok(fake_installer.clone()));
+        assert!(dl_done.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.update_status.state == "downloaded" && s.update_status.sha256_verified
+        )));
+        let launch_ok = core.handle_ui_message(UiToHost::LaunchVerifiedUpdate);
+        assert!(launch_ok.iter().any(|e| matches!(
+            e,
+            HostEffect::LaunchVerifiedUpdate { path, expected_sha256 }
+                if *path == fake_installer && *expected_sha256 == sha
+        )));
+
+        let rel_eff = core.handle_ui_message(UiToHost::OpenReleasesPage);
+        assert!(rel_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::OpenUrl(url) if url == RELEASES_PAGE_URL
+        )));
     }
 }

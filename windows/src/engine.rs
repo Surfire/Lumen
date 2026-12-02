@@ -2,7 +2,10 @@
 
 use crate::protocol::{ExternalVolumeView, FileDiagnosisView, IndexScopeView, IndexStatusView};
 use anyhow::Result;
-use lumen::{DiagnoseReason, Hit, Mode, ScanStats, Scope, SearchSession, scan, standard_database};
+use lumen::{
+    DiagnoseReason, GemmaSearchSession, Hit, Mode, ScanStats, Scope, SearchSession, scan,
+    standard_database,
+};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,6 +32,7 @@ struct EngineRuntimeState {
 pub struct EngineHandle {
     db_path: PathBuf,
     session: Arc<Mutex<Option<SearchSession>>>,
+    gemma_session: Arc<Mutex<Option<GemmaSearchSession>>>,
     state: Arc<Mutex<EngineRuntimeState>>,
     reindexing: Arc<AtomicBool>,
 }
@@ -47,6 +51,7 @@ impl EngineHandle {
         Ok(Self {
             db_path: db_path.to_path_buf(),
             session: Arc::new(Mutex::new(session)),
+            gemma_session: Arc::new(Mutex::new(None)),
             state: Arc::new(Mutex::new(EngineRuntimeState::default())),
             reindexing: Arc::new(AtomicBool::new(false)),
         })
@@ -67,6 +72,9 @@ impl EngineHandle {
             .lock()
             .map_err(|_| anyhow::anyhow!("search session lock poisoned"))?;
         *guard = Some(fresh);
+        if let Ok(mut gemma_guard) = self.gemma_session.lock() {
+            *gemma_guard = None;
+        }
         Ok(true)
     }
 
@@ -356,6 +364,8 @@ impl EngineHandle {
                 .as_deref()
                 .map(paths_to_strings)
                 .unwrap_or_default(),
+            image_ocr: scope.image_ocr,
+            enable_images: scope.content_filter.enable_images,
         }
     }
 
@@ -399,6 +409,12 @@ impl EngineHandle {
         } else {
             Some(content_vec.clone())
         };
+        let mut content_filter = self
+            .saved_scope()
+            .map(|prior| prior.content_filter)
+            .unwrap_or_default();
+        content_filter.enable_images = scope.enable_images;
+        let image_ocr = documents && scope.image_ocr;
 
         let new_scope = Scope {
             roots,
@@ -406,6 +422,8 @@ impl EngineHandle {
             deny,
             documents,
             content_roots,
+            image_ocr,
+            content_filter,
             ..Scope::default()
         };
 
@@ -432,11 +450,32 @@ impl EngineHandle {
                     } else {
                         Vec::new()
                     };
-                    lumen::apply_content_scope(&handle.db_path, target_content_roots, false)
-                        .map(|_| ())
+                    lumen::apply_content_scope_with_filter(
+                        &handle.db_path,
+                        target_content_roots,
+                        false,
+                        new_scope.image_ocr,
+                        Some(new_scope.content_filter.clone()),
+                    )
+                    .map(|_| ())
                 } else {
                     lumen::scan_with_progress(&handle.db_path, &new_scope, None).map(|_| ())
                 };
+
+                if result.is_ok() && new_scope.documents && new_scope.content_roots.is_some() {
+                    for _ in 0..8 {
+                        match lumen::index_content(&handle.db_path, 32) {
+                            Ok(batch) => {
+                                if batch.pending == 0
+                                    || (batch.processed == 0 && batch.skipped == 0)
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
 
                 match result {
                     Ok(()) => {
@@ -589,6 +628,243 @@ impl EngineHandle {
             return Ok(Vec::new());
         };
         session.search(query, mode, limit)
+    }
+
+    /// Reads `(embedded_chunks, image_vectors)` coverage from the SQLite database without spawning any runtime.
+    pub fn gemma_coverage_counts(&self) -> (u64, u64) {
+        if !self.db_path.exists() {
+            return (0, 0);
+        }
+        let semantic_chunks = lumen::open_read(&self.db_path)
+            .ok()
+            .and_then(|conn| lumen::gemma_coverage(&conn).ok())
+            .map(|cov| u64::try_from(cov.embedded_chunks.max(0)).unwrap_or(0))
+            .unwrap_or(0);
+        let image_vectors = lumen::image_status(&self.db_path)
+            .ok()
+            .and_then(|st| serde_json::to_value(st).ok())
+            .and_then(|val| val.get("vectors").and_then(|v| v.as_u64()))
+            .unwrap_or(0);
+        (semantic_chunks, image_vectors)
+    }
+
+    /// Returns `true` when the local Gemma model, projector, runtime, and indexed image vectors are ready.
+    pub fn image_search_ready(&self) -> bool {
+        if !self.db_path.exists() {
+            return false;
+        }
+        let (_, image_vectors) = self.gemma_coverage_counts();
+        if image_vectors == 0 {
+            return false;
+        }
+        lumen::GemmaModel::installed(None).is_ok_and(|model| {
+            let st = model.install_status();
+            st.has_model && st.has_projector && st.has_runtime
+        })
+    }
+
+    /// Returns `true` when text semantic search is indexed and model assets are present.
+    pub fn is_gemma_semantic_searchable(&self) -> bool {
+        if !self.db_path.exists() {
+            return false;
+        }
+        let searchable = lumen::open_read(&self.db_path)
+            .ok()
+            .and_then(|conn| lumen::gemma_coverage(&conn).ok())
+            .is_some_and(|cov| cov.searchable());
+        if !searchable {
+            return false;
+        }
+        lumen::GemmaModel::installed(None).is_ok_and(|model| {
+            let st = model.install_status();
+            st.has_model && st.has_runtime
+        })
+    }
+
+    /// Returns `true` without blocking if `GemmaSearchSession` is already open in memory.
+    pub fn is_gemma_session_warm(&self) -> bool {
+        self.gemma_session
+            .try_lock()
+            .is_ok_and(|guard| guard.is_some())
+    }
+
+    /// Lazily opens `GemmaSearchSession` in memory if assets and embeddings exist.
+    pub fn warm_gemma_session(&self) -> Result<bool> {
+        if !self.db_path.exists() {
+            return Ok(false);
+        }
+        let mut guard = self
+            .gemma_session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("gemma session lock poisoned"))?;
+        if guard.is_some() {
+            return Ok(true);
+        }
+        let model = lumen::GemmaModel::installed(None)?;
+        let st = model.install_status();
+        if !st.has_model || !st.has_runtime {
+            return Ok(false);
+        }
+        let has_text = lumen::open_read(&self.db_path)
+            .ok()
+            .and_then(|conn| lumen::gemma_coverage(&conn).ok())
+            .is_some_and(|cov| cov.searchable());
+        let has_images = st.has_projector && self.gemma_coverage_counts().1 > 0;
+        if !has_text && !has_images {
+            return Ok(false);
+        }
+        let session = GemmaSearchSession::open(&self.db_path, &model)?;
+        *guard = Some(session);
+        Ok(true)
+    }
+
+    /// Runs semantic text search ONLY if `GemmaSearchSession` is already warm in memory (never cold-starts on keystrokes).
+    pub fn try_search_semantic_cached(&self, query: &str, limit: usize) -> Option<Vec<Hit>> {
+        let trimmed = query.trim();
+        if !self.db_path.exists() || trimmed.is_empty() || !lumen::query_allows_semantic(trimmed) {
+            return None;
+        }
+        let mut guard = self.gemma_session.try_lock().ok()?;
+        let session = guard.as_mut()?;
+        match session.search(trimmed, limit) {
+            Ok(hits) => Some(hits),
+            Err(_) => {
+                *guard = None;
+                None
+            }
+        }
+    }
+
+    /// Lazily opens `GemmaSearchSession` when `img <query>` is invoked and queries indexed image vectors.
+    pub fn search_images(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
+        let trimmed = query.trim();
+        if !self.db_path.exists() || trimmed.is_empty() || !lumen::query_allows_semantic(trimmed) {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .gemma_session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("gemma session lock poisoned"))?;
+        if guard.is_none() {
+            let model = lumen::GemmaModel::installed(None)?;
+            let st = model.install_status();
+            if !st.has_model || !st.has_projector || !st.has_runtime {
+                return Ok(Vec::new());
+            }
+            let (_, image_vectors) = self.gemma_coverage_counts();
+            if image_vectors == 0 {
+                return Ok(Vec::new());
+            }
+            let session = GemmaSearchSession::open(&self.db_path, &model)?;
+            *guard = Some(session);
+        }
+        let session = guard.as_mut().expect("gemma session initialized");
+        let res = session.search_images(trimmed, limit);
+        if res.is_err() {
+            *guard = None;
+        }
+        res
+    }
+
+    /// Lazily opens `GemmaSearchSession` when semantic text search is enabled and indexed.
+    pub fn search_semantic(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
+        let trimmed = query.trim();
+        if !self.db_path.exists() || trimmed.is_empty() || !lumen::query_allows_semantic(trimmed) {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .gemma_session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("gemma session lock poisoned"))?;
+        if guard.is_none() {
+            let conn = lumen::open_read(&self.db_path)?;
+            let cov = lumen::gemma_coverage(&conn)?;
+            if !cov.searchable() {
+                return Ok(Vec::new());
+            }
+            let model = lumen::GemmaModel::installed(None)?;
+            let st = model.install_status();
+            if !st.has_model || !st.has_runtime {
+                return Ok(Vec::new());
+            }
+            let session = GemmaSearchSession::open(&self.db_path, &model)?;
+            *guard = Some(session);
+        }
+        let session = guard.as_mut().expect("gemma session initialized");
+        let res = session.search(trimmed, limit);
+        if res.is_err() {
+            *guard = None;
+        }
+        res
+    }
+
+    /// Verifies local Gemma 2 assets and drains pending text semantic & image embedding batches.
+    pub fn run_gemma_index_now(&self) -> Result<(usize, usize)> {
+        anyhow::ensure!(
+            self.db_path.exists(),
+            "Index database has not been created yet"
+        );
+        let model = lumen::GemmaModel::installed(None)?;
+        model.inspect(false)?;
+
+        let saved_scope = self.saved_scope();
+        if saved_scope
+            .as_ref()
+            .is_some_and(|s| s.documents && s.content_roots.is_some())
+        {
+            for _ in 0..4 {
+                match lumen::index_content(&self.db_path, 32) {
+                    Ok(batch) => {
+                        if batch.pending == 0 || (batch.processed == 0 && batch.skipped == 0) {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let cov = lumen::open_read(&self.db_path).and_then(|conn| lumen::gemma_coverage(&conn))?;
+        let status = model.install_status();
+        let has_image_scope = saved_scope.as_ref().is_some_and(|s| {
+            s.documents
+                && s.content_filter.enable_images
+                && s.content_roots.as_ref().is_some_and(|r| !r.is_empty())
+        });
+        anyhow::ensure!(
+            cov.documents_enabled || (status.has_projector && has_image_scope),
+            "Enable Document Indexing and select at least one content folder in Index settings first"
+        );
+
+        let mut semantic_indexed = 0usize;
+        if cov.documents_enabled {
+            for _ in 0..64 {
+                let batch =
+                    lumen::embed_batch(&self.db_path, lumen::ModelBackend::Gemma(&model), 64)?;
+                semantic_indexed = semantic_indexed.saturating_add(batch.new_embeddings);
+                if !batch.has_more || (batch.new_embeddings == 0 && batch.skipped_chunks == 0) {
+                    break;
+                }
+            }
+        }
+
+        let mut images_indexed = 0usize;
+        if status.has_projector && has_image_scope {
+            let projector = model.home().join("mmproj-embeddinggemma-2-Q8_0.gguf");
+            let mut after: Option<String> = None;
+            for _ in 0..64 {
+                let batch =
+                    lumen::image_batch(&self.db_path, &model, &projector, after.as_deref(), 16)?;
+                images_indexed = images_indexed.saturating_add(batch.indexed);
+                if batch.limited || batch.next_after.is_none() {
+                    break;
+                }
+                after = batch.next_after;
+            }
+        }
+
+        let _ = self.reload();
+        Ok((semantic_indexed, images_indexed))
     }
 
     pub fn status(&self) -> IndexStatusView {
@@ -780,6 +1056,8 @@ mod tests {
                     deny: vec![denied_dir.to_string_lossy().into_owned()],
                     documents: false,
                     content_roots: Vec::new(),
+                    image_ocr: false,
+                    enable_images: true,
                 },
                 move |event| {
                     let _ = tx.send(event);
@@ -825,5 +1103,157 @@ mod tests {
         // External volumes query & forget error on missing path.
         let _volumes = engine.list_external_volumes();
         assert!(engine.forget_external_volume(&other_dir).is_err());
+    }
+
+    #[test]
+    fn phase4_scope_drains_content_preserves_ocr_filter_and_skips_placeholder_images() {
+        let temp = make_temp_dir("phase4-scope");
+        let root = temp.0.join("workspace");
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+
+        let note = docs.join("quarterly-report.txt");
+        fs::write(&note, "Phase 4 offline semantic needle alpha-omega\n").unwrap();
+
+        let db_path = temp.0.join("index.sqlite");
+        let engine = EngineHandle::open(&db_path).expect("open handle");
+        assert_eq!(engine.gemma_coverage_counts(), (0, 0));
+        assert!(!engine.is_gemma_session_warm());
+        assert!(
+            engine
+                .try_search_semantic_cached("alpha omega", 5)
+                .is_none()
+        );
+        assert!(engine.search_images("sunset", 5).unwrap().is_empty());
+        assert!(engine.search_semantic("alpha omega", 5).unwrap().is_empty());
+
+        let wait_ready = |rx: &std::sync::mpsc::Receiver<EngineEvent>| {
+            let mut saw_ready = false;
+            while let Ok(evt) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                if evt == EngineEvent::Ready {
+                    saw_ready = true;
+                    break;
+                }
+                assert_ne!(evt, EngineEvent::ReindexFailed, "scope reindex failed");
+            }
+            assert!(saw_ready, "expected EngineEvent::Ready");
+        };
+
+        // 1. Apply name-only scope first.
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine
+            .apply_scope_and_reindex(
+                IndexScopeView {
+                    roots: vec![root.to_string_lossy().into_owned()],
+                    allow: Vec::new(),
+                    deny: Vec::new(),
+                    documents: false,
+                    content_roots: Vec::new(),
+                    image_ocr: false,
+                    enable_images: true,
+                },
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .unwrap();
+        wait_ready(&rx);
+        assert!(
+            engine
+                .search("alpha-omega", Mode::Text, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Toggle documents + enable_images=false on the same name scope and verify
+        // `apply_content_scope_with_filter` persists flags and drains `index_content`.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        engine
+            .apply_scope_and_reindex(
+                IndexScopeView {
+                    roots: vec![root.to_string_lossy().into_owned()],
+                    allow: Vec::new(),
+                    deny: Vec::new(),
+                    documents: true,
+                    content_roots: vec![docs.to_string_lossy().into_owned()],
+                    image_ocr: false,
+                    enable_images: false,
+                },
+                move |event| {
+                    let _ = tx2.send(event);
+                },
+            )
+            .unwrap();
+        wait_ready(&rx2);
+
+        let view = engine.current_scope_view();
+        assert!(view.documents);
+        assert!(!view.image_ocr);
+        assert!(!view.enable_images);
+
+        let text_hits = engine.search("alpha-omega", Mode::Text, 10).unwrap();
+        assert!(
+            text_hits.iter().any(|h| h.name == "quarterly-report.txt"),
+            "expected drained document text hit, got {text_hits:?}"
+        );
+
+        // 3. Flip `image_ocr` and `enable_images` under same_name_scope and verify persistence.
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        engine
+            .apply_scope_and_reindex(
+                IndexScopeView {
+                    roots: vec![root.to_string_lossy().into_owned()],
+                    allow: Vec::new(),
+                    deny: Vec::new(),
+                    documents: true,
+                    content_roots: vec![docs.to_string_lossy().into_owned()],
+                    image_ocr: true,
+                    enable_images: true,
+                },
+                move |event| {
+                    let _ = tx3.send(event);
+                },
+            )
+            .unwrap();
+        wait_ready(&rx3);
+        let view3 = engine.current_scope_view();
+        assert!(view3.image_ocr);
+        assert!(view3.enable_images);
+
+        // 4. Verify placeholder image rows in SQLite are never queued/extracted into `document`
+        // or `image_embedding` (zero-hydration guarantee).
+        let placeholder_img = docs.join("cloud-only.png");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO item(path, display, kind, availability, name, full, initials, searchable_path, mtime) VALUES (?1, ?2, 'file', 'placeholder', ?3, '', '', ?4, 1)",
+            rusqlite::params![
+                placeholder_img.to_string_lossy().as_ref(),
+                "cloud-only.png",
+                "cloud-only.png",
+                placeholder_img.to_string_lossy().to_lowercase(),
+            ],
+        )
+        .unwrap();
+        let placeholder_id = conn.last_insert_rowid();
+        drop(conn);
+
+        lumen::apply_content_scope_with_filter(
+            &db_path,
+            vec![docs.clone()],
+            false,
+            true,
+            Some(lumen::ContentFilter::default()),
+        )
+        .unwrap();
+        let conn_check = lumen::open_read(&db_path).unwrap();
+        let queued: i64 = conn_check
+            .query_row(
+                "SELECT count(*) FROM content_job WHERE item_id=?1",
+                [placeholder_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued, 0, "placeholder image must never be queued for OCR");
+        assert_eq!(engine.gemma_coverage_counts(), (0, 0));
     }
 }

@@ -282,7 +282,11 @@ pub fn build_context_actions(
             }]
         }
         ResultKind::Settings => vec![ContextActionItem {
-            id: "open_settings".to_string(),
+            id: if row.id.starts_with("open-settings:") {
+                row.id.clone()
+            } else {
+                "open_settings".to_string()
+            },
             label: "Open Settings".to_string(),
             shortcut: Some("Enter".to_string()),
             destructive: false,
@@ -333,7 +337,15 @@ pub fn activate_result(
             text: target.to_string(),
             target_lang: None,
         }),
-        ResultKind::Settings => Ok(ActionOutcome::OpenSettings(None)),
+        ResultKind::Settings => {
+            let tab = row
+                .id
+                .strip_prefix("open-settings:")
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            Ok(ActionOutcome::OpenSettings(tab))
+        }
     }
 }
 
@@ -417,6 +429,14 @@ pub fn execute_action(action_id: &str, path: &str) -> Result<ActionOutcome> {
             target_lang: None,
         }),
         "open_settings" | "system:settings" => Ok(ActionOutcome::OpenSettings(None)),
+        other if other.starts_with("open-settings:") => {
+            let tab = other
+                .strip_prefix("open-settings:")
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            Ok(ActionOutcome::OpenSettings(tab))
+        }
         "run_window_command" => {
             if trimmed.is_empty() {
                 bail!("missing window command id");
@@ -1155,5 +1175,23 @@ mod tests {
             execute_action("open_settings", "").unwrap(),
             ActionOutcome::OpenSettings(None)
         );
+
+        let settings_ai = row(
+            ResultKind::Settings,
+            "open-settings:ai",
+            "AI & Models",
+            Some("open-settings:ai"),
+            Some("IMG"),
+        );
+        assert_eq!(
+            activate_result(&settings_ai, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::OpenSettings(Some("ai".to_string()))
+        );
+        assert_eq!(
+            execute_action("open-settings:ai", "").unwrap(),
+            ActionOutcome::OpenSettings(Some("ai".to_string()))
+        );
+        let settings_ai_ctx = build_context_actions(&settings_ai, DefaultFileAction::Open);
+        assert_eq!(settings_ai_ctx[0].id, "open-settings:ai");
     }
 }

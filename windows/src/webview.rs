@@ -11,9 +11,6 @@ pub const UI_ORIGIN: &str = "https://lumen-ui.invalid";
 /// Virtual HTTPS origin serving sanitized local document previews.
 pub const PREVIEW_ORIGIN: &str = "https://lumen-local.invalid";
 
-/// Strict Content-Security-Policy applied to `UI_ORIGIN` HTML documents.
-pub const UI_CSP_HEADER: &str = "default-src 'self'; img-src 'self' https://lumen-local.invalid data:; style-src 'self'; script-src 'self'; frame-src https://lumen-local.invalid; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
-
 /// Result of resolving a virtual WebView2 resource request locally without network access.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VirtualResponse {
@@ -80,7 +77,9 @@ pub fn resolve_virtual_request(uri: &str, registry: &PreviewResourceRegistry) ->
         };
         return match crate::ui::serve_ui_asset(asset_path) {
             Some((mime, bytes)) => {
-                let csp = mime.starts_with("text/html").then_some(UI_CSP_HEADER);
+                let csp = mime
+                    .starts_with("text/html")
+                    .then_some(crate::ui::ui_csp_header());
                 VirtualResponse::ok(mime, bytes.to_vec(), csp)
             }
             None => VirtualResponse::not_found(),

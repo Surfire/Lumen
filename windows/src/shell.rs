@@ -1,6 +1,6 @@
 //! Win32 panel window lifecycle, DPI positioning, and host message loop.
 
-use crate::actions::{ActionOutcome, build_context_actions, execute_action};
+use crate::actions::{ActionOutcome, activate_result, build_context_actions, execute_action};
 use crate::apps::AppCatalog;
 use crate::engine::EngineHandle;
 use crate::hotkey::{HotKeyConfig, HotKeyStatus};
@@ -9,18 +9,19 @@ use crate::preview::{
     render_preview,
 };
 use crate::protocol::{
-    ContextActionItem, DefaultFileAction, FileDialogBanner, HostToUi, OverlayState, PanelGeometry,
-    PreviewPayload, PreviewUiState, QuickSwitchFolder, ResultKind, ResultRow, ScopeBreadcrumb,
-    UiToHost,
+    ContextActionItem, FileDialogBanner, HostToUi, OverlayState, PanelGeometry, PreviewPayload,
+    PreviewUiState, QuickSwitchFolder, ResultKind, ResultRow, ScopeBreadcrumb, UiToHost,
 };
 use crate::quick_switch::{
     DialogAdapter, DialogContext, DialogKind, SwitchOutcome, execute_quick_switch,
+    open_explorer_folders,
 };
 use crate::search::{QueryState, evaluate_search};
 use crate::settings::WinSettings;
 use crate::webview::{PREVIEW_ORIGIN, UI_ORIGIN, resolve_virtual_request};
 use anyhow::{Context, Result};
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -194,7 +195,15 @@ impl HostCore {
     pub fn prepare_for_show(&mut self) -> Vec<HostEffect> {
         self.active_dialog = self.dialog_adapter.active_dialog();
         self.quick_switch_folders = if self.active_dialog.is_some() {
-            self.settings.quick_switch_folders.clone()
+            let explorer = {
+                let adapter_folders = self.dialog_adapter.open_explorer_folders();
+                if adapter_folders.is_empty() {
+                    open_explorer_folders()
+                } else {
+                    adapter_folders
+                }
+            };
+            merge_quick_switch_folders(&self.settings.quick_switch_folders, explorer)
         } else {
             Vec::new()
         };
@@ -399,41 +408,8 @@ impl HostCore {
             return self.handle_push_folder_scope(path_str.to_string(), row.title);
         }
 
-        let (action_id, target) = match row.kind {
-            ResultKind::Calculation => (
-                "copy_value",
-                row.path.as_deref().unwrap_or(&row.title).to_string(),
-            ),
-            ResultKind::WebQuicklink => ("open_url", row.path.clone().unwrap_or_default()),
-            ResultKind::SystemAction => {
-                let id = row
-                    .path
-                    .as_deref()
-                    .filter(|p| p.starts_with("system:"))
-                    .unwrap_or(&row.id)
-                    .to_string();
-                return self.dispatch_action(&id, "");
-            }
-            ResultKind::App => (
-                if alternate {
-                    "open_location"
-                } else {
-                    "launch_app"
-                },
-                row.path.clone().unwrap_or_default(),
-            ),
-            ResultKind::File | ResultKind::QuickSwitchFolder => {
-                let id = match (self.settings.default_file_action, alternate) {
-                    (DefaultFileAction::Open, false) | (DefaultFileAction::Reveal, true) => "open",
-                    (DefaultFileAction::Reveal, false) | (DefaultFileAction::Open, true) => {
-                        "reveal"
-                    }
-                };
-                (id, row.path.clone().unwrap_or_default())
-            }
-        };
-
-        self.dispatch_action(action_id, &target)
+        let outcome = activate_result(&row, self.settings.default_file_action, alternate);
+        self.apply_action_outcome(outcome)
     }
 
     fn handle_toggle_context_menu(&mut self) -> Vec<HostEffect> {
@@ -592,7 +568,11 @@ impl HostCore {
     }
 
     fn dispatch_action(&mut self, action_id: &str, path: &str) -> Vec<HostEffect> {
-        match execute_action(action_id, path) {
+        self.apply_action_outcome(execute_action(action_id, path))
+    }
+
+    fn apply_action_outcome(&mut self, outcome: Result<ActionOutcome>) -> Vec<HostEffect> {
+        match outcome {
             Ok(ActionOutcome::NoOp) => Vec::new(),
             Ok(ActionOutcome::DismissPanel) => {
                 self.dismiss_transient_state();
@@ -626,9 +606,24 @@ impl HostCore {
             Path::new(path),
             is_dir,
         ) {
-            Ok(SwitchOutcome::Switched) => {
+            Ok(
+                SwitchOutcome::Switched
+                | SwitchOutcome::SwitchedFolder
+                | SwitchOutcome::SelectedFile
+                | SwitchOutcome::SwitchedDirectoryPreservingName,
+            ) => {
                 self.dismiss_transient_state();
                 vec![HostEffect::HideFloatingPreview, HostEffect::HidePanel]
+            }
+            Ok(SwitchOutcome::AbortedFocusLost) => {
+                self.active_dialog = None;
+                self.quick_switch_folders.clear();
+                self.refresh_results();
+                vec![
+                    toast_error("Target file dialog lost focus; Quick Switch aborted"),
+                    self.state_update_effect(),
+                    HostEffect::ResizePanel,
+                ]
             }
             Ok(SwitchOutcome::NoActiveDialog) => {
                 self.active_dialog = None;
@@ -641,11 +636,6 @@ impl HostCore {
                 ]
             }
             Ok(SwitchOutcome::Unsupported(reason)) => vec![toast_error(reason)],
-            #[allow(unreachable_patterns)]
-            Ok(_) => {
-                self.dismiss_transient_state();
-                vec![HostEffect::HideFloatingPreview, HostEffect::HidePanel]
-            }
             Err(err) => vec![toast_error(err.to_string())],
         }
     }
@@ -798,6 +788,36 @@ fn toast_error(message: impl Into<String>) -> HostEffect {
         message: message.into(),
         is_error: true,
     })
+}
+
+fn merge_quick_switch_folders(
+    pinned: &[QuickSwitchFolder],
+    explorer: Vec<QuickSwitchFolder>,
+) -> Vec<QuickSwitchFolder> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::with_capacity(pinned.len() + explorer.len());
+    for folder in pinned.iter().cloned().chain(explorer) {
+        let key = quick_switch_dedupe_key(&folder.path);
+        if !key.is_empty() && seen.insert(key) {
+            merged.push(folder);
+        }
+    }
+    merged
+}
+
+fn quick_switch_dedupe_key(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        return format!("{}:\\", (bytes[0] as char).to_ascii_lowercase());
+    }
+    if trimmed == "/" {
+        return "/".to_string();
+    }
+    trimmed.trim_end_matches(['\\', '/']).to_ascii_lowercase()
 }
 
 fn folder_display_name(path: &str) -> String {
@@ -1386,7 +1406,7 @@ mod windows_host {
             apps,
             settings,
             settings_path,
-            Box::new(NoopDialogAdapter),
+            Box::new(crate::quick_switch::Win32DialogAdapter),
             dark_mode,
             locale,
         );
@@ -1709,6 +1729,7 @@ fn create_smoke_temp_dir() -> Result<SmokeTempDir> {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("lumen-win-smoke-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir)?;
+    let dir = fs::canonicalize(&dir).unwrap_or(dir);
     Ok(SmokeTempDir(dir))
 }
 
@@ -1877,7 +1898,14 @@ fn run_smoke(onedrive_sample: Option<&Path>) -> Result<()> {
         anyhow::bail!("EngineHandle::search missed scanned file smoke-budget-2026.txt");
     }
 
-    let calc_eval = crate::calc::evaluate("2 + 3 * 4");
+    let calc_eval = crate::calc::evaluate("2 + 3 * 4")
+        .context("calc::evaluate(\"2 + 3 * 4\") returned None")?;
+    if calc_eval.display != "14" {
+        anyhow::bail!(
+            "unexpected calc result for 2 + 3 * 4: {}",
+            calc_eval.display
+        );
+    }
     let eval_rows = evaluate_search(
         &QueryState {
             query: "budget".to_string(),
@@ -1888,11 +1916,14 @@ fn run_smoke(onedrive_sample: Option<&Path>) -> Result<()> {
         &catalog,
         &WinSettings::default(),
     );
+    if eval_rows.is_empty() {
+        anyhow::bail!("evaluate_search returned 0 rows for scanned file 'budget'");
+    }
     let engine_and_search = serde_json::json!({
         "ok": true,
         "scanned_items": scan_stats.items,
         "engine_hits": hits.len(),
-        "calc_result": calc_eval.as_ref().map(|c| c.display.clone()),
+        "calc_result": calc_eval.display,
         "evaluate_search_rows": eval_rows.len(),
     });
 
@@ -1911,30 +1942,32 @@ fn run_smoke(onedrive_sample: Option<&Path>) -> Result<()> {
         r#"<html><body><script>alert(1)</script><img src="https://evil.invalid/p.png" onerror="alert(2)"><p>SafeBody</p></body></html>"#,
     )?;
     let html_outcome = render_preview(&html_path, None, &mut registry, 0);
-    let html_stub = is_wave0_preview_stub(&html_outcome);
-    if let PreviewOutcome::Ready(payload) = &html_outcome {
-        let (_, html_bytes) = registry
-            .get(&format!("doc/{}", payload.token))
-            .or_else(|| registry.get(&payload.token))
-            .context("HTML preview missing from PreviewResourceRegistry")?;
-        let rendered = String::from_utf8_lossy(html_bytes);
-        if rendered.contains("alert(1)") || rendered.contains("onerror=") {
-            anyhow::bail!("HTML sanitizer leaked unsafe script/event handler");
-        }
-        if !rendered.contains("Content-Security-Policy") || !rendered.contains(&payload.csp_nonce) {
-            anyhow::bail!("HTML preview missing per-render CSP nonce");
-        }
+    let PreviewOutcome::Ready(html_payload) = &html_outcome else {
+        anyhow::bail!("expected Ready for HTML preview, got {html_outcome:?}");
+    };
+    let (_, html_bytes) = registry
+        .get(&format!("doc/{}", html_payload.token))
+        .or_else(|| registry.get(&html_payload.token))
+        .context("HTML preview missing from PreviewResourceRegistry")?;
+    let rendered = String::from_utf8_lossy(html_bytes);
+    if rendered.contains("alert(1)") || rendered.contains("onerror=") {
+        anyhow::bail!("HTML sanitizer leaked unsafe script/event handler");
+    }
+    if !rendered.contains("Content-Security-Policy") || !rendered.contains(&html_payload.csp_nonce)
+    {
+        anyhow::bail!("HTML preview missing per-render CSP nonce");
     }
 
     let png_path = scan_root.join("tall.png");
     fs::write(&png_path, build_minimal_png(16, 32))?;
     let png_outcome = render_preview(&png_path, None, &mut registry, 0);
-    if let PreviewOutcome::Ready(payload) = &png_outcome
-        && !(240..=560).contains(&payload.viewport_height)
-    {
+    let PreviewOutcome::Ready(png_payload) = &png_outcome else {
+        anyhow::bail!("expected Ready for PNG preview, got {png_outcome:?}");
+    };
+    if !(240..=560).contains(&png_payload.viewport_height) {
         anyhow::bail!(
             "PNG viewport_height {} outside expected 240..=560 range",
-            payload.viewport_height
+            png_payload.viewport_height
         );
     }
 
@@ -1960,11 +1993,17 @@ fn run_smoke(onedrive_sample: Option<&Path>) -> Result<()> {
                 meta_after.len()
             );
         }
-        if !is_wave0_preview_stub(&outcome)
-            && !matches!(outcome, PreviewOutcome::Placeholder { .. })
-        {
+        #[cfg(windows)]
+        if !matches!(outcome, PreviewOutcome::Placeholder { .. }) {
             anyhow::bail!(
                 "expected PreviewOutcome::Placeholder for OneDrive sample {}, got {outcome:?}",
+                sample.display()
+            );
+        }
+        #[cfg(not(windows))]
+        if matches!(outcome, PreviewOutcome::Unavailable { .. }) {
+            anyhow::bail!(
+                "unexpected PreviewOutcome::Unavailable for sample {}, got {outcome:?}",
                 sample.display()
             );
         }
@@ -1981,9 +2020,8 @@ fn run_smoke(onedrive_sample: Option<&Path>) -> Result<()> {
     let preview = serde_json::json!({
         "ok": true,
         "xlsx_ffi": true,
-        "renderer_stub": html_stub,
-        "html_outcome": format!("{html_outcome:?}"),
-        "png_outcome": format!("{png_outcome:?}"),
+        "html_csp_nonce": html_payload.csp_nonce,
+        "png_viewport_height": png_payload.viewport_height,
         "onedrive_sample": onedrive_json,
     });
 
@@ -2065,10 +2103,19 @@ fn run_smoke(onedrive_sample: Option<&Path>) -> Result<()> {
         anyhow::bail!("Quick Switch select did not dismiss panel cleanly");
     }
 
+    let explorer_folders = open_explorer_folders();
+    #[cfg(windows)]
+    let live_dialog_detected =
+        crate::quick_switch::Win32DialogAdapter::probe_foreground_dialog().is_some();
+    #[cfg(not(windows))]
+    let live_dialog_detected = false;
+
     let quick_switch = serde_json::json!({
         "ok": true,
         "mock_dialog_detected": true,
         "mock_switch_completed": true,
+        "live_dialog_detected": live_dialog_detected,
+        "explorer_folders_count": explorer_folders.len(),
     });
 
     let report = SmokeReport {
@@ -2088,14 +2135,6 @@ fn run_smoke(onedrive_sample: Option<&Path>) -> Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
-}
-
-fn is_wave0_preview_stub(outcome: &PreviewOutcome) -> bool {
-    matches!(
-        outcome,
-        PreviewOutcome::Unavailable { reason, .. }
-            if reason.contains("not yet implemented")
-    )
 }
 
 fn read_win_attributes(path: &Path) -> Option<u32> {
@@ -2233,6 +2272,7 @@ fn build_minimal_png(width: u32, height: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::DefaultFileAction;
 
     fn make_host_core(temp: &Path) -> HostCore {
         let db = temp.join("test.sqlite");
@@ -2435,8 +2475,48 @@ mod tests {
     #[test]
     fn smoke_handles_onedrive_sample_without_mutation() {
         let temp = create_smoke_temp_dir().unwrap();
-        let sample = temp.0.join("cloud-placeholder.docx");
+        let sample = temp.0.join("cloud-placeholder.txt");
         fs::write(&sample, b"placeholder-stub-bytes").unwrap();
         run_smoke(Some(&sample)).expect("smoke with sample path succeeds");
+    }
+
+    #[test]
+    fn merge_quick_switch_folders_dedupes_case_insensitively() {
+        let pinned = vec![
+            QuickSwitchFolder {
+                path: r"C:\Users\Alice\Docs\".to_string(),
+                name: "Docs".to_string(),
+                pinned: true,
+            },
+            QuickSwitchFolder {
+                path: r"C:\".to_string(),
+                name: "C:".to_string(),
+                pinned: true,
+            },
+        ];
+        let explorer = vec![
+            QuickSwitchFolder {
+                path: r"c:\users\alice\docs".to_string(),
+                name: "docs".to_string(),
+                pinned: false,
+            },
+            QuickSwitchFolder {
+                path: r"c:\".to_string(),
+                name: "C:".to_string(),
+                pinned: false,
+            },
+            QuickSwitchFolder {
+                path: r"C:\Users\Alice\Downloads".to_string(),
+                name: "Downloads".to_string(),
+                pinned: false,
+            },
+        ];
+        let merged = merge_quick_switch_folders(&pinned, explorer);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].name, "Docs");
+        assert!(merged[0].pinned);
+        assert_eq!(merged[1].path, r"C:\");
+        assert_eq!(merged[2].name, "Downloads");
+        assert!(!merged[2].pinned);
     }
 }

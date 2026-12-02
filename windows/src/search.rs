@@ -1404,11 +1404,6 @@ fn is_descriptive_semantic_query(query: &str) -> bool {
         || (trimmed.chars().count() >= 4 && contains_cjk(trimmed))
 }
 
-pub(crate) fn is_image_search_command(raw: &str) -> bool {
-    split_command_prefix(raw.trim(), &["img", "图"])
-        .is_some_and(|sub| !sub.is_empty() && lumen::query_allows_semantic(sub))
-}
-
 fn match_image_command(
     raw: &str,
     engine: &EngineHandle,

@@ -1351,7 +1351,7 @@ impl HostCore {
                 }
             }
             UiToHost::DeleteSnippet { id } => match self.snippets.delete(&id) {
-                Ok(_) => {
+                Ok(true) => {
                     self.refresh_results();
                     vec![
                         self.state_update_effect(),
@@ -1359,6 +1359,7 @@ impl HostCore {
                         toast_info(self.t("已删除短语", "Deleted snippet")),
                     ]
                 }
+                Ok(false) => vec![toast_error(self.t("未找到该短语", "Snippet not found"))],
                 Err(err) => vec![toast_error(err.to_string())],
             },
             UiToHost::ToggleSnippetPin { id } => match self.snippets.toggle_pin(&id) {
@@ -2701,7 +2702,12 @@ impl HostCore {
                         self.t("缺少剪贴板条目 ID", "Missing clipboard item ID"),
                     )];
                 };
-                if let Some(item) = self.clipboard.get_item(&target_id).cloned() {
+                if let Some(item) = self
+                    .clipboard
+                    .get_item(&target_id)
+                    .filter(|i| i.kind != "text")
+                    .cloned()
+                {
                     self.mark_clipboard_consumed_or_stripped();
                     let target_hwnd = self.last_foreground_hwnd;
                     self.dismiss_transient_state();
@@ -2738,7 +2744,12 @@ impl HostCore {
                 let toast_msg = self
                     .t("已复制到剪贴板", "Copied clipboard entry")
                     .to_string();
-                if let Some(item) = self.clipboard.get_item(&target_id).cloned() {
+                if let Some(item) = self
+                    .clipboard
+                    .get_item(&target_id)
+                    .filter(|i| i.kind != "text")
+                    .cloned()
+                {
                     self.mark_clipboard_consumed_or_stripped();
                     return vec![HostEffect::CopyClipboardItem {
                         item,
@@ -7891,7 +7902,8 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
         } = eff
         {
             let outcome = {
-                let mut reg = smoke_core.preview_registry().lock().unwrap();
+                let reg_arc = smoke_core.preview_registry();
+                let mut reg = reg_arc.lock().unwrap();
                 crate::preview::render_preview_with_options(
                     Path::new(&path),
                     query.as_deref(),
@@ -9980,9 +9992,11 @@ mod tests {
         let temp = create_smoke_temp_dir().unwrap();
         let db_path = temp.0.join("lumen.db");
         let settings_path = temp.0.join("settings.json");
-        let mut settings = WinSettings::default();
-        settings.locale = Some("zh-CN".to_string());
-        settings.scripts_enabled = true;
+        let settings = WinSettings {
+            locale: Some("zh-CN".to_string()),
+            scripts_enabled: true,
+            ..WinSettings::default()
+        };
         let engine = EngineHandle::open(&db_path).unwrap();
 
         let mut core = HostCore::new_deferred_discovery(

@@ -296,6 +296,7 @@ version = "0.8.0-rc.1"
 dependencies = [
  "anyhow",
  "clap",
+ "flate2",
  "libc",
  "quick-xml",
  "rusqlite",

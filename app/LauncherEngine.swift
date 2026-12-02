@@ -707,6 +707,13 @@ final class LauncherEngine {
         return args + gemmaOptions
     }
 
+    func contentArguments(stream: Bool, max: Int = 64) -> [String] {
+        var args = ["content"]
+        if stream { args.append("--stream") }
+        args += ["--max", "\(max)"]
+        return args
+    }
+
     func embedArguments(stream: Bool, max: Int = 32) -> [String] {
         var args = ["embed"]
         if textEmbeddingBackend.mode == .localOpenAI {

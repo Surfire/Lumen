@@ -39,6 +39,13 @@ pub(super) fn text(bytes: &[u8]) -> Result<String> {
     text_from_reader(Cursor::new(bytes))
 }
 
+#[derive(Default)]
+struct XmlScratch {
+    bytes: Vec<u8>,
+    utf16: Vec<u16>,
+    xml: String,
+}
+
 /// Stream only the relationship and main document XML parts directly from a
 /// seekable archive without buffering unrelated package entries.
 pub(super) fn text_from_reader<R: Read + Seek>(mut reader: R) -> Result<String> {
@@ -49,49 +56,58 @@ pub(super) fn text_from_reader<R: Read + Seek>(mut reader: R) -> Result<String> 
     let mut archive = ZipArchive::new(reader).context("open DOCX archive")?;
     ensure!(archive.len() <= MAX_ENTRIES, "DOCX has too many parts");
     let mut remaining_xml = MAX_TOTAL_XML_BYTES;
-    let relationships = xml_part(
-        &mut archive,
-        "_rels/.rels",
-        MAX_RELATIONSHIPS,
-        &mut remaining_xml,
-    )?;
-    let main = main_part(&relationships)?;
-    document_text(&xml_part(
+    let mut scratch = XmlScratch::default();
+    let main = {
+        let relationships = xml_part_str(
+            &mut archive,
+            "_rels/.rels",
+            MAX_RELATIONSHIPS,
+            &mut remaining_xml,
+            &mut scratch,
+        )?;
+        main_part(relationships)?
+    };
+    let xml = xml_part_str(
         &mut archive,
         &main,
         MAX_MAIN_XML,
         &mut remaining_xml,
-    )?)
+        &mut scratch,
+    )?;
+    document_text(xml)
 }
 
-fn xml_part<R: Read + Seek>(
+fn xml_part_str<'a, R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
     limit: u64,
     remaining_xml: &mut u64,
-) -> Result<String> {
+    scratch: &'a mut XmlScratch,
+) -> Result<&'a str> {
     let file = archive.by_name(name).context("missing DOCX XML part")?;
-    decode_xml_entry(file, limit, remaining_xml)
+    decode_xml_entry_str(file, limit, remaining_xml, scratch)
 }
 
-fn optional_xml_part<R: Read + Seek>(
+fn optional_xml_part_str<'a, R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
     limit: u64,
     remaining_xml: &mut u64,
-) -> Result<Option<String>> {
+    scratch: &'a mut XmlScratch,
+) -> Result<Option<&'a str>> {
     match archive.by_name(name) {
-        Ok(file) => decode_xml_entry(file, limit, remaining_xml).map(Some),
+        Ok(file) => decode_xml_entry_str(file, limit, remaining_xml, scratch).map(Some),
         Err(ZipError::FileNotFound) => Ok(None),
         Err(error) => Err(error).context("open Office XML part"),
     }
 }
 
-fn decode_xml_entry<R: Read>(
+fn decode_xml_entry_str<'a, R: Read>(
     file: zip::read::ZipFile<'_, R>,
     limit: u64,
     remaining_xml: &mut u64,
-) -> Result<String> {
+    scratch: &'a mut XmlScratch,
+) -> Result<&'a str> {
     ensure!(
         file.is_file()
             && matches!(
@@ -106,31 +122,44 @@ fn decode_xml_entry<R: Read>(
         "Office XML exceeds aggregate decompression budget"
     );
     let cap = limit.min(*remaining_xml);
-    let mut bytes = Vec::new();
-    file.take(cap + 1).read_to_end(&mut bytes)?;
+    scratch.bytes.clear();
+    let reserve_hint = usize::try_from(file.size().min(cap))
+        .unwrap_or(0)
+        .min(1024 * 1024);
+    if scratch.bytes.capacity() < reserve_hint {
+        scratch
+            .bytes
+            .reserve(reserve_hint - scratch.bytes.capacity());
+    }
+    file.take(cap + 1).read_to_end(&mut scratch.bytes)?;
     ensure!(
-        bytes.len() as u64 <= limit,
+        scratch.bytes.len() as u64 <= limit,
         "DOCX XML exceeds decompression limit"
     );
     ensure!(
-        bytes.len() as u64 <= *remaining_xml,
+        scratch.bytes.len() as u64 <= *remaining_xml,
         "Office XML exceeds aggregate decompression budget"
     );
-    *remaining_xml -= bytes.len() as u64;
-    if let Some(marker) = bytes.first_chunk::<2>() {
+    *remaining_xml -= scratch.bytes.len() as u64;
+    if let Some(marker) = scratch.bytes.first_chunk::<2>() {
         let decode = match marker {
             [0xff, 0xfe] => Some(u16::from_le_bytes as fn([u8; 2]) -> u16),
             [0xfe, 0xff] => Some(u16::from_be_bytes as fn([u8; 2]) -> u16),
             _ => None,
         };
         if let Some(decode) = decode {
-            let (units, remainder) = bytes[2..].as_chunks::<2>();
+            let (units, remainder) = scratch.bytes[2..].as_chunks::<2>();
             ensure!(remainder.is_empty(), "truncated UTF-16 DOCX XML");
-            let units: Vec<_> = units.iter().copied().map(decode).collect();
-            return Ok(String::from_utf16(&units)?);
+            scratch.utf16.clear();
+            scratch.utf16.extend(units.iter().copied().map(decode));
+            scratch.xml.clear();
+            for ch in char::decode_utf16(scratch.utf16.iter().copied()) {
+                scratch.xml.push(ch?);
+            }
+            return Ok(scratch.xml.as_str());
         }
     }
-    Ok(String::from_utf8(bytes)?)
+    Ok(std::str::from_utf8(&scratch.bytes)?)
 }
 
 fn xml_reader(xml: &str) -> NsReader<&[u8]> {
@@ -213,7 +242,7 @@ fn document_text(xml: &str) -> Result<String> {
     let mut in_body = false;
     let mut paragraph = 0;
     let mut reading_text = false;
-    let mut body = String::new();
+    let mut body = String::with_capacity((xml.len() / 8).min(64 * 1024));
     let mut separator = "";
     let mut truncated = false;
     let mut append = |body: &mut String, separator: &mut &str, text: &str| {
@@ -366,14 +395,34 @@ fn numbered_parts<R: Read + Seek>(
         .collect()
 }
 
-fn decode_xml_ref(reference: quick_xml::events::BytesRef<'_>) -> Result<String> {
+fn push_xml_ref(out: &mut String, reference: quick_xml::events::BytesRef<'_>) -> Result<()> {
     if let Some(ch) = reference.resolve_char_ref()? {
-        Ok(ch.to_string())
+        out.push(ch);
     } else {
         let name = reference.into_inner();
         let value =
             resolve_xml_entity(&name).context("custom XML entities are forbidden in Office XML")?;
-        Ok(value.to_owned())
+        out.push_str(value);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellType {
+    Other,
+    Shared,
+    Boolean,
+    InlineStr,
+}
+
+impl CellType {
+    fn from_attr(value: &str) -> Self {
+        match value {
+            "s" => Self::Shared,
+            "b" => Self::Boolean,
+            "inlineStr" => Self::InlineStr,
+            _ => Self::Other,
+        }
     }
 }
 
@@ -412,7 +461,7 @@ fn parse_shared_strings(xml: &str) -> Result<Vec<String>> {
             }
             Event::Text(text) if in_t => current.push_str(&text.xml10_content()),
             Event::CData(text) if in_t => current.push_str(&text.xml10_content()),
-            Event::GeneralRef(reference) if in_t => current.push_str(&decode_xml_ref(reference)?),
+            Event::GeneralRef(reference) if in_t => push_xml_ref(&mut current, reference)?,
             Event::DocType(_) => bail!("DTD is forbidden in XLSX XML"),
             Event::Eof => break,
             _ => {}
@@ -442,30 +491,40 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
     let mut archive = ZipArchive::new(reader).context("open XLSX archive")?;
     ensure!(archive.len() <= MAX_ENTRIES, "XLSX has too many parts");
     let mut remaining_xml = MAX_TOTAL_XML_BYTES;
-    let shared = match optional_xml_part(
+    let mut scratch = XmlScratch::default();
+    let shared = match optional_xml_part_str(
         &mut archive,
         "xl/sharedStrings.xml",
         MAX_SHARED_STRINGS_XML,
         &mut remaining_xml,
+        &mut scratch,
     )? {
-        Some(xml) => parse_shared_strings(&xml)?,
+        Some(xml) => parse_shared_strings(xml)?,
         None => Vec::new(),
     };
-    let sheets = resolve_xlsx_sheets(&mut archive, &mut remaining_xml)?;
+    let sheets = resolve_xlsx_sheets(&mut archive, &mut remaining_xml, &mut scratch)?;
 
     let mut body = String::new();
     let mut separator = "";
+    let mut v_buf = String::new();
+    let mut is_buf = String::new();
     'sheets: for (_, sheet_name) in sheets.into_iter().take(MAX_OFFICE_PARTS) {
-        let xml = xml_part(&mut archive, &sheet_name, MAX_SHEET_XML, &mut remaining_xml)?;
-        let mut reader = xml_reader(&xml);
+        let xml = xml_part_str(
+            &mut archive,
+            &sheet_name,
+            MAX_SHEET_XML,
+            &mut remaining_xml,
+            &mut scratch,
+        )?;
+        let mut reader = xml_reader(xml);
         let mut depth = 0usize;
         let mut in_c = false;
-        let mut cell_type = String::new();
+        let mut cell_type = CellType::Other;
         let mut in_value = false;
         let mut in_is = false;
         let mut in_inline_text = false;
-        let mut v_buf = String::new();
-        let mut is_buf = String::new();
+        v_buf.clear();
+        is_buf.clear();
         loop {
             let (_, event) = reader.read_resolved_event()?;
             match event {
@@ -478,12 +537,12 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
                             in_value = false;
                             in_is = false;
                             in_inline_text = false;
-                            cell_type.clear();
+                            cell_type = CellType::Other;
                             v_buf.clear();
                             is_buf.clear();
                             if let Some(attr) = node.try_get_attribute("t")? {
-                                cell_type =
-                                    attr.normalized_value(XmlVersion::Implicit1_0)?.into_owned();
+                                let raw = attr.normalized_value(XmlVersion::Implicit1_0)?;
+                                cell_type = CellType::from_attr(&raw);
                             }
                         }
                         "v" if in_c => {
@@ -494,7 +553,7 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
                             in_is = true;
                             is_buf.clear();
                         }
-                        "t" if in_c && (in_is || cell_type == "inlineStr") => {
+                        "t" if in_c && (in_is || cell_type == CellType::InlineStr) => {
                             in_inline_text = true;
                         }
                         _ => {}
@@ -504,18 +563,16 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
                     match node.local_name().as_ref() {
                         "v" if in_value => {
                             in_value = false;
-                            let resolved = if cell_type == "s" {
-                                v_buf
+                            let resolved = match cell_type {
+                                CellType::Shared => v_buf
                                     .trim()
                                     .parse::<usize>()
                                     .ok()
                                     .and_then(|idx| shared.get(idx))
                                     .map(String::as_str)
-                                    .unwrap_or("")
-                            } else if cell_type == "b" {
-                                ""
-                            } else {
-                                v_buf.trim()
+                                    .unwrap_or(""),
+                                CellType::Boolean => "",
+                                CellType::Other | CellType::InlineStr => v_buf.trim(),
                             };
                             if !resolved.is_empty() {
                                 if !append_bounded(&mut body, &mut separator, resolved) {
@@ -556,7 +613,7 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
                             in_value = false;
                             in_is = false;
                             in_inline_text = false;
-                            cell_type.clear();
+                            cell_type = CellType::Other;
                             v_buf.clear();
                             is_buf.clear();
                         }
@@ -573,9 +630,8 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
                     target.push_str(&text.xml10_content());
                 }
                 Event::GeneralRef(reference) if in_value || in_inline_text => {
-                    let decoded = decode_xml_ref(reference)?;
                     let target = if in_value { &mut v_buf } else { &mut is_buf };
-                    target.push_str(&decoded);
+                    push_xml_ref(target, reference)?;
                 }
                 Event::DocType(_) => bail!("DTD is forbidden in XLSX XML"),
                 Event::Eof => break,
@@ -592,21 +648,30 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
 fn resolve_xlsx_sheets<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     remaining_xml: &mut u64,
+    scratch: &mut XmlScratch,
 ) -> Result<Vec<(String, String)>> {
-    let workbook_xml =
-        optional_xml_part(archive, "xl/workbook.xml", MAX_WORKBOOK_XML, remaining_xml)?;
-    let workbook_rels_xml = optional_xml_part(
+    let workbook_sheets = optional_xml_part_str(
+        archive,
+        "xl/workbook.xml",
+        MAX_WORKBOOK_XML,
+        remaining_xml,
+        scratch,
+    )?
+    .map(parse_workbook_sheets)
+    .transpose()?;
+    let workbook_rels = optional_xml_part_str(
         archive,
         "xl/_rels/workbook.xml.rels",
         MAX_RELATIONSHIPS,
         remaining_xml,
-    )?;
+        scratch,
+    )?
+    .map(parse_workbook_rels)
+    .transpose()?;
 
     let mut resolved = Vec::new();
-    if let (Some(wb_xml), Some(rels_xml)) = (workbook_xml.as_deref(), workbook_rels_xml.as_deref())
-    {
-        let rels = parse_workbook_rels(rels_xml)?;
-        for (name, rel_id) in parse_workbook_sheets(wb_xml)? {
+    if let (Some(sheets), Some(rels)) = (workbook_sheets, workbook_rels) {
+        for (name, rel_id) in sheets {
             if let Some(target) = rels.get(&rel_id)
                 && archive.index_for_name(target).is_some()
             {
@@ -777,26 +842,34 @@ fn truncate_cell_text(text: &str) -> String {
     }
 }
 
+#[derive(Default)]
+struct PreviewScratch {
+    current_row: Vec<String>,
+    v_buf: String,
+    is_buf: String,
+}
+
 fn parse_preview_sheet(
     xml: &str,
     shared: &[String],
     total_cells: &mut usize,
     initial_truncated: bool,
+    scratch: &mut PreviewScratch,
 ) -> Result<(Vec<Vec<String>>, bool)> {
     let mut reader = xml_reader(xml);
     let mut depth = 0usize;
     let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut current_row: Vec<String> = Vec::new();
+    scratch.current_row.clear();
+    scratch.v_buf.clear();
+    scratch.is_buf.clear();
     let mut in_row = false;
     let mut next_col = 0usize;
     let mut in_c = false;
     let mut cell_col = 0usize;
-    let mut cell_type = String::new();
+    let mut cell_type = CellType::Other;
     let mut in_v = false;
     let mut in_is = false;
     let mut in_is_t = false;
-    let mut v_buf = String::new();
-    let mut is_buf = String::new();
     let mut truncated = initial_truncated;
 
     loop {
@@ -808,7 +881,7 @@ fn parse_preview_sheet(
                 match node.local_name().as_ref() {
                     "row" => {
                         in_row = true;
-                        current_row.clear();
+                        scratch.current_row.clear();
                         next_col = 0;
                     }
                     "c" if in_row => {
@@ -816,17 +889,16 @@ fn parse_preview_sheet(
                         in_v = false;
                         in_is = false;
                         in_is_t = false;
-                        cell_type.clear();
-                        v_buf.clear();
-                        is_buf.clear();
+                        cell_type = CellType::Other;
+                        scratch.v_buf.clear();
+                        scratch.is_buf.clear();
                         let mut parsed_col = None;
                         for attr in node.attributes() {
                             let attr = attr?;
                             match attr.key.local_name().as_ref() {
                                 "t" => {
-                                    cell_type = attr
-                                        .normalized_value(XmlVersion::Implicit1_0)?
-                                        .into_owned();
+                                    let raw = attr.normalized_value(XmlVersion::Implicit1_0)?;
+                                    cell_type = CellType::from_attr(&raw);
                                 }
                                 "r" => {
                                     let r_val = attr.normalized_value(XmlVersion::Implicit1_0)?;
@@ -840,12 +912,12 @@ fn parse_preview_sheet(
                     }
                     "v" if in_c => {
                         in_v = true;
-                        v_buf.clear();
+                        scratch.v_buf.clear();
                     }
                     "is" if in_c => {
                         in_is = true;
                     }
-                    "t" if in_c && (in_is || cell_type == "inlineStr") => {
+                    "t" if in_c && (in_is || cell_type == CellType::InlineStr) => {
                         in_is_t = true;
                     }
                     _ => {}
@@ -868,55 +940,57 @@ fn parse_preview_sheet(
                         in_v = false;
                         in_is = false;
                         in_is_t = false;
-                        let resolved = if cell_type == "inlineStr" || !is_buf.is_empty() {
-                            is_buf.trim()
-                        } else if cell_type == "s" {
-                            v_buf
-                                .trim()
-                                .parse::<usize>()
-                                .ok()
-                                .and_then(|idx| shared.get(idx))
-                                .map(|s| s.trim())
-                                .unwrap_or("")
-                        } else if cell_type == "b" {
-                            match v_buf.trim() {
-                                "1" | "true" | "TRUE" => "TRUE",
-                                "0" | "false" | "FALSE" => "FALSE",
-                                other => other,
-                            }
-                        } else {
-                            v_buf.trim()
-                        };
+                        let resolved =
+                            if cell_type == CellType::InlineStr || !scratch.is_buf.is_empty() {
+                                scratch.is_buf.trim()
+                            } else if cell_type == CellType::Shared {
+                                scratch
+                                    .v_buf
+                                    .trim()
+                                    .parse::<usize>()
+                                    .ok()
+                                    .and_then(|idx| shared.get(idx))
+                                    .map(|s| s.trim())
+                                    .unwrap_or("")
+                            } else if cell_type == CellType::Boolean {
+                                match scratch.v_buf.trim() {
+                                    "1" | "true" | "TRUE" => "TRUE",
+                                    "0" | "false" | "FALSE" => "FALSE",
+                                    other => other,
+                                }
+                            } else {
+                                scratch.v_buf.trim()
+                            };
                         if !resolved.is_empty() {
                             if cell_col >= MAX_PREVIEW_COLS {
                                 truncated = true;
                             } else {
-                                if current_row.len() <= cell_col {
-                                    current_row.resize_with(cell_col + 1, String::new);
+                                if scratch.current_row.len() <= cell_col {
+                                    scratch.current_row.resize_with(cell_col + 1, String::new);
                                 }
-                                current_row[cell_col] = truncate_cell_text(resolved);
+                                scratch.current_row[cell_col] = truncate_cell_text(resolved);
                             }
                         } else if cell_col >= MAX_PREVIEW_COLS {
                             truncated = true;
                         }
-                        cell_type.clear();
+                        cell_type = CellType::Other;
                     }
                     "row" if in_row => {
                         in_row = false;
-                        while current_row.last().is_some_and(String::is_empty) {
-                            current_row.pop();
+                        while scratch.current_row.last().is_some_and(String::is_empty) {
+                            scratch.current_row.pop();
                         }
-                        if !current_row.is_empty() {
+                        if !scratch.current_row.is_empty() {
                             if rows.len() >= MAX_PREVIEW_ROWS || *total_cells >= MAX_TOTAL_CELLS {
                                 truncated = true;
                             } else {
                                 let remaining_cells = MAX_TOTAL_CELLS - *total_cells;
-                                if current_row.len() > remaining_cells {
-                                    current_row.truncate(remaining_cells);
+                                if scratch.current_row.len() > remaining_cells {
+                                    scratch.current_row.truncate(remaining_cells);
                                     truncated = true;
                                 }
-                                *total_cells += current_row.len();
-                                rows.push(std::mem::take(&mut current_row));
+                                *total_cells += scratch.current_row.len();
+                                rows.push(std::mem::take(&mut scratch.current_row));
                             }
                         }
                     }
@@ -925,17 +999,28 @@ fn parse_preview_sheet(
                 depth -= 1;
             }
             Event::Text(text) if in_v || in_is_t => {
-                let target = if in_v { &mut v_buf } else { &mut is_buf };
+                let target = if in_v {
+                    &mut scratch.v_buf
+                } else {
+                    &mut scratch.is_buf
+                };
                 target.push_str(&text.xml10_content());
             }
             Event::CData(text) if in_v || in_is_t => {
-                let target = if in_v { &mut v_buf } else { &mut is_buf };
+                let target = if in_v {
+                    &mut scratch.v_buf
+                } else {
+                    &mut scratch.is_buf
+                };
                 target.push_str(&text.xml10_content());
             }
             Event::GeneralRef(reference) if in_v || in_is_t => {
-                let decoded = decode_xml_ref(reference)?;
-                let target = if in_v { &mut v_buf } else { &mut is_buf };
-                target.push_str(&decoded);
+                let target = if in_v {
+                    &mut scratch.v_buf
+                } else {
+                    &mut scratch.is_buf
+                };
+                push_xml_ref(target, reference)?;
             }
             Event::DocType(_) => bail!("DTD is forbidden in XLSX XML"),
             Event::Eof => break,
@@ -955,17 +1040,19 @@ pub fn xlsx_preview_json(bytes: &[u8]) -> Result<String> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).context("open XLSX archive")?;
     ensure!(archive.len() <= MAX_ENTRIES, "XLSX has too many parts");
     let mut remaining_xml = MAX_TOTAL_XML_BYTES;
-    let shared = match optional_xml_part(
+    let mut xml_scratch = XmlScratch::default();
+    let shared = match optional_xml_part_str(
         &mut archive,
         "xl/sharedStrings.xml",
         MAX_SHARED_STRINGS_XML,
         &mut remaining_xml,
+        &mut xml_scratch,
     )? {
-        Some(xml) => parse_shared_strings(&xml)?,
+        Some(xml) => parse_shared_strings(xml)?,
         None => Vec::new(),
     };
 
-    let mut resolved = resolve_xlsx_sheets(&mut archive, &mut remaining_xml)?;
+    let mut resolved = resolve_xlsx_sheets(&mut archive, &mut remaining_xml, &mut xml_scratch)?;
 
     let sheets_truncated = resolved.len() > MAX_PREVIEW_SHEETS;
     if sheets_truncated {
@@ -974,10 +1061,22 @@ pub fn xlsx_preview_json(bytes: &[u8]) -> Result<String> {
 
     let mut total_cells = 0usize;
     let mut sheets = Vec::with_capacity(resolved.len());
+    let mut preview_scratch = PreviewScratch::default();
     for (sheet_name, part_name) in resolved {
-        let xml = xml_part(&mut archive, &part_name, MAX_SHEET_XML, &mut remaining_xml)?;
-        let (rows, truncated) =
-            parse_preview_sheet(&xml, &shared, &mut total_cells, sheets_truncated)?;
+        let xml = xml_part_str(
+            &mut archive,
+            &part_name,
+            MAX_SHEET_XML,
+            &mut remaining_xml,
+            &mut xml_scratch,
+        )?;
+        let (rows, truncated) = parse_preview_sheet(
+            xml,
+            &shared,
+            &mut total_cells,
+            sheets_truncated,
+            &mut preview_scratch,
+        )?;
         sheets.push(XlsxPreviewSheet {
             name: truncate_cell_text(&sheet_name),
             rows,
@@ -1018,12 +1117,20 @@ pub(super) fn pptx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
 
     let mut body = String::new();
     let mut separator = "";
+    let mut scratch = XmlScratch::default();
+    let mut text_buf = String::new();
     'parts: for part_name in parts {
-        let xml = xml_part(&mut archive, &part_name, MAX_SLIDE_XML, &mut remaining_xml)?;
-        let mut reader = xml_reader(&xml);
+        let xml = xml_part_str(
+            &mut archive,
+            &part_name,
+            MAX_SLIDE_XML,
+            &mut remaining_xml,
+            &mut scratch,
+        )?;
+        let mut reader = xml_reader(xml);
         let mut depth = 0usize;
         let mut in_text = false;
-        let mut text_buf = String::new();
+        text_buf.clear();
         loop {
             let (_, event) = reader.read_resolved_event()?;
             match event {
@@ -1054,9 +1161,7 @@ pub(super) fn pptx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
                 }
                 Event::Text(text) if in_text => text_buf.push_str(&text.xml10_content()),
                 Event::CData(text) if in_text => text_buf.push_str(&text.xml10_content()),
-                Event::GeneralRef(reference) if in_text => {
-                    text_buf.push_str(&decode_xml_ref(reference)?);
-                }
+                Event::GeneralRef(reference) if in_text => push_xml_ref(&mut text_buf, reference)?,
                 Event::DocType(_) => bail!("DTD is forbidden in PPTX XML"),
                 Event::Eof => break,
                 _ => {}
@@ -1453,6 +1558,85 @@ mod office_tests {
             extracted.len() > MAX_DOCUMENT as usize - 4,
             "expected prefix truncation near MAX_DOCUMENT, got {}",
             extracted.len()
+        );
+    }
+
+    #[test]
+    fn scratch_buffer_reuse_preserves_utf16_docx_and_multisheet_xlsx_entities() {
+        // 1. UTF-16LE DOCX XML decoding with BOM via XmlScratch.
+        let rels_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+            </Relationships>"#;
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body><w:p><w:r><w:t>UTF16中文 &amp; Entities</w:t></w:r></w:p></w:body>
+            </w:document>"#;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("_rels/.rels", options).unwrap();
+            zip.write_all(rels_xml.as_bytes()).unwrap();
+            zip.start_file("word/document.xml", options).unwrap();
+            let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+            for unit in doc_xml.encode_utf16() {
+                utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            zip.write_all(&utf16_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        assert_eq!(text(&cursor.into_inner()).unwrap(), "UTF16中文 & Entities");
+
+        // 2. Multi-sheet XLSX with entity refs and different cell types does not leak buffers across sheets/cells.
+        let xlsx_bytes = make_zip(&[
+            (
+                "xl/sharedStrings.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                   <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                     <si><t>A &amp; B</t></si>
+                   </sst>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                   <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                     <sheetData>
+                       <row r="1">
+                         <c r="A1" t="inlineStr"><is><t>LongInlinePayload &lt;1&gt;</t></is></c>
+                         <c r="B1" t="s"><v>0</v></c>
+                         <c r="C1" t="b"><v>1</v></c>
+                       </row>
+                     </sheetData>
+                   </worksheet>"#,
+            ),
+            (
+                "xl/worksheets/sheet2.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                   <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                     <sheetData>
+                       <row r="1">
+                         <c r="A1"><v>42</v></c>
+                         <c r="B1" t="inlineStr"><is><t>Short</t></is></c>
+                       </row>
+                     </sheetData>
+                   </worksheet>"#,
+            ),
+        ]);
+        assert_eq!(
+            xlsx_text(&xlsx_bytes).unwrap(),
+            "LongInlinePayload <1>\tA & B\n\n42\tShort"
+        );
+        let preview: serde_json::Value =
+            serde_json::from_str(&xlsx_preview_json(&xlsx_bytes).unwrap()).unwrap();
+        assert_eq!(
+            preview["sheets"][0]["rows"][0],
+            serde_json::json!(["LongInlinePayload <1>", "A & B", "TRUE"])
+        );
+        assert_eq!(
+            preview["sheets"][1]["rows"][0],
+            serde_json::json!(["42", "Short"])
         );
     }
 }

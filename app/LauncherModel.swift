@@ -277,6 +277,7 @@ final class Launcher: ObservableObject {
 
     private var contentWriter: Process?
     private var contentGeneration: UInt64 = 0
+    private var stalledContentPending: Int?
     private let engine: LauncherEngine
     private let defaults: UserDefaults?
     private var watchSupported: Bool?
@@ -1701,6 +1702,7 @@ final class Launcher: ObservableObject {
                     && (requested.content_roots != $0.content_roots || requested.content_filter != $0.content_filter)
             } == true
         if !requested.contentFolders.isEmpty { defaults?.set(true, forKey: "gemmaIndexingEnabled") }
+        stalledContentPending = nil
         indexStatus.set(\.contentFailed, to: false)
         scopeTrustedForLookup = false
         firstNamesReady = false
@@ -1793,19 +1795,31 @@ final class Launcher: ObservableObject {
     func setContentPaused(_ paused: Bool) {
         defaults?.set(paused, forKey: "contentIndexingPaused")
         indexStatus.set(\.contentPaused, to: paused)
-        if !paused {
+        if paused {
+            if engine.supportsStreamingBatches, contentWriter?.isRunning == true {
+                contentWriter?.terminate()
+            }
+        } else {
+            stalledContentPending = nil
             indexStatus.set(\.contentFailed, to: false)
             startContentIfReady()
         }
     }
 
     private var contentNeedsBatch: Bool {
-        !contentPaused && !contentFailed && (contentCoverage?.pending ?? 0) > 0
+        guard !contentPaused, !contentFailed, let pending = contentCoverage?.pending, pending > 0 else {
+            return false
+        }
+        return stalledContentPending != pending
     }
 
     private func startContentIfReady() {
         guard canSearch, !scopePending, !closed, indexWork == nil, !contentRunning,
               embeddingState != .verifying, contentNeedsBatch else { return }
+        if engine.supportsStreamingBatches {
+            streamContent()
+            return
+        }
         contentGeneration &+= 1
         let generation = contentGeneration
         indexStatus.set(\.contentRunning, to: true)
@@ -1819,6 +1833,62 @@ final class Launcher: ObservableObject {
                 return
             }
             self.applyContentBatch(batch)
+        }
+    }
+
+    private func streamContent() {
+        contentGeneration &+= 1
+        let generation = contentGeneration
+        stalledContentPending = nil
+        indexStatus.set(\.contentRunning, to: true)
+        let arguments = engine.contentArguments(stream: true, max: 64)
+        var lastBatch: ContentBatch?
+        contentWriter = engine.run(arguments, onLine: { [weak self] line in
+            guard let self, !self.closed, self.contentGeneration == generation,
+                  let batch = try? JSONDecoder().decode(ContentBatch.self, from: line) else { return }
+            lastBatch = batch
+            if batch.indexed > 0 && self.isSearchPresented && self.hasQuery {
+                self.scheduleSilentRefresh()
+            }
+            if batch.processed == 0 && (batch.skipped ?? 0) == 0 && batch.pending > 0 {
+                self.indexStatus.set(\.contentFailed, to: true)
+            }
+            if let current = self.contentCoverage {
+                let total = max(current.total, batch.pending)
+                self.indexStatus.set(\.contentCoverage, to: ContentCoverage(
+                    pending: batch.pending,
+                    checked: max(0, total - batch.pending),
+                    total: total
+                ))
+            }
+            if self.contentPaused {
+                if self.contentWriter?.isRunning == true {
+                    self.contentWriter?.terminate()
+                }
+                return
+            }
+            let needsSettingsRefresh = self.isSettingsPresented &&
+                (self.lastSettingsCoverageRefresh.map { $0.duration(to: .now) >= .seconds(2) } ?? true)
+            if batch.pending > 0 && (self.contentCoverage == nil || needsSettingsRefresh) {
+                if self.isSettingsPresented { self.lastSettingsCoverageRefresh = .now }
+                self.refreshCoverage()
+            }
+        }, priority: .background) { [weak self] response in
+            guard let self, !self.closed, self.contentGeneration == generation else { return }
+            self.contentWriter = nil
+            self.indexStatus.set(\.contentRunning, to: false)
+            if self.contentPaused {
+                self.refreshCoverage()
+                return
+            }
+            if let lastBatch, response.succeeded {
+                if lastBatch.processed == 0 && (lastBatch.skipped ?? 0) > 0 && lastBatch.pending > 0 {
+                    self.stalledContentPending = lastBatch.pending
+                }
+            } else {
+                self.indexStatus.set(\.contentFailed, to: true)
+            }
+            self.refreshCoverage()
         }
     }
 
@@ -1951,7 +2021,7 @@ final class Launcher: ObservableObject {
         embeddingStreamGeneration &+= 1
         let generation = embeddingStreamGeneration
         let maxBatches = maxEmbeddingBatchesPerTurn?()
-        let arguments = engine.embedArguments(stream: true, max: 32)
+        let arguments = engine.embedArguments(stream: true, max: 64)
         var lastBatch: EmbeddingBatch?
         var batchesSeen = 0
         var noProgress = false
@@ -2194,6 +2264,9 @@ final class Launcher: ObservableObject {
             syncCanSearch()
             if hasQuery { scheduleSearch(keepAction: true) }
             return
+        }
+        if notice.event == .ready || notice.event == .updated {
+            stalledContentPending = nil
         }
         let accessPhaseChanged = notice.event == .ready && engine.checksCachedHitAccess
         let becameReady = notice.event == .ready && !canSearch

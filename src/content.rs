@@ -15,6 +15,7 @@ use std::{
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 pub(super) const SCHEMA: &str = "
@@ -293,6 +294,17 @@ pub struct ContentBatch {
     pub skipped: usize,
 }
 
+impl ContentBatch {
+    pub fn stream(
+        database: &Path,
+        max: usize,
+        stop: &AtomicBool,
+        emit: impl FnMut(&Self) -> Result<()>,
+    ) -> Result<()> {
+        stream_content(database, max, stop, emit)
+    }
+}
+
 #[derive(Default, Serialize)]
 pub(super) struct ContentCoverage {
     pub pending: i64,
@@ -330,19 +342,12 @@ fn parallel_workers() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
-    (cpus * 2 / 3).clamp(4, 12)
+    cpus.clamp(4, 16)
 }
 
 fn parse_position(raw: &str) -> Option<JobPosition> {
     let (mtime, id) = raw.split_once(':')?;
     Some((mtime.parse().ok()?, id.parse().ok()?))
-}
-
-fn cached_stamp(conn: &Connection, id: i64) -> Result<Option<String>> {
-    Ok(conn
-        .prepare_cached("SELECT stamp FROM document_state WHERE id=?")?
-        .query_row([id], |r| r.get::<_, String>(0))
-        .optional()?)
 }
 
 fn save_cursor(conn: &Connection, (mtime, id): JobPosition) -> Result<()> {
@@ -373,7 +378,21 @@ fn parallel_kind(coverage: &Coverage, path: &Path) -> bool {
     ) && coverage.permits_content(path)
 }
 
-pub fn index_content(database: &Path, max: usize) -> Result<ContentBatch> {
+const MAX_CONTENT_BATCH: usize = 128;
+const BATCH_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct BatchOutcome {
+    batch: ContentBatch,
+    timed_out: bool,
+    scope_changed: bool,
+    stopped: bool,
+}
+
+fn with_content_session<T>(
+    database: &Path,
+    max: usize,
+    run: impl FnOnce(&mut Connection, &Coverage, Option<&ImageOcrExtractor>, &str, usize) -> Result<T>,
+) -> Result<T> {
     #[cfg(target_os = "macos")]
     let _io = platform::NoMaterialization::enter()?;
     let database = absolute(database)?;
@@ -384,16 +403,91 @@ pub fn index_content(database: &Path, max: usize) -> Result<ContentBatch> {
         "select document folders before indexing content"
     );
     drop(reader);
-    let (mut conn, _) = open_write(&database, false)?;
+    let (mut conn, _lease) = open_write(&database, false)?;
     let (scope_identity, scope) = saved_scope(&conn)?;
     let configured = Coverage::new(database, &scope)?;
     let ocr = scope
         .image_ocr
         .then(ImageOcrExtractor::bundled)
         .transpose()?;
+    let limit = max.clamp(1, MAX_CONTENT_BATCH);
+    run(&mut conn, &configured, ocr.as_ref(), &scope_identity, limit)
+}
+
+pub fn index_content(database: &Path, max: usize) -> Result<ContentBatch> {
+    with_content_session(
+        database,
+        max,
+        |conn, configured, ocr, scope_identity, limit| {
+            Ok(run_content_batch(conn, configured, ocr, scope_identity, limit, None)?.batch)
+        },
+    )
+}
+
+/// Extract content batches continuously over one database lease and emit one
+/// `ContentBatch` per processed batch until pending work drains, stalls, or stops.
+pub fn stream_content(
+    database: &Path,
+    max: usize,
+    stop: &AtomicBool,
+    mut emit: impl FnMut(&ContentBatch) -> Result<()>,
+) -> Result<()> {
+    with_content_session(
+        database,
+        max,
+        |conn, configured, ocr, scope_identity, limit| {
+            if coverage(conn)?.pending == 0 {
+                emit(&ContentBatch::default())?;
+                return Ok(());
+            }
+            let mut skipped_without_progress = 0usize;
+            loop {
+                if stop.load(Ordering::Acquire) || saved_scope(conn)?.0 != scope_identity {
+                    break;
+                }
+                let started = std::time::Instant::now();
+                let outcome =
+                    run_content_batch(conn, configured, ocr, scope_identity, limit, Some(stop))?;
+                if (outcome.stopped || outcome.scope_changed)
+                    && outcome.batch.processed == 0
+                    && outcome.batch.skipped == 0
+                {
+                    break;
+                }
+                let done = if outcome.batch.pending == 0 || outcome.stopped || outcome.scope_changed
+                {
+                    true
+                } else if outcome.batch.processed > 0 {
+                    skipped_without_progress = 0;
+                    false
+                } else if outcome.batch.skipped == 0 || !outcome.timed_out {
+                    true
+                } else {
+                    skipped_without_progress =
+                        skipped_without_progress.saturating_add(outcome.batch.skipped);
+                    skipped_without_progress >= outcome.batch.pending.max(0) as usize
+                };
+                emit(&outcome.batch)?;
+                if done {
+                    break;
+                }
+                crate::platform::pace_stream_batch(started.elapsed(), stop);
+            }
+            Ok(())
+        },
+    )
+}
+
+fn run_content_batch(
+    conn: &mut Connection,
+    configured: &Coverage,
+    ocr: Option<&ImageOcrExtractor>,
+    scope_identity: &str,
+    limit: usize,
+    stop: Option<&AtomicBool>,
+) -> Result<BatchOutcome> {
     let mut batch = ContentBatch::default();
     let started = std::time::Instant::now();
-    let limit = max.clamp(1, 32);
     let cursor = conn
         .query_row(
             "SELECT value FROM info WHERE key='content_cursor'",
@@ -411,21 +505,36 @@ pub fn index_content(database: &Path, max: usize) -> Result<ContentBatch> {
         |r| r.get(0),
     )?;
     let mut attempted = false;
+    let mut timed_out = false;
+    let mut scope_changed = false;
+    let mut stopped = false;
     // Newest documents first. Wrap once, and never try the same pending job
     // twice in this invocation. Only completed jobs count toward --max; skip
     // fast failures until the time budget expires, then resume after the last
     // attempt on the next run so a failing job cannot starve the others.
     'batch: for (mut after, end) in [(cursor, JOBS_END), (JOBS_TOP, cursor)] {
         loop {
-            if batch.processed >= limit
-                || (attempted && started.elapsed() >= std::time::Duration::from_secs(2))
-                || saved_scope(&conn)?.0 != scope_identity
-            {
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                stopped = true;
+                break 'batch;
+            }
+            if batch.processed >= limit {
+                break 'batch;
+            }
+            if attempted && started.elapsed() >= BATCH_TIME_BUDGET {
+                timed_out = true;
+                break 'batch;
+            }
+            if saved_scope(conn)?.0 != scope_identity {
+                scope_changed = true;
                 break 'batch;
             }
             let jobs: Vec<Job> = conn
                 .prepare_cached(
-                    "SELECT i.id,i.path,i.mtime FROM content_job j JOIN item i ON i.id=j.item_id
+                    "SELECT i.id,i.path,i.mtime,ds.stamp
+                     FROM content_job j
+                     JOIN item i ON i.id=j.item_id
+                     LEFT JOIN document_state ds ON ds.id=i.id
                      WHERE j.stamp IS NULL AND i.availability IN ('local','provider_metadata_only')
                        AND (i.mtime<?1 OR (i.mtime=?1 AND j.item_id>?2))
                        AND (i.mtime>?3 OR (i.mtime=?3 AND j.item_id<=?4)) AND j.item_id<=?6
@@ -440,85 +549,120 @@ pub fn index_content(database: &Path, max: usize) -> Result<ContentBatch> {
                         (limit - batch.processed) as i64,
                         upper
                     ],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| {
+                        Ok(Job {
+                            id: r.get(0)?,
+                            path: r.get(1)?,
+                            mtime: r.get(2)?,
+                            cached_stamp: r.get(3)?,
+                        })
+                    },
                 )?
                 .collect::<rusqlite::Result<_>>()?;
-            let Some(&(last_id, _, last_mtime)) = jobs.last() else {
+            let Some(last) = jobs.last() else {
                 break;
             };
+            let (last_id, last_mtime) = (last.id, last.mtime);
             attempted = true;
             // Keep strict newest-first order: consecutive small text/DOCX jobs
             // are extracted together, PDF and OCR jobs one at a time between them.
             let mut group = Vec::new();
-            for (id, path, mtime) in jobs {
-                if parallel_kind(&configured, Path::new(&path)) {
-                    group.push((id, path, mtime));
+            for job in jobs {
+                if parallel_kind(configured, Path::new(&job.path)) {
+                    group.push(job);
                     continue;
                 }
                 let budget = Budget {
-                    scope: &scope_identity,
+                    scope: scope_identity,
                     limit,
                     started,
+                    stop,
                 };
-                if !flush_group(&mut conn, &configured, &budget, &mut group, &mut batch)? {
+                if !flush_group(conn, configured, &budget, &mut group, &mut batch)? {
+                    stopped = stop.is_some_and(|flag| flag.load(Ordering::Acquire));
+                    scope_changed = saved_scope(conn)?.0 != scope_identity;
+                    timed_out = !stopped
+                        && !scope_changed
+                        && batch.processed < limit
+                        && started.elapsed() >= BATCH_TIME_BUDGET;
                     break 'batch;
                 }
-                match budget.state(&conn, &batch)? {
+                match budget.state(conn, &batch)? {
                     BudgetState::Ready => {}
-                    BudgetState::Exhausted => {
+                    BudgetState::Exhausted | BudgetState::Stopped => {
+                        let was_stopped = stop.is_some_and(|flag| flag.load(Ordering::Acquire));
                         // Resume at this unattempted job.
                         save_resume_cursor(
-                            &mut conn,
-                            &scope_identity,
-                            (mtime, id.saturating_sub(1)),
+                            conn,
+                            scope_identity,
+                            (job.mtime, job.id.saturating_sub(1)),
                         )?;
+                        stopped = was_stopped;
+                        timed_out = !was_stopped && batch.processed < limit;
                         break 'batch;
                     }
-                    BudgetState::ScopeChanged => break 'batch,
+                    BudgetState::ScopeChanged => {
+                        scope_changed = true;
+                        break 'batch;
+                    }
                 }
                 // Both metadata passes and extraction must finish before acquiring the
                 // SQLite write lock. Recheck the database scope and job under that lock.
-                let cached = cached_stamp(&conn, id)?;
-                let update =
-                    match prepare_update(&configured, ocr.as_ref(), Path::new(&path), cached) {
-                        Ok(update) => update,
-                        Err(error) if has_io_error(&error, ErrorKind::PermissionDenied) => {
-                            Some(Update::Denied)
-                        }
-                        Err(error) => return Err(error),
-                    };
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if saved_scope(&tx)?.0 != scope_identity {
+                let update = resolve_prepared_update(prepare_update(
+                    configured,
+                    ocr,
+                    Path::new(&job.path),
+                    job.cached_stamp.as_deref(),
+                ))?;
+                if !commit_updates(
+                    conn,
+                    scope_identity,
+                    (job.mtime, job.id),
+                    [(job.id, job.path.as_str(), update)],
+                    &mut batch,
+                )? {
+                    scope_changed = true;
                     break 'batch;
                 }
-                if let Some(update) = update {
-                    apply_update(&tx, id, &path, update, &mut batch)?;
-                } else {
-                    batch.skipped += 1;
-                }
-                save_cursor(&tx, (mtime, id))?;
-                tx.commit()?;
             }
             let budget = Budget {
-                scope: &scope_identity,
+                scope: scope_identity,
                 limit,
                 started,
+                stop,
             };
-            if !flush_group(&mut conn, &configured, &budget, &mut group, &mut batch)? {
+            if !flush_group(conn, configured, &budget, &mut group, &mut batch)? {
+                stopped = stop.is_some_and(|flag| flag.load(Ordering::Acquire));
+                scope_changed = saved_scope(conn)?.0 != scope_identity;
+                timed_out = !stopped
+                    && !scope_changed
+                    && batch.processed < limit
+                    && started.elapsed() >= BATCH_TIME_BUDGET;
                 break 'batch;
             }
             after = (last_mtime, last_id);
         }
     }
-    batch.pending = coverage(&conn)?.pending;
-    Ok(batch)
+    batch.pending = coverage(conn)?.pending;
+    Ok(BatchOutcome {
+        batch,
+        timed_out,
+        scope_changed,
+        stopped,
+    })
 }
 
-type Job = (i64, String, i64);
+struct Job {
+    id: i64,
+    path: String,
+    mtime: i64,
+    cached_stamp: Option<String>,
+}
 
 enum BudgetState {
     Ready,
     Exhausted,
+    Stopped,
     ScopeChanged,
 }
 
@@ -526,6 +670,7 @@ struct Budget<'a> {
     scope: &'a str,
     limit: usize,
     started: std::time::Instant,
+    stop: Option<&'a AtomicBool>,
 }
 
 impl Budget<'_> {
@@ -533,13 +678,45 @@ impl Budget<'_> {
         if saved_scope(conn)?.0 != self.scope {
             return Ok(BudgetState::ScopeChanged);
         }
-        if batch.processed >= self.limit
-            || self.started.elapsed() >= std::time::Duration::from_secs(2)
-        {
+        if self.stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(BudgetState::Stopped);
+        }
+        if batch.processed >= self.limit || self.started.elapsed() >= BATCH_TIME_BUDGET {
             return Ok(BudgetState::Exhausted);
         }
         Ok(BudgetState::Ready)
     }
+}
+
+fn resolve_prepared_update(result: Result<Option<Update>>) -> Result<Option<Update>> {
+    match result {
+        Ok(update) => Ok(update),
+        Err(error) if has_io_error(&error, ErrorKind::PermissionDenied) => Ok(Some(Update::Denied)),
+        Err(error) => Err(error),
+    }
+}
+
+fn commit_updates<'a>(
+    conn: &mut Connection,
+    scope: &str,
+    cursor: JobPosition,
+    updates: impl IntoIterator<Item = (i64, &'a str, Option<Update>)>,
+    batch: &mut ContentBatch,
+) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if saved_scope(&tx)?.0 != scope {
+        return Ok(false);
+    }
+    for (id, path, update) in updates {
+        if let Some(update) = update {
+            apply_update(&tx, id, path, update, batch)?;
+        } else {
+            batch.skipped += 1;
+        }
+    }
+    save_cursor(&tx, cursor)?;
+    tx.commit()?;
+    Ok(true)
 }
 
 fn save_resume_cursor(conn: &mut Connection, scope: &str, pos: JobPosition) -> Result<()> {
@@ -560,12 +737,13 @@ fn flush_group(
     group: &mut Vec<Job>,
     batch: &mut ContentBatch,
 ) -> Result<bool> {
-    let Some(&(first_id, _, first_mtime)) = group.first() else {
+    let Some(first) = group.first() else {
         return Ok(true);
     };
+    let (first_id, first_mtime) = (first.id, first.mtime);
     match budget.state(conn, batch)? {
         BudgetState::Ready => {}
-        BudgetState::Exhausted => {
+        BudgetState::Exhausted | BudgetState::Stopped => {
             // Resume at the first unattempted job of the group.
             save_resume_cursor(
                 conn,
@@ -576,53 +754,28 @@ fn flush_group(
         }
         BudgetState::ScopeChanged => return Ok(false),
     }
-    let &(last_id, _, last_mtime) = group.last().expect("non-empty group");
-    let cached = group
-        .iter()
-        .map(|(id, _, _)| cached_stamp(conn, *id))
-        .collect::<Result<Vec<_>>>()?;
-    let prepared = extract_parallel(coverage, group, cached);
+    let last = group.last().expect("non-empty group");
+    let (last_id, last_mtime) = (last.id, last.mtime);
+    let prepared = extract_parallel(coverage, group);
     let mut updates = Vec::with_capacity(group.len());
-    for ((id, path, _), result) in group.iter().zip(prepared) {
-        match result {
-            Ok(update) => updates.push((*id, path.as_str(), update)),
-            Err(error) if has_io_error(&error, ErrorKind::PermissionDenied) => {
-                updates.push((*id, path.as_str(), Some(Update::Denied)));
-            }
-            Err(error) => return Err(error),
-        }
+    for (job, result) in group.iter().zip(prepared) {
+        updates.push((job.id, job.path.as_str(), resolve_prepared_update(result)?));
     }
     // One writer transaction for the whole group, rechecking scope and each
     // job under the lock.
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if saved_scope(&tx)?.0 != budget.scope {
+    if !commit_updates(conn, budget.scope, (last_mtime, last_id), updates, batch)? {
         return Ok(false);
     }
-    for (id, path, update) in updates {
-        if let Some(update) = update {
-            apply_update(&tx, id, path, update, batch)?;
-        } else {
-            batch.skipped += 1;
-        }
-    }
-    save_cursor(&tx, (last_mtime, last_id))?;
-    tx.commit()?;
     group.clear();
     Ok(true)
 }
 
 /// Extract small resident documents concurrently. Every worker thread disables
 /// dataless-file materialization for itself before touching any path.
-fn extract_parallel(
-    coverage: &Coverage,
-    jobs: &[Job],
-    cached: Vec<Option<String>>,
-) -> Vec<Result<Option<Update>>> {
+fn extract_parallel(coverage: &Coverage, jobs: &[Job]) -> Vec<Result<Option<Update>>> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots: Vec<std::sync::Mutex<Option<Result<Option<Update>>>>> =
         jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
-    let cached: Vec<std::sync::Mutex<Option<String>>> =
-        cached.into_iter().map(std::sync::Mutex::new).collect();
     let workers = jobs.len().min(parallel_workers());
     std::thread::scope(|threads| {
         for _ in 0..workers {
@@ -631,7 +784,7 @@ fn extract_parallel(
                 let guard = platform::NoMaterialization::enter();
                 loop {
                     let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((_, path, _)) = jobs.get(index) else {
+                    let Some(job) = jobs.get(index) else {
                         break;
                     };
                     #[cfg(target_os = "macos")]
@@ -641,8 +794,12 @@ fn extract_parallel(
                         )));
                         continue;
                     }
-                    let stamp = cached[index].lock().expect("stamp").take();
-                    let result = prepare_update(coverage, None, Path::new(path), stamp);
+                    let result = prepare_update(
+                        coverage,
+                        None,
+                        Path::new(&job.path),
+                        job.cached_stamp.as_deref(),
+                    );
                     *slots[index].lock().expect("slot") = Some(result);
                 }
             });
@@ -715,7 +872,7 @@ fn prepare_update(
     coverage: &Coverage,
     ocr: Option<&ImageOcrExtractor>,
     path: &Path,
-    cached: Option<String>,
+    cached: Option<&str>,
 ) -> Result<Option<Update>> {
     let Some(kind) = eligible_kind(coverage, path).filter(|_| coverage.permits_content(path))
     else {
@@ -730,7 +887,7 @@ fn prepare_update(
     let version = before.as_ref().map(stamp);
     let same_version = version
         .as_deref()
-        .zip(cached.as_deref())
+        .zip(cached)
         .is_some_and(|(live, stored)| document_version_matches(stored, live));
     let unchanged = if let Some(meta) = before.as_ref().filter(|_| same_version) {
         match check_document_access(path, meta) {
@@ -1690,7 +1847,7 @@ mod tests {
             ),
             Some("noise_dir")
         );
-        assert!((4..=12).contains(&parallel_workers()));
+        assert!((4..=16).contains(&parallel_workers()));
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -1836,9 +1993,16 @@ mod tests {
         let (scope_identity, scope) = saved_scope(&conn).unwrap();
         let coverage = Coverage::new(database.clone(), &scope).unwrap();
         let mut jobs: Vec<Job> = conn
-            .prepare("SELECT i.id,i.path,i.mtime FROM content_job j JOIN item i ON i.id=j.item_id ORDER BY i.mtime DESC, j.item_id")
+            .prepare("SELECT i.id,i.path,i.mtime,ds.stamp FROM content_job j JOIN item i ON i.id=j.item_id LEFT JOIN document_state ds ON ds.id=i.id ORDER BY i.mtime DESC, j.item_id")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| {
+                Ok(Job {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    mtime: r.get(2)?,
+                    cached_stamp: r.get(3)?,
+                })
+            })
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
@@ -1848,6 +2012,7 @@ mod tests {
             scope: "mismatched-scope",
             limit: 10,
             started: std::time::Instant::now(),
+            stop: None,
         };
         let mut batch = ContentBatch::default();
         assert!(
@@ -1868,12 +2033,13 @@ mod tests {
             scope: &scope_identity,
             limit: 1,
             started: std::time::Instant::now(),
+            stop: None,
         };
         let mut exhausted_batch = ContentBatch {
             processed: 1,
             ..ContentBatch::default()
         };
-        let (first_id, _, first_mtime) = jobs[0];
+        let (first_id, first_mtime) = (jobs[0].id, jobs[0].mtime);
         assert!(
             !flush_group(
                 &mut conn,
@@ -1956,6 +2122,257 @@ mod tests {
             );
         }
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stream_content_emits_zero_batch_when_nothing_pending() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-content-stream-zero-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let database = root.join("index.db");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![docs.clone()],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        apply_content_scope(&database, vec![docs], false).unwrap();
+
+        let stop = AtomicBool::new(false);
+        let mut lines = Vec::new();
+        stream_content(&database, 64, &stop, |batch| {
+            lines.push(serde_json::to_string(batch)?);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(lines.len(), 1);
+        let parsed: ContentBatch = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(
+            (
+                parsed.processed,
+                parsed.indexed,
+                parsed.pending,
+                parsed.skipped
+            ),
+            (0, 0, 0, 0)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stream_content_streams_json_batches_newest_first_and_stops_cleanly() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-content-stream-multi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        for (idx, name) in ["d1.txt", "d2.txt", "d3.txt", "d4.txt", "d5.txt"]
+            .into_iter()
+            .enumerate()
+        {
+            let path = docs.join(name);
+            fs::write(&path, format!("stream body {name}")).unwrap();
+            set_mtime(&path, 1_700_000_000 + idx as u64 * 100);
+        }
+        let database = root.join("index.db");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![docs.clone()],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        apply_content_scope(&database, vec![docs], false).unwrap();
+
+        // Stop cleanly after the first streamed batch.
+        let stop = AtomicBool::new(false);
+        let mut first_pass_lines = Vec::new();
+        ContentBatch::stream(&database, 2, &stop, |batch| {
+            first_pass_lines.push(serde_json::to_string(batch)?);
+            stop.store(true, Ordering::Release);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(first_pass_lines.len(), 1);
+        let first: serde_json::Value = serde_json::from_str(&first_pass_lines[0]).unwrap();
+        assert_eq!(first["processed"], 2);
+        assert_eq!(first["indexed"], 2);
+        assert_eq!(first["pending"], 3);
+        assert_eq!(first["skipped"], 0);
+
+        // Resume streaming with stop=false until pending drains to 0.
+        stop.store(false, Ordering::Release);
+        let mut resumed_lines = Vec::new();
+        stream_content(&database, 2, &stop, |batch| {
+            resumed_lines.push(serde_json::to_string(batch)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(resumed_lines.len(), 2);
+        let b1: ContentBatch = serde_json::from_str(&resumed_lines[0]).unwrap();
+        let b2: ContentBatch = serde_json::from_str(&resumed_lines[1]).unwrap();
+        assert_eq!(
+            (b1.processed, b1.indexed, b1.pending, b1.skipped),
+            (2, 2, 1, 0)
+        );
+        assert_eq!(
+            (b2.processed, b2.indexed, b2.pending, b2.skipped),
+            (1, 1, 0, 0)
+        );
+
+        let indexed: Vec<String> = open_read(&database)
+            .unwrap()
+            .prepare("SELECT i.display FROM document d JOIN item i USING(id) ORDER BY i.mtime DESC")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(indexed, ["d5.txt", "d4.txt", "d3.txt", "d2.txt", "d1.txt"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_content_skips_denied_poison_pill_without_spinning_forever() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-content-stream-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let denied = docs.join("denied.txt");
+        let healthy = docs.join("healthy.txt");
+        fs::write(&denied, "secret body").unwrap();
+        fs::write(&healthy, "healthy body").unwrap();
+        set_mtime(&denied, 1_700_000_500);
+        set_mtime(&healthy, 1_700_000_100);
+
+        let database = root.join("index.db");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![docs.clone()],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        apply_content_scope(&database, vec![docs], false).unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let stop = AtomicBool::new(false);
+        let mut batches = Vec::<ContentBatch>::new();
+        stream_content(&database, 64, &stop, |batch| {
+            batches.push(serde_json::from_str(&serde_json::to_string(batch)?)?);
+            Ok(())
+        })
+        .unwrap();
+        // Batch 1 indexes healthy.txt while skipping denied.txt; batch 2 attempts
+        // denied.txt alone, reports processed=0/skipped=1/pending=1, and exits cleanly.
+        assert_eq!(batches.len(), 2);
+        assert_eq!(
+            (
+                batches[0].processed,
+                batches[0].indexed,
+                batches[0].pending,
+                batches[0].skipped
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(
+            (
+                batches[1].processed,
+                batches[1].indexed,
+                batches[1].pending,
+                batches[1].skipped
+            ),
+            (0, 0, 1, 1)
+        );
+
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o644)).unwrap();
+        batches.clear();
+        stream_content(&database, 64, &stop, |batch| {
+            batches.push(serde_json::from_str(&serde_json::to_string(batch)?)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            (
+                batches[0].processed,
+                batches[0].indexed,
+                batches[0].pending,
+                batches[0].skipped
+            ),
+            (1, 1, 0, 0)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stream_content_reuses_joined_document_state_stamp_for_unchanged_jobs() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-content-unchanged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let file = docs.join("stable.txt");
+        fs::write(&file, "stable indexed text").unwrap();
+
+        let database = root.join("index.db");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![docs.clone()],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        apply_content_scope(&database, vec![docs], false).unwrap();
+        let first = index_content(&database, 8).unwrap();
+        assert_eq!((first.processed, first.indexed, first.pending), (1, 1, 0));
+
+        // Clear only content_job.stamp while preserving document_state.stamp.
+        Connection::open(&database)
+            .unwrap()
+            .execute("UPDATE content_job SET stamp=NULL", [])
+            .unwrap();
+
+        let stop = AtomicBool::new(false);
+        let mut batches = Vec::<ContentBatch>::new();
+        stream_content(&database, 8, &stop, |batch| {
+            batches.push(serde_json::from_str(&serde_json::to_string(batch)?)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            (
+                batches[0].processed,
+                batches[0].indexed,
+                batches[0].pending,
+                batches[0].skipped
+            ),
+            (1, 0, 0, 0)
+        );
+        let body: String = open_read(&database)
+            .unwrap()
+            .query_row("SELECT body FROM document", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(body, "stable indexed text");
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -347,6 +347,9 @@ enum Action {
     Content {
         #[arg(long, default_value_t = 8)]
         max: usize,
+        /// Keep extracting batches until pending content drains and emit one JSON line per batch.
+        #[arg(long)]
+        stream: bool,
     },
     /// Opt one local folder into image content indexing, or clear its image vectors.
     ImageScope {
@@ -826,16 +829,21 @@ fn main() -> Result<()> {
                 )?)?
             );
         }
-        Action::Content { max } => {
+        Action::Content { max, stream } => {
             // Only this short-lived worker and its extractor children run at low priority.
             #[cfg(unix)]
             unsafe {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 10)
             };
-            println!(
-                "{}",
-                serde_json::to_string(&lumen::index_content(&db, max)?)?
-            );
+            if stream {
+                install_stream_stop_handler();
+                lumen::ContentBatch::stream(&db, max, &STOP_STREAM, write_json_line)?;
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string(&lumen::index_content(&db, max)?)?
+                );
+            }
         }
         Action::Volumes => println!("{}", serde_json::to_string(&lumen::volumes(&db))?),
         Action::IndexVolume {

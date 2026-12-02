@@ -189,11 +189,36 @@ fn current_home() -> Option<PathBuf> {
         .filter(|home| home.parent().is_some())
 }
 
+fn strip_segments_ascii_ci<'a>(path: &'a Path, segments: &[&str]) -> Option<&'a Path> {
+    let mut parts = path.components();
+    for expected in segments {
+        match parts.next() {
+            Some(Component::Normal(seg))
+                if seg
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(expected)) => {}
+            _ => return None,
+        }
+    }
+    Some(parts.as_path())
+}
+
+fn strip_root_segments_ascii_ci<'a>(path: &'a Path, segments: &[&str]) -> Option<&'a Path> {
+    let mut parts = path.components();
+    if !matches!(parts.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    strip_segments_ascii_ci(parts.as_path(), segments)
+}
+
 pub(crate) fn home_relative_tail(path: &Path) -> Option<&Path> {
     static HOME_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let home = HOME_DIR.get_or_init(current_home);
+    home_relative_tail_with(path, HOME_DIR.get_or_init(current_home).as_deref())
+}
+
+fn home_relative_tail_with<'a>(path: &'a Path, home: Option<&Path>) -> Option<&'a Path> {
     if let Some(home) = home
-        && let Ok(tail) = path.strip_prefix(home)
+        && let Some(tail) = crate::platform::strip_prefix_folded(path, home)
     {
         return Some(tail);
     }
@@ -230,10 +255,18 @@ pub(crate) fn home_relative_tail(path: &Path) -> Option<&Path> {
     }
     #[cfg(not(windows))]
     {
-        let mut parts = path.strip_prefix("/Users").ok()?.components();
+        let mut parts = strip_root_segments_ascii_ci(path, &["Users"])
+            .or_else(|| {
+                strip_root_segments_ascii_ci(path, &["System", "Volumes", "Data", "Users"])
+            })?
+            .components();
         let user = parts.next()?;
         match user {
-            Component::Normal(name) if name != "Shared" && name != "Deleted Users" => {
+            Component::Normal(name)
+                if name.to_str().is_none_or(|s| {
+                    !s.eq_ignore_ascii_case("Shared") && !s.eq_ignore_ascii_case("Deleted Users")
+                }) =>
+            {
                 Some(parts.as_path())
             }
             _ => None,
@@ -254,20 +287,31 @@ pub(crate) fn home_library_tail(path: &Path) -> Option<&Path> {
 // These directories must be traversable to reach the allowed subtrees, but
 // the traversal ancestors themselves are not searchable scope entries.
 pub(crate) fn scope_ancestor(path: &Path) -> bool {
-    path == Path::new("/System")
+    strip_root_segments_ascii_ci(path, &["System"]).is_some_and(|p| p.as_os_str().is_empty())
         || home_library_tail(path).is_some_and(|p| p.as_os_str().is_empty())
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_windows_system_segments(at_root: bool, segments: &[&str]) -> bool {
+    let mut collapsed = Vec::with_capacity(segments.len());
+    for &seg in segments {
+        match seg {
+            "" => collapsed.push(seg),
+            "." => {}
+            ".." => {
+                collapsed.pop();
+            }
+            _ => collapsed.push(seg),
+        }
+    }
     if at_root
-        && segments
+        && collapsed
             .first()
             .is_some_and(|first| first.eq_ignore_ascii_case("windows"))
     {
         return true;
     }
-    segments.iter().any(|seg| {
+    collapsed.iter().any(|seg| {
         seg.eq_ignore_ascii_case("$recycle.bin")
             || seg.eq_ignore_ascii_case("system volume information")
     })
@@ -281,12 +325,11 @@ fn is_windows_system_path(path: &Path) -> bool {
         match comp {
             Component::Prefix(_) => {}
             Component::RootDir => saw_root = true,
-            Component::Normal(seg) => {
-                if let Some(text) = seg.to_str() {
-                    normals.push(text);
-                }
+            Component::Normal(seg) => normals.push(seg.to_str().unwrap_or("")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normals.pop();
             }
-            Component::CurDir | Component::ParentDir => {}
         }
     }
     is_windows_system_segments(saw_root, &normals)
@@ -297,51 +340,49 @@ pub(crate) fn system_path(path: &Path) -> bool {
     if is_windows_system_path(path) {
         return true;
     }
-    if path.starts_with("/System")
-        && path != Path::new("/System")
-        && !path.starts_with("/System/Applications")
-    {
-        return true;
+    if let Some(tail) = strip_root_segments_ascii_ci(path, &["System"]) {
+        return !tail.as_os_str().is_empty()
+            && strip_segments_ascii_ci(tail, &["Applications"]).is_none();
     }
     if let Some(tail) = home_library_tail(path) {
         return !tail.as_os_str().is_empty()
-            && !tail.starts_with("Mobile Documents")
-            && !tail.starts_with("CloudStorage");
+            && strip_segments_ascii_ci(tail, &["Mobile Documents"]).is_none()
+            && strip_segments_ascii_ci(tail, &["CloudStorage"]).is_none();
     }
     if home_relative_tail(path).is_some() {
         return false;
     }
-    [
-        "/Library",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/opt",
-        "/dev",
-        "/private/var",
-        "/private/etc",
-        "/private/tmp",
-        "/cores",
-        "/Network",
-        "/Users/Deleted Users",
-    ]
-    .iter()
-    .any(|p| path.starts_with(p))
+    const SYSTEM_ROOT_PREFIXES: &[&[&str]] = &[
+        &["Library"],
+        &["usr"],
+        &["bin"],
+        &["sbin"],
+        &["opt"],
+        &["dev"],
+        &["private", "var"],
+        &["private", "etc"],
+        &["private", "tmp"],
+        &["cores"],
+        &["Network"],
+        &["Users", "Deleted Users"],
+    ];
+    SYSTEM_ROOT_PREFIXES
+        .iter()
+        .any(|segs| strip_root_segments_ascii_ci(path, segs).is_some())
 }
 
 pub(crate) fn library_sensitive_tail(path: &Path) -> Option<&Path> {
     if let Some(tail) = home_library_tail(path) {
         if !tail.as_os_str().is_empty()
-            && !tail.starts_with("Mobile Documents")
-            && !tail.starts_with("CloudStorage")
+            && strip_segments_ascii_ci(tail, &["Mobile Documents"]).is_none()
+            && strip_segments_ascii_ci(tail, &["CloudStorage"]).is_none()
         {
             return Some(tail);
         }
         return None;
     }
-    path.strip_prefix("/Library")
-        .or_else(|_| path.strip_prefix("/System/Library"))
-        .ok()
+    strip_root_segments_ascii_ci(path, &["Library"])
+        .or_else(|| strip_root_segments_ascii_ci(path, &["System", "Library"]))
 }
 
 pub(crate) fn hard_sensitive_dot_segment(name: &str) -> bool {
@@ -726,6 +767,100 @@ mod tests {
             &["Users", "alice", "Projects", "Windows", "notes.md"]
         ));
         assert!(!is_windows_system_segments(false, &["Windows", "System32"]));
+
+        // INV-09: lexical '.' and '..' collapsing on Windows segment classification.
+        assert!(is_windows_system_segments(
+            true,
+            &["Users", "alice", "..", "..", "Windows", "System32"]
+        ));
+        assert!(is_windows_system_segments(
+            true,
+            &[".", "Users", "..", "windows"]
+        ));
+        assert!(!is_windows_system_segments(
+            true,
+            &["Windows", "..", "Users", "alice", "notes.md"]
+        ));
+        assert!(!is_windows_system_segments(
+            true,
+            &["$Recycle.Bin", "..", "Users", "alice"]
+        ));
+        assert!(is_windows_system_segments(
+            true,
+            &["Users", "alice", "..", "$RECYCLE.BIN", "item"]
+        ));
+    }
+
+    #[test]
+    fn macos_system_and_library_paths_match_ascii_case_insensitively() {
+        for blocked in [
+            "/system/Library/PrefPane",
+            "/LIBRARY/Installer.db",
+            "/library/Caches/x.db",
+            "/USR/bin/env",
+            "/Private/Var/db",
+            "/PRIVATE/TMP/scratch",
+            "/network/Servers",
+            "/users/deleted users/old/doc.txt",
+            "/users/alice/library/Caches/app.db",
+            "/Users/alice/LIBRARY/Application Support/app/data",
+        ] {
+            assert!(system_path(Path::new(blocked)), "missed {blocked}");
+        }
+        for allowed in [
+            "/system",
+            "/system/applications",
+            "/SYSTEM/APPLICATIONS/Preview.app",
+            "/users/alice/library",
+            "/users/alice/library/cloudstorage/OneDrive/doc.md",
+            "/Users/alice/LIBRARY/Mobile Documents/com~apple~CloudDocs/doc.md",
+        ] {
+            assert!(!system_path(Path::new(allowed)), "blocked {allowed}");
+        }
+        assert!(scope_ancestor(Path::new("/system")));
+        assert!(scope_ancestor(Path::new("/users/alice/library")));
+        assert_eq!(
+            library_sensitive_tail(Path::new("/library/Caches/foo")),
+            Some(Path::new("Caches/foo"))
+        );
+        assert_eq!(
+            library_sensitive_tail(Path::new("/system/library/Keychains/x")),
+            Some(Path::new("Keychains/x"))
+        );
+        assert_eq!(
+            library_sensitive_tail(Path::new("/users/alice/library/Caches/foo")),
+            Some(Path::new("Caches/foo"))
+        );
+        assert_eq!(
+            library_sensitive_tail(Path::new("/users/alice/library/cloudstorage/OneDrive/foo")),
+            None
+        );
+        assert_eq!(
+            library_sensitive_tail(Path::new(
+                "/Users/alice/Library/mobile documents/iCloud/foo"
+            )),
+            None
+        );
+        assert_eq!(
+            home_library_tail(Path::new("/users/alice/library/Preferences/x")),
+            Some(Path::new("Preferences/x"))
+        );
+        assert_eq!(
+            home_relative_tail(Path::new("/users/shared/.codex/skills")),
+            None
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let custom_home = Path::new("/Volumes/Homes/\u{00c5}lice");
+            assert_eq!(
+                home_relative_tail_with(
+                    Path::new("/volumes/homes/A\u{030a}lice/library/Caches/x"),
+                    Some(custom_home),
+                ),
+                Some(Path::new("library/Caches/x"))
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -736,6 +871,14 @@ mod tests {
         assert!(system_path(Path::new(r"D:\$Recycle.Bin\S-1-5-21")));
         assert!(system_path(Path::new(
             r"C:\System Volume Information\IndexerVolumeGuid"
+        )));
+        assert!(system_path(Path::new(
+            r"C:\Users\alice\..\..\Windows\System32\notepad.exe"
+        )));
+        assert!(system_path(Path::new(r"C:\.\Windows\win.ini")));
+        assert!(system_path(Path::new(r"D:\Temp\..\$Recycle.Bin\S-1")));
+        assert!(!system_path(Path::new(
+            r"C:\Windows\..\Users\alice\notes.md"
         )));
         assert!(!system_path(Path::new(
             r"C:\Users\alice\Documents\Windows\plan.md"

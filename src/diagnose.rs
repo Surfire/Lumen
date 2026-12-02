@@ -9,28 +9,25 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
-use std::path::{Component, Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Component, Path, PathBuf},
+};
 
 #[cfg(target_os = "macos")]
 use std::{
-    collections::HashMap,
     ffi::CString,
     fs::{File, OpenOptions},
     io,
     mem::MaybeUninit,
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsRawFd, FromRawFd, IntoRawFd},
         unix::{
             ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
         },
     },
 };
-
-#[cfg(target_os = "macos")]
-fn can_enumerate_dir(path: &Path) -> bool {
-    crate::watch::can_enumerate(path)
-}
 
 #[cfg(not(target_os = "macos"))]
 fn can_enumerate_dir(path: &Path) -> bool {
@@ -70,6 +67,59 @@ fn can_read_resident_document(path: &Path, stamp: Option<&str>) -> bool {
     crate::index::check_document_access(path, &metadata).unwrap_or(false)
 }
 
+fn validate_hit_input(path: &Path, kind: &str, availability: &str) -> Option<PathBuf> {
+    if path.as_os_str().is_empty()
+        || !path.is_absolute()
+        || path.components().any(|c| c == Component::ParentDir)
+        || !matches!(kind, "file" | "directory")
+        || !matches!(
+            availability,
+            "local" | "provider_metadata_only" | "placeholder"
+        )
+    {
+        return None;
+    }
+    absolute(path).ok()
+}
+
+fn symlink_target_excluded(target: &Path, scope: &Scope) -> bool {
+    scope
+        .deny
+        .iter()
+        .any(|rule| crate::platform::denied_by(target, rule))
+        || scope.is_sensitive_excluded(target)
+        || scope.is_traversal_ancestor(target)
+}
+
+fn verify_live_entry(
+    paths: &mut MetadataBatch,
+    path: &Path,
+    kind: &str,
+    availability: &str,
+    scope: &Scope,
+) -> Option<Selected> {
+    let file = paths.selected_metadata(path, kind == "directory").ok()?;
+    // Require the same path spelling, so a replacement or alias cannot
+    // direct the action at a different entry allowed by the filesystem.
+    if file.path != path || file.availability != availability {
+        return None;
+    }
+    if file
+        .symlink_target
+        .as_deref()
+        .is_some_and(|target| symlink_target_excluded(target, scope))
+    {
+        return None;
+    }
+    Some(file)
+}
+
+fn stamp_matches_live(file: &Selected, stamp: &str) -> bool {
+    file.stamp
+        .as_deref()
+        .is_some_and(|live| crate::index::stamp_matches(stamp, live))
+}
+
 /// Guard the startup snapshot against out-of-band access changes, including
 /// privacy-policy revocation which may not produce any filesystem event.
 pub fn verify_cached_access(hits: &mut Vec<crate::Hit>) {
@@ -78,48 +128,41 @@ pub fn verify_cached_access(hits: &mut Vec<crate::Hit>) {
         hits.clear();
         return;
     };
-    let mut directory_access = std::collections::HashMap::<PathBuf, bool>::new();
-    let mut can_enumerate = |dir: &Path| -> bool {
-        *directory_access
-            .entry(dir.into())
-            .or_insert_with(|| can_enumerate_dir(dir))
-    };
+    let mut paths = MetadataBatch::default();
+    let default_scope = Scope::default();
     hits.retain(|hit| {
-        let path = Path::new(&hit.path);
-        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        let Some(path) = validate_hit_input(Path::new(&hit.path), &hit.kind, &hit.availability)
+        else {
             return false;
-        }
-        let directory = hit.kind == "directory";
-        if !directory && hit.kind != "file" {
-            return false;
-        }
+        };
         let Some(parent) = path.parent() else {
             return false;
         };
-        for ancestor in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
-            if !can_enumerate(ancestor) {
-                return false;
-            }
-        }
-        let Ok(live) = selected_metadata(path, directory) else {
+        let Some(live) = verify_live_entry(
+            &mut paths,
+            &path,
+            &hit.kind,
+            &hit.availability,
+            &default_scope,
+        ) else {
             return false;
         };
-        if live.path != path || live.availability != hit.availability {
+        if !paths.can_enumerate_ancestors(parent) {
             return false;
         }
-        if directory
+        if hit.kind == "directory"
             && live.symlink_target.is_none()
             && live.availability != "placeholder"
-            && !can_enumerate(path)
+            && !paths.can_enumerate_ancestors(&path)
         {
             return false;
         }
         if hit.snippet.is_some() || hit.document_stamp.is_some() {
             return hit.document_stamp.as_deref().is_some_and(|expected| {
-                live.stamp
-                    .as_deref()
-                    .is_some_and(|actual| crate::index::stamp_matches(expected, actual))
-                    && can_read_resident_document(path, Some(expected))
+                hit.kind == "file"
+                    && resident_content_availability(live.availability, true)
+                    && stamp_matches_live(&live, expected)
+                    && can_read_resident_document(&path, Some(expected))
             });
         }
         true
@@ -494,17 +537,9 @@ impl<'a> CatalogValidator<'a> {
             database,
             sidecars,
         } = self;
-        if !path.is_absolute()
-            || path.components().any(|c| c == Component::ParentDir)
-            || !matches!(kind, "file" | "directory")
-            || !matches!(
-                availability,
-                "local" | "provider_metadata_only" | "placeholder"
-            )
-        {
+        let Some(path) = validate_hit_input(path, kind, availability) else {
             return Ok(false);
-        }
-        let path = absolute(path)?;
+        };
         if !scope.roots.iter().any(|root| path.starts_with(root))
             || !scope.allows(&path)
             || scope.is_traversal_ancestor(&path)
@@ -525,32 +560,13 @@ impl<'a> CatalogValidator<'a> {
         let Some(id) = id else {
             return Ok(false);
         };
-        let Ok(file) = paths.selected_metadata(&path, kind == "directory") else {
+        let Some(file) = verify_live_entry(paths, &path, kind, availability, scope) else {
             return Ok(false);
         };
-        // Require the same path spelling, so a replacement or alias cannot
-        // direct the action at a different entry allowed by the filesystem.
-        if file.path != path || file.availability != availability {
-            return Ok(false);
-        }
-        if file.symlink_target.as_deref().is_some_and(|target| {
-            scope
-                .deny
-                .iter()
-                .any(|rule| crate::platform::denied_by(target, rule))
-                || scope.is_sensitive_excluded(target)
-                || scope.is_traversal_ancestor(target)
-        }) {
-            return Ok(false);
-        }
         let Some(stamp) = stamp else {
             return Ok(true);
         };
-        if !file
-            .stamp
-            .as_deref()
-            .is_some_and(|live| crate::index::stamp_matches(stamp, live))
-        {
+        if !stamp_matches_live(&file, stamp) {
             return Ok(false);
         }
         if matched_by == Some("image_embedding") {
@@ -613,14 +629,11 @@ fn inspect_with_target(
     if let Some(reason) = ruled_out(&file.path) {
         return Diagnosis::blocked(reason);
     }
-    if file.symlink_target.as_deref().is_some_and(|target| {
-        scope
-            .deny
-            .iter()
-            .any(|rule| crate::platform::denied_by(target, rule))
-            || scope.is_sensitive_excluded(target)
-            || scope.is_traversal_ancestor(target)
-    }) {
+    if file
+        .symlink_target
+        .as_deref()
+        .is_some_and(|target| symlink_target_excluded(target, &scope))
+    {
         return Diagnosis::blocked(Reason::Excluded);
     }
     inspect_file_with_target(conn, &scope, &file, target)
@@ -789,6 +802,23 @@ fn selected_metadata(path: &Path, directory_hit: bool) -> Result<Selected, Reaso
 pub(super) struct MetadataBatch {
     #[cfg(target_os = "macos")]
     directories: HashMap<PathBuf, Result<File, Reason>>,
+    #[cfg(not(target_os = "macos"))]
+    directories: HashMap<PathBuf, Result<(), Reason>>,
+    enumerable: HashMap<PathBuf, bool>,
+}
+
+impl MetadataBatch {
+    fn can_enumerate_ancestors(&mut self, dir: &Path) -> bool {
+        if let Some(&ok) = self.enumerable.get(dir) {
+            return ok;
+        }
+        let parent_ok = dir
+            .parent()
+            .is_none_or(|parent| self.can_enumerate_ancestors(parent));
+        let ok = parent_ok && self.check_enumerable_dir(dir);
+        self.enumerable.insert(dir.into(), ok);
+        ok
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -802,25 +832,42 @@ fn io_reason_portable(error: std::io::Error) -> Reason {
 
 #[cfg(not(target_os = "macos"))]
 impl MetadataBatch {
-    fn selected_metadata(&mut self, path: &Path, directory: bool) -> Result<Selected, Reason> {
-        if path.as_os_str().is_empty() || path.components().any(|c| c == Component::ParentDir) {
-            return Err(Reason::Unknown);
+    fn ensure_directory(&mut self, dir: &Path) -> Result<(), Reason> {
+        if let Some(&cached) = self.directories.get(dir) {
+            return cached;
         }
-        let parent = path.parent().ok_or(Reason::NotFile)?;
-        let mut ancestors: Vec<&Path> = parent.ancestors().collect();
-        ancestors.reverse();
-        for ancestor in ancestors {
-            let meta = std::fs::symlink_metadata(ancestor).map_err(io_reason_portable)?;
+        let result = (|| {
+            if let Some(parent) = dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                self.ensure_directory(parent)?;
+            }
+            let meta = std::fs::symlink_metadata(dir).map_err(io_reason_portable)?;
             if meta.file_type().is_symlink() {
                 return Err(Reason::Symlink);
             }
             if !meta.is_dir() {
                 return Err(Reason::Missing);
             }
-            if crate::platform::availability(ancestor, &meta) == "placeholder" {
+            if crate::platform::availability(dir, &meta) == "placeholder" {
                 return Err(Reason::CloudAncestor);
             }
+            Ok(())
+        })();
+        self.directories.insert(dir.into(), result);
+        result
+    }
+
+    fn check_enumerable_dir(&mut self, dir: &Path) -> bool {
+        self.ensure_directory(dir).is_ok() && can_enumerate_dir(dir)
+    }
+
+    fn selected_metadata(&mut self, path: &Path, directory: bool) -> Result<Selected, Reason> {
+        if path.as_os_str().is_empty() || path.components().any(|c| c == Component::ParentDir) {
+            return Err(Reason::Unknown);
         }
+        let parent = path.parent().ok_or(Reason::NotFile)?;
+        self.ensure_directory(parent)?;
         let meta = std::fs::symlink_metadata(path).map_err(io_reason_portable)?;
         if meta.file_type().is_symlink() {
             let Some(resolved) = crate::index::resolve_one_level_symlink(path) else {
@@ -955,6 +1002,93 @@ impl MetadataBatch {
             symlink_target: None,
         })
     }
+
+    fn check_enumerable_dir(&mut self, dir: &Path) -> bool {
+        let Some(parent_path) = dir.parent() else {
+            return crate::watch::can_enumerate(dir);
+        };
+        let Ok(expected) = self
+            .directory(dir)
+            .and_then(|file| file.metadata().map_err(io_reason))
+        else {
+            return false;
+        };
+        let Ok(parent) = self.directory(parent_path) else {
+            return false;
+        };
+        let Some(name) = dir
+            .file_name()
+            .and_then(|n| CString::new(n.as_bytes()).ok())
+        else {
+            return false;
+        };
+        let flags = libc::O_RDONLY
+            | libc::O_DIRECTORY
+            | libc::O_NOFOLLOW_ANY
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC;
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return false;
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let Ok(meta) = file.metadata() else {
+            return false;
+        };
+        if !meta.is_dir()
+            || meta.dev() != expected.dev()
+            || meta.ino() != expected.ino()
+            || crate::platform::availability(dir, &meta) == "placeholder"
+        {
+            return false;
+        }
+        is_readable_dir(file)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_readable_dir(file: File) -> bool {
+    let fd = file.into_raw_fd();
+    let dir = unsafe { libc::fdopendir(fd) };
+    if dir.is_null() {
+        unsafe { libc::close(fd) };
+        return false;
+    }
+    unsafe {
+        *libc::__error() = 0;
+        let entry = libc::readdir(dir);
+        let error = *libc::__error();
+        libc::closedir(dir);
+        !(entry.is_null() && error != 0)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn readlink_component(parent: &File, name: &CString) -> Result<PathBuf, Reason> {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+    loop {
+        let n = unsafe {
+            libc::readlinkat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io_reason(io::Error::last_os_error()));
+        }
+        let n = n as usize;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Ok(PathBuf::from(OsString::from_vec(buf)));
+        }
+        if buf.len() >= 64 * 1024 {
+            return Err(Reason::Unknown);
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -978,8 +1112,30 @@ fn selected_symlink_metadata(
     if metadata.dev() != raw.st_dev as u64 || metadata.ino() != raw.st_ino {
         return Err(Reason::Unknown);
     }
+    let raw_target = readlink_component(parent, name)?;
+    // Re-stat via parent fd after readlinkat so a symlink swap cannot read
+    // a replacement link's target.
+    let mut after = MaybeUninit::<libc::stat>::uninit();
+    if unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            after.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io_reason(io::Error::last_os_error()));
+    }
+    let after = unsafe { after.assume_init() };
+    if (after.st_mode & libc::S_IFMT) != libc::S_IFLNK
+        || after.st_dev != raw.st_dev
+        || after.st_ino != raw.st_ino
+    {
+        return Err(Reason::Unknown);
+    }
     let canonical = descriptor_path(&file).ok_or(Reason::Unknown)?;
-    let Some(resolved) = crate::index::resolve_one_level_symlink(&canonical) else {
+    let Some(resolved) = crate::index::resolve_symlink_target(&canonical, &raw_target) else {
         return Err(Reason::Symlink);
     };
     if resolved.metadata.is_dir() != directory {
@@ -1264,6 +1420,110 @@ mod tests {
         assert!(!validator.check(&mut batch, &codex, "directory", "local", None, None));
         assert!(validator.check(&mut batch, &skill, "file", "local", None, None));
         drop(conn);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn selected_symlink_metadata_uses_pinned_parent_readlinkat_and_detects_swaps() {
+        use std::os::unix::fs::symlink;
+
+        let _io = crate::platform::NoMaterialization::enter().unwrap();
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-readlinkat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("dir");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("target.txt");
+        std::fs::write(&target, "target").unwrap();
+        let link = dir.join("link.txt");
+        symlink(Path::new("sub/target.txt"), &link).unwrap();
+
+        let mut batch = MetadataBatch::default();
+        let parent = batch.directory(&dir).unwrap();
+        let (name, raw) = stat_component(parent, &link).unwrap();
+        let selected = selected_symlink_metadata(parent, &name, &raw, false).unwrap();
+        assert_eq!(selected.path, link);
+        assert_eq!(selected.symlink_target.as_deref(), Some(target.as_path()));
+
+        // Mismatched inode/device in raw stat must fail closed.
+        let mut forged = raw;
+        forged.st_ino = forged.st_ino.wrapping_add(1);
+        assert!(matches!(
+            selected_symlink_metadata(parent, &name, &forged, false),
+            Err(Reason::Unknown)
+        ));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn verify_cached_access_enforces_symlink_exclusions_and_batch_parent_reuse() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-verify-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        let ssh = root.join(".ssh");
+        let codex = root.join(".codex");
+        let private = root.join("private");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(codex.join("skills")).unwrap();
+        std::fs::create_dir_all(&private).unwrap();
+
+        let safe = docs.join("safe.txt");
+        let ssh_key = ssh.join("id_rsa");
+        let private_note = private.join("secret.txt");
+        std::fs::write(&safe, "safe").unwrap();
+        std::fs::write(&ssh_key, "SECRET").unwrap();
+        std::fs::write(&private_note, "private").unwrap();
+
+        let ssh_link = docs.join("ssh-alias");
+        let codex_link = docs.join("codex-dir");
+        symlink(&ssh_key, &ssh_link).unwrap();
+        symlink(&codex, &codex_link).unwrap();
+
+        let make_hit = |path: &Path, kind: &str, snippet: Option<&str>| crate::Hit {
+            path: path.to_string_lossy().into_owned(),
+            name: path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .into(),
+            kind: kind.into(),
+            availability: "local".into(),
+            matched_by: "name".into(),
+            snippet: snippet.map(str::to_owned),
+            document_stamp: None,
+            pdf_page: None,
+            score: None,
+        };
+
+        let mut hits = vec![
+            make_hit(&safe, "file", None),
+            make_hit(&ssh_link, "file", None),
+            make_hit(&codex_link, "directory", None),
+            make_hit(&docs, "directory", Some("forged snippet")),
+        ];
+        verify_cached_access(&mut hits);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, safe.to_string_lossy());
+
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o100)).unwrap();
+            let mut batch = MetadataBatch::default();
+            let mut private_hits = vec![make_hit(&private_note, "file", None)];
+            verify_cached_access(&mut private_hits);
+            assert!(private_hits.is_empty());
+            assert!(!batch.can_enumerate_ancestors(&private));
+            assert_eq!(batch.enumerable.get(&private), Some(&false));
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

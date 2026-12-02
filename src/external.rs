@@ -248,24 +248,34 @@ fn check_folder(path: &Path) -> Result<()> {
     check_folder_meta(&fs::symlink_metadata(path)?)
 }
 
-fn catalogs_in_dir(folder: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<_> = fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            (path.extension().is_some_and(|e| e == "sqlite")
-                && path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(uuid_valid)
-                && entry.file_type().is_ok_and(|f| f.is_file()))
-            .then_some(path)
-        })
-        .collect();
+fn catalogs_in_dir(folder: &Path) -> (Vec<PathBuf>, bool) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return (Vec::new(), false);
+    };
+    let mut paths = Vec::new();
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let path = entry.path();
+        let matches_name = path.extension().is_some_and(|e| e == "sqlite")
+            && path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(uuid_valid);
+        if !matches_name {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(ft) if ft.is_file() => paths.push(path),
+            Ok(_) => {}
+            Err(_) => complete = false,
+        }
+    }
     paths.sort();
-    paths
+    (paths, complete)
 }
 
 fn registration(conn: &Connection) -> Option<Mount> {
@@ -539,7 +549,7 @@ impl DatabaseCache {
     fn rescan_sidecars(&mut self, dir: &Path, stamp: DirStamp) {
         #[cfg(test)]
         test_counters::record_dir_scan();
-        let paths = catalogs_in_dir(dir);
+        let (paths, mut complete) = catalogs_in_dir(dir);
         let mut previous: HashMap<PathBuf, CachedSidecar> = self
             .sidecars
             .drain(..)
@@ -548,6 +558,7 @@ impl DatabaseCache {
         let mut next = Vec::with_capacity(paths.len());
         for path in paths {
             let Ok(meta) = fs::symlink_metadata(&path) else {
+                complete = false;
                 continue;
             };
             if !meta.is_file() {
@@ -562,10 +573,12 @@ impl DatabaseCache {
             };
             if let Some(entry) = cached {
                 next.push(entry);
+            } else {
+                complete = false;
             }
         }
         self.sidecars = next;
-        self.dir_stamp = Some(stamp);
+        self.dir_stamp = complete.then_some(stamp);
     }
 
     fn active_indices(&self) -> Vec<usize> {
@@ -622,6 +635,9 @@ impl Drop for CacheLease {
         let Some(cache) = self.cache.take() else {
             return;
         };
+        if cache.primary.is_none() && cache.dir_stamp.is_none() && cache.sidecars.is_empty() {
+            return;
+        }
         let mut guard = cache_registry().lock().unwrap();
         if guard.epoch != self.epoch {
             return;
@@ -888,13 +904,12 @@ fn append_hits_with(
         limit,
         hits,
         mount_state,
-        |conn, catalog, volume, found, mut remaining| {
+        |conn, catalog, volume, found, _budget| {
             // Keystroke search never stats across the network: a slow or hung
             // share must not stall typing. The non-blocking mount identity and
             // the catalog gate these rows; validate_batch and diagnose stay
             // strict before any action.
             if matches!(volume.kind, MountKind::Network { .. }) {
-                found.truncate(remaining);
                 return;
             }
             #[cfg(target_os = "macos")]
@@ -903,17 +918,14 @@ fn append_hits_with(
                 return;
             };
             check_rows(conn, catalog, found, |validator, hit| {
-                let valid = remaining > 0
-                    && validator.check(
-                        &mut paths,
-                        Path::new(&hit.path),
-                        &hit.kind,
-                        &hit.availability,
-                        None,
-                        None,
-                    );
-                remaining -= usize::from(valid);
-                valid
+                validator.check(
+                    &mut paths,
+                    Path::new(&hit.path),
+                    &hit.kind,
+                    &hit.availability,
+                    None,
+                    None,
+                )
             });
         },
     );
@@ -955,22 +967,20 @@ fn append_mounted(
             })
         })
         .collect();
-    let mut remaining = limit - hits.len();
-    hits.extend(filter_mounted(
-        &lease.key,
-        cache,
-        candidates,
-        mount_state,
-        |hit| Path::new(&hit.path),
-        |conn, catalog, volume, found| {
-            if remaining == 0 {
-                found.clear();
-            } else {
-                check(conn, catalog, volume, found, remaining);
-                remaining -= found.len();
-            }
-        },
-    ));
+    let budget = limit - hits.len();
+    hits.extend(
+        filter_mounted(
+            &lease.key,
+            cache,
+            candidates,
+            mount_state,
+            |hit| Path::new(&hit.path),
+            |conn, catalog, volume, found| {
+                check(conn, catalog, volume, found, budget);
+            },
+        )
+        .take(budget),
+    );
 }
 
 struct Candidates<T> {
@@ -1215,7 +1225,14 @@ mod tests {
         cell::Cell,
         ffi::CStr,
         os::unix::fs::{MetadataExt, symlink},
+        sync::{Mutex, MutexGuard},
     };
+
+    // Serialize tests that exercise the process-wide ExternalCacheRegistry epoch/LRU.
+    fn lock_cache_tests() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     const UUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
 
@@ -1263,6 +1280,7 @@ mod tests {
 
     #[test]
     fn external_snapshots_fail_closed_for_disconnection_replacement_and_forget() {
+        let _cache_guard = lock_cache_tests();
         let scratch = Scratch::new();
         let primary = scratch.0.join("index.sqlite");
         let directory = folder(&primary).unwrap();
@@ -1489,6 +1507,7 @@ mod tests {
 
     #[test]
     fn registration_cache_skips_repeat_dir_scans_and_cold_opens_while_failing_closed() {
+        let _cache_guard = lock_cache_tests();
         let scratch = Scratch::new();
         let primary = scratch.0.join("index.sqlite");
         let directory = folder(&primary).unwrap();
@@ -1696,6 +1715,7 @@ mod tests {
 
     #[test]
     fn network_catalog_reconnects_by_source_and_fails_closed_when_unmounted() {
+        let _cache_guard = lock_cache_tests();
         let scratch = Scratch::new();
         let primary = scratch.0.join("index.sqlite");
         let root = PathBuf::from("/Volumes/Lumen-Synthetic-NAS");
@@ -1821,6 +1841,183 @@ mod tests {
         );
         assert!(!visible[0]);
         assert!(diagnose(&primary, &file).is_none());
+    }
+
+    #[test]
+    fn partial_sidecar_scan_does_not_cache_dir_stamp() {
+        let scratch = Scratch::new();
+        let primary = scratch.0.join("index.sqlite");
+        let directory = folder(&primary).unwrap();
+        crate::secure_dir(&directory).unwrap();
+        let root_a = PathBuf::from("/Volumes/Lumen-Partial-A");
+        let root_b = PathBuf::from("/Volumes/Lumen-Partial-B");
+        let vol_a = mount(root_a.clone(), [88, 1]);
+        let uuid_b = "11111111-2222-3333-4444-555555555555";
+        let mut vol_b = mount(root_b.clone(), [88, 2]);
+        vol_b.uuid = uuid_b.into();
+
+        let seed_sidecar = |path: &Path, volume: &Mount, file_name: &str| {
+            let (conn, lease) = crate::open_write(path, true).unwrap();
+            let file_path = volume.path.join(file_name);
+            conn.execute(
+                "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
+                 VALUES(?1,?2,'file','local',?2,'','',?1)",
+                params![file_path.to_str().unwrap(), file_name],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+                 SELECT id,name,full,initials,searchable_path FROM item",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO info(key,value) VALUES(?1,?2)",
+                params![KEY, serde_json::to_string(volume).unwrap()],
+            )
+            .unwrap();
+            drop((conn, lease));
+        };
+
+        let sidecar_a = directory.join(format!("{UUID}.sqlite"));
+        seed_sidecar(&sidecar_a, &vol_a, "alpha-hit.txt");
+
+        // Pre-create sidecar_b as an incomplete empty 0600 file so CachedSidecar::open fails.
+        let sidecar_b = directory.join(format!("{uuid_b}.sqlite"));
+        drop(crate::open_private_file(&sidecar_b).unwrap());
+
+        let mut cache = DatabaseCache::default();
+        cache.refresh_sidecars(&primary);
+        assert_eq!(cache.sidecars.len(), 1);
+        assert!(
+            cache.dir_stamp.is_none(),
+            "partial sidecar scan must leave dir_stamp unset"
+        );
+
+        // Initialize sidecar_b in place without adding/removing directory entries.
+        seed_sidecar(&sidecar_b, &vol_b, "beta-hit.txt");
+        cache.refresh_sidecars(&primary);
+        assert_eq!(cache.sidecars.len(), 2);
+        assert!(cache.dir_stamp.is_some());
+    }
+
+    #[test]
+    fn cross_volume_limit_never_starves_mounted_volumes_before_latest_filtering() {
+        let _cache_guard = lock_cache_tests();
+        let scratch = Scratch::new();
+        let primary = scratch.0.join("index.sqlite");
+        let directory = folder(&primary).unwrap();
+        crate::secure_dir(&directory).unwrap();
+
+        let root_a = PathBuf::from("/Volumes/Lumen-Budget-A");
+        let root_b = PathBuf::from("/Volumes/Lumen-Budget-B");
+        let vol_a = macos::network_mount(&root_a, "smbfs", "//nas.invalid/share-a").unwrap();
+        let vol_b = macos::network_mount(&root_b, "smbfs", "//nas.invalid/share-b").unwrap();
+
+        for (volume, names) in [
+            (&vol_a, vec!["budget-a1.txt", "budget-a2.txt"]),
+            (
+                &vol_b,
+                vec![
+                    "budget-b1.txt",
+                    "budget-b2.txt",
+                    "budget-b3.txt",
+                    "budget-b4.txt",
+                ],
+            ),
+        ] {
+            let sidecar = directory.join(format!("{}.sqlite", volume.uuid));
+            let (conn, lease) = crate::open_write(&sidecar, true).unwrap();
+            for name in names {
+                let p = volume.path.join(name);
+                conn.execute(
+                    "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
+                     VALUES(?1,?2,'file','local',?2,'','',?1)",
+                    params![p.to_str().unwrap(), name],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+                 SELECT id,name,full,initials,searchable_path FROM item",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO info(key,value) VALUES(?1,?2)",
+                params![KEY, serde_json::to_string(volume).unwrap()],
+            )
+            .unwrap();
+            drop((conn, lease));
+        }
+
+        let (primary_conn, _primary_lease) = crate::open_write(&primary, true).unwrap();
+        let scope = crate::Scope {
+            roots: vec![scratch.0.clone()],
+            ..crate::Scope::default()
+        };
+        primary_conn
+            .execute(
+                "INSERT INTO info(key,value) VALUES('scope',?1)",
+                [serde_json::to_string(&scope).unwrap()],
+            )
+            .unwrap();
+
+        // Vol A unmounts between initial and latest visibility snapshots while limit=2.
+        let calls = Cell::new(0usize);
+        let mut hits = Vec::new();
+        append_hits_with(&primary, "budget", Mode::Name, 2, &mut hits, || {
+            let n = calls.get() + 1;
+            calls.set(n);
+            if n == 1 {
+                Mounted {
+                    eligible: vec![vol_a.clone(), vol_b.clone()],
+                    points: vec![root_a.clone(), root_b.clone()],
+                }
+            } else {
+                Mounted {
+                    eligible: vec![vol_b.clone()],
+                    points: vec![root_b.clone()],
+                }
+            }
+        });
+        let names: Vec<_> = hits.into_iter().map(|h| h.name).collect();
+        assert_eq!(names, ["budget-b1.txt", "budget-b2.txt"]);
+
+        // When both volumes stay mounted, output is still strictly capped to limit=2.
+        let mut capped = Vec::new();
+        append_hits_with(&primary, "budget", Mode::Name, 2, &mut capped, || Mounted {
+            eligible: vec![vol_a.clone(), vol_b.clone()],
+            points: vec![root_a.clone(), root_b.clone()],
+        });
+        assert_eq!(capped.len(), 2);
+
+        // Intra-volume visibility filtering must also not starve surviving hits when
+        // deny rules tighten between initial and latest snapshots.
+        let mut deny_first_two = scope;
+        deny_first_two.deny = vec![root_b.join("budget-b1.txt"), root_b.join("budget-b2.txt")];
+        let mut survived = Vec::new();
+        append_mounted(
+            &primary,
+            "budget",
+            Mode::Name,
+            2,
+            &mut survived,
+            || Mounted {
+                eligible: vec![vol_b.clone()],
+                points: vec![root_b.clone()],
+            },
+            |_, _, _, _, _| {
+                primary_conn
+                    .execute(
+                        "UPDATE info SET value=?1 WHERE key='scope'",
+                        [serde_json::to_string(&deny_first_two).unwrap()],
+                    )
+                    .unwrap();
+            },
+        );
+        let survived_names: Vec<_> = survived.into_iter().map(|h| h.name).collect();
+        assert_eq!(survived_names, ["budget-b3.txt", "budget-b4.txt"]);
     }
 }
 

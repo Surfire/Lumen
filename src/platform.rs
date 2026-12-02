@@ -55,25 +55,115 @@ pub(crate) fn home_env() -> Option<std::ffi::OsString> {
     }
 }
 
-fn direct_home_provider(path: &Path) -> bool {
-    use std::path::{Component, PathBuf};
-    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    let home = HOME.get_or_init(|| crate::absolute(Path::new(&home_env()?)).ok());
+fn strip_data_volume_prefix_components<'a>(
+    mut parts: std::path::Components<'a>,
+) -> Option<std::path::Components<'a>> {
+    use std::path::Component;
+    if !matches!(parts.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    for expected in [b"system".as_slice(), b"volumes", b"data"] {
+        match parts.next() {
+            Some(Component::Normal(seg))
+                if seg.as_encoded_bytes().eq_ignore_ascii_case(expected) => {}
+            _ => return None,
+        }
+    }
+    Some(parts)
+}
+
+#[cfg(target_os = "macos")]
+fn component_eq_macos(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    use std::{os::unix::ffi::OsStrExt, path::Component};
+    match (a, b) {
+        (Component::Normal(x), Component::Normal(y)) => {
+            let (xb, yb) = (x.as_bytes(), y.as_bytes());
+            xb == yb
+                || xb.eq_ignore_ascii_case(yb)
+                || ((!xb.is_ascii() || !yb.is_ascii()) && cf_equal_folded(xb, yb) == Some(true))
+        }
+        _ => a == b,
+    }
+}
+
+#[cfg(windows)]
+fn component_eq_windows(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    use std::path::Component;
+    match (a, b) {
+        (Component::Prefix(px), Component::Prefix(py)) => {
+            px == py
+                || px
+                    .as_os_str()
+                    .to_str()
+                    .zip(py.as_os_str().to_str())
+                    .is_some_and(|(xs, ys)| xs.eq_ignore_ascii_case(ys))
+        }
+        (Component::Normal(x), Component::Normal(y)) => {
+            x == y
+                || x.to_str().zip(y.to_str()).is_some_and(|(xs, ys)| {
+                    xs.eq_ignore_ascii_case(ys)
+                        || ((!xs.is_ascii() || !ys.is_ascii())
+                            && xs.to_lowercase() == ys.to_lowercase())
+                })
+        }
+        _ => a == b,
+    }
+}
+
+pub(crate) fn strip_prefix_folded<'a>(path: &'a Path, prefix: &Path) -> Option<&'a Path> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::path::Component;
+        if let Some(after_data) = strip_data_volume_prefix_components(path.components())
+            && strip_data_volume_prefix_components(prefix.components()).is_none()
+        {
+            let mut prefix_comps = prefix.components();
+            if matches!(prefix_comps.next(), Some(Component::RootDir)) {
+                let mut actual = after_data;
+                if prefix_comps.all(|p| actual.next().is_some_and(|a| component_eq_macos(a, p))) {
+                    return Some(actual.as_path());
+                }
+            }
+        }
+        let mut actual = path.components();
+        let matched = prefix
+            .components()
+            .all(|p| actual.next().is_some_and(|a| component_eq_macos(a, p)));
+        matched.then_some(actual.as_path())
+    }
+    #[cfg(windows)]
+    {
+        let mut actual = path.components();
+        let matched = prefix
+            .components()
+            .all(|p| actual.next().is_some_and(|a| component_eq_windows(a, p)));
+        matched.then_some(actual.as_path())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        path.strip_prefix(prefix).ok()
+    }
+}
+
+fn direct_home_provider_with(path: &Path, home: Option<&Path>) -> bool {
+    use std::path::Component;
     if let Some(home) = home
-        && let Ok(tail) = path.strip_prefix(home)
+        && let Some(tail) = strip_prefix_folded(path, home)
         && let Some(Component::Normal(first)) = tail.components().next()
         && is_provider_folder_name(first.as_encoded_bytes())
     {
         return true;
     }
-    let normalized = path.strip_prefix("/System/Volumes/Data").unwrap_or(path);
-    let mut parts = normalized.components().peekable();
-    while matches!(
-        parts.peek(),
-        Some(Component::Prefix(_) | Component::RootDir)
-    ) {
-        parts.next();
-    }
+    let mut parts = strip_data_volume_prefix_components(path.components()).unwrap_or_else(|| {
+        let mut raw = path.components();
+        while matches!(
+            raw.clone().next(),
+            Some(Component::Prefix(_) | Component::RootDir)
+        ) {
+            raw.next();
+        }
+        raw
+    });
     if !matches!(
         parts.next(),
         Some(Component::Normal(users)) if users.as_encoded_bytes().eq_ignore_ascii_case(b"users")
@@ -87,6 +177,12 @@ fn direct_home_provider(path: &Path) -> bool {
         parts.next(),
         Some(Component::Normal(first)) if is_provider_folder_name(first.as_encoded_bytes())
     )
+}
+
+fn direct_home_provider(path: &Path) -> bool {
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| crate::absolute(Path::new(&home_env()?)).ok());
+    direct_home_provider_with(path, home.as_deref())
 }
 
 fn provider(path: &Path) -> bool {
@@ -475,6 +571,45 @@ fn is_resident(path: &Path, meta: &fs::Metadata) -> bool {
     !dataless(meta) && matches!(availability(path, meta), "local" | "provider_metadata_only")
 }
 
+#[cfg(windows)]
+fn windows_file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
+        -> i32;
+    }
+    let mut info = ByHandleFileInformation::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.volume_serial_number,
+        info.file_index_high,
+        info.file_index_low,
+    ))
+}
+
 /// Open handle to a verified resident regular file (local or hydrated cloud
 /// file with `SF_DATALESS == 0`), keeping thread-level `NoMaterialization`
 /// active until the file descriptor is closed.
@@ -488,6 +623,12 @@ pub(crate) struct CheckedLocalFile {
     ino: u64,
     #[cfg(windows)]
     creation_time: u64,
+    #[cfg(windows)]
+    last_write_time: u64,
+    #[cfg(windows)]
+    len: u64,
+    #[cfg(windows)]
+    file_identity: (u32, u32, u32),
     expected_stamp: String,
     #[cfg(target_os = "macos")]
     _io: NoMaterialization,
@@ -517,6 +658,19 @@ impl CheckedLocalFile {
             use std::os::windows::fs::MetadataExt;
             if is_windows_reparse_point(after.file_attributes())
                 || after.creation_time() != self.creation_time
+                || after.last_write_time() != self.last_write_time
+                || after.len() != self.len
+                || windows_file_identity(&self.file)? != self.file_identity
+            {
+                bail!("file changed while reading");
+            }
+            let live = fs::symlink_metadata(&self.path)?;
+            if !live.is_file()
+                || is_windows_reparse_point(live.file_attributes())
+                || !is_resident(&self.path, &live)
+                || live.creation_time() != self.creation_time
+                || live.last_write_time() != self.last_write_time
+                || live.len() != self.len
             {
                 bail!("file changed while reading");
             }
@@ -622,11 +776,15 @@ pub(crate) fn open_local_checked(
     if stamp.is_some_and(|expected| !crate::index::stamp_matches(expected, &opened_stamp)) {
         bail!("file changed before reading");
     }
+    let file_identity = windows_file_identity(&file)?;
     Ok(CheckedLocalFile {
         file,
         path: path.to_path_buf(),
         limit,
         creation_time: opened.creation_time(),
+        last_write_time: opened.last_write_time(),
+        len: opened.len(),
+        file_identity,
         expected_stamp: opened_stamp,
     })
 }
@@ -1150,47 +1308,141 @@ pub fn filesystem_spelling(path: &Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
+#[cfg(target_os = "macos")]
+fn normalized_macos_components(path: &Path) -> Vec<&std::ffi::OsStr> {
+    use std::path::Component;
+    let parts: Vec<&std::ffi::OsStr> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::CurDir => None,
+            _ => Some(c.as_os_str()),
+        })
+        .collect();
+    let rest: &[&std::ffi::OsStr] = &parts;
+    if rest.len() > 4
+        && rest[0] == std::ffi::OsStr::new("/")
+        && rest[1].as_encoded_bytes().eq_ignore_ascii_case(b"system")
+        && rest[2].as_encoded_bytes().eq_ignore_ascii_case(b"volumes")
+        && rest[3].as_encoded_bytes().eq_ignore_ascii_case(b"data")
+    {
+        // Keep a root marker at index 0 alongside the remaining segments.
+        let mut out = Vec::with_capacity(rest.len() - 3);
+        out.push(rest[0]);
+        out.extend_from_slice(&rest[4..]);
+        return normalize_macos_private_firmlink(out);
+    }
+    normalize_macos_private_firmlink(rest.to_vec())
+}
+
+#[cfg(target_os = "macos")]
+fn normalize_macos_private_firmlink(mut parts: Vec<&std::ffi::OsStr>) -> Vec<&std::ffi::OsStr> {
+    if parts.len() >= 2 && parts[0] == std::ffi::OsStr::new("/") {
+        let seg = parts[1].as_encoded_bytes();
+        if seg.eq_ignore_ascii_case(b"tmp")
+            || seg.eq_ignore_ascii_case(b"var")
+            || seg.eq_ignore_ascii_case(b"etc")
+        {
+            parts.insert(1, std::ffi::OsStr::new("private"));
+        }
+    }
+    parts
+}
+
+#[cfg(windows)]
+fn windows_prefix_denied_match(a: std::path::Prefix<'_>, b: std::path::Prefix<'_>) -> bool {
+    use std::path::Prefix;
+    match (a, b) {
+        (
+            Prefix::Disk(da) | Prefix::VerbatimDisk(da),
+            Prefix::Disk(db) | Prefix::VerbatimDisk(db),
+        ) => da.eq_ignore_ascii_case(&db),
+        (
+            Prefix::UNC(sa, sha) | Prefix::VerbatimUNC(sa, sha),
+            Prefix::UNC(sb, shb) | Prefix::VerbatimUNC(sb, shb),
+        ) => match (sa.to_str(), sha.to_str(), sb.to_str(), shb.to_str()) {
+            (Some(sa), Some(sha), Some(sb), Some(shb)) => {
+                (sa.eq_ignore_ascii_case(sb) || sa.to_lowercase() == sb.to_lowercase())
+                    && (sha.eq_ignore_ascii_case(shb) || sha.to_lowercase() == shb.to_lowercase())
+            }
+            _ => true,
+        },
+        _ => {
+            a == b
+                || matches!(a, Prefix::Verbatim(_) | Prefix::DeviceNS(_))
+                || matches!(b, Prefix::Verbatim(_) | Prefix::DeviceNS(_))
+        }
+    }
+}
+
 /// Be conservative about denies on macOS, including a future case or Unicode
 /// alias of a deny path that does not exist when the scope is configured.
+/// Fails closed (returns `true`) on non-UTF-8 or ambiguous paths.
 pub fn denied_by(path: &Path, rule: &Path) -> bool {
-    if path.starts_with(rule) {
+    use std::path::Component;
+    if path.as_os_str().is_empty()
+        || rule.as_os_str().is_empty()
+        || path.to_str().is_none()
+        || rule.to_str().is_none()
+        || !path.is_absolute()
+        || !rule.is_absolute()
+        || path.components().any(|c| c == Component::ParentDir)
+        || rule.components().any(|c| c == Component::ParentDir)
+    {
         return true;
     }
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;
-        let mut actual = path.components();
-        rule.components().all(|prefix| {
-            actual.next().is_some_and(|part| {
-                let a = part.as_os_str().as_bytes();
-                let b = prefix.as_os_str().as_bytes();
-                a.eq_ignore_ascii_case(b) || (!a.is_ascii() || !b.is_ascii()) && equal_folded(a, b)
-            })
+        let actual = normalized_macos_components(path);
+        let expected = normalized_macos_components(rule);
+        if actual.len() < expected.len() {
+            return false;
+        }
+        expected.iter().zip(actual.iter()).all(|(prefix, part)| {
+            let a = part.as_bytes();
+            let b = prefix.as_bytes();
+            a.eq_ignore_ascii_case(b) || (!a.is_ascii() || !b.is_ascii()) && equal_folded(a, b)
         })
     }
     #[cfg(windows)]
     {
-        let mut actual = path.components();
-        rule.components().all(|prefix| {
-            actual.next().is_some_and(|part| {
-                part == prefix
-                    || match (part.as_os_str().to_str(), prefix.as_os_str().to_str()) {
-                        (Some(a), Some(b)) => {
-                            a.eq_ignore_ascii_case(b)
-                                || ((!a.is_ascii() || !b.is_ascii())
-                                    && a.to_lowercase() == b.to_lowercase())
-                        }
-                        _ => false,
+        let mut actual = path.components().filter(|c| *c != Component::CurDir);
+        rule.components()
+            .filter(|c| *c != Component::CurDir)
+            .all(|prefix| {
+                actual.next().is_some_and(|part| match (part, prefix) {
+                    (Component::Prefix(pa), Component::Prefix(pb)) => {
+                        windows_prefix_denied_match(pa, pb)
                     }
+                    (Component::Normal(pa), Component::Normal(pb)) => {
+                        pa == pb
+                            || match (pa.to_str(), pb.to_str()) {
+                                (Some(a), Some(b)) => {
+                                    a.eq_ignore_ascii_case(b)
+                                        || ((!a.is_ascii() || !b.is_ascii())
+                                            && a.to_lowercase() == b.to_lowercase())
+                                }
+                                _ => true,
+                            }
+                    }
+                    _ => part == prefix,
+                })
             })
-        })
     }
     #[cfg(not(any(target_os = "macos", windows)))]
-    false
+    {
+        let mut actual = path.components().filter(|c| *c != Component::CurDir);
+        rule.components()
+            .filter(|c| *c != Component::CurDir)
+            .all(|prefix| actual.next() == Some(prefix))
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn equal_folded(a: &[u8], b: &[u8]) -> bool {
+fn cf_equal_folded(a: &[u8], b: &[u8]) -> Option<bool> {
+    if std::str::from_utf8(a).is_err() || std::str::from_utf8(b).is_err() {
+        return None;
+    }
     use std::{ffi::c_void, ptr::null};
     type Cf = *const c_void;
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -1208,14 +1460,20 @@ fn equal_folded(a: &[u8], b: &[u8]) -> bool {
     let cf = |bytes: &[u8]| unsafe {
         CFStringCreateWithBytes(null(), bytes.as_ptr(), bytes.len() as isize, 0x0800_0100, 0)
     };
-    let (a, b) = (cf(a), cf(b));
-    let same = !a.is_null() && !b.is_null() && unsafe { CFStringCompare(a, b, 1 | 16) } == 0; // case insensitive + nonliteral
-    for pointer in [a, b] {
+    let (ca, cb) = (cf(a), cf(b));
+    let same =
+        (!ca.is_null() && !cb.is_null()).then(|| unsafe { CFStringCompare(ca, cb, 1 | 16) } == 0); // case insensitive + nonliteral
+    for pointer in [ca, cb] {
         if !pointer.is_null() {
             unsafe { CFRelease(pointer) };
         }
     }
     same
+}
+
+#[cfg(target_os = "macos")]
+fn equal_folded(a: &[u8], b: &[u8]) -> bool {
+    cf_equal_folded(a, b).unwrap_or(true)
 }
 
 #[cfg(test)]
@@ -2017,5 +2275,151 @@ mod tests {
                 Some("日本\0z語")
             );
         }
+    }
+
+    #[test]
+    fn direct_home_provider_handles_case_unicode_and_custom_mounts() {
+        #[cfg(target_os = "macos")]
+        {
+            let custom = Path::new("/Volumes/Homes/\u{00c5}lice");
+            assert!(direct_home_provider_with(
+                Path::new("/volumes/homes/A\u{030a}lice/OneDrive/doc.md"),
+                Some(custom)
+            ));
+            assert!(!direct_home_provider_with(
+                Path::new("/volumes/homes/A\u{030a}lice/Projects/OneDrive/doc.md"),
+                Some(custom)
+            ));
+            let users_alice = Path::new("/Users/Alice");
+            assert!(direct_home_provider_with(
+                Path::new("/users/alice/Dropbox/doc.md"),
+                Some(users_alice)
+            ));
+            assert!(direct_home_provider_with(
+                Path::new("/system/volumes/data/users/alice/OneDrive - Contoso/doc.md"),
+                Some(users_alice)
+            ));
+        }
+
+        #[cfg(windows)]
+        {
+            let custom = Path::new(r"D:\Homes\Alice");
+            assert!(direct_home_provider_with(
+                Path::new(r"d:\homes\alice\OneDrive\doc.md"),
+                Some(custom)
+            ));
+            assert!(!direct_home_provider_with(
+                Path::new(r"d:\homes\alice\Projects\OneDrive\doc.md"),
+                Some(custom)
+            ));
+        }
+    }
+
+    #[test]
+    fn denied_by_fails_closed_on_aliases_ambiguous_and_non_utf8_paths() {
+        // Empty, relative, and '..' paths must fail closed across all platforms.
+        assert!(denied_by(Path::new(""), Path::new("/Users/alice/secret")));
+        assert!(denied_by(Path::new("/Users/alice/docs"), Path::new("")));
+        assert!(denied_by(
+            Path::new("relative/file"),
+            Path::new("/Users/alice/secret")
+        ));
+        assert!(denied_by(
+            Path::new("/Users/alice/docs"),
+            Path::new("relative/secret")
+        ));
+        assert!(denied_by(
+            Path::new("/Users/alice/docs/../allowed/file"),
+            Path::new("/Users/alice/secret")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+            let invalid = Path::new(OsStr::from_bytes(b"/Users/alice/bad\xff/file"));
+            assert!(denied_by(invalid, Path::new("/Users/alice/secret")));
+            assert!(denied_by(Path::new("/Users/alice/allowed/file"), invalid));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!equal_folded(b"alpha", b"beta"));
+            assert!(equal_folded(
+                "caf\u{00e9}".as_bytes(),
+                "cafe\u{0301}".as_bytes()
+            ));
+            assert!(equal_folded(b"bad\xff", b"secret"));
+
+            let rule = Path::new("/Users/alice/Caf\u{00e9}");
+            assert!(denied_by(
+                Path::new("/users/alice/cafe\u{0301}/notes.md"),
+                rule
+            ));
+            assert!(denied_by(
+                Path::new("/system/volumes/data/users/alice/cafe\u{0301}/notes.md"),
+                rule
+            ));
+            assert!(denied_by(
+                Path::new("/tmp/secret/key.txt"),
+                Path::new("/private/tmp/secret")
+            ));
+            assert!(denied_by(
+                Path::new("/private/var/secret/key.txt"),
+                Path::new("/var/secret")
+            ));
+            assert!(!denied_by(Path::new("/Users/alice/docs/notes.md"), rule));
+        }
+
+        #[cfg(windows)]
+        {
+            use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+            let wide_bad = OsString::from_wide(&[
+                u16::from(b'C'),
+                u16::from(b':'),
+                u16::from(b'\\'),
+                0xD800,
+                u16::from(b'\\'),
+                u16::from(b'a'),
+            ]);
+            assert!(denied_by(
+                Path::new(&wide_bad),
+                Path::new(r"C:\Users\alice\secret")
+            ));
+            assert!(denied_by(
+                Path::new(r"\\?\C:\Users\alice\SECRET\key.txt"),
+                Path::new(r"C:\Users\alice\secret")
+            ));
+            assert!(denied_by(
+                Path::new(r"C:\Users\alice\docs\..\allowed.txt"),
+                Path::new(r"C:\Users\alice\secret")
+            ));
+            assert!(!denied_by(
+                Path::new(r"D:\docs\note.md"),
+                Path::new(r"C:\Users\alice\secret")
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verify_unchanged_detects_replacement_and_size_mtime_changes() {
+        let root = std::env::temp_dir().join(format!("lumen-win-verify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.bin");
+        fs::write(&path, b"0123456789abcdef").unwrap();
+
+        let checked = open_local_checked(&path, 64, None).unwrap();
+        checked.verify_unchanged().unwrap();
+
+        // Replacing the underlying file while handle stays open must fail verify_unchanged.
+        let replacement = root.join("replacement.bin");
+        fs::write(&replacement, b"replaced payload with different size").unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert!(checked.verify_unchanged().is_err());
+
+        drop(checked);
+        fs::remove_dir_all(root).unwrap();
     }
 }

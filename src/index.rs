@@ -222,12 +222,11 @@ pub(crate) struct ResolvedSymlink {
     pub(crate) metadata: fs::Metadata,
 }
 
-/// Resolve a single symlink hop without following chained symlinks.
+/// Resolve a single symlink hop given an already-read raw link target.
 /// Returns `None` for dangling links, multi-hop chains, or special files.
-pub(crate) fn resolve_one_level_symlink(path: &Path) -> Option<ResolvedSymlink> {
-    let raw_target = fs::read_link(path).ok()?;
+pub(crate) fn resolve_symlink_target(path: &Path, raw_target: &Path) -> Option<ResolvedSymlink> {
     let joined = if raw_target.is_absolute() {
-        raw_target
+        raw_target.to_path_buf()
     } else {
         path.parent()?.join(raw_target)
     };
@@ -237,6 +236,13 @@ pub(crate) fn resolve_one_level_symlink(path: &Path) -> Option<ResolvedSymlink> 
         return None;
     }
     Some(ResolvedSymlink { target, metadata })
+}
+
+/// Resolve a single symlink hop without following chained symlinks.
+/// Returns `None` for dangling links, multi-hop chains, or special files.
+pub(crate) fn resolve_one_level_symlink(path: &Path) -> Option<ResolvedSymlink> {
+    let raw_target = fs::read_link(path).ok()?;
+    resolve_symlink_target(path, &raw_target)
 }
 
 pub(crate) fn symlink_availability(
@@ -859,7 +865,8 @@ pub(super) fn apply_changes(
         {
             continue;
         }
-        let subtree = walk.visit(path, false, *recurse)?;
+        let is_root = coverage.scope.roots.iter().any(|r| r == path);
+        let subtree = walk.visit(path, is_root, *recurse)?;
         if subtree {
             // An explicit nested root may be reachable only by starting at
             // that root. Include the event target: it may itself be opaque.
@@ -1242,8 +1249,11 @@ impl<'a> Walk<'a> {
             if path == target {
                 subtree |=
                     descend || opaque || is_symlink || !directory || availability == "placeholder";
-                self.readable_roots +=
-                    usize::from(is_root && (opaque || is_symlink) && availability != "placeholder");
+                self.readable_roots += usize::from(
+                    is_root
+                        && (opaque || is_symlink || !directory)
+                        && availability != "placeholder",
+                );
             }
             if !descend {
                 continue;
@@ -1255,7 +1265,15 @@ impl<'a> Walk<'a> {
                     continue;
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                let meta = metadata.expect("directory metadata was read");
+                if platform::is_windows_reparse_point(meta.file_attributes()) {
+                    continue;
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
             debug_assert!(metadata.is_some());
             if self.coverage.external.is_none()
                 && let Some(children) = platform::bulk_children(&path, &mut self.scratch)
@@ -2495,5 +2513,117 @@ mod tests {
             stamp_b,
             "0:36:4096:1700000000:500000000:docx-v1"
         ));
+    }
+
+    #[test]
+    fn explicit_regular_file_root_counts_as_readable_and_scans_without_rollback() {
+        let fixture = Fixture::new("file-root");
+        let root_file = fixture.0.join("single.txt");
+        fs::write(&root_file, "explicit file root payload").unwrap();
+        let database = fixture.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![root_file.clone()],
+            documents: true,
+            ..Scope::default()
+        };
+        let stats = scan(&database, &scope).unwrap();
+        assert_eq!(stats.entries_visited, 1);
+
+        let conn = Connection::open(&database).unwrap();
+        assert_eq!(paths(&conn), vec![root_file.to_str().unwrap().to_owned()]);
+        let hits = crate::search(
+            &conn,
+            "explicit file root payload",
+            crate::Mode::Text,
+            10,
+            None,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, root_file.to_str().unwrap());
+
+        // Missing regular file root must still fail manual scan rollback guard.
+        let missing_scope = Scope {
+            roots: vec![fixture.0.join("missing.txt")],
+            ..Scope::default()
+        };
+        assert!(scan(&database, &missing_scope).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apply_changes_keeps_explicit_venv_root_traversable() {
+        let fixture = Fixture::new("explicit-venv");
+        let venv = fixture.0.join("venv");
+        let bin = venv.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let activate = bin.join("activate");
+        fs::write(&activate, "export VIRTUAL_ENV").unwrap();
+        let database = fixture.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![venv.clone()],
+            ..Scope::default()
+        };
+        scan(&database, &scope).unwrap();
+        let coverage = Coverage::new(database.clone(), &scope).unwrap();
+        let (mut conn, _lease) = open_write(&database, true).unwrap();
+        assert!(paths(&conn).contains(&activate.to_str().unwrap().to_owned()));
+
+        let added = bin.join("python3");
+        fs::write(&added, "").unwrap();
+        let targets = std::collections::BTreeMap::from([(venv.clone(), true)]);
+        apply_changes(&mut conn, &coverage, targets).unwrap();
+        let indexed = paths(&conn);
+        assert!(indexed.contains(&activate.to_str().unwrap().to_owned()));
+        assert!(indexed.contains(&added.to_str().unwrap().to_owned()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn walk_never_descends_windows_directory_reparse_point() {
+        let root = crate::absolute(&std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-win-junction-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let watched = root.join("watched");
+        let external_target = root.join("external_target");
+        fs::create_dir_all(&watched).unwrap();
+        fs::create_dir_all(&external_target).unwrap();
+        fs::write(watched.join("local.txt"), "local").unwrap();
+        fs::write(external_target.join("secret_inside.txt"), "secret").unwrap();
+
+        let junction = watched.join("junction_dir");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction.to_str().unwrap(),
+                external_target.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed");
+
+        let database = root.join("index.sqlite");
+        scan(
+            &database,
+            &Scope {
+                roots: vec![watched.clone()],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        let conn = Connection::open(&database).unwrap();
+        let indexed = paths(&conn);
+        assert!(indexed.iter().any(|p| p.ends_with("local.txt")));
+        assert!(
+            !indexed.iter().any(|p| p.contains("secret_inside.txt")),
+            "walk descended into Windows directory junction: {indexed:?}"
+        );
+        drop(conn);
+        let _ = fs::remove_dir(&junction);
+        let _ = fs::remove_dir_all(&root);
     }
 }

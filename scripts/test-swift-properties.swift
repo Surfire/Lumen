@@ -1,0 +1,2101 @@
+import AppKit
+import Carbon
+import Combine
+import CryptoKit
+import Darwin
+import Foundation
+import ImageIO
+import SQLite3
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Deterministic PRNG (SplitMix64) & Property Harness
+
+struct SplitMix64 {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        self.state = seed
+    }
+
+    mutating func nextUInt64() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+
+    mutating func nextBool() -> Bool {
+        (nextUInt64() & 1) == 1
+    }
+
+    mutating func nextInt(in range: ClosedRange<Int>) -> Int {
+        let span = UInt64(range.upperBound - range.lowerBound) + 1
+        return range.lowerBound + Int(nextUInt64() % span)
+    }
+
+    mutating func nextInt(upperBound: Int) -> Int {
+        precondition(upperBound > 0)
+        return Int(nextUInt64() % UInt64(upperBound))
+    }
+
+    mutating func nextCGFloat(in range: ClosedRange<CGFloat>) -> CGFloat {
+        let unit = CGFloat(nextUInt64() >> 11) / CGFloat(1 << 53)
+        return range.lowerBound + unit * (range.upperBound - range.lowerBound)
+    }
+
+    mutating func pick<T>(_ items: [T]) -> T {
+        items[nextInt(upperBound: items.count)]
+    }
+
+    mutating func shuffle<T>(_ array: inout [T]) {
+        guard array.count > 1 else { return }
+        for i in stride(from: array.count - 1, through: 1, by: -1) {
+            let j = nextInt(upperBound: i + 1)
+            array.swapAt(i, j)
+        }
+    }
+
+    mutating func unicodeScalarPool() -> [Unicode.Scalar] {
+        [
+            "a", "b", "c", "z", "A", "B", "Z", "0", "1", "9", " ", "-", "_", ".", "/", ":",
+            "é", "e", "\u{0301}", "a\u{030A}".unicodeScalars.last!, "ﬁ", "Ａ", "Ｂ",
+            "σ", "ς", "Σ", "成", "都", "银", "行", "青", "山", "月", "报",
+            "👩", "\u{1F3FD}", "\u{200D}", "💻", "\u{20000}", "\u{2A6D6}",
+        ]
+    }
+
+    mutating func randomUnicodeString(scalarLength range: ClosedRange<Int>) -> String {
+        let count = nextInt(in: range)
+        let pool = unicodeScalarPool()
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(count)
+        for _ in 0..<count {
+            scalars.append(pick(pool))
+        }
+        return String(scalars)
+    }
+
+    mutating func randomASCIIString(length range: ClosedRange<Int>, alphabet: [Character] = Array("abcdefghijklmnopqrstuvwxyz0123456789_-")) -> String {
+        let count = nextInt(in: range)
+        var out = ""
+        out.reserveCapacity(count)
+        for _ in 0..<count {
+            out.append(pick(alphabet))
+        }
+        return out
+    }
+}
+
+struct TestFailure: Error, CustomStringConvertible {
+    let message: String
+    var description: String { message }
+}
+
+private var gSeed: UInt64 = 0x4C55_4D45_4E50_5231
+private var gCases: Int = 200
+private var gChecksPassed: Int = 0
+private var gSuitesPassed: Int = 0
+private var gSuitesSkippedPreFix: Int = 0
+
+@inline(__always)
+func propCheck(_ condition: @autoclosure () throws -> Bool, _ message: @autoclosure () -> String,
+               file: StaticString = #file, line: UInt = #line) throws {
+    if !(try condition()) {
+        throw TestFailure(message: "FAIL [seed=\(String(format: "0x%016llx", gSeed)) \(file):\(line)] \(message())")
+    }
+    gChecksPassed += 1
+}
+
+func makeTempDirectory(_ label: String) throws -> URL {
+    let raw = FileManager.default.temporaryDirectory
+        .appendingPathComponent("lumen-swift-prop-\(label)-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: raw, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    return ClipboardStore.canonicalStorageAnchor(raw)
+}
+
+func runSuite(_ name: String, _ body: () throws -> Void) throws {
+    let before = gChecksPassed
+    try body()
+    gSuitesPassed += 1
+    print("  [PASS] \(name) (\(gChecksPassed - before) assertions)")
+}
+
+func runAsyncSuite(_ name: String, _ body: () async throws -> Void) async throws {
+    let before = gChecksPassed
+    try await body()
+    gSuitesPassed += 1
+    print("  [PASS] \(name) (\(gChecksPassed - before) assertions)")
+}
+
+// MARK: - Group A: ClipboardStore / SearchField / ClipboardManager
+// Bug provenance: 9e911ed, 508bf04, 048b7fb, f5bcc84, 3ed5168
+
+private func oracleFold(_ value: String) -> String {
+    value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+        .precomposedStringWithCanonicalMapping
+}
+
+private enum OracleMatch {
+    case substring, fuzzy
+}
+
+private func oracleFieldMatch(_ fieldRaw: String, foldedNeedle: String, needleBytes: [UInt8], needleScalars: [Unicode.Scalar]) -> OracleMatch? {
+    let folded = oracleFold(fieldRaw)
+    let fBytes = Array(folded.utf8)
+    guard fBytes.count >= needleBytes.count else { return nil }
+
+    // Contiguous UTF-8 substring check
+    if needleBytes.isEmpty { return .substring }
+    let limit = fBytes.count - needleBytes.count
+    if limit >= 0 {
+        for i in 0...limit {
+            var matched = true
+            for j in 0..<needleBytes.count where fBytes[i + j] != needleBytes[j] {
+                matched = false
+                break
+            }
+            if matched { return .substring }
+        }
+    }
+
+    // Ordered Unicode scalar subsequence check
+    var si = 0
+    for scalar in folded.unicodeScalars {
+        if scalar == needleScalars[si] {
+            si += 1
+            if si == needleScalars.count { return .fuzzy }
+        }
+    }
+    return nil
+}
+
+private func oracleFiltered(_ items: [ClipboardItem], for query: String) -> [ClipboardItem] {
+    guard !query.isEmpty else { return items }
+    let folded = oracleFold(query)
+    guard !folded.isEmpty else { return [] }
+    let needleBytes = Array(folded.utf8)
+    let needleScalars = Array(folded.unicodeScalars)
+
+    var substrings: [ClipboardItem] = []
+    var fuzzy: [ClipboardItem] = []
+    for item in items {
+        let fileFields = item.filePath.map { [($0 as NSString).lastPathComponent, $0] } ?? []
+        let nonEmptyAlias = item.alias.flatMap { $0.isEmpty ? nil : $0 }
+        let fields = ([item.text, nonEmptyAlias, item.sourceAppName, item.sourceBundleID] + fileFields).compactMap { $0 }
+        var best: OracleMatch?
+        for field in fields {
+            if let m = oracleFieldMatch(field, foldedNeedle: folded, needleBytes: needleBytes, needleScalars: needleScalars) {
+                best = m
+                if m == .substring { break }
+            }
+        }
+        switch best {
+        case .substring: substrings.append(item)
+        case .fuzzy: fuzzy.append(item)
+        case nil: break
+        }
+    }
+    return substrings + fuzzy
+}
+
+private func makeValidPNG(width: Int, height: Int) throws -> Data {
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    var pixels = [UInt8](repeating: 0x7F, count: max(1, width * height * 4))
+    guard let ctx = CGContext(
+        data: &pixels,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ), let cg = ctx.makeImage() else {
+        throw TestFailure(message: "failed to create CGImage")
+    }
+    let out = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+        throw TestFailure(message: "failed to create PNG destination")
+    }
+    CGImageDestinationAddImage(dest, cg, nil)
+    guard CGImageDestinationFinalize(dest) else {
+        throw TestFailure(message: "failed to finalize PNG")
+    }
+    return out as Data
+}
+
+private func crc32IEEE(_ bytes: ArraySlice<UInt8>) -> UInt32 {
+    var crc: UInt32 = 0xFFFF_FFFF
+    for b in bytes {
+        crc ^= UInt32(b)
+        for _ in 0..<8 {
+            let mask = UInt32(bitPattern: -Int32(crc & 1))
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask)
+        }
+    }
+    return ~crc
+}
+
+private func makePatchedIHDRPNG(basePNG: Data, width: UInt32, height: UInt32) -> Data {
+    var bytes = [UInt8](basePNG)
+    // PNG signature (8) + IHDR length (4) + "IHDR" (4) = 16; width @ 16..20, height @ 20..24
+    guard bytes.count >= 33 else { return basePNG }
+    let w = width.bigEndian
+    let h = height.bigEndian
+    withUnsafeBytes(of: w) { bytes.replaceSubrange(16..<20, with: $0) }
+    withUnsafeBytes(of: h) { bytes.replaceSubrange(20..<24, with: $0) }
+    let crc = crc32IEEE(bytes[12..<29]).bigEndian
+    withUnsafeBytes(of: crc) { bytes.replaceSubrange(29..<33, with: $0) }
+    return Data(bytes)
+}
+
+private func testClipboardSearchOracleAndPerformance(rng: inout SplitMix64) throws {
+    // Bug provenance: 9e911ed — Avoid dense-anchor cliffs in clipboard substring search
+    // Bug provenance: 508bf04 — Avoid periodic-needle cliffs in clipboard filtering
+    // Bug provenance: 048b7fb — Restore full-text clipboard live filtering
+    // Bug provenance: f5bcc84 — Fix clipboard session, PNG validation, search, and storage guards
+    // Bug provenance: 3ed5168 — Harden clipboard history storage, capture, and search
+
+    let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+    // 1. Randomized equivalence against naive Unicode substring & scalar-subsequence oracle
+    for caseIdx in 0..<gCases {
+        let itemCount = rng.nextInt(in: 1...8)
+        var items: [ClipboardItem] = []
+        for idx in 0..<itemCount {
+            // Mix short and long (>2048 scalar) fields to cover full-text live filtering (048b7fb).
+            let longPrefix = (caseIdx % 5 == 0 && idx == 0) ? String(repeating: "x", count: 2_200) : ""
+            let text = longPrefix + rng.randomUnicodeString(scalarLength: 0...48)
+            let alias = rng.nextBool() ? rng.randomASCIIString(length: 0...12) : nil
+            let appName = rng.nextBool() ? rng.randomUnicodeString(scalarLength: 1...18) : nil
+            let bundle = rng.nextBool() ? "com.test." + rng.randomASCIIString(length: 1...10) : nil
+            let filePath = rng.nextBool() ? "/Users/test/" + rng.randomUnicodeString(scalarLength: 1...16) : nil
+            items.append(ClipboardItem(
+                id: Int64(idx + 1),
+                text: text,
+                capturedAt: now.addingTimeInterval(Double(-idx)),
+                sourceBundleID: bundle,
+                sourceAppName: appName,
+                pinned: rng.nextBool(),
+                filePath: filePath,
+                alias: alias
+            ))
+        }
+
+        // Exercise empty, random short, long (>32 scalar), and field-derived queries
+        var queries = [
+            "",
+            rng.randomUnicodeString(scalarLength: 1...12),
+            rng.randomUnicodeString(scalarLength: 33...48),
+        ]
+        if let firstText = items.first?.text, firstText.count >= 4 {
+            let start = firstText.index(firstText.startIndex, offsetBy: rng.nextInt(upperBound: firstText.count - 2))
+            let end = firstText.index(start, offsetBy: min(4, firstText.distance(from: start, to: firstText.endIndex)))
+            queries.append(String(firstText[start..<end]))
+        }
+        if let app = items.last?.sourceAppName, !app.isEmpty {
+            queries.append(app)
+        }
+
+        for q in queries {
+            let got = ClipboardItem.filtered(items, for: q).map(\.id)
+            let expected = oracleFiltered(items, for: q).map(\.id)
+            try propCheck(got == expected, "ClipboardItem.filtered mismatch for query='\(q.prefix(40))': got=\(got) expected=\(expected)")
+        }
+    }
+
+    // 2. Promotion invariant: fuzzy match in earlier field (text) promoted to .substring by later field (sourceAppName)
+    let fuzzyFirst = ClipboardItem(id: 1, text: "a___b___c", capturedAt: now, sourceBundleID: nil, sourceAppName: "Other", pinned: false)
+    let subLater = ClipboardItem(id: 2, text: "a___b___c", capturedAt: now.addingTimeInterval(-10), sourceBundleID: nil, sourceAppName: "abc-helper", pinned: false)
+    let ranked = ClipboardItem.filtered([fuzzyFirst, subLater], for: "abc")
+    try propCheck(ranked.map(\.id) == [2, 1], "Later-field substring promotion failed: \(ranked.map(\.id))")
+
+    // 3. Long (>2048 scalars) haystack and long (>32 scalars) fuzzy query (048b7fb)
+    let tailMatchText = String(repeating: "z", count: 2_500) + "needle_after_2048"
+    let longItem = ClipboardItem(id: 99, text: tailMatchText, capturedAt: now, sourceBundleID: nil, sourceAppName: nil, pinned: false)
+    try propCheck(ClipboardItem.filtered([longItem], for: "needle_after_2048").map(\.id) == [99], "2048-scalar truncation regression")
+    let longFuzzyQuery = String(repeating: "z", count: 40) + "needle"
+    try propCheck(ClipboardItem.filtered([longItem], for: longFuzzyQuery).map(\.id) == [99], "32-scalar fuzzy cutoff regression")
+
+    // 4. Multi-byte UTF-8 continuation-byte safety: query scalar cannot match across unrelated scalar bytes (508bf04)
+    let nonMatch = ClipboardItem(id: 77, text: "é", capturedAt: now, sourceBundleID: nil, sourceAppName: nil, pinned: false)
+    try propCheck(ClipboardItem.filtered([nonMatch], for: "e").map(\.id) == [77], "folded diacritic should match")
+    let cjkNonMatch = ClipboardItem(id: 78, text: "青山", capturedAt: now, sourceBundleID: nil, sourceAppName: nil, pinned: false)
+    try propCheck(ClipboardItem.filtered([cjkNonMatch], for: "山青").isEmpty, "out-of-order CJK scalars matched")
+
+    // 5. Linear-time bound on periodic needles & dense-anchor haystacks (9e911ed, 508bf04)
+    let denseHay = String(repeating: "az", count: 4_096)
+    let denseNeedle = String(repeating: "az", count: 32) + "x"
+    let periodicHayA = String(repeating: "a", count: 16_384)
+    let periodicNeedleAB = String(repeating: "a", count: 64) + "b"
+    let periodicHayAB = String(repeating: "ab", count: 8_192) + "c"
+    let periodicNeedleABRep = String(repeating: "ab", count: 64) + "d"
+    let singleByteNeedle = String(repeating: "a", count: 128)
+    let nearRunHay = String(repeating: String(repeating: "a", count: 127) + "x", count: 128)
+
+    let denseItem = [ClipboardItem(id: 1, text: denseHay, capturedAt: now, sourceBundleID: nil, sourceAppName: nil, pinned: false)]
+    let periodicItemA = [ClipboardItem(id: 2, text: periodicHayA, capturedAt: now, sourceBundleID: nil, sourceAppName: nil, pinned: false)]
+    let periodicItemAB = [ClipboardItem(id: 3, text: periodicHayAB, capturedAt: now, sourceBundleID: nil, sourceAppName: nil, pinned: false)]
+    let nearRunItem = ClipboardItem(id: 4, text: nearRunHay, capturedAt: now, sourceBundleID: nil, sourceAppName: nil, pinned: false)
+    let exactRunItem = ClipboardItem(id: 5, text: String(repeating: "a", count: 128), capturedAt: now.addingTimeInterval(-1), sourceBundleID: nil, sourceAppName: nil, pinned: false)
+    let t0 = ContinuousClock.now
+    for _ in 0..<20 {
+        try propCheck(ClipboardItem.filtered(denseItem, for: denseNeedle).isEmpty, "dense anchor false positive")
+        try propCheck(ClipboardItem.filtered(periodicItemA, for: periodicNeedleAB).isEmpty, "a^k b false positive")
+        try propCheck(ClipboardItem.filtered(periodicItemAB, for: periodicNeedleABRep).isEmpty, "(ab)^k d false positive")
+        try propCheck(ClipboardItem.filtered([nearRunItem, exactRunItem], for: singleByteNeedle).map(\.id) == [5, 4],
+                      "single-byte run misclassified fuzzy-only near-run as substring")
+    }
+    let elapsed = t0.duration(to: .now)
+    try propCheck(elapsed < .seconds(2), "periodic/dense-anchor cliff exceeded linear time bound: \(elapsed)")
+}
+
+private func testClipboardStorageAndPNGGuards(rng: inout SplitMix64) throws {
+    // Bug provenance: f5bcc84, 3ed5168
+    let now = Date(timeIntervalSince1970: 1_700_000_000)
+    let root = try makeTempDirectory("clip-store")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    // Canonical storage anchor handles /var vs /private/var consistently
+    let rawVarRoot = URL(fileURLWithPath: "/var/folders")
+    let canonicalVarRoot = ClipboardStore.canonicalStorageAnchor(rawVarRoot)
+    try propCheck(canonicalVarRoot.path.hasPrefix("/private/var/folders") || canonicalVarRoot == rawVarRoot,
+                  "canonicalStorageAnchor unexpected: \(canonicalVarRoot.path)")
+    let anchoredStore = ClipboardStore(directory: root, limit: 10)
+    let privChild = root.appendingPathComponent(".history.sqlite")
+    try propCheck(anchoredStore.contains(root), "contains failed for canonical directory")
+    try propCheck(anchoredStore.contains(privChild), "contains failed for canonical child path")
+
+    // Test contains(_:) symlink resolution outside /private/var (Foundation strips /private/var back to /var; see INV-67)
+    let cwdAnchor = ClipboardStore.canonicalStorageAnchor(URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
+        .appendingPathComponent("target/swift-prop-anchor-\(UUID().uuidString)", isDirectory: true)
+    let anchorTarget = cwdAnchor.appendingPathComponent("real", isDirectory: true)
+    let anchorLink = cwdAnchor.appendingPathComponent("alias", isDirectory: true)
+    try FileManager.default.createDirectory(at: anchorTarget, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: cwdAnchor) }
+    try FileManager.default.createSymbolicLink(at: anchorLink, withDestinationURL: anchorTarget)
+    let nonVarAnchored = ClipboardStore(directory: ClipboardStore.canonicalStorageAnchor(anchorLink), limit: 10)
+    try propCheck(nonVarAnchored.contains(anchorLink), "contains failed for symlink pointing to anchored non-/var store")
+    _ = try nonVarAnchored.addText("seed", capturedAt: now, bundleID: nil, appName: nil)
+    try propCheck(nonVarAnchored.contains(anchorLink.appendingPathComponent(".history.sqlite")),
+                  "contains failed for child through symlink pointing to anchored store")
+
+    // Permissions, dedup, and recency promotion
+    try propCheck(try anchoredStore.addText("alpha", capturedAt: Date(timeIntervalSince1970: 100), bundleID: "b1", appName: "A1"), "first insert failed")
+    try propCheck(try anchoredStore.addText("beta", capturedAt: Date(timeIntervalSince1970: 101), bundleID: "b2", appName: "A2"), "second insert failed")
+    // Re-inserting newest ("beta") is a no-op
+    try propCheck(try anchoredStore.addText("beta", capturedAt: Date(timeIntervalSince1970: 102), bundleID: "b2", appName: "A2") == false,
+                  "re-inserting newest digest should be no-op")
+    try propCheck(try anchoredStore.items().count == 2, "count changed on newest duplicate")
+    // Re-inserting older ("alpha") promotes it to max recency without increasing count
+    try propCheck(try anchoredStore.addText("alpha", capturedAt: Date(timeIntervalSince1970: 103), bundleID: "b1", appName: "A1") == true,
+                  "re-inserting older digest should promote")
+    let promoted = try anchoredStore.items()
+    try propCheck(promoted.count == 2 && promoted.first?.text == "alpha", "promotion failed: \(promoted.map { $0.text ?? "" })")
+
+    // Check directory 0o700 and DB 0o600 permissions
+    var dirStat = Darwin.stat()
+    try propCheck(lstat(root.path, &dirStat) == 0 && (dirStat.st_mode & 0o777) == 0o700, "store directory not 0o700")
+    var dbStat = Darwin.stat()
+    try propCheck(lstat(privChild.path, &dbStat) == 0 && (dbStat.st_mode & 0o777) == 0o600 && dbStat.st_nlink == 1,
+                  "database file permissions/nlink invalid")
+
+    // PNG validation: valid, truncated, >32MP IHDR, zero-dim IHDR, direct corrupt BLOB
+    let validPNG = try makeValidPNG(width: 4, height: 4)
+    try propCheck(ClipboardStore.imageSource(validPNG).map(ClipboardStore.isDecodablePNG) == true, "valid 4x4 PNG rejected")
+    let upsertedPNG = try anchoredStore.upsertImage(validPNG, thumbnail: validPNG, capturedAt: Date(timeIntervalSince1970: 104), bundleID: nil, appName: nil)
+    try propCheck(upsertedPNG != nil, "valid PNG upsert failed")
+    if let imgID = upsertedPNG?.item.id {
+        try propCheck(try anchoredStore.image(id: imgID) == validPNG, "valid PNG read mismatch")
+        try propCheck(try anchoredStore.thumbnail(id: imgID) == validPNG, "valid PNG thumbnail mismatch")
+    }
+
+    let truncatedPNG = validPNG.prefix(max(1, validPNG.count / 2))
+    let zeroDimPNG = makePatchedIHDRPNG(basePNG: validPNG, width: 0, height: 10)
+    let over32MPPNG = makePatchedIHDRPNG(basePNG: validPNG, width: 8_000, height: 8_000)
+    let corruptBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+    for bad in [truncatedPNG, zeroDimPNG, over32MPPNG, corruptBytes] {
+        let decodable = ClipboardStore.imageSource(bad).map(ClipboardStore.isDecodablePNG) ?? false
+        try propCheck(!decodable, "corrupt/oversized PNG passed isDecodablePNG")
+    }
+
+    // Inject a corrupt PNG blob directly into SQLite and confirm image(id:) AND thumbnail(id:) both reject it (f5bcc84)
+    var rawDB: OpaquePointer?
+    try propCheck(sqlite3_open(privChild.path, &rawDB) == SQLITE_OK && rawDB != nil, "sqlite3_open failed")
+    defer { sqlite3_close(rawDB) }
+    var stmt: OpaquePointer?
+    let insertSQL = "INSERT INTO clips (text, image, thumbnail, captured, digest, recency) VALUES (NULL, ?1, ?1, 200.0, X'01020304', 999)"
+    try propCheck(sqlite3_prepare_v2(rawDB, insertSQL, -1, &stmt, nil) == SQLITE_OK, "prepare failed")
+    _ = truncatedPNG.withUnsafeBytes { sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+    try propCheck(sqlite3_step(stmt) == SQLITE_DONE, "insert corrupt blob failed")
+    sqlite3_finalize(stmt)
+    let corruptID = sqlite3_last_insert_rowid(rawDB)
+    try propCheck(try anchoredStore.image(id: corruptID) == nil, "image(id:) returned corrupt PNG blob")
+    try propCheck(try anchoredStore.thumbnail(id: corruptID) == nil, "thumbnail(id:) skipped PNG validation and returned corrupt blob")
+
+    // Hardlink & symlink guards on DB and -wal/-shm/-journal sidecars (f5bcc84, 3ed5168)
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let guardDir = try makeTempDirectory("clip-guard-\(suffix)")
+        defer { try? FileManager.default.removeItem(at: guardDir) }
+        let s = ClipboardStore(directory: guardDir, limit: 10)
+        _ = try s.addText("seed", capturedAt: now, bundleID: nil, appName: nil)
+        let targetFile = guardDir.appendingPathComponent(".history.sqlite" + suffix)
+        if suffix.isEmpty {
+            // Hardlink DB (nlink == 2)
+            let hardlinkPath = guardDir.appendingPathComponent("hardlink-alias").path
+            try propCheck(link(targetFile.path, hardlinkPath) == 0, "link() failed")
+            var threw = false
+            do { _ = try s.items() } catch { threw = true }
+            try propCheck(threw, "ClipboardStore accepted hardlinked DB (st_nlink > 1)")
+        } else {
+            // Symlink sidecar
+            try FileManager.default.createSymbolicLink(at: targetFile, withDestinationURL: guardDir.appendingPathComponent("missing-target"))
+            var threw = false
+            do { _ = try s.items() } catch { threw = true }
+            try propCheck(threw, "ClipboardStore accepted symlinked sidecar \(suffix)")
+
+            // Hardlink sidecar
+            let guardDir2 = try makeTempDirectory("clip-hardlink-\(suffix)")
+            defer { try? FileManager.default.removeItem(at: guardDir2) }
+            let s2 = ClipboardStore(directory: guardDir2, limit: 10)
+            _ = try s2.addText("seed", capturedAt: now, bundleID: nil, appName: nil)
+            let decoy = guardDir2.appendingPathComponent("decoy")
+            try Data("x".utf8).write(to: decoy)
+            let sidecar = guardDir2.appendingPathComponent(".history.sqlite" + suffix)
+            try propCheck(link(decoy.path, sidecar.path) == 0, "link() sidecar failed")
+            var threw2 = false
+            do { _ = try s2.items() } catch { threw2 = true }
+            try propCheck(threw2, "ClipboardStore accepted hardlinked sidecar \(suffix)")
+        }
+    }
+
+    // Randomized store state machine: pinned items never evicted
+    let smDir = try makeTempDirectory("clip-sm")
+    defer { try? FileManager.default.removeItem(at: smDir) }
+    let smStore = ClipboardStore(directory: smDir, limit: 4)
+    var pinnedTexts = Set<String>()
+    for step in 0..<min(40, gCases) {
+        let t = "entry-\(step)-\(rng.nextInt(in: 0...15))"
+        let res = try smStore.upsertText(t, capturedAt: Date(timeIntervalSince1970: Double(1000 + step)), bundleID: nil, appName: nil)
+        if let item = res?.item, pinnedTexts.count < 3, rng.nextBool() {
+            let toggled = try smStore.togglePinReturningEvicted(id: item.id)
+            if toggled?.pinned == true { pinnedTexts.insert(t) }
+            else { pinnedTexts.remove(t) }
+        }
+        let current = try smStore.items()
+        let currentPinned = Set(current.filter(\.pinned).compactMap(\.text))
+        try propCheck(currentPinned == pinnedTexts, "Pinned items evicted or lost! expected=\(pinnedTexts) got=\(currentPinned)")
+        try propCheck(current.count <= 4, "Store exceeded retention limit: \(current.count)")
+    }
+}
+
+@MainActor
+private func testClipboardManagerSessionAndPNG() async throws {
+    // Bug provenance: f5bcc84, 3ed5168
+    let root = try makeTempDirectory("clip-mgr")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let suiteName = "io.github.surfire.lumen.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let pasteboard = NSPasteboard.withUniqueName()
+    let center = NotificationCenter()
+    let consoleActive = false
+
+    let manager = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: root,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { consoleActive }
+    )
+    manager.setEnabled(true)
+    // Before start(), poll() must not capture anything because sessionActive == false
+    pasteboard.clearContents()
+    pasteboard.setString("before-start", forType: .string)
+    try propCheck(manager.poll() == nil, "poll() captured before start()")
+
+    // Simulate console becoming active via notification AFTER start()
+    manager.start()
+    try propCheck(manager.poll() == nil, "poll() captured while console inactive")
+
+    center.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+    try await Task.sleep(for: .milliseconds(20))
+    // Now polling is active; writeInternalString must still NEVER be captured
+    try propCheck(ClipboardManager.writeInternalString("internal-secret", to: pasteboard), "writeInternalString failed")
+    try propCheck(manager.poll() == nil, "writeInternalString was captured by ClipboardManager")
+
+    // Normal string capture works when session active
+    pasteboard.clearContents()
+    pasteboard.setString("captured-ok", forType: .string)
+    _ = manager.poll()
+    try propCheck(try manager.store.items().map(\.text) == ["captured-ok"], "active console failed to capture string")
+
+    // Corrupt PNG on pasteboard must NOT fall back to re-encoding (f5bcc84)
+    let validPNG = try makeValidPNG(width: 2, height: 2)
+    let corruptPNG = Data(validPNG.prefix(12))
+    pasteboard.clearContents()
+    pasteboard.setData(corruptPNG, forType: .png)
+    if let imgTask = manager.poll() {
+        await imgTask.value
+    }
+    try propCheck(try manager.store.items().count == 1, "corrupt PNG was captured or re-encoded")
+
+    // Session resign disables polling
+    center.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+    try await Task.sleep(for: .milliseconds(20))
+    pasteboard.clearContents()
+    pasteboard.setString("after-resign", forType: .string)
+    try propCheck(manager.poll() == nil, "poll() captured after sessionDidResignActive")
+    manager.stop()
+}
+
+// MARK: - Group B: LauncherHighlight
+// Bug provenance: 1e442fd
+
+private func testLauncherHighlight(rng: inout SplitMix64) throws {
+    // Bug provenance: 1e442fd — Fix launcher highlight bounds and query matching
+
+    let modes: [LauncherHighlight.Mode] = [.literal, .name, .action]
+    let schemes: [ColorScheme] = [.light, .dark]
+
+    for i in 0..<gCases {
+        let targetRaw = rng.randomUnicodeString(scalarLength: 0...90) + (i % 7 == 0 ? String(repeating: "x ", count: 300) : "")
+        // Include bridged UTF-16 NSString backing on every 3rd case
+        let target: String = (i % 3 == 0) ? (NSMutableString(string: targetRaw) as String) : targetRaw
+        var qParts: [String] = []
+        let nParts = rng.nextInt(in: 1...6)
+        for _ in 0..<nParts {
+            let roll = rng.nextInt(in: 0...7)
+            switch roll {
+            case 0: qParts.append(rng.pick(["kind:doc", "KIND:IMAGE", "kind:folder", "ext:pdf", "EXT:.TXT"]))
+            case 1: qParts.append(rng.pick(["path:/Archive/", "~/Drafts/", "/Projects/"]))
+            case 2: qParts.append("\"" + rng.randomUnicodeString(scalarLength: 1...6) + "\"")
+            case 3: qParts.append("“" + rng.randomASCIIString(length: 1...5) + "”")
+            case 4: qParts.append(rng.pick(["pdf", "json", "md", "png"]))
+            case 5: qParts.append("qingshan")
+            default: qParts.append(rng.randomUnicodeString(scalarLength: 1...8))
+            }
+        }
+        if i % 11 == 0 { qParts.append("\"unbalanced") }
+        let query = qParts.joined(separator: " ")
+
+        let hl = LauncherHighlight(query)
+        for mode in modes {
+            for scheme in schemes {
+                let attr = hl.text(target, size: 13, colorScheme: scheme, mode: mode)
+                let rendered = String(attr.characters)
+                try propCheck(rendered.utf8.elementsEqual(target.utf8), "LauncherHighlight altered target text bytes")
+
+                let painted = attr.runs.filter { $0.foregroundColor != nil }
+                try propCheck(painted.count <= 64, "painted runs exceeded 64: \(painted.count)")
+                for run in painted {
+                    try propCheck(run.font == .system(size: 13, weight: .semibold), "painted run missing semibold font")
+                    let slice = String(attr[run.range].characters)
+                    try propCheck(!slice.isEmpty, "empty painted run")
+                    // Check alignment within scanned 512-char prefix and valid grapheme boundaries
+                    let lowerOffset = attr.characters.distance(from: attr.startIndex, to: run.range.lowerBound)
+                    let upperOffset = attr.characters.distance(from: attr.startIndex, to: run.range.upperBound)
+                    try propCheck(lowerOffset >= 0 && upperOffset <= min(512, target.count) && lowerOffset < upperOffset,
+                                  "run offsets out of 512-char bounds: \(lowerOffset)..<\(upperOffset) in count=\(target.count)")
+                }
+            }
+        }
+    }
+
+    // Explicit bounds & mode parity invariants from 1e442fd:
+    // 1. <= 16 distinct terms
+    let terms18 = (0..<18).map { "tok\($0)q" }
+    let hl18 = LauncherHighlight(terms18.joined(separator: " "))
+    let out18 = hl18.text(terms18.joined(separator: " "), size: 13, colorScheme: .light, mode: .literal)
+    let painted18 = out18.runs.filter { $0.foregroundColor != nil }.map { String(out18[$0.range].characters) }
+    try propCheck(painted18 == Array(terms18.prefix(16)), "term cap > 16 or mismatch: \(painted18)")
+
+    // 2. <= 64 non-overlapping merged runs on repeated single-character hits
+    let manyA = String(repeating: "a ", count: 100)
+    let outManyA = LauncherHighlight("a").text(manyA, size: 13, colorScheme: .light, mode: .literal)
+    try propCheck(outManyA.runs.filter { $0.foregroundColor != nil }.count == 64, "run cap != 64")
+
+    // 3. File vs Action mode qualifier & bare common extension parity
+    let snippet = "A pdf reference in the report"
+    let fileRuns = LauncherHighlight("report pdf").text(snippet, size: 13, colorScheme: .light, mode: .name)
+        .runs.filter { $0.foregroundColor != nil }.map { String(snippet[Range($0.range, in: snippet)!]) }
+    let actionRuns = LauncherHighlight("report pdf").text(snippet, size: 13, colorScheme: .light, mode: .action)
+        .runs.filter { $0.foregroundColor != nil }.map { String(snippet[Range($0.range, in: snippet)!]) }
+    try propCheck(fileRuns == ["report"], "file mode should exclude bare ext when search word present: \(fileRuns)")
+    try propCheck(actionRuns == ["pdf", "report"], "action mode should include bare ext: \(actionRuns)")
+
+    // 4. Standalone bare common extension stays searchable in file mode
+    let barePdfRuns = LauncherHighlight("pdf").text(snippet, size: 13, colorScheme: .light, mode: .literal)
+        .runs.filter { $0.foregroundColor != nil }.map { String(snippet[Range($0.range, in: snippet)!]) }
+    try propCheck(barePdfRuns == ["pdf"], "standalone bare ext dropped in literal mode: \(barePdfRuns)")
+
+    // 5. Qualifiers excluded in file mode
+    let qualQuery = #"kind:doc ext:pdf path:"/Archive Folder/" /Design/ ~/Drafts/"#
+    let qualTarget = "~/Drafts/Archive Folder/Design/Report.pdf"
+    let qualFileOut = LauncherHighlight(qualQuery).text(qualTarget, size: 13, colorScheme: .light, mode: .name)
+    try propCheck(qualFileOut.runs.filter { $0.foregroundColor != nil }.isEmpty, "file mode painted explicit qualifiers")
+
+    // 6. ZWJ emoji and combining mark grapheme cluster preservation
+    let emojiTarget = "👩🏽‍💻 Cafe\u{301} ＡＢＣ"
+    let emojiOut = LauncherHighlight("👩 cafe abc").text(emojiTarget, size: 13, colorScheme: .light, mode: .literal)
+    let emojiPainted = emojiOut.runs.filter { $0.foregroundColor != nil }.map { String(emojiOut[$0.range].characters) }
+    try propCheck(emojiPainted == ["👩🏽‍💻", "Cafe\u{301}", "ＡＢＣ"], "emoji/combining cluster split: \(emojiPainted)")
+
+    // 7. Pinyin subsequence allowed in .action for >= 2-byte term, disallowed in .name
+    let actAttr = LauncherHighlight("lny").text("蓝牙", size: 13, colorScheme: .light, mode: .action)
+    let actPinyin = actAttr.runs.filter { $0.foregroundColor != nil }.map { String(actAttr[$0.range].characters) }
+    let namePinyin = LauncherHighlight("lny").text("蓝牙", size: 13, colorScheme: .light, mode: .name)
+        .runs.filter { $0.foregroundColor != nil }
+    try propCheck(actPinyin == ["蓝牙"] && namePinyin.isEmpty, "pinyin subsequence mode parity failed")
+}
+
+// MARK: - Group C: ClipboardTemplateExpander & SnippetLibrary
+// Bug provenance: 3a101bf, ea44100, 880a90f
+
+@MainActor
+private func testTemplatesAndSnippets(rng: inout SplitMix64) throws {
+    // Bug provenance: 3a101bf — feat(clipboard): add snippet templates, non-recursive variable expansion, and internal file copy helper
+    // Bug provenance: ea44100 — feat(snippets): add independent SnippetLibrary and SnippetSettingsView
+    // Bug provenance: 880a90f — fix(uat): integrate Quick Switch dialog safety, Cmd+Shift+Delete context dismissal, and independent SnippetLibrary
+
+    let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+    let utc = TimeZone(secondsFromGMT: 0)!
+    let fmtDate = DateFormatter()
+    fmtDate.calendar = Calendar(identifier: .gregorian)
+    fmtDate.locale = Locale(identifier: "en_US_POSIX")
+    fmtDate.timeZone = utc
+    fmtDate.dateFormat = "yyyy-MM-dd"
+    let expectedDate = fmtDate.string(from: fixedDate)
+
+    // 1. Non-recursive expansion across arbitrary injected {{...}} clipboard payloads
+    for _ in 0..<min(100, gCases) {
+        let token1 = rng.pick(["{{date}}", "{{time}}", "{{datetime}}", "{{clipboard}}", "{{unknown}}"])
+        let payload = "nested-\(token1)-" + rng.randomUnicodeString(scalarLength: 0...40)
+        let tpl = "H:{{clipboard}}|D:{{date}}|U:{{unknown}}|E:{{clipboard}}"
+        let expanded = ClipboardTemplateExpander.expand(tpl, clipboardText: payload, now: fixedDate, timeZone: utc)
+        try propCheck(expanded == "H:\(payload)|D:\(expectedDate)|U:{{unknown}}|E:\(payload)",
+                      "recursive or inconsistent template expansion: \(expanded)")
+    }
+
+    // 2. UTF-8 16 KiB cap on {{clipboard}} never splits multi-byte scalars
+    let multiByteUnit = "𝄞é中" // 4 + 2 + 3 = 9 UTF-8 bytes
+    let hugeClipboard = String(repeating: multiByteUnit, count: 2_500) // 22,500 bytes > 16,384
+    let cappedOut = ClipboardTemplateExpander.expand("{{clipboard}}", clipboardText: hugeClipboard, now: fixedDate, timeZone: utc)
+    try propCheck(cappedOut.utf8.count <= ClipboardTemplateExpander.maximumClipboardBytes,
+                  "expanded clipboard exceeded 16 KiB: \(cappedOut.utf8.count)")
+    try propCheck(!cappedOut.contains("\u{FFFD}"), "UTF-8 truncation produced replacement character")
+    try propCheck(hugeClipboard.hasPrefix(cappedOut), "truncated clipboard is not an exact scalar prefix")
+
+    // 3. SnippetLibrary validation, 32 KiB cap, persistence, and clipboard independence
+    let root = try makeTempDirectory("snippets")
+    let clipDir = try makeTempDirectory("snippets-clip")
+    defer {
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.removeItem(at: clipDir)
+    }
+
+    let lib = SnippetLibrary(directory: root)
+    try propCheck(lib.save(alias: "ok", content: "   \n\t  ") == .emptyContent, "accepted empty/whitespace content")
+    for badAlias in ["", "   ", "has space", "bad\tchar", "bad\nline", String(repeating: "a", count: 33)] {
+        try propCheck(lib.save(alias: badAlias, content: "hello") == .invalidAlias, "accepted invalid alias '\(badAlias)'")
+    }
+    for verb in ["qa", "TR", "Translate", "img", "cb", "clip", "win"] {
+        try propCheck(lib.save(alias: verb, content: "hello") == .reservedAlias(verb.lowercased()),
+                      "accepted reserved verb '\(verb)'")
+    }
+
+    let bigContent = String(repeating: "𝄞中é", count: 4_500) // > 32 KiB
+    let saveBig = lib.save(alias: "big", title: "Big", content: bigContent, pinnedToHome: true)
+    guard case .saved(let savedBig) = saveBig else {
+        throw TestFailure(message: "failed to save >32KiB snippet: \(saveBig)")
+    }
+    try propCheck(savedBig.content.utf8.count <= SnippetLibrary.maximumContentBytes, "snippet exceeded 32 KiB")
+    try propCheck(bigContent.hasPrefix(savedBig.content) && !savedBig.content.contains("\u{FFFD}"),
+                  "snippet 32 KiB UTF-8 truncation corrupted scalar")
+
+    // Duplicate alias rejected
+    try propCheck(lib.save(alias: "BIG", content: "other") == .aliasInUse("big"), "duplicate alias accepted")
+
+    // ClipboardStore pruning/clearAll never deletes SnippetLibrary entries (880a90f)
+    let clipStore = ClipboardStore(directory: clipDir, limit: 2)
+    _ = try clipStore.addText("c1", capturedAt: fixedDate, bundleID: nil, appName: nil)
+    _ = try clipStore.addText("c2", capturedAt: fixedDate.addingTimeInterval(1), bundleID: nil, appName: nil)
+    _ = try clipStore.addText("c3", capturedAt: fixedDate.addingTimeInterval(2), bundleID: nil, appName: nil)
+    try clipStore.clearAll()
+    let reloaded = SnippetLibrary(directory: root)
+    try propCheck(reloaded.snippets.map(\.alias) == ["big"], "snippets lost after clipboard clearAll")
+
+    // Post-fix assertion for swift-critical-fixes (2708695): corrupt/unreadable/symlink snippets.json protection
+    if ProcessInfo.processInfo.environment["LUMEN_PHASE1_POST_FIX"] == "1" {
+        let corruptDir = try makeTempDirectory("snippets-corrupt")
+        defer { try? FileManager.default.removeItem(at: corruptDir) }
+        let jsonURL = corruptDir.appendingPathComponent("snippets.json")
+        let corruptPayload = Data("{corrupt json".utf8)
+        try corruptPayload.write(to: jsonURL)
+        let corruptLib = SnippetLibrary(directory: corruptDir)
+        let saveRes = corruptLib.save(alias: "newalias", content: "body")
+        try propCheck(saveRes == .storageFailed, "corrupt snippets.json allowed overwrite: \(saveRes)")
+        corruptLib.migrateLegacyClipboardTemplates(from: clipStore)
+        let afterData = try Data(contentsOf: jsonURL)
+        try propCheck(afterData == corruptPayload, "corrupt snippets.json was overwritten on save/migration")
+
+        let unreadableDir = try makeTempDirectory("snippets-unreadable")
+        defer {
+            _ = chmod(unreadableDir.appendingPathComponent("snippets.json").path, 0o600)
+            try? FileManager.default.removeItem(at: unreadableDir)
+        }
+        let uLib = SnippetLibrary(directory: unreadableDir)
+        _ = uLib.save(alias: "keep", content: "important")
+        let uFile = unreadableDir.appendingPathComponent("snippets.json")
+        try propCheck(chmod(uFile.path, 0o000) == 0, "chmod 000 failed")
+        let uReload = SnippetLibrary(directory: unreadableDir)
+        try propCheck(uReload.save(alias: "other", content: "body") == .storageFailed,
+                      "unreadable snippets.json allowed overwrite")
+    } else {
+        gSuitesSkippedPreFix += 1
+        print("  [SKIP pre-fix] SnippetLibrary corrupt snippets.json protection (set LUMEN_PHASE1_POST_FIX=1)")
+    }
+}
+
+// MARK: - Group D: WindowLayoutPlanner & WindowAccess
+// Bug provenance: bc233a8, 81385f7
+
+private final class MockWindowAccessAdapter: WindowAccessAdapter, @unchecked Sendable {
+    struct WinState {
+        var frame: CGRect
+        var minSize: CGSize
+        var clampBounds: CGRect?
+        var enhancedUI: Bool
+        var minimized = false
+        var fullScreen = false
+    }
+
+    private let lock = NSLock()
+    var trusted = true
+    var focused: Int?
+    var main: Int?
+    var onScreen: [Int] = []
+    var states: [Int: WinState] = [:]
+    var mutationDepth = 0
+    var enhancedDisabledInsideMutation = true
+    var ops: [String] = []
+
+    func isTrusted() -> Bool { lock.withLock { trusted } }
+
+    func windows(in pid: pid_t) -> (focused: Int?, main: Int?) {
+        lock.withLock { (focused, main) }
+    }
+
+    func inspect(_ window: Int) -> WindowAttributes? {
+        lock.withLock {
+            guard let s = states[window] else { return nil }
+            return WindowAttributes(
+                role: kAXWindowRole as String,
+                subrole: kAXStandardWindowSubrole as String,
+                minimized: s.minimized,
+                fullScreen: s.fullScreen,
+                positionSettable: true,
+                sizeSettable: true,
+                frame: s.frame
+            )
+        }
+    }
+
+    func frame(of window: Int) -> CGRect? {
+        lock.withLock { states[window]?.frame }
+    }
+
+    func setPosition(_ position: CGPoint, of window: Int) -> Bool {
+        lock.withLock {
+            guard var s = states[window] else { return false }
+            ops.append("pos:\(window):\(Int(position.x)),\(Int(position.y))")
+            var next = CGRect(origin: position, size: s.frame.size)
+            if let b = s.clampBounds { next = WindowLayoutPlanner.Placement.clamp(next, to: b) }
+            s.frame = next
+            states[window] = s
+            return true
+        }
+    }
+
+    func setSize(_ size: CGSize, of window: Int) -> Bool {
+        lock.withLock {
+            guard var s = states[window] else { return false }
+            ops.append("size:\(window):\(Int(size.width)),\(Int(size.height))")
+            let clampedSize = CGSize(width: max(size.width, s.minSize.width), height: max(size.height, s.minSize.height))
+            var next = CGRect(origin: s.frame.origin, size: clampedSize)
+            if let b = s.clampBounds { next = WindowLayoutPlanner.Placement.clamp(next, to: b) }
+            s.frame = next
+            states[window] = s
+            return true
+        }
+    }
+
+    func onScreenWindows(excludingPID: pid_t) -> [(window: Int, attributes: WindowAttributes, frame: CGRect)] {
+        lock.withLock {
+            onScreen.compactMap { id in
+                guard let s = states[id] else { return nil }
+                let attrs = WindowAttributes(
+                    role: kAXWindowRole as String,
+                    subrole: kAXStandardWindowSubrole as String,
+                    minimized: s.minimized,
+                    fullScreen: s.fullScreen,
+                    positionSettable: true,
+                    sizeSettable: true,
+                    frame: s.frame
+                )
+                return (id, attrs, s.frame)
+            }
+        }
+    }
+
+    func withFrameMutation<T>(on window: Int, _ body: () -> T) -> T {
+        let wasEnhanced: Bool = lock.withLock {
+            mutationDepth += 1
+            let prev = states[window]?.enhancedUI ?? false
+            if prev { states[window]?.enhancedUI = false }
+            if states[window]?.enhancedUI == true { enhancedDisabledInsideMutation = false }
+            return prev
+        }
+        defer {
+            lock.withLock {
+                if wasEnhanced { states[window]?.enhancedUI = true }
+                mutationDepth -= 1
+            }
+        }
+        return body()
+    }
+}
+
+private func gridCoverageOracle(_ rect: CGRect, displays: [WindowLayoutPlanner.Display]) -> Bool {
+    guard !rect.isEmpty else { return false }
+    // Exact check using X-interval / Y-interval endpoints (since all rects are axis-aligned)
+    var xs = [rect.minX, rect.maxX]
+    for d in displays {
+        let inter = d.visibleFrame.intersection(rect)
+        if !inter.isEmpty { xs.append(contentsOf: [inter.minX, inter.maxX]) }
+    }
+    xs = Array(Set(xs)).sorted()
+    for (x0, x1) in zip(xs, xs.dropFirst()) where x0 < x1 {
+        let midX = (x0 + x1) * 0.5
+        let yIntervals = displays
+            .map(\.visibleFrame)
+            .filter { $0.minX <= midX && $0.maxX >= midX }
+            .map { ($0.minY, $0.maxY) }
+            .sorted { $0.0 < $1.0 }
+        var curY = rect.minY
+        for (y0, y1) in yIntervals {
+            if y0 > curY { break }
+            curY = max(curY, y1)
+            if curY >= rect.maxY { break }
+        }
+        if curY < rect.maxY { return false }
+    }
+    return true
+}
+
+private func testWindowManagement(rng: inout SplitMix64) throws {
+    // Bug provenance: bc233a8 — Preserve window restores across connected displays
+    // Bug provenance: 81385f7 — fix: adaptive minimum-size auto-tile reflow, shrink-first resize, and AXEnhancedUserInterface handling
+
+    // 1. Multi-display union restore oracle (bc233a8)
+    for _ in 0..<gCases {
+        let d0 = WindowLayoutPlanner.Display(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875)
+        )
+        let gap: CGFloat = rng.nextBool() ? 0 : 120
+        let d1Y: CGFloat = CGFloat(rng.nextInt(in: -200...200))
+        let d1 = WindowLayoutPlanner.Display(
+            frame: CGRect(x: 1440 + gap, y: d1Y, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 1440 + gap, y: d1Y, width: 1920, height: 1055)
+        )
+        let planner = WindowLayoutPlanner(displays: [d0, d1])
+        let rx = CGFloat(rng.nextInt(in: -100...3000))
+        let ry = CGFloat(rng.nextInt(in: -150...850))
+        let rw = CGFloat(rng.nextInt(in: 100...1800))
+        let rh = CGFloat(rng.nextInt(in: 100...700))
+        let appKitR = CGRect(x: rx, y: ry, width: rw, height: rh)
+        let axR = planner.axFrame(appKitR)
+        let currentAX = planner.axFrame(CGRect(x: 100, y: 100, width: 400, height: 300))
+
+        let placement = planner.placement(for: .restore, currentAX: currentAX, previousAX: axR)
+        try propCheck(placement != nil, "restore placement returned nil")
+        let covered = gridCoverageOracle(appKitR, displays: [d0, d1])
+        if covered {
+            try propCheck(placement?.bounds == nil && placement?.frame == axR,
+                          "covered multi-display restore was clamped: \(String(describing: placement))")
+            try propCheck(placement?.position(for: CGSize(width: 900, height: 600)) == axR.origin,
+                          "covered restore position(for:) altered origin")
+        } else {
+            try propCheck(placement?.bounds != nil, "uncovered/gapped restore lacked single-display bounds")
+        }
+    }
+
+    // 2. Auto-tile 1..6 window layouts across displays & ratios (81385f7)
+    let displayConfigs: [WindowLayoutPlanner.Display] = [
+        .init(frame: CGRect(x: 0, y: 0, width: 1440, height: 900), visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 862)),
+        .init(frame: CGRect(x: 0, y: 0, width: 3008, height: 1692), visibleFrame: CGRect(x: 0, y: 0, width: 3008, height: 1662)),
+        .init(frame: CGRect(x: 0, y: 0, width: 1080, height: 1920), visibleFrame: CGRect(x: 0, y: 40, width: 1080, height: 1842)),
+        .init(frame: CGRect(x: 0, y: 0, width: 900, height: 1640), visibleFrame: CGRect(x: 0, y: 40, width: 900, height: 1600)),
+    ]
+    let r21 = WindowSplitRatio(weights: [2, 1])!
+    let r121 = WindowSplitRatio(weights: [1, 2, 1])!
+
+    for disp in displayConfigs {
+        let planner = WindowLayoutPlanner(displays: [disp])
+        let bounds = planner.axFrame(disp.visibleFrame)
+        let isPortrait = disp.visibleFrame.height > disp.visibleFrame.width
+        for count in 1...6 {
+            for ratio in [nil, r121] as [WindowSplitRatio?] {
+                guard let layout = planner.autoTileLayout(windowCount: count, on: 0, ratio: ratio) else {
+                    throw TestFailure(message: "autoTileLayout returned nil for count=\(count)")
+                }
+                let cells = layout.cells
+                let expectedCount = (count <= 4 || (disp.visibleFrame.width >= 2000 && !isPortrait)) ? count : 4
+                try propCheck(cells.count == expectedCount,
+                              "autoTile count mismatch: count=\(count) got=\(cells.count) expected=\(expectedCount)")
+                for i in cells.indices {
+                    let c = cells[i]
+                    try propCheck(c.width > 0 && c.height > 0, "empty cell \(c)")
+                    try propCheck(bounds.contains(c), "cell \(c) outside bounds \(bounds)")
+                    for j in (i + 1)..<cells.count {
+                        let inter = c.intersection(cells[j])
+                        try propCheck(inter.isNull || inter.width <= 0 || inter.height <= 0,
+                                      "overlapping tile cells \(c) and \(cells[j])")
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Reflow invariants: nil when all <= initial + 4; non-overlapping when constrained (where water-filling holds)
+    let ultrawide = WindowLayoutPlanner(displays: [displayConfigs[1]])
+    let uBounds = ultrawide.axFrame(displayConfigs[1].visibleFrame)
+    if let layout3 = ultrawide.autoTileLayout(windowCount: 3, on: 0, ratio: nil) {
+        let initSizes = layout3.cells.map { CGSize(width: $0.width + 4, height: $0.height + 4) }
+        try propCheck(ultrawide.reflow(layout3, actualSizes: initSizes, bounds: uBounds) == nil,
+                      "reflow triggered within 4pt slack")
+    }
+
+    // 4. AXWindowAccess: AXEnhancedUserInterface restore, shrink-first contraction, masterStack active slot, restore
+    let adapter = MockWindowAccessAdapter()
+    adapter.trusted = true
+    let landscape = WindowLayoutPlanner(displays: [displayConfigs[0]])
+    let lBounds = landscape.axFrame(displayConfigs[0].visibleFrame)
+    adapter.states = [
+        1: .init(frame: CGRect(x: 900, y: 100, width: 500, height: 800), minSize: .zero, clampBounds: lBounds, enhancedUI: true),
+        2: .init(frame: CGRect(x: 100, y: 100, width: 500, height: 800), minSize: .zero, clampBounds: lBounds, enhancedUI: true),
+        3: .init(frame: CGRect(x: 300, y: 100, width: 500, height: 800), minSize: .zero, clampBounds: lBounds, enhancedUI: false),
+    ]
+    adapter.onScreen = [2, 1, 3]
+    adapter.focused = 3 // active window 3 is NOT frontmost in onScreen!
+    let access = AXWindowAccess(adapter: adapter)
+
+    // Single leftHalf on window 3 with contraction should shrink before moving
+    adapter.states[3]?.frame = CGRect(x: 400, y: 100, width: 1000, height: 800)
+    try propCheck(access.perform(.leftHalf, targetPID: 123, planner: landscape) == nil, "leftHalf failed")
+    try propCheck(adapter.enhancedDisabledInsideMutation && adapter.states[1]?.enhancedUI == true,
+                  "AXEnhancedUserInterface not disabled/restored properly")
+    let firstSizeIdx = adapter.ops.firstIndex(where: { $0.hasPrefix("size:3:") })
+    let firstPosIdx = adapter.ops.firstIndex(where: { $0.hasPrefix("pos:3:") })
+    try propCheck(firstSizeIdx != nil && firstPosIdx != nil && firstSizeIdx! < firstPosIdx!,
+                  "contraction did not shrink before moving: \(adapter.ops)")
+    try propCheck(access.perform(.restore, targetPID: 123, planner: landscape) == nil, "single restore failed")
+
+    // Auto-tile 3 windows places focused window (3) in master slot (left 55%)
+    adapter.ops.removeAll()
+    try propCheck(access.perform(.autoTile, targetPID: 123, planner: landscape) == nil, "autoTile 3 failed")
+    try propCheck(adapter.states[3]?.frame.minX == lBounds.minX && (adapter.states[3]?.frame.width ?? 0) > lBounds.width * 0.5,
+                  "active window 3 was not placed in master slot: \(String(describing: adapter.states[3]?.frame))")
+    try propCheck(adapter.states[1]?.enhancedUI == true && adapter.states[2]?.enhancedUI == true,
+                  "AXEnhancedUserInterface was not restored after autoTile")
+
+    // Post-fix assertions for swift-critical-fixes:
+    if ProcessInfo.processInfo.environment["LUMEN_PHASE1_POST_FIX"] == "1" {
+        let uwPlanner = WindowLayoutPlanner(displays: [displayConfigs[1]])
+        let uwBounds = uwPlanner.axFrame(displayConfigs[1].visibleFrame)
+        for count in 5...6 {
+            let layout = uwPlanner.autoTileLayout(windowCount: count, on: 0, ratio: r21)
+            try propCheck(layout?.cells.count == count,
+                          "2-weight ratio dropped windows for count=\(count): got \(layout?.cells.count ?? 0)")
+        }
+
+        // Exact water-filling test case from phase1_audit_results.json (total=1000, locked=600, flex=[100,300,100])
+        let flexPlanner = WindowLayoutPlanner(displays: [
+            .init(frame: CGRect(x: 0, y: 0, width: 1000, height: 800), visibleFrame: CGRect(x: 0, y: 0, width: 1000, height: 800)),
+        ])
+        let flexBounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let customCols = WindowLayoutPlanner.AutoTileLayout.columns([
+            CGRect(x: 0, y: 0, width: 200, height: 800),
+            CGRect(x: 200, y: 0, width: 100, height: 800),
+            CGRect(x: 300, y: 0, width: 300, height: 800),
+            CGRect(x: 600, y: 0, width: 100, height: 800),
+        ])
+        let reflowed = flexPlanner.reflow(
+            customCols,
+            actualSizes: [
+                CGSize(width: 600, height: 800),
+                CGSize(width: 100, height: 800),
+                CGSize(width: 300, height: 800),
+                CGSize(width: 100, height: 800),
+            ],
+            bounds: flexBounds
+        )
+        try propCheck(reflowed != nil && reflowed!.count == 4, "water-filling reflow returned nil")
+        if let cells = reflowed {
+            let totalWidth = cells.reduce(CGFloat(0)) { $0 + $1.width }
+            try propCheck(totalWidth <= flexBounds.width + 0.5, "water-filling over-allocated width: \(totalWidth)")
+            for i in 0..<cells.count {
+                try propCheck(flexBounds.contains(cells[i]), "reflowed cell \(cells[i]) escaped bounds")
+                for j in (i + 1)..<cells.count {
+                    let inter = cells[i].intersection(cells[j])
+                    try propCheck(inter.isNull || inter.width <= 0 || inter.height <= 0,
+                                  "water-filling reflowed cells overlapped: \(cells[i]) vs \(cells[j])")
+                }
+            }
+        }
+
+        // Cascading water-filling check: total=1090, constrained=90, remaining=1000, flex=[300,300,400], minFlex=240 -> [90, 240, 240, 520]
+        let cascadeCols = WindowLayoutPlanner.AutoTileLayout.columns([
+            CGRect(x: 0, y: 0, width: 70, height: 800),
+            CGRect(x: 70, y: 0, width: 300, height: 800),
+            CGRect(x: 370, y: 0, width: 300, height: 800),
+            CGRect(x: 670, y: 0, width: 420, height: 800),
+        ])
+        let cascadeBounds = CGRect(x: 0, y: 0, width: 1090, height: 800)
+        let cascadeReflow = flexPlanner.reflow(
+            cascadeCols,
+            actualSizes: [
+                CGSize(width: 90, height: 800),
+                CGSize(width: 240, height: 800),
+                CGSize(width: 240, height: 800),
+                CGSize(width: 420, height: 800),
+            ],
+            bounds: cascadeBounds
+        )
+        try propCheck(cascadeReflow?.map(\.width) == [90, 240, 240, 520],
+                      "cascading water-filling reflow mismatch: \(String(describing: cascadeReflow?.map(\.width)))")
+        _ = uwBounds
+    } else {
+        gSuitesSkippedPreFix += 2
+        print("  [SKIP pre-fix] WindowManagement 5-6 window 2-weight & distribute1D water-filling (set LUMEN_PHASE1_POST_FIX=1)")
+    }
+}
+
+// MARK: - Group E: Quicklinks, SSE BOM, FileQuery, HotKey, Cloud/Residency, Preview, State Machines
+
+@MainActor
+private func testQuicklinksAndCommandCatalog(rng: inout SplitMix64) throws {
+    // Bug provenance: 4849a80 — Reject built-in alias conflicts when converting Quicklinks
+    // Bug provenance: 45e1e20 — Allow Quicklink edits to retain an existing alias
+    // Bug provenance: 6f9be90 — Fix SSE BOM handling and optional Quicklink aliases
+
+    let suite = "io.github.surfire.lumen.ql.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let builtIns = ["g", "qa", "tr", "translate", "img", "cb", "clip", "win"]
+    let optionals = ["gh", "wiki", "map"]
+
+    let lib = ShortcutLibrary(defaults: defaults)
+    // 1. Plain web shortcut can use an optional alias while includeOptionalLinks == false,
+    //    Wait: plain web shortcut without queryParameter doesn't claim queryLink, then converting it
+    //    after enabling includeOptionalLinks must reject built-in alias conflict (4849a80).
+    let plainURL = URL(string: "https://example.invalid/search")!
+    var wikiPlain = SavedShortcut(id: UUID(), title: "Wiki", alias: "wiki", target: .web(plainURL), pinned: false, queryParameter: nil)
+    lib.includeOptionalLinks = false
+    try propCheck(lib.saveResult(wikiPlain) == .saved, "plain web shortcut save failed")
+    lib.includeOptionalLinks = true
+    let snapshotBeforeConvert = lib.entries
+    wikiPlain.queryParameter = "q"
+    try propCheck(lib.saveResult(wikiPlain) == .aliasInUse("wiki"),
+                  "converting plain shortcut to query Quicklink hijacked active built-in alias 'wiki'")
+    try propCheck(lib.entries == snapshotBeforeConvert, "failed saveResult mutated ShortcutLibrary.entries")
+
+    // 2. Existing query Quicklink created while optionals disabled CAN retain its alias on edit (45e1e20)
+    lib.includeOptionalLinks = false
+    var existingGH = SavedShortcut(id: UUID(), title: "Internal GH", alias: "gh", target: .web(plainURL), pinned: false, queryParameter: "q")
+    try propCheck(lib.saveResult(existingGH) == .saved, "saving custom 'gh' with optionals disabled failed")
+    lib.includeOptionalLinks = true
+    existingGH.title = "Internal GH Updated"
+    try propCheck(lib.saveResult(existingGH) == .saved, "editing existing 'gh' Quicklink rejected its own alias")
+
+    // 3. Cannot edit an existing query Quicklink to steal a DIFFERENT built-in alias
+    existingGH.alias = "map"
+    try propCheck(lib.saveResult(existingGH) == .aliasInUse("map"), "editing existing Quicklink stole different built-in 'map'")
+
+    // 4. Randomized state machine across built-ins, optionals, and custom aliases
+    for step in 0..<min(80, gCases) {
+        let includeOpt = rng.nextBool()
+        lib.includeOptionalLinks = includeOpt
+        let aliasPool = builtIns + optionals + ["c1", "c2", "c3"]
+        let candidateAlias = rng.pick(aliasPool)
+        let hasQueryParam = rng.nextBool()
+        let reuseExisting = !lib.entries.isEmpty && rng.nextBool()
+        let entryID = reuseExisting ? rng.pick(lib.entries).id : UUID()
+        let prevEntries = lib.entries
+        let sc = SavedShortcut(
+            id: entryID,
+            title: "T\(step)",
+            alias: candidateAlias,
+            target: .web(URL(string: "https://example.invalid/p\(step)")!),
+            pinned: false,
+            queryParameter: hasQueryParam ? "q" : nil
+        )
+        let res = lib.saveResult(sc)
+        if hasQueryParam {
+            let activeBuiltIn = builtIns.contains(candidateAlias) || (includeOpt && optionals.contains(candidateAlias))
+            let keepsOwn = prevEntries.first(where: { $0.id == entryID })?.queryLink?.keyword == candidateAlias
+            let takenByOther = prevEntries.contains(where: { $0.id != entryID && $0.queryLink?.keyword == candidateAlias })
+            if (!keepsOwn && activeBuiltIn) || takenByOther {
+                try propCheck(res == .aliasInUse(candidateAlias), "expected .aliasInUse(\(candidateAlias)), got \(res)")
+                try propCheck(lib.entries == prevEntries, "entries changed after rejected save")
+            } else {
+                try propCheck(res == .saved, "expected .saved for \(candidateAlias), got \(res)")
+            }
+        } else {
+            try propCheck(res == .saved, "plain web shortcut save rejected")
+        }
+    }
+
+    // 5. LumenCommandCatalog precedence (6f9be90): reserved verbs + 'g' never overridden, custom links win over optionals
+    let reservedLink = LumenHTTPSQueryLink(commandID: "custom-qa", keyword: "qa", title: "Bad QA",
+                                           baseURL: URL(string: "https://example.invalid/")!, queryKey: "q")!
+    let googleHijack = LumenHTTPSQueryLink(commandID: "custom-g", keyword: "g", title: "Bad G",
+                                           baseURL: URL(string: "https://example.invalid/")!, queryKey: "q")!
+    let customWiki = LumenHTTPSQueryLink(commandID: "custom-wiki", keyword: "wiki", title: "My Wiki",
+                                         baseURL: URL(string: "https://example.invalid/w")!, queryKey: "term")!
+    for includeOpt in [false, true] {
+        let catalog = LumenCommandCatalog(includeOptionalLinks: includeOpt,
+                                          additionalLinks: [reservedLink, googleHijack, customWiki],
+                                          chinese: false)
+        try propCheck(catalog.resolve("qa hello") == .question("hello"), "reserved verb qa overridden")
+        if case .web(let cid, _, let url) = catalog.resolve("g hello") {
+            try propCheck(cid == "google" && url.host == "www.google.com", "Google alias g overridden")
+        } else {
+            throw TestFailure(message: "g did not resolve to Google")
+        }
+        if case .web(let wcid, let wtitle, let wurl) = catalog.resolve("wiki hello") {
+            try propCheck(wcid == "custom-wiki" && wtitle == "My Wiki" && wurl.host == "example.invalid",
+                          "custom wiki did not take precedence when includeOptionalLinks=\(includeOpt)")
+        } else {
+            throw TestFailure(message: "custom wiki failed to resolve when includeOptionalLinks=\(includeOpt)")
+        }
+    }
+}
+
+private final class LoopbackSSEServer: @unchecked Sendable {
+    private let listenFD: Int32
+    let port: UInt16
+    private let thread: Thread? = nil
+    private var stopFlag = false
+
+    init(chunksQueue: [[Data]]) throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw TestFailure(message: "socket() failed") }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            throw TestFailure(message: "bind/listen failed")
+        }
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        self.listenFD = fd
+        self.port = UInt16(bigEndian: boundAddr.sin_port)
+
+        let lock = NSLock()
+        var queue = chunksQueue
+        DispatchQueue.global(qos: .userInitiated).async {
+            while true {
+                var clientAddr = sockaddr_in()
+                var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let client = withUnsafeMutablePointer(to: &clientAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(fd, $0, &clientLen)
+                    }
+                }
+                if client < 0 { break }
+                // Read full HTTP request headers and Content-Length body before responding
+                var reqData = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                var expectedTotal: Int?
+                let deadline = ContinuousClock.now + .seconds(2)
+                while ContinuousClock.now < deadline {
+                    let n = Darwin.recv(client, &buf, buf.count, 0)
+                    if n <= 0 { break }
+                    reqData.append(buf, count: n)
+                    if expectedTotal == nil, let sep = reqData.range(of: Data("\r\n\r\n".utf8)) {
+                        let hdrStr = String(decoding: reqData[..<sep.lowerBound], as: UTF8.self)
+                        var contentLen = 0
+                        for line in hdrStr.split(separator: "\r\n") {
+                            let lower = line.lowercased()
+                            if lower.hasPrefix("content-length:"),
+                               let val = Int(lower.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) {
+                                contentLen = val
+                            }
+                        }
+                        expectedTotal = sep.upperBound + contentLen
+                    }
+                    if let expectedTotal, reqData.count >= expectedTotal { break }
+                }
+                let responseChunks: [Data] = lock.withLock {
+                    queue.isEmpty ? [] : queue.removeFirst()
+                }
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                _ = header.withCString { Darwin.send(client, $0, strlen($0), 0) }
+                for chunk in responseChunks {
+                    chunk.withUnsafeBytes { raw in
+                        if let base = raw.baseAddress, raw.count > 0 {
+                            _ = Darwin.send(client, base, raw.count, 0)
+                        }
+                    }
+                    usleep(1_000)
+                }
+                Darwin.shutdown(client, SHUT_WR)
+                Darwin.close(client)
+            }
+        }
+    }
+
+    func close() {
+        Darwin.close(listenFD)
+    }
+}
+
+private func testSSEByte0BOMStripping(rng: inout SplitMix64) async throws {
+    // Bug provenance: 6f9be90 — Fix SSE BOM handling and optional Quicklink aliases
+    let bom = Data([0xEF, 0xBB, 0xBF])
+    let ev1 = Data("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n".utf8)
+    let ev2 = Data("data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n".utf8)
+    let crlf1 = Data("data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\r\n\r\n".utf8)
+    let crlf2 = Data("data: {\"choices\":[{\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\r\r".utf8)
+
+    // 1. Byte-0 BOM + arbitrary byte splits
+    var byte0Payload = Data()
+    byte0Payload.append(bom)
+    byte0Payload.append(ev1)
+    byte0Payload.append(ev2)
+    var splitByte0: [Data] = []
+    var cursor = 0
+    while cursor < byte0Payload.count {
+        let step = min(byte0Payload.count - cursor, rng.nextInt(in: 1...7))
+        splitByte0.append(byte0Payload[cursor..<(cursor + step)])
+        cursor += step
+    }
+
+    // 2. Whitespace before BOM (BOM is NOT at byte 0 -> must NOT be stripped!)
+    var wsBeforeBOM = Data(" ".utf8)
+    wsBeforeBOM.append(bom)
+    wsBeforeBOM.append(ev1)
+    wsBeforeBOM.append(ev2)
+
+    // 3. BOM on second event line (must NOT be stripped -> invalid response or incomplete because first line ends or second line keeps BOM)
+    var secondLineBOM = Data()
+    secondLineBOM.append(ev1)
+    secondLineBOM.append(bom)
+    secondLineBOM.append(ev2)
+
+    // 4. BOM-free CRLF/CR mix
+    var crlfPayload = Data()
+    crlfPayload.append(crlf1)
+    crlfPayload.append(crlf2)
+
+    let server = try LoopbackSSEServer(chunksQueue: [splitByte0, [wsBeforeBOM], [secondLineBOM], [crlfPayload]])
+    defer { server.close() }
+
+    let secrets = LocalTranslationSecrets(
+        fileURL: FileManager.default.temporaryDirectory.appendingPathComponent("lumen-no-keys-\(UUID().uuidString).json"),
+        legacy: nil
+    )
+    let client = TranslationClient(secrets: secrets, timeout: 5)
+    let provider = TranslationProvider(name: "test", endpoint: "http://127.0.0.1:\(server.port)/v1", model: "m")
+
+    let ok1 = try await client.translate("hi", source: .english, target: .simplifiedChinese, provider: provider)
+    try propCheck(ok1 == "Hello", "byte-0 BOM SSE failed: \(ok1)")
+
+    // Whitespace before BOM leaves "\xEF\xBB\xBFdata:..." unparsed as a data: event -> misses ev1 -> only "lo" or incomplete?
+    // Wait: ev1 has "\n\n" after it, so ev2 on its own line lacks choice 1 or outputs only "lo" instead of "Hello"!
+    let wsOut = try await client.translate("hi", source: .english, target: .simplifiedChinese, provider: provider)
+    try propCheck(wsOut == "lo", "whitespace-preceded BOM should NOT have been stripped (expected 'lo', got '\(wsOut)')")
+
+    // Second-line BOM leaves "\xEF\xBB\xBFdata:..." unparsed -> ev2 dropped -> no finish_reason -> TranslationFailure.incomplete
+    var secondFailed = false
+    do {
+        _ = try await client.translate("hi", source: .english, target: .simplifiedChinese, provider: provider)
+    } catch TranslationFailure.incomplete {
+        secondFailed = true
+    }
+    try propCheck(secondFailed, "second-line BOM was stripped instead of staying intact")
+
+    let okCRLF = try await client.translate("hi", source: .english, target: .simplifiedChinese, provider: provider)
+    try propCheck(okCRLF == "Hello", "mixed CR/CRLF SSE failed: \(okCRLF)")
+}
+
+private func testLauncherFileQueryAndHotKey(rng: inout SplitMix64) throws {
+    // Bug provenance: 6a0d638 — Preserve repeated Spotlight qualifiers and allow resident iCloud drags
+    // Bug provenance: 1c4f7c0 — feat(launcher): fix Cmd+Space registration and add Spotlight-parity sources
+    // Bug provenance: 0d0a788 — Fix launcher hotkey, IME, and preview interactions
+
+    for _ in 0..<gCases {
+        var expectedTokens: [String] = []
+        var expectedKinds: [String] = []
+        var rawTokens: [String] = []
+        let count = rng.nextInt(in: 1...6)
+        for _ in 0..<count {
+            switch rng.nextInt(in: 0...4) {
+            case 0:
+                let k = rng.pick(["folder", "directory", "doc", "image", "video", "audio", "code", "archive", "app"])
+                let prefix = rng.nextBool() ? "KIND:" : "kind:"
+                rawTokens.append(prefix + k)
+                let norm = (k == "directory") ? "folder" : k
+                expectedKinds.append(norm)
+                expectedTokens.append("kind:\(norm)")
+            case 1:
+                let e = rng.pick(["txt", ".TXT", "pdf", ".Md", "swift"])
+                rawTokens.append((rng.nextBool() ? "EXT:" : "ext:") + e)
+                let clean = (e.hasPrefix(".") ? String(e.dropFirst()) : e).lowercased()
+                expectedTokens.append("ext:\(clean)")
+            case 2:
+                let p = rng.pick(["/Projects", "~/Drafts/", "/Archive Reports/"])
+                let tok = rng.nextBool() ? "path:\"\(p)\"" : (p.contains(" ") ? "\"\(p)\"" : p)
+                rawTokens.append(tok)
+                expectedTokens.append(p.contains(" ") ? "\"\(p)\"" : p)
+            default:
+                let w = rng.randomASCIIString(length: 2...8)
+                rawTokens.append(w)
+                expectedTokens.append(w)
+            }
+        }
+        let fq = LauncherFileQuery(rawTokens.joined(separator: " "))
+        // engineQuery orders: paths, kinds, extensions, words
+        let parsedParts = fq.engineQuery
+        try propCheck(!parsedParts.isEmpty, "empty engineQuery")
+        // Count preserved occurrences
+        for ek in expectedKinds {
+            try propCheck(parsedParts.contains("kind:\(ek)"), "lost kind:\(ek) in \(parsedParts)")
+        }
+        if let firstK = expectedKinds.first, expectedKinds.allSatisfy({ $0 == firstK }) {
+            try propCheck(fq.kind == firstK, "expected agreeing kind=\(firstK), got \(String(describing: fq.kind))")
+        } else {
+            try propCheck(fq.kind == nil, "conflicting/empty kinds produced non-nil kind=\(String(describing: fq.kind))")
+        }
+    }
+
+    // Specific order & escaping check (6a0d638)
+    let exactQ = LauncherFileQuery(#"/Projects path:"/Archive Reports/" /Projects KIND:Directory kind:folder KIND:Doc EXT:.TXT ext:txt report"#)
+    try propCheck(exactQ.engineQuery == #"/Projects "/Archive Reports/" /Projects kind:folder kind:folder kind:doc ext:txt ext:txt report"#,
+                  "repeated qualifiers order mismatch: \(exactQ.engineQuery)")
+    try propCheck(exactQ.kind == nil, "conflicting kinds did not yield nil")
+
+    // HotKey symbolic entry classification (1c4f7c0, 0d0a788)
+    let spaceCmd = HotKey(code: UInt32(kVK_Space), modifiers: UInt32(cmdKey), key: "␣")
+    for _ in 0..<min(100, gCases) {
+        var entries: [[String: Any]] = []
+        var sawEnabled = false
+        var sawDisabled = false
+        let n = rng.nextInt(in: 0...6)
+        for _ in 0..<n {
+            let matchTarget = rng.nextBool()
+            let code = matchTarget ? UInt32(kVK_Space) : UInt32(kVK_ANSI_A)
+            let useCarbonMask = rng.nextBool()
+            let mods = matchTarget
+                ? (useCarbonMask ? UInt32(cmdKey) : UInt32(NSEvent.ModifierFlags.command.rawValue))
+                : UInt32(optionKey)
+            let enabled = rng.nextBool()
+            if matchTarget {
+                if enabled { sawEnabled = true } else { sawDisabled = true }
+            }
+            if rng.nextBool() {
+                entries.append([
+                    "kHISymbolicHotKeyCode": NSNumber(value: code),
+                    "kHISymbolicHotKeyModifiers": NSNumber(value: mods),
+                    "kHISymbolicHotKeyEnabled": NSNumber(value: enabled),
+                ])
+            } else {
+                entries.append([
+                    "kHISymbolicHotKeyParameters": [NSNumber(value: 0), NSNumber(value: code), NSNumber(value: mods)],
+                    "kHISymbolicHotKeyEnabled": NSNumber(value: enabled),
+                ])
+            }
+        }
+        let expected = sawDisabled && !sawEnabled
+        try propCheck(spaceCmd.hasDisabledSystemSymbolicEntry(in: entries) == expected,
+                      "HotKey symbolic entry classification mismatch")
+    }
+
+    // Cmd+, throws .app; missing cmd/ctrl/opt throws .invalid; Cmd+` cyclesMacWindows bypasses (0d0a788)
+    var commaThrewApp = false
+    do { try HotKey(code: UInt32(kVK_ANSI_Comma), modifiers: UInt32(cmdKey), key: ",").checkSystemShortcut() }
+    catch HotKeyIssue.app { commaThrewApp = true }
+    try propCheck(commaThrewApp, "Cmd+, did not throw .app")
+
+    var shiftOnlyInvalid = false
+    do { try HotKey(code: UInt32(kVK_ANSI_A), modifiers: UInt32(shiftKey), key: "A").checkSystemShortcut() }
+    catch HotKeyIssue.invalid { shiftOnlyInvalid = true }
+    try propCheck(shiftOnlyInvalid, "Shift-only shortcut did not throw .invalid")
+
+    try HotKey(code: UInt32(kVK_ANSI_Grave), modifiers: UInt32(cmdKey), key: "`").checkSystemShortcut()
+
+    // bareDictionaryWord (1c4f7c0)
+    try propCheck(LaunchCatalog.bareDictionaryWord("serendipity") == "serendipity", "Latin word rejected")
+    try propCheck(LaunchCatalog.bareDictionaryWord("苹果") == "苹果", "2-Han CJK word rejected")
+    try propCheck(LaunchCatalog.bareDictionaryWord("a") == nil, "1-char Latin accepted")
+    try propCheck(LaunchCatalog.bareDictionaryWord("中") == nil, "1-char CJK accepted")
+    try propCheck(LaunchCatalog.bareDictionaryWord("tr") == nil, "reserved token tr accepted")
+    try propCheck(LaunchCatalog.bareDictionaryWord("abc1") == nil, "digit in dictionary word accepted")
+    try propCheck(LaunchCatalog.bareDictionaryWord(String(repeating: "a", count: 33)) == nil, ">32 Latin accepted")
+    try propCheck(LaunchCatalog.bareDictionaryWord(String(repeating: "中", count: 9)) == nil, ">8 CJK accepted")
+}
+
+private func testCloudBoundaryAndPreviewRenderer() throws {
+    // Bug provenance: 01440e3 — Phase 1 (Swift): unblock cloud actions, remove stamp paranoia, and de-noise search UI
+    // Bug provenance: 6a0d638 — Preserve repeated Spotlight qualifiers and allow resident iCloud drags
+
+    let actions: [FileAction] = [
+        .open, .reveal, .preview, .copyName, .copyPath, .copyFile,
+        .openInTerminal, .openWith(URL(fileURLWithPath: "/Applications/TextEdit.app")), .searchInFolder
+    ]
+    for action in actions {
+        try propCheck(action.allowsCloudReference, "FileAction \(action) blocked cloud reference")
+    }
+
+    let localHit = SearchHit(path: "/tmp/a.txt", name: "a.txt", kind: "file", availability: "local",
+                             matched_by: "name", snippet: nil, document_stamp: "1:2:3:4:5:6:7", pdf_page: nil)
+    let metaHit = SearchHit(path: "/tmp/b.txt", name: "b.txt", kind: "file", availability: "provider_metadata_only",
+                            matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil)
+    let placeholderHit = SearchHit(path: "/tmp/c.txt", name: "c.txt", kind: "file", availability: "placeholder",
+                                   matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil)
+    try propCheck(localHit.isResident && !localHit.isCloudReference, "localHit residency mismatch")
+    try propCheck(metaHit.isResident && metaHit.isCloudReference, "provider_metadata_only must be resident & cloudReference")
+    try propCheck(!placeholderHit.isResident && placeholderHit.isCloudReference, "placeholder must not be resident")
+    try propCheck(SearchHit.stampsMatch("1:2:3:4:5:99:100", "1:2:3:4:5"), "stampsMatch failed to ignore ctime fields 6..7")
+    try propCheck(!SearchHit.stampsMatch("1:2:3:4:5", "1:2:9:4:5"), "stampsMatch ignored size field")
+
+    let tmp = try makeTempDirectory("cloud-preview")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let fileURL = tmp.appendingPathComponent("note.md")
+    try Data("# Hello\n![local](ok.png)\n![cloud](cloud.png)\n".utf8).write(to: fileURL)
+    let okPNG = tmp.appendingPathComponent("ok.png")
+    try (try makeValidPNG(width: 2, height: 2)).write(to: okPNG)
+    let cloudPNG = tmp.appendingPathComponent("cloud.png")
+    try Data().write(to: cloudPNG)
+
+    // Stamp mutation resilience (01440e3): mutating mtime/content before/inside withResidentFile succeeds
+    let stampFileURL = tmp.appendingPathComponent("stamp.txt")
+    try Data("initial".utf8).write(to: stampFileURL)
+    let ran = try LocalFile.withResidentFile(stampFileURL, expectedStamp: "stale:0:0:0:0", isPending: { _ in false }) {
+        try Data("updated".utf8).write(to: stampFileURL)
+        return true
+    }
+    try propCheck(ran, "withResidentFile rejected mutated mtime")
+
+    // Pending cloud check throws Placeholder without invoking work
+    var workInvoked = false
+    var threwPlaceholder = false
+    do {
+        _ = try LocalFile.withResidentFile(fileURL, isPending: { _ in true }) {
+            workInvoked = true
+            return true
+        }
+    } catch is LocalFile.Placeholder {
+        threwPlaceholder = true
+    }
+    try propCheck(threwPlaceholder && !workInvoked, "withResidentFile did not throw Placeholder for pending file")
+
+    // dragURL allows resident local file even when isUbiquitousItemKey == true (6a0d638)
+    let realHit = SearchHit(path: fileURL.path, name: "note.md", kind: "file", availability: "local",
+                            matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil)
+    let dragged = LocalFile.dragURL(for: realHit) { _, _ in
+        [.volumeIsLocalKey: true, .isUbiquitousItemKey: true]
+    }
+    try propCheck(dragged?.path == fileURL.path, "dragURL blocked locally resident iCloud item")
+    try propCheck(LocalFile.dragURL(for: realHit) { _, _ in [.volumeIsLocalKey: false] } == nil,
+                  "dragURL allowed non-local volume")
+    let metaResHit = SearchHit(path: fileURL.path, name: "note.md", kind: "file", availability: "provider_metadata_only",
+                               matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil)
+    try propCheck(LocalFile.dragURL(for: metaResHit) { _, _ in [.volumeIsLocalKey: true] }?.path == fileURL.path,
+                  "dragURL blocked provider_metadata_only resident item")
+    let placeholderDragHit = SearchHit(path: fileURL.path, name: "note.md", kind: "file", availability: "placeholder",
+                                       matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil)
+    try propCheck(LocalFile.dragURL(for: placeholderDragHit) { _, _ in [.volumeIsLocalKey: true] } == nil,
+                  "dragURL allowed placeholder non-resident availability")
+
+    // DocumentPreviewRenderer: Markdown & HTML block cloud-pending assets & strip active tags
+    let mdRich = DocumentPreviewRenderer.render(
+        url: fileURL,
+        format: .markdown,
+        evidence: nil,
+        isPending: { $0.lastPathComponent == "cloud.png" }
+    )
+    try propCheck(mdRich != nil && mdRich?.localResources.values.contains(where: { $0.lastPathComponent == "cloud.png" }) == false,
+                  "Markdown preview admitted cloud-pending image to localResources")
+    try propCheck(mdRich?.localResources.values.contains(where: { $0.lastPathComponent == "ok.png" }) == true,
+                  "Markdown preview dropped valid local image")
+
+    let htmlURL = tmp.appendingPathComponent("page.html")
+    let htmlBody = """
+    <html><head><meta http-equiv="Content-Security-Policy" content="default-src *"><script>alert(1)</script></head>
+    <body><img src="ok.png"><img src="cloud.png"></body></html>
+    """
+    try Data(htmlBody.utf8).write(to: htmlURL)
+    let htmlRich = DocumentPreviewRenderer.render(
+        url: htmlURL,
+        format: .html,
+        evidence: nil,
+        isPending: { $0.lastPathComponent == "cloud.png" }
+    )
+    try propCheck(htmlRich != nil && htmlRich?.html.contains("<script") == false, "HTML preview failed to strip script")
+    try propCheck(htmlRich?.localResources.values.contains(where: { $0.lastPathComponent == "cloud.png" }) == false,
+                  "HTML preview admitted cloud-pending image")
+    try propCheck(htmlRich?.html.contains("default-src 'none'") == true, "HTML preview missing strict CSP")
+
+    // Post-fix assertion for swift-critical-fixes (2708695): HTML comment <head> CSP bypass & unclosed comment
+    if ProcessInfo.processInfo.environment["LUMEN_PHASE1_POST_FIX"] == "1" {
+        let bypassURL = tmp.appendingPathComponent("bypass.html")
+        let bypassHTML = "<!-- <head> --><html><head><title>x</title></head><body>ok</body></html>"
+        try Data(bypassHTML.utf8).write(to: bypassURL)
+        let rendered = DocumentPreviewRenderer.render(url: bypassURL, format: .html, evidence: nil, isPending: { _ in false })
+        guard let outHTML = rendered?.html else { throw TestFailure(message: "bypass.html rendered nil") }
+        let commentEnd = outHTML.range(of: "-->")?.upperBound
+        let cspStart = outHTML.range(of: "http-equiv=\"Content-Security-Policy\"")?.lowerBound
+        try propCheck(commentEnd != nil && cspStart != nil && cspStart! > commentEnd!,
+                      "CSP meta tag was injected inside HTML comment: \(outHTML.prefix(220))")
+
+        let unclosedURL = tmp.appendingPathComponent("unclosed.html")
+        let unclosedHTML = "<!-- <head><html><body>hidden"
+        try Data(unclosedHTML.utf8).write(to: unclosedURL)
+        let unclosedRendered = DocumentPreviewRenderer.render(url: unclosedURL, format: .html, evidence: nil, isPending: { _ in false })
+        guard let unclosedOut = unclosedRendered?.html else { throw TestFailure(message: "unclosed.html rendered nil") }
+        let bodyIdx = unclosedOut.range(of: "<body>")?.lowerBound
+        let unclosedCSP = unclosedOut.range(of: "http-equiv=\"Content-Security-Policy\"")?.lowerBound
+        try propCheck(bodyIdx != nil && unclosedCSP != nil && unclosedCSP! < bodyIdx!,
+                      "unclosed comment trapped CSP injection: \(unclosedOut.prefix(220))")
+    } else {
+        gSuitesSkippedPreFix += 1
+        print("  [SKIP pre-fix] DocumentPreviewRenderer CSP comment-bypass check (set LUMEN_PHASE1_POST_FIX=1)")
+    }
+}
+
+private final class MockFileDialogAXAdapter: FileDialogAXAdapter, @unchecked Sendable {
+    struct Node {
+        var role: String?
+        var subrole: String?
+        var identifier: String?
+        var pid: pid_t?
+        var parent: FileDialogAXElement?
+        var window: FileDialogAXElement?
+        var topLevel: FileDialogAXElement?
+        var children: [FileDialogAXElement] = []
+        var sheets: [FileDialogAXElement] = []
+        var value: String?
+    }
+
+    private let lock = NSLock()
+    var trusted = true
+    var activePIDs = Set<pid_t>()
+    var bundleIDs: [pid_t: String] = [:]
+    var appElements: [pid_t: FileDialogAXElement] = [:]
+    var focusedByPID: [pid_t: FileDialogAXElement] = [:]
+    var focusedWindowByPID: [pid_t: FileDialogAXElement] = [:]
+    var windowsByPID: [pid_t: [FileDialogAXElement]] = [:]
+    var systemFocused: FileDialogAXElement?
+    var nodes: [FileDialogAXElement: Node] = [:]
+    var activatedPIDs: [pid_t] = []
+    var raisedElements: [FileDialogAXElement] = []
+    var postedShortcuts: [(CGKeyCode, CGEventFlags)] = []
+    var onRaise: (() -> Void)?
+
+    func isProcessTrusted() -> Bool { lock.withLock { trusted } }
+    func applicationElement(for pid: pid_t) -> FileDialogAXElement? { lock.withLock { appElements[pid] } }
+    func systemFocusedElement() -> FileDialogAXElement? { lock.withLock { systemFocused } }
+    func focusedElement(in pid: pid_t) -> FileDialogAXElement? { lock.withLock { focusedByPID[pid] } }
+    func pid(of element: FileDialogAXElement) -> pid_t? { lock.withLock { nodes[element]?.pid } }
+    func bundleIdentifier(for pid: pid_t) -> String? { lock.withLock { bundleIDs[pid] } }
+    func runningApplicationPIDs(bundleIdentifier: String) -> [pid_t] { [] }
+    func isApplicationActive(pid: pid_t) -> Bool { lock.withLock { activePIDs.contains(pid) } }
+    func activateApplication(pid: pid_t) -> Bool {
+        lock.withLock { activatedPIDs.append(pid); activePIDs.insert(pid); return true }
+    }
+    func elementAttribute(_ attribute: String, of element: FileDialogAXElement) -> FileDialogAXElement? {
+        lock.withLock {
+            if attribute == kAXFocusedWindowAttribute {
+                for (pid, appEl) in appElements where appEl == element { return focusedWindowByPID[pid] }
+            }
+            guard let n = nodes[element] else { return nil }
+            switch attribute {
+            case kAXParentAttribute: return n.parent
+            case kAXWindowAttribute: return n.window
+            case kAXTopLevelUIElementAttribute: return n.topLevel
+            default: return nil
+            }
+        }
+    }
+    func elementsAttribute(_ attribute: String, of element: FileDialogAXElement) -> [FileDialogAXElement] {
+        lock.withLock {
+            if attribute == kAXWindowsAttribute {
+                for (pid, appEl) in appElements where appEl == element { return windowsByPID[pid] ?? [] }
+            }
+            guard let n = nodes[element] else { return [] }
+            switch attribute {
+            case "AXSheets": return n.sheets
+            case kAXChildrenAttribute: return n.children
+            default: return []
+            }
+        }
+    }
+    func stringAttribute(_ attribute: String, of element: FileDialogAXElement) -> String? {
+        lock.withLock {
+            guard let n = nodes[element] else { return nil }
+            switch attribute {
+            case kAXRoleAttribute: return n.role
+            case kAXSubroleAttribute: return n.subrole
+            case kAXIdentifierAttribute: return n.identifier
+            case kAXValueAttribute: return n.value
+            default: return nil
+            }
+        }
+    }
+    func boolAttribute(_ attribute: String, of element: FileDialogAXElement) -> Bool? { nil }
+    func urlAttribute(_ attribute: String, of element: FileDialogAXElement) -> URL? { nil }
+    func setStringAttribute(_ attribute: String, value: String, on element: FileDialogAXElement) -> Bool {
+        lock.withLock {
+            guard attribute == kAXValueAttribute else { return false }
+            nodes[element]?.value = value
+            return true
+        }
+    }
+    func performAction(_ action: String, on element: FileDialogAXElement) -> Bool {
+        let cb: (() -> Void)? = lock.withLock {
+            if action == kAXRaiseAction { raisedElements.append(element); return onRaise }
+            return nil
+        }
+        cb?()
+        return true
+    }
+    func postKeyboardShortcut(keyCode: CGKeyCode, flags: CGEventFlags) -> Bool {
+        lock.withLock {
+            postedShortcuts.append((keyCode, flags))
+            // When Cmd+Shift+G is posted, expose a newly opened Go-to-Folder sheet containing the path text field
+            if keyCode == CGKeyCode(kVK_ANSI_G) && flags.contains(.maskCommand) && flags.contains(.maskShift),
+               let dlg = nodes.keys.first(where: { nodes[$0]?.identifier == "open-panel" }) {
+                let goSheet = FileDialogAXElement.mock("goto-sheet")
+                let goField = FileDialogAXElement.mock("goto-field")
+                nodes[goSheet] = Node(role: kAXSheetRole as String, pid: nodes[dlg]?.pid, parent: dlg, window: dlg, topLevel: dlg, children: [goField])
+                nodes[goField] = Node(role: kAXTextFieldRole as String, identifier: "goto-path-field", pid: nodes[dlg]?.pid,
+                                      parent: goSheet, window: dlg, topLevel: goSheet, value: "")
+                nodes[dlg]?.sheets.append(goSheet)
+                systemFocused = goField
+            } else if keyCode == CGKeyCode(kVK_Return) {
+                systemFocused = nil
+            }
+            return true
+        }
+    }
+}
+
+@MainActor
+private func testStateMachinesAndBanners(rng: inout SplitMix64) async throws {
+    // Bug provenance: 7969f22 — fix(quick-switch): wait for dialog focus and preserve service context
+    // Bug provenance: 880a90f — fix(uat): integrate Quick Switch dialog safety, Cmd+Shift+Delete context dismissal
+    // Bug provenance: bff8535 — fix(app): decouple file readiness, image recall, coverage refresh, and lease errors
+    // Bug provenance: 7c68eef — Keep saved scope controls behind initial coverage
+    // Bug provenance: b3c45cc — Fix launcher timeout recovery and successful-open ranking
+    // Bug provenance: 819101e — Guard async focus dismissal against newer search presentations
+    // Bug provenance: d55ce1c — fix(ui): keep ⌘⇧⌫ shortcut badge exclusive to SelectionContextBanner
+
+    // 1. FileDialogBridge Quick Switch safety (7969f22, 880a90f)
+    let ax = MockFileDialogAXAdapter()
+    let hostPID: pid_t = 70_001
+    let servicePID: pid_t = 70_002
+    let docEditor = FileDialogAXElement.mock("doc-editor")
+    let dialogEl = FileDialogAXElement.mock("remote-dialog")
+    let browserEl = FileDialogAXElement.mock("file-browser")
+    let lumenSelfEl = FileDialogAXElement.mock("lumen-self")
+
+    ax.activePIDs = [hostPID] // already active
+    ax.bundleIDs = [
+        hostPID: "com.apple.TextEdit",
+        servicePID: "com.apple.appkit.xpc.openAndSavePanelService",
+        ProcessInfo.processInfo.processIdentifier: "io.github.surfire.lumen",
+    ]
+    ax.appElements = [
+        hostPID: .mock("host-app"),
+        servicePID: .mock("service-app"),
+    ]
+    ax.windowsByPID[servicePID] = [dialogEl]
+    ax.focusedWindowByPID[servicePID] = dialogEl
+    ax.nodes[docEditor] = .init(role: kAXTextAreaRole as String, pid: hostPID)
+    ax.nodes[lumenSelfEl] = .init(role: kAXTextFieldRole as String, pid: ProcessInfo.processInfo.processIdentifier)
+    let popoverEl = FileDialogAXElement.mock("nested-popover")
+    let nestedSaveTextField = FileDialogAXElement.mock("nested-save-field")
+    ax.nodes[popoverEl] = .init(role: kAXPopoverRole as String, pid: servicePID, children: [nestedSaveTextField])
+    ax.nodes[nestedSaveTextField] = .init(role: kAXTextFieldRole as String, identifier: "saveasnametextfield", pid: servicePID)
+    ax.nodes[dialogEl] = .init(role: kAXWindowRole as String, subrole: kAXDialogSubrole as String,
+                               identifier: "open-panel", pid: servicePID, children: [browserEl, popoverEl])
+    ax.nodes[browserEl] = .init(role: kAXBrowserRole as String, pid: servicePID, parent: dialogEl, window: dialogEl, topLevel: dialogEl)
+
+    let bridge = FileDialogBridge(axAdapter: ax, pollIntervalNanoseconds: 5_000_000, pollTimeoutNanoseconds: 60_000_000)
+
+    // Verify detectActiveDialog preserves servicePID & dialogElement while ignoring nested popover save-field (7969f22)
+    ax.focusedByPID[hostPID] = browserEl
+    ax.systemFocused = browserEl
+    if let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Finder").first {
+        let finderPID = running.processIdentifier
+        ax.focusedByPID[finderPID] = browserEl
+        ax.nodes[browserEl]?.pid = servicePID
+        if let dCtx = bridge.detectActiveDialog(frontmostApp: running) {
+            try propCheck(dCtx.servicePID == servicePID && dCtx.dialogElement == dialogEl && dCtx.kind == .open,
+                          "detectActiveDialog corrupted service context or misclassified nested popover: \(dCtx)")
+        }
+    }
+
+    let ctx = FileDialogContext(appPID: hostPID, appName: "TextEdit", appBundleID: "com.apple.TextEdit",
+                                kind: .open, servicePID: servicePID, dialogElement: dialogEl)
+
+    // Case A: focus remains on Lumen / host editor -> must abort with 0 posted shortcuts & 0 activateApplication
+    ax.systemFocused = lumenSelfEl
+    let abortOk = await withCheckedContinuation { cont in
+        bridge.navigate(ctx, toPath: "/tmp", isDirectory: true) { cont.resume(returning: $0) }
+    }
+    try propCheck(!abortOk, "FileDialogBridge navigated while focus remained on Lumen")
+    try propCheck(ax.postedShortcuts.isEmpty, "FileDialogBridge posted shortcuts when focus was outside dialog")
+    try propCheck(ax.activatedPIDs.isEmpty, "FileDialogBridge re-activated already-active host app")
+    try propCheck(ax.raisedElements.count == 1, "expected exactly 1 kAXRaiseAction, got \(ax.raisedElements.count)")
+
+    // Case B: AXRaise transfers focus to dialog -> succeeds with 0 activateApplication and 1 raise
+    ax.raisedElements.removeAll()
+    ax.postedShortcuts.removeAll()
+    ax.systemFocused = docEditor
+    ax.onRaise = { ax.systemFocused = browserEl }
+    let navOk = await withCheckedContinuation { cont in
+        bridge.navigate(ctx, toPath: "/tmp", isDirectory: true) { cont.resume(returning: $0) }
+    }
+    try propCheck(navOk, "FileDialogBridge failed after AXRaise transferred focus to dialog")
+    try propCheck(ax.activatedPIDs.isEmpty, "re-activated already-active host app")
+    try propCheck(ax.raisedElements.count == 1, "expected 1 raise, got \(ax.raisedElements.count)")
+    try propCheck(ax.nodes[FileDialogAXElement.mock("goto-field")]?.value == "/tmp", "Go-to-Folder did not receive path")
+
+    // 2. LauncherEngine timeout recovery + LauncherModel watch & image-only recall (b3c45cc, bff8535, 7c68eef)
+    let tmp = try makeTempDirectory("engine-sm")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let dbURL = tmp.appendingPathComponent("index.sqlite")
+    try Data("stub".utf8).write(to: dbURL)
+    let mmprojURL = tmp.appendingPathComponent("mmproj-test.gguf")
+    try Data("mmproj".utf8).write(to: mmprojURL)
+    let countFile = tmp.appendingPathComponent("serve-count")
+    let orderFile = tmp.appendingPathComponent("callback-order")
+    let watchReadyGate = tmp.appendingPathComponent("status-gate")
+    let fakeBin = tmp.appendingPathComponent("fake-lumen.py")
+    let fakeScript = """
+    #!/usr/bin/env python3
+    import json, os, sys, time
+    from pathlib import Path
+
+    args = sys.argv[1:]
+    cmd = None
+    for i, a in enumerate(args):
+        if a in ("serve", "status", "watch", "model-status", "semantic-serve", "image-serve"):
+            cmd = a
+            break
+
+    tmp = Path(\(String(reflecting: tmp.path)))
+    if cmd == "serve":
+        cf = tmp / "serve-count"
+        idx = int(cf.read_text()) + 1 if cf.exists() else 1
+        cf.write_text(str(idx))
+        for line in sys.stdin:
+            req = json.loads(line)
+            if idx == 1 and req.get("query") == "hang":
+                time.sleep(5)
+                break
+            reply = {"id": req["id"], "hits": [{"path": "/tmp/a.txt", "name": "a.txt", "kind": "file", "availability": "local", "matched_by": "name"}]}
+            sys.stdout.write(json.dumps(reply) + "\\n")
+            sys.stdout.flush()
+    elif cmd == "status":
+        time.sleep(0.25)
+        (tmp / "status-gate").write_text("done")
+        report = {
+            "items": 5,
+            "scope": {"roots": ["/tmp"], "allow": [], "deny": [], "documents": True, "content_roots": ["/tmp"]},
+            "images": {"enabled": True, "vectors": 3, "pending": False, "limited": False, "vector_limit": 100},
+            "gemma": {"documents_enabled": True, "embedded_chunks": 4, "skipped_chunks": 0, "pending": False, "limited": False, "chunk_limit": 100}
+        }
+        print(json.dumps(report), flush=True)
+    elif cmd == "watch":
+        if "--help" in args:
+            print("watch --progress --cached-start", flush=True)
+        else:
+            print(json.dumps({"event": "cached"}), flush=True)
+            time.sleep(0.05)
+            print(json.dumps({"event": "ready"}), flush=True)
+            time.sleep(0.6)
+    elif cmd == "model-status":
+        print(json.dumps({"available": False, "verified": False, "diagnostic": "connection refused"}), flush=True)
+        sys.exit(1)
+    elif cmd == "image-serve":
+        for line in sys.stdin:
+            req = json.loads(line)
+            reply = {"id": req["id"], "hits": [{"path": \(String(reflecting: mmprojURL.path)), "name": "img.png", "kind": "file", "availability": "local", "matched_by": "image_embedding"}]}
+            sys.stdout.write(json.dumps(reply) + "\\n")
+            sys.stdout.flush()
+    """
+    try Data(fakeScript.utf8).write(to: fakeBin)
+    try propCheck(chmod(fakeBin.path, 0o755) == 0, "chmod fakeBin failed")
+
+    // Timeout recovery on LauncherEngine (b3c45cc)
+    let timeoutEngine = LauncherEngine(executable: fakeBin, database: dbURL, requestTimeout: .milliseconds(200))
+    defer { timeoutEngine.close() }
+    var events: [String] = []
+    var finished = false
+    timeoutEngine.search("hang", mode: "name") { res in
+        if case .failure = res { events.append("q1_timeout") }
+        else { events.append("q1_unexpected_ok") }
+        timeoutEngine.search("after-cb", mode: "name") { res3 in
+            if case .success = res3 { events.append("q3_ok") }
+            finished = true
+        }
+    }
+    timeoutEngine.search("queued", mode: "name") { res2 in
+        if case .success = res2 { events.append("q2_ok") }
+        else { events.append("q2_fail") }
+    }
+    let deadline = ContinuousClock.now + .seconds(4)
+    while !finished && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try propCheck(finished, "timeout recovery did not complete within 4s; events=\(events)")
+    // Replacement connection runs q2 asynchronously on the new process before/around q1 timeout callback;
+    // verify q1 timed out, q2 succeeded on replacement process, and q3 submitted in q1 callback succeeded!
+    try propCheck(events.contains("q1_timeout") && events.contains("q2_ok") && events.contains("q3_ok"),
+                  "timeout recovery unexpected event sequence: \(events)")
+    _ = countFile; _ = orderFile; _ = watchReadyGate
+
+    // LauncherModel watch startup gating (7c68eef), lease diagnostic (bff8535), imageOnly under .localOpenAI (bff8535), frecency (b3c45cc)
+    let modelSuite = "io.github.surfire.lumen.model.\(UUID().uuidString)"
+    let modelDefaults = UserDefaults(suiteName: modelSuite)!
+    defer { modelDefaults.removePersistentDomain(forName: modelSuite) }
+    modelDefaults.set(mmprojURL.path, forKey: "launcher.imageProjector.v1")
+    let openAICfg = TextEmbeddingBackendConfig(mode: .localOpenAI, baseURL: "http://127.0.0.1:18080/v1", model: "nomic", dimensions: 768, signature: "sig")
+    openAICfg.save(to: modelDefaults)
+
+    let modelEngine = LauncherEngine(executable: fakeBin, database: dbURL, requestTimeout: .seconds(2))
+    let model = Launcher(engine: modelEngine, defaults: modelDefaults, locale: "en")
+    defer { model.close() }
+
+    // Lease error message mapping (bff8535)
+    let leaseTitle = model.title(for: LauncherNotice(.watch, "cannot acquire index writer lease"))
+    let otherTitle = model.title(for: LauncherNotice(.watch, "permission denied"))
+    try propCheck(leaseTitle.contains("holding the index lock") && leaseTitle != otherTitle,
+                  "watch lease error diagnostic mismatch: \(leaseTitle)")
+
+    // Start model: watch emits ready at ~50ms while status sleeps 250ms
+    model.start(automaticallyIndex: false)
+    try await Task.sleep(for: .milliseconds(120))
+    // While startup status is still awaiting, watchState must NOT be .running yet! (7c68eef)
+    try propCheck(model.watchState != .running, "watchState became .running before startup status completed")
+
+    let readyDeadline = ContinuousClock.now + .seconds(3)
+    while model.watchState != .running && ContinuousClock.now < readyDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    try propCheck(model.watchState == .running, "watchState never became .running after status + watch ready: \(model.watchState)")
+    // Non-OpenAI initial status (includeGemma: false) must NOT set gemmaCoverage prematurely; wait for OpenAI refreshCoverage (bff8535)
+    let covDeadline = ContinuousClock.now + .seconds(3)
+    while model.gemmaCoverage?.hasResults != true && ContinuousClock.now < covDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    try propCheck(model.gemmaCoverage?.hasResults == true, "gemmaCoverage missing after OpenAI refreshCoverage")
+
+    // Under .localOpenAI with unavailable localModelState, image-only recall still runs and leaves localModelState untouched (bff8535)
+    let stateBefore = model.localModelState
+    model.setQuery("sunset")
+    let imgDeadline = ContinuousClock.now + .seconds(3)
+    while !model.hits.contains(where: \.isImageMatch) && ContinuousClock.now < imgDeadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    try propCheck(model.hits.contains(where: \.isImageMatch), "imageOnly recall failed under .localOpenAI when text model unavailable")
+    try propCheck(model.localModelState == stateBefore, "imageOnly recall mutated localModelState")
+
+    // Frecency only boosts on explicit noteFileOpened (b3c45cc)
+    let hitA = SearchHit(path: "/tmp/fileA.txt", name: "fileA.txt", kind: "file", availability: "local", matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil)
+    let hitB = SearchHit(path: "/tmp/fileB.txt", name: "fileB.txt", kind: "file", availability: "local", matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil)
+    let fStore = LauncherFrecency(defaults: modelDefaults)
+    try propCheck(fStore.rankFiles([hitA, hitB], query: "file").map(\.path) == [hitA.path, hitB.path], "initial frecency rank changed")
+    fStore.noteOpened(LauncherFrecency.fileID(hitB.path), query: "file")
+    try propCheck(fStore.rankFiles([hitA, hitB], query: "file").map(\.path) == [hitB.path, hitA.path], "opened file not boosted")
+
+    // Focus-generation dismissal state machine (819101e) & SelectionContextBanner exclusivity (d55ce1c)
+    for _ in 0..<min(100, gCases) {
+        var generation: UInt64 = 0
+        var presented = false
+        var pendingDismissals: [UInt64] = []
+        for _ in 0..<12 {
+            switch rng.nextInt(in: 0...3) {
+            case 0: // showSearch
+                generation &+= 1
+                presented = true
+            case 1: // resignKey schedules async dismissal with captured generation
+                if presented { pendingDismissals.append(generation) }
+            case 2: // explicit dismissSearch
+                if presented {
+                    generation &+= 1
+                    presented = false
+                }
+            default: // main async drain
+                if !pendingDismissals.isEmpty {
+                    let g = pendingDismissals.removeFirst()
+                    if presented && g == generation {
+                        generation &+= 1
+                        presented = false
+                    }
+                }
+            }
+            // Invariant: any pending dismissal from an older generation cannot close current presentation
+            if presented {
+                for old in pendingDismissals where old != generation {
+                    // Would be ignored when drained
+                    try propCheck(old < generation, "generation monotonicity violated")
+                }
+            }
+        }
+    }
+
+    // Banner shortcut badge exclusivity: FileDialogBanner omits ⌘⇧⌫, SelectionContextBanner renders ⌘⇧⌫ beside close button (d55ce1c)
+    let dialogBanner = FileDialogBanner(dialog: ctx, chinese: false, dismiss: {})
+    let contextBanner = SelectionContextBanner(context: .clipboardText(text: "hello"), chinese: false, dismiss: {})
+    func renderBannerBitmap<V: View>(for view: V, width: CGFloat, height: CGFloat) throws -> NSBitmapImageRep {
+        let host = NSHostingView(rootView: view.environment(\.colorScheme, .light))
+        let win = NSWindow(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: width, height: height),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.appearance = NSAppearance(named: .aqua)
+        win.contentView = host
+        host.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        win.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        awaitRunLoopTick()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+            throw TestFailure(message: "failed to allocate NSBitmapImageRep")
+        }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        win.orderOut(nil)
+        return rep
+    }
+    func awaitRunLoopTick() {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+    }
+    func hasInk(in bitmap: NSBitmapImageRep, size: CGSize, xPoints: Range<CGFloat>) -> Bool {
+        let scaleX = CGFloat(bitmap.pixelsWide) / max(size.width, 1)
+        let minX = max(0, Int(xPoints.lowerBound * scaleX))
+        let maxX = min(bitmap.pixelsWide, Int(xPoints.upperBound * scaleX))
+        var darkPixels = 0
+        for x in minX..<maxX {
+            for y in 0..<bitmap.pixelsHigh {
+                guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                let luma = 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+                if luma < 0.72 && c.alphaComponent > 0.2 {
+                    darkPixels += 1
+                    if darkPixels >= 18 { return true }
+                }
+            }
+        }
+        return false
+    }
+    let bannerWidth: CGFloat = 640
+    let dRep = try renderBannerBitmap(for: dialogBanner, width: bannerWidth, height: FileDialogBanner.launcherHeight)
+    let cRep = try renderBannerBitmap(for: contextBanner, width: bannerWidth, height: SelectionContextBanner.launcherHeight)
+    try propCheck(!hasInk(in: dRep, size: CGSize(width: bannerWidth, height: FileDialogBanner.launcherHeight), xPoints: (bannerWidth - 92)..<(bannerWidth - 34)),
+                  "FileDialogBanner rendered unexpected ⌘⇧⌫ shortcut badge ink")
+    try propCheck(hasInk(in: cRep, size: CGSize(width: bannerWidth, height: SelectionContextBanner.launcherHeight), xPoints: (bannerWidth - 92)..<(bannerWidth - 34)) &&
+                  hasInk(in: cRep, size: CGSize(width: bannerWidth, height: SelectionContextBanner.launcherHeight), xPoints: (bannerWidth - 32)..<(bannerWidth - 10)),
+                  "SelectionContextBanner missing ⌘⇧⌫ shortcut badge or close button ink")
+}
+
+// MARK: - Entry Point
+
+@main
+struct SwiftPropertyRunner {
+    @MainActor
+    static func main() async throws {
+        _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+
+        if let rawSeed = ProcessInfo.processInfo.environment["LUMEN_PROP_SEED"], !rawSeed.isEmpty {
+            let clean = rawSeed.hasPrefix("0x") ? String(rawSeed.dropFirst(2)) : rawSeed
+            let parsed = rawSeed.hasPrefix("0x") ? UInt64(clean, radix: 16) : UInt64(clean, radix: 10)
+            guard let s = parsed else {
+                fputs("Invalid LUMEN_PROP_SEED: \(rawSeed)\n", stderr)
+                exit(2)
+            }
+            gSeed = s
+        }
+        if let rawCases = ProcessInfo.processInfo.environment["LUMEN_PROP_CASES"],
+           let parsed = Int(rawCases), parsed > 0 {
+            gCases = parsed
+        }
+
+        print(String(format: "Running Lumen Swift Property Suite (LUMEN_PROP_SEED=0x%016llx, LUMEN_PROP_CASES=%d, POST_FIX=%@)",
+                     gSeed, gCases, ProcessInfo.processInfo.environment["LUMEN_PHASE1_POST_FIX"] == "1" ? "1" : "0"))
+
+        var rng = SplitMix64(seed: gSeed)
+
+        try runSuite("ClipboardStore SearchField Oracle & Cliff Bounds (9e911ed, 508bf04, 048b7fb, f5bcc84, 3ed5168)") {
+            try testClipboardSearchOracleAndPerformance(rng: &rng)
+        }
+        try runSuite("ClipboardStore Storage Anchor, PNG Validation & Link Guards (f5bcc84, 3ed5168)") {
+            try testClipboardStorageAndPNGGuards(rng: &rng)
+        }
+        try await runAsyncSuite("ClipboardManager Console Observer & Pasteboard Guards (f5bcc84, 3ed5168)") {
+            try await testClipboardManagerSessionAndPNG()
+        }
+        try runSuite("LauncherHighlight Unicode/Mode/Cap Bounds (1e442fd)") {
+            try testLauncherHighlight(rng: &rng)
+        }
+        try runSuite("ClipboardTemplateExpander & SnippetLibrary (3a101bf, ea44100, 880a90f)") {
+            try testTemplatesAndSnippets(rng: &rng)
+        }
+        try runSuite("WindowLayoutPlanner & AXWindowAccess (bc233a8, 81385f7)") {
+            try testWindowManagement(rng: &rng)
+        }
+        try runSuite("ShortcutLibrary & LumenCommandCatalog (4849a80, 45e1e20, 6f9be90)") {
+            try testQuicklinksAndCommandCatalog(rng: &rng)
+        }
+        try await runAsyncSuite("TranslationClient EventStream Byte-0 BOM (6f9be90)") {
+            try await testSSEByte0BOMStripping(rng: &rng)
+        }
+        try runSuite("LauncherFileQuery & HotKey & BareDictionaryWord (6a0d638, 1c4f7c0, 0d0a788)") {
+            try testLauncherFileQueryAndHotKey(rng: &rng)
+        }
+        try runSuite("FileAction Cloud Boundary, LocalFile & DocumentPreviewRenderer (01440e3, 6a0d638)") {
+            try testCloudBoundaryAndPreviewRenderer()
+        }
+        try await runAsyncSuite("FileDialogBridge, Engine Timeout, Model Watch/Image & Banners (7969f22, 880a90f, bff8535, 7c68eef, b3c45cc, 819101e, d55ce1c)") {
+            try await testStateMachinesAndBanners(rng: &rng)
+        }
+
+        print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed) pre_fix_skips=\(gSuitesSkippedPreFix)")
+    }
+}

@@ -330,7 +330,8 @@ impl NameIndex {
         cancel: &AtomicBool,
         budget: usize,
     ) -> Result<Option<(i64, Self)>> {
-        let home = std::env::var_os("HOME").and_then(|home| crate::absolute(Path::new(&home)).ok());
+        let home =
+            crate::platform::home_env().and_then(|home| crate::absolute(Path::new(&home)).ok());
         let conn = open_read(db)?;
         let tx = conn.unchecked_transaction()?;
         let scope = crate::saved_index_scope(&tx)?;
@@ -691,12 +692,12 @@ impl NameIndex {
                         let parent = self.parent_folded_str(p);
                         if t.paths
                             .iter()
-                            .all(|prefix| prefix.strip_prefix(parent).is_none())
+                            .all(|prefix| strip_path_prefix(prefix, parent).is_none())
                         {
                             // Neither prefix starts with parent -> check parent-only condition once.
                             if t.paths.iter().all(|prefix| {
-                                parent.strip_prefix(prefix.as_str()).is_some_and(|tail| {
-                                    prefix.ends_with('/') || tail.starts_with('/')
+                                strip_path_prefix(parent, prefix.as_str()).is_some_and(|tail| {
+                                    ends_with_path_sep(prefix) || starts_with_path_sep(tail)
                                 })
                             }) {
                                 2
@@ -713,7 +714,9 @@ impl NameIndex {
         let primary_idx = words
             .iter()
             .enumerate()
-            .filter(|(_, w)| !w.text.is_empty() && !w.text.contains('/') && w.fts_text.is_none())
+            .filter(|(_, w)| {
+                !w.text.is_empty() && !w.text.contains(['/', '\\']) && w.fts_text.is_none()
+            })
             .max_by_key(|(_, w)| (w.text.len(), usize::from(w.legacy.is_none())))
             .map(|(i, _)| i);
 
@@ -853,22 +856,98 @@ fn run_chunks<'a>(
     });
 }
 
+#[cfg(any(windows, test))]
+#[inline]
+fn path_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(&x, &y)| x == y || (matches!(x, b'/' | b'\\') && matches!(y, b'/' | b'\\')))
+}
+
+#[inline]
+fn strip_path_prefix<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
+    #[cfg(windows)]
+    {
+        if haystack.len() >= prefix.len()
+            && haystack.is_char_boundary(prefix.len())
+            && path_bytes_eq(&haystack.as_bytes()[..prefix.len()], prefix.as_bytes())
+        {
+            Some(&haystack[prefix.len()..])
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        haystack.strip_prefix(prefix)
+    }
+}
+
+#[inline]
+fn ends_with_path_sep(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        text.ends_with(['/', '\\'])
+    }
+    #[cfg(not(windows))]
+    {
+        text.ends_with('/')
+    }
+}
+
+#[inline]
+fn starts_with_path_sep(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        text.starts_with(['/', '\\'])
+    }
+    #[cfg(not(windows))]
+    {
+        text.starts_with('/')
+    }
+}
+
 fn matches_prefix(parent: &str, name: &str, prefix: &str) -> bool {
-    if let Some(rest) = prefix.strip_prefix(parent) {
-        name.strip_prefix(rest)
-            .is_some_and(|tail| tail.is_empty() || prefix.ends_with('/') || tail.starts_with('/'))
+    if let Some(rest) = strip_path_prefix(prefix, parent) {
+        name.strip_prefix(rest).is_some_and(|tail| {
+            tail.is_empty() || ends_with_path_sep(prefix) || starts_with_path_sep(tail)
+        })
     } else {
-        parent
-            .strip_prefix(prefix)
-            .is_some_and(|tail| prefix.ends_with('/') || tail.starts_with('/'))
+        strip_path_prefix(parent, prefix)
+            .is_some_and(|tail| ends_with_path_sep(prefix) || starts_with_path_sep(tail))
     }
 }
 
 fn contains_path(parent: &str, name: &str, word: &str) -> bool {
-    parent.contains(word)
-        || word
-            .match_indices('/')
+    if parent.contains(word) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if word.contains(['/', '\\']) {
+            let wbytes = word.as_bytes();
+            let pbytes = parent.as_bytes();
+            if pbytes.len() >= wbytes.len()
+                && pbytes
+                    .windows(wbytes.len())
+                    .any(|w| path_bytes_eq(w, wbytes))
+            {
+                return true;
+            }
+            return word.match_indices(['/', '\\']).any(|(i, _)| {
+                pbytes.len() >= i + 1
+                    && path_bytes_eq(&pbytes[pbytes.len() - (i + 1)..], &wbytes[..=i])
+                    && name.starts_with(&word[i + 1..])
+            });
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        word.match_indices('/')
             .any(|(i, _)| parent.ends_with(&word[..=i]) && name.starts_with(&word[i + 1..]))
+    }
 }
 
 #[cfg(test)]
@@ -975,41 +1054,36 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("index.sqlite");
         let (writer, _) = crate::open_write(&db, false).unwrap();
-        let home = crate::absolute(Path::new(&std::env::var_os("HOME").unwrap())).unwrap();
+        let home = crate::absolute(Path::new(&crate::platform::home_env().unwrap())).unwrap();
+        let desktop = |rel: &str| {
+            let mut p = home.join("Desktop");
+            for seg in rel.split('/') {
+                p.push(seg);
+            }
+            p
+        };
         let rows = [
-            (home.join("Desktop/s"), "file", "", "", 10),
-            (home.join("Desktop/sample.txt"), "file", "", "", 50),
-            (home.join("Desktop/notes.txt"), "file", "", "", 40),
-            (home.join("Desktop/ab"), "directory", "", "", 20),
-            (home.join("Desktop/ab-draft.pdf"), "file", "", "", 80),
-            (home.join("Desktop/cab.md"), "file", "", "", 70),
-            (home.join("Desktop/ab/deep.txt"), "file", "", "", 90),
+            (desktop("s"), "file", "", "", 10),
+            (desktop("sample.txt"), "file", "", "", 50),
+            (desktop("notes.txt"), "file", "", "", 40),
+            (desktop("ab"), "directory", "", "", 20),
+            (desktop("ab-draft.pdf"), "file", "", "", 80),
+            (desktop("cab.md"), "file", "", "", 70),
+            (desktop("ab/deep.txt"), "file", "", "", 90),
+            (desktop("微信.app"), "directory", "weixin", "wx", 100),
             (
-                home.join("Desktop/微信.app"),
-                "directory",
-                "weixin",
-                "wx",
-                100,
-            ),
-            (
-                home.join("Desktop/测试微信记录.md"),
+                desktop("测试微信记录.md"),
                 "file",
                 "ceshiweixinjilu",
                 "cswxjl",
                 60,
             ),
-            (home.join("Desktop/微光.png"), "file", "weiguang", "wg", 55),
-            (home.join("Desktop/微信/chat.txt"), "file", "", "", 30),
-            (home.join("Desktop/élan.txt"), "file", "", "", 25),
-            (home.join("Desktop/café.md"), "file", "", "", 35),
-            (home.join("Desktop/α-notes.txt"), "file", "", "", 45),
-            (
-                home.join("Desktop/厦门指南.pdf"),
-                "file",
-                "shamen",
-                "sm",
-                65,
-            ),
+            (desktop("微光.png"), "file", "weiguang", "wg", 55),
+            (desktop("微信/chat.txt"), "file", "", "", 30),
+            (desktop("élan.txt"), "file", "", "", 25),
+            (desktop("café.md"), "file", "", "", 35),
+            (desktop("α-notes.txt"), "file", "", "", 45),
+            (desktop("厦门指南.pdf"), "file", "shamen", "sm", 65),
             (PathBuf::from("/alpha/zx/leaf.txt"), "file", "", "", 95),
             (PathBuf::from("/a/anchor.txt"), "file", "", "", 15),
         ];
@@ -1066,6 +1140,14 @@ mod tests {
             let terms = Terms::parse(&normalized);
             for limit in [1, 2, 5, 20] {
                 let actual = summarize(index.search(&normalized, terms.as_ref(), limit));
+                if query == "~/desktop/ s" {
+                    assert!(
+                        actual
+                            .iter()
+                            .any(|(path, ..)| path == desktop("s").to_str().unwrap()),
+                        "expected ~/desktop/ s to match Desktop/s, got {actual:?}"
+                    );
+                }
                 let expected =
                     summarize(search_full_scan(&index, &normalized, terms.as_ref(), limit));
                 assert_eq!(
@@ -1074,6 +1156,14 @@ mod tests {
                 );
             }
         }
+        assert!(path_bytes_eq(
+            br"c:\users\alice/desktop\",
+            b"c:\\users\\alice\\desktop\\"
+        ));
+        assert!(!path_bytes_eq(
+            br"c:\users\alice\desktop",
+            br"c:\users\alice\desk"
+        ));
         // Verify NEON/scalar byte scanner across alignment and multi-byte boundaries, plus multi-threaded SoA parity.
         assert_eq!(find_bytes(b"hello", b""), Some(0));
         assert_eq!(find_bytes(b"", b"a"), None);
@@ -1140,7 +1230,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("index.sqlite");
         let (writer, _) = crate::open_write(&db, false).unwrap();
-        let home = crate::absolute(Path::new(&std::env::var_os("HOME").unwrap())).unwrap();
+        let home = crate::absolute(Path::new(&crate::platform::home_env().unwrap())).unwrap();
+        let under_home = |rel: &str| {
+            let mut p = home.clone();
+            for seg in rel.split('/') {
+                p.push(seg);
+            }
+            p
+        };
         let rows = [
             (
                 PathBuf::from("/Applications/Blender.app"),
@@ -1150,21 +1247,21 @@ mod tests {
                 500,
             ),
             (
-                home.join("LocalAI/data/update-manager/staging/hermes/blender"),
+                under_home("LocalAI/data/update-manager/staging/hermes/blender"),
                 "directory",
                 "",
                 "",
                 900,
             ),
             (
-                home.join("LocalAI/library/obsidian-vault/项目笔记"),
+                under_home("LocalAI/library/obsidian-vault/项目笔记"),
                 "directory",
                 "xiangmubiji",
                 "xmbj",
                 600,
             ),
             (
-                home.join("LocalAI/backups/retention/daily/20261126/项目笔记"),
+                under_home("LocalAI/backups/retention/daily/20261126/项目笔记"),
                 "directory",
                 "xiangmubiji",
                 "xmbj",
@@ -1198,7 +1295,10 @@ mod tests {
         assert_eq!(app_hits[0].path, "/Applications/Blender.app");
         let note_hits = index.search("项目笔记", None, 5);
         assert!(
-            note_hits[0].path.ends_with("obsidian-vault/项目笔记"),
+            note_hits[0]
+                .path
+                .replace('\\', "/")
+                .ends_with("obsidian-vault/项目笔记"),
             "expected live vault entry first, got {:?}",
             note_hits.iter().map(|h| &h.path).collect::<Vec<_>>()
         );
@@ -1206,7 +1306,7 @@ mod tests {
         let scope = crate::Scope {
             roots: vec![home.clone()],
             documents: true,
-            content_roots: Some(vec![home.join(".orca/bots")]),
+            content_roots: Some(vec![under_home(".orca/bots")]),
             ..crate::Scope::default()
         };
         let (writer, _) = crate::open_write(&db, false).unwrap();
@@ -1217,13 +1317,15 @@ mod tests {
             )
             .unwrap();
         for (path, mtime) in [
-            (home.join(".orca/bots/deliverables/report.md"), 600_i64),
-            (home.join("backups/report.md"), 950_i64),
+            (under_home(".orca/bots/deliverables/report.md"), 600_i64),
+            (under_home("backups/report.md"), 950_i64),
             (
-                home.join("Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/msg/file/wechat-report.md"),
+                under_home(
+                    "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/msg/file/wechat-report.md",
+                ),
                 500_i64,
             ),
-            (home.join("backups/wechat-report.md"), 950_i64),
+            (under_home("backups/wechat-report.md"), 950_i64),
         ] {
             let path_str = path.to_str().unwrap();
             let display = path.file_name().unwrap().to_str().unwrap();
@@ -1248,6 +1350,7 @@ mod tests {
         assert!(
             report_hits[0]
                 .path
+                .replace('\\', "/")
                 .ends_with(".orca/bots/deliverables/report.md"),
             "expected opted-in hidden folder item not to be demoted as noise, got {:?}",
             report_hits.iter().map(|h| &h.path).collect::<Vec<_>>()
@@ -1256,6 +1359,7 @@ mod tests {
         assert!(
             wechat_hits[0]
                 .path
+                .replace('\\', "/")
                 .ends_with("xwechat_files/wxid_123/msg/file/wechat-report.md"),
             "expected curated WeChat file not to be demoted as noise, got {:?}",
             wechat_hits.iter().map(|h| &h.path).collect::<Vec<_>>()

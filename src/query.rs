@@ -108,12 +108,21 @@ impl Terms {
             sql.push_str(
                 " AND NOT EXISTS (SELECT 1 FROM json_each(?5) p WHERE
                 instr(i.searchable_path,p.value)<>1 OR
-                (substr(p.value,-1)<>'/' AND i.searchable_path<>p.value
-                 AND substr(i.searchable_path,length(p.value)+1,1)<>'/'))",
+                (substr(p.value,-1) NOT IN ('/','\\') AND i.searchable_path<>p.value
+                 AND substr(i.searchable_path,length(p.value)+1,1) NOT IN ('/','\\')))",
             );
         }
         sql
     }
+}
+
+#[cfg(windows)]
+fn is_windows_drive_prefix(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
 }
 
 fn path_prefix(word: &str) -> Option<String> {
@@ -129,14 +138,27 @@ fn path_prefix(word: &str) -> Option<String> {
         }
         Some(word.to_owned())
     } else {
+        #[cfg(windows)]
+        if is_windows_drive_prefix(word) {
+            return Some(word.replace('/', "\\"));
+        }
+        #[cfg(windows)]
+        let relative = word
+            .strip_prefix("~/")
+            .or_else(|| word.strip_prefix("~\\"))?;
+        #[cfg(not(windows))]
         let relative = word.strip_prefix("~/")?;
-        let home = std::env::var_os("HOME")?;
+        let home = crate::platform::home_env()?;
         let home = crate::absolute(std::path::Path::new(&home)).ok()?;
-        Some(format!(
-            "{}/{}",
-            norm(home.to_str()?.trim_end_matches('/')),
-            relative
-        ))
+        let home_norm = norm(home.to_str()?.trim_end_matches(['/', '\\']));
+        #[cfg(windows)]
+        {
+            Some(format!("{home_norm}\\{}", relative.replace('/', "\\")))
+        }
+        #[cfg(not(windows))]
+        {
+            Some(format!("{home_norm}/{relative}"))
+        }
     }
 }
 
@@ -519,4 +541,18 @@ fn find_text(conn: &Connection, terms: &Terms, words: &str, limit: usize) -> Res
         },
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terms_filters_support_slash_and_backslash_path_boundaries() {
+        let terms = Terms::parse("~/desktop/ draft").unwrap();
+        let sql = terms.filters();
+        assert!(sql.contains("NOT IN ('/','\\')"));
+        assert_eq!(terms.words, vec!["draft"]);
+        assert_eq!(terms.paths.len(), 1);
+    }
 }

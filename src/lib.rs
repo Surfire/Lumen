@@ -82,14 +82,20 @@ pub fn standard_database() -> PathBuf {
             .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        home.join("AppData/Local/Lumen/index.sqlite")
+        home.join("AppData")
+            .join("Local")
+            .join("Lumen")
+            .join("index.sqlite")
     }
     #[cfg(not(windows))]
     {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        home.join("Library/Application Support/Lumen/index.sqlite")
+        home.join("Library")
+            .join("Application Support")
+            .join("Lumen")
+            .join("index.sqlite")
     }
 }
 
@@ -1695,6 +1701,7 @@ mod scope_tests {
         let hits = session.search("方案", Mode::Text, 24).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].name, "方案文档.txt");
+        drop(session);
 
         let large_prefix: String = (0..60)
             .map(|i| format!("前置章节内容段落第{i}行。\n"))

@@ -191,7 +191,7 @@ fn prefix_end(query: &str) -> Option<String> {
 }
 
 fn ranked_prefix(conn: &Connection, query: &str, limit: usize) -> Result<Option<Vec<Hit>>> {
-    if query.contains(['\0', '/']) || !literal_prefix_safe(query) {
+    if query.contains(['\0', '/', '\\']) || !literal_prefix_safe(query) {
         return Ok(None);
     }
     let Some(upper) = prefix_end(query) else {
@@ -1000,36 +1000,45 @@ mod tests {
         let catalog = Catalog::new("soa-filters")?;
         let db = catalog.db();
         let (writer, _) = crate::open_write(&db, false)?;
-        let home = crate::absolute(Path::new(&std::env::var_os("HOME").expect("HOME")))?;
+        let home = crate::absolute(Path::new(
+            &crate::platform::home_env().expect("HOME or USERPROFILE"),
+        ))?;
         let entries = [
-            (home.join("Desktop/draft brief.pdf"), "file", "", 60),
-            (home.join("Desktop/draft brief.png"), "file", "", 60),
-            (home.join("Desktop/draft brief-old.pdf"), "file", "", 50),
+            (home.join("Desktop").join("draft brief.pdf"), "file", "", 60),
+            (home.join("Desktop").join("draft brief.png"), "file", "", 60),
             (
-                home.join("Desktop/node_modules/draft brief.pdf"),
+                home.join("Desktop").join("draft brief-old.pdf"),
+                "file",
+                "",
+                50,
+            ),
+            (
+                home.join("Desktop")
+                    .join("node_modules")
+                    .join("draft brief.pdf"),
                 "file",
                 "",
                 90,
             ),
             (PathBuf::from("/elsewhere/draft brief.pdf"), "file", "", 100),
-            (home.join("Desktop/draft"), "directory", "", 40),
-            (home.join("Desktop/draft.app"), "directory", "", 40),
+            (home.join("Desktop").join("draft"), "directory", "", 40),
+            (home.join("Desktop").join("draft.app"), "directory", "", 40),
             (
-                home.join("Desktop/成都会报 winter.pdf"),
+                home.join("Desktop").join("成都会报 winter.pdf"),
                 "file",
                 "chengdouhuibaowinterpdf",
                 30,
             ),
             (
-                home.join("Desktop-adjacent/draft brief.pdf"),
+                home.join("Desktop-adjacent").join("draft brief.pdf"),
                 "file",
                 "",
                 20,
             ),
-            (home.join("Desktop/music.wav"), "file", "", 50),
-            (home.join("Desktop/clip.mov"), "file", "", 50),
-            (home.join("Desktop/main.rs"), "file", "", 50),
-            (home.join("Desktop/backup.tar.gz"), "file", "", 50),
+            (home.join("Desktop").join("music.wav"), "file", "", 50),
+            (home.join("Desktop").join("clip.mov"), "file", "", 50),
+            (home.join("Desktop").join("main.rs"), "file", "", 50),
+            (home.join("Desktop").join("backup.tar.gz"), "file", "", 50),
         ];
         for (path, kind, full, mtime) in &entries {
             let path = path.to_str().unwrap();

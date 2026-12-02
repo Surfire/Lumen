@@ -1459,7 +1459,10 @@ mod tests {
             "dist/skip.txt",
             "top.txt",
         ] {
-            let path = docs.join(name);
+            let mut path = docs.clone();
+            for segment in name.split('/') {
+                path.push(segment);
+            }
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "x").unwrap();
         }
@@ -1478,8 +1481,8 @@ mod tests {
             .execute(
                 "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
                  WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000)
-                 SELECT ?1||'/bulk/f'||i||'.txt','f','file','local','f','f','f','f' FROM n",
-                [docs.to_str().unwrap()],
+                 SELECT ?1||?2||'bulk'||?2||'f'||i||'.txt','f','file','local','f','f','f','f' FROM n",
+                [docs.to_str().unwrap(), std::path::MAIN_SEPARATOR_STR],
             )
             .unwrap();
         fs::remove_dir_all(&docs).unwrap();
@@ -1503,7 +1506,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|folder| folder["path"] == docs.join("a/b").to_str().unwrap())
+                .any(|folder| folder["path"] == docs.join("a").join("b").to_str().unwrap())
         );
         let code = preview_content_scope(
             &database,
@@ -1543,58 +1546,59 @@ mod tests {
 
         let conn = Connection::open(&database).unwrap();
         let base = docs.to_str().unwrap();
+        let sep = std::path::MAIN_SEPARATOR_STR;
         // 1. ai_runtime: folder containing .safetensors weights + indexable files
         conn.execute(
             "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
-             VALUES (?1||'/my_sd/checkpoints/flux.safetensors','flux.safetensors','file','local','flux','f','f','f')",
-            [base],
+             VALUES (?1||?2||'my_sd'||?2||'checkpoints'||?2||'flux.safetensors','flux.safetensors','file','local','flux','f','f','f')",
+            [base, sep],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<30)
-             SELECT ?1||'/my_sd/prompt_'||i||'.txt','p','file','local','p','p','p','p' FROM n",
-            [base],
+             SELECT ?1||?2||'my_sd'||?2||'prompt_'||i||'.txt','p','file','local','p','p','p','p' FROM n",
+            [base, sep],
         )
         .unwrap();
         // 2. sequential_frames: 110 frame_0001.png .. frame_0110.png
         conn.execute(
             "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<110)
-             SELECT ?1||'/renders/frame_'||printf('%04d', i)||'.png','f','file','local','f','f','f','f' FROM n",
-            [base],
+             SELECT ?1||?2||'renders'||?2||'frame_'||printf('%04d', i)||'.png','f','file','local','f','f','f','f' FROM n",
+            [base, sep],
         )
         .unwrap();
         // 3. image_dump: 220 non-sequential images (>= 80% images)
         conn.execute(
             "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<220)
-             SELECT ?1||'/screenshots/shot_'||i||'_final.png','s','file','local','s','s','s','s' FROM n",
-            [base],
+             SELECT ?1||?2||'screenshots'||?2||'shot_'||i||'_final.png','s','file','local','s','s','s','s' FROM n",
+            [base, sep],
         )
         .unwrap();
         // 4. Protected knowledge-base folder with 2500 notes (< 5000)
         conn.execute(
             "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2500)
-             SELECT ?1||'/Obsidian/note_'||i||'.md','n','file','local','n','n','n','n' FROM n",
-            [base],
+             SELECT ?1||?2||'Obsidian'||?2||'note_'||i||'.md','n','file','local','n','n','n','n' FROM n",
+            [base, sep],
         )
         .unwrap();
         // 5. Huge knowledge-base folder with 5000 notes (>= 5000 -> high_volume)
         conn.execute(
             "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000)
-             SELECT ?1||'/wiki/page_'||i||'.md','w','file','local','w','w','w','w' FROM n",
-            [base],
+             SELECT ?1||?2||'wiki'||?2||'page_'||i||'.md','w','file','local','w','w','w','w' FROM n",
+            [base, sep],
         )
         .unwrap();
         // 6. Regular high-volume folder (2100 files -> high_volume)
         conn.execute(
             "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
              WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2100)
-             SELECT ?1||'/exports/item_'||i||'.txt','e','file','local','e','e','e','e' FROM n",
-            [base],
+             SELECT ?1||?2||'exports'||?2||'item_'||i||'.txt','e','file','local','e','e','e','e' FROM n",
+            [base, sep],
         )
         .unwrap();
         drop(conn);
@@ -1656,7 +1660,10 @@ mod tests {
             .join(format!("lumen-content-legacy-ext-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let docs = root.join("docs");
-        let cloud_dir = docs.join("Library/CloudStorage/OneDrive-Test");
+        let cloud_dir = docs
+            .join("Library")
+            .join("CloudStorage")
+            .join("OneDrive-Test");
         fs::create_dir_all(&cloud_dir).unwrap();
         fs::write(
             docs.join("contract.doc"),
@@ -1737,6 +1744,7 @@ mod tests {
             );
         }
 
+        drop(conn);
         fs::remove_dir_all(root).unwrap();
     }
 }

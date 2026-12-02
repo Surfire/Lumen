@@ -38,7 +38,7 @@ fn is_provider_folder_name(value: &[u8]) -> bool {
         || starts(b"onedrive-")
 }
 
-fn home_env() -> Option<std::ffi::OsString> {
+pub(crate) fn home_env() -> Option<std::ffi::OsString> {
     #[cfg(windows)]
     {
         std::env::var_os("USERPROFILE")
@@ -1239,7 +1239,10 @@ mod tests {
             .unwrap()
             .join(format!("lumen-read-cloud-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let cloud_dir = root.join("Library/CloudStorage/OneDrive-Test");
+        let cloud_dir = root
+            .join("Library")
+            .join("CloudStorage")
+            .join("OneDrive-Test");
         fs::create_dir_all(&cloud_dir).unwrap();
         let file = cloud_dir.join("resident.txt");
         fs::write(&file, b"resident cloud payload").unwrap();
@@ -1513,6 +1516,7 @@ mod tests {
         fs::write(&file_path, b"mutated payload with different size").unwrap();
         assert!(checked.verify_unchanged().is_err());
 
+        drop(checked);
         fs::remove_dir_all(root).unwrap();
     }
 

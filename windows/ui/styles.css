@@ -520,6 +520,12 @@ kbd {
   background: transparent;
 }
 
+.row-icon--settings {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+
 .result-row.is-selected .row-icon {
   color: var(--accent);
 }
@@ -613,6 +619,19 @@ kbd {
   background: var(--cloud-bg);
   color: var(--cloud);
   font-weight: 600;
+}
+
+.row-badge--settings,
+.row-badge--img {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+  font-weight: 600;
+}
+
+.row-badge--img {
+  font-family: var(--font-mono);
+  letter-spacing: 0.25px;
 }
 
 .row-badge--cloud svg {

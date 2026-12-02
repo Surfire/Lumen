@@ -45,7 +45,7 @@ final class ExternalVolumeCatalog: ObservableObject {
         let revision = reloadRevision
         refreshing = true
         if !keepingFailure { failed = false }
-        _ = engine.run(["volumes"]) { [weak self] response in
+        engine.volumes { [weak self] response in
             guard let self, self.reloadRevision == revision else { return }
             self.refreshing = false
             guard response.succeeded,

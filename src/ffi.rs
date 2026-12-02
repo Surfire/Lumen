@@ -1,15 +1,75 @@
-//! Read-only C transport for the same search session used by `lumen serve`.
-use crate::{Hit, Mode, SearchSession, verify_cached_access};
-use anyhow::{Context, Result, ensure};
+//! Read-only C transport for the same search sessions and utility RPCs used by the CLI.
+use crate::{
+    ContentFilter, GemmaModel, GemmaSearchSession, Hit, ImageSearchSession, LocalOpenAiConfig,
+    Mode, SearchSession, verify_cached_access,
+};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CStr, CString, c_char},
+    mem::ManuallyDrop,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
 };
 
 pub struct LumenSessionHandle(SearchSession);
+pub struct LumenSemanticHandle {
+    config: SemanticConfig,
+    session: Option<OpenedSemantic>,
+}
+
+#[derive(Clone)]
+struct SemanticConfig {
+    db: PathBuf,
+    gemma_home: Option<PathBuf>,
+    openai: Option<LocalOpenAiConfig>,
+    projector: Option<PathBuf>,
+}
+
+struct OwnedImageSession {
+    session: ManuallyDrop<ImageSearchSession<'static>>,
+    model: *mut GemmaModel,
+}
+
+impl OwnedImageSession {
+    fn open(db: &Path, model: GemmaModel, projector: PathBuf) -> Result<Self> {
+        struct ModelGuard(*mut GemmaModel);
+        impl Drop for ModelGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was allocated via `Box::into_raw` and ownership was not moved out.
+                    unsafe { drop(Box::from_raw(self.0)) };
+                }
+            }
+        }
+
+        let mut guard = ModelGuard(Box::into_raw(Box::new(model)));
+        // SAFETY: `guard.0` stays heap-pinned until `OwnedImageSession::drop` runs after `session` drops.
+        let model_ref: &'static GemmaModel = unsafe { &*guard.0 };
+        let session = ImageSearchSession::open(db, model_ref, projector)?;
+        let model_ptr = std::mem::replace(&mut guard.0, ptr::null_mut());
+        Ok(Self {
+            session: ManuallyDrop::new(session),
+            model: model_ptr,
+        })
+    }
+}
+
+impl Drop for OwnedImageSession {
+    fn drop(&mut self) {
+        // SAFETY: Drop the borrowing session before freeing `model` so `&GemmaModel` never dangles.
+        unsafe {
+            ManuallyDrop::drop(&mut self.session);
+            drop(Box::from_raw(self.model));
+        }
+    }
+}
+
+enum OpenedSemantic {
+    Gemma(Box<GemmaSearchSession>),
+    Image(Box<OwnedImageSession>),
+}
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -31,9 +91,46 @@ struct Request {
     check_access: Option<bool>,
     hits: Option<Vec<ValidationHit>>,
     include_scope: Option<bool>,
+    openai_url: Option<String>,
+    openai_model: Option<String>,
     path: Option<String>,
     snippet: Option<String>,
     max_chars: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct RpcRequest {
+    id: u64,
+    op: String,
+    roots: Option<Vec<PathBuf>>,
+    filter: Option<ContentFilter>,
+    path: Option<PathBuf>,
+    openai_url: Option<String>,
+    openai_model: Option<String>,
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SemanticConfigRequest {
+    gemma_home: Option<String>,
+    openai_url: Option<String>,
+    openai_model: Option<String>,
+    projector: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SemanticSearchRequest {
+    id: u64,
+    query: Option<String>,
+    mode: Option<String>,
+    limit: Option<usize>,
+    check_access: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+enum SemanticMode {
+    Semantic,
+    Image,
 }
 
 #[derive(Deserialize)]
@@ -52,12 +149,39 @@ enum Reply {
     Validate { id: u64, valid: Vec<bool> },
     Status { id: u64, status: serde_json::Value },
     Excerpt { id: u64, context: Option<String> },
+    Rpc { id: u64, result: serde_json::Value },
 }
 
 // The caller vouches that each non-null pointer is live for the duration of the call.
 unsafe fn input<'a>(ptr: *const c_char) -> Result<&'a str> {
     ensure!(!ptr.is_null(), "null string pointer");
     Ok(unsafe { CStr::from_ptr(ptr) }.to_str()?)
+}
+
+fn require_nonempty_path<'a>(ptr: *const c_char, label: &str) -> Result<&'a Path> {
+    let raw = unsafe { input(ptr)? };
+    ensure!(!raw.is_empty(), "{label}");
+    Ok(Path::new(raw))
+}
+
+fn search_checked(
+    limit: usize,
+    check_access: bool,
+    maximum: usize,
+    search: impl FnOnce(usize) -> Result<Vec<Hit>>,
+) -> Result<Vec<Hit>> {
+    let requested = limit.clamp(1, maximum);
+    let fetch = if check_access {
+        requested.saturating_mul(4).min(100)
+    } else {
+        limit
+    };
+    let mut hits = search(fetch)?;
+    if check_access {
+        verify_cached_access(&mut hits);
+        hits.truncate(requested);
+    }
+    Ok(hits)
 }
 
 #[unsafe(no_mangle)]
@@ -107,6 +231,17 @@ fn error_reply(id: Option<u64>, error: &str) -> CString {
     CString::new(reply.to_string()).unwrap()
 }
 
+fn parse_local_openai(
+    url: Option<String>,
+    model: Option<String>,
+) -> Result<Option<LocalOpenAiConfig>> {
+    match (url, model) {
+        (Some(url), Some(model)) => Ok(Some(LocalOpenAiConfig { url, model })),
+        (None, None) => Ok(None),
+        _ => bail!("openai_url and openai_model must be specified together"),
+    }
+}
+
 unsafe fn request(
     handle: *mut LumenSessionHandle,
     json: *const c_char,
@@ -127,19 +262,12 @@ unsafe fn request(
                     matches!(q.mode, Mode::Name | Mode::Text),
                     "in-process search supports name and text only"
                 );
-                let limit = q.limit.unwrap_or(20).clamp(1, 100);
-                // Match serve's access-checked candidate budget before applying the limit.
-                let check_access = q.check_access.unwrap_or(false);
-                let fetch = if check_access {
-                    (4 * limit).min(100)
-                } else {
-                    limit
-                };
-                let mut hits = session.search(&query, q.mode, fetch)?;
-                if check_access {
-                    verify_cached_access(&mut hits);
-                    hits.truncate(limit);
-                }
+                let hits = search_checked(
+                    q.limit.unwrap_or(20).clamp(1, 100),
+                    q.check_access.unwrap_or(false),
+                    100,
+                    |fetch| session.search(&query, q.mode, fetch),
+                )?;
                 Ok(Reply::Search { id: q.id, hits })
             }
             Operation::Validate => {
@@ -161,10 +289,27 @@ unsafe fn request(
                     valid: session.validate(&inputs),
                 })
             }
-            Operation::Status => Ok(Reply::Status {
-                id: q.id,
-                status: session.status(q.include_scope.unwrap_or(false))?,
-            }),
+            Operation::Status => {
+                let include_scope = q.include_scope.unwrap_or(false);
+                let status = match parse_local_openai(q.openai_url, q.openai_model)? {
+                    Some(cfg) => crate::diagnose::read_snapshot(&session.conn, |snapshot| {
+                        let mut report = crate::status_with_local_openai(snapshot, &cfg)?;
+                        if include_scope && let Some(scope) = crate::saved_index_scope(snapshot)? {
+                            report["scope"] = serde_json::json!({
+                                "roots": scope.roots,
+                                "allow": scope.allow,
+                                "deny": scope.deny,
+                                "documents": scope.documents,
+                                "content_roots": scope.content_roots,
+                                "content_filter": scope.content_filter,
+                            });
+                        }
+                        Ok(report)
+                    })?,
+                    None => session.status(include_scope)?,
+                };
+                Ok(Reply::Status { id: q.id, status })
+            }
             Operation::Excerpt => {
                 let path = q.path.context("excerpt requires path")?;
                 Ok(Reply::Excerpt {
@@ -229,7 +374,181 @@ pub unsafe extern "C" fn lumen_preview_xlsx_json(bytes: *const u8, len: usize) -
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_rpc_json(
+    db: *const c_char,
+    request_json: *const c_char,
+) -> *mut c_char {
+    json_response(|id| {
+        let q: RpcRequest = serde_json::from_str(unsafe { input(request_json)? })?;
+        *id = Some(q.id);
+        let result = match q.op.as_str() {
+            "content_preview" => {
+                let db = require_nonempty_path(db, "empty database path")?;
+                let roots = q.roots.context("content_preview requires roots")?;
+                serde_json::to_value(crate::preview_content_scope(db, roots, q.filter)?)?
+            }
+            "diagnose" => {
+                let db = require_nonempty_path(db, "empty database path")?;
+                let path = q.path.context("diagnose requires path")?;
+                let diagnosis = match parse_local_openai(q.openai_url, q.openai_model)? {
+                    Some(config) => crate::diagnose_local_openai(db, &path, &config)?,
+                    None => crate::diagnose(db, &path),
+                };
+                serde_json::to_value(diagnosis)?
+            }
+            "openai_models" => {
+                let url = q.url.context("openai_models requires url")?;
+                let models = crate::local_openai::list_models_for_url(&url)?;
+                serde_json::json!({ "url": url, "models": models })
+            }
+            "volumes" => {
+                let db = require_nonempty_path(db, "empty database path")?;
+                serde_json::to_value(crate::volumes(db))?
+            }
+            "image_status" => {
+                let db = require_nonempty_path(db, "empty database path")?;
+                serde_json::to_value(crate::image_status(db)?)?
+            }
+            other => bail!("unsupported rpc operation: {other}"),
+        };
+        Ok(Reply::Rpc { id: q.id, result })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_semantic_open_json(
+    db: *const c_char,
+    config_json: *const c_char,
+) -> *mut LumenSemanticHandle {
+    catch_unwind(AssertUnwindSafe(|| -> Result<_> {
+        let db = require_nonempty_path(db, "empty database path")?.to_path_buf();
+        let cfg: SemanticConfigRequest = serde_json::from_str(unsafe { input(config_json)? })?;
+        let gemma_home = match cfg.gemma_home {
+            Some(path) => {
+                ensure!(!path.is_empty(), "empty gemma_home");
+                Some(PathBuf::from(path))
+            }
+            None => None,
+        };
+        let projector = match cfg.projector {
+            Some(path) => {
+                ensure!(!path.is_empty(), "empty projector");
+                Some(PathBuf::from(path))
+            }
+            None => None,
+        };
+        let openai = parse_local_openai(cfg.openai_url, cfg.openai_model)?;
+        if let Some(ref openai) = openai {
+            ensure!(
+                !openai.url.trim().is_empty() && !openai.model.trim().is_empty(),
+                "openai_url and openai_model must not be empty"
+            );
+            ensure!(
+                projector.is_none(),
+                "projector cannot be combined with local OpenAI"
+            );
+        }
+        Ok(Box::into_raw(Box::new(LumenSemanticHandle {
+            config: SemanticConfig {
+                db,
+                gemma_home,
+                openai,
+                projector,
+            },
+            session: None,
+        })))
+    }))
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(ptr::null_mut())
+}
+
+fn open_semantic_session(config: &SemanticConfig) -> Result<OpenedSemantic> {
+    if let Some(projector) = &config.projector {
+        let model = GemmaModel::installed(config.gemma_home.as_deref())?;
+        return Ok(OpenedSemantic::Image(Box::new(OwnedImageSession::open(
+            &config.db,
+            model,
+            projector.clone(),
+        )?)));
+    }
+    let session = match &config.openai {
+        Some(openai) => GemmaSearchSession::open_local_openai_with_gemma_home(
+            &config.db,
+            openai,
+            config.gemma_home.as_deref(),
+        )?,
+        None => {
+            let model = GemmaModel::installed(config.gemma_home.as_deref())?;
+            GemmaSearchSession::open(&config.db, &model)?
+        }
+    };
+    Ok(OpenedSemantic::Gemma(Box::new(session)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_semantic_search_json(
+    handle: *mut LumenSemanticHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    json_response(|id| {
+        let q: SemanticSearchRequest = serde_json::from_str(unsafe { input(request_json)? })?;
+        *id = Some(q.id);
+        let handle = unsafe { handle.as_mut() }.context("null semantic handle")?;
+        let query = q.query.context("semantic search requires query")?;
+        let mode = match q.mode.as_deref() {
+            None | Some("semantic") => SemanticMode::Semantic,
+            Some("image") => SemanticMode::Image,
+            Some(other) => bail!("unsupported semantic search mode: {other}"),
+        };
+        let limit = q.limit.unwrap_or(20);
+        let check_access = q.check_access.unwrap_or(false);
+        if handle.session.is_none() {
+            handle.session = Some(open_semantic_session(&handle.config)?);
+        }
+        let session = handle
+            .session
+            .as_mut()
+            .expect("semantic session initialized");
+        let search_result = match session {
+            OpenedSemantic::Image(img) => search_checked(limit, check_access, 20, |fetch| {
+                if check_access {
+                    img.session.search_candidates(&query, fetch)
+                } else {
+                    img.session.search(&query, fetch)
+                }
+            }),
+            OpenedSemantic::Gemma(gemma) => {
+                let maximum = match mode {
+                    SemanticMode::Image => 20,
+                    SemanticMode::Semantic => 100,
+                };
+                search_checked(limit, check_access, maximum, |fetch| match mode {
+                    SemanticMode::Image => gemma.search_images(&query, fetch),
+                    SemanticMode::Semantic => gemma.search(&query, fetch),
+                })
+            }
+        };
+        match search_result {
+            Ok(hits) => Ok(Reply::Search { id: q.id, hits }),
+            Err(error) => {
+                // Drop a broken worker/runtime so the next request can reopen cleanly.
+                handle.session = None;
+                Err(error)
+            }
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_session_close(handle: *mut LumenSessionHandle) {
+    if !handle.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(handle) })));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_semantic_close(handle: *mut LumenSemanticHandle) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(handle) })));
     }
@@ -238,7 +557,9 @@ pub unsafe extern "C" fn lumen_session_close(handle: *mut LumenSessionHandle) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_string_free(string: *mut c_char) {
     if !string.is_null() {
-        drop(unsafe { CString::from_raw(string) });
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { CString::from_raw(string) })
+        }));
     }
 }
 
@@ -246,13 +567,167 @@ pub unsafe extern "C" fn lumen_string_free(string: *mut c_char) {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use std::{fs, path::PathBuf};
+    use std::{
+        fs,
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+    };
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let base =
+                fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+            for _ in 0..64 {
+                let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let candidate = base.join(format!("lumen-ffi-{name}-{}-{seq}", std::process::id()));
+                match fs::create_dir(&candidate) {
+                    Ok(()) => return Self(candidate),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => {
+                        panic!(
+                            "failed to create temp fixture {}: {err}",
+                            candidate.display()
+                        )
+                    }
+                }
+            }
+            panic!("failed to allocate unique temp fixture directory");
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct MockOpenAiServer {
+        url: String,
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockOpenAiServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let thread = thread::spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            let mut reader = BufReader::new(&mut stream);
+                            let mut req_line = String::new();
+                            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                                continue;
+                            }
+                            let mut content_len = 0usize;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let trimmed = line.trim_end_matches(['\r', '\n']);
+                                if trimmed.is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = trimmed.split_once(':')
+                                    && k.trim().eq_ignore_ascii_case("content-length")
+                                {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            let mut body = vec![0_u8; content_len];
+                            if content_len > 0 {
+                                let _ = reader.read_exact(&mut body);
+                            }
+                            let _ = reader;
+                            let payload = if req_line.starts_with("GET ")
+                                && req_line.contains("/models")
+                            {
+                                json!({"data":[{"id":"qwen3"},{"id":"bge-m3"}]}).to_string()
+                            } else {
+                                let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                                let inputs = req["input"]
+                                    .as_array()
+                                    .cloned()
+                                    .unwrap_or_else(|| vec![req["input"].clone()]);
+                                let data: Vec<_> = inputs
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, value)| {
+                                        let text = value.as_str().unwrap_or("");
+                                        let mut v = vec![0.0_f32; 16];
+                                        if text.contains("primary") {
+                                            v[0] = 1.0;
+                                        } else if text.contains("secondary")
+                                            || text.contains("solar")
+                                        {
+                                            v[0] = 0.8;
+                                            v[1] = 0.6;
+                                        } else {
+                                            v[2] = 1.0;
+                                        }
+                                        json!({"index": i, "embedding": v})
+                                    })
+                                    .collect();
+                                json!({"data": data}).to_string()
+                            };
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}/v1"),
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for MockOpenAiServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 
     fn reply(ptr: *mut c_char) -> Value {
         assert!(!ptr.is_null());
         let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes().to_vec();
         unsafe { lumen_string_free(ptr) };
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn cstr(value: &str) -> CString {
+        CString::new(value).unwrap()
+    }
+
+    fn cjson(value: &Value) -> CString {
+        CString::new(value.to_string()).unwrap()
     }
 
     #[test]
@@ -300,35 +775,6 @@ mod tests {
 
     #[test]
     fn serve_json_contract_across_repeated_sessions() {
-        struct Fixture(PathBuf);
-        impl Fixture {
-            fn new(name: &str) -> Self {
-                static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let base =
-                    fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-                for _ in 0..64 {
-                    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let candidate =
-                        base.join(format!("lumen-ffi-{name}-{}-{seq}", std::process::id()));
-                    match fs::create_dir(&candidate) {
-                        Ok(()) => return Self(candidate),
-                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                        Err(err) => {
-                            panic!(
-                                "failed to create temp fixture {}: {err}",
-                                candidate.display()
-                            )
-                        }
-                    }
-                }
-                panic!("failed to allocate unique temp fixture directory");
-            }
-        }
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
         let fixture = Fixture::new("session");
         let root = fixture.0.join("corpus");
         let db = fixture.0.join("index.sqlite");
@@ -601,5 +1047,511 @@ mod tests {
                 ]
             })
         );
+    }
+
+    #[test]
+    fn rpc_and_semantic_null_and_invalid_inputs_are_rejected() {
+        let fixture = Fixture::new("invalid-rpc-semantic");
+        let db = fixture.0.join("index.sqlite");
+        let c_db = cstr(db.to_str().unwrap());
+        let invalid = [0xffu8, 0];
+        let invalid_ptr = invalid.as_ptr().cast();
+        let null = ptr::null();
+
+        unsafe {
+            for json in [null, invalid_ptr, c"{broken".as_ptr()] {
+                let response = reply(lumen_rpc_json(c_db.as_ptr(), json));
+                assert!(response["error"].is_string());
+                assert!(response.get("id").is_none());
+            }
+            assert_eq!(
+                reply(lumen_rpc_json(
+                    null,
+                    cjson(&json!({"id":1,"op":"volumes"})).as_ptr()
+                )),
+                json!({"id":1,"error":"null string pointer"})
+            );
+            assert_eq!(
+                reply(lumen_rpc_json(
+                    c"".as_ptr(),
+                    cjson(&json!({"id":2,"op":"image_status"})).as_ptr()
+                )),
+                json!({"id":2,"error":"empty database path"})
+            );
+            assert_eq!(
+                reply(lumen_rpc_json(
+                    c_db.as_ptr(),
+                    cjson(&json!({"id":3,"op":"bogus"})).as_ptr()
+                )),
+                json!({"id":3,"error":"unsupported rpc operation: bogus"})
+            );
+            assert_eq!(
+                reply(lumen_rpc_json(
+                    c_db.as_ptr(),
+                    cjson(&json!({"id":4,"op":"content_preview"})).as_ptr()
+                )),
+                json!({"id":4,"error":"content_preview requires roots"})
+            );
+            assert_eq!(
+                reply(lumen_rpc_json(
+                    c_db.as_ptr(),
+                    cjson(&json!({"id":5,"op":"diagnose"})).as_ptr()
+                )),
+                json!({"id":5,"error":"diagnose requires path"})
+            );
+            assert_eq!(
+                reply(lumen_rpc_json(
+                    c_db.as_ptr(),
+                    cjson(&json!({
+                        "id":6,
+                        "op":"diagnose",
+                        "path":"/tmp/x",
+                        "openai_url":"http://127.0.0.1:1/v1"
+                    }))
+                    .as_ptr()
+                )),
+                json!({"id":6,"error":"openai_url and openai_model must be specified together"})
+            );
+            assert_eq!(
+                reply(lumen_rpc_json(
+                    null,
+                    cjson(&json!({"id":7,"op":"openai_models"})).as_ptr()
+                )),
+                json!({"id":7,"error":"openai_models requires url"})
+            );
+            let non_loopback = reply(lumen_rpc_json(
+                null,
+                cjson(&json!({"id":8,"op":"openai_models","url":"https://api.example.com/v1"}))
+                    .as_ptr(),
+            ));
+            assert_eq!(non_loopback["id"], json!(8));
+            assert!(non_loopback["error"].is_string());
+
+            for bad_cfg in [
+                null,
+                invalid_ptr,
+                c"{broken".as_ptr(),
+                cjson(&json!({"gemma_home":""})).as_ptr(),
+                cjson(&json!({"projector":""})).as_ptr(),
+                cjson(&json!({"openai_url":"http://127.0.0.1:8000/v1"})).as_ptr(),
+                cjson(&json!({"openai_model":"qwen3"})).as_ptr(),
+                cjson(&json!({"openai_url":" ","openai_model":"qwen3"})).as_ptr(),
+                cjson(&json!({
+                    "openai_url":"http://127.0.0.1:8000/v1",
+                    "openai_model":"qwen3",
+                    "projector":"/tmp/mmproj.gguf"
+                }))
+                .as_ptr(),
+            ] {
+                assert!(lumen_semantic_open_json(c_db.as_ptr(), bad_cfg).is_null());
+            }
+            assert!(lumen_semantic_open_json(null, cr"{}".as_ptr()).is_null());
+            assert!(lumen_semantic_open_json(c"".as_ptr(), cr"{}".as_ptr()).is_null());
+            assert!(lumen_semantic_open_json(invalid_ptr, cr"{}".as_ptr()).is_null());
+
+            for bad_req in [null, invalid_ptr, c"{broken".as_ptr()] {
+                let response = reply(lumen_semantic_search_json(ptr::null_mut(), bad_req));
+                assert!(response["error"].is_string());
+                assert!(response.get("id").is_none());
+            }
+            assert_eq!(
+                reply(lumen_semantic_search_json(
+                    ptr::null_mut(),
+                    cjson(&json!({"id":9,"query":"solar"})).as_ptr()
+                )),
+                json!({"id":9,"error":"null semantic handle"})
+            );
+
+            let handle = lumen_semantic_open_json(c_db.as_ptr(), cr"{}".as_ptr());
+            assert!(!handle.is_null());
+            assert_eq!(
+                reply(lumen_semantic_search_json(
+                    handle,
+                    cjson(&json!({"id":10})).as_ptr()
+                )),
+                json!({"id":10,"error":"semantic search requires query"})
+            );
+            assert_eq!(
+                reply(lumen_semantic_search_json(
+                    handle,
+                    cjson(&json!({"id":11,"query":"solar","mode":"name"})).as_ptr()
+                )),
+                json!({"id":11,"error":"unsupported semantic search mode: name"})
+            );
+            lumen_semantic_close(handle);
+            lumen_semantic_close(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn rpc_ops_and_local_openai_status_match_core_contracts() {
+        let fixture = Fixture::new("rpc-contracts");
+        let root = fixture.0.join("corpus");
+        let docs = root.join("docs");
+        let src = root.join("src");
+        let notes = root.join("notes");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(docs.join("a.pdf"), b"%PDF-1.4\n").unwrap();
+        fs::write(src.join("main.rs"), "fn main() {}\n").unwrap();
+        let note_path = notes.join("solar.txt");
+        fs::write(&note_path, "primary solar energy briefing").unwrap();
+
+        let db = fixture.0.join("index.sqlite");
+        crate::scan(
+            &db,
+            &crate::Scope {
+                roots: vec![root.clone()],
+                documents: true,
+                content_roots: Some(vec![root.clone()]),
+                ..crate::Scope::default()
+            },
+        )
+        .unwrap();
+        crate::index_content(&db, 16).unwrap();
+
+        let server = MockOpenAiServer::start();
+        let cfg = LocalOpenAiConfig {
+            url: server.url.clone(),
+            model: "bge-m3".into(),
+        };
+        let batch = crate::embed_local_openai_batch(&db, &cfg, 16).unwrap();
+        assert_eq!(batch.new_embeddings, 1);
+
+        let c_db = cstr(db.to_str().unwrap());
+        unsafe {
+            let session = lumen_session_open(c_db.as_ptr(), ptr::null());
+            assert!(!session.is_null());
+
+            let conn = crate::open_read(&db).unwrap();
+            let mut expected_no_scope = crate::status_with_local_openai(&conn, &cfg).unwrap();
+            let scope = crate::saved_index_scope(&conn).unwrap().unwrap();
+            let mut expected_with_scope = expected_no_scope.clone();
+            expected_with_scope["scope"] = json!({
+                "roots": scope.roots,
+                "allow": scope.allow,
+                "deny": scope.deny,
+                "documents": scope.documents,
+                "content_roots": scope.content_roots,
+                "content_filter": scope.content_filter,
+            });
+            drop(conn);
+
+            assert_eq!(
+                reply(lumen_session_status_json(
+                    session,
+                    cjson(&json!({
+                        "id": 1,
+                        "include_scope": false,
+                        "openai_url": server.url,
+                        "openai_model": "bge-m3"
+                    }))
+                    .as_ptr()
+                )),
+                json!({"id": 1, "status": expected_no_scope})
+            );
+            assert_eq!(
+                reply(lumen_session_status_json(
+                    session,
+                    cjson(&json!({
+                        "id": 2,
+                        "include_scope": true,
+                        "openai_url": server.url,
+                        "openai_model": "bge-m3"
+                    }))
+                    .as_ptr()
+                )),
+                json!({"id": 2, "status": expected_with_scope})
+            );
+            // Ignore empty keys unused by local status test to avoid lint warnings.
+            let _ = expected_no_scope.take();
+            assert_eq!(
+                reply(lumen_session_status_json(
+                    session,
+                    cjson(&json!({"id": 3, "openai_url": server.url})).as_ptr()
+                )),
+                json!({"id": 3, "error": "openai_url and openai_model must be specified together"})
+            );
+            lumen_session_close(session);
+
+            // 1. content_preview (default + enable_code + deny_folders)
+            let preview_default = reply(lumen_rpc_json(
+                c_db.as_ptr(),
+                cjson(&json!({"id": 10, "op": "content_preview", "roots": [root]})).as_ptr(),
+            ));
+            assert_eq!(
+                preview_default,
+                json!({
+                    "id": 10,
+                    "result": crate::preview_content_scope(&db, vec![root.clone()], None).unwrap()
+                })
+            );
+            let code_filter = ContentFilter {
+                enable_code: true,
+                ..Default::default()
+            };
+            let preview_code = reply(lumen_rpc_json(
+                c_db.as_ptr(),
+                cjson(&json!({
+                    "id": 11,
+                    "op": "content_preview",
+                    "roots": [root],
+                    "filter": code_filter
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(preview_code["id"], json!(11));
+            assert_eq!(preview_code["result"]["by_category"]["code"], json!(1));
+
+            // 2. diagnose (default Gemma + Local OpenAI + non-loopback rejection)
+            let diag_gemma = reply(lumen_rpc_json(
+                c_db.as_ptr(),
+                cjson(&json!({"id": 12, "op": "diagnose", "path": note_path})).as_ptr(),
+            ));
+            assert_eq!(
+                diag_gemma,
+                json!({"id": 12, "result": crate::diagnose(&db, &note_path)})
+            );
+            let diag_openai = reply(lumen_rpc_json(
+                c_db.as_ptr(),
+                cjson(&json!({
+                    "id": 13,
+                    "op": "diagnose",
+                    "path": note_path,
+                    "openai_url": server.url,
+                    "openai_model": "bge-m3"
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(
+                diag_openai,
+                json!({
+                    "id": 13,
+                    "result": crate::diagnose_local_openai(&db, &note_path, &cfg).unwrap()
+                })
+            );
+            let diag_bad_url = reply(lumen_rpc_json(
+                c_db.as_ptr(),
+                cjson(&json!({
+                    "id": 14,
+                    "op": "diagnose",
+                    "path": note_path,
+                    "openai_url": "https://api.example.com/v1",
+                    "openai_model": "bge-m3"
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(diag_bad_url["id"], json!(14));
+            assert!(diag_bad_url["error"].is_string());
+
+            // 3. openai_models (NULL db + non-NULL db)
+            for (req_id, db_ptr) in [(15, ptr::null()), (16, c_db.as_ptr())] {
+                let models_reply = reply(lumen_rpc_json(
+                    db_ptr,
+                    cjson(&json!({"id": req_id, "op": "openai_models", "url": server.url}))
+                        .as_ptr(),
+                ));
+                assert_eq!(
+                    models_reply,
+                    json!({
+                        "id": req_id,
+                        "result": {
+                            "url": server.url,
+                            "models": ["bge-m3", "qwen3"]
+                        }
+                    })
+                );
+            }
+
+            // 4. volumes
+            let volumes_reply = reply(lumen_rpc_json(
+                c_db.as_ptr(),
+                cjson(&json!({"id": 17, "op": "volumes"})).as_ptr(),
+            ));
+            assert_eq!(
+                volumes_reply,
+                json!({"id": 17, "result": crate::volumes(&db)})
+            );
+
+            // 5. image_status
+            let image_reply = reply(lumen_rpc_json(
+                c_db.as_ptr(),
+                cjson(&json!({"id": 18, "op": "image_status"})).as_ptr(),
+            ));
+            assert_eq!(
+                image_reply,
+                json!({"id": 18, "result": crate::image_status(&db).unwrap()})
+            );
+        }
+    }
+
+    #[test]
+    fn semantic_handle_lazy_open_search_checked_and_error_lifecycle() {
+        let fixture = Fixture::new("semantic-handle");
+        let missing_db = fixture.0.join("missing.sqlite");
+        let c_missing_db = cstr(missing_db.to_str().unwrap());
+
+        unsafe {
+            // Lazy Unopened handle succeeds at open time even for missing DB / unreachable endpoint,
+            // then returns structured JSON diagnostics on first search.
+            let missing_handle = lumen_semantic_open_json(
+                c_missing_db.as_ptr(),
+                cjson(&json!({
+                    "openai_url": "http://127.0.0.1:1/v1",
+                    "openai_model": "bge-m3"
+                }))
+                .as_ptr(),
+            );
+            assert!(!missing_handle.is_null());
+            let missing_err = reply(lumen_semantic_search_json(
+                missing_handle,
+                cjson(&json!({"id": 1, "query": "primary solar", "mode": "semantic"})).as_ptr(),
+            ));
+            assert_eq!(missing_err["id"], json!(1));
+            assert!(missing_err["error"].is_string());
+            lumen_semantic_close(missing_handle);
+
+            let missing_img_handle = lumen_semantic_open_json(
+                c_missing_db.as_ptr(),
+                cjson(&json!({
+                    "gemma_home": fixture.0.join("gemma-home"),
+                    "projector": fixture.0.join("mmproj.gguf")
+                }))
+                .as_ptr(),
+            );
+            assert!(!missing_img_handle.is_null());
+            let img_open_err = reply(lumen_semantic_search_json(
+                missing_img_handle,
+                cjson(&json!({"id": 2, "query": "ocean sunset", "mode": "image"})).as_ptr(),
+            ));
+            assert_eq!(img_open_err["id"], json!(2));
+            assert!(img_open_err["error"].is_string());
+            lumen_semantic_close(missing_img_handle);
+        }
+
+        // Real corpus + mock OpenAI server exercising ranking and search_checked over-fetch + truncation.
+        let root = fixture.0.join("corpus");
+        fs::create_dir(&root).unwrap();
+        let top_file = root.join("solar-primary.txt");
+        let second_file = root.join("solar-secondary.txt");
+        let third_file = root.join("lunar-other.txt");
+        fs::write(&top_file, "primary renewable forecast").unwrap();
+        fs::write(&second_file, "secondary renewable forecast").unwrap();
+        fs::write(&third_file, "lunar mission log").unwrap();
+
+        let db = fixture.0.join("index.sqlite");
+        crate::scan(
+            &db,
+            &crate::Scope {
+                roots: vec![root.clone()],
+                documents: true,
+                content_roots: Some(vec![root]),
+                ..crate::Scope::default()
+            },
+        )
+        .unwrap();
+        crate::index_content(&db, 16).unwrap();
+
+        let server = MockOpenAiServer::start();
+        let cfg = LocalOpenAiConfig {
+            url: server.url.clone(),
+            model: "bge-m3".into(),
+        };
+        assert_eq!(
+            crate::embed_local_openai_batch(&db, &cfg, 16)
+                .unwrap()
+                .new_embeddings,
+            3
+        );
+
+        let c_db = cstr(db.to_str().unwrap());
+        unsafe {
+            let handle = lumen_semantic_open_json(
+                c_db.as_ptr(),
+                cjson(&json!({
+                    "gemma_home": fixture.0.join("absent-gemma"),
+                    "openai_url": server.url,
+                    "openai_model": "bge-m3"
+                }))
+                .as_ptr(),
+            );
+            assert!(!handle.is_null());
+
+            // Unchecked search ranks solar-primary.txt #1.
+            let unchecked = reply(lumen_semantic_search_json(
+                handle,
+                cjson(&json!({
+                    "id": 20,
+                    "query": "primary report",
+                    "mode": "semantic",
+                    "limit": 1,
+                    "check_access": false
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(unchecked["id"], json!(20));
+            let unchecked_hits = unchecked["hits"].as_array().unwrap();
+            assert_eq!(unchecked_hits.len(), 1);
+            assert_eq!(unchecked_hits[0]["name"], json!("solar-primary.txt"));
+
+            // Delete #1 from disk; check_access=true must over-fetch (4 * limit = 4),
+            // drop the deleted #1 hit, and surface solar-secondary.txt within limit=1.
+            fs::remove_file(&top_file).unwrap();
+            let checked = reply(lumen_semantic_search_json(
+                handle,
+                cjson(&json!({
+                    "id": 21,
+                    "query": "primary report",
+                    "mode": "semantic",
+                    "limit": 1,
+                    "check_access": true
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(checked["id"], json!(21));
+            let checked_hits = checked["hits"].as_array().unwrap();
+            assert_eq!(checked_hits.len(), 1);
+            assert_eq!(checked_hits[0]["name"], json!("solar-secondary.txt"));
+
+            // Image mode on Local OpenAI session without projector degrades to empty hits cleanly.
+            let no_img = reply(lumen_semantic_search_json(
+                handle,
+                cjson(&json!({
+                    "id": 22,
+                    "query": "primary report",
+                    "mode": "image",
+                    "limit": 5,
+                    "check_access": true
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(no_img, json!({"id": 22, "hits": []}));
+            lumen_semantic_close(handle);
+
+            // ImageSearchSession handle opens lazily and returns [] when DB has 0 image vectors.
+            let img_handle = lumen_semantic_open_json(
+                c_db.as_ptr(),
+                cjson(&json!({
+                    "gemma_home": fixture.0.join("absent-gemma"),
+                    "projector": fixture.0.join("absent-mmproj.gguf")
+                }))
+                .as_ptr(),
+            );
+            assert!(!img_handle.is_null());
+            let img_empty = reply(lumen_semantic_search_json(
+                img_handle,
+                cjson(&json!({
+                    "id": 23,
+                    "query": "ocean sunset",
+                    "mode": "image",
+                    "limit": 50,
+                    "check_access": true
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(img_empty, json!({"id": 23, "hits": []}));
+            lumen_semantic_close(img_handle);
+        }
     }
 }

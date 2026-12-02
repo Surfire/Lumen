@@ -354,6 +354,10 @@ final class LauncherEngine {
     let supportsStreamingBatches: Bool
     private let root: URL?
     let core: CoreSearchConnection?
+    private var semanticLane: CoreSemanticLane?
+    private var imageLane: CoreSemanticLane?
+    private var imageLaneProjector: URL?
+    private let rpcQueue = DispatchQueue(label: "lumen.core.rpc", qos: .userInitiated, attributes: .concurrent)
     private var connection: SearchConnection?
     private var semanticConnection: SearchConnection?
     private var imageConnection: SearchConnection?
@@ -522,9 +526,27 @@ final class LauncherEngine {
     @discardableResult
     func status(includeScope: Bool, includeLocalOpenAI: Bool = true,
                 complete: @escaping @MainActor (EngineResponse) -> Void) -> Process? {
-        if (!includeLocalOpenAI || !textEmbeddingBackend.isValidLocalOpenAI), let core {
+        if let core {
             nextID &+= 1
-            core.status(SearchRequest(id: nextID, op: "status", include_scope: includeScope), complete: complete)
+            let openAIURL: String?
+            let openAIModel: String?
+            if includeLocalOpenAI && textEmbeddingBackend.isValidLocalOpenAI {
+                openAIURL = textEmbeddingBackend.trimmedBaseURL
+                openAIModel = textEmbeddingBackend.trimmedModel
+            } else {
+                openAIURL = nil
+                openAIModel = nil
+            }
+            core.status(
+                SearchRequest(
+                    id: nextID,
+                    op: "status",
+                    include_scope: includeScope,
+                    openai_url: openAIURL,
+                    openai_model: openAIModel
+                ),
+                complete: complete
+            )
             return nil
         }
         return run(statusArguments(includeScope: includeScope, includeLocalOpenAI: includeLocalOpenAI), complete: complete)
@@ -618,11 +640,19 @@ final class LauncherEngine {
     }
 
     func searchSemantic(_ query: String, complete: @escaping (Result<[SearchHit], SearchFailure>) -> Void) {
+        if usesCoreLibrary {
+            enqueueCoreSemantic(query: query, mode: "semantic", limit: 12, complete: complete)
+            return
+        }
         submit(query, mode: "semantic", limit: 12, to: \.semanticConnection,
                command: semanticServeArguments(), idleTimeout: .seconds(300), complete: complete)
     }
 
     func searchSemanticImages(_ query: String, complete: @escaping (Result<[SearchHit], SearchFailure>) -> Void) {
+        if usesCoreLibrary {
+            enqueueCoreSemantic(query: query, mode: "image", limit: 3, complete: complete)
+            return
+        }
         submit(query, mode: "image", limit: 3, to: \.semanticConnection,
                command: semanticServeArguments(), idleTimeout: .seconds(300), complete: complete)
     }
@@ -641,17 +671,27 @@ final class LauncherEngine {
 
     func searchImages(_ query: String, projector: URL, limit: Int = 5,
                       complete: @escaping (Result<[SearchHit], SearchFailure>) -> Void) {
+        if usesCoreLibrary {
+            enqueueCoreImages(query: query, projector: projector, limit: limit, complete: complete)
+            return
+        }
         submit(query, mode: "semantic", limit: limit, to: \.imageConnection,
                command: imageServeArguments(projector: projector),
                idleTimeout: .seconds(45), complete: complete)
     }
 
     func closeImages() {
+        imageLane?.stop()
+        imageLane = nil
+        imageLaneProjector = nil
         imageConnection?.stop()
         imageConnection = nil
     }
 
-    func discardQueuedImages() { imageConnection?.discardQueued() }
+    func discardQueuedImages() {
+        imageLane?.discardQueued()
+        imageConnection?.discardQueued()
+    }
 
     var gemmaOptions: [String] { gemmaHome.map { ["--gemma-home", $0.path] } ?? [] }
 
@@ -721,8 +761,162 @@ final class LauncherEngine {
             DispatchQueue.main.async { complete(nil) }
             return nil
         }
+        if usesCoreLibrary {
+            nextID &+= 1
+            enqueueCoreRPC(
+                RpcRequest(id: nextID, op: "content_preview", roots: roots, filter: filter),
+                requiresDatabase: true
+            ) { response in
+                complete(response.succeeded ? try? JSONDecoder().decode(ContentScopePreview.self, from: response.output) : nil)
+            }
+            return nil
+        }
         return run(ContentScopePreview.arguments(roots: roots, filter: filter), priority: .userInitiated) { response in
             complete(response.succeeded ? try? JSONDecoder().decode(ContentScopePreview.self, from: response.output) : nil)
+        }
+    }
+
+    @discardableResult
+    func diagnose(path: String, complete: @escaping @MainActor (EngineResponse) -> Void) -> Process? {
+        if usesCoreLibrary {
+            nextID &+= 1
+            let validOpenAI = textEmbeddingBackend.isValidLocalOpenAI
+            enqueueCoreRPC(
+                RpcRequest(
+                    id: nextID,
+                    op: "diagnose",
+                    path: path,
+                    openai_url: validOpenAI ? textEmbeddingBackend.trimmedBaseURL : nil,
+                    openai_model: validOpenAI ? textEmbeddingBackend.trimmedModel : nil
+                ),
+                requiresDatabase: true,
+                complete: complete
+            )
+            return nil
+        }
+        return run(diagnoseArguments(path: path), complete: complete)
+    }
+
+    @discardableResult
+    func fetchOpenAIModels(url: String, complete: @escaping @MainActor (EngineResponse) -> Void) -> Process? {
+        if usesCoreLibrary {
+            nextID &+= 1
+            enqueueCoreRPC(
+                RpcRequest(id: nextID, op: "openai_models", url: url),
+                requiresDatabase: false,
+                complete: complete
+            )
+            return nil
+        }
+        return run(["openai-models", "--url", url], priority: .userInitiated, complete: complete)
+    }
+
+    @discardableResult
+    func volumes(complete: @escaping @MainActor (EngineResponse) -> Void) -> Process? {
+        if usesCoreLibrary {
+            nextID &+= 1
+            enqueueCoreRPC(
+                RpcRequest(id: nextID, op: "volumes"),
+                requiresDatabase: true,
+                complete: complete
+            )
+            return nil
+        }
+        return run(["volumes"], complete: complete)
+    }
+
+    @discardableResult
+    func imageStatus(complete: @escaping @MainActor (EngineResponse) -> Void) -> Process? {
+        if usesCoreLibrary {
+            nextID &+= 1
+            enqueueCoreRPC(
+                RpcRequest(id: nextID, op: "image_status"),
+                requiresDatabase: true,
+                complete: complete
+            )
+            return nil
+        }
+        return run(["image-status"], complete: complete)
+    }
+
+    private func enqueueCoreRPC(_ request: RpcRequest, requiresDatabase: Bool,
+                                complete: @escaping @MainActor (EngineResponse) -> Void) {
+        let dbPath = requiresDatabase ? database.path : nil
+        rpcQueue.async {
+            let response: EngineResponse
+            do {
+                let payload = try CoreFFI.decodeEnvelope(request, expectedID: request.id, payloadKey: "result") { json in
+                    if let dbPath {
+                        return dbPath.withCString { db in lumen_rpc_json(db, json) }
+                    }
+                    return lumen_rpc_json(nil, json)
+                }
+                response = EngineResponse(exitStatus: 0, output: payload, errors: Data())
+            } catch {
+                let message = (error as? SearchFailure)?.detail ?? error.localizedDescription
+                response = EngineResponse(exitStatus: 1, output: Data(), errors: Data(message.utf8))
+            }
+            DispatchQueue.main.async { complete(response) }
+        }
+    }
+
+    private func semanticConfig(projector: URL? = nil) -> SemanticHandleConfig {
+        if let projector {
+            return SemanticHandleConfig(
+                database: database,
+                gemmaHome: gemmaHome,
+                openAIURL: nil,
+                openAIModel: nil,
+                projector: projector
+            )
+        }
+        let validOpenAI = textEmbeddingBackend.isValidLocalOpenAI
+        return SemanticHandleConfig(
+            database: database,
+            gemmaHome: gemmaHome,
+            openAIURL: validOpenAI ? textEmbeddingBackend.trimmedBaseURL : nil,
+            openAIModel: validOpenAI ? textEmbeddingBackend.trimmedModel : nil,
+            projector: nil
+        )
+    }
+
+    private func enqueueCoreSemantic(query: String, mode: String, limit: Int,
+                                     complete: @escaping SearchCompletion) {
+        let lane = semanticLane ?? {
+            let created = CoreSemanticLane(label: "lumen.core.semantic", config: semanticConfig(), idleTimeout: 300)
+            semanticLane = created
+            return created
+        }()
+        nextID &+= 1
+        let request = SearchRequest(id: nextID, query: query, mode: mode, limit: limit,
+                                    check_access: checksCachedHitAccess)
+        lane.enqueue(request) { result in
+            complete(result.flatMap { reply in
+                reply.hits.map { .success($0) } ?? .failure(SearchFailure("Invalid search response from lumen"))
+            })
+        }
+    }
+
+    private func enqueueCoreImages(query: String, projector: URL, limit: Int,
+                                   complete: @escaping SearchCompletion) {
+        if imageLaneProjector != projector { closeImages() }
+        let lane = imageLane ?? {
+            let created = CoreSemanticLane(
+                label: "lumen.core.image",
+                config: semanticConfig(projector: projector),
+                idleTimeout: 45
+            )
+            imageLane = created
+            imageLaneProjector = projector
+            return created
+        }()
+        nextID &+= 1
+        let request = SearchRequest(id: nextID, query: query, mode: "image", limit: limit,
+                                    check_access: checksCachedHitAccess)
+        lane.enqueue(request) { result in
+            complete(result.flatMap { reply in
+                reply.hits.map { .success($0) } ?? .failure(SearchFailure("Invalid search response from lumen"))
+            })
         }
     }
 
@@ -771,9 +965,14 @@ final class LauncherEngine {
         core?.discardQueued()
         connection?.discardQueued()
     }
-    func discardQueuedSemantic() { semanticConnection?.discardQueued() }
+    func discardQueuedSemantic() {
+        semanticLane?.discardQueued()
+        semanticConnection?.discardQueued()
+    }
 
     func closeSemantic() {
+        semanticLane?.stop()
+        semanticLane = nil
         semanticConnection?.stop()
         semanticConnection = nil
     }
@@ -781,12 +980,16 @@ final class LauncherEngine {
     private func closeSubprocesses() {
         connection?.stop()
         connection = nil
-        closeSemantic()
-        closeImages()
+        semanticConnection?.stop()
+        semanticConnection = nil
+        imageConnection?.stop()
+        imageConnection = nil
     }
 
     func close() {
         core?.close()
+        closeSemantic()
+        closeImages()
         closeSubprocesses()
     }
 
@@ -821,9 +1024,68 @@ struct SearchRequest: Encodable {
     var op: String? = nil
     var hits: [ValidationHit]? = nil
     var include_scope: Bool? = nil
+    var openai_url: String? = nil
+    var openai_model: String? = nil
     var path: String? = nil
     var snippet: String? = nil
     var max_chars: Int? = nil
+}
+
+private struct RpcRequest: Encodable {
+    let id: UInt64
+    let op: String
+    var roots: [String]? = nil
+    var filter: ContentFilter? = nil
+    var path: String? = nil
+    var openai_url: String? = nil
+    var openai_model: String? = nil
+    var url: String? = nil
+}
+
+private enum CoreFFI {
+    static func decodeReply<Request: Encodable, Reply: Decodable>(
+        _ request: Request,
+        call: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    ) throws -> Reply {
+        var bytes = try JSONEncoder().encode(request)
+        bytes.append(0)
+        let output = bytes.withUnsafeBytes { buffer in
+            call(buffer.bindMemory(to: CChar.self).baseAddress)
+        }
+        guard let output else { throw SearchFailure("Missing response from lumen core") }
+        defer { lumen_string_free(output) }
+        let data = Data(bytesNoCopy: output, count: strlen(output), deallocator: .none)
+        return try JSONDecoder().decode(Reply.self, from: data)
+    }
+
+    static func decodeEnvelope<Request: Encodable>(
+        _ request: Request,
+        expectedID: UInt64,
+        payloadKey: String,
+        call: (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    ) throws -> Data {
+        var bytes = try JSONEncoder().encode(request)
+        bytes.append(0)
+        let output = bytes.withUnsafeBytes { buffer in
+            call(buffer.bindMemory(to: CChar.self).baseAddress)
+        }
+        guard let output else { throw SearchFailure("Missing response from lumen core") }
+        defer { lumen_string_free(output) }
+        let data = Data(bytesNoCopy: output, count: strlen(output), deallocator: .none)
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw SearchFailure("Invalid response from lumen core")
+        }
+        if let id = object["id"] as? NSNumber {
+            guard id.uint64Value == expectedID else { throw SearchFailure("Invalid response from lumen core") }
+        } else if object["error"] == nil {
+            throw SearchFailure("Invalid response from lumen core")
+        }
+        if let error = object["error"] as? String { throw SearchFailure(error) }
+        guard let payload = object[payloadKey] else {
+            throw SearchFailure("Missing \(payloadKey) from lumen core")
+        }
+        return try JSONSerialization.data(withJSONObject: payload, options: [.fragmentsAllowed])
+    }
 }
 
 struct ValidationHit: Encodable {
@@ -886,17 +1148,10 @@ final class CoreSearchWorker: @unchecked Sendable {
 
     func request(_ request: SearchRequest) throws -> SearchReply {
         guard let handle = open() else { throw SearchFailure("no usable index; run lumen index first") }
-        var bytes = try JSONEncoder().encode(request)
-        bytes.append(0)
-        let output = bytes.withUnsafeBytes { buffer in
-            let json = buffer.bindMemory(to: CChar.self).baseAddress
-            return request.op == "validate" ? lumen_session_validate_json(handle, json)
-                                            : lumen_session_search_json(handle, json)
+        let reply: SearchReply = try CoreFFI.decodeReply(request) { json in
+            request.op == "validate" ? lumen_session_validate_json(handle, json)
+                                     : lumen_session_search_json(handle, json)
         }
-        guard let output else { throw SearchFailure("Missing response from lumen core") }
-        defer { lumen_string_free(output) }
-        let data = Data(bytesNoCopy: output, count: strlen(output), deallocator: .none)
-        let reply = try JSONDecoder().decode(SearchReply.self, from: data)
         guard reply.id == request.id || reply.id == nil && reply.error != nil else {
             throw SearchFailure("Invalid response from lumen core")
         }
@@ -906,43 +1161,21 @@ final class CoreSearchWorker: @unchecked Sendable {
 
     func requestStatus(_ request: SearchRequest) throws -> Data {
         guard let handle = open() else { throw SearchFailure("no usable index; run lumen index first") }
-        var bytes = try JSONEncoder().encode(request)
-        bytes.append(0)
-        let output = bytes.withUnsafeBytes { buffer in
-            lumen_session_status_json(handle, buffer.bindMemory(to: CChar.self).baseAddress)
+        return try CoreFFI.decodeEnvelope(request, expectedID: request.id, payloadKey: "status") { json in
+            lumen_session_status_json(handle, json)
         }
-        guard let output else { throw SearchFailure("Missing response from lumen core") }
-        defer { lumen_string_free(output) }
-        let data = Data(bytesNoCopy: output, count: strlen(output), deallocator: .none)
-        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw SearchFailure("Invalid response from lumen core")
-        }
-        if let id = object["id"] as? NSNumber {
-            guard id.uint64Value == request.id else { throw SearchFailure("Invalid response from lumen core") }
-        } else if object["error"] == nil {
-            throw SearchFailure("Invalid response from lumen core")
-        }
-        if let error = object["error"] as? String { throw SearchFailure(error) }
-        guard let statusObject = object["status"] else { throw SearchFailure("Missing status from lumen core") }
-        return try JSONSerialization.data(withJSONObject: statusObject)
     }
 
     func requestExcerpt(_ request: SearchRequest) throws -> String? {
         guard let handle = open() else { return nil }
-        var bytes = try JSONEncoder().encode(request)
-        bytes.append(0)
-        let output = bytes.withUnsafeBytes { buffer in
-            lumen_session_excerpt_json(handle, buffer.bindMemory(to: CChar.self).baseAddress)
-        }
-        guard let output else { throw SearchFailure("Missing response from lumen core") }
-        defer { lumen_string_free(output) }
-        let data = Data(bytesNoCopy: output, count: strlen(output), deallocator: .none)
         struct ExcerptReply: Decodable {
             let id: UInt64?
             let context: String?
             let error: String?
         }
-        let reply = try JSONDecoder().decode(ExcerptReply.self, from: data)
+        let reply: ExcerptReply = try CoreFFI.decodeReply(request) { json in
+            lumen_session_excerpt_json(handle, json)
+        }
         guard reply.id == request.id || reply.id == nil && reply.error != nil else {
             throw SearchFailure("Invalid response from lumen core")
         }
@@ -1000,7 +1233,11 @@ final class CoreSearchLane {
 
     func enqueueStatus(_ request: SearchRequest, complete: @escaping @MainActor (EngineResponse) -> Void) {
         if let index = queued.firstIndex(where: {
-            if case .status(let existing, _) = $0.job { return existing.include_scope == request.include_scope }
+            if case .status(let existing, _) = $0.job {
+                return existing.include_scope == request.include_scope
+                    && existing.openai_url == request.openai_url
+                    && existing.openai_model == request.openai_model
+            }
             return false
         }), case .status(_, let callbacks) = queued[index].job {
             queued[index] = Pending(job: .status(request, callbacks + [complete]), explicit: false, discardable: false)
@@ -1134,6 +1371,159 @@ final class CoreSearchConnection {
     func close() {
         nameLane.close()
         textLane.close()
+    }
+}
+
+struct SemanticHandleConfig: Equatable {
+    let database: URL
+    let gemmaHome: URL?
+    let openAIURL: String?
+    let openAIModel: String?
+    let projector: URL?
+}
+
+// The handle is confined to this serial queue until the worker's last reference
+// is released. The main actor only schedules requests, idle shutdowns, and replies.
+final class CoreSemanticWorker: @unchecked Sendable {
+    let queue: DispatchQueue
+    private let config: SemanticHandleConfig
+    private var handle: OpaquePointer?
+
+    init(label: String, config: SemanticHandleConfig) {
+        self.queue = DispatchQueue(label: label, qos: .userInitiated)
+        self.config = config
+    }
+
+    deinit {
+        lumen_semantic_close(handle)
+    }
+
+    func open() -> OpaquePointer? {
+        if let handle { return handle }
+        struct ConfigPayload: Encodable {
+            let gemma_home: String?
+            let openai_url: String?
+            let openai_model: String?
+            let projector: String?
+        }
+        let payload = ConfigPayload(
+            gemma_home: config.gemmaHome?.path,
+            openai_url: config.openAIURL,
+            openai_model: config.openAIModel,
+            projector: config.projector?.path
+        )
+        guard var bytes = try? JSONEncoder().encode(payload) else { return nil }
+        bytes.append(0)
+        handle = config.database.path.withCString { db in
+            bytes.withUnsafeBytes { buffer in
+                lumen_semantic_open_json(db, buffer.bindMemory(to: CChar.self).baseAddress)
+            }
+        }
+        return handle
+    }
+
+    func close() {
+        lumen_semantic_close(handle)
+        handle = nil
+    }
+
+    func request(_ request: SearchRequest) throws -> SearchReply {
+        guard let handle = open() else { throw SearchFailure("failed to open semantic search handle") }
+        let reply: SearchReply = try CoreFFI.decodeReply(request) { json in
+            lumen_semantic_search_json(handle, json)
+        }
+        guard reply.id == request.id || reply.id == nil && reply.error != nil else {
+            throw SearchFailure("Invalid response from lumen core")
+        }
+        if let error = reply.error { throw SearchFailure(error) }
+        return reply
+    }
+}
+
+@MainActor
+final class CoreSemanticLane {
+    private struct Pending {
+        let request: SearchRequest
+        let explicit: Bool
+        let complete: ServeCompletion
+    }
+
+    let worker: CoreSemanticWorker
+    private let idleTimeout: TimeInterval
+    private var generation: UInt64 = 0
+    private var active: Pending?
+    private var queued: [Pending] = []
+    private var idleWorkItem: DispatchWorkItem?
+    var isBusy: Bool { active != nil }
+
+    init(label: String, config: SemanticHandleConfig, idleTimeout: TimeInterval) {
+        self.worker = CoreSemanticWorker(label: label, config: config)
+        self.idleTimeout = idleTimeout
+    }
+
+    func enqueue(_ request: SearchRequest, explicit: Bool = false, complete: @escaping ServeCompletion) {
+        idleWorkItem?.cancel()
+        idleWorkItem = nil
+        let pending = Pending(request: request, explicit: explicit, complete: complete)
+        if explicit {
+            queued.insert(pending, at: 0)
+        } else {
+            if let mode = request.mode {
+                queued.removeAll { !$0.explicit && $0.request.mode == mode }
+            }
+            queued.append(pending)
+        }
+        sendNext()
+    }
+
+    func discardQueued() {
+        queued.removeAll { !$0.explicit }
+    }
+
+    func stop() {
+        idleWorkItem?.cancel()
+        idleWorkItem = nil
+        generation &+= 1
+        active = nil
+        queued.removeAll()
+        worker.queue.async { [worker] in worker.close() }
+    }
+
+    private func sendNext() {
+        guard !isBusy, !queued.isEmpty else { return }
+        idleWorkItem?.cancel()
+        idleWorkItem = nil
+        let next = queued.removeFirst(), generation = generation
+        active = next
+        worker.queue.async { [weak self, worker] in
+            let result = Result { try worker.request(next.request) }.mapError {
+                $0 as? SearchFailure ?? SearchFailure($0.localizedDescription)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == generation else { return }
+                self.active = nil
+                next.complete(result)
+                self.sendNext()
+                if self.active == nil && self.queued.isEmpty {
+                    self.armIdleTimeout()
+                }
+            }
+        }
+    }
+
+    private func armIdleTimeout() {
+        idleWorkItem?.cancel()
+        let armedGeneration = generation
+        let item = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == armedGeneration,
+                      self.active == nil, self.queued.isEmpty else { return }
+                self.idleWorkItem = nil
+                self.worker.queue.async { [worker = self.worker] in worker.close() }
+            }
+        }
+        idleWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + idleTimeout, execute: item)
     }
 }
 

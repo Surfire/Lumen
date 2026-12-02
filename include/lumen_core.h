@@ -10,6 +10,7 @@ extern "C" {
 #include <stdint.h>
 
 typedef struct LumenSessionHandle LumenSessionHandle;
+typedef struct LumenSemanticHandle LumenSemanticHandle;
 
 /* Open a read-only catalog. Paths must be nonempty NUL-terminated UTF-8. root_path may
  * be NULL; the saved catalog scope is authoritative, as with lumen serve.
@@ -20,16 +21,48 @@ LumenSessionHandle *lumen_session_open_lane(const char *database_path, const cha
 
 /* One NUL-terminated UTF-8 JSON request (no line framing). Use the lumen serve
  * name/text search, cached-hit validation, status, or excerpt fields; op may be omitted,
- * otherwise it must match the function. Replies carry id and hits/valid/status/context,
- * or error (with id if decoded). Free every reply with lumen_string_free. */
+ * otherwise it must match the function. Status accepts optional include_scope,
+ * openai_url, and openai_model (when both openai_* fields are set, status includes
+ * local_openai coverage and scope if include_scope is true). Replies carry id and
+ * hits/valid/status/context, or error (with id if decoded). Free every reply with
+ * lumen_string_free. */
 char *lumen_session_search_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_session_validate_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_session_status_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_session_excerpt_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_preview_xlsx_json(const uint8_t *bytes, size_t len);
 
+/* Stateless read-only JSON RPC. database_path must be nonempty NUL-terminated UTF-8 for
+ * "content_preview", "diagnose", "volumes", and "image_status", and may be NULL for
+ * "openai_models".
+ * Supported requests:
+ *   - {"id":u64,"op":"content_preview","roots":[str],"filter"?:ContentFilter}
+ *   - {"id":u64,"op":"diagnose","path":str,"openai_url"?:str,"openai_model"?:str}
+ *   - {"id":u64,"op":"openai_models","url":str}
+ *   - {"id":u64,"op":"volumes"}
+ *   - {"id":u64,"op":"image_status"}
+ * Replies carry {"id":u64,"result":<op_json>} or {"id"?:u64,"error":str}.
+ * Free every reply with lumen_string_free. */
+char *lumen_rpc_json(const char *database_path, const char *request_json);
+
+/* Open a stateful semantic/image search handle lazily without starting child runtimes.
+ * database_path must be nonempty NUL-terminated UTF-8. config_json is NUL-terminated
+ * UTF-8 JSON: {"gemma_home"?:str,"openai_url"?:str,"openai_model"?:str,"projector"?:str}.
+ * When projector is set, the handle opens ImageSearchSession lazily on first search;
+ * otherwise it opens GemmaSearchSession (local OpenAI when openai_url + openai_model are
+ * set, or built-in Gemma). Returns NULL on invalid pointers/JSON/config.
+ * Serialize all calls on each handle, including lumen_semantic_close. */
+LumenSemanticHandle *lumen_semantic_open_json(const char *database_path, const char *config_json);
+
+/* Execute a semantic or image query on a LumenSemanticHandle.
+ * Request JSON: {"id":u64,"query":str,"mode"?:"semantic"|"image","limit"?:usize,"check_access"?:bool}.
+ * Replies carry {"id":u64,"hits":[...]} or {"id"?:u64,"error":str}.
+ * Free every reply with lumen_string_free. */
+char *lumen_semantic_search_json(LumenSemanticHandle *handle, const char *request_json);
+
 /* NULL is a no-op. Release each non-NULL handle and reply exactly once. */
 void lumen_session_close(LumenSessionHandle *handle);
+void lumen_semantic_close(LumenSemanticHandle *handle);
 void lumen_string_free(char *ptr);
 
 /* macOS ships libarchive without SDK headers; expose only the ZIP reader ABI used by LauncherUpdater. */

@@ -98,7 +98,7 @@ final class LauncherImageSearch: ObservableObject {
         guard engine.hasDatabase, !loading else { return }
         readAttempted = true
         loading = true
-        _ = engine.run(["image-status"]) { [weak self] response in
+        engine.imageStatus { [weak self] response in
             guard let self else { return }
             self.loading = false
             if response.succeeded { self.scope = try? JSONDecoder().decode(ImageSearchScope.self, from: response.output) }

@@ -1326,7 +1326,7 @@ mod macos {
                 .unwrap(),
             );
             let sink = RefCell::<Option<Arc<Sink>>>::new(None);
-            let periodic = Duration::from_secs(2);
+            let periodic = Duration::from_secs(5);
             let started = Instant::now();
             let mut updates = 0;
             let result = maintain(
@@ -1335,7 +1335,7 @@ mod macos {
                 MaintenancePolicy {
                     periodic,
                     // Leave time for Updated to restore access before recovery.
-                    recovery_cooldown: Duration::from_millis(60),
+                    recovery_cooldown: Duration::from_millis(350),
                     persistent: false,
                     guarded_cache: false,
                     min_update_interval: Duration::from_millis(25),

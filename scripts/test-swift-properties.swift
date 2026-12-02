@@ -1795,6 +1795,15 @@ private func testCloudBoundaryAndPreviewRenderer() async throws {
         try propCheck(nestedOut.contains("[unclosed <a href=\"https://example.com\">link</a>"), "INV-79 unclosed outer bracket broke inner link: \(nestedOut)")
         try propCheck(nestedOut.contains("<em>ok</em>") && nestedOut.contains("a_b_c"), "INV-79 underscore regression: \(nestedOut)")
 
+        // Carbon Finding #4 (#34): inline HTML attribute containing backtick must not poison cachedDelimiterMatch
+        let htmlTickURL = tmp.appendingPathComponent("inv79-html-tick.md")
+        let htmlTickMD = "_x <span title=\"`\"> _y_ ` _z_w"
+        try Data(htmlTickMD.utf8).write(to: htmlTickURL)
+        guard let htmlTickOut = DocumentPreviewRenderer.render(url: htmlTickURL, format: .markdown, evidence: nil, isPending: { _ in false })?.html else {
+            throw TestFailure(message: "inv79-html-tick.md rendered nil")
+        }
+        try propCheck(htmlTickOut.contains("<em>y</em>"), "INV-79 stale delimiter cache across inline HTML backtick: \(htmlTickOut)")
+
         var increasingTicks = ""
         var tickRun = 1
         while increasingTicks.count < 50_000 {
@@ -1807,6 +1816,8 @@ private func testCloudBoundaryAndPreviewRenderer() async throws {
             ("50k-image-brackets", .markdown, String(repeating: "![", count: 25_000)),
             ("50k-lt-md", .markdown, String(repeating: "<", count: 50_000)),
             ("50k-lt-gt-md", .markdown, String(repeating: "<", count: 49_999) + ">"),
+            ("50k-lt-html-block-md", .markdown, "<div>\n" + String(repeating: "<", count: 49_990)),
+            ("50k-lt-quoted-gt-html-block-md", .markdown, "<div>\n" + String(repeating: "<", count: 49_990) + "\">"),
             ("50k-lt-html", .html, String(repeating: "<", count: 50_000)),
             ("50k-script-unclosed", .markdown, String(repeating: "<script>", count: 6_250)),
             ("50k-stars-run", .markdown, "x " + String(repeating: "*", count: 50_000)),

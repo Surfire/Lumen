@@ -2830,6 +2830,7 @@ private struct MarkdownRenderContext {
         var nextGT: Int? = nil
         var noMoreGT = false
         var failedDropTags: Set<String> = []
+        var htmlBacktickResets = 0
 
         while i < hi {
             let ch = chars[i]
@@ -2900,12 +2901,22 @@ private struct MarkdownRenderContext {
                         (chars[i + 1] == "/" && i + 2 < close && chars[i + 2].isASCII && chars[i + 2].isLetter)
                     )
                     if canStartTagOrLink {
+                        func advanceOverHTMLTag(to nextIndex: Int) {
+                            if chars[(i + 1)..<nextIndex].contains("`") {
+                                cachedDelimiterMatch.removeAll(keepingCapacity: true)
+                                if htmlBacktickResets < 32 {
+                                    htmlBacktickResets += 1
+                                    failedDelimiterFloor.removeAll(keepingCapacity: true)
+                                }
+                            }
+                            i = nextIndex
+                        }
                         let inside = String(chars[(i + 1)..<close])
                         let lowerInside = inside.lowercased()
                         if (lowerInside.hasPrefix("https://") || lowerInside.hasPrefix("http://")) && !inside.contains(" ") {
                             let escaped = DocumentPreviewRenderer.escapeHTML(inside)
                             out += "<a href=\"\(escaped)\">\(escaped)</a>"
-                            i = close + 1
+                            advanceOverHTMLTag(to: close + 1)
                             continue
                         }
                         // Strip dangerous inline container up to closing tag
@@ -2913,13 +2924,13 @@ private struct MarkdownRenderContext {
                            HTMLSanitizer.droppedContainerTags.contains(tagName) {
                             if !failedDropTags.contains(tagName) {
                                 if let endUpper = findClosingHTMLTagUpperBound(chars: chars, from: i, end: hi, tagName: tagName) {
-                                    i = endUpper
+                                    advanceOverHTMLTag(to: endUpper)
                                 } else {
                                     failedDropTags.insert(tagName)
-                                    i = close + 1
+                                    advanceOverHTMLTag(to: close + 1)
                                 }
                             } else {
-                                i = close + 1
+                                advanceOverHTMLTag(to: close + 1)
                             }
                             continue
                         }
@@ -2927,7 +2938,7 @@ private struct MarkdownRenderContext {
                         if isLikelyHTMLTag(inside) {
                             let snippet = String(chars[i...close])
                             out += sanitizeEmbeddedHTML(snippet)
-                            i = close + 1
+                            advanceOverHTMLTag(to: close + 1)
                             continue
                         }
                     }
@@ -3198,7 +3209,7 @@ private enum HTMLSanitizer {
         var out = String()
         out.reserveCapacity(chars.count)
         var i = 0
-        var noGTFrom = chars.count
+        var deadMask: [UInt8] = []
 
         while i < chars.count {
             if chars[i] != "<" {
@@ -3218,7 +3229,7 @@ private enum HTMLSanitizer {
             }
 
             // Find closing '>' outside quotes
-            guard let gt = findTagEnd(chars: chars, from: i + 1, noGTFrom: &noGTFrom) else {
+            guard let gt = findTagEnd(chars: chars, from: i + 1, deadMask: &deadMask) else {
                 out += "&lt;"
                 i += 1
                 continue
@@ -3403,24 +3414,43 @@ private enum HTMLSanitizer {
         return nil
     }
 
-    private static func findTagEnd(chars: [Character], from start: Int, noGTFrom: inout Int) -> Int? {
-        guard start < noGTFrom else { return nil }
+    private static func findTagEnd(chars: [Character], from start: Int, deadMask: inout [UInt8]) -> Int? {
+        guard start < chars.count else { return nil }
+        func stateBit(_ q: Character?) -> UInt8 {
+            if q == nil { return 1 }
+            return q == "\"" ? 2 : 4
+        }
         var i = start
         var quote: Character? = nil
-        var sawAnyGT = false
         while i < chars.count {
+            let bit = stateBit(quote)
+            if !deadMask.isEmpty && (deadMask[i] & bit) != 0 {
+                break
+            }
             let ch = chars[i]
             if let q = quote {
                 if ch == q { quote = nil }
-                else if ch == ">" { sawAnyGT = true }
             } else {
                 if ch == "\"" || ch == "'" { quote = ch }
                 else if ch == ">" { return i }
             }
             i += 1
         }
-        if !sawAnyGT {
-            noGTFrom = min(noGTFrom, start)
+        if deadMask.isEmpty {
+            deadMask = [UInt8](repeating: 0, count: chars.count)
+        }
+        var j = start
+        var qReplay: Character? = nil
+        while j < i {
+            let bit = stateBit(qReplay)
+            deadMask[j] |= bit
+            let ch = chars[j]
+            if let q = qReplay {
+                if ch == q { qReplay = nil }
+            } else if ch == "\"" || ch == "'" {
+                qReplay = ch
+            }
+            j += 1
         }
         return nil
     }

@@ -88,16 +88,36 @@ fn component_eq_macos(a: std::path::Component<'_>, b: std::path::Component<'_>) 
 
 #[cfg(windows)]
 fn component_eq_windows(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
-    use std::path::Component;
+    use std::path::{Component, Prefix};
     match (a, b) {
-        (Component::Prefix(px), Component::Prefix(py)) => {
-            px == py
-                || px
-                    .as_os_str()
-                    .to_str()
-                    .zip(py.as_os_str().to_str())
-                    .is_some_and(|(xs, ys)| xs.eq_ignore_ascii_case(ys))
-        }
+        (Component::Prefix(px), Component::Prefix(py)) => match (px.kind(), py.kind()) {
+            (
+                Prefix::Disk(da) | Prefix::VerbatimDisk(da),
+                Prefix::Disk(db) | Prefix::VerbatimDisk(db),
+            ) => da.eq_ignore_ascii_case(&db),
+            (
+                Prefix::UNC(sa, sha) | Prefix::VerbatimUNC(sa, sha),
+                Prefix::UNC(sb, shb) | Prefix::VerbatimUNC(sb, shb),
+            ) => {
+                let seg_eq = |x: &std::ffi::OsStr, y: &std::ffi::OsStr| {
+                    x == y
+                        || x.to_str().zip(y.to_str()).is_some_and(|(xs, ys)| {
+                            xs.eq_ignore_ascii_case(ys)
+                                || ((!xs.is_ascii() || !ys.is_ascii())
+                                    && xs.to_lowercase() == ys.to_lowercase())
+                        })
+                };
+                seg_eq(sa, sb) && seg_eq(sha, shb)
+            }
+            (ka, kb) => {
+                ka == kb
+                    || px
+                        .as_os_str()
+                        .to_str()
+                        .zip(py.as_os_str().to_str())
+                        .is_some_and(|(xs, ys)| xs.eq_ignore_ascii_case(ys))
+            }
+        },
         (Component::Normal(x), Component::Normal(y)) => {
             x == y
                 || x.to_str().zip(y.to_str()).is_some_and(|(xs, ys)| {
@@ -1412,7 +1432,7 @@ pub fn denied_by(path: &Path, rule: &Path) -> bool {
             .all(|prefix| {
                 actual.next().is_some_and(|part| match (part, prefix) {
                     (Component::Prefix(pa), Component::Prefix(pb)) => {
-                        windows_prefix_denied_match(pa, pb)
+                        windows_prefix_denied_match(pa.kind(), pb.kind())
                     }
                     (Component::Normal(pa), Component::Normal(pb)) => {
                         pa == pb
@@ -2308,6 +2328,24 @@ mod tests {
                 Path::new(r"d:\homes\alice\OneDrive\doc.md"),
                 Some(custom)
             ));
+            assert!(direct_home_provider_with(
+                Path::new(r"\\?\D:\Homes\Alice\OneDrive\doc.md"),
+                Some(custom)
+            ));
+            assert_eq!(
+                strip_prefix_folded(
+                    Path::new(r"\\?\D:\Homes\Alice\AppData\Roaming"),
+                    Path::new(r"D:\Homes\Alice")
+                ),
+                Some(Path::new(r"AppData\Roaming"))
+            );
+            assert_eq!(
+                strip_prefix_folded(
+                    Path::new(r"\\?\UNC\server\Share\dir"),
+                    Path::new(r"\\SERVER\share")
+                ),
+                Some(Path::new("dir"))
+            );
             assert!(!direct_home_provider_with(
                 Path::new(r"d:\homes\alice\Projects\OneDrive\doc.md"),
                 Some(custom)

@@ -1844,6 +1844,18 @@ mod tests {
         TempDirGuard(dir)
     }
 
+    fn canonical_db_path(path: &Path) -> String {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let text = canonical.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            text.into_owned()
+        }
+    }
+
     #[test]
     fn scans_temp_folder_and_queries_via_engine_handle() {
         let temp = make_temp_dir("scan-query");
@@ -2251,13 +2263,8 @@ mod tests {
         lumen::scan(&db_path, &scope).expect("scan db");
         lumen::index_content(&db_path, 16).expect("index content");
 
-        let canonical_note = fs::canonicalize(&note).unwrap_or_else(|_| note.clone());
-        let ex = engine.excerpt(
-            &canonical_note.to_string_lossy(),
-            Some("lumen-excerpt-token"),
-            None,
-            500,
-        );
+        let canonical_note = canonical_db_path(&note);
+        let ex = engine.excerpt(&canonical_note, Some("lumen-excerpt-token"), None, 500);
         assert!(
             ex.as_deref()
                 .is_some_and(|s| s.contains("lumen-excerpt-token")),
@@ -2272,12 +2279,7 @@ mod tests {
         // Once a session is open, excerpt() continues to work seamlessly via the existing session.
         assert!(engine.reload().unwrap());
         assert_eq!(engine.session_open_count.load(Ordering::Relaxed), 1);
-        let ex2 = engine.excerpt(
-            &canonical_note.to_string_lossy(),
-            Some("lumen-excerpt-token"),
-            None,
-            500,
-        );
+        let ex2 = engine.excerpt(&canonical_note, Some("lumen-excerpt-token"), None, 500);
         assert!(
             ex2.as_deref()
                 .is_some_and(|s| s.contains("lumen-excerpt-token"))
@@ -2375,8 +2377,7 @@ mod tests {
 
         // Populate pdf_page + document rows for `manual.pdf` directly so pdf_matched_page
         // can be verified across multi-page spans without needing an external PDF extractor.
-        let canonical_pdf = fs::canonicalize(&pdf).unwrap_or_else(|_| pdf.clone());
-        let pdf_path_str = canonical_pdf.to_string_lossy().into_owned();
+        let pdf_path_str = canonical_db_path(&pdf);
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             let item_id: i64 = conn

@@ -220,6 +220,17 @@ pub enum UiToHost {
     CancelGemmaDownload,
     TriggerGemmaIndex,
     OpenGemmaDir,
+    SetEmbeddingConfig {
+        backend: String,
+        local_openai_url: String,
+        local_openai_model: String,
+        gemma_mirror: String,
+    },
+    TestLocalOpenAiEmbedding {
+        url: String,
+        model: String,
+    },
+    ImportOfflineGemmaFile,
     SetAutoCheckUpdates {
         enabled: bool,
     },
@@ -663,11 +674,23 @@ pub struct SettingsSnapshot {
     pub scripts_folder: Option<String>,
     pub scripts: Vec<ScriptEntryView>,
     pub data_dir: String,
+    #[serde(default)]
+    pub is_portable: bool,
     pub gemma_status: LocalGemmaStatusView,
     pub ocr_status: ImageOcrStatusView,
     pub mft_status: MftStatusView,
     pub mft_acceleration_enabled: bool,
     pub gemma_semantic_enabled: bool,
+    #[serde(default)]
+    pub embedding_backend: String,
+    #[serde(default)]
+    pub local_openai_url: String,
+    #[serde(default)]
+    pub local_openai_model: String,
+    #[serde(default)]
+    pub gemma_mirror: String,
+    #[serde(default)]
+    pub local_openai_test_result: Option<String>,
     pub auto_check_updates: bool,
     pub update_status: UpdateStatusView,
 }
@@ -965,6 +988,17 @@ mod tests {
             UiToHost::CancelGemmaDownload,
             UiToHost::TriggerGemmaIndex,
             UiToHost::OpenGemmaDir,
+            UiToHost::SetEmbeddingConfig {
+                backend: "local_openai".to_string(),
+                local_openai_url: "http://127.0.0.1:11434/v1".to_string(),
+                local_openai_model: "nomic-embed-text".to_string(),
+                gemma_mirror: "hf_mirror".to_string(),
+            },
+            UiToHost::TestLocalOpenAiEmbedding {
+                url: "http://127.0.0.1:11434/v1".to_string(),
+                model: "nomic-embed-text".to_string(),
+            },
+            UiToHost::ImportOfflineGemmaFile,
             UiToHost::SetAutoCheckUpdates { enabled: false },
             UiToHost::CheckForUpdates,
             UiToHost::DownloadVerifiedUpdate,
@@ -1025,6 +1059,12 @@ mod tests {
         assert_eq!(legacy_snapshot.ocr_status, ImageOcrStatusView::default());
         assert_eq!(legacy_snapshot.mft_status, MftStatusView::default());
         assert_eq!(legacy_snapshot.update_status, UpdateStatusView::default());
+        assert!(!legacy_snapshot.is_portable);
+        assert_eq!(legacy_snapshot.embedding_backend, "");
+        assert_eq!(legacy_snapshot.local_openai_url, "");
+        assert_eq!(legacy_snapshot.local_openai_model, "");
+        assert_eq!(legacy_snapshot.gemma_mirror, "");
+        assert_eq!(legacy_snapshot.local_openai_test_result, None);
     }
 
     #[test]
@@ -1244,6 +1284,7 @@ mod tests {
                 argument: Some("target".to_string()),
             }],
             data_dir: r"C:\Users\alice\AppData\Local\Lumen".to_string(),
+            is_portable: false,
             gemma_status: LocalGemmaStatusView {
                 vulkan_available: true,
                 gpu_name: Some("NVIDIA GeForce RTX 4070".to_string()),
@@ -1279,6 +1320,11 @@ mod tests {
             },
             mft_acceleration_enabled: true,
             gemma_semantic_enabled: true,
+            embedding_backend: "gemma".to_string(),
+            local_openai_url: "http://127.0.0.1:11434/v1".to_string(),
+            local_openai_model: "nomic-embed-text".to_string(),
+            gemma_mirror: "huggingface".to_string(),
+            local_openai_test_result: Some("Connected (768 dims)".to_string()),
             auto_check_updates: true,
             update_status: UpdateStatusView {
                 state: "available".to_string(),
@@ -1517,5 +1563,53 @@ mod tests {
         .expect("decode legacy preview payload");
         assert_eq!(legacy_preview.total_pages, 0);
         assert_eq!(legacy_preview.current_page, 0);
+    }
+
+    #[test]
+    fn wave_c_embedding_and_portable_protocol_roundtrips() {
+        let set_cfg: UiToHost = serde_json::from_str(
+            r#"{"type":"set_embedding_config","backend":"local_openai","local_openai_url":"http://127.0.0.1:11434/v1","local_openai_model":"nomic-embed-text","gemma_mirror":"hf_mirror"}"#,
+        )
+        .expect("decode set_embedding_config");
+        assert_eq!(
+            set_cfg,
+            UiToHost::SetEmbeddingConfig {
+                backend: "local_openai".to_string(),
+                local_openai_url: "http://127.0.0.1:11434/v1".to_string(),
+                local_openai_model: "nomic-embed-text".to_string(),
+                gemma_mirror: "hf_mirror".to_string(),
+            }
+        );
+
+        let test_ep: UiToHost = serde_json::from_str(
+            r#"{"type":"test_local_openai_embedding","url":"http://127.0.0.1:11434/v1","model":"nomic-embed-text"}"#,
+        )
+        .expect("decode test_local_openai_embedding");
+        assert_eq!(
+            test_ep,
+            UiToHost::TestLocalOpenAiEmbedding {
+                url: "http://127.0.0.1:11434/v1".to_string(),
+                model: "nomic-embed-text".to_string(),
+            }
+        );
+
+        let import_file: UiToHost = serde_json::from_str(r#"{"type":"import_offline_gemma_file"}"#)
+            .expect("decode import_offline_gemma_file");
+        assert_eq!(import_file, UiToHost::ImportOfflineGemmaFile);
+
+        let snapshot = SettingsSnapshot {
+            is_portable: true,
+            data_dir: r"D:\Portable\Lumen\data".to_string(),
+            embedding_backend: "local_openai".to_string(),
+            local_openai_url: "http://127.0.0.1:11434/v1".to_string(),
+            local_openai_model: "nomic-embed-text".to_string(),
+            gemma_mirror: "hf_mirror".to_string(),
+            local_openai_test_result: Some("Connected (768 dims)".to_string()),
+            ..SettingsSnapshot::default()
+        };
+        let encoded = serde_json::to_string(&snapshot).expect("encode SettingsSnapshot");
+        let decoded: SettingsSnapshot =
+            serde_json::from_str(&encoded).expect("decode SettingsSnapshot");
+        assert_eq!(decoded, snapshot);
     }
 }

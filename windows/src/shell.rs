@@ -10,8 +10,8 @@ use crate::currency::CurrencyRateStore;
 use crate::engine::EngineHandle;
 use crate::frecency::FrecencyStore;
 use crate::gemma_runtime::{
-    GemmaHomeStatus, HardwareCapability, Sha256, default_gemma_home, detect_hardware_capability,
-    inspect_gemma_home,
+    GemmaHomeStatus, HardwareCapability, OfflineGemmaImportKind, Sha256,
+    detect_hardware_capability, inspect_gemma_home,
 };
 use crate::hotkey::{HotKeyConfig, HotKeyStatus};
 use crate::icons::FileIconCache;
@@ -262,11 +262,21 @@ pub enum HostEffect {
     OpenUrl(String),
     StartGemmaDownload {
         include_projector: bool,
+        mirror: String,
         cancel: Arc<AtomicBool>,
     },
     TriggerGemmaIndex,
     WarmGemmaSession,
     OpenGemmaDir(PathBuf),
+    TestLocalOpenAiEmbedding {
+        url: String,
+        model: String,
+    },
+    PickOfflineGemmaFile,
+    ImportOfflineGemmaFile {
+        src_path: PathBuf,
+        gemma_home: PathBuf,
+    },
     CheckForUpdates,
     DownloadVerifiedUpdate {
         manifest: WindowsReleaseManifest,
@@ -291,6 +301,24 @@ fn settings_window_title(is_zh: bool) -> &'static str {
     } else {
         "Lumen Settings"
     }
+}
+
+/// Win32 file dialog filter for importing offline Gemma assets (`.gguf` weights or runtime `.zip`).
+pub const OFFLINE_GEMMA_FILE_FILTER: &str =
+    "Gemma Assets (*.gguf;*.zip)\0*.gguf;*.zip\0All Files (*.*)\0*.*\0\0";
+
+/// Narrow adapter for selecting a local Gemma model, projector, or runtime archive.
+pub trait OfflineGemmaDialogAdapter {
+    fn pick_offline_gemma_file(&self) -> Option<PathBuf>;
+}
+
+#[cfg(any(windows, test))]
+fn parse_win32_filter_specs(filter: &str) -> Vec<(String, String)> {
+    let parts: Vec<&str> = filter.split('\0').filter(|s| !s.is_empty()).collect();
+    parts
+        .chunks_exact(2)
+        .map(|pair| (pair[0].to_string(), pair[1].to_string()))
+        .collect()
 }
 
 /// Default no-op `DialogAdapter` used until Wave 2 integrates `Win32DialogAdapter`.
@@ -367,6 +395,9 @@ pub struct HostCore {
     gemma_progress_pct: Option<u8>,
     gemma_status_msg: Option<String>,
     gemma_cancel: Arc<AtomicBool>,
+    local_openai_test_result: Option<String>,
+    #[cfg(test)]
+    gemma_home_override: Option<PathBuf>,
     update_status: UpdateStatusView,
     update_manifest: Option<WindowsReleaseManifest>,
     update_cancel: Arc<AtomicBool>,
@@ -435,7 +466,7 @@ impl HostCore {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
-            .unwrap_or_else(WinSettings::data_dir);
+            .unwrap_or_else(crate::paths::lumen_data_dir);
         let is_default_dir = settings_path == WinSettings::default_path();
 
         let frecency = FrecencyStore::load(data_dir.join("frecency.json"));
@@ -537,6 +568,9 @@ impl HostCore {
             gemma_progress_pct: None,
             gemma_status_msg: None,
             gemma_cancel: Arc::new(AtomicBool::new(false)),
+            local_openai_test_result: None,
+            #[cfg(test)]
+            gemma_home_override: None,
             update_status: UpdateStatusView {
                 state: "idle".to_string(),
                 ..UpdateStatusView::default()
@@ -914,8 +948,16 @@ impl HostCore {
         }
     }
 
+    fn gemma_home_dir(&self) -> PathBuf {
+        #[cfg(test)]
+        if let Some(ref override_dir) = self.gemma_home_override {
+            return override_dir.clone();
+        }
+        crate::paths::gemma_home()
+    }
+
     pub fn refresh_gemma_cache(&mut self) {
-        self.cached_gemma_home = Some(inspect_gemma_home(&default_gemma_home()));
+        self.cached_gemma_home = Some(inspect_gemma_home(&self.gemma_home_dir()));
         self.cached_gemma_counts = self.engine.gemma_coverage_counts();
     }
 
@@ -945,7 +987,7 @@ impl HostCore {
         let gemma_home = self
             .cached_gemma_home
             .clone()
-            .unwrap_or_else(|| inspect_gemma_home(&default_gemma_home()));
+            .unwrap_or_else(|| inspect_gemma_home(&self.gemma_home_dir()));
         let (semantic_chunks, image_vectors) = if self.cached_gemma_home.is_some() {
             self.cached_gemma_counts
         } else {
@@ -1020,11 +1062,17 @@ impl HostCore {
                 .map(|p| p.to_string_lossy().into_owned()),
             scripts: self.scripts.views(),
             data_dir: self.data_dir.to_string_lossy().into_owned(),
+            is_portable: crate::paths::is_portable(),
             gemma_status,
             ocr_status,
             mft_status,
             mft_acceleration_enabled: self.settings.mft_acceleration_enabled,
             gemma_semantic_enabled: self.settings.gemma_semantic_enabled,
+            embedding_backend: self.settings.embedding_backend.clone(),
+            local_openai_url: self.settings.local_openai_url.clone(),
+            local_openai_model: self.settings.local_openai_model.clone(),
+            gemma_mirror: self.settings.gemma_mirror.clone(),
+            local_openai_test_result: self.local_openai_test_result.clone(),
             auto_check_updates: self.settings.auto_check_updates,
             update_status: self.update_status.clone(),
         }
@@ -1555,6 +1603,7 @@ impl HostCore {
                     self.settings_snapshot_effect(),
                     HostEffect::StartGemmaDownload {
                         include_projector,
+                        mirror: self.settings.gemma_mirror.clone(),
                         cancel,
                     },
                 ]
@@ -1572,16 +1621,23 @@ impl HostCore {
             UiToHost::TriggerGemmaIndex => {
                 if self.gemma_indexing {
                     return vec![toast_info(self.t(
-                        "EmbeddingGemma 正在建立索引中",
-                        "EmbeddingGemma indexing already in progress",
+                        "语义索引正在建立中",
+                        "Semantic indexing already in progress",
                     ))];
                 }
                 self.gemma_indexing = true;
                 self.gemma_status_msg = Some(
-                    self.t(
-                        "正在校验 EmbeddingGemma 2 模型文件并建立索引…",
-                        "Verifying EmbeddingGemma 2 assets and indexing...",
-                    )
+                    if self.settings.embedding_backend == "local_openai" {
+                        self.t(
+                            "正在通过本地 OpenAI 服务建立语义索引…",
+                            "Indexing semantic embeddings via local OpenAI...",
+                        )
+                    } else {
+                        self.t(
+                            "正在校验 EmbeddingGemma 2 模型文件并建立索引…",
+                            "Verifying EmbeddingGemma 2 assets and indexing...",
+                        )
+                    }
                     .to_string(),
                 );
                 vec![
@@ -1589,7 +1645,55 @@ impl HostCore {
                     HostEffect::TriggerGemmaIndex,
                 ]
             }
-            UiToHost::OpenGemmaDir => vec![HostEffect::OpenGemmaDir(default_gemma_home())],
+            UiToHost::OpenGemmaDir => vec![HostEffect::OpenGemmaDir(self.gemma_home_dir())],
+            UiToHost::SetEmbeddingConfig {
+                backend,
+                local_openai_url,
+                local_openai_model,
+                gemma_mirror,
+            } => {
+                let prev_url = self.settings.local_openai_url.clone();
+                let prev_model = self.settings.local_openai_model.clone();
+                self.settings.set_embedding_config(
+                    &backend,
+                    &local_openai_url,
+                    &local_openai_model,
+                    &gemma_mirror,
+                );
+                if self.settings.local_openai_url != prev_url
+                    || self.settings.local_openai_model != prev_model
+                {
+                    self.local_openai_test_result = None;
+                }
+                let mut effects = self.persist_settings();
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(
+                    self.t("已更新语义模型设置", "Updated embedding settings"),
+                ));
+                effects
+            }
+            UiToHost::TestLocalOpenAiEmbedding { url, model } => {
+                self.local_openai_test_result = Some(
+                    self.t(
+                        "正在测试本地 Embedding 服务…",
+                        "Testing local embedding endpoint...",
+                    )
+                    .to_string(),
+                );
+                vec![
+                    self.settings_snapshot_effect(),
+                    HostEffect::TestLocalOpenAiEmbedding { url, model },
+                ]
+            }
+            UiToHost::ImportOfflineGemmaFile => {
+                if self.gemma_downloading {
+                    return vec![toast_info(self.t(
+                        "EmbeddingGemma 2 模型正在下载中",
+                        "EmbeddingGemma 2 download already in progress",
+                    ))];
+                }
+                vec![HostEffect::PickOfflineGemmaFile]
+            }
             UiToHost::SetAutoCheckUpdates { enabled } => {
                 self.settings.auto_check_updates = enabled;
                 let mut effects = self.persist_settings();
@@ -3288,6 +3392,110 @@ impl HostCore {
         effects
     }
 
+    /// Processes background Local OpenAI embedding endpoint test completion.
+    pub fn handle_local_openai_embedding_tested(
+        &mut self,
+        result: std::result::Result<usize, String>,
+    ) -> Vec<HostEffect> {
+        let mut effects = Vec::new();
+        match result {
+            Ok(dims) => {
+                let summary = if self.is_zh() {
+                    format!("连接成功（向量维度：{dims}）")
+                } else {
+                    format!("Connected ({dims} dims)")
+                };
+                self.local_openai_test_result = Some(summary.clone());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(summary));
+            }
+            Err(err) => {
+                let summary = if self.is_zh() {
+                    format!("连接失败：{err}")
+                } else {
+                    format!("Connection failed: {err}")
+                };
+                self.local_openai_test_result = Some(summary.clone());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_error(summary));
+            }
+        }
+        effects
+    }
+
+    /// Prompts for an offline Gemma asset via `picker` and transitions into background import.
+    pub fn pick_and_import_offline_gemma_with(
+        &mut self,
+        picker: &dyn OfflineGemmaDialogAdapter,
+    ) -> Vec<HostEffect> {
+        let Some(path) = picker.pick_offline_gemma_file() else {
+            return Vec::new();
+        };
+        self.begin_offline_gemma_import(path)
+    }
+
+    /// Transitions state for a selected offline Gemma asset path and emits the background import effect.
+    pub fn begin_offline_gemma_import(&mut self, src_path: PathBuf) -> Vec<HostEffect> {
+        self.gemma_status_msg = Some(
+            self.t(
+                "正在校验并导入本地 Gemma 文件…",
+                "Verifying and importing local Gemma asset...",
+            )
+            .to_string(),
+        );
+        vec![
+            self.settings_snapshot_effect(),
+            HostEffect::ImportOfflineGemmaFile {
+                src_path,
+                gemma_home: self.gemma_home_dir(),
+            },
+        ]
+    }
+
+    /// Processes background offline Gemma asset import completion on the host state machine.
+    pub fn handle_offline_gemma_imported(
+        &mut self,
+        result: std::result::Result<OfflineGemmaImportKind, String>,
+    ) -> Vec<HostEffect> {
+        self.refresh_gemma_cache();
+        let mut effects = Vec::new();
+        match result {
+            Ok(kind) => {
+                let kind_label = match kind {
+                    OfflineGemmaImportKind::Model => {
+                        self.t("EmbeddingGemma 2 文本模型", "EmbeddingGemma 2 text model")
+                    }
+                    OfflineGemmaImportKind::Projector => self.t(
+                        "EmbeddingGemma 2 图像投影模型",
+                        "EmbeddingGemma 2 image projector",
+                    ),
+                    OfflineGemmaImportKind::RuntimeArchive => {
+                        self.t("llama.cpp 运行时组件", "llama.cpp runtime")
+                    }
+                };
+                let msg = if self.is_zh() {
+                    format!("已校验并导入 {kind_label}")
+                } else {
+                    format!("Verified and imported {kind_label}")
+                };
+                self.gemma_status_msg = Some(msg.clone());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(msg));
+            }
+            Err(err) => {
+                let msg = if self.is_zh() {
+                    format!("导入本地 Gemma 文件失败：{err}")
+                } else {
+                    format!("Offline Gemma import failed: {err}")
+                };
+                self.gemma_status_msg = Some(msg.clone());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_error(msg));
+            }
+        }
+        effects
+    }
+
     /// Processes background update feed check results.
     pub fn handle_update_check_completed(
         &mut self,
@@ -3749,8 +3957,8 @@ mod windows_host {
     use crate::gemma_runtime::{
         GEMMA_MODEL_FILENAME, GEMMA_MODEL_SHA256, GEMMA_MODEL_SIZE, GEMMA_PROJECTOR_FILENAME,
         GEMMA_PROJECTOR_SHA256, GEMMA_PROJECTOR_SIZE, GemmaMirror, download_verified_file,
-        install_verified_runtime_archive, model_download_url, projector_download_url,
-        runtime_archive_spec, verify_file_size_and_sha256,
+        import_offline_gemma_asset, install_verified_runtime_archive, model_download_url,
+        projector_download_url, runtime_archive_spec, verify_file_size_and_sha256,
     };
     use crate::hotkey::HotKeyRegistration;
     use crate::icons::load_embedded_app_icon;
@@ -3780,7 +3988,7 @@ mod windows_host {
     use std::sync::mpsc::{self, Receiver, Sender};
     use windows::Win32::Foundation::{
         COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE,
-        HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+        HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
         DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -3790,7 +3998,10 @@ mod windows_host {
         CreateSolidBrush, DeleteObject, GetMonitorInfoW, HBRUSH, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
         MONITORINFO, MonitorFromPoint, MonitorFromWindow,
     };
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
     use windows::Win32::System::DataExchange::{
         AddClipboardFormatListener, GetClipboardSequenceNumber, RemoveClipboardFormatListener,
     };
@@ -3809,6 +4020,11 @@ mod windows_host {
         KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL,
         VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
         VK_UP, VK_V,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog,
+        SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -3929,6 +4145,12 @@ mod windows_host {
             result: Result<(usize, usize), String>,
         },
         GemmaSessionWarmed,
+        LocalOpenAiEmbeddingTested {
+            result: std::result::Result<usize, String>,
+        },
+        OfflineGemmaImported {
+            result: std::result::Result<OfflineGemmaImportKind, String>,
+        },
         UpdateCheckCompleted(UpdateCheckOutcome),
         AutoUpdateCheckCompleted(UpdateCheckOutcome),
         UpdateDownloadCompleted(Result<PathBuf, String>),
@@ -3973,6 +4195,83 @@ mod windows_host {
     impl Drop for ComStaGuard {
         fn drop(&mut self) {
             unsafe { CoUninitialize() };
+        }
+    }
+
+    struct Win32OfflineGemmaDialog<'a> {
+        owner: Option<HWND>,
+        title: &'a str,
+    }
+
+    impl OfflineGemmaDialogAdapter for Win32OfflineGemmaDialog<'_> {
+        fn pick_offline_gemma_file(&self) -> Option<PathBuf> {
+            struct FlexCoGuard(bool);
+            impl Drop for FlexCoGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
+                }
+            }
+            struct PwstrGuard(PWSTR);
+            impl Drop for PwstrGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        unsafe { CoTaskMemFree(Some(self.0.0.cast())) };
+                    }
+                }
+            }
+
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let _co = if hr == S_OK || hr == S_FALSE {
+                FlexCoGuard(true)
+            } else if hr == RPC_E_CHANGED_MODE {
+                FlexCoGuard(false)
+            } else {
+                return None;
+            };
+
+            let dialog: IFileOpenDialog =
+                unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+            let mut opts = unsafe { dialog.GetOptions() }.ok()?;
+            opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST;
+            unsafe { dialog.SetOptions(opts) }.ok()?;
+
+            let filter_pairs = parse_win32_filter_specs(OFFLINE_GEMMA_FILE_FILTER);
+            let filter_hstrings: Vec<(HSTRING, HSTRING)> = filter_pairs
+                .into_iter()
+                .map(|(name, spec)| (HSTRING::from(name), HSTRING::from(spec)))
+                .collect();
+            let filter_specs: Vec<COMDLG_FILTERSPEC> = filter_hstrings
+                .iter()
+                .map(|(name, spec)| COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(name.as_ptr()),
+                    pszSpec: PCWSTR(spec.as_ptr()),
+                })
+                .collect();
+            if !filter_specs.is_empty() {
+                let _ = unsafe { dialog.SetFileTypes(&filter_specs) };
+                let _ = unsafe { dialog.SetFileTypeIndex(1) };
+            }
+
+            let trimmed_title = self.title.trim();
+            if !trimmed_title.is_empty() {
+                let title_h = HSTRING::from(trimmed_title);
+                let _ = unsafe { dialog.SetTitle(&title_h) };
+            }
+
+            if unsafe { dialog.Show(self.owner) }.is_err() {
+                return None;
+            }
+            let item = unsafe { dialog.GetResult() }.ok()?;
+            let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+            let _pwstr_guard = PwstrGuard(pwstr);
+            if pwstr.is_null() {
+                return None;
+            }
+            let path_str = unsafe { pwstr.to_string() }.ok()?;
+            let trimmed = path_str.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
         }
     }
 
@@ -4900,6 +5199,58 @@ mod windows_host {
             cvar.notify_all();
         }
 
+        fn normalize_cmp_key(s: &str) -> String {
+            s.trim().replace('/', "\\").to_ascii_lowercase()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn emit_semantic_hits(
+            sem_hits: Vec<lumen::Hit>,
+            merged_rows: &mut Vec<ResultRow>,
+            seen_paths: &mut HashSet<String>,
+            seen_ids: &mut HashSet<String>,
+            highlight_terms: &[String],
+            file_icons: &Arc<FileIconCache>,
+            is_zh: bool,
+            frecency: &FrecencyStore,
+            now_ms: u64,
+            generation: u64,
+            tx: &Sender<SearchWorkerEvent>,
+            hwnd_raw: isize,
+        ) {
+            let mut appended: Vec<(i32, usize, ResultRow)> = Vec::new();
+            for (idx, hit) in sem_hits.into_iter().enumerate() {
+                let cmp = Self::normalize_cmp_key(&hit.path);
+                if !seen_paths.insert(cmp) {
+                    continue;
+                }
+                let row = hit_to_row_with_options(hit, highlight_terms, file_icons, is_zh, false);
+                if !seen_ids.insert(row.id.clone()) {
+                    continue;
+                }
+                let score = apply_frecency_bonus(68, &row, Some(frecency), now_ms);
+                appended.push((score, idx, row));
+            }
+            if !appended.is_empty() {
+                appended.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let mut added = false;
+                for (_, _, row) in appended {
+                    if merged_rows.len() >= 24 {
+                        break;
+                    }
+                    merged_rows.push(row);
+                    added = true;
+                }
+                if added {
+                    let _ = tx.send(SearchWorkerEvent::ResultsReady {
+                        generation,
+                        rows: merged_rows.clone(),
+                    });
+                    post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
+                }
+            }
+        }
+
         fn spawn_search_worker(&self) {
             let pending = Arc::clone(&self.pending_search);
             let engine = self.core.borrow().engine().clone();
@@ -4909,8 +5260,7 @@ mod windows_host {
             let tx = self.search_tx.clone();
             let hwnd_raw = self.hwnd.get();
 
-            let normalize_cmp_key =
-                |s: &str| -> String { s.trim().replace('/', "\\").to_ascii_lowercase() };
+            let normalize_cmp_key = Self::normalize_cmp_key;
             let is_row_dir = |row: &ResultRow| -> bool {
                 matches!(row.kind, ResultKind::QuickSwitchFolder)
                     || matches!(
@@ -5145,81 +5495,93 @@ mod windows_host {
                             }
                         }
 
-                        // 120ms total debounce (95ms remaining) before Gemma semantic search.
+                        // Try cached/warm semantic search first, then 120ms total debounce (95ms remaining)
+                        // before cold/remote semantic search (supporting both Gemma and local_openai).
                         if plan.allow_semantic
+                            && job.settings.gemma_semantic_enabled
                             && lexical_count < 5
-                            && engine.is_gemma_semantic_searchable()
                         {
-                            let abort_semantic = {
-                                let (lock, cvar) = &*pending;
-                                let mut guard = match lock.lock() {
-                                    Ok(g) => g,
-                                    Err(poison) => poison.into_inner(),
-                                };
-                                let deadline = Instant::now() + Duration::from_millis(95);
-                                while guard.is_none() && !is_stale(job.generation) {
-                                    let now = Instant::now();
-                                    if now >= deadline {
-                                        break;
-                                    }
-                                    let (next_guard, _) =
-                                        match cvar.wait_timeout(guard, deadline - now) {
-                                            Ok(res) => res,
-                                            Err(poison) => poison.into_inner(),
-                                        };
-                                    guard = next_guard;
-                                }
-                                is_stale(job.generation) || guard.is_some()
-                            };
-                            if abort_semantic {
-                                continue;
-                            }
-                            if let Ok(sem_hits) = engine.search_semantic(&plan.engine_query, 24) {
-                                if is_stale(job.generation) {
-                                    continue;
-                                }
-                                let mut appended: Vec<(i32, usize, ResultRow)> = Vec::new();
-                                for (idx, hit) in sem_hits.into_iter().enumerate() {
-                                    let cmp = normalize_cmp_key(&hit.path);
-                                    if !seen_paths.insert(cmp) {
-                                        continue;
-                                    }
-                                    let row = hit_to_row_with_options(
-                                        hit,
+                            let backend = job.settings.embedding_backend.as_str();
+                            let local_url = job.settings.local_openai_url.as_str();
+                            let local_model = job.settings.local_openai_model.as_str();
+                            let mut handled_semantic = false;
+                            if let Some(sem_hits) = engine.try_search_semantic_cached_with_config(
+                                &plan.engine_query,
+                                24,
+                                backend,
+                                local_url,
+                                local_model,
+                            ) {
+                                handled_semantic = true;
+                                if !is_stale(job.generation) {
+                                    Self::emit_semantic_hits(
+                                        sem_hits,
+                                        &mut merged_rows,
+                                        &mut seen_paths,
+                                        &mut seen_ids,
                                         &plan.highlight_terms,
                                         &file_icons,
                                         is_zh,
-                                        false,
-                                    );
-                                    if !seen_ids.insert(row.id.clone()) {
-                                        continue;
-                                    }
-                                    let score = apply_frecency_bonus(
-                                        68,
-                                        &row,
-                                        Some(&job.frecency),
+                                        &job.frecency,
                                         job.now_ms,
+                                        job.generation,
+                                        &tx,
+                                        hwnd_raw,
                                     );
-                                    appended.push((score, idx, row));
                                 }
-                                if !appended.is_empty() {
-                                    appended
-                                        .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                                    let mut added = false;
-                                    for (_, _, row) in appended {
-                                        if merged_rows.len() >= 24 {
+                            }
+                            let semantic_ready = if backend == "local_openai" {
+                                !local_model.trim().is_empty()
+                            } else {
+                                engine.is_gemma_semantic_searchable()
+                            };
+                            if !handled_semantic && semantic_ready {
+                                let abort_semantic = {
+                                    let (lock, cvar) = &*pending;
+                                    let mut guard = match lock.lock() {
+                                        Ok(g) => g,
+                                        Err(poison) => poison.into_inner(),
+                                    };
+                                    let deadline = Instant::now() + Duration::from_millis(95);
+                                    while guard.is_none() && !is_stale(job.generation) {
+                                        let now = Instant::now();
+                                        if now >= deadline {
                                             break;
                                         }
-                                        merged_rows.push(row);
-                                        added = true;
+                                        let (next_guard, _) =
+                                            match cvar.wait_timeout(guard, deadline - now) {
+                                                Ok(res) => res,
+                                                Err(poison) => poison.into_inner(),
+                                            };
+                                        guard = next_guard;
                                     }
-                                    if added && !is_stale(job.generation) {
-                                        let _ = tx.send(SearchWorkerEvent::ResultsReady {
-                                            generation: job.generation,
-                                            rows: merged_rows,
-                                        });
-                                        post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
-                                    }
+                                    is_stale(job.generation) || guard.is_some()
+                                };
+                                if abort_semantic {
+                                    continue;
+                                }
+                                if let Ok(sem_hits) = engine.search_semantic_with_config(
+                                    &plan.engine_query,
+                                    24,
+                                    backend,
+                                    local_url,
+                                    local_model,
+                                ) && !is_stale(job.generation)
+                                {
+                                    Self::emit_semantic_hits(
+                                        sem_hits,
+                                        &mut merged_rows,
+                                        &mut seen_paths,
+                                        &mut seen_ids,
+                                        &plan.highlight_terms,
+                                        &file_icons,
+                                        is_zh,
+                                        &job.frecency,
+                                        job.now_ms,
+                                        job.generation,
+                                        &tx,
+                                        hwnd_raw,
+                                    );
                                 }
                             }
                         }
@@ -5496,22 +5858,33 @@ mod windows_host {
                 });
         }
 
-        fn spawn_gemma_download(&self, include_projector: bool, cancel: Arc<AtomicBool>) {
+        fn spawn_gemma_download(
+            &self,
+            include_projector: bool,
+            mirror: &str,
+            cancel: Arc<AtomicBool>,
+        ) {
             let hwnd_raw = self.hwnd.get();
             let tx = self.aux_tx.clone();
             let is_zh = self.core.borrow().is_zh();
+            let (primary_mirror, fallback_mirror) =
+                if WinSettings::normalize_gemma_mirror(mirror) == "hf_mirror" {
+                    (GemmaMirror::HfMirror, GemmaMirror::HuggingFace)
+                } else {
+                    (GemmaMirror::HuggingFace, GemmaMirror::HfMirror)
+                };
             let _ = std::thread::Builder::new()
                 .name("lumen-win-gemma-dl".to_string())
                 .spawn(move || {
-                    let home = default_gemma_home();
+                    let home = crate::paths::gemma_home();
                     let status = inspect_gemma_home(&home);
                     let mut assets = vec![(
                         if is_zh { "文本模型" } else { "text model" },
                         home.join(GEMMA_MODEL_FILENAME),
                         GEMMA_MODEL_SIZE,
                         GEMMA_MODEL_SHA256,
-                        model_download_url(GemmaMirror::HuggingFace),
-                        model_download_url(GemmaMirror::HfMirror),
+                        model_download_url(primary_mirror),
+                        model_download_url(fallback_mirror),
                     )];
                     if include_projector {
                         assets.push((
@@ -5523,8 +5896,8 @@ mod windows_host {
                             home.join(GEMMA_PROJECTOR_FILENAME),
                             GEMMA_PROJECTOR_SIZE,
                             GEMMA_PROJECTOR_SHA256,
-                            projector_download_url(GemmaMirror::HuggingFace),
-                            projector_download_url(GemmaMirror::HfMirror),
+                            projector_download_url(primary_mirror),
+                            projector_download_url(fallback_mirror),
                         ));
                     }
                     let runtime_spec = if !status.has_runtime {
@@ -5712,12 +6085,48 @@ mod windows_host {
         fn spawn_gemma_index(&self) {
             let hwnd_raw = self.hwnd.get();
             let tx = self.aux_tx.clone();
-            let engine = self.core.borrow().engine().clone();
+            let (engine, backend, local_url, local_model) = {
+                let core = self.core.borrow();
+                let s = core.settings();
+                (
+                    core.engine().clone(),
+                    s.embedding_backend.clone(),
+                    s.local_openai_url.clone(),
+                    s.local_openai_model.clone(),
+                )
+            };
             let _ = std::thread::Builder::new()
                 .name("lumen-win-gemma-idx".to_string())
                 .spawn(move || {
-                    let result = engine.run_gemma_index_now().map_err(|e| e.to_string());
+                    let result = engine
+                        .run_embedding_index_now(&backend, &local_url, &local_model)
+                        .map_err(|e| e.to_string());
                     let _ = tx.send(AuxHostEvent::GemmaIndexFinished { result });
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
+        fn spawn_test_local_openai_embedding(&self, url: String, model: String) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-embed-test".to_string())
+                .spawn(move || {
+                    let result = EngineHandle::test_local_openai_embedding(&url, &model);
+                    let _ = tx.send(AuxHostEvent::LocalOpenAiEmbeddingTested { result });
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
+        fn spawn_import_offline_gemma(&self, src_path: PathBuf, gemma_home: PathBuf) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-gemma-import".to_string())
+                .spawn(move || {
+                    let result = import_offline_gemma_asset(&src_path, &gemma_home)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(AuxHostEvent::OfflineGemmaImported { result });
                     post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
                 });
         }
@@ -6122,6 +6531,17 @@ mod windows_host {
                         self.send_to_ui(msg);
                         self.resize_main_only();
                     }
+                    AuxHostEvent::LocalOpenAiEmbeddingTested { result } => {
+                        let effects = self
+                            .core
+                            .borrow_mut()
+                            .handle_local_openai_embedding_tested(result);
+                        self.execute_effects(effects);
+                    }
+                    AuxHostEvent::OfflineGemmaImported { result } => {
+                        let effects = self.core.borrow_mut().handle_offline_gemma_imported(result);
+                        self.execute_effects(effects);
+                    }
                     AuxHostEvent::UpdateCheckCompleted(outcome) => {
                         self.core
                             .borrow_mut()
@@ -6435,9 +6855,10 @@ mod windows_host {
                     }
                     HostEffect::StartGemmaDownload {
                         include_projector,
+                        mirror,
                         cancel,
                     } => {
-                        self.spawn_gemma_download(include_projector, cancel);
+                        self.spawn_gemma_download(include_projector, &mirror, cancel);
                     }
                     HostEffect::TriggerGemmaIndex => {
                         self.spawn_gemma_index();
@@ -6456,6 +6877,31 @@ mod windows_host {
                             };
                             self.send_toast(msg, true);
                         }
+                    }
+                    HostEffect::TestLocalOpenAiEmbedding { url, model } => {
+                        self.spawn_test_local_openai_embedding(url, model);
+                    }
+                    HostEffect::PickOfflineGemmaFile => {
+                        let is_zh = self.core.borrow().is_zh();
+                        let title = if is_zh {
+                            "选择本地 Gemma 模型或运行时文件"
+                        } else {
+                            "Select Local Gemma Asset (.gguf / .zip)"
+                        };
+                        let picker = Win32OfflineGemmaDialog {
+                            owner: self.settings_window.hwnd(),
+                            title,
+                        };
+                        if let Some(src_path) = picker.pick_offline_gemma_file() {
+                            let next = self.core.borrow_mut().begin_offline_gemma_import(src_path);
+                            self.execute_effects(next);
+                        }
+                    }
+                    HostEffect::ImportOfflineGemmaFile {
+                        src_path,
+                        gemma_home,
+                    } => {
+                        self.spawn_import_offline_gemma(src_path, gemma_home);
                     }
                     HostEffect::CheckForUpdates => {
                         self.spawn_check_for_updates();
@@ -6614,9 +7060,9 @@ mod windows_host {
             return Err(windows::core::Error::from_thread().into());
         }
 
-        let settings_path = WinSettings::default_path();
+        let settings_path = crate::paths::lumen_data_dir().join("settings.json");
         let settings = WinSettings::load(&settings_path).unwrap_or_default();
-        let engine = EngineHandle::open_default()?;
+        let engine = EngineHandle::open(&crate::paths::database_path())?;
         let locale = settings.locale.clone().unwrap_or_else(detect_user_locale);
         let startup_bookmarks_enabled = settings.bookmarks_enabled;
         let startup_scripts_enabled = settings.scripts_enabled;
@@ -9376,6 +9822,7 @@ mod tests {
             .find_map(|e| match e {
                 HostEffect::StartGemmaDownload {
                     include_projector: true,
+                    mirror: _,
                     cancel,
                 } => Some(Arc::clone(cancel)),
                 _ => None,
@@ -10054,6 +10501,151 @@ mod tests {
             e,
             HostEffect::SendToUi(HostToUi::Toast { message, is_error: true })
                 if message == "未找到该短语"
+        )));
+    }
+
+    struct MockOfflineGemmaDialog {
+        selected: Option<PathBuf>,
+    }
+
+    impl OfflineGemmaDialogAdapter for MockOfflineGemmaDialog {
+        fn pick_offline_gemma_file(&self) -> Option<PathBuf> {
+            self.selected.clone()
+        }
+    }
+
+    #[test]
+    fn wave_c_embedding_config_test_and_offline_import_transitions() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+        let isolated_gemma = temp.0.join("Gemma2");
+        core.gemma_home_override = Some(isolated_gemma.clone());
+
+        // 1. SetEmbeddingConfig updates settings, persists, and emits localized toast + snapshot.
+        let cfg_effs = core.handle_ui_message(UiToHost::SetEmbeddingConfig {
+            backend: "local_openai".to_string(),
+            local_openai_url: "http://127.0.0.1:11434/v1/".to_string(),
+            local_openai_model: "nomic-embed-text".to_string(),
+            gemma_mirror: "hf_mirror".to_string(),
+        });
+        assert!(cfg_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.embedding_backend == "local_openai"
+                    && s.local_openai_url == "http://127.0.0.1:11434/v1"
+                    && s.local_openai_model == "nomic-embed-text"
+                    && s.gemma_mirror == "hf_mirror"
+        )));
+        assert!(cfg_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { message, is_error: false })
+                if message == "已更新语义模型设置"
+        )));
+
+        // DownloadGemmaAssets propagates configured mirror (`hf_mirror`) into StartGemmaDownload.
+        let dl_effs = core.handle_ui_message(UiToHost::DownloadGemmaAssets {
+            include_projector: false,
+        });
+        assert!(dl_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::StartGemmaDownload {
+                include_projector: false,
+                mirror,
+                ..
+            } if mirror == "hf_mirror"
+        )));
+        let _ = core.handle_gemma_download_finished(Err("cancelled".into()), true);
+
+        // 2. TestLocalOpenAiEmbedding transitions pending -> success / failure + snapshot + toast.
+        let test_req = core.handle_ui_message(UiToHost::TestLocalOpenAiEmbedding {
+            url: "http://127.0.0.1:11434/v1".to_string(),
+            model: "nomic-embed-text".to_string(),
+        });
+        assert!(test_req.iter().any(|e| matches!(
+            e,
+            HostEffect::TestLocalOpenAiEmbedding { url, model }
+                if url == "http://127.0.0.1:11434/v1" && model == "nomic-embed-text"
+        )));
+        assert!(test_req.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.local_openai_test_result.is_some()
+        )));
+
+        let test_ok = core.handle_local_openai_embedding_tested(Ok(768));
+        assert!(test_ok.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.local_openai_test_result
+                    .as_deref()
+                    .is_some_and(|m| m.contains("768"))
+        )));
+        assert!(test_ok.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { message, is_error: false })
+                if message.contains("768")
+        )));
+
+        let test_err = core.handle_local_openai_embedding_tested(Err("connection refused".into()));
+        assert!(test_err.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { message, is_error: true })
+                if message.contains("connection refused")
+        )));
+
+        // 3. Mockable OfflineGemmaDialogAdapter + ImportOfflineGemmaFile transitions.
+        let specs = parse_win32_filter_specs(OFFLINE_GEMMA_FILE_FILTER);
+        assert_eq!(
+            specs,
+            vec![
+                (
+                    "Gemma Assets (*.gguf;*.zip)".to_string(),
+                    "*.gguf;*.zip".to_string()
+                ),
+                ("All Files (*.*)".to_string(), "*.*".to_string()),
+            ]
+        );
+
+        let pick_effs = core.handle_ui_message(UiToHost::ImportOfflineGemmaFile);
+        assert!(
+            pick_effs
+                .iter()
+                .any(|e| matches!(e, HostEffect::PickOfflineGemmaFile))
+        );
+
+        let cancelled_pick =
+            core.pick_and_import_offline_gemma_with(&MockOfflineGemmaDialog { selected: None });
+        assert!(cancelled_pick.is_empty());
+
+        let chosen_src = temp.0.join("embeddinggemma-300M-Q4_K_M.gguf");
+        let import_start = core.pick_and_import_offline_gemma_with(&MockOfflineGemmaDialog {
+            selected: Some(chosen_src.clone()),
+        });
+        assert!(import_start.iter().any(|e| matches!(
+            e,
+            HostEffect::ImportOfflineGemmaFile { src_path, gemma_home }
+                if src_path == &chosen_src && gemma_home == &isolated_gemma
+        )));
+
+        let import_ok = core.handle_offline_gemma_imported(Ok(OfflineGemmaImportKind::Model));
+        assert!(import_ok.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.gemma_status.status_message.is_some()
+        )));
+        assert!(import_ok.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast {
+                is_error: false,
+                ..
+            })
+        )));
+
+        let import_err = core.handle_offline_gemma_imported(Err("SHA-256 mismatch".into()));
+        assert!(import_err.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { message, is_error: true })
+                if message.contains("SHA-256 mismatch")
         )));
     }
 }

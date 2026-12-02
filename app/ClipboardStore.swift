@@ -373,6 +373,27 @@ final class ClipboardStore: @unchecked Sendable {
         defer { free(path) }
         return URL(fileURLWithPath: String(cString: path), isDirectory: true)
     }
+
+    private static let systemRootAliases: [(prefix: String, target: String)] = {
+        ["/var", "/tmp", "/etc"].compactMap { raw in
+            let resolved = canonicalStorageAnchor(URL(fileURLWithPath: raw, isDirectory: true)).path
+            return resolved != raw ? (raw, resolved) : nil
+        }
+    }()
+
+    private static func canonicalizeSystemRoot(_ url: URL) -> URL {
+        let path = url.path
+        for alias in systemRootAliases {
+            if path == alias.prefix {
+                return URL(fileURLWithPath: alias.target, isDirectory: true)
+            }
+            if path.hasPrefix(alias.prefix + "/") {
+                let suffix = String(path.dropFirst(alias.prefix.count))
+                return URL(fileURLWithPath: alias.target + suffix, isDirectory: url.hasDirectoryPath)
+            }
+        }
+        return url
+    }
     private static let databaseName = ".history.sqlite"
 
     let directory: URL
@@ -381,7 +402,7 @@ final class ClipboardStore: @unchecked Sendable {
     private var limit: Int
 
     init(directory: URL = ClipboardStore.defaultDirectory, limit: Int = ClipboardStore.defaultLimit) {
-        self.directory = directory
+        self.directory = Self.canonicalizeSystemRoot(directory)
         self.limit = Self.boundedLimit(limit)
     }
 
@@ -397,7 +418,11 @@ final class ClipboardStore: @unchecked Sendable {
     func contains(_ url: URL) -> Bool {
         let root = directory.path
         func isPrivate(_ path: String) -> Bool { path == root || path.hasPrefix(root + "/") }
-        return isPrivate(url.path) || isPrivate(url.resolvingSymlinksInPath().path)
+        let resolvedURL = url.resolvingSymlinksInPath()
+        return isPrivate(url.path)
+            || isPrivate(resolvedURL.path)
+            || isPrivate(Self.canonicalizeSystemRoot(url).path)
+            || isPrivate(Self.canonicalizeSystemRoot(resolvedURL).path)
     }
 
     static func normalizedAlias(_ raw: String) -> String? {

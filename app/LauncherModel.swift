@@ -389,6 +389,7 @@ final class Launcher: ObservableObject {
     }
 
     func setFileDialogContext(_ dialog: FileDialogContext?, finderFolders: [OpenFinderFolder]) {
+        guard !closed else { return }
         let nextFolders = dialog != nil ? finderFolders : []
         guard activeFileDialog != dialog || openFinderFolders != nextFolders else { return }
         let activatedWithFolders = activeFileDialog == nil && dialog != nil && !nextFolders.isEmpty
@@ -407,6 +408,7 @@ final class Launcher: ObservableObject {
     }
 
     func setActiveContext(_ context: CapturedContext?) {
+        guard !closed else { return }
         set(\.activeContext, to: context)
     }
 
@@ -537,7 +539,7 @@ final class Launcher: ObservableObject {
         appearanceMode = defaults?.string(forKey: "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
         fileDefaultAction = defaults?.string(forKey: "fileDefaultAction").flatMap(FileDefaultAction.init(rawValue:)) ?? .open
         indexStatus.onScopeChanged = { [weak self] nextScope in
-            guard let self else { return }
+            guard let self, !self.closed else { return }
             self.pauseEmbeddings()
             self.defaults?.set(nextScope.roots, forKey: "rootsPaths")
             self.defaults?.set(nextScope.allow, forKey: "allowPaths")
@@ -548,7 +550,7 @@ final class Launcher: ObservableObject {
         rebuildVisibleResults()
         shortcutChanges = shortcuts.objectWillChange.sink { [weak self] in
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, !self.closed else { return }
                 self.refreshFolderAliasStateIfNeeded()
                 self.rebuildVisibleResults()
                 self.reconcileSelection()
@@ -644,7 +646,7 @@ final class Launcher: ObservableObject {
     }
 
     func setSearchPresented(_ presented: Bool) {
-        guard isSearchPresented != presented else { return }
+        guard !closed, isSearchPresented != presented else { return }
         isSearchPresented = presented
         if presented {
             refreshSourcesOnOpen()
@@ -654,7 +656,7 @@ final class Launcher: ObservableObject {
     }
 
     func setSettingsPresented(_ presented: Bool) {
-        guard isSettingsPresented != presented else { return }
+        guard !closed, isSettingsPresented != presented else { return }
         isSettingsPresented = presented
         if presented {
             personalDataStore.refreshAuthorizationStatuses()
@@ -666,6 +668,7 @@ final class Launcher: ObservableObject {
     }
 
     func refreshSourcesOnOpen() {
+        guard !closed else { return }
         bookmarkLibrary.refreshIfNeeded()
         Task { @MainActor [weak self] in
             guard let self, !self.closed else { return }
@@ -680,6 +683,12 @@ final class Launcher: ObservableObject {
     func close() {
         closed = true
         embeddingStreamGeneration &+= 1
+        shortcutChanges?.cancel()
+        shortcutChanges = nil
+        storeChanges.removeAll()
+        applicationOpens?.cancel()
+        applicationOpens = nil
+        indexStatus.onScopeChanged = nil
         cancelSilentRefresh()
         cancelWatchRetry()
         textDebounce?.cancel()
@@ -828,6 +837,7 @@ final class Launcher: ObservableObject {
     }
 
     func setQuery(_ text: String) {
+        guard !closed else { return }
         let leavingImages = isImageSearch
         if leavingImages {
             imageProjector = nil
@@ -870,6 +880,7 @@ final class Launcher: ObservableObject {
     }
 
     func setImageQuery(_ text: String, projector: URL) {
+        guard !closed else { return }
         guard text != query || projector != imageProjector || !scopedDirectories.isEmpty || activeAliasFolder != nil else { return }
         if projector != imageProjector { engine.closeImages() }
         imageProjector = projector
@@ -900,7 +911,10 @@ final class Launcher: ObservableObject {
         !closed && launchMatches.contains(where: { $0.action == action })
     }
 
-    func retrySearch() { scheduleSearch() }
+    func retrySearch() {
+        guard !closed else { return }
+        scheduleSearch()
+    }
 
     func externalVolumesChanged() {
         guard hasQuery, canSearch, !closed else { return }
@@ -996,7 +1010,7 @@ final class Launcher: ObservableObject {
     }
 
     private func scheduleSearch(clearRows: Bool = false, keepAction: Bool = false) {
-        let shouldSearch = hasQuery && canSearch && (!isImageSearch || !scopePending)
+        let shouldSearch = !closed && hasQuery && canSearch && (!isImageSearch || !scopePending)
         // Keep the result surface intact while a replacement is pending. Old
         // rows are visual only until the current revision has been validated.
         invalidateSearch(clearRows: clearRows || !shouldSearch, keepAction: keepAction && shouldSearch)
@@ -1062,7 +1076,7 @@ final class Launcher: ObservableObject {
 
         if !oldRelated.isEmpty {
             validatePreviews(oldRelated, revision: revision) { [weak self] available in
-                guard let self, self.relatedRevision != revision else { return }
+                guard let self, !self.closed, self.relatedRevision != revision else { return }
                 related = available
                 publish()
             }
@@ -1076,7 +1090,7 @@ final class Launcher: ObservableObject {
         guard searchesText else { return }
         textDebounce = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(25))
-            guard !Task.isCancelled, let self, self.revision == revision else { return }
+            guard !Task.isCancelled, let self, !self.closed, self.revision == revision else { return }
             self.engine.search(fileQuery.engineQuery, mode: "text") { [weak self] response in
                 guard let self, self.revision == revision, !self.closed else { return }
                 switch response {
@@ -1096,7 +1110,7 @@ final class Launcher: ObservableObject {
     private func searchImages(_ query: String, projector: URL, revision: UInt64) {
         textDebounce = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(170))
-            guard !Task.isCancelled, let self, self.revision == revision else { return }
+            guard !Task.isCancelled, let self, !self.closed, self.revision == revision else { return }
             self.engine.searchImages(query, projector: projector) { [weak self] response in
                 guard let self, self.revision == revision, self.isImageSearch, !self.closed else { return }
                 switch response {
@@ -1421,7 +1435,7 @@ final class Launcher: ObservableObject {
         case .success(let hits):
             if tracksTextModel && localModelState != .ready { indexStatus.set(\.localModelState, to: .ready) }
             validatePreviews(hits.filter(\.isRelatedHit), revision: revision) { [weak self] available in
-                guard let self, self.relatedRevision == revision else { return }
+                guard let self, !self.closed, self.relatedRevision == revision else { return }
                 self.publishWithRelated(available)
                 self.set(\.semanticBusy, to: false)
             }
@@ -1446,7 +1460,14 @@ final class Launcher: ObservableObject {
             normalized.dimensions = nil
             normalized.signature = nil
         }
+        embeddingStreamGeneration &+= 1
+        let wasEmbeddingWriter = indexWork == .embeddings || embeddingState == .running || embeddingState == .pausing
         pauseEmbeddings(userInitiated: false)
+        if wasEmbeddingWriter {
+            if writer?.isRunning == true { writer?.terminate() }
+            writer = nil
+            if indexWork == .embeddings { indexStatus.set(\.indexWork, to: nil) }
+        }
         cancelModelCheck()
         if modelInspection?.isRunning == true {
             modelInspection?.terminate()
@@ -1840,7 +1861,7 @@ final class Launcher: ObservableObject {
         } else {
             indexStatus.set(\.embeddingState, to: .verifying)
             verifyLocalModel { [weak self] verified in
-                guard let self, self.embeddingState == .verifying else { return }
+                guard let self, !self.closed, self.embeddingState == .verifying else { return }
                 self.indexStatus.set(\.embeddingState, to: .idle)
                 if verified, self.canBuildEmbeddings { self.startEmbeddings() }
                 else { self.startContentIfReady() }
@@ -1934,8 +1955,10 @@ final class Launcher: ObservableObject {
         var lastBatch: EmbeddingBatch?
         var batchesSeen = 0
         var noProgress = false
+        var turnRollover = false
         writer = engine.run(arguments, onLine: { [weak self] line in
             guard let self, !self.closed, self.embeddingStreamGeneration == generation,
+                  !turnRollover,
                   let batch = try? JSONDecoder().decode(EmbeddingBatch.self, from: line) else { return }
             lastBatch = batch
             batchesSeen += 1
@@ -1949,12 +1972,8 @@ final class Launcher: ObservableObject {
             }
             if self.embeddingState == .running {
                 if let maxBatches, batchesSeen >= maxBatches, batch.has_more {
-                    self.embeddingStreamGeneration &+= 1
+                    turnRollover = true
                     self.writer?.terminate()
-                    self.writer = nil
-                    self.automaticBuildAttempted = false
-                    self.finishEmbeddings(.idle)
-                    self.onEmbeddingsTurnCompleted?()
                     return
                 }
                 let needsSettingsRefresh = self.isSettingsPresented &&
@@ -1971,6 +1990,10 @@ final class Launcher: ObservableObject {
             self.writer = nil
             if noProgress || self.embeddingState == .pausing {
                 self.finishEmbeddings(.paused)
+            } else if turnRollover {
+                self.automaticBuildAttempted = false
+                self.finishEmbeddings(.idle)
+                self.onEmbeddingsTurnCompleted?()
             } else if let lastBatch, !lastBatch.has_more, response.succeeded {
                 self.finishEmbeddings(.finished)
             } else if !response.succeeded || lastBatch == nil {
@@ -2054,7 +2077,7 @@ final class Launcher: ObservableObject {
         guard !scopePending, !closed, coverageUpdate == nil else { return }
         coverageUpdate = Task { @MainActor [weak self] in
             try? await Task.sleep(for: delay)
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !self.closed, !Task.isCancelled else { return }
             self.coverageUpdate = nil
             if self.coverageInFlight || self.coverageRead?.isRunning == true {
                 self.refreshCoverage(after: .milliseconds(250))

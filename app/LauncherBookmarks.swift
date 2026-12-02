@@ -374,8 +374,10 @@ final class BookmarkLibrary: ObservableObject {
             clearEntries()
             return
         }
-        if !force, let existing = inFlightTask {
-            await existing.value
+        if !force, inFlightTask != nil {
+            while !force, let existing = inFlightTask {
+                await existing.value
+            }
             return
         }
         if force {
@@ -481,7 +483,13 @@ final class BookmarkLibrary: ObservableObject {
                 )
             }.value
 
-            guard let self, !Task.isCancelled, self.enabled, self.generation == myGen else { return }
+            guard let self else { return }
+            defer {
+                if self.generation == myGen {
+                    self.inFlightTask = nil
+                }
+            }
+            guard !Task.isCancelled, self.enabled, self.generation == myGen else { return }
             let now = Date()
             self.lastSyncAt = now
             if outcome.rediscovered { self.lastDiscoveryAt = now }
@@ -495,11 +503,13 @@ final class BookmarkLibrary: ObservableObject {
                     self.count = outcome.orderedEntries.count
                 }
             }
-            self.inFlightTask = nil
         }
 
         inFlightTask = task
         await task.value
+        while let existing = inFlightTask {
+            await existing.value
+        }
     }
 
     func matches(_ query: String, limit: Int = 8) -> [(hit: BookmarkHit, score: Double)] {

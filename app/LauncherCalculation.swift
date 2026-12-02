@@ -326,7 +326,8 @@ struct CalculationResult: Equatable {
 
         let resolved = resolveYen(fromRaw: sourceCode, toRaw: targetCodeRaw, fullQuery: expression)
         guard let converted = rates.convert(amount, from: resolved.from, to: resolved.to),
-              let unitRate = rates.convert(1.0, from: resolved.from, to: resolved.to) else {
+              let unitRate = rates.convert(1.0, from: resolved.from, to: resolved.to),
+              converted.isFinite, unitRate.isFinite else {
             return nil
         }
 

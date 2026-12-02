@@ -381,6 +381,34 @@ private func testClipboardStorageAndPNGGuards(rng: inout SplitMix64) throws {
     try propCheck(nonVarAnchored.contains(anchorLink.appendingPathComponent(".history.sqlite")),
                   "contains failed for child through symlink pointing to anchored store")
 
+    // INV-67: ClipboardStore.init(directory:) canonicalizes raw /var/... and symlinked directories (including nonexistent leaf)
+    let rawTempSub = FileManager.default.temporaryDirectory
+        .appendingPathComponent("lumen-inv67-\(UUID().uuidString)", isDirectory: true)
+    let rawUncreatedLeaf = rawTempSub.appendingPathComponent("Clipboard", isDirectory: true)
+    try FileManager.default.createDirectory(at: rawTempSub, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: ClipboardStore.canonicalStorageAnchor(rawTempSub)) }
+    let rawVarStore = ClipboardStore(directory: rawUncreatedLeaf, limit: 10)
+    let expectedCanonicalLeaf = ClipboardStore.canonicalStorageAnchor(rawTempSub).appendingPathComponent("Clipboard", isDirectory: true)
+    try propCheck(rawVarStore.directory.path == expectedCanonicalLeaf.path,
+                  "ClipboardStore.init failed to canonicalize /var directory: \(rawVarStore.directory.path) != \(expectedCanonicalLeaf.path)")
+    try propCheck(rawVarStore.contains(rawUncreatedLeaf), "contains failed for raw /var directory")
+    try propCheck(rawVarStore.contains(rawUncreatedLeaf.appendingPathComponent(".history.sqlite")),
+                  "contains failed for raw /var .history.sqlite")
+    try propCheck(rawVarStore.contains(rawVarStore.directory.appendingPathComponent(".history.sqlite")),
+                  "contains failed for canonical /private/var .history.sqlite")
+    try propCheck(try rawVarStore.addText("inv67-ok", capturedAt: now, bundleID: nil, appName: nil),
+                  "raw /var ClipboardStore failed to write under O_NOFOLLOW_ANY")
+
+    let directSymlinkStore = ClipboardStore(directory: anchorLink, limit: 10)
+    var rejectedSymlinkRead = false
+    do { _ = try directSymlinkStore.items() } catch { rejectedSymlinkRead = true }
+    var rejectedSymlinkWrite = false
+    do { _ = try directSymlinkStore.addText("unsafe", capturedAt: now, bundleID: nil, appName: nil) } catch { rejectedSymlinkWrite = true }
+    try propCheck(rejectedSymlinkRead && rejectedSymlinkWrite,
+                  "ClipboardStore(directory: symlink) accepted unsafe symlinked storage instead of rejecting via O_NOFOLLOW_ANY")
+    try propCheck(!rawVarStore.contains(cwdAnchor.appendingPathComponent("unrelated/.history.sqlite")),
+                  "ClipboardStore.contains falsely matched unrelated path")
+
     // Permissions, dedup, and recency promotion
     try propCheck(try anchoredStore.addText("alpha", capturedAt: Date(timeIntervalSince1970: 100), bundleID: "b1", appName: "A1"), "first insert failed")
     try propCheck(try anchoredStore.addText("beta", capturedAt: Date(timeIntervalSince1970: 101), bundleID: "b2", appName: "A2"), "second insert failed")
@@ -650,6 +678,26 @@ private func testLauncherHighlight(rng: inout SplitMix64) throws {
     let namePinyin = LauncherHighlight("lny").text("蓝牙", size: 13, colorScheme: .light, mode: .name)
         .runs.filter { $0.foregroundColor != nil }
     try propCheck(actPinyin == ["蓝牙"] && namePinyin.isEmpty, "pinyin subsequence mode parity failed")
+
+    // 8. INV-69: Bridged NSString + Unicode + >512-char tail preservation and accurate styling from scanned
+    let longPrefix = "👩🏽‍💻 Cafe\u{301} 成都银行 alpha needle " + String(repeating: "z", count: 490)
+    let fullLong = longPrefix + " alpha tail"
+    let bridgedLong = NSMutableString(string: fullLong) as String
+    for src in [fullLong, bridgedLong] {
+        let attr = LauncherHighlight("alpha").text(src, size: 13, colorScheme: .light, mode: .literal)
+        try propCheck(String(attr.characters).utf8.elementsEqual(src.utf8), "INV-69 altered characters")
+        let painted = attr.runs.filter { $0.foregroundColor != nil }.map { String(attr[$0.range].characters) }
+        try propCheck(painted == ["alpha"], "INV-69 failed to paint prefix match or wrongly painted >512 tail: \(painted)")
+    }
+    for _ in 0..<min(50, gCases) {
+        let padLeft = rng.randomUnicodeString(scalarLength: 0...40)
+        let padRight = rng.randomUnicodeString(scalarLength: 0...40)
+        let combined = padLeft + " kneedle " + padRight
+        let bridged = NSMutableString(string: combined) as String
+        let attr = LauncherHighlight("kneedle").text(bridged, size: 13, colorScheme: .dark, mode: .name)
+        let painted = attr.runs.filter { $0.foregroundColor != nil }.map { String(attr[$0.range].characters) }
+        try propCheck(painted.contains("kneedle"), "INV-69 missed needle in bridged Unicode string: \(painted)")
+    }
 }
 
 // MARK: - Group C: ClipboardTemplateExpander & SnippetLibrary
@@ -1702,6 +1750,83 @@ private func testCloudBoundaryAndPreviewRenderer() async throws {
         let directCounts = try await evaluateWebKitMetaCounts(html: directInjected)
         try propCheck(directCounts.headCSP == 1 && directCounts.totalCSP == 1 && directCounts.scriptRan == 0,
                       "WKWebView live CSP enforcement failed on injectHeadSnippet: \(directCounts) html=\(directInjected.prefix(240))")
+
+        // INV-80: Paragraph trailing backslash hard line break parity (odd -> <br>, even -> literal backslash + \n)
+        let inv80URL = tmp.appendingPathComponent("inv80-breaks.md")
+        let inv80MD = """
+        odd1\\
+        next1
+
+        even2\\\\
+        next2
+
+        odd3\\\\\\
+        next3
+
+        even4\\\\\\\\
+        next4
+
+        **bold**\\
+        afterbold
+
+        endline\\
+        """
+        try Data(inv80MD.utf8).write(to: inv80URL)
+        guard let inv80Out = DocumentPreviewRenderer.render(url: inv80URL, format: .markdown, evidence: nil, isPending: { _ in false })?.html else {
+            throw TestFailure(message: "inv80.md rendered nil")
+        }
+        try propCheck(inv80Out.contains("<p>odd1<br>next1</p>"), "INV-80 odd=1 break failed: \(inv80Out)")
+        try propCheck(inv80Out.contains("<p>even2\\\nnext2</p>"), "INV-80 even=2 wrongly produced <br> or ate backslash: \(inv80Out)")
+        try propCheck(inv80Out.contains("<p>odd3\\<br>next3</p>"), "INV-80 odd=3 failed: \(inv80Out)")
+        try propCheck(inv80Out.contains("<p>even4\\\\\nnext4</p>"), "INV-80 even=4 failed: \(inv80Out)")
+        try propCheck(inv80Out.contains("<p><strong>bold</strong><br>afterbold</p>"), "INV-80 bold+backslash corrupted HTML: \(inv80Out)")
+        try propCheck(inv80Out.contains("<p>endline\\</p>"), "INV-80 trailing paragraph backslash stripped: \(inv80Out)")
+
+        // INV-79: Nested Markdown parity + <100ms O(N) performance across 50k adversarial inputs
+        let nestedURL = tmp.appendingPathComponent("inv79-nested.md")
+        let nestedMD = "***~~[x **y**](https://example.com)~~*** and `a *b*` and [unclosed [link](https://example.com) and _ok_ and a_b_c"
+        try Data(nestedMD.utf8).write(to: nestedURL)
+        guard let nestedOut = DocumentPreviewRenderer.render(url: nestedURL, format: .markdown, evidence: nil, isPending: { _ in false })?.html else {
+            throw TestFailure(message: "inv79-nested.md rendered nil")
+        }
+        try propCheck(nestedOut.contains("<strong><em><del><a href=\"https://example.com\">x <strong>y</strong></a></del></em></strong>"),
+                      "INV-79 nested emphasis/link regression: \(nestedOut)")
+        try propCheck(nestedOut.contains("<code>a *b*</code>"), "INV-79 inline code regression: \(nestedOut)")
+        try propCheck(nestedOut.contains("[unclosed <a href=\"https://example.com\">link</a>"), "INV-79 unclosed outer bracket broke inner link: \(nestedOut)")
+        try propCheck(nestedOut.contains("<em>ok</em>") && nestedOut.contains("a_b_c"), "INV-79 underscore regression: \(nestedOut)")
+
+        var increasingTicks = ""
+        var tickRun = 1
+        while increasingTicks.count < 50_000 {
+            increasingTicks += String(repeating: "`", count: tickRun) + "x"
+            tickRun += 1
+        }
+        let adversarialInputs: [(String, RichPreviewFormat, String)] = [
+            ("50k-lbracket", .markdown, String(repeating: "[", count: 50_000)),
+            ("50k-nested-brackets-no-paren", .markdown, String(repeating: "[", count: 25_000) + String(repeating: "]", count: 25_000)),
+            ("50k-image-brackets", .markdown, String(repeating: "![", count: 25_000)),
+            ("50k-lt-md", .markdown, String(repeating: "<", count: 50_000)),
+            ("50k-lt-gt-md", .markdown, String(repeating: "<", count: 49_999) + ">"),
+            ("50k-lt-html", .html, String(repeating: "<", count: 50_000)),
+            ("50k-script-unclosed", .markdown, String(repeating: "<script>", count: 6_250)),
+            ("50k-stars-run", .markdown, "x " + String(repeating: "*", count: 50_000)),
+            ("50k-stars-spaced", .markdown, String(repeating: "*a ", count: 16_667)),
+            ("50k-tildes-run", .markdown, "x " + String(repeating: "~", count: 50_000)),
+            ("50k-tildes-spaced", .markdown, String(repeating: "~~a ", count: 12_500)),
+            ("50k-underscores-spaced", .markdown, String(repeating: "_a ", count: 16_667)),
+            ("50k-underscores-intraword", .markdown, String(repeating: "_a ", count: 16_665) + "_z_w"),
+            ("50k-backticks-run", .markdown, "x " + String(repeating: "`", count: 50_000)),
+            ("50k-backticks-increasing", .markdown, "x " + increasingTicks),
+        ]
+        for (label, fmt, payload) in adversarialInputs {
+            let advURL = tmp.appendingPathComponent("adv-\(label).\(fmt == .html ? "html" : "md")")
+            try Data(payload.utf8).write(to: advURL)
+            let t0 = ContinuousClock.now
+            let renderedAdv = DocumentPreviewRenderer.render(url: advURL, format: fmt, evidence: nil, isPending: { _ in false })
+            let elapsed = t0.duration(to: .now)
+            try propCheck(renderedAdv != nil, "INV-79 adversarial input \(label) rendered nil")
+            try propCheck(elapsed < .milliseconds(100), "INV-79 adversarial input \(label) took \(elapsed) (>= 100ms)")
+        }
     }
 }
 
@@ -2184,6 +2309,279 @@ private func testStateMachinesAndBanners(rng: inout SplitMix64) async throws {
                   "SelectionContextBanner missing ⌘⇧⌫ shortcut badge or close button ink")
 }
 
+@MainActor
+private func testPhase2BCalculationBookmarksAndLauncherModel() async throws {
+    // 1. INV-75: CalculationResult.evaluate returns nil on IEEE-754 overflow instead of "inf"/"nan"
+    let extremeRates = CurrencyRateSnapshot(
+        base: "USD",
+        rates: ["USD": 1e-200, "JPY": 1e200, "EUR": 1e-200],
+        updatedDate: "2026-12-02",
+        fetchedAt: Date(),
+        isFallback: false
+    )
+    try propCheck(CalculationResult.evaluate("1e308 * 10") == nil, "INV-75 arithmetic overflow did not return nil")
+    try propCheck(CalculationResult.evaluate("10^400") == nil, "INV-75 power overflow did not return nil")
+    try propCheck(CalculationResult.evaluate("100 usd to jpy", rates: extremeRates) == nil,
+                  "INV-75 currency unitRate/converted overflow did not return nil")
+    try propCheck(CalculationResult.evaluate("1 usd to jpy", rates: extremeRates) == nil,
+                  "INV-75 unitRate overflow did not return nil")
+    let bigEurExpr = String(repeating: "9", count: 110) + " usd to eur"
+    if let res = CalculationResult.evaluate(bigEurExpr, rates: extremeRates) {
+        try propCheck(!res.display.lowercased().contains("inf") && !res.display.lowercased().contains("nan") &&
+                      !res.copyValue.lowercased().contains("inf") && !res.copyValue.lowercased().contains("nan"),
+                      "INV-75 leaked inf/nan: \(res)")
+    }
+    try propCheck(CalculationResult.evaluate("100 usd to cny")?.copyValue == "724.00",
+                  "INV-75 broke normal currency conversion")
+
+    // 2. INV-76: BookmarkLibrary.syncNow(force: false) awaits replacement task after force: true cancels in-flight sync
+    let bmDir = try makeTempDirectory("inv76-bookmarks")
+    defer { try? FileManager.default.removeItem(at: bmDir) }
+    let bmFile = bmDir.appendingPathComponent("Bookmarks")
+    func writeChromeBookmarks(entries: [(title: String, url: String)]) throws {
+        let children: [[String: Any]] = entries.map { item in
+            ["type": "url", "name": item.title, "url": item.url]
+        }
+        let payload: [String: Any] = [
+            "roots": [
+                "bookmark_bar": [
+                    "type": "folder",
+                    "name": "Bookmarks Bar",
+                    "children": children,
+                ]
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [])
+        try data.write(to: bmFile, options: .atomic)
+    }
+
+    try writeChromeBookmarks(entries: [("v0-seed", "https://example.invalid/v0")])
+    let bmSuite = "io.github.surfire.lumen.bm.\(UUID().uuidString)"
+    let bmDefaults = UserDefaults(suiteName: bmSuite)!
+    defer { bmDefaults.removePersistentDomain(forName: bmSuite) }
+    bmDefaults.set(true, forKey: BookmarkLibrary.enabledKey)
+    let bmSource = BookmarkSource(browser: "Chrome", kind: .chromiumJSON, url: bmFile)
+    let bmLib = BookmarkLibrary(defaults: bmDefaults, sources: [bmSource])
+    await Task.yield()
+    await bmLib.syncNow(force: true)
+    try propCheck(bmLib.count == 1 && !bmLib.matches("v0-seed").isEmpty, "INV-76 initial bookmark sync failed (count=\(bmLib.count))")
+
+    var verifiedForceReplacement = false
+    var largeSize = 20_000
+    for _ in 0..<4 {
+        let v1Entries = (0..<largeSize).map { ("old-v1-\($0)", "https://example.invalid/v1/\($0)") }
+        try writeChromeBookmarks(entries: v1Entries)
+        let t1 = Task { @MainActor in await bmLib.syncNow(force: true) }
+        await Task.yield()
+        if bmLib.count != 1 {
+            await t1.value
+            try writeChromeBookmarks(entries: [("v0-seed", "https://example.invalid/v0")])
+            await bmLib.syncNow(force: true)
+            largeSize *= 2
+            continue
+        }
+        let follower = Task { @MainActor in await bmLib.syncNow(force: false) }
+        await Task.yield()
+        if bmLib.count != 1 {
+            await t1.value
+            await follower.value
+            try writeChromeBookmarks(entries: [("v0-seed", "https://example.invalid/v0")])
+            await bmLib.syncNow(force: true)
+            largeSize *= 2
+            continue
+        }
+        try writeChromeBookmarks(entries: [("v2-updated-marker", "https://example.invalid/v2")])
+        let tForce = Task { @MainActor in await bmLib.syncNow(force: true) }
+        await follower.value
+        try propCheck(!bmLib.matches("v2-updated-marker").isEmpty && bmLib.count == 1,
+                      "INV-76 syncNow(force: false) returned before force: true replacement committed (count=\(bmLib.count))")
+        await t1.value
+        await tForce.value
+        verifiedForceReplacement = true
+        break
+    }
+    try propCheck(verifiedForceReplacement, "INV-76 did not exercise concurrent force replacement window")
+
+    // 3. INV-81 & INV-82: LauncherModel stale embedding generation isolation, !closed observers, and turn-rollover lease safety
+    let tmp = try makeTempDirectory("inv81-82")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let dbURL = tmp.appendingPathComponent("index.sqlite")
+    try Data("stub".utf8).write(to: dbURL)
+    let fakeBin = tmp.appendingPathComponent("fake-lumen-phase2b.py")
+    let script = #"""
+    #!/usr/bin/python3
+    import json, signal, sys, time
+    from pathlib import Path
+
+    tmp = Path(\#(String(reflecting: tmp.path)))
+    args = sys.argv[1:]
+    cmd = None
+    for a in args:
+        if a in ("serve", "status", "watch", "model-status", "embed"):
+            cmd = a
+            break
+
+    if cmd == "serve":
+        for line in sys.stdin:
+            req = json.loads(line)
+            with (tmp / "serve-queries").open("a") as f:
+                f.write(req.get("query", "") + "\n")
+            reply = {"id": req["id"], "hits": []}
+            sys.stdout.write(json.dumps(reply) + "\n")
+            sys.stdout.flush()
+    elif cmd == "status":
+        pending = not (tmp / "new-backend-unavail").exists()
+        print(json.dumps({
+            "items": 2, "documents": 2,
+            "scope": {"roots": [str(tmp)], "allow": [], "deny": [], "documents": True, "content_roots": [str(tmp)]},
+            "content": {"pending": 0, "checked": 2, "total": 2},
+            "gemma": {"documents_enabled": True, "embedded_chunks": 0, "skipped_chunks": 0, "pending": pending, "limited": False, "chunk_limit": 100}
+        }), flush=True)
+    elif cmd == "watch":
+        if "--help" in args:
+            print("watch --progress --cached-start", flush=True)
+        else:
+            print(json.dumps({"event": "ready"}), flush=True)
+            def stop_watch(*_):
+                sys.exit(0)
+            signal.signal(signal.SIGTERM, stop_watch)
+            while True:
+                time.sleep(0.2)
+    elif cmd == "model-status":
+        if "--openai-url" in args and (tmp / "new-backend-unavail").exists():
+            print(json.dumps({"available": False, "verified": False, "diagnostic": "endpoint offline"}), flush=True)
+            sys.exit(1)
+        print(json.dumps({"available": True, "verified": "--verify" in args}), flush=True)
+    elif cmd == "embed":
+        if (tmp / "inv81-mode").exists():
+            def on_term(*_):
+                time.sleep(0.15)
+                print(json.dumps({"new_embeddings": 99, "skipped_chunks": 0, "has_more": True}), flush=True)
+                sys.stderr.write("late-stale-error\n")
+                sys.stderr.flush()
+                (tmp / "inv81-old-exited").touch()
+                sys.exit(1)
+            signal.signal(signal.SIGTERM, on_term)
+            print(json.dumps({"new_embeddings": 1, "skipped_chunks": 0, "has_more": True}), flush=True)
+            (tmp / "inv81-started").touch()
+            while True:
+                time.sleep(0.2)
+        elif (tmp / "inv82-rollover-mode").exists():
+            lease = tmp / "writer.lease"
+            lease.write_text("held")
+            def on_term(*_):
+                time.sleep(0.12)
+                lease.unlink(missing_ok=True)
+                sys.exit(0)
+            signal.signal(signal.SIGTERM, on_term)
+            print(json.dumps({"new_embeddings": 1, "skipped_chunks": 0, "has_more": True}), flush=True)
+            while True:
+                time.sleep(0.2)
+    """#
+    try Data(script.utf8).write(to: fakeBin)
+    try propCheck(chmod(fakeBin.path, 0o755) == 0, "chmod fakeBin failed")
+
+    // INV-81: applyTextEmbeddingBackend invalidates old embedding stream generation before pauseEmbeddings
+    try Data().write(to: tmp.appendingPathComponent("inv81-mode"))
+    let s81 = "io.github.surfire.lumen.inv81.\(UUID().uuidString)"
+    let d81 = UserDefaults(suiteName: s81)!
+    defer { d81.removePersistentDomain(forName: s81) }
+    let eng81 = LauncherEngine(executable: fakeBin, database: dbURL, supportsStreamingBatches: true)
+    let m81 = Launcher(engine: eng81, defaults: d81, locale: "en")
+    defer { m81.close() }
+    m81.start(automaticallyIndex: false)
+    let d81Ready = ContinuousClock.now + .seconds(3)
+    while !(m81.canSearch && m81.canBuildEmbeddings) && ContinuousClock.now < d81Ready {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try propCheck(m81.canBuildEmbeddings, "INV-81 launcher never became ready")
+    m81.buildEmbeddings()
+    let d81Started = ContinuousClock.now + .seconds(3)
+    while !FileManager.default.fileExists(atPath: tmp.appendingPathComponent("inv81-started").path)
+            && ContinuousClock.now < d81Started {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try propCheck(m81.embeddingState == .running && m81.embeddingBatch?.new_embeddings == 1,
+                  "INV-81 embed stream did not start")
+
+    try Data().write(to: tmp.appendingPathComponent("new-backend-unavail"))
+    let nextCfg = TextEmbeddingBackendConfig(mode: .localOpenAI, baseURL: "http://127.0.0.1:18080/v1", model: "nomic", dimensions: nil, signature: nil)
+    m81.applyTextEmbeddingBackend(nextCfg)
+    let d81Exited = ContinuousClock.now + .seconds(3)
+    while !FileManager.default.fileExists(atPath: tmp.appendingPathComponent("inv81-old-exited").path)
+            && ContinuousClock.now < d81Exited {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    // Give main queue a tick to process any stale callback if generation guard were missing
+    try await Task.sleep(for: .milliseconds(50))
+    try propCheck(m81.embeddingState == .idle && m81.indexWork == nil &&
+                  m81.embeddingBatch == nil && m81.embeddingNotice == nil,
+                  "INV-81 stale embedding callback mutated new backend state: state=\(m81.embeddingState) work=\(String(describing: m81.indexWork)) batch=\(String(describing: m81.embeddingBatch)) notice=\(String(describing: m81.embeddingNotice))")
+    m81.close()
+
+    // INV-82 (Part 1): streamEmbeddings turn rollover invokes onEmbeddingsTurnCompleted ONLY after child exits and releases writer lease
+    try? FileManager.default.removeItem(at: tmp.appendingPathComponent("inv81-mode"))
+    try? FileManager.default.removeItem(at: tmp.appendingPathComponent("new-backend-unavail"))
+    try Data().write(to: tmp.appendingPathComponent("inv82-rollover-mode"))
+    let s82 = "io.github.surfire.lumen.inv82.\(UUID().uuidString)"
+    let d82 = UserDefaults(suiteName: s82)!
+    defer { d82.removePersistentDomain(forName: s82) }
+    let eng82 = LauncherEngine(executable: fakeBin, database: dbURL, supportsStreamingBatches: true)
+    let m82 = Launcher(engine: eng82, defaults: d82, locale: "en")
+    defer { m82.close() }
+    var turnCallbackSawLeaseReleased = false
+    var turnCallbackSawIdle = false
+    var turnCallbackCount = 0
+    m82.maxEmbeddingBatchesPerTurn = { 1 }
+    m82.onEmbeddingsTurnCompleted = {
+        turnCallbackCount += 1
+        turnCallbackSawLeaseReleased = !FileManager.default.fileExists(atPath: tmp.appendingPathComponent("writer.lease").path)
+        turnCallbackSawIdle = m82.embeddingState == .idle && m82.indexWork == nil && m82.embeddingNotice == nil
+    }
+    m82.start(automaticallyIndex: false)
+    let d82Ready = ContinuousClock.now + .seconds(3)
+    while !(m82.canSearch && m82.canBuildEmbeddings) && ContinuousClock.now < d82Ready {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    m82.buildEmbeddings()
+    let d82Turn = ContinuousClock.now + .seconds(3)
+    while turnCallbackCount == 0 && ContinuousClock.now < d82Turn {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try propCheck(turnCallbackCount == 1 && turnCallbackSawLeaseReleased && turnCallbackSawIdle,
+                  "INV-82 turn rollover callback fired before child released writer lease or settled idle (count=\(turnCallbackCount), leaseReleased=\(turnCallbackSawLeaseReleased), idle=\(turnCallbackSawIdle))")
+
+    // INV-82 (Part 2): Closed Launcher instances never dispatch new searches or mutate state from shortcutChanges or async observers
+    let folderTarget = tmp.appendingPathComponent("alias-dir", isDirectory: true)
+    try FileManager.default.createDirectory(at: folderTarget, withIntermediateDirectories: true)
+    let folderSC = SavedShortcut(id: UUID(), title: "AliasDir", alias: "ad", target: .folder(folderTarget.path), pinned: false, queryParameter: nil)
+    _ = m82.shortcuts.saveResult(folderSC)
+    m82.setQuery("ad alpha")
+    let d82Search = ContinuousClock.now + .seconds(3)
+    let serveQueriesURL = tmp.appendingPathComponent("serve-queries")
+    while !FileManager.default.fileExists(atPath: serveQueriesURL.path) && ContinuousClock.now < d82Search {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    let queriesBeforeClose = (try? String(contentsOf: serveQueriesURL, encoding: .utf8)) ?? ""
+    let queryBeforeClose = m82.query
+
+    m82.close()
+    // Mutate shortcuts (triggers shortcutChanges async block) and invoke search/focus observers after close
+    m82.shortcuts.remove(folderSC)
+    m82.shortcuts.objectWillChange.send()
+    m82.setQuery("post-close-query")
+    m82.retrySearch()
+    m82.setFileDialogContext(FileDialogContext(appPID: 123, appName: "Finder", appBundleID: "com.apple.finder", kind: .open), finderFolders: [])
+    m82.setSearchPresented(true)
+    try await Task.sleep(for: .milliseconds(100))
+
+    let queriesAfterClose = (try? String(contentsOf: serveQueriesURL, encoding: .utf8)) ?? ""
+    try propCheck(queriesAfterClose == queriesBeforeClose,
+                  "INV-82 closed Launcher dispatched new searches: before=\(queriesBeforeClose) after=\(queriesAfterClose)")
+    try propCheck(m82.query == queryBeforeClose && m82.activeFileDialog == nil && !m82.isSearchPresented,
+                  "INV-82 closed Launcher mutated state after close")
+}
+
 // MARK: - Entry Point
 
 @main
@@ -2244,6 +2642,9 @@ struct SwiftPropertyRunner {
         }
         try await runAsyncSuite("FileDialogBridge, Engine Timeout, Model Watch/Image & Banners (7969f22, 880a90f, bff8535, 7c68eef, b3c45cc, 819101e, d55ce1c)") {
             try await testStateMachinesAndBanners(rng: &rng)
+        }
+        try await runAsyncSuite("Phase 2B Invariants: Calculation Overflow, Bookmarks Sync, LauncherModel Races (INV-75, INV-76, INV-81, INV-82)") {
+            try await testPhase2BCalculationBookmarksAndLauncherModel()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

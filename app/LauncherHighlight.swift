@@ -91,19 +91,23 @@ struct LauncherHighlight {
 
     func text(_ value: String, size: CGFloat, colorScheme: ColorScheme, mode: Mode = .literal) -> AttributedString {
         // These rows truncate to a single line. Keep the full value, but only search and style its prefix.
-        let scanned = String(value.prefix(Self.maxCharacters))
+        let splitIndex = value.index(value.startIndex, offsetBy: Self.maxCharacters, limitedBy: value.endIndex) ?? value.endIndex
+        let scanned = String(value[..<splitIndex])
         let matches = ranges(in: scanned, mode: mode)
-        var text = AttributedString(value)
-        guard !matches.isEmpty else { return text }
+        guard !matches.isEmpty else { return AttributedString(value) }
+        var text = AttributedString(scanned)
         // Use a text-strength accent rather than the control tint (which can be pale in light mode).
         let tint = colorScheme == .dark ? Color(red: 0.60, green: 0.78, blue: 1)
             : Color(red: 0.07, green: 0.29, blue: 0.60)
         let style = AttributeContainer().foregroundColor(tint).font(.system(size: size, weight: .semibold))
-        // The scan starts at offset zero, so its indices refer to the same prefix of the attributed value.
+        // Style using scanned's own String.Index values directly, then append any unhighlighted tail.
         for match in matches {
             guard let start = AttributedString.Index(match.lowerBound, within: text),
                   let end = AttributedString.Index(match.upperBound, within: text) else { continue }
             text[start..<end].mergeAttributes(style)
+        }
+        if splitIndex < value.endIndex {
+            text.append(AttributedString(String(value[splitIndex...])))
         }
         return text
     }

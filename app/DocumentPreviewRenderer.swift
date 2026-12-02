@@ -2378,16 +2378,23 @@ private struct MarkdownRenderContext {
             }
             var joined = String()
             for (idx, pLine) in paraLines.enumerated() {
-                if idx > 0 {
-                    let prev = paraLines[idx - 1]
-                    if prev.hasSuffix("  ") || prev.hasSuffix("\\") {
-                        if prev.hasSuffix("\\") && !joined.isEmpty { joined.removeLast() }
+                let hasNext = idx + 1 < paraLines.count
+                var trailingBackslashes = 0
+                if hasNext {
+                    for ch in pLine.reversed() {
+                        if ch == "\\" { trailingBackslashes += 1 } else { break }
+                    }
+                }
+                let oddBackslashBreak = hasNext && (trailingBackslashes % 2 == 1)
+                let rawLine = oddBackslashBreak ? String(pLine.dropLast()) : pLine
+                joined += renderInline(rawLine)
+                if hasNext {
+                    if oddBackslashBreak || pLine.hasSuffix("  ") {
                         joined += "<br>"
                     } else {
                         joined += "\n"
                     }
                 }
-                joined += renderInline(pLine)
             }
             out += "<p>\(joined)</p>\n"
         }
@@ -2678,17 +2685,157 @@ private struct MarkdownRenderContext {
 
     // MARK: Inline Parser
 
-    private mutating func renderInline(_ input: String) -> String {
-        let chars = Array(input)
-        var out = String()
-        out.reserveCapacity(chars.count + 16)
-        var i = 0
+    private static let maxInlineDepth = 128
 
-        while i < chars.count {
+    private struct DelimiterKey: Hashable {
+        let delimiter: Character
+        let count: Int
+    }
+
+    private struct InlineIndexCache {
+        let chars: [Character]
+        let matchBracket: [Int]
+        let matchParen: [Int]
+        private var backtickRunsByCount: [Int: [Int]]?
+
+        init(_ chars: [Character]) {
+            self.chars = chars
+            var mb = [Int](repeating: -1, count: chars.count)
+            var mp = [Int](repeating: -1, count: chars.count)
+            var bStack: [Int] = []
+            var pStack: [Int] = []
+            var k = 0
+            while k < chars.count {
+                let c = chars[k]
+                if c == "\\" {
+                    k += 2
+                    continue
+                }
+                if c == "[" {
+                    bStack.append(k)
+                } else if c == "]" {
+                    if let open = bStack.popLast() {
+                        mb[open] = k
+                    }
+                } else if c == "(" {
+                    pStack.append(k)
+                } else if c == ")" {
+                    if let open = pStack.popLast() {
+                        mp[open] = k
+                    }
+                }
+                k += 1
+            }
+            self.matchBracket = mb
+            self.matchParen = mp
+        }
+
+        private mutating func ensureBacktickIndex() -> [Int: [Int]] {
+            if let existing = backtickRunsByCount { return existing }
+            var map: [Int: [Int]] = [:]
+            var idx = 0
+            while idx < chars.count {
+                if chars[idx] == "`" {
+                    let start = idx
+                    var run = 0
+                    while idx + run < chars.count && chars[idx + run] == "`" { run += 1 }
+                    map[run, default: []].append(start)
+                    idx += run
+                } else {
+                    idx += 1
+                }
+            }
+            backtickRunsByCount = map
+            return map
+        }
+
+        mutating func findClosingTicks(
+            from start: Int,
+            end: Int,
+            count: Int,
+            failedTickStart: inout [Int: Int]
+        ) -> Int? {
+            if let floor = failedTickStart[count], start >= floor {
+                return nil
+            }
+            if let runs = backtickRunsByCount {
+                return lookupBacktickRun(runs: runs, from: start, end: end, count: count, failedTickStart: &failedTickStart)
+            }
+
+            var i = start
+            var steps = 0
+            while i < end {
+                steps += 1
+                if steps > 64 && chars.count > 128 {
+                    let runs = ensureBacktickIndex()
+                    return lookupBacktickRun(runs: runs, from: start, end: end, count: count, failedTickStart: &failedTickStart)
+                }
+                if chars[i] == "`" {
+                    var run = 0
+                    while i + run < end && chars[i + run] == "`" { run += 1 }
+                    if run == count { return i }
+                    i += run
+                } else {
+                    i += 1
+                }
+            }
+            failedTickStart[count] = min(failedTickStart[count] ?? end, start)
+            return nil
+        }
+
+        private func lookupBacktickRun(
+            runs: [Int: [Int]],
+            from start: Int,
+            end: Int,
+            count: Int,
+            failedTickStart: inout [Int: Int]
+        ) -> Int? {
+            guard let list = runs[count], !list.isEmpty else {
+                failedTickStart[count] = min(failedTickStart[count] ?? end, start)
+                return nil
+            }
+            var lo = 0
+            var hi = list.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if list[mid] < start { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < list.count && list[lo] < end {
+                return list[lo]
+            }
+            failedTickStart[count] = min(failedTickStart[count] ?? end, start)
+            return nil
+        }
+    }
+
+    private mutating func renderInline(_ input: String) -> String {
+        guard !input.isEmpty else { return "" }
+        var cache = InlineIndexCache(Array(input))
+        return renderInlineRange(0..<cache.chars.count, cache: &cache, depth: 0)
+    }
+
+    private mutating func renderInlineRange(_ range: Range<Int>, cache: inout InlineIndexCache, depth: Int) -> String {
+        guard depth < Self.maxInlineDepth else {
+            return DocumentPreviewRenderer.escapeHTML(String(cache.chars[range]))
+        }
+        let chars = cache.chars
+        let hi = range.upperBound
+        var out = String()
+        out.reserveCapacity(range.count + 16)
+        var i = range.lowerBound
+
+        var failedTickStart: [Int: Int] = [:]
+        var failedDelimiterFloor: [DelimiterKey: Int] = [:]
+        var cachedDelimiterMatch: [DelimiterKey: (minStart: Int, matchEnd: Int)] = [:]
+        var nextGT: Int? = nil
+        var noMoreGT = false
+        var failedDropTags: Set<String> = []
+
+        while i < hi {
             let ch = chars[i]
 
             // Backslash escape
-            if ch == "\\" && i + 1 < chars.count {
+            if ch == "\\" && i + 1 < hi {
                 let next = chars[i + 1]
                 if "\\`*_{}[]()#+-.!|~<>\"'".contains(next) {
                     out += DocumentPreviewRenderer.escapeHTML(String(next))
@@ -2700,8 +2847,8 @@ private struct MarkdownRenderContext {
             // Inline code span (`...`)
             if ch == "`" {
                 var ticks = 0
-                while i + ticks < chars.count && chars[i + ticks] == "`" { ticks += 1 }
-                if let closeIdx = findClosingTicks(chars: chars, from: i + ticks, count: ticks) {
+                while i + ticks < hi && chars[i + ticks] == "`" { ticks += 1 }
+                if let closeIdx = cache.findClosingTicks(from: i + ticks, end: hi, count: ticks, failedTickStart: &failedTickStart) {
                     var content = String(chars[(i + ticks)..<closeIdx])
                     if content.count >= 2 && content.hasPrefix(" ") && content.hasSuffix(" ") && !content.allSatisfy({ $0 == " " }) {
                         content = String(content.dropFirst().dropLast())
@@ -2716,9 +2863,9 @@ private struct MarkdownRenderContext {
             }
 
             // Image ![alt](url)
-            if ch == "!" && i + 1 < chars.count && chars[i + 1] == "[" {
-                if let parsed = parseBracketLink(chars: chars, openBracket: i + 1) {
-                    out += renderMarkdownImage(alt: parsed.label, rawURL: parsed.url, title: parsed.title)
+            if ch == "!" && i + 1 < hi && chars[i + 1] == "[" {
+                if let parsed = parseBracketLink(cache: cache, openBracket: i + 1, end: hi) {
+                    out += renderMarkdownImage(alt: String(chars[parsed.labelRange]), rawURL: parsed.url, title: parsed.title)
                     i = parsed.nextIndex
                     continue
                 }
@@ -2726,8 +2873,8 @@ private struct MarkdownRenderContext {
 
             // Link [label](url)
             if ch == "[" {
-                if let parsed = parseBracketLink(chars: chars, openBracket: i) {
-                    let innerHTML = renderInline(parsed.label)
+                if let parsed = parseBracketLink(cache: cache, openBracket: i, end: hi) {
+                    let innerHTML = renderInlineRange(parsed.labelRange, cache: &cache, depth: depth + 1)
                     if let safeHref = HTMLSanitizer.sanitizeHref(parsed.url) {
                         let titleAttr = parsed.title.isEmpty ? "" : " title=\"\(DocumentPreviewRenderer.escapeHTML(parsed.title))\""
                         out += "<a href=\"\(DocumentPreviewRenderer.escapeHTML(safeHref))\"\(titleAttr)>\(innerHTML)</a>"
@@ -2741,35 +2888,48 @@ private struct MarkdownRenderContext {
 
             // Inline HTML or Autolink <...>
             if ch == "<" {
-                // Autolink <https://...>
-                if let close = chars[i...].firstIndex(of: ">") {
-                    let inside = String(chars[(i + 1)..<close])
-                    let lowerInside = inside.lowercased()
-                    if (lowerInside.hasPrefix("https://") || lowerInside.hasPrefix("http://")) && !inside.contains(" ") {
-                        let escaped = DocumentPreviewRenderer.escapeHTML(inside)
-                        out += "<a href=\"\(escaped)\">\(escaped)</a>"
-                        i = close + 1
-                        continue
-                    }
-                    // Strip dangerous inline container up to closing tag
-                    if let tagName = leadingHTMLTagName(String(chars[i...close])),
-                       HTMLSanitizer.droppedContainerTags.contains(tagName) {
-                        let remainder = String(chars[i...])
-                        let closeNeedle = "</\(tagName)>"
-                        if let endRange = remainder.range(of: closeNeedle, options: .caseInsensitive) {
-                            let consumed = remainder[..<endRange.upperBound].count
-                            i += consumed
-                        } else {
+                if !noMoreGT && (nextGT == nil || nextGT! < i) {
+                    var k = i + 1
+                    while k < hi && chars[k] != ">" { k += 1 }
+                    if k < hi { nextGT = k } else { noMoreGT = true; nextGT = nil }
+                }
+                if let close = nextGT {
+                    let canStartTagOrLink = i + 1 < close && (
+                        (chars[i + 1].isASCII && chars[i + 1].isLetter) ||
+                        chars[i + 1] == "!" ||
+                        (chars[i + 1] == "/" && i + 2 < close && chars[i + 2].isASCII && chars[i + 2].isLetter)
+                    )
+                    if canStartTagOrLink {
+                        let inside = String(chars[(i + 1)..<close])
+                        let lowerInside = inside.lowercased()
+                        if (lowerInside.hasPrefix("https://") || lowerInside.hasPrefix("http://")) && !inside.contains(" ") {
+                            let escaped = DocumentPreviewRenderer.escapeHTML(inside)
+                            out += "<a href=\"\(escaped)\">\(escaped)</a>"
                             i = close + 1
+                            continue
                         }
-                        continue
-                    }
-                    // Safe inline HTML tag
-                    if isLikelyHTMLTag(inside) {
-                        let snippet = String(chars[i...close])
-                        out += sanitizeEmbeddedHTML(snippet)
-                        i = close + 1
-                        continue
+                        // Strip dangerous inline container up to closing tag
+                        if let tagName = leadingHTMLTagName(String(chars[i...close])),
+                           HTMLSanitizer.droppedContainerTags.contains(tagName) {
+                            if !failedDropTags.contains(tagName) {
+                                if let endUpper = findClosingHTMLTagUpperBound(chars: chars, from: i, end: hi, tagName: tagName) {
+                                    i = endUpper
+                                } else {
+                                    failedDropTags.insert(tagName)
+                                    i = close + 1
+                                }
+                            } else {
+                                i = close + 1
+                            }
+                            continue
+                        }
+                        // Safe inline HTML tag
+                        if isLikelyHTMLTag(inside) {
+                            let snippet = String(chars[i...close])
+                            out += sanitizeEmbeddedHTML(snippet)
+                            i = close + 1
+                            continue
+                        }
                     }
                 }
                 out += "&lt;"
@@ -2778,10 +2938,18 @@ private struct MarkdownRenderContext {
             }
 
             // Strikethrough ~~...~~
-            if ch == "~" && i + 1 < chars.count && chars[i + 1] == "~" {
-                if let end = findClosingDelimiter(chars: chars, from: i + 2, delimiter: "~", count: 2) {
-                    let inner = String(chars[(i + 2)..<end])
-                    out += "<del>\(renderInline(inner))</del>"
+            if ch == "~" && i + 1 < hi && chars[i + 1] == "~" {
+                if let end = findClosingDelimiter(
+                    cache: &cache,
+                    from: i + 2,
+                    end: hi,
+                    delimiter: "~",
+                    count: 2,
+                    failedTickStart: &failedTickStart,
+                    failedDelimiterFloor: &failedDelimiterFloor,
+                    cachedDelimiterMatch: &cachedDelimiterMatch
+                ) {
+                    out += "<del>\(renderInlineRange((i + 2)..<end, cache: &cache, depth: depth + 1))</del>"
                     i = end + 2
                     continue
                 }
@@ -2789,31 +2957,55 @@ private struct MarkdownRenderContext {
 
             // Bold / Italic (* or _)
             if ch == "*" || ch == "_" {
-                let prevIsWord = i > 0 && isWordChar(chars[i - 1])
+                let prevIsWord = i > range.lowerBound && isWordChar(chars[i - 1])
                 if ch == "_" && prevIsWord {
                     out.append(ch)
                     i += 1
                     continue
                 }
-                if i + 2 < chars.count && chars[i + 1] == ch && chars[i + 2] == ch,
-                   let end = findClosingDelimiter(chars: chars, from: i + 3, delimiter: ch, count: 3) {
-                    let inner = String(chars[(i + 3)..<end])
-                    out += "<strong><em>\(renderInline(inner))</em></strong>"
+                if i + 2 < hi && chars[i + 1] == ch && chars[i + 2] == ch,
+                   let end = findClosingDelimiter(
+                       cache: &cache,
+                       from: i + 3,
+                       end: hi,
+                       delimiter: ch,
+                       count: 3,
+                       failedTickStart: &failedTickStart,
+                       failedDelimiterFloor: &failedDelimiterFloor,
+                       cachedDelimiterMatch: &cachedDelimiterMatch
+                   ) {
+                    out += "<strong><em>\(renderInlineRange((i + 3)..<end, cache: &cache, depth: depth + 1))</em></strong>"
                     i = end + 3
                     continue
                 }
-                if i + 1 < chars.count && chars[i + 1] == ch,
-                   let end = findClosingDelimiter(chars: chars, from: i + 2, delimiter: ch, count: 2) {
-                    let inner = String(chars[(i + 2)..<end])
-                    out += "<strong>\(renderInline(inner))</strong>"
+                if i + 1 < hi && chars[i + 1] == ch,
+                   let end = findClosingDelimiter(
+                       cache: &cache,
+                       from: i + 2,
+                       end: hi,
+                       delimiter: ch,
+                       count: 2,
+                       failedTickStart: &failedTickStart,
+                       failedDelimiterFloor: &failedDelimiterFloor,
+                       cachedDelimiterMatch: &cachedDelimiterMatch
+                   ) {
+                    out += "<strong>\(renderInlineRange((i + 2)..<end, cache: &cache, depth: depth + 1))</strong>"
                     i = end + 2
                     continue
                 }
-                if let end = findClosingDelimiter(chars: chars, from: i + 1, delimiter: ch, count: 1) {
-                    let nextAfterIsWord = (end + 1 < chars.count) && isWordChar(chars[end + 1])
+                if let end = findClosingDelimiter(
+                    cache: &cache,
+                    from: i + 1,
+                    end: hi,
+                    delimiter: ch,
+                    count: 1,
+                    failedTickStart: &failedTickStart,
+                    failedDelimiterFloor: &failedDelimiterFloor,
+                    cachedDelimiterMatch: &cachedDelimiterMatch
+                ) {
+                    let nextAfterIsWord = (end + 1 < hi) && isWordChar(chars[end + 1])
                     if !(ch == "_" && nextAfterIsWord) {
-                        let inner = String(chars[(i + 1)..<end])
-                        out += "<em>\(renderInline(inner))</em>"
+                        out += "<em>\(renderInlineRange((i + 1)..<end, cache: &cache, depth: depth + 1))</em>"
                         i = end + 1
                         continue
                     }
@@ -2846,30 +3038,56 @@ private struct MarkdownRenderContext {
         return first.isASCII && first.isLetter
     }
 
-    private func findClosingTicks(chars: [Character], from start: Int, count: Int) -> Int? {
-        var i = start
-        while i < chars.count {
-            if chars[i] == "`" {
-                var run = 0
-                while i + run < chars.count && chars[i + run] == "`" { run += 1 }
-                if run == count { return i }
-                i += run
-            } else {
-                i += 1
+    private func findClosingHTMLTagUpperBound(chars: [Character], from start: Int, end: Int, tagName: String) -> Int? {
+        let needle = Array("</\(tagName)>")
+        let needleCount = needle.count
+        guard start + needleCount <= end else { return nil }
+        var j = start
+        while j + needleCount <= end {
+            if chars[j] == "<" && chars[j + 1] == "/" && chars[j + needleCount - 1] == ">" {
+                var matched = true
+                for k in 2..<(needleCount - 1) {
+                    let c = chars[j + k]
+                    guard c.isASCII else { matched = false; break }
+                    let lower = c.lowercased()
+                    if lower.count != 1 || lower.first != needle[k] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched { return j + needleCount }
             }
+            j += 1
         }
         return nil
     }
 
-    private func findClosingDelimiter(chars: [Character], from start: Int, delimiter: Character, count: Int) -> Int? {
-        guard start < chars.count, !chars[start].isWhitespace else { return nil }
+    private func findClosingDelimiter(
+        cache: inout InlineIndexCache,
+        from start: Int,
+        end: Int,
+        delimiter: Character,
+        count: Int,
+        failedTickStart: inout [Int: Int],
+        failedDelimiterFloor: inout [DelimiterKey: Int],
+        cachedDelimiterMatch: inout [DelimiterKey: (minStart: Int, matchEnd: Int)]
+    ) -> Int? {
+        let chars = cache.chars
+        guard start < end, !chars[start].isWhitespace else { return nil }
+        let key = DelimiterKey(delimiter: delimiter, count: count)
+        if let floor = failedDelimiterFloor[key], start >= floor {
+            return nil
+        }
+        if let cached = cachedDelimiterMatch[key], start >= cached.minStart, start < cached.matchEnd {
+            return cached.matchEnd
+        }
         var i = start
-        while i + count <= chars.count {
+        while i + count <= end {
             if chars[i] == "\\" { i += 2; continue }
             if chars[i] == "`" {
                 var ticks = 0
-                while i + ticks < chars.count && chars[i + ticks] == "`" { ticks += 1 }
-                if let close = findClosingTicks(chars: chars, from: i + ticks, count: ticks) {
+                while i + ticks < end && chars[i + ticks] == "`" { ticks += 1 }
+                if let close = cache.findClosingTicks(from: i + ticks, end: end, count: ticks, failedTickStart: &failedTickStart) {
                     i = close + ticks
                     continue
                 }
@@ -2882,44 +3100,24 @@ private struct MarkdownRenderContext {
                 break
             }
             if matched && i > start && !chars[i - 1].isWhitespace {
+                cachedDelimiterMatch[key] = (start, i)
                 return i
             }
             i += 1
         }
+        failedDelimiterFloor[key] = min(failedDelimiterFloor[key] ?? end, start)
         return nil
     }
 
-    private func parseBracketLink(chars: [Character], openBracket: Int) -> (label: String, url: String, title: String, nextIndex: Int)? {
-        var depth = 0
-        var i = openBracket
-        var closeBracket: Int? = nil
-        while i < chars.count {
-            if chars[i] == "\\" { i += 2; continue }
-            if chars[i] == "[" { depth += 1 }
-            else if chars[i] == "]" {
-                depth -= 1
-                if depth == 0 { closeBracket = i; break }
-            }
-            i += 1
-        }
-        guard let cb = closeBracket, cb + 1 < chars.count, chars[cb + 1] == "(" else { return nil }
-        var parenDepth = 0
-        var j = cb + 1
-        var closeParen: Int? = nil
-        while j < chars.count {
-            if chars[j] == "\\" { j += 2; continue }
-            if chars[j] == "(" { parenDepth += 1 }
-            else if chars[j] == ")" {
-                parenDepth -= 1
-                if parenDepth == 0 { closeParen = j; break }
-            }
-            j += 1
-        }
-        guard let cp = closeParen else { return nil }
-        let label = String(chars[(openBracket + 1)..<cb])
+    private func parseBracketLink(cache: InlineIndexCache, openBracket: Int, end: Int) -> (labelRange: Range<Int>, url: String, title: String, nextIndex: Int)? {
+        let chars = cache.chars
+        let cb = cache.matchBracket[openBracket]
+        guard cb >= openBracket, cb + 1 < end, chars[cb + 1] == "(" else { return nil }
+        let cp = cache.matchParen[cb + 1]
+        guard cp > cb + 1, cp < end else { return nil }
         let destRaw = String(chars[(cb + 2)..<cp]).trimmingCharacters(in: .whitespacesAndNewlines)
         let (url, title) = splitLinkDestinationAndTitle(destRaw)
-        return (label, url, title, cp + 1)
+        return ((openBracket + 1)..<cb, url, title, cp + 1)
     }
 
     private func splitLinkDestinationAndTitle(_ raw: String) -> (String, String) {
@@ -3000,6 +3198,7 @@ private enum HTMLSanitizer {
         var out = String()
         out.reserveCapacity(chars.count)
         var i = 0
+        var noGTFrom = chars.count
 
         while i < chars.count {
             if chars[i] != "<" {
@@ -3019,7 +3218,7 @@ private enum HTMLSanitizer {
             }
 
             // Find closing '>' outside quotes
-            guard let gt = findTagEnd(chars: chars, from: i + 1) else {
+            guard let gt = findTagEnd(chars: chars, from: i + 1, noGTFrom: &noGTFrom) else {
                 out += "&lt;"
                 i += 1
                 continue
@@ -3204,18 +3403,24 @@ private enum HTMLSanitizer {
         return nil
     }
 
-    private static func findTagEnd(chars: [Character], from start: Int) -> Int? {
+    private static func findTagEnd(chars: [Character], from start: Int, noGTFrom: inout Int) -> Int? {
+        guard start < noGTFrom else { return nil }
         var i = start
         var quote: Character? = nil
+        var sawAnyGT = false
         while i < chars.count {
             let ch = chars[i]
             if let q = quote {
                 if ch == q { quote = nil }
+                else if ch == ">" { sawAnyGT = true }
             } else {
                 if ch == "\"" || ch == "'" { quote = ch }
                 else if ch == ">" { return i }
             }
             i += 1
+        }
+        if !sawAnyGT {
+            noGTFrom = min(noGTFrom, start)
         }
         return nil
     }

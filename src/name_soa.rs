@@ -448,7 +448,11 @@ impl NameIndex {
                         |scope| scope.is_sensitive_excluded(parent_path),
                     )
                     || scope.as_ref().map_or_else(
-                        || crate::system_path(parent_path),
+                        || {
+                            crate::system_path(parent_path)
+                                && crate::scope_paths::curated_app_match(parent_path)
+                                    != Some(crate::scope_paths::CuratedMatch::Allowed)
+                        },
                         |scope| scope.is_system_excluded(parent_path),
                     ) {
                     NOISE
@@ -500,7 +504,8 @@ impl NameIndex {
             let item_kind = Kind::classify(name, directory);
             #[cfg(windows)]
             if item_kind != Kind::App
-                || (parent_path.to_str().is_some_and(is_windows_start_menu_dir)
+                || (flags & INSTALLED_APP != 0
+                    && is_windows_start_menu_dir(parent)
                     && (directory || strip_windows_app_suffix(name).is_none()))
             {
                 flags &= !INSTALLED_APP;
@@ -1453,6 +1458,16 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("index.sqlite");
         let (writer, _) = crate::open_write(&db, false).unwrap();
+        let scope = crate::Scope {
+            roots: vec![crate::default_volume_root()],
+            ..crate::Scope::default()
+        };
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO info(key,value) VALUES('scope', ?1)",
+                [serde_json::to_string(&scope).unwrap()],
+            )
+            .unwrap();
         let home = crate::absolute(Path::new(&crate::platform::home_env().unwrap())).unwrap();
         let rows = [
             (
@@ -1472,6 +1487,7 @@ mod tests {
                 "directory",
                 900_i64,
             ),
+            (home.join(r"LocalAI\accessories"), "directory", 100_i64),
             (home.join(r"LocalAI\staging\blender"), "directory", 950_i64),
             (home.join(r"LocalAI\staging\mytool"), "directory", 950_i64),
         ];
@@ -1513,6 +1529,12 @@ mod tests {
         let kind_hits = index.search("kind:app blender", app_terms.as_ref(), 5);
         assert_eq!(kind_hits.len(), 1);
         assert_eq!(kind_hits[0].name, "Blender.lnk");
+        let acc_hits = index.search("accessories", None, 5);
+        assert!(
+            acc_hits[0].path.ends_with(r"LocalAI\accessories"),
+            "Start Menu subfolder must not receive INSTALLED_APP boost: {:?}",
+            acc_hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

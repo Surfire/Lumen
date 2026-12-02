@@ -15,7 +15,7 @@
 | **Phase 1** | `v0.8.0-alpha` | **已验收** | `f17248c` | Windows 本地卷枚举、`ReadDirectoryChangesW` / USN 增量监听、真实 OneDrive 零下载 |
 | **Phase 2** | `v0.8.0` | **已验收** | `b802202` | `lumen-win` Win32/WebView2 启动器 MVP、统一离线预览与 Quick Switch |
 | **Phase 3** | `v0.9.0` | **已验收** | `024ecfd` | UIA 划词、60s 剪贴板、短语库、`win` 分屏、FX、书签、词典、脚本、AI 与设置页 |
-| **Phase 4** | `v1.0.0` | **已实现 / 待实机验收** | — | Gemma 2 Vulkan/AVX2、`Windows.Media.Ocr`、WIC 缩略图、可选 MFT、Inno Setup + Winget + 自更新；待 `surfire-server` 实机验收与安装包测试 |
+| **Phase 4** | `v1.0.0` | **已验收（`surfire-server` 实机通过）** | 合入 `main`（`surfire-server` 实机验收） | Gemma 2 Vulkan（RTX 4070 Ti SUPER）/AVX2 探测与 loopback HTTP + Job Object 托管（865 MB 权重与 `llama-server.exe` 为按需下载，已测 SHA-256 校验与托管流程，自动化 smoke 未联网下载权重）、WinRT `Windows.Media.Ocr`（`en-US` / `zh-Hans-CN`）、WIC 缩略图、可选 MFT 回退（4 NTFS 卷）、Inno Setup 6.7.3 静默安装/升级/卸载 + Winget 1.6.0 + SHA-256 自更新 |
 
 ---
 
@@ -40,7 +40,7 @@
 | 云盘按需占位检测（零隐式下载） | **已实现**（`SF_DATALESS` + `IOPOL_VFS_MATERIALIZE_DATALESS_FILES_OFF`） | **Phase 0（底层）/ Phase 1（实机）** | **已验收**（`316cf60` · `f17248c`） | 基于 `MetadataExt::file_attributes()` 检测 `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`（`0x0040_0000`）、`FILE_ATTRIBUTE_RECALL_ON_OPEN`（`0x0004_0000`）与 `FILE_ATTRIBUTE_OFFLINE`（`0x0000_1000`），覆盖 OneDrive / iCloud for Windows / Dropbox / Google Drive |
 | 符号链接与重解析点安全读取（`open_local_checked`） | **已实现**（`O_NOFOLLOW_ANY` + 打开后 `fstat` 核验） | **Phase 0** | **已验收**（`316cf60`） | 打开前检查 `symlink_metadata` 拒绝未授权 `FILE_ATTRIBUTE_REPARSE_POINT`（`0x0000_0400`）与占位属性，打开后复验文件大小/修改时间/属性戳防止 TOCTOU 竞态 |
 | 本地卷发现与文件身份标识 | **已实现**（APFS 系统/Data 视图去重） | **Phase 1** | **已验收**（`f17248c`） | 枚举本地固定盘与可移除卷（排除网络共享默认全扫与系统伪卷），采用卷序列号 + `FILE_ID_INFO` 标识文件 |
-| 实时文件系统变更监听 | **已实现**（`FSEvents` + `kqueue` 孤儿防护） | **Phase 1（基础）/ Phase 4（MFT 可选）** | Phase 1 **已验收**（`f17248c`）<br>Phase 4 MFT **已实现 / 待实机验收** | Phase 1 采用 `ReadDirectoryChangesW` + 溢出后子树重扫与 USN 游标追平；Phase 4 提供可选零 UAC NTFS MFT 提速与自动回退 |
+| 实时文件系统变更监听 | **已实现**（`FSEvents` + `kqueue` 孤儿防护） | **Phase 1（基础）/ Phase 4（MFT 可选）** | Phase 1 **已验收**（`f17248c`）<br>Phase 4 MFT **已验收（`surfire-server` 实机通过）** | Phase 1 采用 `ReadDirectoryChangesW` + 溢出后子树重扫与 USN 游标追平；Phase 4 提供可选零 UAC NTFS MFT 提速与自动回退（实机枚举 4 卷并验证回退） |
 
 ### 1.3 统一预览与离线渲染
 
@@ -48,7 +48,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 统一预览分流（`⌘Y` / `Ctrl+Y` 内嵌 + `空格` 独立浮窗） | **已实现**（`v0.6.5`） | **Phase 2** | **已验收**（`b802202`） | 对齐预览状态机：`Ctrl+Y` 切换右侧内嵌预览，浏览态 `空格` 打开自适应独立预览窗 |
 | 离线 Markdown / HTML / Word / 多表 Excel / 代码 / PDF 高亮预览 | **已实现**（无网 WebKit + 随机 CSP + `lumen-local://`） | **Phase 2** | **已验收**（`b802202`） | 复用 Rust 解析与渲染数据，在 WebView2 隔离环境禁用外部网络请求、注入严格离线 CSP（`script-src 'none'`、`connect-src 'none'`）与本地受控资源映射，保持相同高亮与表页定位 |
-| 图片与媒体预览自适应 | **已实现**（Quick Look + 真实像素纵横比贴合） | **Phase 2（预览）/ Phase 4（WIC 缩略图）** | Phase 2 **已验收**（`b802202`）<br>Phase 4 WIC **已实现 / 待实机验收** | WebView2 离线渲染（严守零云盘拉取）并按像素纵横比计算初始视口高度；Phase 4 增加 `src/image_decode.rs` Win32 WIC 原生缩略图编码 |
+| 图片与媒体预览自适应 | **已实现**（Quick Look + 真实像素纵横比贴合） | **Phase 2（预览）/ Phase 4（WIC 缩略图）** | Phase 2 **已验收**（`b802202`）<br>Phase 4 WIC **已验收（`surfire-server` 实机通过）** | WebView2 离线渲染（严守零云盘拉取）并按像素纵横比计算初始视口高度；Phase 4 增加 `src/image_decode.rs` Win32 WIC 原生缩略图编码（实机 smoke 验证通过） |
 
 ### 1.4 文件弹窗快速切换（Quick Switch）
 
@@ -82,9 +82,9 @@
 | 能力项 | macOS（`v0.7.2` 状态） | Windows 目标阶段 | Windows 当前状态 | Windows 实现策略与接口对照 |
 | :--- | :--- | :--- | :--- | :--- |
 | 翻译 `tr` / 问答 `qa`（本地回环 OpenAI + 远端 HTTPS + SSE + 原位替换） | **已实现**（`127.0.0.1`/`::1`/`localhost`/Unix Socket） | **Phase 0（核心）/ Phase 3（UI+替换）** | **已验收**（`316cf60` · `024ecfd`） | `src/local_openai.rs` 原生支持 Windows HTTP 回环（仅显式传入 Unix Socket 路径时返回明确错误）；Phase 3 接入面板与 UIA 文本原位替换 |
-| 内置 Gemma 2 文本语义与 `img` 以文搜图 | **已实现**（Metal + `f16` 矩阵缓存 + z-score） | **Phase 4** | **已实现 / 待实机验收** | Windows `llama.cpp` 采用 **Vulkan GPU + CPU AVX2/SIMD** 双后端（Job Object 生命周期托管 + loopback TCP + Bearer 认证）；权重存 `%LOCALAPPDATA%\Lumen\Gemma2`，WinHTTP SHA-256 校验下载并支持设置页管理 |
-| 本地离线图像 OCR | **已实现**（Apple Vision OCR） | **Phase 4** | **已实现 / 待实机验收** | 调用 WinRT `Windows.Media.Ocr`（`src/ocr_windows.rs`）提取本地图片文字进 `content_fts`，严守零云盘下载，设置页展示可用语言包与开关 |
-| 安装包分发与自更新 | **已实现**（DMG / ZIP + Homebrew Cask + 签名自更新） | **Phase 4** | **已实现 / 待实机验收** | Inno Setup 每用户无 UAC 安装包（`windows/installer/lumen.iss`）+ Winget 1.6.0 包清单 + `updater.rs` HTTPS 清单检查与 SHA-256 校验安装流 |
+| 内置 Gemma 2 文本语义与 `img` 以文搜图 | **已实现**（Metal + `f16` 矩阵缓存 + z-score） | **Phase 4** | **已验收（`surfire-server` 实机通过）** | Windows `llama.cpp` 采用 **Vulkan GPU + CPU AVX2/SIMD** 双后端（Job Object 生命周期托管 + loopback TCP + Bearer 认证）；实机通过 RTX 4070 Ti SUPER Vulkan/AVX2 探测、SHA-256 校验与 loopback 托管测试（865 MB GGUF 权重与 `llama-server.exe` 支持按需下载至 `%LOCALAPPDATA%\Lumen\Gemma2`，自动化 smoke 未联网下载完整权重） |
+| 本地离线图像 OCR | **已实现**（Apple Vision OCR） | **Phase 4** | **已验收（`surfire-server` 实机通过）** | 调用 WinRT `Windows.Media.Ocr`（`src/ocr_windows.rs`）提取本地图片文字进 `content_fts`，实机验证 `en-US` 与 `zh-Hans-CN` 语言包及往返识别，严守零云盘下载 |
+| 安装包分发与自更新 | **已实现**（DMG / ZIP + Homebrew Cask + 签名自更新） | **Phase 4** | **已验收（`surfire-server` 实机通过）** | Inno Setup 6.7.3 每用户无 UAC 安装包（`windows/installer/lumen.iss`）实机通过静默安装、覆盖升级、卸载及安装后 `--smoke`，配合 Winget 1.6.0 包清单与 `updater.rs` SHA-256 自更新校验流 |
 
 ---
 

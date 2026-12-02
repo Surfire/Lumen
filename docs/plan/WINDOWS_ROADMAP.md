@@ -49,7 +49,7 @@ Lumen/
 | **`v0.8.0-alpha`** | **Phase 0 + Phase 1** | **已验收** | Phase 0 `316cf60`<br>Phase 1 `f17248c` | 跨平台 Rust 核心硬化、GitHub Actions Windows CI、Windows 卷发现 / 增量监听（`ReadDirectoryChangesW` / USN 变更感知）与云盘占位符防线 | `macos-15` + `windows-latest` 双 CI 全绿；`surfire-server` 真实 OneDrive 零下载通过 |
 | **`v0.8.0`** | **Phase 2** | **已验收** | `b802202` | `windows/` Win32 + WebView2 启动器 MVP、统一离线预览分流（`Ctrl+Y` / `空格`）与标准文件弹窗 Quick Switch | Windows 首帧响应 < 100 ms、IME/多屏 DPI/预览隔离/Quick Switch 实机通过 |
 | **`v0.9.0`** | **Phase 3** | **已验收** | `024ecfd` | 划词/Explorer 选中直通（含 Electron/Chromium UIA）、60 秒剪贴板防复活、独立动态短语库、自定义比例智能分屏 `win`、本地汇率（FX）、多浏览器书签与 7 标签页设置窗 | 端到端效率工作流实机回归 + 敏感输入零泄露验证 |
-| **`v1.0.0`** | **Phase 4** | **已实现 / 待实机验收** | — | Vulkan + CPU AVX2/SIMD 本地 Gemma 2（`tr`/`qa` + `img` 以文搜图）、`Windows.Media.Ocr`、WIC 缩略图、可选 MFT 提速服务、Inno Setup 安装包、Winget 与 SHA-256 自更新 | 对齐 [BENCHMARK.md](../BENCHMARK.md) 门槛 + `surfire-server` 实机验收 + 干净安装/升级/卸载验证 |
+| **`v1.0.0`** | **Phase 4** | **已验收（`surfire-server` 实机通过）** | 合入 `main`（`surfire-server` 实机验收） | Vulkan + CPU AVX2/SIMD 本地 Gemma 2（`tr`/`qa` + `img` 以文搜图）、`Windows.Media.Ocr`、WIC 缩略图、可选 MFT 提速服务、Inno Setup 安装包、Winget 与 SHA-256 自更新 | 实机通过 Vulkan/AVX2 探测、WinRT OCR/WIC、OneDrive 零下载、MFT 回退、Inno Setup 6.7.3 干净安装/升级/卸载（865 MB 权重与 `llama-server.exe` 保留按需下载） |
 
 ### 双端同步节奏（Sync Cadence）
 
@@ -90,9 +90,9 @@ Lumen/
 - **自定义比例智能分屏 `win`**：共享 `win 21` / `win 12` / `win 73` / `win 121` / `win 2:1` / `win 70:30` / `win restore` 比例语法，按 `GetMonitorInfoW` 工作区矩形与每显示器 DPI 执行 `SetWindowPos` 及最小窗口宽度二次 `reflow`，严守 UIPI 权限边界。
 - **扩展工具对齐**：移植本地缓存汇率换算（`CurrencyRateStore` 0ms 本地计算并继承系统代理）、多浏览器书签（Chrome / Edge / Brave / Vivaldi / Arc / Firefox）按 `mtime` 增量索引、本地词典释义、本地受控脚本命令以及 7 标签页原生设置窗口。
 
-### Phase 4：本地多模态 AI、可选 MFT 服务与正式发布（`v1.0.0`）— **已实现 / 待实机验收**
+### Phase 4：本地多模态 AI、可选 MFT 服务与正式发布（`v1.0.0`）— **已验收（`surfire-server` 实机通过 · 合入 `main`）**
 
-- **本地 Gemma 2 Vulkan + CPU 推理**：在 `src/gemma.rs` 实现跨平台 loopback TCP + Bearer 认证与 Job Object 托管 `llama-server.exe`（Vulkan GPU 与 CPU AVX2 自动回退），在 `windows/src/gemma_runtime.rs` 实现硬件探测、固定 SHA-256 资产校验与 WinHTTP 断点/取消下载；复用 `f16` 矩阵缓存与 z-score 自适应门控，交付文本语义检索与 `img <关键词>` 离线以文搜图。
-- **离线图像 OCR 与 WIC 缩略图**：在 `src/ocr_windows.rs` 调用 WinRT `Windows.Media.Ocr` 异步抽取本地图片文字写入 `content_fts`，在 `src/image_decode.rs` 接入 Win32 WIC 原生缩略图编码，严守零云端占位下载并在设置页提供开关与语言包状态。
-- **可选 MFT 提速服务（Opt-in）**：在 `windows/src/mft.rs` 提供面向固定 NTFS 卷的可选零 UAC MFT/USN 枚举，未启用或权限不足时无感回退至 Phase 1 标准用户态枚举与监听；并在设置页以折叠高级面板呈现各卷状态。
-- **安装、分发与自更新**：构建 **Inno Setup** 安装程序（`windows/installer/lumen.iss`，默认每用户无 UAC 安装、WebView2 检测、开机自启与干净卸载）、**Winget `1.6.0`** 清单与 `scripts/build-win-installer.ps1`；通过 `windows/src/updater.rs` 与设置页「软件更新」卡片提供 HTTPS 清单检查与 SHA-256 校验安装流（待 `surfire-server` 实机验收与安装包测试）。
+- **本地 Gemma 2 Vulkan + CPU 推理**：在 `src/gemma.rs` 实现跨平台 loopback TCP + Bearer 认证与 Job Object 托管 `llama-server.exe`（Vulkan GPU 与 CPU AVX2 自动回退），在 `windows/src/gemma_runtime.rs` 实现硬件探测、固定 SHA-256 资产校验与 WinHTTP 断点/取消下载；复用 `f16` 矩阵缓存与 z-score 自适应门控，交付文本语义检索与 `img <关键词>` 离线以文搜图（`surfire-server` 实机验证 RTX 4070 Ti SUPER Vulkan / AVX2 探测、SHA-256 校验与 loopback 托管测试；865 MB 权重与 `llama-server.exe` 为用户设置页按需下载，自动化 smoke 未实际联网拉取完整权重）。
+- **离线图像 OCR 与 WIC 缩略图**：在 `src/ocr_windows.rs` 调用 WinRT `Windows.Media.Ocr` 异步抽取本地图片文字写入 `content_fts`，在 `src/image_decode.rs` 接入 Win32 WIC 原生缩略图编码，严守零云端占位下载并在设置页提供开关与语言包状态（`surfire-server` 实机验证 `en-US`/`zh-Hans-CN` 往返 OCR 与 WIC 缩略图编码）。
+- **可选 MFT 提速服务（Opt-in）**：在 `windows/src/mft.rs` 提供面向固定 NTFS 卷的可选零 UAC MFT/USN 枚举，未启用或权限不足时无感回退至 Phase 1 标准用户态枚举与监听；并在设置页以折叠高级面板呈现各卷状态（`surfire-server` 实机验证 4 卷枚举与回退，OneDrive 示例样本 `4194336 -> 4194336` 零水合）。
+- **安装、分发与自更新**：构建 **Inno Setup** 安装程序（`windows/installer/lumen.iss`，默认每用户无 UAC 安装、WebView2 检测、开机自启与干净卸载）、**Winget `1.6.0`** 清单与 `scripts/build-win-installer.ps1`；通过 `windows/src/updater.rs` 与设置页「软件更新」卡片提供 HTTPS 清单检查与 SHA-256 校验安装流（已在 `surfire-server` 完成 Inno Setup `6.7.3` 安装包构建及静默安装/升级/卸载与安装包 `--smoke` 验证，并完成安装后 4 项截图视觉 QA）。

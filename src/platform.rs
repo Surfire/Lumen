@@ -197,6 +197,7 @@ pub(crate) fn physical_memory_bytes() -> u64 {
     DEFAULT_PHYSICAL_MEMORY_BYTES
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ThermalPressure {
     Nominal,

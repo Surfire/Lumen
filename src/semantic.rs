@@ -673,6 +673,7 @@ pub(crate) mod http_pool {
             io::ErrorKind::UnexpectedEof
                 | io::ErrorKind::BrokenPipe
                 | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
         )
     }
 

@@ -711,11 +711,17 @@ impl CheckedLocalFile {
         #[cfg(windows)]
         {
             let id = windows::handle_identity(&self.file)?;
+            let path_id = windows::file_identity(&self.path)?;
             if id.is_directory()
+                || path_id.is_directory()
                 || id.volume_serial != self.volume_serial
                 || id.file_id != self.file_id
+                || path_id.volume_serial != self.volume_serial
+                || path_id.file_id != self.file_id
                 || is_disallowed_windows_reparse(id.file_attributes, id.reparse_tag)
+                || is_disallowed_windows_reparse(path_id.file_attributes, path_id.reparse_tag)
                 || dataless_win_attributes(id.file_attributes)
+                || dataless_win_attributes(path_id.file_attributes)
             {
                 bail!("file changed while reading");
             }

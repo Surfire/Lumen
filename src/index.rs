@@ -3780,7 +3780,11 @@ mod tests {
         assert_eq!(s1.items, 1 + 8 + 200);
         assert_eq!(
             s1.bulk_directories,
-            if cfg!(target_os = "macos") { 9 } else { 0 }
+            if cfg!(any(target_os = "macos", windows)) {
+                9
+            } else {
+                0
+            }
         );
 
         // Delete 4 files, rename 2, create 3, modify mtime on 1 -> rescan (!cold).

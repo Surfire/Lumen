@@ -2,7 +2,7 @@
 
 [package]
 name = "lumen-win"
-version = "0.9.0-alpha.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 description = "Native Windows launcher and local file/document search UI for Lumen"
@@ -54,4 +54,6 @@ features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_System_Memory",
+    "Win32_Graphics_Dxgi",
+    "Win32_System_IO",
 ]

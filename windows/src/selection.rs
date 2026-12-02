@@ -334,8 +334,8 @@ mod win32 {
         VIRTUAL_KEY, VK_CONTROL, VK_V,
     };
     use windows::Win32::UI::Shell::{
-        IShellBrowser, IShellItemArray, IShellView, IShellWindows, IWebBrowserApp,
-        SID_STopLevelBrowser, SIGDN_FILESYSPATH, SVGIO_SELECTION, ShellWindows,
+        IShellBrowser, IShellItemArray, IShellWindows, IWebBrowserApp, SID_STopLevelBrowser,
+        SIGDN_FILESYSPATH, SVGIO_SELECTION, ShellWindows,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
@@ -744,7 +744,7 @@ mod win32 {
                     continue;
                 };
                 let _guard = CoTaskPwstrGuard(pwstr);
-                if let Ok(path_str) = (unsafe { pwstr.to_string() }) {
+                if let Ok(path_str) = unsafe { pwstr.to_string() } {
                     let trimmed = path_str.trim();
                     if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
                         paths.push(trimmed.to_string());

@@ -233,7 +233,7 @@ fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
     buf
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn tray_menu_labels(zh: bool) -> [&'static str; 4] {
     if zh {
         ["显示 Lumen", "设置…", "立即重建索引", "退出"]

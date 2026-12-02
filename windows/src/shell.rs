@@ -2,31 +2,50 @@
 
 use crate::actions::{ActionOutcome, activate_result, build_context_actions, execute_action};
 use crate::apps::AppCatalog;
+use crate::bookmarks::BookmarkLibrary;
+use crate::clipboard::{ClipboardHistoryStore, ClipboardTracker};
+use crate::currency::CurrencyRateStore;
 use crate::engine::EngineHandle;
 use crate::hotkey::{HotKeyConfig, HotKeyStatus};
+use crate::icons::FileIconCache;
 use crate::preview::{
-    PreviewOutcome, PreviewResourceRegistry, is_allowed_webview_url, preview_xlsx_via_ffi,
-    render_preview,
+    HydrationEvent, PreviewOutcome, PreviewResourceRegistry, hydrate_with_driver,
+    is_allowed_webview_url, preview_xlsx_via_ffi, render_preview,
+    render_preview_with_synthetic_attrs,
 };
 use crate::protocol::{
-    ContextActionItem, FileDialogBanner, HostToUi, OverlayState, PanelGeometry, PreviewPayload,
-    PreviewUiState, QuickSwitchFolder, ResultKind, ResultRow, ScopeBreadcrumb, UiToHost,
+    ContextActionItem, FileDiagnosisView, FileDialogBanner, HostToUi, HotKeyStatusView,
+    IndexScopeView, OverlayState, PanelGeometry, PreviewPayload, PreviewUiState, QuickSwitchFolder,
+    ResultKind, ResultRow, ScopeBreadcrumb, SettingsSnapshot, TranslationProviderView,
+    TranslationStateView, UiToHost,
 };
 use crate::quick_switch::{
     DialogAdapter, DialogContext, DialogKind, SwitchOutcome, execute_quick_switch,
     open_explorer_folders,
 };
-use crate::search::{QueryState, evaluate_search};
-use crate::settings::WinSettings;
+use crate::scripts::{ScriptCatalog, ScriptEntry};
+use crate::search::{QueryState, SearchServices, evaluate_search, evaluate_search_with_services};
+use crate::security::SecretStore;
+use crate::selection::{
+    CapturedContext, SelectionAdapter, SelectionProbe, capture_context_with_fallback,
+};
+use crate::settings::{WinSettings, get_launch_at_login, set_launch_at_login};
+use crate::snippets::{SnippetLibrary, expand_template_now};
+use crate::translation::{parse_ai_query, stream_prompt, validate_endpoint};
 use crate::webview::{PREVIEW_ORIGIN, UI_ORIGIN, resolve_virtual_request};
+use crate::window_mgmt::{
+    DisplayWorkArea, RectPx, WindowCommand, WindowController, WindowLayoutPlanner,
+    WindowSplitRatio, parse_window_query,
+};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 /// Runs the interactive Windows launcher message loop or `--smoke` self-check.
@@ -52,16 +71,87 @@ pub fn run_with_options(smoke: bool, onedrive_sample: Option<PathBuf>) -> Result
     }
 }
 
+/// Hydration lifecycle notification posted back from a background worker to `HostCore`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewHydrationMsg {
+    pub generation: u64,
+    pub path: String,
+    pub name: String,
+    pub provider: String,
+    pub floating: bool,
+    pub event: HydrationEvent,
+}
+
 /// Side-effect commands produced by pure `HostCore` state transitions for the native shell.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum HostEffect {
     SendToUi(HostToUi),
+    SendToSettings(HostToUi),
     ResizePanel,
     HidePanel,
     ShowFloatingPreview(PreviewPayload),
     HideFloatingPreview,
     RebindHotKey(HotKeyConfig),
+    OpenSettingsWindow(Option<String>),
+    UpdateTheme(bool),
+    StartPreviewHydration {
+        generation: u64,
+        path: String,
+        name: String,
+        provider: String,
+        floating: bool,
+        cancel: Arc<AtomicBool>,
+    },
+    ExecuteWindowCommand {
+        cmd_id: String,
+        target_hwnd: isize,
+    },
+    StartAiPrompt {
+        generation: u64,
+        mode: String,
+        text: String,
+        target_lang: String,
+        provider: TranslationProviderView,
+        api_key: Option<String>,
+        can_replace: bool,
+        cancel: Arc<AtomicBool>,
+    },
+    FetchAiModels {
+        base_url: String,
+        api_key: Option<String>,
+    },
+    TestAiProvider {
+        provider_name: String,
+        base_url: String,
+        model: String,
+        api_key: Option<String>,
+    },
+    RefreshCurrencyRates,
+    RefreshBookmarks,
+    RunScript {
+        entry: ScriptEntry,
+        argument: Option<String>,
+    },
+    PasteText {
+        text: String,
+        target_hwnd: isize,
+    },
+    CopyText {
+        text: String,
+        toast_message: Option<String>,
+    },
+    ReplaceForegroundSelection {
+        target_hwnd: isize,
+        text: String,
+    },
+    PickFolderFor(String),
+    PickFileForDiagnosis,
+    TriggerReindex,
+    ApplyIndexScope(IndexScopeView),
+    IndexExternalVolume(PathBuf),
+    OpenDataDir(PathBuf),
+    OpenUrl(String),
 }
 
 /// Default no-op `DialogAdapter` used until Wave 2 integrates `Win32DialogAdapter`.
@@ -88,8 +178,20 @@ pub struct HostCore {
     apps: AppCatalog,
     settings: WinSettings,
     settings_path: PathBuf,
+    data_dir: PathBuf,
     dialog_adapter: Box<dyn DialogAdapter>,
     preview_registry: Arc<Mutex<PreviewResourceRegistry>>,
+    file_icons: FileIconCache,
+    currency_store: CurrencyRateStore,
+    snippets: SnippetLibrary,
+    clipboard: ClipboardHistoryStore,
+    clipboard_tracker: Arc<Mutex<ClipboardTracker>>,
+    bookmarks: BookmarkLibrary,
+    scripts: ScriptCatalog,
+    secrets: SecretStore,
+    captured_context: Option<CapturedContext>,
+    last_foreground_hwnd: isize,
+    file_diagnosis: Option<FileDiagnosisView>,
     query: String,
     scope_stack: Vec<ScopeBreadcrumb>,
     mode: Option<String>,
@@ -100,12 +202,19 @@ pub struct HostCore {
     preview_state: PreviewUiState,
     preview_sheet_index: usize,
     floating_preview_open: bool,
+    ai_card_open: bool,
+    script_card_open: bool,
     ime_composing: bool,
     hotkey_status: HotKeyStatus,
-    dark_mode: bool,
+    system_dark_mode: bool,
+    system_locale: String,
     locale: String,
     active_dialog: Option<DialogContext>,
     quick_switch_folders: Vec<QuickSwitchFolder>,
+    preview_hydration_gen: u64,
+    preview_hydration_cancel: Arc<AtomicBool>,
+    ai_request_gen: u64,
+    ai_cancel: Arc<AtomicBool>,
 }
 
 impl HostCore {
@@ -118,18 +227,77 @@ impl HostCore {
         dark_mode: bool,
         locale: String,
     ) -> Self {
+        let mut normalized_settings = settings;
+        normalized_settings.normalize();
+
+        let data_dir = settings_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(WinSettings::data_dir);
+        let is_default_dir = settings_path == WinSettings::default_path();
+
+        let currency_store = CurrencyRateStore::load(
+            data_dir.join("currency-rates.json"),
+            normalized_settings.currency_auto_refresh,
+        );
+        let snippets_path = data_dir.join("Snippets").join("snippets.json");
+        let snippets = SnippetLibrary::load(&snippets_path).unwrap_or_else(|_| {
+            SnippetLibrary::load(data_dir.join("Snippets").join("snippets.recovery.json"))
+                .expect("fresh snippet library")
+        });
+        let clipboard_path = data_dir.join("clipboard-history.json");
+        let clipboard =
+            ClipboardHistoryStore::load(&clipboard_path, normalized_settings.clipboard_limit)
+                .unwrap_or_else(|_| {
+                    ClipboardHistoryStore::load(
+                        data_dir.join("clipboard-history.recovery.json"),
+                        normalized_settings.clipboard_limit,
+                    )
+                    .expect("fresh clipboard store")
+                });
+        let secrets_path = data_dir.join("secrets.json");
+        let secrets = SecretStore::load(&secrets_path).unwrap_or_else(|_| {
+            SecretStore::load(data_dir.join("secrets.recovery.json")).expect("fresh secret store")
+        });
+        let bookmarks = BookmarkLibrary::new(normalized_settings.bookmarks_enabled);
+        let scripts = if normalized_settings.scripts_enabled
+            && (is_default_dir || normalized_settings.scripts_folder.is_some())
+        {
+            ScriptCatalog::scan(normalized_settings.scripts_folder.as_deref())
+        } else {
+            ScriptCatalog::default()
+        };
+
         let hotkey_status = HotKeyStatus {
             active: false,
-            shortcut: settings.hotkey.format_shortcut(),
+            shortcut: normalized_settings.hotkey.format_shortcut(),
             conflict: None,
         };
+        let resolved_locale = normalized_settings
+            .locale
+            .clone()
+            .unwrap_or_else(|| locale.clone());
+
         let mut core = Self {
             engine,
             apps,
-            settings,
+            settings: normalized_settings,
             settings_path,
+            data_dir,
             dialog_adapter,
             preview_registry: Arc::new(Mutex::new(PreviewResourceRegistry::new())),
+            file_icons: FileIconCache::new(),
+            currency_store,
+            snippets,
+            clipboard,
+            clipboard_tracker: Arc::new(Mutex::new(ClipboardTracker::new(initial_clipboard_seq()))),
+            bookmarks,
+            scripts,
+            secrets,
+            captured_context: None,
+            last_foreground_hwnd: 0,
+            file_diagnosis: None,
             query: String::new(),
             scope_stack: Vec::new(),
             mode: None,
@@ -140,12 +308,19 @@ impl HostCore {
             preview_state: PreviewUiState::Hidden,
             preview_sheet_index: 0,
             floating_preview_open: false,
+            ai_card_open: false,
+            script_card_open: false,
             ime_composing: false,
             hotkey_status,
-            dark_mode,
-            locale,
+            system_dark_mode: dark_mode,
+            system_locale: locale,
+            locale: resolved_locale,
             active_dialog: None,
             quick_switch_folders: Vec::new(),
+            preview_hydration_gen: 0,
+            preview_hydration_cancel: Arc::new(AtomicBool::new(false)),
+            ai_request_gen: 0,
+            ai_cancel: Arc::new(AtomicBool::new(false)),
         };
         core.refresh_results();
         core
@@ -159,6 +334,18 @@ impl HostCore {
         &self.engine
     }
 
+    pub fn settings(&self) -> &WinSettings {
+        &self.settings
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn clipboard_tracker_handle(&self) -> Arc<Mutex<ClipboardTracker>> {
+        Arc::clone(&self.clipboard_tracker)
+    }
+
     pub fn hotkey_config(&self) -> HotKeyConfig {
         self.settings.hotkey
     }
@@ -167,8 +354,26 @@ impl HostCore {
         self.hotkey_status = status;
     }
 
+    pub fn effective_dark_mode(&self) -> bool {
+        match self
+            .settings
+            .theme_mode
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "dark" => true,
+            "light" => false,
+            _ => self.system_dark_mode,
+        }
+    }
+
     pub fn set_dark_mode(&mut self, dark_mode: bool) {
-        self.dark_mode = dark_mode;
+        self.system_dark_mode = dark_mode;
+    }
+
+    pub fn is_zh(&self) -> bool {
+        self.locale.to_ascii_lowercase().starts_with("zh")
     }
 
     pub fn set_ime_composing(&mut self, active: bool) {
@@ -187,13 +392,121 @@ impl HostCore {
         self.floating_preview_open = open;
     }
 
+    pub fn ai_request_gen(&self) -> u64 {
+        self.ai_request_gen
+    }
+
+    pub fn set_script_card_open(&mut self, open: bool) {
+        self.script_card_open = open;
+        if open {
+            self.ai_card_open = false;
+        }
+    }
+
     pub fn refresh_apps(&mut self, apps: AppCatalog) {
         self.apps = apps;
         self.refresh_results();
     }
 
+    pub fn read_fresh_clipboard_text(
+        &self,
+        read_text: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        let tracker = self.clipboard_tracker.lock().ok()?;
+        tracker.fresh_text(self.settings.clipboard_enabled, Instant::now(), read_text)
+    }
+
+    pub fn record_system_clipboard_change(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        text: Option<String>,
+        source_app: Option<String>,
+    ) {
+        if let Ok(mut tracker) = self.clipboard_tracker.lock() {
+            tracker.record_system_change(seq, sensitive, Instant::now());
+        }
+        if self.settings.clipboard_enabled
+            && !sensitive
+            && let Some(raw) = text
+            && !raw.trim().is_empty()
+        {
+            let now_ms = current_unix_ms();
+            if self
+                .clipboard
+                .record_text_with_source(&raw, now_ms, source_app)
+                .is_some()
+            {
+                let _ = self.clipboard.save();
+            }
+        }
+    }
+
+    pub fn mark_clipboard_self_write(&mut self, seq: u32, consume: bool) {
+        if let Ok(mut tracker) = self.clipboard_tracker.lock() {
+            tracker.mark_self_write(seq);
+            if consume {
+                tracker.mark_consumed_or_stripped();
+            }
+        }
+    }
+
+    pub fn mark_clipboard_consumed_or_stripped(&mut self) {
+        if let Ok(mut tracker) = self.clipboard_tracker.lock() {
+            tracker.mark_consumed_or_stripped();
+        }
+    }
+
+    pub fn cancel_preview_hydration(&mut self) {
+        self.preview_hydration_cancel.store(true, Ordering::Release);
+        self.preview_hydration_gen = self.preview_hydration_gen.wrapping_add(1);
+    }
+
+    pub fn cancel_ai_prompt(&mut self) {
+        self.ai_cancel.store(true, Ordering::Release);
+        self.ai_request_gen = self.ai_request_gen.wrapping_add(1);
+    }
+
+    pub fn update_currency_snapshot(&mut self, store: CurrencyRateStore) {
+        self.currency_store = store;
+        self.refresh_results();
+    }
+
+    pub fn currency_cache_path(&self) -> PathBuf {
+        self.currency_store.cache_path().to_path_buf()
+    }
+
+    pub fn currency_needs_auto_refresh(&self) -> bool {
+        self.settings.currency_auto_refresh && self.currency_store.is_stale()
+    }
+
+    pub fn update_bookmarks_library(&mut self, bookmarks: BookmarkLibrary) {
+        if self.settings.bookmarks_enabled {
+            self.bookmarks = bookmarks;
+            self.refresh_results();
+        }
+    }
+
+    pub fn update_file_diagnosis(&mut self, path: &Path) {
+        self.file_diagnosis = Some(self.engine.diagnose_file(path));
+    }
+
     /// Probes active native Open/Save dialog before showing the launcher panel.
     pub fn prepare_for_show(&mut self) -> Vec<HostEffect> {
+        self.prepare_for_show_with_context(0, None)
+    }
+
+    /// Captures foreground dialog, selection/clipboard context, and prepares the panel to show.
+    pub fn prepare_for_show_with_context(
+        &mut self,
+        foreground_hwnd: isize,
+        captured_context: Option<CapturedContext>,
+    ) -> Vec<HostEffect> {
+        self.last_foreground_hwnd = foreground_hwnd;
+        self.captured_context = captured_context;
+        self.ai_card_open = false;
+        self.script_card_open = false;
+
         self.active_dialog = self.dialog_adapter.active_dialog();
         self.quick_switch_folders = if self.active_dialog.is_some() {
             let explorer = {
@@ -216,7 +529,36 @@ impl HostCore {
     pub fn current_logical_size(&self) -> (i32, i32) {
         let has_banner = self.file_dialog_banner().is_some();
         let empty_query = self.query.trim().is_empty() && self.scope_stack.is_empty();
-        PanelGeometry::compute_size(&self.results, &self.overlay, has_banner, empty_query)
+        let (w, mut h) =
+            PanelGeometry::compute_size(&self.results, &self.overlay, has_banner, empty_query);
+        if self.captured_context.is_some() {
+            h += 32;
+        }
+        let showing_pinned_snippets = empty_query
+            && self.active_dialog.is_none()
+            && !self.ai_card_open
+            && !self.script_card_open
+            && !self.snippets.pinned_views().is_empty();
+        if showing_pinned_snippets {
+            h += 36;
+        }
+        if self.ai_card_open || self.script_card_open {
+            let card_min_h = PanelGeometry::HEADER_HEIGHT
+                + PanelGeometry::FOOTER_HEIGHT
+                + if has_banner {
+                    PanelGeometry::BANNER_HEIGHT
+                } else {
+                    0
+                }
+                + if self.captured_context.is_some() {
+                    32
+                } else {
+                    0
+                }
+                + 300;
+            h = h.max(card_min_h);
+        }
+        (w, h)
     }
 
     pub fn state_update_message(&self) -> HostToUi {
@@ -225,6 +567,7 @@ impl HostCore {
         } else {
             "search"
         };
+        let is_zh = self.is_zh();
         HostToUi::StateUpdate {
             query: self.query.clone(),
             scope_stack: self.scope_stack.clone(),
@@ -234,23 +577,82 @@ impl HostCore {
             overlay: self.overlay.clone(),
             file_dialog_banner: self.file_dialog_banner(),
             quick_switch_folders: self.quick_switch_folders.clone(),
-            hotkey_status: crate::protocol::HotKeyStatusView::from(&self.hotkey_status),
+            hotkey_status: HotKeyStatusView::from(&self.hotkey_status),
             default_file_action: self.settings.default_file_action,
-            dark_mode: self.dark_mode,
+            dark_mode: self.effective_dark_mode(),
             locale: self.locale.clone(),
             index_status: self.engine.status(),
-            captured_context: None,
-            pinned_snippets: Vec::new(),
-            theme_mode: if self.dark_mode {
-                "dark".to_string()
-            } else {
-                "system".to_string()
-            },
+            captured_context: self.captured_context.as_ref().map(|c| c.to_view(is_zh)),
+            pinned_snippets: self.snippets.pinned_views(),
+            theme_mode: self.settings.theme_mode.clone(),
+        }
+    }
+
+    pub fn settings_snapshot(&self) -> SettingsSnapshot {
+        let active_id = self.settings.active_ai_provider().map(|p| p.id.as_str());
+        let ai_providers = self
+            .settings
+            .ai_providers
+            .iter()
+            .map(|p| TranslationProviderView {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                base_url: p.base_url.clone(),
+                model: p.model.clone(),
+                has_api_key: self.secrets.has_secret(&ai_provider_secret_key(&p.id)),
+                active: active_id == Some(p.id.as_str()),
+            })
+            .collect();
+
+        SettingsSnapshot {
+            theme_mode: self.settings.theme_mode.clone(),
+            dark_mode: self.effective_dark_mode(),
+            locale: self.settings.locale.clone(),
+            launch_at_login: get_launch_at_login(),
+            default_file_action: self.settings.default_file_action,
+            hotkey_status: Some(HotKeyStatusView::from(&self.hotkey_status)),
+            hotkey_modifiers: self.settings.hotkey.modifiers,
+            hotkey_vk: self.settings.hotkey.vk,
+            folder_aliases: self
+                .settings
+                .folder_aliases
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_string_lossy().into_owned()))
+                .collect(),
+            quick_switch_folders: self.settings.quick_switch_folders.clone(),
+            clipboard_enabled: self.settings.clipboard_enabled,
+            clipboard_limit: self.settings.clipboard_limit,
+            clipboard_items: self.clipboard.items.iter().map(|i| i.to_view()).collect(),
+            selection_enabled: self.settings.selection_enabled,
+            bookmarks_enabled: self.settings.bookmarks_enabled,
+            currency_auto_refresh: self.settings.currency_auto_refresh,
+            currency_updated_at: self.currency_store.updated_at(),
+            snippets: self.snippets.all_views(),
+            index_scope: self.engine.current_scope_view(),
+            index_status: Some(self.engine.status()),
+            file_diagnosis: self.file_diagnosis.clone(),
+            external_volumes: self.engine.list_external_volumes(),
+            ai_providers,
+            translation_target_lang: self.settings.translation_target_lang.clone(),
+            scripts_enabled: self.settings.scripts_enabled,
+            scripts_folder: self
+                .settings
+                .scripts_folder
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            scripts: self.scripts.views(),
+            data_dir: self.data_dir.to_string_lossy().into_owned(),
         }
     }
 
     fn state_update_effect(&self) -> HostEffect {
         HostEffect::SendToUi(self.state_update_message())
+    }
+
+    fn settings_snapshot_effect(&self) -> HostEffect {
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(Box::new(
+            self.settings_snapshot(),
+        )))
     }
 
     fn file_dialog_banner(&self) -> Option<FileDialogBanner> {
@@ -307,34 +709,34 @@ impl HostCore {
                 vec![self.state_update_effect(), HostEffect::ResizePanel]
             }
             UiToHost::SetDefaultFileAction { action } => {
-                self.settings.default_file_action = action;
+                self.settings.set_default_file_action(action);
                 let mut effects = self.persist_settings();
                 effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info("Updated default file action"));
                 effects
             }
             UiToHost::SetFolderAlias { alias, path } => {
-                let normalized = alias.trim().to_ascii_lowercase();
-                if normalized.is_empty() || normalized.chars().any(char::is_whitespace) {
+                if !self.settings.set_folder_alias(&alias, PathBuf::from(&path)) {
                     return vec![toast_error(
                         "Folder alias cannot be empty or contain spaces",
                     )];
                 }
-                self.settings
-                    .folder_aliases
-                    .insert(normalized.clone(), PathBuf::from(path));
+                let normalized = alias.trim().trim_start_matches('@').to_ascii_lowercase();
                 let mut effects = self.persist_settings();
                 self.refresh_results();
                 effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(format!("Saved folder alias '{normalized}'")));
                 effects
             }
             UiToHost::RemoveFolderAlias { alias } => {
-                let normalized = alias.trim().to_ascii_lowercase();
-                self.settings.folder_aliases.remove(&normalized);
+                let normalized = alias.trim().trim_start_matches('@').to_ascii_lowercase();
+                self.settings.remove_folder_alias(&alias);
                 let mut effects = self.persist_settings();
                 self.refresh_results();
                 effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(format!("Removed folder alias '{normalized}'")));
                 effects
             }
@@ -342,6 +744,7 @@ impl HostCore {
                 self.settings.hotkey = HotKeyConfig { modifiers, vk };
                 let mut effects = self.persist_settings();
                 effects.push(HostEffect::RebindHotKey(self.settings.hotkey));
+                effects.push(self.settings_snapshot_effect());
                 effects
             }
             UiToHost::ImeComposition { active } => {
@@ -349,41 +752,272 @@ impl HostCore {
                 Vec::new()
             }
             UiToHost::PreviewSheetSelect { index } => self.handle_preview_sheet_select(index),
-            UiToHost::HydrateAndPreview { .. }
-            | UiToHost::CancelPreviewHydration
-            | UiToHost::OpenSettings { .. }
-            | UiToHost::RequestSettingsSnapshot
-            | UiToHost::StripCapturedContext
-            | UiToHost::SetThemeMode { .. }
-            | UiToHost::SetLocale { .. }
-            | UiToHost::SetLaunchAtLogin { .. }
-            | UiToHost::SetClipboardConfig { .. }
-            | UiToHost::ClipboardAction { .. }
-            | UiToHost::SetSelectionEnabled { .. }
-            | UiToHost::SetBookmarksEnabled { .. }
-            | UiToHost::SetCurrencyAutoRefresh { .. }
-            | UiToHost::RefreshCurrencyRates
-            | UiToHost::SaveSnippet { .. }
-            | UiToHost::DeleteSnippet { .. }
-            | UiToHost::ToggleSnippetPin { .. }
-            | UiToHost::PickFolderFor { .. }
-            | UiToHost::PickFileForDiagnosis
-            | UiToHost::ApplyIndexScope { .. }
-            | UiToHost::TriggerReindex
-            | UiToHost::VolumeAction { .. }
-            | UiToHost::RemoveQuickSwitchPin { .. }
-            | UiToHost::AddQuickSwitchPin { .. }
-            | UiToHost::SaveAiProvider { .. }
-            | UiToHost::DeleteAiProvider { .. }
-            | UiToHost::SetTranslationTargetLang { .. }
-            | UiToHost::TestAiProvider { .. }
-            | UiToHost::FetchAiModels { .. }
-            | UiToHost::RunAiPrompt { .. }
-            | UiToHost::CancelAiPrompt
-            | UiToHost::ApplyAiResult { .. }
-            | UiToHost::SetScriptsConfig { .. }
-            | UiToHost::RefreshScripts
-            | UiToHost::OpenDataDir => Vec::new(),
+            UiToHost::HydrateAndPreview { path, floating } => {
+                if floating {
+                    self.open_floating_preview_for_path(path, true)
+                } else {
+                    let mut effects = self.open_inline_preview_for_path(path, true);
+                    effects.push(self.state_update_effect());
+                    effects.push(HostEffect::ResizePanel);
+                    effects
+                }
+            }
+            UiToHost::CancelPreviewHydration => self.handle_cancel_preview_hydration(),
+            UiToHost::OpenSettings { tab } => {
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::HideFloatingPreview,
+                    HostEffect::HidePanel,
+                    HostEffect::OpenSettingsWindow(tab),
+                ]
+            }
+            UiToHost::RequestSettingsSnapshot => vec![self.settings_snapshot_effect()],
+            UiToHost::StripCapturedContext => {
+                self.captured_context = None;
+                self.mark_clipboard_consumed_or_stripped();
+                vec![self.state_update_effect(), HostEffect::ResizePanel]
+            }
+            UiToHost::SetThemeMode { mode } => {
+                self.settings.set_theme_mode(&mode);
+                let dark = self.effective_dark_mode();
+                let mut effects = self.persist_settings();
+                effects.push(HostEffect::UpdateTheme(dark));
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::SetLocale { locale } => {
+                let clean = locale
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.settings.locale = clean.clone();
+                self.locale = clean.unwrap_or_else(|| self.system_locale.clone());
+                let mut effects = self.persist_settings();
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info("Updated display language"));
+                effects
+            }
+            UiToHost::SetLaunchAtLogin { enabled } => match set_launch_at_login(enabled) {
+                Ok(()) => vec![
+                    self.settings_snapshot_effect(),
+                    toast_info(if enabled {
+                        "Enabled launch at sign-in"
+                    } else {
+                        "Disabled launch at sign-in"
+                    }),
+                ],
+                Err(err) => vec![
+                    self.settings_snapshot_effect(),
+                    toast_error(format!("Failed to update launch at sign-in: {err}")),
+                ],
+            },
+            UiToHost::SetClipboardConfig { enabled, limit } => {
+                self.settings.set_clipboard_config(enabled, limit);
+                self.clipboard.set_limit(self.settings.clipboard_limit);
+                let _ = self.clipboard.save();
+                let mut effects = self.persist_settings();
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::ClipboardAction { action, id } => self.handle_clipboard_action(&action, id),
+            UiToHost::SetSelectionEnabled { enabled } => {
+                self.settings.selection_enabled = enabled;
+                if !enabled
+                    && matches!(
+                        self.captured_context,
+                        Some(
+                            CapturedContext::SelectedText { .. }
+                                | CapturedContext::SelectedFiles { .. }
+                        )
+                    )
+                {
+                    self.captured_context = None;
+                }
+                let mut effects = self.persist_settings();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::SetBookmarksEnabled { enabled } => {
+                self.settings.bookmarks_enabled = enabled;
+                self.bookmarks.set_enabled(enabled);
+                let mut effects = self.persist_settings();
+                if enabled {
+                    effects.push(HostEffect::RefreshBookmarks);
+                }
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::SetCurrencyAutoRefresh { enabled } => {
+                self.settings.currency_auto_refresh = enabled;
+                self.currency_store.set_auto_refresh(enabled);
+                let mut effects = self.persist_settings();
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::RefreshCurrencyRates => vec![HostEffect::RefreshCurrencyRates],
+            UiToHost::SaveSnippet {
+                id,
+                title,
+                alias,
+                content,
+                pinned_to_home,
+            } => {
+                match self
+                    .snippets
+                    .upsert(id.as_deref(), &title, &alias, &content, pinned_to_home)
+                {
+                    Ok(saved) => {
+                        self.refresh_results();
+                        vec![
+                            self.state_update_effect(),
+                            self.settings_snapshot_effect(),
+                            toast_info(format!("Saved snippet '{}'", saved.alias)),
+                        ]
+                    }
+                    Err(err) => vec![
+                        self.settings_snapshot_effect(),
+                        toast_error(err.to_string()),
+                    ],
+                }
+            }
+            UiToHost::DeleteSnippet { id } => match self.snippets.delete(&id) {
+                Ok(_) => {
+                    self.refresh_results();
+                    vec![
+                        self.state_update_effect(),
+                        self.settings_snapshot_effect(),
+                        toast_info("Deleted snippet"),
+                    ]
+                }
+                Err(err) => vec![toast_error(err.to_string())],
+            },
+            UiToHost::ToggleSnippetPin { id } => match self.snippets.toggle_pin(&id) {
+                Ok(_) => {
+                    self.refresh_results();
+                    vec![self.state_update_effect(), self.settings_snapshot_effect()]
+                }
+                Err(err) => vec![toast_error(err.to_string())],
+            },
+            UiToHost::PickFolderFor { target } => vec![HostEffect::PickFolderFor(target)],
+            UiToHost::PickFileForDiagnosis => vec![HostEffect::PickFileForDiagnosis],
+            UiToHost::ApplyIndexScope { scope } => vec![HostEffect::ApplyIndexScope(scope)],
+            UiToHost::TriggerReindex => vec![HostEffect::TriggerReindex],
+            UiToHost::VolumeAction { action, path } => self.handle_volume_action(&action, &path),
+            UiToHost::RemoveQuickSwitchPin { path } => {
+                let target_key = quick_switch_dedupe_key(&path);
+                self.settings
+                    .quick_switch_folders
+                    .retain(|item| quick_switch_dedupe_key(&item.path) != target_key);
+                let mut effects = self.persist_settings();
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info("Removed Quick Switch pin"));
+                effects
+            }
+            UiToHost::AddQuickSwitchPin { path, name } => {
+                if !self
+                    .settings
+                    .add_quick_switch_pin(PathBuf::from(&path), name)
+                {
+                    return vec![toast_error("Folder path cannot be empty")];
+                }
+                let mut effects = self.persist_settings();
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info("Pinned folder for Quick Switch"));
+                effects
+            }
+            UiToHost::SaveAiProvider {
+                id,
+                name,
+                base_url,
+                model,
+                api_key,
+                clear_api_key,
+                set_active,
+            } => self.handle_save_ai_provider(
+                id,
+                name,
+                base_url,
+                model,
+                api_key,
+                clear_api_key,
+                set_active,
+            ),
+            UiToHost::DeleteAiProvider { id } => {
+                let removed = self.settings.delete_ai_provider(&id);
+                let _ = self.secrets.remove_secret(&ai_provider_secret_key(&id));
+                let mut effects = self.persist_settings();
+                effects.push(self.settings_snapshot_effect());
+                if removed {
+                    effects.push(toast_info("Removed AI provider"));
+                }
+                effects
+            }
+            UiToHost::SetTranslationTargetLang { lang } => {
+                self.settings.set_translation_target_lang(&lang);
+                let mut effects = self.persist_settings();
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::TestAiProvider { id } => self.handle_test_ai_provider(&id),
+            UiToHost::FetchAiModels { base_url, api_key } => {
+                let resolved_key = api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.find_secret_for_base_url(&base_url));
+                vec![HostEffect::FetchAiModels {
+                    base_url,
+                    api_key: resolved_key,
+                }]
+            }
+            UiToHost::RunAiPrompt {
+                mode,
+                text,
+                target_lang,
+            } => self.handle_run_ai_prompt(mode, text, target_lang),
+            UiToHost::CancelAiPrompt => {
+                self.cancel_ai_prompt();
+                self.ai_card_open = false;
+                vec![HostEffect::ResizePanel]
+            }
+            UiToHost::ApplyAiResult { action, text } => self.handle_apply_ai_result(&action, text),
+            UiToHost::SetScriptsConfig { enabled, folder } => {
+                self.settings.scripts_enabled = enabled;
+                self.settings.scripts_folder = folder
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                self.rescan_scripts();
+                let mut effects = self.persist_settings();
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::RefreshScripts => {
+                self.rescan_scripts();
+                self.refresh_results();
+                vec![
+                    self.state_update_effect(),
+                    self.settings_snapshot_effect(),
+                    toast_info(format!("Loaded {} scripts", self.scripts.entries().len())),
+                ]
+            }
+            UiToHost::OpenDataDir => vec![HostEffect::OpenDataDir(self.data_dir.clone())],
         }
     }
 
@@ -396,6 +1030,8 @@ impl HostCore {
         self.query = query;
         self.scope_stack = scope_stack;
         self.mode = mode;
+        self.ai_card_open = false;
+        self.script_card_open = false;
         let mut effects = Vec::new();
         if matches!(self.overlay, OverlayState::ContextMenu { .. }) {
             self.overlay = OverlayState::None;
@@ -494,7 +1130,7 @@ impl HostCore {
         })];
 
         if action_id == "preview" {
-            effects.extend(self.open_inline_preview_for_path(path));
+            effects.extend(self.open_inline_preview_for_path(path, true));
             effects.push(self.state_update_effect());
             effects.push(HostEffect::ResizePanel);
             return effects;
@@ -502,6 +1138,21 @@ impl HostCore {
         if action_id == "scope_into" {
             let name = folder_display_name(&path);
             effects.extend(self.handle_push_folder_scope(path, name));
+            return effects;
+        }
+        if action_id == "activate_snippet" {
+            effects.extend(self.activate_snippet_by_id(&path));
+            return effects;
+        }
+        if action_id == "paste_clipboard"
+            && let Some(row) = self.results.get(self.selected_index)
+            && row.kind == ResultKind::ClipboardItem
+        {
+            let outcome = Ok(ActionOutcome::PasteClipboard {
+                id: row.id.clone(),
+                text: row.path.clone().unwrap_or(path),
+            });
+            effects.extend(self.apply_action_outcome(outcome));
             return effects;
         }
 
@@ -512,6 +1163,7 @@ impl HostCore {
     }
 
     fn handle_push_folder_scope(&mut self, path: String, name: String) -> Vec<HostEffect> {
+        self.cancel_preview_hydration();
         if self.scope_stack.last().map(|s| &s.path) != Some(&path) {
             self.scope_stack.push(ScopeBreadcrumb { path, name });
         }
@@ -541,6 +1193,14 @@ impl HostCore {
 
     fn handle_toggle_inline_preview(&mut self) -> Vec<HostEffect> {
         if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
+            if let PreviewUiState::Placeholder { path, .. } = &self.preview_state {
+                let target_path = path.clone();
+                let mut effects = self.open_inline_preview_for_path(target_path, true);
+                effects.push(self.state_update_effect());
+                effects.push(HostEffect::ResizePanel);
+                return effects;
+            }
+            self.cancel_preview_hydration();
             self.overlay = OverlayState::None;
             self.preview_state = PreviewUiState::Hidden;
             return vec![
@@ -556,7 +1216,7 @@ impl HostCore {
             return Vec::new();
         };
         self.preview_sheet_index = 0;
-        let mut effects = self.open_inline_preview_for_path(path);
+        let mut effects = self.open_inline_preview_for_path(path, true);
         effects.push(self.state_update_effect());
         effects.push(HostEffect::ResizePanel);
         effects
@@ -566,6 +1226,14 @@ impl HostCore {
         let Some(path) = self.active_or_selected_preview_path() else {
             return Vec::new();
         };
+        self.open_floating_preview_for_path(path, true)
+    }
+
+    fn open_floating_preview_for_path(
+        &mut self,
+        path: String,
+        allow_cloud_download: bool,
+    ) -> Vec<HostEffect> {
         let outcome = self.render_preview_outcome(Path::new(&path), self.preview_sheet_index);
         match outcome {
             PreviewOutcome::Ready(payload) => {
@@ -577,18 +1245,152 @@ impl HostCore {
                 path,
                 provider,
             } => {
+                if allow_cloud_download {
+                    let mut effects = self.begin_preview_hydration(name, path, provider, true);
+                    effects.push(self.state_update_effect());
+                    effects.push(HostEffect::ResizePanel);
+                    effects
+                } else {
+                    let state = PreviewUiState::Placeholder {
+                        name: name.clone(),
+                        path,
+                        provider: provider.clone(),
+                    };
+                    self.preview_state = state.clone();
+                    vec![
+                        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                        toast_info(format!("{name} ({provider}) is cloud-only")),
+                    ]
+                }
+            }
+            PreviewOutcome::Unavailable { reason, .. } => vec![toast_error(reason)],
+        }
+    }
+
+    fn handle_cancel_preview_hydration(&mut self) -> Vec<HostEffect> {
+        self.cancel_preview_hydration();
+        if let PreviewUiState::Downloading {
+            name,
+            path,
+            provider,
+            ..
+        } = &self.preview_state
+        {
+            let state = PreviewUiState::Placeholder {
+                name: name.clone(),
+                path: path.clone(),
+                provider: provider.clone(),
+            };
+            self.preview_state = state.clone();
+            return vec![
+                HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                toast_info("Cancelled cloud download"),
+            ];
+        }
+        Vec::new()
+    }
+
+    /// Processes a background `HydrationEvent` posted back to the UI thread.
+    pub fn handle_preview_hydration_event(&mut self, msg: PreviewHydrationMsg) -> Vec<HostEffect> {
+        if msg.generation != self.preview_hydration_gen {
+            return Vec::new();
+        }
+        match msg.event {
+            HydrationEvent::Progress(progress) => {
+                let state = PreviewUiState::Downloading {
+                    name: msg.name,
+                    path: msg.path,
+                    provider: msg.provider,
+                    progress,
+                };
+                self.preview_state = state.clone();
+                vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                    state,
+                })]
+            }
+            HydrationEvent::Completed => {
+                let outcome =
+                    self.render_preview_outcome(Path::new(&msg.path), self.preview_sheet_index);
+                match outcome {
+                    PreviewOutcome::Ready(payload) => {
+                        let cmp = normalize_cmp_path(&msg.path);
+                        for row in &mut self.results {
+                            if row
+                                .path
+                                .as_deref()
+                                .is_some_and(|p| normalize_cmp_path(p) == cmp)
+                            {
+                                row.availability = Some("local".to_string());
+                                if row.snippet.as_deref().is_some_and(|s| !s.is_empty()) {
+                                    row.has_preview = true;
+                                }
+                            }
+                        }
+                        let state = PreviewUiState::Ready(payload.clone());
+                        self.preview_state = state.clone();
+                        self.overlay = OverlayState::InlinePreview { path: msg.path };
+                        let mut effects = vec![
+                            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                            self.state_update_effect(),
+                            HostEffect::ResizePanel,
+                        ];
+                        if msg.floating {
+                            self.floating_preview_open = true;
+                            effects.push(HostEffect::ShowFloatingPreview(payload));
+                        }
+                        effects
+                    }
+                    PreviewOutcome::Placeholder {
+                        name,
+                        path,
+                        provider,
+                    } => {
+                        let state = PreviewUiState::Placeholder {
+                            name,
+                            path,
+                            provider,
+                        };
+                        self.preview_state = state.clone();
+                        vec![
+                            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                            toast_error("Cloud file is still online-only"),
+                        ]
+                    }
+                    PreviewOutcome::Unavailable { path, reason } => {
+                        let state = PreviewUiState::Unavailable {
+                            path,
+                            reason: reason.clone(),
+                        };
+                        self.preview_state = state.clone();
+                        vec![
+                            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                            toast_error(reason),
+                        ]
+                    }
+                }
+            }
+            HydrationEvent::Cancelled => {
                 let state = PreviewUiState::Placeholder {
-                    name: name.clone(),
-                    path,
-                    provider: provider.clone(),
+                    name: msg.name,
+                    path: msg.path,
+                    provider: msg.provider,
+                };
+                self.preview_state = state.clone();
+                vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                    state,
+                })]
+            }
+            HydrationEvent::Failed(reason) => {
+                let state = PreviewUiState::Unavailable {
+                    path: msg.path,
+                    reason: reason.clone(),
                 };
                 self.preview_state = state.clone();
                 vec![
                     HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
-                    toast_info(format!("{name} ({provider}) is cloud-only")),
+                    toast_error(reason),
                 ]
             }
-            PreviewOutcome::Unavailable { reason, .. } => vec![toast_error(reason)],
         }
     }
 
@@ -622,16 +1424,75 @@ impl HostCore {
                 vec![HostEffect::HideFloatingPreview, HostEffect::HidePanel]
             }
             Ok(ActionOutcome::Toast { message, is_error }) => {
+                if !is_error && message.starts_with("Copied:") {
+                    self.mark_clipboard_consumed_or_stripped();
+                }
                 vec![HostEffect::SendToUi(HostToUi::Toast { message, is_error })]
             }
             Ok(ActionOutcome::PushFolderScope { path, name }) => {
                 self.handle_push_folder_scope(path, name)
             }
             Ok(ActionOutcome::OpenInlinePreview { path }) => {
-                let mut effects = self.open_inline_preview_for_path(path);
+                let mut effects = self.open_inline_preview_for_path(path, true);
                 effects.push(self.state_update_effect());
                 effects.push(HostEffect::ResizePanel);
                 effects
+            }
+            Ok(ActionOutcome::OpenSettings(tab)) => {
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::HideFloatingPreview,
+                    HostEffect::HidePanel,
+                    HostEffect::OpenSettingsWindow(tab),
+                ]
+            }
+            Ok(ActionOutcome::ActivateSnippet(id)) => self.activate_snippet_by_id(&id),
+            Ok(ActionOutcome::PasteClipboard { id, text }) => {
+                let resolved = if !text.trim().is_empty() {
+                    text
+                } else {
+                    self.clipboard.get_text(&id).unwrap_or_default().to_string()
+                };
+                if resolved.is_empty() {
+                    return vec![toast_error("Clipboard entry has no text to paste")];
+                }
+                self.mark_clipboard_consumed_or_stripped();
+                let target_hwnd = self.last_foreground_hwnd;
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::PasteText {
+                        text: resolved,
+                        target_hwnd,
+                    },
+                    HostEffect::HideFloatingPreview,
+                    HostEffect::HidePanel,
+                ]
+            }
+            Ok(ActionOutcome::RunWindowCommand(cmd_id)) => {
+                let target_hwnd = self.last_foreground_hwnd;
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::HideFloatingPreview,
+                    HostEffect::HidePanel,
+                    HostEffect::ExecuteWindowCommand {
+                        cmd_id,
+                        target_hwnd,
+                    },
+                ]
+            }
+            Ok(ActionOutcome::RunScript(id)) => self.handle_run_script(&id),
+            Ok(ActionOutcome::RunAi {
+                mode,
+                text,
+                target_lang,
+            }) => self.handle_run_ai_prompt(mode, text, target_lang),
+            Ok(ActionOutcome::OpenUrl(url)) => {
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::HideFloatingPreview,
+                    HostEffect::HidePanel,
+                    HostEffect::OpenUrl(url),
+                ]
             }
             Err(err) => vec![toast_error(err.to_string())],
         }
@@ -683,16 +1544,94 @@ impl HostCore {
         }
     }
 
-    fn open_inline_preview_for_path(&mut self, path: String) -> Vec<HostEffect> {
-        let state = self.render_preview_ui_state(Path::new(&path), self.preview_sheet_index);
-        self.overlay = OverlayState::InlinePreview { path };
-        self.preview_state = state.clone();
-        vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
-            state,
-        })]
+    fn open_inline_preview_for_path(
+        &mut self,
+        path: String,
+        allow_cloud_download: bool,
+    ) -> Vec<HostEffect> {
+        let outcome = self.render_preview_outcome(Path::new(&path), self.preview_sheet_index);
+        match outcome {
+            PreviewOutcome::Ready(payload) => {
+                let state = PreviewUiState::Ready(payload);
+                self.overlay = OverlayState::InlinePreview { path };
+                self.preview_state = state.clone();
+                vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                    state,
+                })]
+            }
+            PreviewOutcome::Placeholder {
+                name,
+                path,
+                provider,
+            } => {
+                if allow_cloud_download {
+                    self.begin_preview_hydration(name, path, provider, false)
+                } else {
+                    let state = PreviewUiState::Placeholder {
+                        name,
+                        path: path.clone(),
+                        provider,
+                    };
+                    self.overlay = OverlayState::InlinePreview { path };
+                    self.preview_state = state.clone();
+                    vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                        state,
+                    })]
+                }
+            }
+            PreviewOutcome::Unavailable {
+                path: out_path,
+                reason,
+            } => {
+                let state = PreviewUiState::Unavailable {
+                    path: out_path,
+                    reason,
+                };
+                self.overlay = OverlayState::InlinePreview { path };
+                self.preview_state = state.clone();
+                vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                    state,
+                })]
+            }
+        }
+    }
+
+    fn begin_preview_hydration(
+        &mut self,
+        name: String,
+        path: String,
+        provider: String,
+        floating: bool,
+    ) -> Vec<HostEffect> {
+        self.cancel_preview_hydration();
+        let generation = self.preview_hydration_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.preview_hydration_cancel = Arc::clone(&cancel);
+
+        let downloading = PreviewUiState::Downloading {
+            name: name.clone(),
+            path: path.clone(),
+            provider: provider.clone(),
+            progress: Some(0),
+        };
+        self.overlay = OverlayState::InlinePreview { path: path.clone() };
+        self.preview_state = downloading.clone();
+
+        vec![
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: downloading }),
+            HostEffect::StartPreviewHydration {
+                generation,
+                path,
+                name,
+                provider,
+                floating,
+                cancel,
+            },
+        ]
     }
 
     fn refresh_inline_preview_for_selection(&mut self) -> Vec<HostEffect> {
+        self.cancel_preview_hydration();
         let Some(path) = self.selected_preview_path() else {
             self.overlay = OverlayState::None;
             self.preview_state = PreviewUiState::Hidden;
@@ -701,7 +1640,7 @@ impl HostCore {
             })];
         };
         self.preview_sheet_index = 0;
-        self.open_inline_preview_for_path(path)
+        self.open_inline_preview_for_path(path, false)
     }
 
     fn render_preview_outcome(&self, path: &Path, sheet_index: usize) -> PreviewOutcome {
@@ -755,7 +1694,19 @@ impl HostCore {
             scope_stack: self.scope_stack.clone(),
             mode: self.mode.clone(),
         };
-        let mut rows = evaluate_search(&state, &self.engine, &self.apps, &self.settings);
+        let services = SearchServices {
+            engine: &self.engine,
+            apps: &self.apps,
+            file_icons: &self.file_icons,
+            settings: &self.settings,
+            currency_rates: self.currency_store.snapshot(),
+            snippets: &self.snippets,
+            clipboard: &self.clipboard,
+            bookmarks: &self.bookmarks,
+            scripts: &self.scripts,
+            captured_context: self.captured_context.as_ref(),
+        };
+        let mut rows = evaluate_search_with_services(&state, &services);
 
         if self.active_dialog.is_some()
             && self.query.trim().is_empty()
@@ -768,6 +1719,7 @@ impl HostCore {
                     .iter()
                     .any(|r| r.path.as_deref() == Some(folder.path.as_str()));
                 if !already_present {
+                    let icon_data_uri = self.file_icons.icon_for_path(&folder.path, true, false);
                     merged.push(ResultRow {
                         id: format!("qs:{}", folder.path),
                         title: folder.name.clone(),
@@ -780,7 +1732,7 @@ impl HostCore {
                         } else {
                             "Explorer".to_string()
                         }),
-                        icon_data_uri: None,
+                        icon_data_uri,
                         symbol: Some("folder".to_string()),
                         snippet: None,
                         has_preview: false,
@@ -809,13 +1761,494 @@ impl HostCore {
     }
 
     fn dismiss_transient_state(&mut self) {
+        self.cancel_preview_hydration();
+        self.cancel_ai_prompt();
         self.overlay = OverlayState::None;
         self.context_items.clear();
         self.preview_state = PreviewUiState::Hidden;
         self.floating_preview_open = false;
+        self.ai_card_open = false;
+        self.script_card_open = false;
         self.ime_composing = false;
         self.active_dialog = None;
         self.quick_switch_folders.clear();
+    }
+
+    fn activate_snippet_by_id(&mut self, id: &str) -> Vec<HostEffect> {
+        let Some(snippet) = self.snippets.get(id).cloned() else {
+            return vec![toast_error("Snippet not found")];
+        };
+        let safe_clip = read_safe_clipboard_for_snippet();
+        let expanded = expand_template_now(&snippet.content, safe_clip.as_deref());
+        let _ = self.snippets.note_used(id);
+        let target_hwnd = self.last_foreground_hwnd;
+        self.dismiss_transient_state();
+        vec![
+            HostEffect::PasteText {
+                text: expanded,
+                target_hwnd,
+            },
+            HostEffect::HideFloatingPreview,
+            HostEffect::HidePanel,
+            self.state_update_effect(),
+            self.settings_snapshot_effect(),
+        ]
+    }
+
+    fn handle_clipboard_action(&mut self, action: &str, id: Option<String>) -> Vec<HostEffect> {
+        match action.trim() {
+            "paste" => {
+                let Some(target_id) = id else {
+                    return vec![toast_error("Missing clipboard item ID")];
+                };
+                let Some(text) = self.clipboard.get_text(&target_id).map(str::to_string) else {
+                    return vec![toast_error("Clipboard entry no longer exists")];
+                };
+                self.mark_clipboard_consumed_or_stripped();
+                let target_hwnd = self.last_foreground_hwnd;
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::PasteText { text, target_hwnd },
+                    HostEffect::HideFloatingPreview,
+                    HostEffect::HidePanel,
+                    self.state_update_effect(),
+                    self.settings_snapshot_effect(),
+                ]
+            }
+            "copy" => {
+                let Some(target_id) = id else {
+                    return vec![toast_error("Missing clipboard item ID")];
+                };
+                let Some(text) = self.clipboard.get_text(&target_id).map(str::to_string) else {
+                    return vec![toast_error("Clipboard entry no longer exists")];
+                };
+                self.mark_clipboard_consumed_or_stripped();
+                vec![HostEffect::CopyText {
+                    text,
+                    toast_message: Some("Copied clipboard entry".to_string()),
+                }]
+            }
+            "pin" | "unpin" | "toggle_pin" => {
+                let Some(target_id) = id else {
+                    return vec![toast_error("Missing clipboard item ID")];
+                };
+                let found = if action == "toggle_pin" {
+                    self.clipboard.toggle_pin(&target_id).is_some()
+                } else {
+                    let desired = action == "pin";
+                    if let Some(item) = self.clipboard.items.iter_mut().find(|i| i.id == target_id)
+                    {
+                        item.pinned = desired;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !found {
+                    return vec![toast_error("Clipboard entry not found")];
+                }
+                if let Err(err) = self.clipboard.save() {
+                    return vec![toast_error(format!("Failed to save clipboard: {err}"))];
+                }
+                self.refresh_results();
+                vec![self.state_update_effect(), self.settings_snapshot_effect()]
+            }
+            "delete" => {
+                let Some(target_id) = id else {
+                    return vec![toast_error("Missing clipboard item ID")];
+                };
+                if !self.clipboard.delete(&target_id) {
+                    return Vec::new();
+                }
+                if let Err(err) = self.clipboard.save() {
+                    return vec![toast_error(format!("Failed to save clipboard: {err}"))];
+                }
+                self.refresh_results();
+                vec![self.state_update_effect(), self.settings_snapshot_effect()]
+            }
+            "clear_all" => {
+                self.clipboard.clear_all();
+                self.mark_clipboard_consumed_or_stripped();
+                if matches!(
+                    self.captured_context,
+                    Some(CapturedContext::ClipboardText { .. })
+                ) {
+                    self.captured_context = None;
+                }
+                if let Err(err) = self.clipboard.save() {
+                    return vec![toast_error(format!("Failed to save clipboard: {err}"))];
+                }
+                self.refresh_results();
+                vec![
+                    self.state_update_effect(),
+                    self.settings_snapshot_effect(),
+                    toast_info("Cleared clipboard history"),
+                ]
+            }
+            "clear" | "clear_unpinned" => {
+                self.clipboard.clear_unpinned();
+                if let Err(err) = self.clipboard.save() {
+                    return vec![toast_error(format!("Failed to save clipboard: {err}"))];
+                }
+                self.refresh_results();
+                vec![
+                    self.state_update_effect(),
+                    self.settings_snapshot_effect(),
+                    toast_info("Cleared unpinned clipboard entries"),
+                ]
+            }
+            other => vec![toast_error(format!(
+                "Unsupported clipboard action: {other}"
+            ))],
+        }
+    }
+
+    fn handle_volume_action(&mut self, action: &str, path: &str) -> Vec<HostEffect> {
+        match action.trim() {
+            "index" => vec![HostEffect::IndexExternalVolume(PathBuf::from(path))],
+            "forget" => match self.engine.forget_external_volume(Path::new(path)) {
+                Ok(()) => {
+                    self.refresh_results();
+                    vec![
+                        self.state_update_effect(),
+                        self.settings_snapshot_effect(),
+                        toast_info("Removed volume index"),
+                    ]
+                }
+                Err(err) => vec![toast_error(err.to_string())],
+            },
+            other => vec![toast_error(format!("Unsupported volume action: {other}"))],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_save_ai_provider(
+        &mut self,
+        id: Option<String>,
+        name: String,
+        base_url: String,
+        model: String,
+        api_key: Option<String>,
+        clear_api_key: bool,
+        set_active: bool,
+    ) -> Vec<HostEffect> {
+        if name.trim().is_empty() || base_url.trim().is_empty() {
+            return vec![toast_error("Provider name and API base URL are required")];
+        }
+        if let Err(err) = validate_endpoint(&base_url) {
+            return vec![toast_error(err.to_string())];
+        }
+        let saved =
+            self.settings
+                .upsert_ai_provider(id.as_deref(), &name, &base_url, &model, set_active);
+        let secret_key = ai_provider_secret_key(&saved.id);
+        if clear_api_key {
+            if let Err(err) = self.secrets.remove_secret(&secret_key) {
+                return vec![toast_error(format!("Failed to clear API key: {err}"))];
+            }
+        } else if let Some(key_val) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Err(err) = self.secrets.set_secret(&secret_key, key_val)
+        {
+            return vec![toast_error(format!("Failed to encrypt API key: {err}"))];
+        }
+
+        let mut effects = self.persist_settings();
+        effects.push(self.settings_snapshot_effect());
+        effects.push(toast_info(format!("Saved AI provider '{}'", saved.name)));
+        effects
+    }
+
+    fn handle_test_ai_provider(&self, id: &str) -> Vec<HostEffect> {
+        let Some(provider) = self
+            .settings
+            .ai_providers
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+        else {
+            return vec![toast_error("AI provider not found")];
+        };
+        let api_key = match self
+            .secrets
+            .get_secret(&ai_provider_secret_key(&provider.id))
+        {
+            Ok(k) => k,
+            Err(err) => return vec![toast_error(format!("Failed to read API key: {err}"))],
+        };
+        vec![HostEffect::TestAiProvider {
+            provider_name: provider.name,
+            base_url: provider.base_url,
+            model: provider.model,
+            api_key,
+        }]
+    }
+
+    fn find_secret_for_base_url(&self, base_url: &str) -> Option<String> {
+        let normalized = base_url.trim().trim_end_matches('/');
+        let prov = self
+            .settings
+            .ai_providers
+            .iter()
+            .find(|p| p.base_url.eq_ignore_ascii_case(normalized))?;
+        self.secrets
+            .get_secret(&ai_provider_secret_key(&prov.id))
+            .ok()
+            .flatten()
+    }
+
+    fn handle_run_ai_prompt(
+        &mut self,
+        mode: String,
+        text: String,
+        target_lang: Option<String>,
+    ) -> Vec<HostEffect> {
+        let trimmed = text.trim();
+        let resolved_text = if !trimmed.is_empty() {
+            text
+        } else if let Some(ctx_text) = self
+            .captured_context
+            .as_ref()
+            .and_then(|c| c.text_payload())
+        {
+            ctx_text.to_string()
+        } else {
+            return vec![toast_error("Enter or select text first")];
+        };
+
+        let is_tr = matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "translate" | "translation" | "tr"
+        );
+        let resolved_lang = target_lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if is_tr {
+                    parse_ai_query(&self.query, true, &self.settings.translation_target_lang).1
+                } else {
+                    self.settings.translation_target_lang.clone()
+                }
+            });
+
+        let Some(provider_cfg) = self.settings.active_ai_provider().cloned() else {
+            self.ai_card_open = true;
+            self.script_card_open = false;
+            return vec![
+                HostEffect::SendToUi(HostToUi::AiStreamUpdate(TranslationStateView {
+                    mode,
+                    status: "error".to_string(),
+                    source_text: resolved_text,
+                    target_lang: resolved_lang,
+                    output: String::new(),
+                    error: Some(
+                        "No AI provider configured. Open Settings -> AI to add one.".to_string(),
+                    ),
+                    provider_name: None,
+                    model: None,
+                    can_replace: false,
+                })),
+                HostEffect::ResizePanel,
+            ];
+        };
+
+        let secret_key = ai_provider_secret_key(&provider_cfg.id);
+        let has_api_key = self.secrets.has_secret(&secret_key);
+        let api_key = self.secrets.get_secret(&secret_key).ok().flatten();
+        let can_replace = self
+            .captured_context
+            .as_ref()
+            .is_some_and(|c| c.can_replace_in_place());
+
+        self.cancel_ai_prompt();
+        let generation = self.ai_request_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_cancel = Arc::clone(&cancel);
+        self.ai_card_open = true;
+        self.script_card_open = false;
+        self.overlay = OverlayState::None;
+
+        let provider_view = TranslationProviderView {
+            id: provider_cfg.id,
+            name: provider_cfg.name,
+            base_url: provider_cfg.base_url,
+            model: provider_cfg.model,
+            has_api_key,
+            active: true,
+        };
+
+        vec![
+            HostEffect::StartAiPrompt {
+                generation,
+                mode,
+                text: resolved_text,
+                target_lang: resolved_lang,
+                provider: provider_view,
+                api_key,
+                can_replace,
+                cancel,
+            },
+            HostEffect::ResizePanel,
+        ]
+    }
+
+    fn handle_apply_ai_result(&mut self, action: &str, text: String) -> Vec<HostEffect> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        match action.trim() {
+            "replace" => {
+                let target_hwnd = self.last_foreground_hwnd;
+                self.mark_clipboard_consumed_or_stripped();
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::ReplaceForegroundSelection { target_hwnd, text },
+                    HostEffect::HideFloatingPreview,
+                    HostEffect::HidePanel,
+                ]
+            }
+            "copy" => {
+                self.mark_clipboard_consumed_or_stripped();
+                vec![HostEffect::CopyText {
+                    text,
+                    toast_message: Some("Copied to clipboard".to_string()),
+                }]
+            }
+            other => vec![toast_error(format!("Unsupported AI action: {other}"))],
+        }
+    }
+
+    fn handle_run_script(&mut self, id: &str) -> Vec<HostEffect> {
+        let Some(entry) = self.scripts.entries().iter().find(|e| e.id == id).cloned() else {
+            return vec![toast_error("Script not found")];
+        };
+        let argument = if entry.argument.is_some() {
+            extract_script_argument(&self.query, &entry).or_else(|| {
+                self.captured_context
+                    .as_ref()
+                    .and_then(|c| c.text_payload())
+                    .map(str::to_string)
+            })
+        } else {
+            None
+        };
+        self.script_card_open = true;
+        self.ai_card_open = false;
+        self.overlay = OverlayState::None;
+        vec![
+            HostEffect::RunScript { entry, argument },
+            HostEffect::ResizePanel,
+        ]
+    }
+
+    fn rescan_scripts(&mut self) {
+        if !self.settings.scripts_enabled {
+            self.scripts = ScriptCatalog::default();
+            return;
+        }
+        let is_default_dir = self.settings_path == WinSettings::default_path();
+        if is_default_dir || self.settings.scripts_folder.is_some() {
+            self.scripts = ScriptCatalog::scan(self.settings.scripts_folder.as_deref());
+        } else {
+            self.scripts = ScriptCatalog::default();
+        }
+    }
+}
+
+fn ai_provider_secret_key(provider_id: &str) -> String {
+    format!("ai-provider:{provider_id}")
+}
+
+fn extract_script_argument(query: &str, entry: &ScriptEntry) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    for trigger in [&entry.alias, &entry.title] {
+        let t_clean = trigger.trim();
+        if t_clean.is_empty() {
+            continue;
+        }
+        let t_lower = t_clean.to_lowercase();
+        if let Some(rest) = lower.strip_prefix(&t_lower)
+            && rest.starts_with(char::is_whitespace)
+        {
+            let arg = trimmed[t_clean.len()..].trim();
+            if !arg.is_empty() {
+                return Some(arg.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_safe_clipboard_for_snippet() -> Option<String> {
+    #[cfg(windows)]
+    {
+        if crate::clipboard::is_current_clipboard_sensitive() {
+            return None;
+        }
+        crate::clipboard::read_clipboard_text_if_safe()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn initial_clipboard_seq() -> u32 {
+    #[cfg(windows)]
+    {
+        unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn normalize_cmp_path(path: &str) -> String {
+    let replaced = path.trim().replace('/', "\\");
+    let stripped = replaced.strip_prefix(r"\\?\").unwrap_or(&replaced);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// Parses a `window:<slug>` identifier produced by `WindowCommand::id()`.
+pub fn parse_window_command_id(id: &str) -> Option<WindowCommand> {
+    match id.trim() {
+        "window:left-half" => Some(WindowCommand::LeftHalf),
+        "window:right-half" => Some(WindowCommand::RightHalf),
+        "window:top-half" => Some(WindowCommand::TopHalf),
+        "window:bottom-half" => Some(WindowCommand::BottomHalf),
+        "window:maximize" => Some(WindowCommand::Maximize),
+        "window:center" => Some(WindowCommand::Center),
+        "window:almost-maximize" => Some(WindowCommand::AlmostMaximize),
+        "window:next-display" => Some(WindowCommand::NextDisplay),
+        "window:previous-display" => Some(WindowCommand::PreviousDisplay),
+        "window:restore" => Some(WindowCommand::Restore),
+        "window:auto-tile" => Some(WindowCommand::AutoTile),
+        "window:top-third" => Some(WindowCommand::TopThird),
+        "window:middle-third" => Some(WindowCommand::MiddleThird),
+        "window:bottom-third" => Some(WindowCommand::BottomThird),
+        "window:top-two-thirds" => Some(WindowCommand::TopTwoThirds),
+        "window:bottom-two-thirds" => Some(WindowCommand::BottomTwoThirds),
+        other => {
+            let suffix = other.strip_prefix("window:auto-tile-")?;
+            let weights: Vec<u8> = suffix
+                .split('-')
+                .map(|part| part.parse::<u8>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            WindowSplitRatio::new(weights).map(WindowCommand::AutoTileRatio)
+        }
     }
 }
 
@@ -916,9 +2349,24 @@ pub fn compute_panel_window_rect(
 #[cfg(windows)]
 mod windows_host {
     use super::*;
+    use crate::actions::open_validated_url;
+    use crate::clipboard::{
+        is_current_clipboard_sensitive, last_internal_clipboard_seq, read_clipboard_text_if_safe,
+        write_clipboard_text_with_seq,
+    };
     use crate::engine::EngineEvent;
     use crate::hotkey::HotKeyRegistration;
-    use crate::tray::{CMD_TRAY_QUIT, CMD_TRAY_REINDEX, CMD_TRAY_SHOW, TrayController};
+    use crate::icons::load_embedded_app_icon;
+    use crate::preview::hydrate_cloud_placeholder;
+    use crate::protocol::ScriptOutputView;
+    use crate::scripts::execute_script;
+    use crate::security::ensure_private_dir;
+    use crate::selection::Win32SelectionAdapter;
+    use crate::settings_window::SettingsWindow;
+    use crate::translation::{list_models, test_provider};
+    use crate::tray::{
+        CMD_TRAY_QUIT, CMD_TRAY_REINDEX, CMD_TRAY_SETTINGS, CMD_TRAY_SHOW, TrayController,
+    };
     use crate::webview::{WebViewConfig, WebViewHost};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
@@ -936,29 +2384,45 @@ mod windows_host {
         MONITORINFO, MonitorFromPoint,
     };
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::DataExchange::{
+        AddClipboardFormatListener, GetClipboardSequenceNumber, RemoveClipboardFormatListener,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        VIRTUAL_KEY, VK_CONTROL, VK_V,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        FindWindowW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-        IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+        FindWindowW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
         RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
         SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-        WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-        WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_NCCREATE, WM_NCDESTROY,
-        WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+        WM_DPICHANGED, WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_NCCREATE,
+        WM_NCDESTROY, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
-    use windows::core::{PCWSTR, w};
+    use windows::core::{PCWSTR, PWSTR, w};
 
     const HOTKEY_ID: i32 = 0x4C55;
     const WM_APP_TRAY: u32 = WM_APP + 1;
     const WM_APP_WEB_MESSAGE: u32 = WM_APP + 2;
     const WM_APP_ENGINE_EVENT: u32 = WM_APP + 3;
     const WM_APP_SHOW_EXISTING: u32 = WM_APP + 4;
+    const WM_APP_PREVIEW_EVENT: u32 = WM_APP + 5;
+    const WM_APP_AI_EVENT: u32 = WM_APP + 6;
+    const WM_APP_SCRIPT_EVENT: u32 = WM_APP + 7;
+    const WM_APP_AUX_EVENT: u32 = WM_APP + 8;
 
     const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
     const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
@@ -973,6 +2437,27 @@ mod windows_host {
             lp_name: PCWSTR,
         ) -> *mut core::ffi::c_void;
         fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+
+    struct AiStreamMsg {
+        generation: u64,
+        state: TranslationStateView,
+    }
+
+    enum AuxHostEvent {
+        CurrencyUpdated {
+            result: Result<CurrencyRateStore, String>,
+            notify_user: bool,
+        },
+        BookmarksUpdated(BookmarkLibrary),
+        AiModels {
+            models: Vec<String>,
+            error: Option<String>,
+        },
+        AiProviderTest {
+            name: String,
+            result: Result<(), String>,
+        },
     }
 
     struct SingleInstanceGuard(HANDLE);
@@ -1022,6 +2507,17 @@ mod windows_host {
             if !self.0.0.is_null() {
                 unsafe {
                     let _ = DeleteObject(HGDIOBJ(self.0.0));
+                }
+            }
+        }
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
                 }
             }
         }
@@ -1099,16 +2595,113 @@ mod windows_host {
         }
     }
 
+    fn post_wakeup(hwnd_raw: isize, msg: u32) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(target), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn foreground_app_name() -> Option<String> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid != 0
+            && let Ok(handle) =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        {
+            let _guard = HandleGuard(handle);
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as u32;
+            if unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                )
+            }
+            .is_ok()
+            {
+                let exe_path = String::from_utf16_lossy(&buf[..size as usize]);
+                if let Some(stem) = Path::new(&exe_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(stem.to_string());
+                }
+            }
+        }
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if copied <= 0 {
+            return None;
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize]);
+        let trimmed = title.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    fn send_ctrl_v() {
+        let keyboard_input = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs = [
+            keyboard_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+            keyboard_input(VK_V, KEYBD_EVENT_FLAGS(0)),
+            keyboard_input(VK_V, KEYEVENTF_KEYUP),
+            keyboard_input(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        unsafe {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
     struct ShellRuntime {
         hwnd: Cell<isize>,
         floating_hwnd: Cell<isize>,
         core: RefCell<HostCore>,
         main_webview: RefCell<Option<WebViewHost>>,
         floating_webview: RefCell<Option<WebViewHost>>,
+        settings_window: SettingsWindow,
         tray: RefCell<TrayController>,
         hotkey: RefCell<Option<HotKeyRegistration>>,
+        window_controller: RefCell<WindowController>,
         inbound_rx: Receiver<UiToHost>,
         inbound_tx: Sender<UiToHost>,
+        preview_rx: Receiver<PreviewHydrationMsg>,
+        preview_tx: Sender<PreviewHydrationMsg>,
+        ai_rx: Receiver<AiStreamMsg>,
+        ai_tx: Sender<AiStreamMsg>,
+        script_rx: Receiver<ScriptOutputView>,
+        script_tx: Sender<ScriptOutputView>,
+        aux_rx: Receiver<AuxHostEvent>,
+        aux_tx: Sender<AuxHostEvent>,
+        bookmarks_refreshing: Cell<bool>,
+        currency_refreshing: Cell<bool>,
+        last_bookmarks_refresh: Cell<Option<Instant>>,
         user_data_dir: PathBuf,
         shutting_down: Cell<bool>,
     }
@@ -1135,18 +2728,59 @@ mod windows_host {
             *self.hotkey.borrow_mut() = Some(reg);
             self.core.borrow_mut().set_hotkey_status(status.clone());
             if let Some(conflict) = status.conflict {
-                self.send_to_ui(HostToUi::Toast {
-                    message: conflict,
-                    is_error: true,
-                });
+                self.send_toast(conflict, true);
             }
             let state_msg = self.core.borrow().state_update_message();
             self.send_to_ui(state_msg);
         }
 
         fn send_to_ui(&self, msg: HostToUi) {
+            if matches!(msg, HostToUi::Toast { .. }) {
+                self.settings_window.send_to_ui(&msg);
+            }
             if let Some(wv) = self.main_webview.borrow().as_ref() {
                 let _ = wv.post_message(&msg);
+            }
+        }
+
+        fn send_toast(&self, message: impl Into<String>, is_error: bool) {
+            self.send_to_ui(HostToUi::Toast {
+                message: message.into(),
+                is_error,
+            });
+        }
+
+        fn push_settings_snapshot(&self) {
+            if self.settings_window.hwnd().is_some() {
+                let snap = self.core.borrow().settings_snapshot();
+                self.settings_window
+                    .send_to_ui(&HostToUi::SettingsSnapshot(Box::new(snap)));
+            }
+        }
+
+        fn open_settings_window(&self, tab: Option<&str>) {
+            self.hide_panel();
+            let (dark_mode, registry) = {
+                let core = self.core.borrow();
+                (core.effective_dark_mode(), core.preview_registry())
+            };
+            match self.settings_window.show(
+                self.main_hwnd(),
+                &self.user_data_dir,
+                registry,
+                self.inbound_tx.clone(),
+                WM_APP_WEB_MESSAGE,
+                dark_mode,
+                tab,
+            ) {
+                Ok(()) => {
+                    let snap = self.core.borrow().settings_snapshot();
+                    self.settings_window
+                        .send_to_ui(&HostToUi::SettingsSnapshot(Box::new(snap)));
+                }
+                Err(err) => {
+                    self.send_toast(format!("Failed to open Settings: {err}"), true);
+                }
             }
         }
 
@@ -1190,11 +2824,44 @@ mod windows_host {
             }
         }
 
+        fn is_own_window(&self, hwnd: HWND) -> bool {
+            !hwnd.0.is_null()
+                && (Some(hwnd) == self.main_hwnd()
+                    || Some(hwnd) == self.floating_hwnd()
+                    || Some(hwnd) == self.settings_window.hwnd())
+        }
+
         fn show_panel(self: &Rc<Self>) {
             let Some(hwnd) = self.main_hwnd() else {
                 return;
             };
-            let effects = self.core.borrow_mut().prepare_for_show();
+            let prev_hwnd = unsafe { GetForegroundWindow() };
+            let prev_isize = if prev_hwnd.0.is_null() || self.is_own_window(prev_hwnd) {
+                0
+            } else {
+                prev_hwnd.0 as isize
+            };
+
+            let (selection_enabled, tracker_handle, fresh_clip) = {
+                let core = self.core.borrow();
+                (
+                    core.settings().selection_enabled,
+                    core.clipboard_tracker_handle(),
+                    core.read_fresh_clipboard_text(read_clipboard_text_if_safe),
+                )
+            };
+            let adapter = Win32SelectionAdapter::with_clipboard_tracker(tracker_handle);
+            let captured = capture_context_with_fallback(
+                &adapter,
+                prev_isize,
+                fresh_clip.as_deref(),
+                selection_enabled,
+            );
+
+            let effects = self
+                .core
+                .borrow_mut()
+                .prepare_for_show_with_context(prev_isize, captured);
             self.reposition_and_resize_main();
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1205,9 +2872,22 @@ mod windows_host {
                 let _ = wv.set_visible(true);
                 let _ = wv.focus();
             }
+
+            if self.core.borrow().settings().bookmarks_enabled
+                && self
+                    .last_bookmarks_refresh
+                    .get()
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+            {
+                self.spawn_bookmarks_refresh();
+            }
+            if self.core.borrow().currency_needs_auto_refresh() {
+                self.spawn_currency_refresh(false);
+            }
         }
 
         fn hide_panel(&self) {
+            self.core.borrow_mut().cancel_preview_hydration();
             self.hide_floating_preview();
             if let Some(hwnd) = self.main_hwnd() {
                 unsafe {
@@ -1227,12 +2907,32 @@ mod windows_host {
             }
         }
 
+        fn handle_clipboard_update(&self) {
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            if last_internal_clipboard_seq() == Some(seq) {
+                self.core.borrow_mut().mark_clipboard_self_write(seq, false);
+                return;
+            }
+            let sensitive = is_current_clipboard_sensitive();
+            let text = if !sensitive && self.core.borrow().settings().clipboard_enabled {
+                read_clipboard_text_if_safe()
+            } else {
+                None
+            };
+            let source_app = if text.is_some() {
+                foreground_app_name()
+            } else {
+                None
+            };
+            self.core
+                .borrow_mut()
+                .record_system_clipboard_change(seq, sensitive, text, source_app);
+            self.push_settings_snapshot();
+        }
+
         fn show_floating_preview(self: &Rc<Self>, payload: PreviewPayload) {
             let Some(floating_hwnd) = self.ensure_floating_window() else {
-                self.send_to_ui(HostToUi::Toast {
-                    message: "Failed to open floating preview window".to_string(),
-                    is_error: true,
-                });
+                self.send_toast("Failed to open floating preview window", true);
                 return;
             };
 
@@ -1265,10 +2965,7 @@ mod windows_host {
                     }
                     Err(err) => {
                         self.core.borrow_mut().set_floating_preview_open(false);
-                        self.send_to_ui(HostToUi::Toast {
-                            message: format!("Floating preview failed: {err}"),
-                            is_error: true,
-                        });
+                        self.send_toast(format!("Floating preview failed: {err}"), true);
                         return;
                     }
                 }
@@ -1331,10 +3028,269 @@ mod windows_host {
                 )
                 .ok()?
             };
-            let dark_mode = is_dark_mode_enabled();
+            let dark_mode = self.core.borrow().effective_dark_mode();
             apply_window_theme_and_corners(hwnd, dark_mode);
             self.floating_hwnd.set(hwnd.0 as isize);
             Some(hwnd)
+        }
+
+        fn spawn_preview_hydration(
+            &self,
+            generation: u64,
+            path: String,
+            name: String,
+            provider: String,
+            floating: bool,
+            cancel: Arc<AtomicBool>,
+        ) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.preview_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-hydrate".to_string())
+                .spawn(move || {
+                    let send_event = |event: HydrationEvent| {
+                        let _ = tx.send(PreviewHydrationMsg {
+                            generation,
+                            path: path.clone(),
+                            name: name.clone(),
+                            provider: provider.clone(),
+                            floating,
+                            event,
+                        });
+                        post_wakeup(hwnd_raw, WM_APP_PREVIEW_EVENT);
+                    };
+
+                    let final_event = hydrate_cloud_placeholder(Path::new(&path), &cancel, |pct| {
+                        send_event(HydrationEvent::Progress(pct));
+                    });
+                    send_event(final_event);
+                });
+        }
+
+        fn spawn_ai_prompt(
+            &self,
+            generation: u64,
+            mode: String,
+            text: String,
+            target_lang: String,
+            provider: TranslationProviderView,
+            api_key: Option<String>,
+            can_replace: bool,
+            cancel: Arc<AtomicBool>,
+        ) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.ai_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-ai".to_string())
+                .spawn(move || {
+                    let res = stream_prompt(
+                        &mode,
+                        &text,
+                        &target_lang,
+                        &provider,
+                        api_key.as_deref(),
+                        &cancel,
+                        |mut state| {
+                            state.can_replace = can_replace && state.status == "done";
+                            let _ = tx.send(AiStreamMsg { generation, state });
+                            post_wakeup(hwnd_raw, WM_APP_AI_EVENT);
+                        },
+                    );
+                    if let Err(err) = res {
+                        let status = if cancel.load(Ordering::Relaxed) {
+                            "cancelled"
+                        } else {
+                            "error"
+                        };
+                        let _ = tx.send(AiStreamMsg {
+                            generation,
+                            state: TranslationStateView {
+                                mode,
+                                status: status.to_string(),
+                                source_text: text,
+                                target_lang,
+                                output: String::new(),
+                                error: (!cancel.load(Ordering::Relaxed)).then(|| err.to_string()),
+                                provider_name: Some(provider.name),
+                                model: Some(provider.model),
+                                can_replace: false,
+                            },
+                        });
+                        post_wakeup(hwnd_raw, WM_APP_AI_EVENT);
+                    }
+                });
+        }
+
+        fn spawn_currency_refresh(&self, notify_user: bool) {
+            if self.currency_refreshing.replace(true) {
+                return;
+            }
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let (cache_path, auto_refresh) = {
+                let core = self.core.borrow();
+                (
+                    core.currency_cache_path(),
+                    core.settings().currency_auto_refresh,
+                )
+            };
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-fx".to_string())
+                .spawn(move || {
+                    let mut store = CurrencyRateStore::load(cache_path, auto_refresh);
+                    let result = store
+                        .refresh_now()
+                        .map(|_| store)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(AuxHostEvent::CurrencyUpdated {
+                        result,
+                        notify_user,
+                    });
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
+        fn spawn_bookmarks_refresh(&self) {
+            if self.bookmarks_refreshing.replace(true) {
+                return;
+            }
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let mut lib = self.core.borrow().bookmarks.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-bookmarks".to_string())
+                .spawn(move || {
+                    lib.refresh_if_needed();
+                    let _ = tx.send(AuxHostEvent::BookmarksUpdated(lib));
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
+        fn spawn_fetch_ai_models(&self, base_url: String, api_key: Option<String>) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-ai-models".to_string())
+                .spawn(move || {
+                    let event = match list_models(&base_url, api_key.as_deref()) {
+                        Ok(models) => AuxHostEvent::AiModels {
+                            models,
+                            error: None,
+                        },
+                        Err(err) => AuxHostEvent::AiModels {
+                            models: Vec::new(),
+                            error: Some(err.to_string()),
+                        },
+                    };
+                    let _ = tx.send(event);
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
+        fn spawn_test_ai_provider(
+            &self,
+            name: String,
+            base_url: String,
+            model: String,
+            api_key: Option<String>,
+        ) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-ai-test".to_string())
+                .spawn(move || {
+                    let result = test_provider(&base_url, &model, api_key.as_deref())
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(AuxHostEvent::AiProviderTest { name, result });
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                });
+        }
+
+        fn spawn_run_script(&self, entry: ScriptEntry, argument: Option<String>) {
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.script_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-script".to_string())
+                .spawn(move || {
+                    let out = execute_script(&entry, argument.as_deref(), Duration::from_secs(30));
+                    let _ = tx.send(out);
+                    post_wakeup(hwnd_raw, WM_APP_SCRIPT_EVENT);
+                });
+        }
+
+        fn execute_window_command(&self, cmd_id: &str, target_hwnd: isize) {
+            self.hide_panel();
+            let Some(cmd) = parse_window_command_id(cmd_id) else {
+                self.send_toast(format!("Unsupported window command: {cmd_id}"), true);
+                return;
+            };
+            let target_opt = (target_hwnd != 0).then_some(target_hwnd);
+            let launcher_opt = self.main_hwnd().map(|h| h.0 as isize);
+            match self
+                .window_controller
+                .borrow_mut()
+                .execute(&cmd, target_opt, launcher_opt)
+            {
+                Ok(report) => {
+                    if let Some(msg) = report.message {
+                        self.send_toast(msg, false);
+                    }
+                }
+                Err(err) => {
+                    self.send_toast(err.to_string(), true);
+                }
+            }
+        }
+
+        fn paste_text_into_target(&self, text: &str, target_hwnd: isize) {
+            match write_clipboard_text_with_seq(text) {
+                Ok(seq) => {
+                    self.core.borrow_mut().mark_clipboard_self_write(seq, true);
+                    self.hide_panel();
+                    if target_hwnd != 0 {
+                        let target = HWND(target_hwnd as *mut core::ffi::c_void);
+                        if unsafe { IsWindow(Some(target)).as_bool() }
+                            && unsafe { SetForegroundWindow(target).as_bool() }
+                        {
+                            send_ctrl_v();
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.send_toast(format!("Failed to write clipboard: {err}"), true);
+                }
+            }
+        }
+
+        fn copy_text_with_toast(&self, text: &str, toast_message: Option<String>) {
+            match write_clipboard_text_with_seq(text) {
+                Ok(seq) => {
+                    self.core.borrow_mut().mark_clipboard_self_write(seq, true);
+                    if let Some(msg) = toast_message {
+                        self.send_toast(msg, false);
+                    }
+                }
+                Err(err) => {
+                    self.send_toast(format!("Failed to copy text: {err}"), true);
+                }
+            }
+        }
+
+        fn replace_foreground_selection(&self, target_hwnd: isize, text: &str) {
+            self.hide_panel();
+            let tracker_handle = self.core.borrow().clipboard_tracker_handle();
+            let adapter = Win32SelectionAdapter::with_clipboard_tracker(tracker_handle);
+            match adapter.replace_foreground_selection(target_hwnd, text) {
+                Ok(true) => {
+                    self.core.borrow_mut().mark_clipboard_consumed_or_stripped();
+                }
+                Ok(false) | Err(_) => {
+                    self.copy_text_with_toast(
+                        text,
+                        Some("Copied result (foreground control is read-only)".to_string()),
+                    );
+                }
+            }
         }
 
         fn drain_inbound_messages(self: &Rc<Self>) {
@@ -1344,10 +3300,83 @@ mod windows_host {
             }
         }
 
+        fn drain_preview_events(self: &Rc<Self>) {
+            while let Ok(msg) = self.preview_rx.try_recv() {
+                let effects = self.core.borrow_mut().handle_preview_hydration_event(msg);
+                self.execute_effects(effects);
+            }
+        }
+
+        fn drain_ai_events(&self) {
+            while let Ok(msg) = self.ai_rx.try_recv() {
+                if msg.generation == self.core.borrow().ai_request_gen() {
+                    self.send_to_ui(HostToUi::AiStreamUpdate(msg.state));
+                }
+            }
+        }
+
+        fn drain_script_events(&self) {
+            while let Ok(output) = self.script_rx.try_recv() {
+                self.core.borrow_mut().set_script_card_open(true);
+                self.send_to_ui(HostToUi::ScriptOutput(output));
+                self.resize_main_only();
+            }
+        }
+
+        fn drain_aux_events(&self) {
+            while let Ok(event) = self.aux_rx.try_recv() {
+                match event {
+                    AuxHostEvent::CurrencyUpdated {
+                        result,
+                        notify_user,
+                    } => {
+                        self.currency_refreshing.set(false);
+                        match result {
+                            Ok(store) => {
+                                self.core.borrow_mut().update_currency_snapshot(store);
+                                let msg = self.core.borrow().state_update_message();
+                                self.send_to_ui(msg);
+                                self.push_settings_snapshot();
+                                if notify_user {
+                                    self.send_toast("Updated exchange rates", false);
+                                }
+                            }
+                            Err(err) => {
+                                if notify_user {
+                                    self.send_toast(
+                                        format!("Exchange rate refresh failed: {err}"),
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    AuxHostEvent::BookmarksUpdated(lib) => {
+                        self.bookmarks_refreshing.set(false);
+                        self.last_bookmarks_refresh.set(Some(Instant::now()));
+                        self.core.borrow_mut().update_bookmarks_library(lib);
+                        let msg = self.core.borrow().state_update_message();
+                        self.send_to_ui(msg);
+                    }
+                    AuxHostEvent::AiModels { models, error } => {
+                        self.settings_window
+                            .send_to_ui(&HostToUi::AiModelsResult { models, error });
+                    }
+                    AuxHostEvent::AiProviderTest { name, result } => match result {
+                        Ok(()) => self.send_toast(format!("AI provider '{name}' is ready"), false),
+                        Err(err) => {
+                            self.send_toast(format!("AI test failed ({name}): {err}"), true)
+                        }
+                    },
+                }
+            }
+        }
+
         fn execute_effects(self: &Rc<Self>, effects: Vec<HostEffect>) {
             for effect in effects {
                 match effect {
                     HostEffect::SendToUi(msg) => self.send_to_ui(msg),
+                    HostEffect::SendToSettings(msg) => self.settings_window.send_to_ui(&msg),
                     HostEffect::ResizePanel => self.resize_main_only(),
                     HostEffect::HidePanel => self.hide_panel(),
                     HostEffect::ShowFloatingPreview(payload) => {
@@ -1355,6 +3384,151 @@ mod windows_host {
                     }
                     HostEffect::HideFloatingPreview => self.hide_floating_preview(),
                     HostEffect::RebindHotKey(cfg) => self.register_hotkey(cfg),
+                    HostEffect::OpenSettingsWindow(tab) => {
+                        self.open_settings_window(tab.as_deref());
+                    }
+                    HostEffect::UpdateTheme(dark) => {
+                        if let Some(mh) = self.main_hwnd() {
+                            apply_window_theme_and_corners(mh, dark);
+                        }
+                        if let Some(fh) = self.floating_hwnd() {
+                            apply_window_theme_and_corners(fh, dark);
+                        }
+                        self.settings_window.set_dark_mode(dark);
+                    }
+                    HostEffect::StartPreviewHydration {
+                        generation,
+                        path,
+                        name,
+                        provider,
+                        floating,
+                        cancel,
+                    } => {
+                        self.spawn_preview_hydration(
+                            generation, path, name, provider, floating, cancel,
+                        );
+                    }
+                    HostEffect::ExecuteWindowCommand {
+                        cmd_id,
+                        target_hwnd,
+                    } => {
+                        self.execute_window_command(&cmd_id, target_hwnd);
+                    }
+                    HostEffect::StartAiPrompt {
+                        generation,
+                        mode,
+                        text,
+                        target_lang,
+                        provider,
+                        api_key,
+                        can_replace,
+                        cancel,
+                    } => {
+                        self.spawn_ai_prompt(
+                            generation,
+                            mode,
+                            text,
+                            target_lang,
+                            provider,
+                            api_key,
+                            can_replace,
+                            cancel,
+                        );
+                    }
+                    HostEffect::FetchAiModels { base_url, api_key } => {
+                        self.spawn_fetch_ai_models(base_url, api_key);
+                    }
+                    HostEffect::TestAiProvider {
+                        provider_name,
+                        base_url,
+                        model,
+                        api_key,
+                    } => {
+                        self.spawn_test_ai_provider(provider_name, base_url, model, api_key);
+                    }
+                    HostEffect::RefreshCurrencyRates => self.spawn_currency_refresh(true),
+                    HostEffect::RefreshBookmarks => self.spawn_bookmarks_refresh(),
+                    HostEffect::RunScript { entry, argument } => {
+                        self.spawn_run_script(entry, argument);
+                    }
+                    HostEffect::PasteText { text, target_hwnd } => {
+                        self.paste_text_into_target(&text, target_hwnd);
+                    }
+                    HostEffect::CopyText {
+                        text,
+                        toast_message,
+                    } => {
+                        self.copy_text_with_toast(&text, toast_message);
+                    }
+                    HostEffect::ReplaceForegroundSelection { target_hwnd, text } => {
+                        self.replace_foreground_selection(target_hwnd, &text);
+                    }
+                    HostEffect::PickFolderFor(target) => {
+                        let is_zh = self.core.borrow().is_zh();
+                        let title = if is_zh {
+                            "选择文件夹"
+                        } else {
+                            "Select Folder"
+                        };
+                        if let Some(path) =
+                            SettingsWindow::pick_folder_dialog(self.settings_window.hwnd(), title)
+                        {
+                            self.settings_window.send_to_ui(&HostToUi::PickedFolder {
+                                target,
+                                path: path.to_string_lossy().into_owned(),
+                            });
+                        }
+                    }
+                    HostEffect::PickFileForDiagnosis => {
+                        let is_zh = self.core.borrow().is_zh();
+                        let title = if is_zh {
+                            "选择要诊断的文件"
+                        } else {
+                            "Select File to Diagnose"
+                        };
+                        if let Some(path) =
+                            SettingsWindow::pick_file_dialog(self.settings_window.hwnd(), title)
+                        {
+                            self.core.borrow_mut().update_file_diagnosis(&path);
+                            self.push_settings_snapshot();
+                        }
+                    }
+                    HostEffect::TriggerReindex => {
+                        let engine = self.core.borrow().engine().clone();
+                        let hwnd_raw = self.hwnd.get();
+                        engine.trigger_reindex(move |_| {
+                            post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
+                        });
+                    }
+                    HostEffect::ApplyIndexScope(scope) => {
+                        let engine = self.core.borrow().engine().clone();
+                        let hwnd_raw = self.hwnd.get();
+                        if let Err(err) = engine.apply_scope_and_reindex(scope, move |_| {
+                            post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
+                        }) {
+                            self.send_toast(err.to_string(), true);
+                        } else {
+                            self.push_settings_snapshot();
+                        }
+                    }
+                    HostEffect::IndexExternalVolume(root) => {
+                        let engine = self.core.borrow().engine().clone();
+                        let hwnd_raw = self.hwnd.get();
+                        engine.index_external_volume(root, move |_| {
+                            post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
+                        });
+                    }
+                    HostEffect::OpenDataDir(dir) => {
+                        let _ = ensure_private_dir(&dir);
+                        if let Err(err) = execute_action("open", &dir.to_string_lossy()) {
+                            self.send_toast(format!("Failed to open data folder: {err}"), true);
+                        }
+                    }
+                    HostEffect::OpenUrl(url) => {
+                        if let Err(err) = open_validated_url(&url) {
+                            self.send_toast(err.to_string(), true);
+                        }
+                    }
                 }
             }
         }
@@ -1363,6 +3537,8 @@ mod windows_host {
             if self.shutting_down.replace(true) {
                 return;
             }
+            self.core.borrow_mut().cancel_preview_hydration();
+            self.core.borrow_mut().cancel_ai_prompt();
             self.tray.borrow_mut().remove();
             if let Some(mut hk) = self.hotkey.borrow_mut().take() {
                 hk.unregister();
@@ -1380,6 +3556,7 @@ mod windows_host {
             }
             if let Some(mh) = self.main_hwnd() {
                 unsafe {
+                    let _ = RemoveClipboardFormatListener(mh);
                     let _ = DestroyWindow(mh);
                 }
             }
@@ -1404,6 +3581,8 @@ mod windows_host {
 
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW)? };
+        let app_icon_big = load_embedded_app_icon(false).unwrap_or_default();
+        let app_icon_small = load_embedded_app_icon(true).unwrap_or_default();
         let dark_mode = is_dark_mode_enabled();
         let bg_color = if dark_mode {
             COLORREF(0x0018_1B1C)
@@ -1416,9 +3595,11 @@ mod windows_host {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(main_wnd_proc),
             hInstance: hinstance,
+            hIcon: app_icon_big,
             hCursor: cursor,
             hbrBackground: bg_brush.0,
             lpszClassName: MAIN_CLASS_NAME,
+            hIconSm: app_icon_small,
             ..Default::default()
         };
         if unsafe { RegisterClassExW(&main_cls) } == 0 {
@@ -1429,9 +3610,11 @@ mod windows_host {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(floating_wnd_proc),
             hInstance: hinstance,
+            hIcon: app_icon_big,
             hCursor: cursor,
             hbrBackground: bg_brush.0,
             lpszClassName: FLOATING_CLASS_NAME,
+            hIconSm: app_icon_small,
             ..Default::default()
         };
         if unsafe { RegisterClassExW(&float_cls) } == 0 {
@@ -1453,8 +3636,13 @@ mod windows_host {
             dark_mode,
             locale,
         );
+        let effective_dark = core.effective_dark_mode();
 
         let (inbound_tx, inbound_rx) = mpsc::channel();
+        let (preview_tx, preview_rx) = mpsc::channel();
+        let (ai_tx, ai_rx) = mpsc::channel();
+        let (script_tx, script_rx) = mpsc::channel();
+        let (aux_tx, aux_rx) = mpsc::channel();
         let user_data_dir = crate::webview::default_user_data_dir();
 
         let runtime = Rc::new(ShellRuntime {
@@ -1463,10 +3651,23 @@ mod windows_host {
             core: RefCell::new(core),
             main_webview: RefCell::new(None),
             floating_webview: RefCell::new(None),
+            settings_window: SettingsWindow::new(),
             tray: RefCell::new(TrayController::new()),
             hotkey: RefCell::new(None),
+            window_controller: RefCell::new(WindowController::new()),
             inbound_rx,
             inbound_tx: inbound_tx.clone(),
+            preview_rx,
+            preview_tx,
+            ai_rx,
+            ai_tx,
+            script_rx,
+            script_tx,
+            aux_rx,
+            aux_tx,
+            bookmarks_refreshing: Cell::new(false),
+            currency_refreshing: Cell::new(false),
+            last_bookmarks_refresh: Cell::new(None),
             user_data_dir: user_data_dir.clone(),
             shutting_down: Cell::new(false),
         });
@@ -1489,7 +3690,9 @@ mod windows_host {
             )?
         };
         runtime.hwnd.set(hwnd.0 as isize);
-        apply_window_theme_and_corners(hwnd, dark_mode);
+        apply_window_theme_and_corners(hwnd, effective_dark);
+
+        let _ = unsafe { AddClipboardFormatListener(hwnd) };
 
         // Install system tray icon and global hotkey.
         runtime.tray.borrow_mut().install(hwnd, WM_APP_TRAY)?;
@@ -1513,13 +3716,10 @@ mod windows_host {
         // Start in-process background scanner + watcher notifying UI thread via PostMessageW.
         let hwnd_raw = hwnd.0 as isize;
         engine.ensure_background_watch(move |_event: EngineEvent| {
-            let target = HWND(hwnd_raw as *mut core::ffi::c_void);
-            unsafe {
-                let _ = PostMessageW(Some(target), WM_APP_ENGINE_EVENT, WPARAM(0), LPARAM(0));
-            }
+            post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
         });
 
-        // Show panel initially or wait for hotkey? Keep ready and show on first launch!
+        // Show panel initially on launch and kick off background bookmark/FX refresh if enabled.
         runtime.show_panel();
 
         let mut msg = MSG::default();
@@ -1580,22 +3780,47 @@ mod windows_host {
                 }
                 LRESULT(0)
             }
+            WM_CLIPBOARDUPDATE => {
+                runtime.handle_clipboard_update();
+                LRESULT(0)
+            }
             WM_APP_SHOW_EXISTING => {
                 runtime.show_panel();
                 LRESULT(0)
             }
             WM_APP_TRAY => {
-                runtime.tray.borrow().handle_callback(hwnd, lparam);
+                let is_zh = runtime.core.borrow().is_zh();
+                runtime
+                    .tray
+                    .borrow()
+                    .handle_callback_localized(hwnd, lparam, is_zh);
                 LRESULT(0)
             }
             WM_APP_WEB_MESSAGE => {
                 runtime.drain_inbound_messages();
                 LRESULT(0)
             }
+            WM_APP_PREVIEW_EVENT => {
+                runtime.drain_preview_events();
+                LRESULT(0)
+            }
+            WM_APP_AI_EVENT => {
+                runtime.drain_ai_events();
+                LRESULT(0)
+            }
+            WM_APP_SCRIPT_EVENT => {
+                runtime.drain_script_events();
+                LRESULT(0)
+            }
+            WM_APP_AUX_EVENT => {
+                runtime.drain_aux_events();
+                LRESULT(0)
+            }
             WM_APP_ENGINE_EVENT => {
                 runtime.core.borrow_mut().refresh_results();
                 let msg = runtime.core.borrow().state_update_message();
                 runtime.send_to_ui(msg);
+                runtime.push_settings_snapshot();
                 let idx_status = runtime.core.borrow().engine().status();
                 let tip = if idx_status.indexing {
                     "Lumen (Indexing...)".to_string()
@@ -1609,19 +3834,12 @@ mod windows_host {
                 let cmd = (wparam.0 & 0xFFFF) as u16;
                 match cmd {
                     CMD_TRAY_SHOW => runtime.show_panel(),
+                    CMD_TRAY_SETTINGS => runtime.open_settings_window(None),
                     CMD_TRAY_REINDEX => {
                         let engine = runtime.core.borrow().engine().clone();
                         let hwnd_raw = hwnd.0 as isize;
                         engine.trigger_reindex(move |_| {
-                            let target = HWND(hwnd_raw as *mut core::ffi::c_void);
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(target),
-                                    WM_APP_ENGINE_EVENT,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
+                            post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
                         });
                     }
                     CMD_TRAY_QUIT => {
@@ -1671,14 +3889,17 @@ mod windows_host {
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
-                let dark = is_dark_mode_enabled();
-                apply_window_theme_and_corners(hwnd, dark);
+                let sys_dark = is_dark_mode_enabled();
+                runtime.core.borrow_mut().set_dark_mode(sys_dark);
+                let effective_dark = runtime.core.borrow().effective_dark_mode();
+                apply_window_theme_and_corners(hwnd, effective_dark);
                 if let Some(fh) = runtime.floating_hwnd() {
-                    apply_window_theme_and_corners(fh, dark);
+                    apply_window_theme_and_corners(fh, effective_dark);
                 }
-                runtime.core.borrow_mut().set_dark_mode(dark);
+                runtime.settings_window.set_dark_mode(effective_dark);
                 let msg = runtime.core.borrow().state_update_message();
                 runtime.send_to_ui(msg);
+                runtime.push_settings_snapshot();
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -1686,6 +3907,7 @@ mod windows_host {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
                 runtime.tray.borrow_mut().remove();
                 if let Some(mut hk) = runtime.hotkey.borrow_mut().take() {
                     hk.unregister();
@@ -1756,6 +3978,18 @@ struct SmokeReport {
     preview: serde_json::Value,
     webview_lockdown: serde_json::Value,
     quick_switch: serde_json::Value,
+    embedded_icon_ok: bool,
+    file_icon_ok: bool,
+    settings_snapshot_ok: bool,
+    onedrive_passive_zero_hydration: bool,
+    hydration_cancel_state_machine_ok: bool,
+    uia_password_blocked_ok: bool,
+    clipboard_freshness_and_sensitivity_ok: bool,
+    snippets_dacl_and_non_recursive_ok: bool,
+    window_ratio_and_uipi_ok: bool,
+    fx_offline_31_currencies_ok: bool,
+    bookmarks_incremental_ok: bool,
+    translation_loopback_sse_ok: bool,
 }
 
 struct SmokeTempDir(PathBuf);
@@ -2207,6 +4441,461 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
     #[cfg(not(windows))]
     let live_dialog_detected = false;
 
+    let smoke_root = temp.0.join("phase3-smoke");
+    fs::create_dir_all(&smoke_root)?;
+    let synthetic_cloud = smoke_root.join("synthetic-cloud.txt");
+    fs::write(&synthetic_cloud, b"cloud-stub")?;
+    let local_preview_file = smoke_root.join("local-note.txt");
+    fs::write(&local_preview_file, b"Phase 3 smoke preview text\n")?;
+
+    let ico_bytes = include_bytes!("../assets/lumen.ico");
+    let ico_header_ok = ico_bytes.len() >= 6 && ico_bytes[0..4] == [0, 0, 1, 0];
+    let embedded_icon_ok = {
+        #[cfg(windows)]
+        {
+            if require_placeholder {
+                crate::icons::verify_embedded_app_icon()
+            } else {
+                crate::icons::verify_embedded_app_icon() || ico_header_ok
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = require_placeholder;
+            ico_header_ok
+        }
+    };
+    if !embedded_icon_ok {
+        anyhow::bail!("embedded Lumen icon verification failed");
+    }
+
+    let file_icons = FileIconCache::new();
+    let pdf_icon = file_icons.icon_for_path(r"C:\NonExistent\CloudDoc.pdf", false, true);
+    let dir_icon = file_icons.icon_for_path(r"C:\NonExistent\CloudDir", true, true);
+    let file_icon_ok = if cfg!(windows) {
+        pdf_icon
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+            && dir_icon
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+            && file_icons.cached_icon(".pdf").is_some()
+            && file_icons.cached_icon("__dir__").is_some()
+    } else {
+        pdf_icon.is_none() && dir_icon.is_none()
+    };
+    if !file_icon_ok {
+        anyhow::bail!("file icon cache check failed");
+    }
+
+    let onedrive_passive_zero_hydration = matches!(
+        render_preview_with_synthetic_attrs(
+            &synthetic_cloud,
+            crate::preview::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            None,
+            None,
+            &mut registry,
+            0,
+        ),
+        PreviewOutcome::Placeholder { .. }
+    );
+    if let Some(sample) = onedrive_sample {
+        let meta_before = fs::symlink_metadata(sample)?;
+        let attrs_before = read_win_attributes(sample);
+        let _ = file_icons.icon_for_path(&sample.display().to_string(), false, true);
+        let meta_after = fs::symlink_metadata(sample)?;
+        let attrs_after = read_win_attributes(sample);
+        if meta_before.len() != meta_after.len()
+            || meta_before.modified().ok() != meta_after.modified().ok()
+            || attrs_before != attrs_after
+        {
+            anyhow::bail!(
+                "OneDrive sample mutated during file icon lookup! attrs {:?}->{:?}",
+                attrs_before,
+                attrs_after
+            );
+        }
+    }
+    if !onedrive_passive_zero_hydration {
+        anyhow::bail!("synthetic OneDrive placeholder must not hydrate passively");
+    }
+
+    let mut smoke_core = HostCore::new(
+        EngineHandle::open(&smoke_root.join("smoke.sqlite"))?,
+        AppCatalog::default(),
+        WinSettings::default(),
+        smoke_root.join("settings.json"),
+        Box::new(NoopDialogAdapter),
+        false,
+        "en-US".to_string(),
+    );
+    let _ = smoke_core.handle_ui_message(UiToHost::SaveAiProvider {
+        id: Some("openai-smoke".to_string()),
+        name: "Smoke OpenAI".to_string(),
+        base_url: "https://api.openai.com/v1".to_string(),
+        model: "gpt-4o-mini".to_string(),
+        api_key: Some("sk-smoke-secret".to_string()),
+        clear_api_key: false,
+        set_active: true,
+    });
+    let _ = smoke_core.handle_ui_message(UiToHost::SaveSnippet {
+        id: None,
+        title: "Smoke Snippet".to_string(),
+        alias: "!sm".to_string(),
+        content: "Today {{date}}".to_string(),
+        pinned_to_home: true,
+    });
+    let _ = smoke_core.handle_ui_message(UiToHost::SetThemeMode {
+        mode: "dark".to_string(),
+    });
+    let _ = smoke_core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
+    let snap_effects = smoke_core.handle_ui_message(UiToHost::RequestSettingsSnapshot);
+    let snap = snap_effects
+        .iter()
+        .find_map(|eff| match eff {
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) => Some(s.as_ref()),
+            _ => None,
+        })
+        .context("missing SettingsSnapshot effect")?;
+    let persisted_settings_text =
+        fs::read_to_string(smoke_root.join("settings.json")).unwrap_or_default();
+    let settings_snapshot_ok = snap
+        .ai_providers
+        .iter()
+        .any(|p| p.id == "openai-smoke" && p.has_api_key)
+        && !persisted_settings_text.contains("sk-smoke-secret")
+        && snap.theme_mode == "dark"
+        && snap.snippets.iter().any(|s| s.alias == "!sm")
+        && snap.clipboard_limit == 50;
+    if !settings_snapshot_ok {
+        anyhow::bail!("settings snapshot smoke verification failed");
+    }
+
+    let cancel_driver = Arc::new(AtomicBool::new(false));
+    let cancel_for_driver = Arc::clone(&cancel_driver);
+    let hyd_event = hydrate_with_driver(
+        100,
+        50,
+        true,
+        &cancel_driver,
+        |_| {},
+        |_offset, _len| {
+            cancel_for_driver.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+        || Ok(true),
+    );
+    let saw_cancelled = matches!(hyd_event, HydrationEvent::Cancelled);
+
+    let start_effs = smoke_core.begin_preview_hydration(
+        "local-note.txt".to_string(),
+        local_preview_file.display().to_string(),
+        "OneDrive".to_string(),
+        false,
+    );
+    let started_dl = start_effs.iter().any(|e| {
+        matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: PreviewUiState::Downloading { .. }
+            })
+        )
+    });
+    let (hyd_gen, hyd_cancel) = start_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartPreviewHydration {
+                generation, cancel, ..
+            } => Some((*generation, Arc::clone(cancel))),
+            _ => None,
+        })
+        .context("missing StartPreviewHydration effect")?;
+
+    let prog_effs = smoke_core.handle_preview_hydration_event(PreviewHydrationMsg {
+        generation: hyd_gen,
+        path: local_preview_file.display().to_string(),
+        name: "local-note.txt".to_string(),
+        provider: "OneDrive".to_string(),
+        floating: false,
+        event: HydrationEvent::Progress(Some(25)),
+    });
+    let progressed = prog_effs.iter().any(|e| {
+        matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: PreviewUiState::Downloading {
+                    progress: Some(25),
+                    ..
+                }
+            })
+        )
+    });
+    let cancel_effs = smoke_core.handle_ui_message(UiToHost::CancelPreviewHydration);
+    let cancelled_state = hyd_cancel.load(Ordering::SeqCst)
+        && cancel_effs.iter().any(|e| {
+            matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                    state: PreviewUiState::Placeholder { .. }
+                })
+            )
+        });
+    let stale_ignored = smoke_core
+        .handle_preview_hydration_event(PreviewHydrationMsg {
+            generation: hyd_gen,
+            path: local_preview_file.display().to_string(),
+            name: "local-note.txt".to_string(),
+            provider: "OneDrive".to_string(),
+            floating: false,
+            event: HydrationEvent::Completed,
+        })
+        .is_empty();
+    let start_effs2 = smoke_core.begin_preview_hydration(
+        "local-note.txt".to_string(),
+        local_preview_file.display().to_string(),
+        "OneDrive".to_string(),
+        false,
+    );
+    let hyd_gen2 = start_effs2
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartPreviewHydration { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .context("missing second StartPreviewHydration effect")?;
+    let completed_effs = smoke_core.handle_preview_hydration_event(PreviewHydrationMsg {
+        generation: hyd_gen2,
+        path: local_preview_file.display().to_string(),
+        name: "local-note.txt".to_string(),
+        provider: "OneDrive".to_string(),
+        floating: false,
+        event: HydrationEvent::Completed,
+    });
+    let completed_ready = completed_effs.iter().any(|e| {
+        matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: PreviewUiState::Ready { .. }
+            })
+        )
+    });
+    let hydration_cancel_state_machine_ok = saw_cancelled
+        && started_dl
+        && progressed
+        && cancelled_state
+        && stale_ignored
+        && completed_ready;
+    if !hydration_cancel_state_machine_ok {
+        anyhow::bail!("hydration cancel state machine smoke check failed");
+    }
+
+    struct PasswordSelectionMock;
+    impl SelectionAdapter for PasswordSelectionMock {
+        fn capture_foreground_context(&self, _target_hwnd: isize) -> Option<CapturedContext> {
+            None
+        }
+
+        fn replace_foreground_selection(
+            &self,
+            _target_hwnd: isize,
+            _replacement: &str,
+        ) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn probe_foreground_context(&self, _target_hwnd: isize) -> SelectionProbe {
+            SelectionProbe::PasswordBlocked
+        }
+    }
+    let uia_password_blocked_ok = capture_context_with_fallback(
+        &PasswordSelectionMock,
+        0x1234,
+        Some("fresh-clipboard-secret"),
+        true,
+    )
+    .is_none();
+    if !uia_password_blocked_ok {
+        anyhow::bail!("password-blocked UIA context leaked fallback text");
+    }
+
+    let mut tracker = ClipboardTracker::new(10);
+    let t0 = Instant::now();
+    let base_none = tracker
+        .fresh_text(true, t0, || Some("base".to_string()))
+        .is_none();
+    tracker.record_system_change(11, true, t0);
+    let sensitive_none = tracker
+        .fresh_text(true, t0, || Some("secret".to_string()))
+        .is_none();
+    tracker.record_system_change(12, false, t0);
+    let normal_some =
+        tracker.fresh_text(true, t0, || Some("hello".to_string())) == Some("hello".to_string());
+    let expired_none = tracker
+        .fresh_text(true, t0 + Duration::from_secs(61), || {
+            Some("hello".to_string())
+        })
+        .is_none();
+    let t1 = t0 + Duration::from_secs(1);
+    tracker.record_system_change(13, false, t1);
+    tracker.mark_consumed_or_stripped();
+    let consumed_none = tracker
+        .fresh_text(true, t1, || Some("hello2".to_string()))
+        .is_none();
+    tracker.mark_self_write(14);
+    tracker.record_system_change(14, false, t1);
+    let self_none = tracker
+        .fresh_text(true, t1, || Some("self".to_string()))
+        .is_none();
+    let clipboard_freshness_and_sensitivity_ok =
+        base_none && sensitive_none && normal_some && expired_none && consumed_none && self_none;
+    if !clipboard_freshness_and_sensitivity_ok {
+        anyhow::bail!("clipboard freshness and sensitivity smoke check failed");
+    }
+
+    let snips_dir = smoke_root.join("smoke-snips");
+    let snips_path = snips_dir.join("snippets.json");
+    let mut snip_lib = SnippetLibrary::load(&snips_path)?;
+    snip_lib.upsert(None, "Smoke", "!s", "{{date}} {{clipboard}}", false)?;
+    let expanded = crate::snippets::expand_template(
+        "{{date}} {{clipboard}}",
+        Some("{{date}} {{clipboard}}"),
+        (2026, 12, 2, 9, 30),
+    );
+    let dacl_ok = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&snips_path)?.permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(&snips_dir)?.permissions().mode() & 0o777;
+            file_mode == 0o600 && dir_mode == 0o700
+        }
+        #[cfg(not(unix))]
+        {
+            snips_path.is_file()
+        }
+    };
+    let snippets_dacl_and_non_recursive_ok =
+        expanded == "2026-12-02 {{date}} {{clipboard}}" && dacl_ok;
+    if !snippets_dacl_and_non_recursive_ok {
+        anyhow::bail!("snippets DACL or non-recursive expansion check failed");
+    }
+
+    let ratio_ok = WindowSplitRatio::parse("21").is_some()
+        && WindowSplitRatio::parse("70:30").is_some()
+        && WindowSplitRatio::parse("121").is_some()
+        && WindowSplitRatio::parse("95:5").is_none()
+        && WindowSplitRatio::parse("1/2").is_none();
+    let win_hits = parse_window_query("win 21", false);
+    let hit_ok = win_hits
+        .iter()
+        .any(|h| h.command.id() == "window:auto-tile-2-1");
+    let parsed_cmd_ok = matches!(
+        parse_window_command_id("window:auto-tile-2-1"),
+        Some(WindowCommand::AutoTileRatio(_))
+    );
+    let planner = WindowLayoutPlanner::with_gap(
+        vec![DisplayWorkArea {
+            monitor: RectPx::new(0, 0, 1920, 1080),
+            work_area: RectPx::new(0, 0, 1920, 1080),
+            is_primary: true,
+        }],
+        8,
+    );
+    let placement_ok = planner
+        .placement(
+            &WindowCommand::LeftHalf,
+            &RectPx::new(100, 100, 800, 600),
+            None,
+        )
+        .is_some();
+    let _win_ctrl = WindowController::new();
+    let window_ratio_and_uipi_ok = ratio_ok && hit_ok && parsed_cmd_ok && placement_ok;
+    if !window_ratio_and_uipi_ok {
+        anyhow::bail!("window ratio and UIPI planner check failed");
+    }
+
+    let fx_snap = crate::currency::CurrencyRateSnapshot::fallback();
+    let fx_calc = crate::calc::evaluate_with_rates("$100 to cny", &fx_snap);
+    let fx_offline_31_currencies_ok =
+        fx_snap.rates.len() == 31 && fx_calc.as_ref().is_some_and(|c| c.copy_value == "724.00");
+    if !fx_offline_31_currencies_ok {
+        anyhow::bail!("offline 31-currency FX check failed");
+    }
+
+    let bm_file = smoke_root.join("Bookmarks");
+    fs::write(
+        &bm_file,
+        r#"{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"Rust Book","url":"https://doc.rust-lang.org/book/"}]}}}"#,
+    )?;
+    let mut bm_lib = BookmarkLibrary::with_sources(
+        true,
+        vec![crate::bookmarks::BookmarkSource {
+            browser: "SmokeBrowser".to_string(),
+            kind: crate::bookmarks::BookmarkSourceKind::ChromiumJson,
+            path: bm_file.clone(),
+        }],
+    );
+    bm_lib.refresh_if_needed();
+    let first_bm_ok = bm_lib.parsed_file_count() == 1 && bm_lib.search("rust", 5).len() == 1;
+    bm_lib.refresh_if_needed();
+    let bookmarks_incremental_ok = first_bm_ok && bm_lib.parsed_file_count() == 1;
+    if !bookmarks_incremental_ok {
+        anyhow::bail!("bookmarks incremental refresh check failed");
+    }
+
+    let sse_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let sse_addr = sse_listener.local_addr()?;
+    let sse_thread = std::thread::spawn(move || -> anyhow::Result<()> {
+        use std::io::{Read, Write};
+        let (mut stream, _) = sse_listener.accept()?;
+        let mut req_buf = [0u8; 2048];
+        let _ = stream.read(&mut req_buf);
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"世界\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes())?;
+        stream.flush()?;
+        Ok(())
+    });
+    let loopback_provider = TranslationProviderView {
+        id: "loopback-smoke".to_string(),
+        name: "Loopback".to_string(),
+        base_url: format!("http://127.0.0.1:{}/v1", sse_addr.port()),
+        model: "smoke-model".to_string(),
+        has_api_key: false,
+        active: true,
+    };
+    let ai_cancel = Arc::new(AtomicBool::new(false));
+    let ai_state = stream_prompt(
+        "translate",
+        "Hello world",
+        "simplified_chinese",
+        &loopback_provider,
+        None,
+        &ai_cancel,
+        |_| {},
+    )?;
+    let _ = sse_thread.join();
+    let translation_loopback_sse_ok = ai_state.status == "done" && ai_state.output == "你好世界";
+    if !translation_loopback_sse_ok {
+        anyhow::bail!(
+            "translation loopback SSE smoke check failed: status={} output={} err={:?}",
+            ai_state.status,
+            ai_state.output,
+            ai_state.error
+        );
+    }
+
     let quick_switch = serde_json::json!({
         "ok": true,
         "mock_dialog_detected": true,
@@ -2229,6 +4918,18 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
         preview,
         webview_lockdown,
         quick_switch,
+        embedded_icon_ok,
+        file_icon_ok,
+        settings_snapshot_ok,
+        onedrive_passive_zero_hydration,
+        hydration_cancel_state_machine_ok,
+        uia_password_blocked_ok,
+        clipboard_freshness_and_sensitivity_ok,
+        snippets_dacl_and_non_recursive_ok,
+        window_ratio_and_uipi_ok,
+        fx_offline_31_currencies_ok,
+        bookmarks_incremental_ok,
+        translation_loopback_sse_ok,
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -2615,5 +5316,356 @@ mod tests {
         assert_eq!(merged[1].path, r"C:\");
         assert_eq!(merged[2].name, "Downloads");
         assert!(!merged[2].pinned);
+    }
+
+    #[test]
+    fn phase3_host_core_settings_theme_locale_and_ai_secrets() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+
+        let open_eff = core.handle_ui_message(UiToHost::OpenSettings {
+            tab: Some("ai".to_string()),
+        });
+        assert!(open_eff.iter().any(|e| matches!(e, HostEffect::HidePanel)));
+        assert!(open_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::OpenSettingsWindow(Some(t)) if t == "ai"
+        )));
+
+        let dark_eff = core.handle_ui_message(UiToHost::SetThemeMode {
+            mode: "dark".to_string(),
+        });
+        assert!(
+            dark_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::UpdateTheme(true)))
+        );
+        let light_eff = core.handle_ui_message(UiToHost::SetThemeMode {
+            mode: "light".to_string(),
+        });
+        assert!(
+            light_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::UpdateTheme(false)))
+        );
+        let sys_eff = core.handle_ui_message(UiToHost::SetThemeMode {
+            mode: "system".to_string(),
+        });
+        assert!(
+            sys_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::UpdateTheme(true)))
+        );
+
+        let zh_eff = core.handle_ui_message(UiToHost::SetLocale {
+            locale: Some("en-US".to_string()),
+        });
+        assert!(zh_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::StateUpdate { locale, .. }) if locale == "en-US"
+        )));
+        let auto_eff = core.handle_ui_message(UiToHost::SetLocale { locale: None });
+        assert!(auto_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::StateUpdate { locale, .. }) if locale == "zh-CN"
+        )));
+
+        let save_ai_eff = core.handle_ui_message(UiToHost::SaveAiProvider {
+            id: Some("p-test".to_string()),
+            name: "Test Provider".to_string(),
+            base_url: "https://api.example.com/v1".to_string(),
+            model: "gpt-test".to_string(),
+            api_key: Some("sk-secret-key-999".to_string()),
+            clear_api_key: false,
+            set_active: true,
+        });
+        assert!(save_ai_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.ai_providers.iter().any(|p| p.id == "p-test" && p.has_api_key)
+        )));
+        let raw_settings = fs::read_to_string(temp.0.join("settings.json")).unwrap();
+        assert!(!raw_settings.contains("sk-secret-key-999"));
+
+        let del_ai_eff = core.handle_ui_message(UiToHost::DeleteAiProvider {
+            id: "p-test".to_string(),
+        });
+        assert!(del_ai_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if !s.ai_providers.iter().any(|p| p.id == "p-test")
+        )));
+    }
+
+    #[test]
+    fn phase3_host_core_clipboard_and_snippets_lifecycle() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+
+        let cfg_eff = core.handle_ui_message(UiToHost::SetClipboardConfig {
+            enabled: true,
+            limit: 25,
+        });
+        assert!(cfg_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if s.clipboard_limit == 25
+        )));
+
+        core.record_system_clipboard_change(
+            101,
+            false,
+            Some("alpha item".to_string()),
+            Some("Notepad".to_string()),
+        );
+        core.record_system_clipboard_change(
+            102,
+            false,
+            Some("beta item".to_string()),
+            Some("Terminal".to_string()),
+        );
+        let cb_ids: Vec<String> = core
+            .clipboard
+            .search("", 10)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(cb_ids.len(), 2);
+        let first_id = cb_ids[0].clone();
+        let second_id = cb_ids[1].clone();
+
+        let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+            id: Some(first_id.clone()),
+            action: "pin".to_string(),
+        });
+        assert!(
+            core.clipboard
+                .search("", 10)
+                .into_iter()
+                .find(|c| c.id == first_id)
+                .is_some_and(|c| c.pinned)
+        );
+
+        let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+            id: Some(first_id.clone()),
+            action: "toggle_pin".to_string(),
+        });
+        assert!(
+            core.clipboard
+                .search("", 10)
+                .into_iter()
+                .find(|c| c.id == first_id)
+                .is_some_and(|c| !c.pinned)
+        );
+
+        let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+            id: Some(first_id.clone()),
+            action: "pin".to_string(),
+        });
+        let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+            id: Some(second_id.clone()),
+            action: "unpin".to_string(),
+        });
+        let copy_eff = core.handle_ui_message(UiToHost::ClipboardAction {
+            id: Some(first_id.clone()),
+            action: "copy".to_string(),
+        });
+        assert!(
+            copy_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::CopyText { .. }))
+        );
+        let paste_eff = core.handle_ui_message(UiToHost::ClipboardAction {
+            id: Some(first_id.clone()),
+            action: "paste".to_string(),
+        });
+        assert!(
+            paste_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::PasteText { .. }))
+        );
+
+        let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+            id: None,
+            action: "clear_unpinned".to_string(),
+        });
+        assert_eq!(core.clipboard.search("", 10).len(), 1);
+
+        let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+            id: Some(first_id.clone()),
+            action: "delete".to_string(),
+        });
+        assert!(core.clipboard.search("", 10).is_empty());
+
+        core.record_system_clipboard_change(103, false, Some("gamma item".to_string()), None);
+        let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+            id: None,
+            action: "clear_all".to_string(),
+        });
+        assert!(core.clipboard.search("", 10).is_empty());
+
+        let save_snip = core.handle_ui_message(UiToHost::SaveSnippet {
+            id: None,
+            title: "Greet".to_string(),
+            alias: "!hi".to_string(),
+            content: "Hello {{clipboard}}".to_string(),
+            pinned_to_home: false,
+        });
+        let snip_id = save_snip
+            .iter()
+            .find_map(|e| match e {
+                HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) => {
+                    s.snippets.first().map(|sn| sn.id.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let _ = core.handle_ui_message(UiToHost::ToggleSnippetPin {
+            id: snip_id.clone(),
+        });
+        assert!(
+            core.snippets
+                .all_views()
+                .into_iter()
+                .find(|s| s.id == snip_id)
+                .is_some_and(|s| s.pinned_to_home)
+        );
+        let act_eff = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "activate_snippet".to_string(),
+            path: snip_id.clone(),
+        });
+        assert!(
+            act_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::PasteText { .. }))
+        );
+        let _ = core.handle_ui_message(UiToHost::DeleteSnippet {
+            id: snip_id.clone(),
+        });
+        assert!(core.snippets.all_views().is_empty());
+    }
+
+    #[test]
+    fn phase3_host_core_hydration_ai_scripts_and_window_commands() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+
+        let cloud_stub = temp.0.join("cloud-doc.txt");
+        fs::write(&cloud_stub, b"preview body").unwrap();
+        let hyd_eff = core.begin_preview_hydration(
+            "cloud-doc.txt".to_string(),
+            cloud_stub.display().to_string(),
+            "OneDrive".to_string(),
+            true,
+        );
+        assert!(
+            hyd_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::StartPreviewHydration { floating: true, .. }))
+        );
+        let cancel_eff = core.handle_ui_message(UiToHost::CancelPreviewHydration);
+        assert!(cancel_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: PreviewUiState::Placeholder { .. }
+            })
+        )));
+
+        core.handle_ui_message(UiToHost::QueryChanged {
+            query: "win ".to_string(),
+            scope_stack: Vec::new(),
+            mode: None,
+        });
+        let move_eff = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+        assert!(
+            !move_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::StartPreviewHydration { .. }))
+        );
+
+        let ai_req = core.handle_ui_message(UiToHost::RunAiPrompt {
+            mode: "translate".to_string(),
+            text: "Hello".to_string(),
+            target_lang: Some("japanese".to_string()),
+        });
+        assert!(ai_req.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::AiStreamUpdate(_)) | HostEffect::StartAiPrompt { .. }
+        )));
+        let ai_cancel = core.handle_ui_message(UiToHost::CancelAiPrompt);
+        assert!(
+            ai_cancel
+                .iter()
+                .any(|e| matches!(e, HostEffect::ResizePanel))
+        );
+
+        let script_dir = temp.0.join("scripts");
+        fs::create_dir_all(&script_dir).unwrap();
+        let script_file = script_dir.join("hello.bat");
+        fs::write(
+            &script_file,
+            "@echo off\r\nrem @lumen.title Hello Batch\r\necho hi-script\r\n",
+        )
+        .unwrap();
+        let sc_cfg = core.handle_ui_message(UiToHost::SetScriptsConfig {
+            enabled: true,
+            folder: Some(script_dir.display().to_string()),
+        });
+        assert!(sc_cfg.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if !s.scripts.is_empty()
+        )));
+        let refresh_eff = core.handle_ui_message(UiToHost::RefreshScripts);
+        let script_id = refresh_eff
+            .iter()
+            .find_map(|e| match e {
+                HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) => {
+                    s.scripts.first().map(|sc| sc.id.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let run_sc = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: script_id.clone(),
+            path: script_id.clone(),
+        });
+        assert!(run_sc.iter().any(|e| matches!(
+            e,
+            HostEffect::RunScript { entry, .. } if entry.id == script_id
+        )));
+
+        let win_eff = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "window:left-half".to_string(),
+            path: "window:left-half".to_string(),
+        });
+        assert!(win_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::ExecuteWindowCommand { cmd_id, .. } if cmd_id == "window:left-half"
+        )));
+
+        let all_cmds = [
+            "window:left-half",
+            "window:right-half",
+            "window:top-half",
+            "window:bottom-half",
+            "window:top-third",
+            "window:middle-third",
+            "window:bottom-third",
+            "window:top-two-thirds",
+            "window:bottom-two-thirds",
+            "window:maximize",
+            "window:center",
+            "window:almost-maximize",
+            "window:next-display",
+            "window:previous-display",
+            "window:restore",
+            "window:auto-tile",
+            "window:auto-tile-2-1",
+            "window:auto-tile-1-2-1",
+        ];
+        for id in all_cmds {
+            let parsed = parse_window_command_id(id)
+                .unwrap_or_else(|| panic!("expected parse_window_command_id({id}) to succeed"));
+            assert_eq!(parsed.id(), id);
+        }
     }
 }

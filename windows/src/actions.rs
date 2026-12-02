@@ -8,9 +8,31 @@ use anyhow::{Result, bail};
 pub enum ActionOutcome {
     NoOp,
     DismissPanel,
-    Toast { message: String, is_error: bool },
-    PushFolderScope { path: String, name: String },
-    OpenInlinePreview { path: String },
+    Toast {
+        message: String,
+        is_error: bool,
+    },
+    PushFolderScope {
+        path: String,
+        name: String,
+    },
+    OpenInlinePreview {
+        path: String,
+    },
+    OpenSettings(Option<String>),
+    ActivateSnippet(String),
+    PasteClipboard {
+        id: String,
+        text: String,
+    },
+    RunWindowCommand(String),
+    RunScript(String),
+    RunAi {
+        mode: String,
+        text: String,
+        target_lang: Option<String>,
+    },
+    OpenUrl(String),
 }
 
 fn is_folder_row(row: &ResultRow) -> bool {
@@ -75,9 +97,14 @@ pub fn build_context_actions(
                     destructive: false,
                 });
             } else {
+                let preview_label = if row.availability.as_deref() == Some("placeholder") {
+                    "Sync & Preview"
+                } else {
+                    "Preview"
+                };
                 items.push(ContextActionItem {
                     id: "preview".to_string(),
-                    label: "Preview".to_string(),
+                    label: preview_label.to_string(),
                     shortcut: Some("Ctrl+Y".to_string()),
                     destructive: false,
                 });
@@ -178,16 +205,60 @@ pub fn build_context_actions(
                 destructive: false,
             },
         ],
-        ResultKind::Snippet
-        | ResultKind::ClipboardItem
-        | ResultKind::Dictionary
-        | ResultKind::Translation
-        | ResultKind::QuickAnswer => vec![ContextActionItem {
+        ResultKind::Snippet => vec![ContextActionItem {
+            id: "activate_snippet".to_string(),
+            label: "Use Snippet".to_string(),
+            shortcut: Some("Enter".to_string()),
+            destructive: false,
+        }],
+        ResultKind::ClipboardItem => vec![
+            ContextActionItem {
+                id: "paste_clipboard".to_string(),
+                label: "Paste".to_string(),
+                shortcut: Some("Enter".to_string()),
+                destructive: false,
+            },
+            ContextActionItem {
+                id: "copy_value".to_string(),
+                label: "Copy".to_string(),
+                shortcut: None,
+                destructive: false,
+            },
+        ],
+        ResultKind::Dictionary => vec![ContextActionItem {
             id: "copy_value".to_string(),
             label: "Copy".to_string(),
             shortcut: Some("Enter".to_string()),
             destructive: false,
         }],
+        ResultKind::Translation => vec![
+            ContextActionItem {
+                id: "run_ai_translate".to_string(),
+                label: "Translate".to_string(),
+                shortcut: Some("Enter".to_string()),
+                destructive: false,
+            },
+            ContextActionItem {
+                id: "copy_value".to_string(),
+                label: "Copy Text".to_string(),
+                shortcut: None,
+                destructive: false,
+            },
+        ],
+        ResultKind::QuickAnswer => vec![
+            ContextActionItem {
+                id: "run_ai_qa".to_string(),
+                label: "Ask AI".to_string(),
+                shortcut: Some("Enter".to_string()),
+                destructive: false,
+            },
+            ContextActionItem {
+                id: "copy_value".to_string(),
+                label: "Copy Question".to_string(),
+                shortcut: None,
+                destructive: false,
+            },
+        ],
         ResultKind::Bookmark => vec![
             ContextActionItem {
                 id: "open_url".to_string(),
@@ -202,7 +273,7 @@ pub fn build_context_actions(
                 destructive: false,
             },
         ],
-        ResultKind::WindowAction | ResultKind::Script | ResultKind::Settings => {
+        ResultKind::WindowAction | ResultKind::Script => {
             vec![ContextActionItem {
                 id: row.id.clone(),
                 label: row.title.clone(),
@@ -210,6 +281,12 @@ pub fn build_context_actions(
                 destructive: false,
             }]
         }
+        ResultKind::Settings => vec![ContextActionItem {
+            id: "open_settings".to_string(),
+            label: "Open Settings".to_string(),
+            shortcut: Some("Enter".to_string()),
+            destructive: false,
+        }],
     }
 }
 
@@ -236,18 +313,35 @@ pub fn activate_result(
             };
             execute_action(action_id, target)
         }
-        ResultKind::Calculation
-        | ResultKind::Snippet
-        | ResultKind::ClipboardItem
-        | ResultKind::Dictionary
-        | ResultKind::Translation
-        | ResultKind::QuickAnswer => execute_action("copy_value", target),
+        ResultKind::Calculation | ResultKind::Dictionary => execute_action("copy_value", target),
+        ResultKind::Snippet => Ok(ActionOutcome::ActivateSnippet(row.id.clone())),
+        ResultKind::ClipboardItem => Ok(ActionOutcome::PasteClipboard {
+            id: row.id.clone(),
+            text: target.to_string(),
+        }),
         ResultKind::WebQuicklink | ResultKind::Bookmark => execute_action("open_url", target),
         ResultKind::SystemAction => execute_action(&row.id, target),
-        ResultKind::WindowAction | ResultKind::Script | ResultKind::Settings => {
-            Ok(ActionOutcome::NoOp)
-        }
+        ResultKind::WindowAction => Ok(ActionOutcome::RunWindowCommand(row.id.clone())),
+        ResultKind::Script => Ok(ActionOutcome::RunScript(row.id.clone())),
+        ResultKind::Translation => Ok(ActionOutcome::RunAi {
+            mode: "translate".to_string(),
+            text: target.to_string(),
+            target_lang: None,
+        }),
+        ResultKind::QuickAnswer => Ok(ActionOutcome::RunAi {
+            mode: "qa".to_string(),
+            text: target.to_string(),
+            target_lang: None,
+        }),
+        ResultKind::Settings => Ok(ActionOutcome::OpenSettings(None)),
     }
+}
+
+/// Validates and launches an HTTP(S) URL in the user's default browser.
+pub fn open_validated_url(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    validate_http_url(trimmed)?;
+    windows_impl::shell_open(trimmed, None, None)
 }
 
 /// Executes a named action against a result target path or identifier.
@@ -295,8 +389,45 @@ pub fn execute_action(action_id: &str, path: &str) -> Result<ActionOutcome> {
         }
         "open_url" => {
             validate_http_url(trimmed)?;
-            windows_impl::shell_open(trimmed, None, None)?;
-            Ok(ActionOutcome::DismissPanel)
+            Ok(ActionOutcome::OpenUrl(trimmed.to_string()))
+        }
+        "activate_snippet" => {
+            if trimmed.is_empty() {
+                bail!("missing snippet id");
+            }
+            Ok(ActionOutcome::ActivateSnippet(trimmed.to_string()))
+        }
+        "paste_clipboard" => {
+            if trimmed.is_empty() {
+                bail!("nothing to paste");
+            }
+            Ok(ActionOutcome::PasteClipboard {
+                id: String::new(),
+                text: trimmed.to_string(),
+            })
+        }
+        "run_ai_translate" => Ok(ActionOutcome::RunAi {
+            mode: "translate".to_string(),
+            text: trimmed.to_string(),
+            target_lang: None,
+        }),
+        "run_ai_qa" => Ok(ActionOutcome::RunAi {
+            mode: "qa".to_string(),
+            text: trimmed.to_string(),
+            target_lang: None,
+        }),
+        "open_settings" | "system:settings" => Ok(ActionOutcome::OpenSettings(None)),
+        "run_window_command" => {
+            if trimmed.is_empty() {
+                bail!("missing window command id");
+            }
+            Ok(ActionOutcome::RunWindowCommand(trimmed.to_string()))
+        }
+        "run_script" => {
+            if trimmed.is_empty() {
+                bail!("missing script id");
+            }
+            Ok(ActionOutcome::RunScript(trimmed.to_string()))
         }
         "reveal" | "open_location" => {
             validate_local_target(trimmed)?;
@@ -354,6 +485,10 @@ pub fn execute_action(action_id: &str, path: &str) -> Result<ActionOutcome> {
             windows_impl::set_system_mute(false)?;
             Ok(ActionOutcome::DismissPanel)
         }
+        other if other.starts_with("window:") => {
+            Ok(ActionOutcome::RunWindowCommand(other.to_string()))
+        }
+        other if other.starts_with("script:") => Ok(ActionOutcome::RunScript(other.to_string())),
         other => bail!("unsupported action: {other}"),
     }
 }
@@ -480,10 +615,9 @@ mod windows_impl {
 #[cfg(windows)]
 mod windows_impl {
     use anyhow::{Context, Result, bail};
-    use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, S_FALSE, S_OK};
+    use windows::Win32::Foundation::{S_FALSE, S_OK};
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
         IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
@@ -492,10 +626,6 @@ mod windows_impl {
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
         IBindCtx,
     };
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
-    use windows::Win32::System::Ole::CF_UNICODETEXT;
     use windows::Win32::System::Power::SetSuspendState;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
@@ -505,15 +635,7 @@ mod windows_impl {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows_core::{BOOL, HRESULT, IUnknown, PCWSTR};
 
-    const GMEM_MOVEABLE_U32: u32 = 0x0002;
     const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GlobalAlloc(uflags: u32, dwbytes: usize) -> HGLOBAL;
-        fn GlobalLock(hmem: HGLOBAL) -> *mut c_void;
-        fn GlobalUnlock(hmem: HGLOBAL) -> BOOL;
-    }
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -547,14 +669,6 @@ mod windows_impl {
             if !self.0.is_null() {
                 unsafe { ILFree(Some(self.0)) };
             }
-        }
-    }
-
-    struct ClipboardGuard;
-
-    impl Drop for ClipboardGuard {
-        fn drop(&mut self) {
-            unsafe { _ = CloseClipboard() };
         }
     }
 
@@ -643,45 +757,7 @@ mod windows_impl {
     }
 
     pub fn copy_to_clipboard(text: &str) -> Result<()> {
-        let wide = to_wide(text);
-        let byte_len = wide
-            .len()
-            .checked_mul(std::mem::size_of::<u16>())
-            .ok_or_else(|| anyhow::anyhow!("clipboard text too large"))?;
-
-        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE_U32, byte_len) };
-        if hmem.0.is_null() {
-            bail!("GlobalAlloc failed for clipboard buffer");
-        }
-
-        let ptr = unsafe { GlobalLock(hmem) };
-        if ptr.is_null() {
-            unsafe { _ = GlobalFree(Some(hmem)) };
-            bail!("GlobalLock failed for clipboard buffer");
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
-            _ = GlobalUnlock(hmem);
-        }
-
-        if let Err(err) = unsafe { OpenClipboard(None) } {
-            unsafe { _ = GlobalFree(Some(hmem)) };
-            return Err(err).context("OpenClipboard failed");
-        }
-        let _guard = ClipboardGuard;
-
-        if let Err(err) = unsafe { EmptyClipboard() } {
-            unsafe { _ = GlobalFree(Some(hmem)) };
-            return Err(err).context("EmptyClipboard failed");
-        }
-
-        if let Err(err) = unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hmem.0))) }
-        {
-            unsafe { _ = GlobalFree(Some(hmem)) };
-            return Err(err).context("SetClipboardData failed");
-        }
-        // OS now owns `hmem`.
-        Ok(())
+        crate::clipboard::write_clipboard_text_with_seq(text).map(|_| ())
     }
 
     pub fn lock_workstation() -> Result<()> {
@@ -897,5 +973,187 @@ mod tests {
             Some("Web"),
         );
         assert!(activate_result(&web_row, DefaultFileAction::Open, false).is_err());
+    }
+
+    #[test]
+    fn phase3_result_kinds_and_context_actions_dispatch_cleanly() {
+        let mut placeholder = row(
+            ResultKind::File,
+            "cloud-1",
+            "Deck.pptx",
+            Some(r"C:\Users\alice\OneDrive\Deck.pptx"),
+            Some("PPTX"),
+        );
+        placeholder.availability = Some("placeholder".to_string());
+        let ph_actions = build_context_actions(&placeholder, DefaultFileAction::Open);
+        let ph_preview = ph_actions.iter().find(|a| a.id == "preview").unwrap();
+        assert_eq!(ph_preview.label, "Sync & Preview");
+
+        let snippet = row(
+            ResultKind::Snippet,
+            "snip-1",
+            "Daily Standup",
+            Some("snip-1"),
+            Some("Snippet"),
+        );
+        assert_eq!(
+            activate_result(&snippet, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::ActivateSnippet("snip-1".to_string())
+        );
+        assert_eq!(
+            execute_action("activate_snippet", "snip-1").unwrap(),
+            ActionOutcome::ActivateSnippet("snip-1".to_string())
+        );
+        assert!(
+            build_context_actions(&snippet, DefaultFileAction::Open)
+                .iter()
+                .any(|a| a.id == "activate_snippet")
+        );
+
+        let clip = row(
+            ResultKind::ClipboardItem,
+            "clip-9",
+            "copied text",
+            Some("copied text full"),
+            Some("Clipboard"),
+        );
+        assert_eq!(
+            activate_result(&clip, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::PasteClipboard {
+                id: "clip-9".to_string(),
+                text: "copied text full".to_string()
+            }
+        );
+        let clip_ctx = build_context_actions(&clip, DefaultFileAction::Open);
+        assert!(clip_ctx.iter().any(|a| a.id == "paste_clipboard"));
+        assert!(clip_ctx.iter().any(|a| a.id == "copy_value"));
+
+        let bm = row(
+            ResultKind::Bookmark,
+            "bm-1",
+            "Rust Book",
+            Some("https://doc.rust-lang.org/book/"),
+            Some("Bookmark"),
+        );
+        assert_eq!(
+            activate_result(&bm, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::OpenUrl("https://doc.rust-lang.org/book/".to_string())
+        );
+
+        let bad_bm = row(
+            ResultKind::Bookmark,
+            "bm-bad",
+            "Bad",
+            Some("javascript:alert(1)"),
+            Some("Bookmark"),
+        );
+        assert!(activate_result(&bad_bm, DefaultFileAction::Open, false).is_err());
+
+        let win = row(
+            ResultKind::WindowAction,
+            "window:auto-tile-2-1",
+            "Auto-Tile 2:1",
+            Some("window:auto-tile-2-1"),
+            Some("Window"),
+        );
+        assert_eq!(
+            activate_result(&win, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::RunWindowCommand("window:auto-tile-2-1".to_string())
+        );
+        assert_eq!(
+            execute_action("window:auto-tile-2-1", "window:auto-tile-2-1").unwrap(),
+            ActionOutcome::RunWindowCommand("window:auto-tile-2-1".to_string())
+        );
+
+        let script = row(
+            ResultKind::Script,
+            r"script:C:\scripts\clean.ps1",
+            "Clean",
+            Some(r"script:C:\scripts\clean.ps1"),
+            Some("Script"),
+        );
+        assert_eq!(
+            activate_result(&script, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::RunScript(r"script:C:\scripts\clean.ps1".to_string())
+        );
+        assert_eq!(
+            execute_action(r"script:C:\scripts\clean.ps1", "").unwrap(),
+            ActionOutcome::RunScript(r"script:C:\scripts\clean.ps1".to_string())
+        );
+
+        let dict = row(
+            ResultKind::Dictionary,
+            "dict:cache",
+            "cache",
+            Some("cache — 缓存"),
+            Some("Dict"),
+        );
+        assert!(
+            build_context_actions(&dict, DefaultFileAction::Open)
+                .iter()
+                .any(|a| a.id == "copy_value")
+        );
+        let dict_res = activate_result(&dict, DefaultFileAction::Open, false);
+        if cfg!(not(windows)) {
+            assert!(dict_res.is_err());
+        }
+
+        let tr = row(
+            ResultKind::Translation,
+            "ai:translate",
+            "Translate",
+            Some("Hello world"),
+            Some("AI · tr"),
+        );
+        assert_eq!(
+            activate_result(&tr, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::RunAi {
+                mode: "translate".to_string(),
+                text: "Hello world".to_string(),
+                target_lang: None
+            }
+        );
+        assert!(
+            build_context_actions(&tr, DefaultFileAction::Open)
+                .iter()
+                .any(|a| a.id == "run_ai_translate")
+        );
+
+        let qa = row(
+            ResultKind::QuickAnswer,
+            "ai:qa",
+            "Ask AI",
+            Some("What is Rust?"),
+            Some("AI · qa"),
+        );
+        assert_eq!(
+            activate_result(&qa, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::RunAi {
+                mode: "qa".to_string(),
+                text: "What is Rust?".to_string(),
+                target_lang: None
+            }
+        );
+        assert!(
+            build_context_actions(&qa, DefaultFileAction::Open)
+                .iter()
+                .any(|a| a.id == "run_ai_qa")
+        );
+
+        let settings = row(
+            ResultKind::Settings,
+            "system:settings",
+            "Settings",
+            Some("system:settings"),
+            Some("Settings"),
+        );
+        assert_eq!(
+            activate_result(&settings, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::OpenSettings(None)
+        );
+        assert_eq!(
+            execute_action("open_settings", "").unwrap(),
+            ActionOutcome::OpenSettings(None)
+        );
     }
 }

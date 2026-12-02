@@ -31,7 +31,7 @@ pub fn load_embedded_app_icon(
     let handle = unsafe {
         LoadImageW(
             Some(HINSTANCE::from(module)),
-            PCWSTR(1 as *const u16),
+            PCWSTR(std::ptr::without_provenance(1)),
             IMAGE_ICON,
             cx,
             cy,

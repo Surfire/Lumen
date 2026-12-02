@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
+use std::sync::Once;
 use windows::{
     Globalization::Language,
     Graphics::Imaging::{
@@ -9,21 +10,38 @@ use windows::{
     Storage::Streams::{DataWriter, InMemoryRandomAccessStream},
     Win32::{
         Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK},
-        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+        System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize},
     },
 };
 
 const MAX_INPUT_PIXELS: u64 = 32_000_000;
 
-struct ComGuard(bool);
+static MTA_INIT: Once = Once::new();
+
+fn pin_process_mta() {
+    MTA_INIT.call_once(|| {
+        // Keep the process MTA alive across ComGuard teardowns so windows-rs's
+        // static WinRT FactoryCache never points at an unloaded COM apartment.
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
+}
+
+enum ComGuard {
+    OwnedMta,
+    ExistingMta,
+    ForeignSta,
+}
 
 impl ComGuard {
     fn init() -> Result<Self> {
+        pin_process_mta();
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if hr == S_OK || hr == S_FALSE {
-            Ok(Self(true))
+        if hr == S_OK {
+            Ok(Self::OwnedMta)
+        } else if hr == S_FALSE {
+            Ok(Self::ExistingMta)
         } else if hr == RPC_E_CHANGED_MODE {
-            Ok(Self(false))
+            Ok(Self::ForeignSta)
         } else {
             Err(windows::core::Error::from(hr)).context("CoInitializeEx failed")
         }
@@ -32,7 +50,7 @@ impl ComGuard {
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        if self.0 {
+        if matches!(self, Self::OwnedMta | Self::ExistingMta) {
             unsafe { CoUninitialize() };
         }
     }
@@ -144,7 +162,20 @@ pub(crate) fn extract_text_from_bytes(bytes: &[u8]) -> Result<String> {
         bytes.len() as u64 <= crate::image_decode::MAX_FILE_BYTES,
         "image exceeds OCR input size limit"
     );
-    let _com = ComGuard::init()?;
+    let com = ComGuard::init()?;
+    if matches!(com, ComGuard::ForeignSta) {
+        // Blocking WinRT IAsyncOperation::join on an STA thread risks deadlocking
+        // message-pumped apartments; run on a scoped MTA worker thread instead.
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> Result<String> {
+                    let _mta = ComGuard::init()?;
+                    extract_text_inner(bytes)
+                })
+                .join()
+                .map_err(|_| anyhow::anyhow!("Windows OCR worker thread panicked"))?
+        });
+    }
     extract_text_inner(bytes)
 }
 

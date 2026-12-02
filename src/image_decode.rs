@@ -316,6 +316,7 @@ mod native {
 #[cfg(windows)]
 mod native {
     use std::ptr;
+    use std::sync::Once;
     use windows::{
         Win32::{
             Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK},
@@ -333,8 +334,8 @@ mod native {
             },
             System::Com::StructuredStorage::IPropertyBag2,
             System::Com::{
-                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                CoUninitialize, IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
+                CoInitializeEx, CoUninitialize, IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
             },
             UI::Shell::SHCreateMemStream,
         },
@@ -345,10 +346,15 @@ mod native {
     const THUMBNAIL_SIDE: u32 = 512;
     const JPEG_QUALITY: f32 = 0.85;
 
+    static WIC_MTA_INIT: Once = Once::new();
+
     struct ComGuard(bool);
 
     impl ComGuard {
         fn init() -> Option<Self> {
+            WIC_MTA_INIT.call_once(|| {
+                let _ = unsafe { CoIncrementMTAUsage() };
+            });
             let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             if hr == S_OK || hr == S_FALSE {
                 Some(Self(true))

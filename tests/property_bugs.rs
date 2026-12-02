@@ -591,6 +591,10 @@ fn bug_d6827e9_contextual_pinyin_readings_and_legacy_aliases() {
                 )
                 .unwrap();
         }
+        writer
+            .execute_batch("INSERT INTO name_fts(name_fts) VALUES('rebuild');")
+            .unwrap();
+        drop(writer);
     }
 
     let mut session = SearchSession::open(&db).unwrap();

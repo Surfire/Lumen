@@ -449,7 +449,7 @@ pub fn gen_path_segment(rng: &mut Rng) -> String {
         (*rng.choose(SEGMENTS)).to_owned()
     } else {
         let s = gen_unicode_string(rng, 10)
-            .replace(['/', '\\', '\0'], "_")
+            .replace(['/', '\\', ':', '\0'], "_")
             .trim()
             .to_owned();
         if s.is_empty() || s == "." || s == ".." {

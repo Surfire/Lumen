@@ -51,6 +51,7 @@ struct ContentDrainControl {
 pub struct EngineHandle {
     db_path: PathBuf,
     session: Arc<Mutex<Option<SearchSession>>>,
+    slow_session: Arc<Mutex<Option<SearchSession>>>,
     gemma_session: Arc<Mutex<Option<GemmaSearchSession>>>,
     last_gemma_used: Arc<Mutex<Option<Instant>>>,
     gemma_reaper_running: Arc<AtomicBool>,
@@ -82,6 +83,7 @@ impl EngineHandle {
         Ok(Self {
             db_path: db_path.to_path_buf(),
             session: Arc::new(Mutex::new(session)),
+            slow_session: Arc::new(Mutex::new(None)),
             gemma_session: Arc::new(Mutex::new(None)),
             last_gemma_used: Arc::new(Mutex::new(None)),
             gemma_reaper_running: Arc::new(AtomicBool::new(false)),
@@ -115,6 +117,7 @@ impl EngineHandle {
             return Ok(true);
         }
         *guard = Some(SearchSession::open(&self.db_path)?);
+        self.invalidate_slow_session();
         #[cfg(test)]
         self.session_open_count.fetch_add(1, Ordering::Relaxed);
         Ok(true)
@@ -131,9 +134,16 @@ impl EngineHandle {
             .lock()
             .map_err(|_| anyhow::anyhow!("search session lock poisoned"))?;
         *guard = Some(fresh);
+        self.invalidate_slow_session();
         #[cfg(test)]
         self.session_open_count.fetch_add(1, Ordering::Relaxed);
         Ok(true)
+    }
+
+    fn invalidate_slow_session(&self) {
+        if let Ok(mut slow) = self.slow_session.lock() {
+            *slow = None;
+        }
     }
 
     /// Clears any cached `GemmaSearchSession` and its idle-tracking timestamp.
@@ -262,6 +272,7 @@ impl EngineHandle {
         let stats_res = scan(&self.db_path, &scope);
         if stats_res.is_ok() {
             let _ = self.reload()?;
+            self.invalidate_slow_session();
             self.set_runtime_state(false, None);
             let _ = self.refresh_cached_status();
         }
@@ -667,6 +678,7 @@ impl EngineHandle {
                 match scan_res {
                     Ok(_) => {
                         let _ = handle.reload();
+                        handle.invalidate_slow_session();
                         handle.set_runtime_state(false, None);
                         let _ = handle.refresh_cached_status();
                         handle.resume_watcher();
@@ -827,6 +839,7 @@ impl EngineHandle {
                 match result {
                     Ok(()) => {
                         let _ = handle.reload();
+                        handle.invalidate_slow_session();
                         handle.set_runtime_state(false, None);
                         let _ = handle.refresh_cached_status();
                         handle.resume_watcher();
@@ -999,6 +1012,103 @@ impl EngineHandle {
             return Ok(Vec::new());
         };
         session.search(query, mode, limit)
+    }
+
+    /// Runs `Mode::Text` / SQLite lexical search on a dedicated read-only `SearchSession`
+    /// opened without `NameFast` (`open_with_names(..., false)`), so background Lane 2 queries
+    /// never contend on `self.session` locked by Lane 1 keystrokes.
+    pub fn search_lane_slow(&self, query: &str, mode: Mode, limit: usize) -> Result<Vec<Hit>> {
+        if !self.db_path.exists() {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .slow_session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("slow search session lock poisoned"))?;
+        if guard.is_none() {
+            *guard = Some(SearchSession::open_with_names(&self.db_path, false)?);
+        }
+        let Some(session) = guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        session.search(query, mode, limit)
+    }
+
+    /// Queries `pdf_page` + `document.body` to find the first 1-based matching PDF page for
+    /// `query`, returning `None` when `query` is empty or no indexed PDF page matches.
+    pub fn pdf_matched_page(&self, path: &str, query: Option<&str>) -> Option<usize> {
+        let trimmed_path = path.trim();
+        let raw_query = query.map(str::trim).filter(|q| !q.is_empty())?;
+        if trimmed_path.is_empty() || !self.db_path.exists() {
+            return None;
+        }
+        let words: Vec<String> = raw_query
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c| matches!(c, '"' | '“' | '”')))
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_lowercase())
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+
+        let conn = lumen::open_read(&self.db_path).ok()?;
+        let has_pdf_page: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pdf_page')",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        if !has_pdf_page {
+            return None;
+        }
+
+        let doc_row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT d.id, d.body FROM item i JOIN document d ON d.id = i.id WHERE i.path = ?1 LIMIT 1",
+                [trimmed_path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+            .or_else(|| {
+                let lowered = trimmed_path.to_lowercase();
+                conn.query_row(
+                    "SELECT d.id, d.body FROM item i JOIN document d ON d.id = i.id WHERE lower(i.path) = ?1 LIMIT 1",
+                    [lowered],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok()
+            });
+        let (doc_id, body) = doc_row?;
+
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT page, start_byte, end_byte FROM pdf_page WHERE document_id = ?1 ORDER BY page ASC",
+            )
+            .ok()?;
+        let spans = stmt
+            .query_map([doc_id], |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, u32>(1)? as usize,
+                    r.get::<_, u32>(2)? as usize,
+                ))
+            })
+            .ok()?;
+
+        for span in spans {
+            let Ok((page, start, end)) = span else {
+                continue;
+            };
+            if let Some(slice) = body.get(start..end) {
+                let lower_slice = slice.to_lowercase();
+                if words.iter().all(|w| lower_slice.contains(w.as_str())) {
+                    return Some((page as usize).max(1));
+                }
+            }
+        }
+        None
     }
 
     /// Reads `(embedded_chunks, image_vectors)` coverage from the SQLite database without spawning any runtime.
@@ -1968,5 +2078,87 @@ mod tests {
             pending, 0,
             "continuous background ContentBatch::stream must drain all 530 docs without 8-batch cap"
         );
+    }
+
+    #[test]
+    fn slow_lane_does_not_contend_with_session_and_pdf_matched_page_resolves() {
+        let temp = make_temp_dir("slow-lane-pdf-page");
+        let root = temp.0.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let txt = root.join("readme.txt");
+        fs::write(&txt, "unique-slow-lane-needle inside text\n").unwrap();
+        let pdf = root.join("manual.pdf");
+        fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+
+        let db_path = temp.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![root.clone()],
+            documents: true,
+            content_roots: Some(vec![root.clone()]),
+            ..Scope::default()
+        };
+        lumen::scan(&db_path, &scope).unwrap();
+        lumen::index_content(&db_path, 16).unwrap();
+
+        // Populate pdf_page + document rows for `manual.pdf` directly so pdf_matched_page
+        // can be verified across multi-page spans without needing an external PDF extractor.
+        let canonical_pdf = fs::canonicalize(&pdf).unwrap_or_else(|_| pdf.clone());
+        let pdf_path_str = canonical_pdf.to_string_lossy().into_owned();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let item_id: i64 = conn
+                .query_row(
+                    "SELECT id FROM item WHERE path = ?1",
+                    [&pdf_path_str],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let body = "Page one intro text.\nPage two contains quarterly budget forecast.\nPage three appendix.";
+            let p1_end = "Page one intro text.\n".len();
+            let p2_end = p1_end + "Page two contains quarterly budget forecast.\n".len();
+            conn.execute(
+                "INSERT OR REPLACE INTO document(id, body, normalized) VALUES (?1, ?2, ?3)",
+                rusqlite::params![item_id, body, body.to_lowercase()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO pdf_page(document_id, page, start_byte, end_byte) VALUES (?1, 1, 0, ?2)",
+                rusqlite::params![item_id, p1_end as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO pdf_page(document_id, page, start_byte, end_byte) VALUES (?1, 2, ?2, ?3)",
+                rusqlite::params![item_id, p1_end as i64, p2_end as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO pdf_page(document_id, page, start_byte, end_byte) VALUES (?1, 3, ?2, ?3)",
+                rusqlite::params![item_id, p2_end as i64, body.len() as i64],
+            )
+            .unwrap();
+        }
+
+        let engine = EngineHandle::open(&db_path).unwrap();
+        // Hold `self.session` mutex while running `search_lane_slow` to prove zero lock contention!
+        let _held = engine.session.lock().unwrap();
+        let slow_hits = engine
+            .search_lane_slow("unique-slow-lane-needle", Mode::Text, 10)
+            .expect("slow lane search succeeds while primary session lock is held");
+        assert_eq!(slow_hits.len(), 1);
+        assert!(slow_hits[0].name == "readme.txt");
+
+        assert_eq!(
+            engine.pdf_matched_page(&pdf_path_str, Some("quarterly budget")),
+            Some(2)
+        );
+        assert_eq!(
+            engine.pdf_matched_page(&pdf_path_str, Some("appendix")),
+            Some(3)
+        );
+        assert_eq!(
+            engine.pdf_matched_page(&pdf_path_str, Some("missing")),
+            None
+        );
+        assert_eq!(engine.pdf_matched_page(&pdf_path_str, None), None);
     }
 }

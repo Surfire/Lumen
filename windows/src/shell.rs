@@ -5,9 +5,10 @@ use crate::actions::{
 };
 use crate::apps::AppCatalog;
 use crate::bookmarks::BookmarkLibrary;
-use crate::clipboard::{ClipboardHistoryStore, ClipboardTracker};
+use crate::clipboard::{ClipboardHistoryItem, ClipboardHistoryStore, ClipboardTracker};
 use crate::currency::CurrencyRateStore;
 use crate::engine::EngineHandle;
+use crate::frecency::FrecencyStore;
 use crate::gemma_runtime::{
     GemmaHomeStatus, HardwareCapability, Sha256, default_gemma_home, detect_hardware_capability,
     inspect_gemma_home,
@@ -20,7 +21,7 @@ use crate::mft::{
 };
 use crate::preview::{
     HydrationEvent, PreviewOutcome, PreviewResourceRegistry, hydrate_with_driver,
-    is_allowed_webview_url, preview_xlsx_via_ffi, render_preview, render_preview_with_engine,
+    is_allowed_webview_url, preview_xlsx_via_ffi, render_preview,
     render_preview_with_synthetic_attrs, unsupported_preview_reason,
 };
 use crate::protocol::{
@@ -35,8 +36,8 @@ use crate::quick_switch::{
 };
 use crate::scripts::{ScriptCatalog, ScriptEntry};
 use crate::search::{
-    QueryState, SearchServices, evaluate_search, evaluate_search_with_services,
-    resolve_translation_target_lang,
+    QueryState, SearchEvalOptions, SearchServices, evaluate_search, evaluate_search_with_options,
+    frecency_key_for_row, plan_lane2_query, resolve_translation_target_lang,
 };
 use crate::security::SecretStore;
 use crate::selection::{
@@ -46,8 +47,8 @@ use crate::settings::{WinSettings, get_launch_at_login};
 use crate::snippets::{SnippetLibrary, expand_template_now};
 use crate::translation::{stream_prompt, validate_endpoint};
 use crate::updater::{
-    UpdateCheckOutcome, WindowsReleaseManifest, is_newer_version, parse_release_manifest,
-    verify_file_sha256,
+    UpdateCheckOutcome, WindowsReleaseManifest, is_newer_version, localize_updater_error,
+    localized_update_status_message, parse_release_manifest, verify_file_sha256,
 };
 use crate::webview::{PREVIEW_ORIGIN, UI_ORIGIN, resolve_virtual_request};
 use crate::window_mgmt::{
@@ -60,7 +61,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -134,6 +135,29 @@ pub struct PreviewHydrationMsg {
     pub event: HydrationEvent,
 }
 
+/// Asynchronous preview render result posted from the preview worker back to `HostCore`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewRenderResultMsg {
+    pub generation: u64,
+    pub path: String,
+    pub floating: bool,
+    pub allow_cloud_download: bool,
+    pub outcome: PreviewOutcome,
+}
+
+/// Asynchronous Lane 2 search / icon-hydration event posted back to `HostCore`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchWorkerEvent {
+    IconsPatched {
+        generation: u64,
+        icons: Vec<(String, String)>,
+    },
+    ResultsReady {
+        generation: u64,
+        rows: Vec<ResultRow>,
+    },
+}
+
 /// Side-effect commands produced by pure `HostCore` state transitions for the native shell.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
@@ -150,6 +174,26 @@ pub enum HostEffect {
     OpenSettingsWindow(Option<String>),
     UpdateTheme(bool),
     UpdateLocale(bool),
+    ScheduleAsyncSearch {
+        generation: u64,
+        state: QueryState,
+        lane1_rows: Vec<ResultRow>,
+        settings: WinSettings,
+        captured_context: Option<CapturedContext>,
+        locale: String,
+        frecency: FrecencyStore,
+        now_ms: u64,
+    },
+    StartPreviewRender {
+        generation: u64,
+        path: String,
+        query: Option<String>,
+        sheet_index: usize,
+        page: usize,
+        locale: String,
+        floating: bool,
+        allow_cloud_download: bool,
+    },
     StartPreviewHydration {
         generation: u64,
         path: String,
@@ -187,13 +231,22 @@ pub enum HostEffect {
     RunScript {
         entry: ScriptEntry,
         argument: Option<String>,
+        selected_paths: Vec<String>,
     },
     PasteText {
         text: String,
         target_hwnd: isize,
     },
+    PasteClipboardItem {
+        item: ClipboardHistoryItem,
+        target_hwnd: isize,
+    },
     CopyText {
         text: String,
+        toast_message: Option<String>,
+    },
+    CopyClipboardItem {
+        item: ClipboardHistoryItem,
         toast_message: Option<String>,
     },
     ReplaceForegroundSelection {
@@ -261,13 +314,14 @@ impl DialogAdapter for NoopDialogAdapter {
 /// Pure, cross-platform state controller behind the Win32 + WebView2 launcher host.
 pub struct HostCore {
     engine: EngineHandle,
-    apps: AppCatalog,
+    apps: Arc<AppCatalog>,
     settings: WinSettings,
     settings_path: PathBuf,
     data_dir: PathBuf,
     dialog_adapter: Box<dyn DialogAdapter>,
     preview_registry: Arc<Mutex<PreviewResourceRegistry>>,
-    file_icons: FileIconCache,
+    file_icons: Arc<FileIconCache>,
+    frecency: FrecencyStore,
     currency_store: CurrencyRateStore,
     snippets: SnippetLibrary,
     clipboard: ClipboardHistoryStore,
@@ -287,6 +341,7 @@ pub struct HostCore {
     context_items: Vec<ContextActionItem>,
     preview_state: PreviewUiState,
     preview_sheet_index: usize,
+    preview_pdf_page: usize,
     floating_preview_open: bool,
     ai_card_open: bool,
     script_card_open: bool,
@@ -297,6 +352,8 @@ pub struct HostCore {
     locale: String,
     active_dialog: Option<DialogContext>,
     quick_switch_folders: Vec<QuickSwitchFolder>,
+    search_gen: Arc<AtomicU64>,
+    preview_render_gen: Arc<AtomicU64>,
     preview_hydration_gen: u64,
     preview_hydration_cancel: Arc<AtomicBool>,
     ai_request_gen: u64,
@@ -326,6 +383,51 @@ impl HostCore {
         dark_mode: bool,
         locale: String,
     ) -> Self {
+        Self::new_with_options(
+            engine,
+            apps,
+            settings,
+            settings_path,
+            dialog_adapter,
+            dark_mode,
+            locale,
+            false,
+        )
+    }
+
+    /// Creates `HostCore` without blocking on `ScriptCatalog::scan` at startup; scripts, apps,
+    /// and bookmarks are loaded asynchronously by the background startup discovery worker.
+    pub fn new_deferred_discovery(
+        engine: EngineHandle,
+        settings: WinSettings,
+        settings_path: PathBuf,
+        dialog_adapter: Box<dyn DialogAdapter>,
+        dark_mode: bool,
+        locale: String,
+    ) -> Self {
+        Self::new_with_options(
+            engine,
+            AppCatalog::default(),
+            settings,
+            settings_path,
+            dialog_adapter,
+            dark_mode,
+            locale,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_options(
+        engine: EngineHandle,
+        apps: AppCatalog,
+        settings: WinSettings,
+        settings_path: PathBuf,
+        dialog_adapter: Box<dyn DialogAdapter>,
+        dark_mode: bool,
+        locale: String,
+        defer_discovery: bool,
+    ) -> Self {
         let mut normalized_settings = settings;
         normalized_settings.normalize();
 
@@ -336,6 +438,7 @@ impl HostCore {
             .unwrap_or_else(WinSettings::data_dir);
         let is_default_dir = settings_path == WinSettings::default_path();
 
+        let frecency = FrecencyStore::load(data_dir.join("frecency.json"));
         let currency_store = CurrencyRateStore::load(
             data_dir.join("currency-rates.json"),
             normalized_settings.currency_auto_refresh,
@@ -360,7 +463,8 @@ impl HostCore {
             SecretStore::load(data_dir.join("secrets.recovery.json")).expect("fresh secret store")
         });
         let bookmarks = BookmarkLibrary::new(normalized_settings.bookmarks_enabled);
-        let scripts = if normalized_settings.scripts_enabled
+        let scripts = if !defer_discovery
+            && normalized_settings.scripts_enabled
             && (is_default_dir || normalized_settings.scripts_folder.is_some())
         {
             ScriptCatalog::scan(normalized_settings.scripts_folder.as_deref())
@@ -380,13 +484,14 @@ impl HostCore {
 
         let mut core = Self {
             engine,
-            apps,
+            apps: Arc::new(apps),
             settings: normalized_settings,
             settings_path,
             data_dir,
             dialog_adapter,
             preview_registry: Arc::new(Mutex::new(PreviewResourceRegistry::new())),
-            file_icons: FileIconCache::new(),
+            file_icons: Arc::new(FileIconCache::new()),
+            frecency,
             currency_store,
             snippets,
             clipboard,
@@ -406,6 +511,7 @@ impl HostCore {
             context_items: Vec::new(),
             preview_state: PreviewUiState::Hidden,
             preview_sheet_index: 0,
+            preview_pdf_page: 0,
             floating_preview_open: false,
             ai_card_open: false,
             script_card_open: false,
@@ -416,6 +522,8 @@ impl HostCore {
             locale: resolved_locale,
             active_dialog: None,
             quick_switch_folders: Vec::new(),
+            search_gen: Arc::new(AtomicU64::new(0)),
+            preview_render_gen: Arc::new(AtomicU64::new(0)),
             preview_hydration_gen: 0,
             preview_hydration_cancel: Arc::new(AtomicBool::new(false)),
             ai_request_gen: 0,
@@ -439,6 +547,22 @@ impl HostCore {
         };
         core.refresh_results();
         core
+    }
+
+    pub fn search_gen_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.search_gen)
+    }
+
+    pub fn preview_render_gen_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.preview_render_gen)
+    }
+
+    pub fn apps_handle(&self) -> Arc<AppCatalog> {
+        Arc::clone(&self.apps)
+    }
+
+    pub fn file_icons_handle(&self) -> Arc<FileIconCache> {
+        Arc::clone(&self.file_icons)
     }
 
     pub fn preview_registry(&self) -> Arc<Mutex<PreviewResourceRegistry>> {
@@ -538,8 +662,31 @@ impl HostCore {
     }
 
     pub fn refresh_apps(&mut self, apps: AppCatalog) {
-        self.apps = apps;
+        self.apps = Arc::new(apps);
         self.refresh_results();
+    }
+
+    pub fn update_scripts_catalog(&mut self, scripts: ScriptCatalog) {
+        if self.settings.scripts_enabled {
+            self.scripts = scripts;
+            self.refresh_results();
+        }
+    }
+
+    fn t<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        if self.is_zh() { zh } else { en }
+    }
+
+    fn next_search_gen(&self) -> u64 {
+        self.search_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn next_preview_render_gen(&self) -> u64 {
+        self.preview_render_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn cancel_preview_render(&self) {
+        self.preview_render_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn read_fresh_clipboard_text(
@@ -569,6 +716,51 @@ impl HostCore {
             if self
                 .clipboard
                 .record_text_with_source(&raw, now_ms, source_app)
+                .is_some()
+            {
+                let _ = self.clipboard.save();
+            }
+        }
+    }
+
+    pub fn record_system_clipboard_image(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        png_bytes: Vec<u8>,
+        thumbnail_data_uri: Option<String>,
+        source_app: Option<String>,
+    ) {
+        if let Ok(mut tracker) = self.clipboard_tracker.lock() {
+            tracker.record_system_change(seq, sensitive, Instant::now());
+        }
+        if self.settings.clipboard_enabled && !sensitive && !png_bytes.is_empty() {
+            let now_ms = current_unix_ms();
+            if self
+                .clipboard
+                .record_image(&png_bytes, thumbnail_data_uri, source_app, now_ms)
+                .is_some()
+            {
+                let _ = self.clipboard.save();
+            }
+        }
+    }
+
+    pub fn record_system_clipboard_files(
+        &mut self,
+        seq: u32,
+        sensitive: bool,
+        paths: Vec<String>,
+        source_app: Option<String>,
+    ) {
+        if let Ok(mut tracker) = self.clipboard_tracker.lock() {
+            tracker.record_system_change(seq, sensitive, Instant::now());
+        }
+        if self.settings.clipboard_enabled && !sensitive && !paths.is_empty() {
+            let now_ms = current_unix_ms();
+            if self
+                .clipboard
+                .record_files(paths, source_app, now_ms)
                 .is_some()
             {
                 let _ = self.clipboard.save();
@@ -914,9 +1106,12 @@ impl HostCore {
             }
             UiToHost::QuickSwitchSelect { path, is_dir } => {
                 if let Some(dialog) = self.active_dialog.clone() {
+                    self.record_frecency_key(&path);
                     self.execute_quick_switch_target(dialog, &path, is_dir)
                 } else {
-                    vec![toast_error("No active file dialog")]
+                    vec![toast_error(
+                        self.t("当前没有活动的文件对话框", "No active file dialog"),
+                    )]
                 }
             }
             UiToHost::QuickSwitchDismiss => {
@@ -930,21 +1125,28 @@ impl HostCore {
                 let mut effects = self.persist_settings();
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
-                effects.push(toast_info("Updated default file action"));
+                effects.push(toast_info(
+                    self.t("已更新默认文件操作", "Updated default file action"),
+                ));
                 effects
             }
             UiToHost::SetFolderAlias { alias, path } => {
                 if !self.settings.set_folder_alias(&alias, PathBuf::from(&path)) {
-                    return vec![toast_error(
+                    return vec![toast_error(self.t(
+                        "文件夹别名不能为空或包含空格",
                         "Folder alias cannot be empty or contain spaces",
-                    )];
+                    ))];
                 }
                 let normalized = alias.trim().trim_start_matches('@').to_ascii_lowercase();
                 let mut effects = self.persist_settings();
                 self.refresh_results();
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
-                effects.push(toast_info(format!("Saved folder alias '{normalized}'")));
+                effects.push(toast_info(if self.is_zh() {
+                    format!("已保存文件夹别名 '{normalized}'")
+                } else {
+                    format!("Saved folder alias '{normalized}'")
+                }));
                 effects
             }
             UiToHost::RemoveFolderAlias { alias } => {
@@ -954,7 +1156,11 @@ impl HostCore {
                 self.refresh_results();
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
-                effects.push(toast_info(format!("Removed folder alias '{normalized}'")));
+                effects.push(toast_info(if self.is_zh() {
+                    format!("已移除文件夹别名 '{normalized}'")
+                } else {
+                    format!("Removed folder alias '{normalized}'")
+                }));
                 effects
             }
             UiToHost::SetHotKey { modifiers, vk } => {
@@ -987,6 +1193,7 @@ impl HostCore {
                 Vec::new()
             }
             UiToHost::PreviewSheetSelect { index } => self.handle_preview_sheet_select(index),
+            UiToHost::PreviewPdfPage { page } => self.handle_preview_pdf_page(page),
             UiToHost::HydrateAndPreview { path, floating } => {
                 if floating {
                     self.open_floating_preview_for_path(path, true)
@@ -1038,24 +1245,29 @@ impl HostCore {
                 effects.push(HostEffect::UpdateLocale(self.is_zh()));
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
-                effects.push(toast_info("Updated display language"));
+                effects.push(toast_info(
+                    self.t("已更新界面语言", "Updated display language"),
+                ));
                 effects
             }
             UiToHost::SetLaunchAtLogin { enabled } => match set_launch_at_login_background(enabled)
             {
                 Ok(()) => {
                     let mut effects = vec![toast_info(if enabled {
-                        "Enabled launch at sign-in"
+                        self.t("已开启开机自启动", "Enabled launch at sign-in")
                     } else {
-                        "Disabled launch at sign-in"
+                        self.t("已关闭开机自启动", "Disabled launch at sign-in")
                     })];
                     self.push_settings_snapshot_into(&mut effects);
                     effects
                 }
                 Err(err) => {
-                    let mut effects = vec![toast_error(format!(
-                        "Failed to update launch at sign-in: {err}"
-                    ))];
+                    let msg = if self.is_zh() {
+                        format!("更新开机自启动失败：{err}")
+                    } else {
+                        format!("Failed to update launch at sign-in: {err}")
+                    };
+                    let mut effects = vec![toast_error(msg)];
                     self.push_settings_snapshot_into(&mut effects);
                     effects
                 }
@@ -1125,7 +1337,11 @@ impl HostCore {
                         vec![
                             self.state_update_effect(),
                             self.settings_snapshot_effect(),
-                            toast_info(format!("Saved snippet '{}'", saved.alias)),
+                            toast_info(if self.is_zh() {
+                                format!("已保存短语 '{}'", saved.alias)
+                            } else {
+                                format!("Saved snippet '{}'", saved.alias)
+                            }),
                         ]
                     }
                     Err(err) => vec![
@@ -1140,7 +1356,7 @@ impl HostCore {
                     vec![
                         self.state_update_effect(),
                         self.settings_snapshot_effect(),
-                        toast_info("Deleted snippet"),
+                        toast_info(self.t("已删除短语", "Deleted snippet")),
                     ]
                 }
                 Err(err) => vec![toast_error(err.to_string())],
@@ -1166,7 +1382,9 @@ impl HostCore {
                 self.refresh_results();
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
-                effects.push(toast_info("Removed Quick Switch pin"));
+                effects.push(toast_info(
+                    self.t("已移除快速切换置顶目录", "Removed Quick Switch pin"),
+                ));
                 effects
             }
             UiToHost::AddQuickSwitchPin { path, name } => {
@@ -1174,13 +1392,17 @@ impl HostCore {
                     .settings
                     .add_quick_switch_pin(PathBuf::from(&path), name)
                 {
-                    return vec![toast_error("Folder path cannot be empty")];
+                    return vec![toast_error(
+                        self.t("文件夹路径不能为空", "Folder path cannot be empty"),
+                    )];
                 }
                 let mut effects = self.persist_settings();
                 self.refresh_results();
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
-                effects.push(toast_info("Pinned folder for Quick Switch"));
+                effects.push(toast_info(
+                    self.t("已置顶到快速切换", "Pinned folder for Quick Switch"),
+                ));
                 effects
             }
             UiToHost::SaveAiProvider {
@@ -1206,7 +1428,9 @@ impl HostCore {
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
                 if removed {
-                    effects.push(toast_info("Removed AI provider"));
+                    effects.push(toast_info(
+                        self.t("已移除 AI 服务商", "Removed AI provider"),
+                    ));
                 }
                 effects
             }
@@ -1262,10 +1486,15 @@ impl HostCore {
             UiToHost::RefreshScripts => {
                 self.rescan_scripts();
                 self.refresh_results();
+                let count = self.scripts.entries().len();
                 vec![
                     self.state_update_effect(),
                     self.settings_snapshot_effect(),
-                    toast_info(format!("Loaded {} scripts", self.scripts.entries().len())),
+                    toast_info(if self.is_zh() {
+                        format!("已加载 {count} 个脚本")
+                    } else {
+                        format!("Loaded {count} scripts")
+                    }),
                 ]
             }
             UiToHost::OpenDataDir => vec![HostEffect::OpenDataDir(self.data_dir.clone())],
@@ -1275,9 +1504,12 @@ impl HostCore {
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(if enabled {
-                    "Enabled opt-in NTFS MFT indexing (non-elevated)"
+                    self.t(
+                        "已启用 NTFS MFT 快速索引（免提权）",
+                        "Enabled opt-in NTFS MFT indexing (non-elevated)",
+                    )
                 } else {
-                    "Disabled NTFS MFT indexing"
+                    self.t("已禁用 NTFS MFT 快速索引", "Disabled NTFS MFT indexing")
                 }));
                 effects
             }
@@ -1287,9 +1519,12 @@ impl HostCore {
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(if enabled {
-                    "Enabled local EmbeddingGemma 2 semantic search"
+                    self.t(
+                        "已启用本地 EmbeddingGemma 2 语义搜索",
+                        "Enabled local EmbeddingGemma 2 semantic search",
+                    )
                 } else {
-                    "Disabled local semantic search"
+                    self.t("已禁用本地语义搜索", "Disabled local semantic search")
                 }));
                 effects
             }
@@ -1299,11 +1534,20 @@ impl HostCore {
             }
             UiToHost::DownloadGemmaAssets { include_projector } => {
                 if self.gemma_downloading {
-                    return vec![toast_info("EmbeddingGemma 2 download already in progress")];
+                    return vec![toast_info(self.t(
+                        "EmbeddingGemma 2 模型正在下载中",
+                        "EmbeddingGemma 2 download already in progress",
+                    ))];
                 }
                 self.gemma_downloading = true;
                 self.gemma_progress_pct = Some(0);
-                self.gemma_status_msg = Some("Starting EmbeddingGemma 2 download...".to_string());
+                self.gemma_status_msg = Some(
+                    self.t(
+                        "正在开始下载 EmbeddingGemma 2…",
+                        "Starting EmbeddingGemma 2 download...",
+                    )
+                    .to_string(),
+                );
                 self.gemma_cancel = Arc::new(AtomicBool::new(false));
                 let cancel = Arc::clone(&self.gemma_cancel);
                 vec![
@@ -1317,17 +1561,28 @@ impl HostCore {
             UiToHost::CancelGemmaDownload => {
                 self.gemma_cancel.store(true, Ordering::Release);
                 if self.gemma_downloading {
-                    self.gemma_status_msg = Some("Cancelling download...".to_string());
+                    self.gemma_status_msg = Some(
+                        self.t("正在取消下载…", "Cancelling download...")
+                            .to_string(),
+                    );
                 }
                 vec![self.settings_snapshot_effect()]
             }
             UiToHost::TriggerGemmaIndex => {
                 if self.gemma_indexing {
-                    return vec![toast_info("EmbeddingGemma indexing already in progress")];
+                    return vec![toast_info(self.t(
+                        "EmbeddingGemma 正在建立索引中",
+                        "EmbeddingGemma indexing already in progress",
+                    ))];
                 }
                 self.gemma_indexing = true;
-                self.gemma_status_msg =
-                    Some("Verifying EmbeddingGemma 2 assets and indexing...".to_string());
+                self.gemma_status_msg = Some(
+                    self.t(
+                        "正在校验 EmbeddingGemma 2 模型文件并建立索引…",
+                        "Verifying EmbeddingGemma 2 assets and indexing...",
+                    )
+                    .to_string(),
+                );
                 vec![
                     self.settings_snapshot_effect(),
                     HostEffect::TriggerGemmaIndex,
@@ -1352,10 +1607,15 @@ impl HostCore {
             }
             UiToHost::DownloadVerifiedUpdate => {
                 if self.update_status.state == "downloading" {
-                    return vec![toast_info("Update download already in progress")];
+                    return vec![toast_info(
+                        self.t("正在下载更新中", "Update download already in progress"),
+                    )];
                 }
                 let Some(manifest) = self.update_manifest.clone() else {
-                    return vec![toast_error("Check for updates first before downloading")];
+                    return vec![toast_error(self.t(
+                        "请先检查更新后再下载安装包",
+                        "Check for updates first before downloading",
+                    ))];
                 };
                 self.update_status.state = "downloading".to_string();
                 self.update_status.error = None;
@@ -1376,13 +1636,22 @@ impl HostCore {
             }
             UiToHost::LaunchVerifiedUpdate => {
                 let Some(path) = self.update_status.installer_path.clone() else {
-                    return vec![toast_error("Download and verify an update installer first")];
+                    return vec![toast_error(self.t(
+                        "请先下载并校验更新安装包",
+                        "Download and verify an update installer first",
+                    ))];
                 };
                 let Some(expected_sha256) = self.update_status.expected_sha256.clone() else {
-                    return vec![toast_error("Missing expected SHA-256 for installer")];
+                    return vec![toast_error(self.t(
+                        "缺少安装包校验 SHA-256",
+                        "Missing expected SHA-256 for installer",
+                    ))];
                 };
                 if !self.update_status.sha256_verified {
-                    return vec![toast_error("Installer SHA-256 has not been verified")];
+                    return vec![toast_error(self.t(
+                        "安装包 SHA-256 尚未校验通过",
+                        "Installer SHA-256 has not been verified",
+                    ))];
                 }
                 vec![HostEffect::LaunchVerifiedUpdate {
                     path: PathBuf::from(path),
@@ -1412,38 +1681,130 @@ impl HostCore {
                 items: Vec::new(),
             }));
         }
-        self.refresh_results();
+        let search_gen = self.next_search_gen();
+        self.refresh_results_with_options(true, true);
         self.selected_index = 0;
 
         if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
             effects.extend(self.refresh_inline_preview_for_selection());
+        } else {
+            self.cancel_preview_render();
         }
-        if (self.settings.gemma_semantic_enabled && self.should_warm_semantic_for_query())
-            || (crate::search::is_image_search_command(&self.query)
-                && !self.engine.is_gemma_session_warm()
-                && self.engine.image_search_ready())
-        {
-            effects.push(HostEffect::WarmGemmaSession);
+        if let Some(async_effect) = self.build_schedule_async_search_effect(search_gen) {
+            effects.push(async_effect);
         }
         effects.push(self.state_update_effect());
         effects.push(HostEffect::ResizePanel);
         effects
     }
 
-    fn should_warm_semantic_for_query(&self) -> bool {
-        let trimmed = self.query.trim();
-        if !self.scope_stack.is_empty() || trimmed.is_empty() || self.engine.is_gemma_session_warm()
-        {
-            return false;
+    fn build_schedule_async_search_effect(&self, generation: u64) -> Option<HostEffect> {
+        let state = QueryState {
+            query: self.query.clone(),
+            scope_stack: self.scope_stack.clone(),
+            mode: self.mode.clone(),
+        };
+        let has_missing_icons = self.results.iter().any(|row| {
+            row.icon_data_uri.is_none()
+                && matches!(
+                    row.kind,
+                    ResultKind::File | ResultKind::QuickSwitchFolder | ResultKind::App
+                )
+        });
+        let has_lane2_work =
+            plan_lane2_query(&state, &self.settings, self.captured_context.as_ref()).is_some();
+        if !has_missing_icons && !has_lane2_work {
+            return None;
         }
-        let multi_term = trimmed.split_whitespace().count() >= 2
-            || (trimmed.chars().count() >= 4
-                && trimmed
-                    .chars()
-                    .any(|c| ('\u{3400}'..='\u{9FFF}').contains(&c)));
-        multi_term
-            && lumen::query_allows_semantic(trimmed)
-            && self.engine.is_gemma_semantic_searchable()
+        Some(HostEffect::ScheduleAsyncSearch {
+            generation,
+            state,
+            lane1_rows: self.results.clone(),
+            settings: self.settings.clone(),
+            captured_context: self.captured_context.clone(),
+            locale: self.locale.clone(),
+            frecency: self.frecency.clone(),
+            now_ms: current_unix_ms(),
+        })
+    }
+
+    /// Processes a background Lane 2 search or icon-hydration event on the UI thread,
+    /// discarding any event whose `generation` no longer matches `self.search_gen`.
+    pub fn handle_search_worker_event(&mut self, event: SearchWorkerEvent) -> Vec<HostEffect> {
+        let current_gen = self.search_gen.load(Ordering::Acquire);
+        match event {
+            SearchWorkerEvent::IconsPatched { generation, icons } => {
+                if generation != current_gen || icons.is_empty() {
+                    return Vec::new();
+                }
+                let mut applied = Vec::new();
+                for (row_id, uri) in icons {
+                    let mut matched = false;
+                    for row in &mut self.results {
+                        if row.id == row_id {
+                            row.icon_data_uri = Some(uri.clone());
+                            matched = true;
+                        }
+                    }
+                    if matched {
+                        applied.push((row_id, uri));
+                    }
+                }
+                if applied.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![HostEffect::SendToUi(HostToUi::IconsPatched {
+                        icons: applied,
+                    })]
+                }
+            }
+            SearchWorkerEvent::ResultsReady {
+                generation,
+                mut rows,
+            } => {
+                if generation != current_gen {
+                    return Vec::new();
+                }
+                for row in &mut rows {
+                    if row.icon_data_uri.is_none()
+                        && let Some(existing) = self
+                            .results
+                            .iter()
+                            .find(|r| r.id == row.id && r.icon_data_uri.is_some())
+                    {
+                        row.icon_data_uri = existing.icon_data_uri.clone();
+                    }
+                }
+                self.results = rows;
+                if self.results.is_empty() {
+                    self.selected_index = 0;
+                } else if self.selected_index >= self.results.len() {
+                    self.selected_index = self.results.len() - 1;
+                }
+                let mut effects = Vec::new();
+                if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
+                    effects.extend(self.refresh_inline_preview_for_selection());
+                }
+                effects.push(self.state_update_effect());
+                effects.push(HostEffect::ResizePanel);
+                effects
+            }
+        }
+    }
+
+    fn record_frecency_key(&mut self, key: &str) {
+        if key.trim().is_empty() {
+            return;
+        }
+        self.frecency.record_activation(key, current_unix_ms());
+        let _ = self.frecency.save();
+    }
+
+    fn record_frecency_for_row(&mut self, row: &ResultRow) {
+        if let Some(key) = frecency_key_for_row(row) {
+            self.frecency.record_activation(key, current_unix_ms());
+            let _ = self.frecency.save();
+        }
     }
 
     fn handle_move_selection(&mut self, delta: i32) -> Vec<HostEffect> {
@@ -1458,8 +1819,10 @@ impl HostCore {
         } else if self.floating_preview_open {
             if let Some(path) = self.selected_preview_path() {
                 self.preview_sheet_index = 0;
+                self.preview_pdf_page = 0;
                 effects.extend(self.open_floating_preview_for_path(path, false));
             } else {
+                self.cancel_preview_render();
                 self.floating_preview_open = false;
                 effects.push(HostEffect::HideFloatingPreview);
             }
@@ -1479,6 +1842,7 @@ impl HostCore {
             && let Some(path_str) = row.path.as_deref()
         {
             let is_dir = row_is_directory(&row, path_str);
+            self.record_frecency_key(path_str);
             return self.execute_quick_switch_target(dialog, path_str, is_dir);
         }
 
@@ -1486,10 +1850,14 @@ impl HostCore {
             && !alternate
             && let Some(path_str) = row.path.as_deref()
         {
+            self.record_frecency_key(path_str);
             return self.handle_push_folder_scope(path_str.to_string(), row.title);
         }
 
         let outcome = activate_result(&row, self.settings.default_file_action, alternate);
+        if outcome.is_ok() {
+            self.record_frecency_for_row(&row);
+        }
         self.apply_action_outcome(outcome)
     }
 
@@ -1544,8 +1912,15 @@ impl HostCore {
             return effects;
         }
         if action_id == "activate_snippet" {
+            self.record_frecency_key(&path);
             effects.extend(self.activate_snippet_by_id(&path));
             return effects;
+        }
+        if matches!(
+            action_id.as_str(),
+            "open" | "reveal" | "launch_app" | "open_url" | "open_location"
+        ) {
+            self.record_frecency_key(&path);
         }
         if action_id == "paste_clipboard"
             && let Some(row) = self.results.get(self.selected_index)
@@ -1567,6 +1942,7 @@ impl HostCore {
 
     fn handle_push_folder_scope(&mut self, path: String, name: String) -> Vec<HostEffect> {
         self.cancel_preview_hydration();
+        self.cancel_preview_render();
         if self.scope_stack.last().map(|s| &s.path) != Some(&path) {
             self.scope_stack.push(ScopeBreadcrumb { path, name });
         }
@@ -1575,27 +1951,39 @@ impl HostCore {
         self.overlay = OverlayState::None;
         self.context_items.clear();
         self.preview_state = PreviewUiState::Hidden;
-        self.refresh_results();
-        vec![
-            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
-                state: PreviewUiState::Hidden,
-            }),
-            self.state_update_effect(),
-            HostEffect::ResizePanel,
-        ]
+        let search_gen = self.next_search_gen();
+        self.refresh_results_with_options(true, true);
+        let mut effects = vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+            state: PreviewUiState::Hidden,
+        })];
+        if let Some(async_effect) = self.build_schedule_async_search_effect(search_gen) {
+            effects.push(async_effect);
+        }
+        effects.push(self.state_update_effect());
+        effects.push(HostEffect::ResizePanel);
+        effects
     }
 
     fn handle_pop_folder_scope(&mut self) -> Vec<HostEffect> {
         if self.scope_stack.pop().is_none() {
             return Vec::new();
         }
+        self.cancel_preview_render();
         self.selected_index = 0;
-        self.refresh_results();
-        vec![self.state_update_effect(), HostEffect::ResizePanel]
+        let search_gen = self.next_search_gen();
+        self.refresh_results_with_options(true, true);
+        let mut effects = Vec::new();
+        if let Some(async_effect) = self.build_schedule_async_search_effect(search_gen) {
+            effects.push(async_effect);
+        }
+        effects.push(self.state_update_effect());
+        effects.push(HostEffect::ResizePanel);
+        effects
     }
 
     fn handle_close_inline_preview(&mut self) -> Vec<HostEffect> {
         self.cancel_preview_hydration();
+        self.cancel_preview_render();
         self.overlay = OverlayState::None;
         self.preview_state = PreviewUiState::Hidden;
         vec![
@@ -1618,6 +2006,7 @@ impl HostCore {
             return Vec::new();
         };
         self.preview_sheet_index = 0;
+        self.preview_pdf_page = 0;
         let mut effects = self.open_inline_preview_for_path(path, false);
         effects.push(self.state_update_effect());
         effects.push(HostEffect::ResizePanel);
@@ -1628,7 +2017,9 @@ impl HostCore {
         let Some(path) = self.active_or_selected_preview_path() else {
             return Vec::new();
         };
-        self.open_floating_preview_for_path(path, true)
+        self.preview_sheet_index = 0;
+        self.preview_pdf_page = 0;
+        self.open_floating_preview_for_path(path, false)
     }
 
     fn open_floating_preview_for_path(
@@ -1637,6 +2028,7 @@ impl HostCore {
         allow_cloud_download: bool,
     ) -> Vec<HostEffect> {
         if let Some(reason) = unsupported_preview_reason(Path::new(&path)) {
+            self.cancel_preview_render();
             let state = PreviewUiState::Unavailable {
                 path,
                 reason: reason.clone(),
@@ -1647,37 +2039,23 @@ impl HostCore {
                 toast_error(reason),
             ];
         }
-        let outcome = self.render_preview_outcome(Path::new(&path), self.preview_sheet_index);
-        match outcome {
-            PreviewOutcome::Ready(payload) => {
-                self.floating_preview_open = true;
-                vec![HostEffect::ShowFloatingPreview(payload)]
-            }
-            PreviewOutcome::Placeholder {
-                name,
+        let generation = self.next_preview_render_gen();
+        let loading = PreviewUiState::Loading { path: path.clone() };
+        self.preview_state = loading.clone();
+        let query = (!self.query.trim().is_empty()).then(|| self.query.trim().to_string());
+        vec![
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: loading }),
+            HostEffect::StartPreviewRender {
+                generation,
                 path,
-                provider,
-            } => {
-                if allow_cloud_download {
-                    let mut effects = self.begin_preview_hydration(name, path, provider, true);
-                    effects.push(self.state_update_effect());
-                    effects.push(HostEffect::ResizePanel);
-                    effects
-                } else {
-                    let state = PreviewUiState::Placeholder {
-                        name: name.clone(),
-                        path,
-                        provider: provider.clone(),
-                    };
-                    self.preview_state = state.clone();
-                    vec![
-                        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
-                        toast_info(format!("{name} ({provider}) is cloud-only")),
-                    ]
-                }
-            }
-            PreviewOutcome::Unavailable { reason, .. } => vec![toast_error(reason)],
-        }
+                query,
+                sheet_index: self.preview_sheet_index,
+                page: self.preview_pdf_page,
+                locale: self.locale.clone(),
+                floating: true,
+                allow_cloud_download,
+            },
+        ]
     }
 
     fn handle_cancel_preview_hydration(&mut self) -> Vec<HostEffect> {
@@ -1697,7 +2075,7 @@ impl HostCore {
             self.preview_state = state.clone();
             return vec![
                 HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
-                toast_info("Cancelled cloud download"),
+                toast_info(self.t("已取消云端文件下载", "Cancelled cloud download")),
             ];
         }
         Vec::new()
@@ -1722,64 +2100,28 @@ impl HostCore {
                 })]
             }
             HydrationEvent::Completed => {
-                let outcome =
-                    self.render_preview_outcome(Path::new(&msg.path), self.preview_sheet_index);
-                match outcome {
-                    PreviewOutcome::Ready(payload) => {
-                        let cmp = normalize_cmp_path(&msg.path);
-                        for row in &mut self.results {
-                            if row
-                                .path
-                                .as_deref()
-                                .is_some_and(|p| normalize_cmp_path(p) == cmp)
-                            {
-                                row.availability = Some("local".to_string());
-                                if row.snippet.as_deref().is_some_and(|s| !s.is_empty()) {
-                                    row.has_preview = true;
-                                }
-                            }
+                let cmp = normalize_cmp_path(&msg.path);
+                for row in &mut self.results {
+                    if row
+                        .path
+                        .as_deref()
+                        .is_some_and(|p| normalize_cmp_path(p) == cmp)
+                    {
+                        row.availability = Some("local".to_string());
+                        if row.snippet.as_deref().is_some_and(|s| !s.is_empty()) {
+                            row.has_preview = true;
                         }
-                        let state = PreviewUiState::Ready(payload.clone());
-                        self.preview_state = state.clone();
-                        self.overlay = OverlayState::InlinePreview { path: msg.path };
-                        let mut effects = vec![
-                            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
-                            self.state_update_effect(),
-                            HostEffect::ResizePanel,
-                        ];
-                        if msg.floating {
-                            self.floating_preview_open = true;
-                            effects.push(HostEffect::ShowFloatingPreview(payload));
-                        }
-                        effects
                     }
-                    PreviewOutcome::Placeholder {
-                        name,
-                        path,
-                        provider,
-                    } => {
-                        let state = PreviewUiState::Placeholder {
-                            name,
-                            path,
-                            provider,
-                        };
-                        self.preview_state = state.clone();
-                        vec![
-                            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
-                            toast_error("Cloud file is still online-only"),
-                        ]
-                    }
-                    PreviewOutcome::Unavailable { path, reason } => {
-                        let state = PreviewUiState::Unavailable {
-                            path,
-                            reason: reason.clone(),
-                        };
-                        self.preview_state = state.clone();
-                        vec![
-                            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
-                            toast_error(reason),
-                        ]
-                    }
+                }
+                if msg.floating {
+                    let mut effects = self.open_floating_preview_for_path(msg.path, false);
+                    effects.push(self.state_update_effect());
+                    effects
+                } else {
+                    let mut effects = self.open_inline_preview_for_path(msg.path, false);
+                    effects.push(self.state_update_effect());
+                    effects.push(HostEffect::ResizePanel);
+                    effects
                 }
             }
             HydrationEvent::Cancelled => {
@@ -1812,17 +2154,173 @@ impl HostCore {
         let Some(path) = self.active_or_selected_preview_path() else {
             return Vec::new();
         };
-        let state = self.render_preview_ui_state(Path::new(&path), index);
-        self.preview_state = state.clone();
-        let mut effects = vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
-            state: state.clone(),
-        })];
-        if self.floating_preview_open
-            && let PreviewUiState::Ready(payload) = state
-        {
-            effects.push(HostEffect::ShowFloatingPreview(payload));
+        if let Some(reason) = unsupported_preview_reason(Path::new(&path)) {
+            let state = PreviewUiState::Unavailable {
+                path,
+                reason: reason.clone(),
+            };
+            self.preview_state = state.clone();
+            return vec![
+                HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                toast_error(reason),
+            ];
         }
-        effects
+        let generation = self.next_preview_render_gen();
+        let loading = PreviewUiState::Loading { path: path.clone() };
+        self.preview_state = loading.clone();
+        let query = (!self.query.trim().is_empty()).then(|| self.query.trim().to_string());
+        vec![
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: loading }),
+            HostEffect::StartPreviewRender {
+                generation,
+                path,
+                query,
+                sheet_index: index,
+                page: self.preview_pdf_page,
+                locale: self.locale.clone(),
+                floating: self.floating_preview_open
+                    && !matches!(self.overlay, OverlayState::InlinePreview { .. }),
+                allow_cloud_download: false,
+            },
+        ]
+    }
+
+    fn handle_preview_pdf_page(&mut self, page: usize) -> Vec<HostEffect> {
+        let clamped_page = page.max(1);
+        self.preview_pdf_page = clamped_page;
+        let Some(path) = self.active_or_selected_preview_path() else {
+            return Vec::new();
+        };
+        if let Some(reason) = unsupported_preview_reason(Path::new(&path)) {
+            let state = PreviewUiState::Unavailable {
+                path,
+                reason: reason.clone(),
+            };
+            self.preview_state = state.clone();
+            return vec![
+                HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                toast_error(reason),
+            ];
+        }
+        let generation = self.next_preview_render_gen();
+        let loading = PreviewUiState::Loading { path: path.clone() };
+        self.preview_state = loading.clone();
+        let query = (!self.query.trim().is_empty()).then(|| self.query.trim().to_string());
+        vec![
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: loading }),
+            HostEffect::StartPreviewRender {
+                generation,
+                path,
+                query,
+                sheet_index: self.preview_sheet_index,
+                page: clamped_page,
+                locale: self.locale.clone(),
+                floating: self.floating_preview_open
+                    && !matches!(self.overlay, OverlayState::InlinePreview { .. }),
+                allow_cloud_download: false,
+            },
+        ]
+    }
+
+    /// Processes an asynchronous [`PreviewOutcome`] returned by the preview worker thread,
+    /// dropping stale results whose `generation` no longer matches `self.preview_render_gen`.
+    pub fn handle_preview_render_completed(
+        &mut self,
+        msg: PreviewRenderResultMsg,
+    ) -> Vec<HostEffect> {
+        if msg.generation != self.preview_render_gen.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        match msg.outcome {
+            PreviewOutcome::Ready(payload) => {
+                self.preview_pdf_page = payload.current_page;
+                let state = PreviewUiState::Ready(payload.clone());
+                if msg.floating {
+                    self.floating_preview_open = true;
+                    if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
+                        self.preview_state = state.clone();
+                        vec![
+                            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                            HostEffect::ShowFloatingPreview(payload),
+                        ]
+                    } else {
+                        self.preview_state = PreviewUiState::Hidden;
+                        vec![
+                            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                                state: PreviewUiState::Hidden,
+                            }),
+                            HostEffect::ShowFloatingPreview(payload),
+                        ]
+                    }
+                } else {
+                    self.overlay = OverlayState::InlinePreview { path: msg.path };
+                    self.preview_state = state.clone();
+                    vec![
+                        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                        self.state_update_effect(),
+                        HostEffect::ResizePanel,
+                    ]
+                }
+            }
+            PreviewOutcome::Placeholder {
+                name,
+                path,
+                provider,
+            } => {
+                if msg.allow_cloud_download {
+                    let mut effects =
+                        self.begin_preview_hydration(name, path, provider, msg.floating);
+                    effects.push(self.state_update_effect());
+                    effects.push(HostEffect::ResizePanel);
+                    effects
+                } else {
+                    let state = PreviewUiState::Placeholder {
+                        name: name.clone(),
+                        path: path.clone(),
+                        provider: provider.clone(),
+                    };
+                    self.preview_state = state.clone();
+                    if !msg.floating {
+                        self.overlay = OverlayState::InlinePreview { path };
+                        vec![
+                            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                            self.state_update_effect(),
+                            HostEffect::ResizePanel,
+                        ]
+                    } else {
+                        let msg_text = if self.is_zh() {
+                            format!("{name}（{provider}）仅云端保存")
+                        } else {
+                            format!("{name} ({provider}) is cloud-only")
+                        };
+                        vec![
+                            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                            toast_info(msg_text),
+                        ]
+                    }
+                }
+            }
+            PreviewOutcome::Unavailable { path, reason } => {
+                let state = PreviewUiState::Unavailable {
+                    path: path.clone(),
+                    reason: reason.clone(),
+                };
+                self.preview_state = state.clone();
+                if msg.floating {
+                    vec![
+                        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                        toast_error(reason),
+                    ]
+                } else {
+                    self.overlay = OverlayState::InlinePreview { path };
+                    vec![
+                        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                        self.state_update_effect(),
+                        HostEffect::ResizePanel,
+                    ]
+                }
+            }
+        }
     }
 
     fn dispatch_action(&mut self, action_id: &str, path: &str) -> Vec<HostEffect> {
@@ -1837,7 +2335,8 @@ impl HostCore {
                 vec![HostEffect::HideFloatingPreview, HostEffect::HidePanel]
             }
             Ok(ActionOutcome::Toast { message, is_error }) => {
-                if !is_error && message.starts_with("Copied:") {
+                if !is_error && (message.starts_with("Copied:") || message.starts_with("已复制"))
+                {
                     self.mark_clipboard_consumed_or_stripped();
                 }
                 vec![HostEffect::SendToUi(HostToUi::Toast { message, is_error })]
@@ -1861,13 +2360,26 @@ impl HostCore {
             }
             Ok(ActionOutcome::ActivateSnippet(id)) => self.activate_snippet_by_id(&id),
             Ok(ActionOutcome::PasteClipboard { id, text }) => {
+                if let Some(item) = self.clipboard.get_item(&id).cloned() {
+                    self.mark_clipboard_consumed_or_stripped();
+                    let target_hwnd = self.last_foreground_hwnd;
+                    self.dismiss_transient_state();
+                    return vec![
+                        HostEffect::PasteClipboardItem { item, target_hwnd },
+                        HostEffect::HideFloatingPreview,
+                        HostEffect::HidePanel,
+                    ];
+                }
                 let resolved = if !text.trim().is_empty() {
                     text
                 } else {
                     self.clipboard.get_text(&id).unwrap_or_default().to_string()
                 };
                 if resolved.is_empty() {
-                    return vec![toast_error("Clipboard entry has no text to paste")];
+                    return vec![toast_error(self.t(
+                        "该剪贴板条目没有可粘贴的内容",
+                        "Clipboard entry has no text to paste",
+                    ))];
                 }
                 self.mark_clipboard_consumed_or_stripped();
                 let target_hwnd = self.last_foreground_hwnd;
@@ -1943,6 +2455,7 @@ impl HostCore {
         allow_cloud_download: bool,
     ) -> Vec<HostEffect> {
         if let Some(reason) = unsupported_preview_reason(Path::new(&path)) {
+            self.cancel_preview_render();
             let state = PreviewUiState::Unavailable {
                 path: path.clone(),
                 reason,
@@ -1953,51 +2466,24 @@ impl HostCore {
                 state,
             })];
         }
-        let outcome = self.render_preview_outcome(Path::new(&path), self.preview_sheet_index);
-        match outcome {
-            PreviewOutcome::Ready(payload) => {
-                let state = PreviewUiState::Ready(payload);
-                self.overlay = OverlayState::InlinePreview { path };
-                self.preview_state = state.clone();
-                vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
-                    state,
-                })]
-            }
-            PreviewOutcome::Placeholder {
-                name,
+        let generation = self.next_preview_render_gen();
+        let loading = PreviewUiState::Loading { path: path.clone() };
+        self.overlay = OverlayState::InlinePreview { path: path.clone() };
+        self.preview_state = loading.clone();
+        let query = (!self.query.trim().is_empty()).then(|| self.query.trim().to_string());
+        vec![
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: loading }),
+            HostEffect::StartPreviewRender {
+                generation,
                 path,
-                provider,
-            } => {
-                if allow_cloud_download {
-                    self.begin_preview_hydration(name, path, provider, false)
-                } else {
-                    let state = PreviewUiState::Placeholder {
-                        name,
-                        path: path.clone(),
-                        provider,
-                    };
-                    self.overlay = OverlayState::InlinePreview { path };
-                    self.preview_state = state.clone();
-                    vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
-                        state,
-                    })]
-                }
-            }
-            PreviewOutcome::Unavailable {
-                path: out_path,
-                reason,
-            } => {
-                let state = PreviewUiState::Unavailable {
-                    path: out_path,
-                    reason,
-                };
-                self.overlay = OverlayState::InlinePreview { path };
-                self.preview_state = state.clone();
-                vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
-                    state,
-                })]
-            }
-        }
+                query,
+                sheet_index: self.preview_sheet_index,
+                page: self.preview_pdf_page,
+                locale: self.locale.clone(),
+                floating: false,
+                allow_cloud_download,
+            },
+        ]
     }
 
     fn begin_preview_hydration(
@@ -2037,6 +2523,7 @@ impl HostCore {
     fn refresh_inline_preview_for_selection(&mut self) -> Vec<HostEffect> {
         self.cancel_preview_hydration();
         let Some(path) = self.selected_preview_path() else {
+            self.cancel_preview_render();
             self.overlay = OverlayState::None;
             self.preview_state = PreviewUiState::Hidden;
             return vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
@@ -2044,42 +2531,8 @@ impl HostCore {
             })];
         };
         self.preview_sheet_index = 0;
+        self.preview_pdf_page = 0;
         self.open_inline_preview_for_path(path, false)
-    }
-
-    fn render_preview_outcome(&self, path: &Path, sheet_index: usize) -> PreviewOutcome {
-        let query = (!self.query.trim().is_empty()).then_some(self.query.trim());
-        match self.preview_registry.lock() {
-            Ok(mut registry) => render_preview_with_engine(
-                path,
-                query,
-                &mut registry,
-                sheet_index,
-                Some(&self.engine),
-            ),
-            Err(_) => PreviewOutcome::Unavailable {
-                path: path.display().to_string(),
-                reason: "Preview registry unavailable".to_string(),
-            },
-        }
-    }
-
-    fn render_preview_ui_state(&self, path: &Path, sheet_index: usize) -> PreviewUiState {
-        match self.render_preview_outcome(path, sheet_index) {
-            PreviewOutcome::Ready(payload) => PreviewUiState::Ready(payload),
-            PreviewOutcome::Placeholder {
-                name,
-                path,
-                provider,
-            } => PreviewUiState::Placeholder {
-                name,
-                path,
-                provider,
-            },
-            PreviewOutcome::Unavailable { path, reason } => {
-                PreviewUiState::Unavailable { path, reason }
-            }
-        }
     }
 
     fn selected_preview_path(&self) -> Option<String> {
@@ -2099,6 +2552,10 @@ impl HostCore {
     }
 
     pub fn refresh_results(&mut self) {
+        self.refresh_results_with_options(false, false);
+    }
+
+    fn refresh_results_with_options(&mut self, cached_icons_only: bool, fast_lane_only: bool) {
         let state = QueryState {
             query: self.query.clone(),
             scope_stack: self.scope_stack.clone(),
@@ -2117,7 +2574,17 @@ impl HostCore {
             captured_context: self.captured_context.as_ref(),
             resolved_locale: Some(self.locale.as_str()),
         };
-        let mut rows = evaluate_search_with_services(&state, &services);
+        let mut rows = evaluate_search_with_options(
+            &state,
+            &services,
+            SearchEvalOptions {
+                cached_icons_only,
+                fast_lane_only,
+                include_semantic: false,
+                frecency: Some(&self.frecency),
+                now_ms: current_unix_ms(),
+            },
+        );
 
         if self.active_dialog.is_some()
             && self.query.trim().is_empty()
@@ -2130,7 +2597,12 @@ impl HostCore {
                     .iter()
                     .any(|r| r.path.as_deref() == Some(folder.path.as_str()));
                 if !already_present {
-                    let icon_data_uri = self.file_icons.icon_for_path(&folder.path, true, false);
+                    let icon_data_uri = if cached_icons_only {
+                        self.file_icons
+                            .cached_icon_for_path(&folder.path, true, false)
+                    } else {
+                        self.file_icons.icon_for_path(&folder.path, true, false)
+                    };
                     merged.push(ResultRow {
                         id: format!("qs:{}", folder.path),
                         title: folder.name.clone(),
@@ -2175,7 +2647,11 @@ impl HostCore {
 
     fn persist_settings(&self) -> Vec<HostEffect> {
         if let Err(err) = self.settings.save(&self.settings_path) {
-            vec![toast_error(format!("Failed to save settings: {err}"))]
+            vec![toast_error(if self.is_zh() {
+                format!("保存设置失败：{err}")
+            } else {
+                format!("Failed to save settings: {err}")
+            })]
         } else {
             Vec::new()
         }
@@ -2183,6 +2659,7 @@ impl HostCore {
 
     fn dismiss_transient_state(&mut self) {
         self.cancel_preview_hydration();
+        self.cancel_preview_render();
         self.cancel_ai_prompt();
         self.overlay = OverlayState::None;
         self.context_items.clear();
@@ -2197,7 +2674,7 @@ impl HostCore {
 
     fn activate_snippet_by_id(&mut self, id: &str) -> Vec<HostEffect> {
         let Some(snippet) = self.snippets.get(id).cloned() else {
-            return vec![toast_error("Snippet not found")];
+            return vec![toast_error(self.t("未找到该短语", "Snippet not found"))];
         };
         let safe_clip = read_safe_clipboard_for_snippet();
         let expanded = expand_template_now(&snippet.content, safe_clip.as_deref());
@@ -2220,10 +2697,26 @@ impl HostCore {
         match action.trim() {
             "paste" => {
                 let Some(target_id) = id else {
-                    return vec![toast_error("Missing clipboard item ID")];
+                    return vec![toast_error(
+                        self.t("缺少剪贴板条目 ID", "Missing clipboard item ID"),
+                    )];
                 };
+                if let Some(item) = self.clipboard.get_item(&target_id).cloned() {
+                    self.mark_clipboard_consumed_or_stripped();
+                    let target_hwnd = self.last_foreground_hwnd;
+                    self.dismiss_transient_state();
+                    return vec![
+                        HostEffect::PasteClipboardItem { item, target_hwnd },
+                        HostEffect::HideFloatingPreview,
+                        HostEffect::HidePanel,
+                        self.state_update_effect(),
+                        self.settings_snapshot_effect(),
+                    ];
+                }
                 let Some(text) = self.clipboard.get_text(&target_id).map(str::to_string) else {
-                    return vec![toast_error("Clipboard entry no longer exists")];
+                    return vec![toast_error(
+                        self.t("该剪贴板条目已不存在", "Clipboard entry no longer exists"),
+                    )];
                 };
                 self.mark_clipboard_consumed_or_stripped();
                 let target_hwnd = self.last_foreground_hwnd;
@@ -2238,20 +2731,36 @@ impl HostCore {
             }
             "copy" => {
                 let Some(target_id) = id else {
-                    return vec![toast_error("Missing clipboard item ID")];
+                    return vec![toast_error(
+                        self.t("缺少剪贴板条目 ID", "Missing clipboard item ID"),
+                    )];
                 };
+                let toast_msg = self
+                    .t("已复制到剪贴板", "Copied clipboard entry")
+                    .to_string();
+                if let Some(item) = self.clipboard.get_item(&target_id).cloned() {
+                    self.mark_clipboard_consumed_or_stripped();
+                    return vec![HostEffect::CopyClipboardItem {
+                        item,
+                        toast_message: Some(toast_msg),
+                    }];
+                }
                 let Some(text) = self.clipboard.get_text(&target_id).map(str::to_string) else {
-                    return vec![toast_error("Clipboard entry no longer exists")];
+                    return vec![toast_error(
+                        self.t("该剪贴板条目已不存在", "Clipboard entry no longer exists"),
+                    )];
                 };
                 self.mark_clipboard_consumed_or_stripped();
                 vec![HostEffect::CopyText {
                     text,
-                    toast_message: Some("Copied clipboard entry".to_string()),
+                    toast_message: Some(toast_msg),
                 }]
             }
             "pin" | "unpin" | "toggle_pin" => {
                 let Some(target_id) = id else {
-                    return vec![toast_error("Missing clipboard item ID")];
+                    return vec![toast_error(
+                        self.t("缺少剪贴板条目 ID", "Missing clipboard item ID"),
+                    )];
                 };
                 let found = if action == "toggle_pin" {
                     self.clipboard.toggle_pin(&target_id).is_some()
@@ -2266,23 +2775,35 @@ impl HostCore {
                     }
                 };
                 if !found {
-                    return vec![toast_error("Clipboard entry not found")];
+                    return vec![toast_error(
+                        self.t("未找到该剪贴板条目", "Clipboard entry not found"),
+                    )];
                 }
                 if let Err(err) = self.clipboard.save() {
-                    return vec![toast_error(format!("Failed to save clipboard: {err}"))];
+                    return vec![toast_error(if self.is_zh() {
+                        format!("保存剪贴板历史失败：{err}")
+                    } else {
+                        format!("Failed to save clipboard: {err}")
+                    })];
                 }
                 self.refresh_results();
                 vec![self.state_update_effect(), self.settings_snapshot_effect()]
             }
             "delete" => {
                 let Some(target_id) = id else {
-                    return vec![toast_error("Missing clipboard item ID")];
+                    return vec![toast_error(
+                        self.t("缺少剪贴板条目 ID", "Missing clipboard item ID"),
+                    )];
                 };
                 if !self.clipboard.delete(&target_id) {
                     return Vec::new();
                 }
                 if let Err(err) = self.clipboard.save() {
-                    return vec![toast_error(format!("Failed to save clipboard: {err}"))];
+                    return vec![toast_error(if self.is_zh() {
+                        format!("保存剪贴板历史失败：{err}")
+                    } else {
+                        format!("Failed to save clipboard: {err}")
+                    })];
                 }
                 self.refresh_results();
                 vec![self.state_update_effect(), self.settings_snapshot_effect()]
@@ -2297,30 +2818,43 @@ impl HostCore {
                     self.captured_context = None;
                 }
                 if let Err(err) = self.clipboard.save() {
-                    return vec![toast_error(format!("Failed to save clipboard: {err}"))];
+                    return vec![toast_error(if self.is_zh() {
+                        format!("保存剪贴板历史失败：{err}")
+                    } else {
+                        format!("Failed to save clipboard: {err}")
+                    })];
                 }
                 self.refresh_results();
                 vec![
                     self.state_update_effect(),
                     self.settings_snapshot_effect(),
-                    toast_info("Cleared clipboard history"),
+                    toast_info(self.t("已清空剪贴板历史", "Cleared clipboard history")),
                 ]
             }
             "clear" | "clear_unpinned" => {
                 self.clipboard.clear_unpinned();
                 if let Err(err) = self.clipboard.save() {
-                    return vec![toast_error(format!("Failed to save clipboard: {err}"))];
+                    return vec![toast_error(if self.is_zh() {
+                        format!("保存剪贴板历史失败：{err}")
+                    } else {
+                        format!("Failed to save clipboard: {err}")
+                    })];
                 }
                 self.refresh_results();
                 vec![
                     self.state_update_effect(),
                     self.settings_snapshot_effect(),
-                    toast_info("Cleared unpinned clipboard entries"),
+                    toast_info(self.t(
+                        "已清空未置顶的剪贴板条目",
+                        "Cleared unpinned clipboard entries",
+                    )),
                 ]
             }
-            other => vec![toast_error(format!(
-                "Unsupported clipboard action: {other}"
-            ))],
+            other => vec![toast_error(if self.is_zh() {
+                format!("不支持的剪贴板操作：{other}")
+            } else {
+                format!("Unsupported clipboard action: {other}")
+            })],
         }
     }
 
@@ -2333,12 +2867,16 @@ impl HostCore {
                     vec![
                         self.state_update_effect(),
                         self.settings_snapshot_effect(),
-                        toast_info("Removed volume index"),
+                        toast_info(self.t("已移除卷索引", "Removed volume index")),
                     ]
                 }
                 Err(err) => vec![toast_error(err.to_string())],
             },
-            other => vec![toast_error(format!("Unsupported volume action: {other}"))],
+            other => vec![toast_error(if self.is_zh() {
+                format!("不支持的卷操作：{other}")
+            } else {
+                format!("Unsupported volume action: {other}")
+            })],
         }
     }
 
@@ -2354,7 +2892,10 @@ impl HostCore {
         set_active: bool,
     ) -> Vec<HostEffect> {
         if name.trim().is_empty() || base_url.trim().is_empty() {
-            return vec![toast_error("Provider name and API base URL are required")];
+            return vec![toast_error(self.t(
+                "请填写服务商名称和 API Base URL",
+                "Provider name and API base URL are required",
+            ))];
         }
         if let Err(err) = validate_endpoint(&base_url) {
             return vec![toast_error(err.to_string())];
@@ -2365,17 +2906,29 @@ impl HostCore {
         let secret_key = ai_provider_secret_key(&saved.id);
         if clear_api_key {
             if let Err(err) = self.secrets.remove_secret(&secret_key) {
-                return vec![toast_error(format!("Failed to clear API key: {err}"))];
+                return vec![toast_error(if self.is_zh() {
+                    format!("清除 API 密钥失败：{err}")
+                } else {
+                    format!("Failed to clear API key: {err}")
+                })];
             }
         } else if let Some(key_val) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && let Err(err) = self.secrets.set_secret(&secret_key, key_val)
         {
-            return vec![toast_error(format!("Failed to encrypt API key: {err}"))];
+            return vec![toast_error(if self.is_zh() {
+                format!("加密保存 API 密钥失败：{err}")
+            } else {
+                format!("Failed to encrypt API key: {err}")
+            })];
         }
 
         let mut effects = self.persist_settings();
         effects.push(self.settings_snapshot_effect());
-        effects.push(toast_info(format!("Saved AI provider '{}'", saved.name)));
+        effects.push(toast_info(if self.is_zh() {
+            format!("已保存 AI 服务商 '{}'", saved.name)
+        } else {
+            format!("Saved AI provider '{}'", saved.name)
+        }));
         effects
     }
 
@@ -2387,14 +2940,22 @@ impl HostCore {
             .find(|p| p.id == id)
             .cloned()
         else {
-            return vec![toast_error("AI provider not found")];
+            return vec![toast_error(
+                self.t("未找到该 AI 服务商", "AI provider not found"),
+            )];
         };
         let api_key = match self
             .secrets
             .get_secret(&ai_provider_secret_key(&provider.id))
         {
             Ok(k) => k,
-            Err(err) => return vec![toast_error(format!("Failed to read API key: {err}"))],
+            Err(err) => {
+                return vec![toast_error(if self.is_zh() {
+                    format!("读取 API 密钥失败：{err}")
+                } else {
+                    format!("Failed to read API key: {err}")
+                })];
+            }
         };
         vec![HostEffect::TestAiProvider {
             provider_name: provider.name,
@@ -2423,9 +2984,28 @@ impl HostCore {
         text: String,
         target_lang: Option<String>,
     ) -> Vec<HostEffect> {
+        let is_tr = matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "translate" | "translation" | "tr"
+        );
         let trimmed = text.trim();
         let resolved_text = if !trimmed.is_empty() {
-            text
+            if !is_tr
+                && let Some(CapturedContext::SelectedText { text: sel, .. }) =
+                    self.captured_context.as_ref()
+            {
+                let sel_trimmed = sel.trim();
+                if !sel_trimmed.is_empty()
+                    && trimmed != sel_trimmed
+                    && !trimmed.contains("\n\n---\n")
+                {
+                    format!("{trimmed}\n\n---\n{sel_trimmed}")
+                } else {
+                    text
+                }
+            } else {
+                text
+            }
         } else if let Some(ctx_text) = self
             .captured_context
             .as_ref()
@@ -2433,13 +3013,11 @@ impl HostCore {
         {
             ctx_text.to_string()
         } else {
-            return vec![toast_error("Enter or select text first")];
+            return vec![toast_error(
+                self.t("请先输入或选中文本", "Enter or select text first"),
+            )];
         };
 
-        let is_tr = matches!(
-            mode.trim().to_ascii_lowercase().as_str(),
-            "translate" | "translation" | "tr"
-        );
         let resolved_lang = target_lang
             .as_deref()
             .map(str::trim)
@@ -2468,7 +3046,11 @@ impl HostCore {
                     target_lang: resolved_lang,
                     output: String::new(),
                     error: Some(
-                        "No AI provider configured. Open Settings -> AI to add one.".to_string(),
+                        self.t(
+                            "尚未配置 AI 服务商，请前往「设置 -> AI 与模型」添加。",
+                            "No AI provider configured. Open Settings -> AI to add one.",
+                        )
+                        .to_string(),
                     ),
                     provider_name: None,
                     model: None,
@@ -2537,16 +3119,22 @@ impl HostCore {
                 self.mark_clipboard_consumed_or_stripped();
                 vec![HostEffect::CopyText {
                     text,
-                    toast_message: Some("Copied to clipboard".to_string()),
+                    toast_message: Some(
+                        self.t("已复制到剪贴板", "Copied to clipboard").to_string(),
+                    ),
                 }]
             }
-            other => vec![toast_error(format!("Unsupported AI action: {other}"))],
+            other => vec![toast_error(if self.is_zh() {
+                format!("不支持的 AI 操作：{other}")
+            } else {
+                format!("Unsupported AI action: {other}")
+            })],
         }
     }
 
     fn handle_run_script(&mut self, id: &str) -> Vec<HostEffect> {
         let Some(entry) = self.scripts.entries().iter().find(|e| e.id == id).cloned() else {
-            return vec![toast_error("Script not found")];
+            return vec![toast_error(self.t("未找到该脚本", "Script not found"))];
         };
         let argument = if entry.argument.is_some() {
             extract_script_argument(&self.query, &entry).or_else(|| {
@@ -2558,11 +3146,20 @@ impl HostCore {
         } else {
             None
         };
+        let selected_paths = self
+            .captured_context
+            .as_ref()
+            .map(|c| c.file_paths().to_vec())
+            .unwrap_or_default();
         self.script_card_open = true;
         self.ai_card_open = false;
         self.overlay = OverlayState::None;
         vec![
-            HostEffect::RunScript { entry, argument },
+            HostEffect::RunScript {
+                entry,
+                argument,
+                selected_paths,
+            },
             HostEffect::ResizePanel,
         ]
     }
@@ -2609,21 +3206,37 @@ impl HostCore {
         self.push_settings_snapshot_into(&mut effects);
         match result {
             Ok(()) => {
-                self.gemma_status_msg =
-                    Some("EmbeddingGemma 2 weights verified and ready".to_string());
-                effects.push(toast_info(
+                self.gemma_status_msg = Some(
+                    self.t(
+                        "EmbeddingGemma 2 权重校验完成并就绪",
+                        "EmbeddingGemma 2 weights verified and ready",
+                    )
+                    .to_string(),
+                );
+                effects.push(toast_info(self.t(
+                    "已下载并校验 EmbeddingGemma 2 模型",
                     "EmbeddingGemma 2 models downloaded and verified",
-                ));
+                )));
             }
             Err(_) if cancelled => {
-                self.gemma_status_msg = Some("Download cancelled".to_string());
-                effects.push(toast_info("Cancelled EmbeddingGemma 2 download"));
+                self.gemma_status_msg =
+                    Some(self.t("下载已取消", "Download cancelled").to_string());
+                effects.push(toast_info(self.t(
+                    "已取消 EmbeddingGemma 2 下载",
+                    "Cancelled EmbeddingGemma 2 download",
+                )));
             }
             Err(err) => {
-                self.gemma_status_msg = Some(format!("Download failed: {err}"));
-                effects.push(toast_error(format!(
-                    "EmbeddingGemma 2 download failed: {err}"
-                )));
+                self.gemma_status_msg = Some(if self.is_zh() {
+                    format!("下载失败：{err}")
+                } else {
+                    format!("Download failed: {err}")
+                });
+                effects.push(toast_error(if self.is_zh() {
+                    format!("EmbeddingGemma 2 下载失败：{err}")
+                } else {
+                    format!("EmbeddingGemma 2 download failed: {err}")
+                }));
             }
         }
         effects
@@ -2639,18 +3252,26 @@ impl HostCore {
         let mut effects = Vec::new();
         match result {
             Ok((chunks, images)) => {
-                self.gemma_status_msg = Some(format!(
-                    "Indexed {chunks} semantic chunks and {images} images"
-                ));
+                self.gemma_status_msg = Some(if self.is_zh() {
+                    format!("已索引 {chunks} 个语义切片与 {images} 张图片")
+                } else {
+                    format!("Indexed {chunks} semantic chunks and {images} images")
+                });
                 self.push_settings_snapshot_into(&mut effects);
-                effects.push(toast_info(format!(
-                    "Gemma index complete ({chunks} chunks, {images} images)"
-                )));
+                effects.push(toast_info(if self.is_zh() {
+                    format!("Gemma 索引完成（{chunks} 个切片，{images} 张图片）")
+                } else {
+                    format!("Gemma index complete ({chunks} chunks, {images} images)")
+                }));
             }
             Err(err) => {
                 self.gemma_status_msg = Some(err.clone());
                 self.push_settings_snapshot_into(&mut effects);
-                effects.push(toast_error(format!("Gemma indexing failed: {err}")));
+                effects.push(toast_error(if self.is_zh() {
+                    format!("Gemma 索引失败：{err}")
+                } else {
+                    format!("Gemma indexing failed: {err}")
+                }));
             }
         }
         effects
@@ -2671,13 +3292,15 @@ impl HostCore {
         outcome: UpdateCheckOutcome,
         silent: bool,
     ) -> Vec<HostEffect> {
+        let is_zh = self.is_zh();
+        let msg = localized_update_status_message(&outcome, is_zh);
         match outcome {
             UpdateCheckOutcome::Available(manifest) => {
                 let ver = manifest.version.clone();
                 self.update_manifest = Some(manifest.clone());
                 self.update_status = UpdateStatusView {
                     state: "available".to_string(),
-                    latest_version: Some(ver.clone()),
+                    latest_version: Some(ver),
                     notes: (!manifest.notes.trim().is_empty()).then_some(manifest.notes),
                     download_url: Some(manifest.url),
                     expected_sha256: Some(manifest.sha256),
@@ -2685,7 +3308,7 @@ impl HostCore {
                     sha256_verified: false,
                     error: None,
                 };
-                let mut effects = vec![toast_info(format!("Lumen v{ver} is available"))];
+                let mut effects = vec![toast_info(msg)];
                 self.push_settings_snapshot_into(&mut effects);
                 effects
             }
@@ -2699,7 +3322,7 @@ impl HostCore {
                 let mut effects = Vec::new();
                 self.push_settings_snapshot_into(&mut effects);
                 if !silent {
-                    effects.push(toast_info("Lumen is up to date"));
+                    effects.push(toast_info(msg));
                 }
                 effects
             }
@@ -2707,12 +3330,13 @@ impl HostCore {
                 if silent {
                     return Vec::new();
                 }
+                let localized_err = localize_updater_error(&err, is_zh);
                 self.update_status = UpdateStatusView {
                     state: "error".to_string(),
-                    error: Some(err.clone()),
+                    error: Some(localized_err),
                     ..UpdateStatusView::default()
                 };
-                let mut effects = vec![toast_error(format!("Update check failed: {err}"))];
+                let mut effects = vec![toast_error(msg)];
                 self.push_settings_snapshot_into(&mut effects);
                 effects
             }
@@ -2724,6 +3348,7 @@ impl HostCore {
         &mut self,
         result: Result<PathBuf, String>,
     ) -> Vec<HostEffect> {
+        let is_zh = self.is_zh();
         match result {
             Ok(path) => {
                 self.update_status.state = "downloaded".to_string();
@@ -2732,17 +3357,25 @@ impl HostCore {
                 self.update_status.error = None;
                 vec![
                     self.settings_snapshot_effect(),
-                    toast_info("Verified update installer is ready to install"),
+                    toast_info(self.t(
+                        "已下载并校验更新安装包，可立即安装",
+                        "Verified update installer is ready to install",
+                    )),
                 ]
             }
             Err(err) => {
+                let localized_err = localize_updater_error(&err, is_zh);
                 self.update_status.state = "error".to_string();
                 self.update_status.sha256_verified = false;
                 self.update_status.installer_path = None;
-                self.update_status.error = Some(err.clone());
+                self.update_status.error = Some(localized_err.clone());
                 vec![
                     self.settings_snapshot_effect(),
-                    toast_error(format!("Update download failed: {err}")),
+                    toast_error(if is_zh {
+                        format!("下载更新失败：{localized_err}")
+                    } else {
+                        format!("Update download failed: {localized_err}")
+                    }),
                 ]
             }
         }
@@ -3097,8 +3730,9 @@ mod windows_host {
     use super::*;
     use crate::actions::{RecycleBinOutcome, open_validated_url};
     use crate::clipboard::{
+        CapturedClipboardPayload, capture_clipboard_payload_if_safe,
         is_current_clipboard_sensitive, last_internal_clipboard_seq, read_clipboard_text_if_safe,
-        write_clipboard_text_with_seq,
+        restore_clipboard_item_with_seq, write_clipboard_text_with_seq,
     };
     use crate::engine::EngineEvent;
     use crate::gemma_runtime::{
@@ -3109,9 +3743,12 @@ mod windows_host {
     };
     use crate::hotkey::HotKeyRegistration;
     use crate::icons::load_embedded_app_icon;
-    use crate::preview::hydrate_cloud_placeholder;
-    use crate::protocol::ScriptOutputView;
-    use crate::scripts::execute_script;
+    use crate::preview::{hydrate_cloud_placeholder, render_preview_with_options};
+    use crate::protocol::{IndexStatusView, ScriptOutputView};
+    use crate::scripts::execute_script_with_selected_paths;
+    use crate::search::{
+        apply_frecency_bonus, hit_to_row_with_options, plan_lane2_query, score_for_hit,
+    };
     use crate::security::ensure_private_dir;
     use crate::selection::Win32SelectionAdapter;
     use crate::settings_window::SettingsWindow;
@@ -3123,8 +3760,11 @@ mod windows_host {
         check_for_updates, download_verified_installer, launch_verified_installer,
     };
     use crate::webview::{WebViewConfig, WebViewHost};
+    use lumen::Mode;
     use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
     use std::rc::Rc;
+    use std::sync::Condvar;
     use std::sync::atomic::AtomicIsize;
     use std::sync::mpsc::{self, Receiver, Sender};
     use windows::Win32::Foundation::{
@@ -3168,12 +3808,13 @@ mod windows_host {
         IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
         OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW,
         SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, TranslateMessage, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-        WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-        WM_ENDSESSION, WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-        WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFOCUS,
-        WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        SetWindowTextW, ShowWindow, TranslateMessage, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+        WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_IME_ENDCOMPOSITION,
+        WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY,
+        WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW,
+        WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+        WS_THICKFRAME,
     };
     use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -3188,11 +3829,13 @@ mod windows_host {
     const WM_APP_AI_EVENT: u32 = WM_APP + 6;
     const WM_APP_SCRIPT_EVENT: u32 = WM_APP + 7;
     const WM_APP_AUX_EVENT: u32 = WM_APP + 8;
+    const WM_APP_SEARCH_EVENT: u32 = WM_APP + 9;
 
     const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
     const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
     const FLOATING_CLASS_NAME: PCWSTR = w!("LumenWinFloatingPreview");
     const FLOATING_WINDOW_TITLE: PCWSTR = w!("Lumen Preview");
+    const FLOATING_WINDOW_TITLE_ZH: PCWSTR = w!("Lumen 预览");
     const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\LumenWinLauncher");
 
     unsafe extern "system" {
@@ -3202,6 +3845,33 @@ mod windows_host {
             lp_name: PCWSTR,
         ) -> *mut core::ffi::c_void;
         fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+
+    enum PreviewWorkerMsg {
+        Hydration(PreviewHydrationMsg),
+        Render(PreviewRenderResultMsg),
+    }
+
+    struct AsyncSearchJob {
+        generation: u64,
+        state: QueryState,
+        lane1_rows: Vec<ResultRow>,
+        settings: WinSettings,
+        captured_context: Option<CapturedContext>,
+        locale: String,
+        frecency: FrecencyStore,
+        now_ms: u64,
+    }
+
+    struct PreviewRenderJob {
+        generation: u64,
+        path: String,
+        query: Option<String>,
+        sheet_index: usize,
+        page: usize,
+        locale: String,
+        floating: bool,
+        allow_cloud_download: bool,
     }
 
     struct AiStreamMsg {
@@ -3221,6 +3891,8 @@ mod windows_host {
     }
 
     enum AuxHostEvent {
+        AppsDiscovered(AppCatalog),
+        ScriptsLoaded(ScriptCatalog),
         CurrencyUpdated {
             result: Result<CurrencyRateStore, String>,
             notify_user: bool,
@@ -3621,8 +4293,12 @@ mod windows_host {
         window_controller: RefCell<WindowController>,
         inbound_rx: Receiver<UiToHost>,
         inbound_tx: Sender<UiToHost>,
-        preview_rx: Receiver<PreviewHydrationMsg>,
-        preview_tx: Sender<PreviewHydrationMsg>,
+        preview_rx: Receiver<PreviewWorkerMsg>,
+        preview_tx: Sender<PreviewWorkerMsg>,
+        search_rx: Receiver<SearchWorkerEvent>,
+        search_tx: Sender<SearchWorkerEvent>,
+        pending_search: Arc<(Mutex<Option<AsyncSearchJob>>, Condvar)>,
+        pending_preview_render: Arc<(Mutex<Option<PreviewRenderJob>>, Condvar)>,
         ai_rx: Receiver<AiStreamMsg>,
         ai_tx: Sender<AiStreamMsg>,
         script_rx: Receiver<ScriptOutputView>,
@@ -3686,7 +4362,11 @@ mod windows_host {
                         *self.hotkey.borrow_mut() = Some(prev_reg);
                         self.last_active_hotkey.set(Some(prev));
                         let conflict = status.conflict.unwrap_or_else(|| {
-                            format!("Failed to register {}", config.format_shortcut())
+                            if self.core.borrow().is_zh() {
+                                format!("注册快捷键 {} 失败", config.format_shortcut())
+                            } else {
+                                format!("Failed to register {}", config.format_shortcut())
+                            }
                         });
                         let toast = if self.core.borrow().is_zh() {
                             format!("{conflict}，已恢复为 {}", prev.format_shortcut())
@@ -3780,7 +4460,12 @@ mod windows_host {
                         .send_to_ui(&HostToUi::SettingsSnapshot(Box::new(snap)));
                 }
                 Err(err) => {
-                    self.send_toast(format!("Failed to open Settings: {err}"), true);
+                    let msg = if is_zh {
+                        format!("打开设置窗口失败：{err}")
+                    } else {
+                        format!("Failed to open Settings: {err}")
+                    };
+                    self.send_toast(msg, true);
                 }
             }
         }
@@ -3976,6 +4661,7 @@ mod windows_host {
             {
                 let mut core = self.core.borrow_mut();
                 core.cancel_preview_hydration();
+                core.cancel_preview_render();
                 core.set_ime_composing(false);
             }
             self.hide_floating_preview(false);
@@ -4004,27 +4690,71 @@ mod windows_host {
                 return;
             }
             let sensitive = is_current_clipboard_sensitive();
-            let text = if !sensitive && self.core.borrow().settings().clipboard_enabled {
-                read_clipboard_text_if_safe()
+            let enabled = self.core.borrow().settings().clipboard_enabled;
+            let payload = if !sensitive && enabled {
+                capture_clipboard_payload_if_safe()
             } else {
                 None
             };
-            let source_app = if text.is_some() {
+            let source_app = if payload.is_some() {
                 foreground_app_name()
             } else {
                 None
             };
-            self.core
-                .borrow_mut()
-                .record_system_clipboard_change(seq, sensitive, text, source_app);
+            match payload {
+                Some(CapturedClipboardPayload::Text(text)) => {
+                    self.core.borrow_mut().record_system_clipboard_change(
+                        seq,
+                        sensitive,
+                        Some(text),
+                        source_app,
+                    );
+                }
+                Some(CapturedClipboardPayload::Image {
+                    png_bytes,
+                    thumbnail_data_uri,
+                }) => {
+                    self.core.borrow_mut().record_system_clipboard_image(
+                        seq,
+                        sensitive,
+                        png_bytes,
+                        thumbnail_data_uri,
+                        source_app,
+                    );
+                }
+                Some(CapturedClipboardPayload::Files(paths)) => {
+                    self.core
+                        .borrow_mut()
+                        .record_system_clipboard_files(seq, sensitive, paths, source_app);
+                }
+                None => {
+                    self.core
+                        .borrow_mut()
+                        .record_system_clipboard_change(seq, sensitive, None, None);
+                }
+            }
             self.push_settings_snapshot();
         }
 
         fn show_floating_preview(self: &Rc<Self>, payload: PreviewPayload) {
+            let is_zh = self.core.borrow().is_zh();
             let Some(floating_hwnd) = self.ensure_floating_window() else {
-                self.send_toast("Failed to open floating preview window", true);
+                let msg = if is_zh {
+                    "无法打开悬浮预览窗口"
+                } else {
+                    "Failed to open floating preview window"
+                };
+                self.send_toast(msg, true);
                 return;
             };
+            let title = if is_zh {
+                FLOATING_WINDOW_TITLE_ZH
+            } else {
+                FLOATING_WINDOW_TITLE
+            };
+            unsafe {
+                let _ = SetWindowTextW(floating_hwnd, title);
+            }
 
             let anchor = self.main_hwnd().unwrap_or(floating_hwnd);
             let dpi = unsafe { GetDpiForWindow(anchor) }.max(96);
@@ -4064,7 +4794,12 @@ mod windows_host {
                     }
                     Err(err) => {
                         self.core.borrow_mut().set_floating_preview_open(false);
-                        self.send_toast(format!("Floating preview failed: {err}"), true);
+                        let msg = if self.core.borrow().is_zh() {
+                            format!("悬浮预览加载失败：{err}")
+                        } else {
+                            format!("Floating preview failed: {err}")
+                        };
+                        self.send_toast(msg, true);
                         return;
                     }
                 }
@@ -4134,6 +4869,427 @@ mod windows_host {
             Some(hwnd)
         }
 
+        fn schedule_async_search(&self, job: AsyncSearchJob) {
+            let (lock, cvar) = &*self.pending_search;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poison) => poison.into_inner(),
+            };
+            *guard = Some(job);
+            cvar.notify_all();
+        }
+
+        fn schedule_preview_render(&self, job: PreviewRenderJob) {
+            let (lock, cvar) = &*self.pending_preview_render;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poison) => poison.into_inner(),
+            };
+            *guard = Some(job);
+            cvar.notify_all();
+        }
+
+        fn spawn_search_worker(&self) {
+            let pending = Arc::clone(&self.pending_search);
+            let engine = self.core.borrow().engine().clone();
+            let file_icons = self.core.borrow().file_icons_handle();
+            let search_gen = self.core.borrow().search_gen_handle();
+            let shutdown_flag = Arc::clone(&self.shutdown_flag);
+            let tx = self.search_tx.clone();
+            let hwnd_raw = self.hwnd.get();
+
+            let normalize_cmp_key =
+                |s: &str| -> String { s.trim().replace('/', "\\").to_ascii_lowercase() };
+            let is_row_dir = |row: &ResultRow| -> bool {
+                matches!(row.kind, ResultKind::QuickSwitchFolder)
+                    || matches!(
+                        row.category_badge.as_deref(),
+                        Some("Folder") | Some("文件夹")
+                    )
+            };
+
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-search".to_string())
+                .spawn(move || {
+                    loop {
+                        let mut job = {
+                            let (lock, cvar) = &*pending;
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(poison) => poison.into_inner(),
+                            };
+                            while guard.is_none() && !shutdown_flag.load(Ordering::Acquire) {
+                                guard = match cvar.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(poison) => poison.into_inner(),
+                                };
+                            }
+                            if shutdown_flag.load(Ordering::Acquire) {
+                                return;
+                            }
+                            match guard.take() {
+                                Some(job) => job,
+                                None => continue,
+                            }
+                        };
+
+                        let is_stale = |gen_id: u64| -> bool {
+                            shutdown_flag.load(Ordering::Acquire)
+                                || search_gen.load(Ordering::Acquire) != gen_id
+                        };
+
+                        // Wait 25ms debounce (abort immediately if a newer search_gen supersedes this one).
+                        {
+                            let (lock, cvar) = &*pending;
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(poison) => poison.into_inner(),
+                            };
+                            let deadline = Instant::now() + Duration::from_millis(25);
+                            while guard.is_none() && !is_stale(job.generation) {
+                                let now = Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                let (next_guard, _) = match cvar.wait_timeout(guard, deadline - now)
+                                {
+                                    Ok(res) => res,
+                                    Err(poison) => poison.into_inner(),
+                                };
+                                guard = next_guard;
+                            }
+                            if is_stale(job.generation) || guard.is_some() {
+                                continue;
+                            }
+                        }
+
+                        // Hydrate missing icons for visible Lane 1 rows off the UI thread.
+                        let mut patched_icons = Vec::new();
+                        for row in job.lane1_rows.iter().take(24) {
+                            if is_stale(job.generation) {
+                                break;
+                            }
+                            if row.icon_data_uri.is_some() {
+                                continue;
+                            }
+                            if !matches!(
+                                row.kind,
+                                ResultKind::File | ResultKind::QuickSwitchFolder | ResultKind::App
+                            ) {
+                                continue;
+                            }
+                            let Some(ref path) = row.path else {
+                                continue;
+                            };
+                            if row.kind == ResultKind::App
+                                && (path.starts_with("shell:") || !Path::new(path).exists())
+                            {
+                                continue;
+                            }
+                            let is_dir = is_row_dir(row);
+                            let is_placeholder = row.availability.as_deref() == Some("placeholder");
+                            if let Some(uri) =
+                                file_icons.icon_for_path(path, is_dir, is_placeholder)
+                            {
+                                patched_icons.push((row.id.clone(), uri));
+                            }
+                        }
+                        if is_stale(job.generation) {
+                            continue;
+                        }
+                        if !patched_icons.is_empty() {
+                            let _ = tx.send(SearchWorkerEvent::IconsPatched {
+                                generation: job.generation,
+                                icons: patched_icons,
+                            });
+                            post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
+                        }
+
+                        let Some(plan) = plan_lane2_query(
+                            &job.state,
+                            &job.settings,
+                            job.captured_context.as_ref(),
+                        ) else {
+                            continue;
+                        };
+                        let is_zh = job.locale.to_ascii_lowercase().starts_with("zh");
+
+                        if let Some(ref img_query) = plan.is_image_query {
+                            if let Ok(hits) = engine.search_images(img_query, 24) {
+                                if is_stale(job.generation) {
+                                    continue;
+                                }
+                                let mut ranked: Vec<(i32, usize, ResultRow)> = hits
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, hit)| {
+                                        let base = score_for_hit(&hit);
+                                        let row = hit_to_row_with_options(
+                                            hit,
+                                            &plan.highlight_terms,
+                                            &file_icons,
+                                            is_zh,
+                                            false,
+                                        );
+                                        let score = apply_frecency_bonus(
+                                            base,
+                                            &row,
+                                            Some(&job.frecency),
+                                            job.now_ms,
+                                        );
+                                        (score, idx, row)
+                                    })
+                                    .collect();
+                                ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                                let rows: Vec<ResultRow> =
+                                    ranked.into_iter().take(24).map(|x| x.2).collect();
+                                if !is_stale(job.generation) {
+                                    let _ = tx.send(SearchWorkerEvent::ResultsReady {
+                                        generation: job.generation,
+                                        rows,
+                                    });
+                                    post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
+                                }
+                            }
+                            continue;
+                        }
+
+                        let mut merged_rows = std::mem::take(&mut job.lane1_rows);
+                        let mut seen_paths: HashSet<String> = merged_rows
+                            .iter()
+                            .filter_map(|r| r.path.as_deref())
+                            .map(&normalize_cmp_key)
+                            .collect();
+                        let mut seen_ids: HashSet<String> =
+                            merged_rows.iter().map(|r| r.id.clone()).collect();
+                        let mut lexical_count = merged_rows
+                            .iter()
+                            .filter(|r| {
+                                matches!(r.kind, ResultKind::File | ResultKind::QuickSwitchFolder)
+                            })
+                            .count();
+
+                        if plan.allow_text
+                            && !plan.engine_query.is_empty()
+                            && let Ok(text_hits) =
+                                engine.search_lane_slow(&plan.engine_query, Mode::Text, 24)
+                        {
+                            if is_stale(job.generation) {
+                                continue;
+                            }
+                            lexical_count += text_hits.len();
+                            let mut updated_any = false;
+                            let mut appended: Vec<(i32, usize, ResultRow)> = Vec::new();
+                            for (idx, hit) in text_hits.into_iter().enumerate() {
+                                let cmp = normalize_cmp_key(&hit.path);
+                                if seen_paths.contains(&cmp) {
+                                    if let Some(snippet) = hit.snippet.as_ref()
+                                        && let Some(existing) = merged_rows.iter_mut().find(|r| {
+                                            r.path.as_deref().map(&normalize_cmp_key).as_deref()
+                                                == Some(cmp.as_str())
+                                        })
+                                        && existing.snippet.is_none()
+                                    {
+                                        existing.snippet = Some(snippet.clone());
+                                        updated_any = true;
+                                    }
+                                    continue;
+                                }
+                                seen_paths.insert(cmp);
+                                let base = score_for_hit(&hit);
+                                let row = hit_to_row_with_options(
+                                    hit,
+                                    &plan.highlight_terms,
+                                    &file_icons,
+                                    is_zh,
+                                    false,
+                                );
+                                if !seen_ids.insert(row.id.clone()) {
+                                    continue;
+                                }
+                                let score = apply_frecency_bonus(
+                                    base,
+                                    &row,
+                                    Some(&job.frecency),
+                                    job.now_ms,
+                                );
+                                appended.push((score, idx, row));
+                            }
+                            if !appended.is_empty() {
+                                appended.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                                for (_, _, row) in appended {
+                                    if merged_rows.len() >= 24 {
+                                        break;
+                                    }
+                                    merged_rows.push(row);
+                                    updated_any = true;
+                                }
+                            }
+                            if updated_any && !is_stale(job.generation) {
+                                let _ = tx.send(SearchWorkerEvent::ResultsReady {
+                                    generation: job.generation,
+                                    rows: merged_rows.clone(),
+                                });
+                                post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
+                            }
+                        }
+
+                        // 120ms total debounce (95ms remaining) before Gemma semantic search.
+                        if plan.allow_semantic
+                            && lexical_count < 5
+                            && engine.is_gemma_semantic_searchable()
+                        {
+                            let abort_semantic = {
+                                let (lock, cvar) = &*pending;
+                                let mut guard = match lock.lock() {
+                                    Ok(g) => g,
+                                    Err(poison) => poison.into_inner(),
+                                };
+                                let deadline = Instant::now() + Duration::from_millis(95);
+                                while guard.is_none() && !is_stale(job.generation) {
+                                    let now = Instant::now();
+                                    if now >= deadline {
+                                        break;
+                                    }
+                                    let (next_guard, _) =
+                                        match cvar.wait_timeout(guard, deadline - now) {
+                                            Ok(res) => res,
+                                            Err(poison) => poison.into_inner(),
+                                        };
+                                    guard = next_guard;
+                                }
+                                is_stale(job.generation) || guard.is_some()
+                            };
+                            if abort_semantic {
+                                continue;
+                            }
+                            if let Ok(sem_hits) = engine.search_semantic(&plan.engine_query, 24) {
+                                if is_stale(job.generation) {
+                                    continue;
+                                }
+                                let mut appended: Vec<(i32, usize, ResultRow)> = Vec::new();
+                                for (idx, hit) in sem_hits.into_iter().enumerate() {
+                                    let cmp = normalize_cmp_key(&hit.path);
+                                    if !seen_paths.insert(cmp) {
+                                        continue;
+                                    }
+                                    let row = hit_to_row_with_options(
+                                        hit,
+                                        &plan.highlight_terms,
+                                        &file_icons,
+                                        is_zh,
+                                        false,
+                                    );
+                                    if !seen_ids.insert(row.id.clone()) {
+                                        continue;
+                                    }
+                                    let score = apply_frecency_bonus(
+                                        68,
+                                        &row,
+                                        Some(&job.frecency),
+                                        job.now_ms,
+                                    );
+                                    appended.push((score, idx, row));
+                                }
+                                if !appended.is_empty() {
+                                    appended
+                                        .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                                    let mut added = false;
+                                    for (_, _, row) in appended {
+                                        if merged_rows.len() >= 24 {
+                                            break;
+                                        }
+                                        merged_rows.push(row);
+                                        added = true;
+                                    }
+                                    if added && !is_stale(job.generation) {
+                                        let _ = tx.send(SearchWorkerEvent::ResultsReady {
+                                            generation: job.generation,
+                                            rows: merged_rows,
+                                        });
+                                        post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+
+        fn spawn_preview_worker(&self) {
+            let pending = Arc::clone(&self.pending_preview_render);
+            let engine = self.core.borrow().engine().clone();
+            let registry = self.core.borrow().preview_registry();
+            let preview_gen = self.core.borrow().preview_render_gen_handle();
+            let shutdown_flag = Arc::clone(&self.shutdown_flag);
+            let tx = self.preview_tx.clone();
+            let hwnd_raw = self.hwnd.get();
+
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-preview".to_string())
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let (lock, cvar) = &*pending;
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(poison) => poison.into_inner(),
+                            };
+                            while guard.is_none() && !shutdown_flag.load(Ordering::Acquire) {
+                                guard = match cvar.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(poison) => poison.into_inner(),
+                                };
+                            }
+                            if shutdown_flag.load(Ordering::Acquire) {
+                                return;
+                            }
+                            match guard.take() {
+                                Some(job) => job,
+                                None => continue,
+                            }
+                        };
+
+                        if shutdown_flag.load(Ordering::Acquire)
+                            || preview_gen.load(Ordering::Acquire) != job.generation
+                        {
+                            continue;
+                        }
+
+                        let outcome = {
+                            let mut reg_guard = match registry.lock() {
+                                Ok(g) => g,
+                                Err(poison) => poison.into_inner(),
+                            };
+                            render_preview_with_options(
+                                Path::new(&job.path),
+                                job.query.as_deref(),
+                                &mut reg_guard,
+                                job.sheet_index,
+                                job.page,
+                                &job.locale,
+                                Some(&engine),
+                            )
+                        };
+
+                        if shutdown_flag.load(Ordering::Acquire)
+                            || preview_gen.load(Ordering::Acquire) != job.generation
+                        {
+                            continue;
+                        }
+
+                        let _ = tx.send(PreviewWorkerMsg::Render(PreviewRenderResultMsg {
+                            generation: job.generation,
+                            path: job.path,
+                            floating: job.floating,
+                            allow_cloud_download: job.allow_cloud_download,
+                            outcome,
+                        }));
+                        post_wakeup(hwnd_raw, WM_APP_PREVIEW_EVENT);
+                    }
+                });
+        }
+
         fn spawn_preview_hydration(
             &self,
             generation: u64,
@@ -4149,14 +5305,14 @@ mod windows_host {
                 .name("lumen-win-hydrate".to_string())
                 .spawn(move || {
                     let send_event = |event: HydrationEvent| {
-                        let _ = tx.send(PreviewHydrationMsg {
+                        let _ = tx.send(PreviewWorkerMsg::Hydration(PreviewHydrationMsg {
                             generation,
                             path: path.clone(),
                             name: name.clone(),
                             provider: provider.clone(),
                             floating,
                             event,
-                        });
+                        }));
                         post_wakeup(hwnd_raw, WM_APP_PREVIEW_EVENT);
                     };
 
@@ -4307,13 +5463,23 @@ mod windows_host {
                 });
         }
 
-        fn spawn_run_script(&self, entry: ScriptEntry, argument: Option<String>) {
+        fn spawn_run_script(
+            &self,
+            entry: ScriptEntry,
+            argument: Option<String>,
+            selected_paths: Vec<String>,
+        ) {
             let hwnd_raw = self.hwnd.get();
             let tx = self.script_tx.clone();
             let _ = std::thread::Builder::new()
                 .name("lumen-win-script".to_string())
                 .spawn(move || {
-                    let out = execute_script(&entry, argument.as_deref(), Duration::from_secs(30));
+                    let out = execute_script_with_selected_paths(
+                        &entry,
+                        argument.as_deref(),
+                        &selected_paths,
+                        Duration::from_secs(30),
+                    );
                     let _ = tx.send(out);
                     post_wakeup(hwnd_raw, WM_APP_SCRIPT_EVENT);
                 });
@@ -4322,13 +5488,14 @@ mod windows_host {
         fn spawn_gemma_download(&self, include_projector: bool, cancel: Arc<AtomicBool>) {
             let hwnd_raw = self.hwnd.get();
             let tx = self.aux_tx.clone();
+            let is_zh = self.core.borrow().is_zh();
             let _ = std::thread::Builder::new()
                 .name("lumen-win-gemma-dl".to_string())
                 .spawn(move || {
                     let home = default_gemma_home();
                     let status = inspect_gemma_home(&home);
                     let mut assets = vec![(
-                        "text model",
+                        if is_zh { "文本模型" } else { "text model" },
                         home.join(GEMMA_MODEL_FILENAME),
                         GEMMA_MODEL_SIZE,
                         GEMMA_MODEL_SHA256,
@@ -4337,7 +5504,11 @@ mod windows_host {
                     )];
                     if include_projector {
                         assets.push((
-                            "image projector",
+                            if is_zh {
+                                "图像投影模型"
+                            } else {
+                                "image projector"
+                            },
                             home.join(GEMMA_PROJECTOR_FILENAME),
                             GEMMA_PROJECTOR_SIZE,
                             GEMMA_PROJECTOR_SHA256,
@@ -4369,9 +5540,14 @@ mod windows_host {
                                 completed = completed.saturating_add(size);
                                 let pct = ((completed.saturating_mul(100)) / total_all.max(1)).min(100) as u8;
                                 last_pct = Some(pct);
+                                let msg = if is_zh {
+                                    format!("已校验{label} ({pct}%)")
+                                } else {
+                                    format!("Verified {label} ({pct}%)")
+                                };
                                 let _ = tx.send(AuxHostEvent::GemmaDownloadProgress {
                                     pct: Some(pct),
-                                    message: format!("Verified {label} ({pct}%)"),
+                                    message: msg,
                                 });
                                 post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
                                 continue;
@@ -4388,11 +5564,18 @@ mod windows_host {
                                     last_emit = Instant::now();
                                     let mb_done = overall / (1024 * 1024);
                                     let mb_total = total_all / (1024 * 1024);
+                                    let msg = if is_zh {
+                                        format!(
+                                            "正在下载{label}：{mb_done}/{mb_total} MB ({pct}%)"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Downloading {label}: {mb_done}/{mb_total} MB ({pct}%)"
+                                        )
+                                    };
                                     let _ = tx.send(AuxHostEvent::GemmaDownloadProgress {
                                         pct: Some(pct),
-                                        message: format!(
-                                            "Downloading {label}: {mb_done}/{mb_total} MB ({pct}%)"
-                                        ),
+                                        message: msg,
                                     });
                                     post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
                                 }
@@ -4445,11 +5628,18 @@ mod windows_host {
                                     last_emit = Instant::now();
                                     let mb_done = overall / (1024 * 1024);
                                     let mb_total = total_all / (1024 * 1024);
+                                    let msg = if is_zh {
+                                        format!(
+                                            "正在下载 llama.cpp 运行时：{mb_done}/{mb_total} MB ({pct}%)"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Downloading llama.cpp runtime: {mb_done}/{mb_total} MB ({pct}%)"
+                                        )
+                                    };
                                     let _ = tx.send(AuxHostEvent::GemmaDownloadProgress {
                                         pct: Some(pct),
-                                        message: format!(
-                                            "Downloading llama.cpp runtime: {mb_done}/{mb_total} MB ({pct}%)"
-                                        ),
+                                        message: msg,
                                     });
                                     post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
                                 }
@@ -4469,7 +5659,11 @@ mod windows_host {
                             }
                             let _ = tx.send(AuxHostEvent::GemmaDownloadProgress {
                                 pct: Some(99),
-                                message: "Installing llama.cpp runtime...".to_string(),
+                                message: if is_zh {
+                                    "正在安装 llama.cpp 运行时…".to_string()
+                                } else {
+                                    "Installing llama.cpp runtime...".to_string()
+                                },
                             });
                             post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
                             let install_res = install_verified_runtime_archive(
@@ -4567,18 +5761,25 @@ mod windows_host {
         }
 
         fn execute_window_command(&self, cmd_id: &str, target_hwnd: isize) {
+            let is_zh = self.core.borrow().is_zh();
             self.hide_panel();
             let Some(cmd) = parse_window_command_id(cmd_id) else {
-                self.send_toast(format!("Unsupported window command: {cmd_id}"), true);
+                let msg = if is_zh {
+                    format!("不支持的窗口指令：{cmd_id}")
+                } else {
+                    format!("Unsupported window command: {cmd_id}")
+                };
+                self.send_toast(msg, true);
                 return;
             };
             let target_opt = (target_hwnd != 0).then_some(target_hwnd);
             let launcher_opt = self.main_hwnd().map(|h| h.0 as isize);
-            match self
-                .window_controller
-                .borrow_mut()
-                .execute(&cmd, target_opt, launcher_opt)
-            {
+            match self.window_controller.borrow_mut().execute_localized(
+                &cmd,
+                target_opt,
+                launcher_opt,
+                is_zh,
+            ) {
                 Ok(report) => {
                     if let Some(msg) = report.message {
                         self.send_toast(msg, false);
@@ -4591,7 +5792,7 @@ mod windows_host {
         }
 
         fn execute_quick_switch_effect(&self, dialog: &DialogContext, path: &Path, is_dir: bool) {
-            self.hide_floating_preview();
+            self.hide_floating_preview(false);
             if !crate::quick_switch::Win32DialogAdapter::restore_dialog_focus_and_wait(
                 dialog,
                 || {
@@ -4628,6 +5829,7 @@ mod windows_host {
         }
 
         fn paste_text_into_target(&self, text: &str, target_hwnd: isize) {
+            let is_zh = self.core.borrow().is_zh();
             match write_clipboard_text_with_seq(text) {
                 Ok(seq) => {
                     self.core.borrow_mut().mark_clipboard_self_write(seq, true);
@@ -4641,7 +5843,7 @@ mod windows_host {
                             return;
                         }
                     }
-                    let msg = if self.core.borrow().is_zh() {
+                    let msg = if is_zh {
                         "已复制到剪贴板（目标窗口未就绪，请按 Ctrl+V 粘贴）"
                     } else {
                         "Copied to clipboard (press Ctrl+V to paste)"
@@ -4649,12 +5851,55 @@ mod windows_host {
                     self.send_toast(msg, false);
                 }
                 Err(err) => {
-                    self.send_toast(format!("Failed to write clipboard: {err}"), true);
+                    let msg = if is_zh {
+                        format!("写入剪贴板失败：{err}")
+                    } else {
+                        format!("Failed to write clipboard: {err}")
+                    };
+                    self.send_toast(msg, true);
+                }
+            }
+        }
+
+        fn paste_clipboard_item_into_target(
+            &self,
+            item: &ClipboardHistoryItem,
+            target_hwnd: isize,
+        ) {
+            let is_zh = self.core.borrow().is_zh();
+            match restore_clipboard_item_with_seq(item) {
+                Ok(seq) => {
+                    self.core.borrow_mut().mark_clipboard_self_write(seq, true);
+                    self.hide_panel();
+                    if target_hwnd != 0 {
+                        let target = HWND(target_hwnd as *mut core::ffi::c_void);
+                        if unsafe { IsWindow(Some(target)).as_bool() }
+                            && wait_for_foreground_hwnd(target)
+                        {
+                            send_ctrl_v();
+                            return;
+                        }
+                    }
+                    let msg = if is_zh {
+                        "已复制到剪贴板（目标窗口未就绪，请按 Ctrl+V 粘贴）"
+                    } else {
+                        "Copied to clipboard (press Ctrl+V to paste)"
+                    };
+                    self.send_toast(msg, false);
+                }
+                Err(err) => {
+                    let msg = if is_zh {
+                        format!("写入剪贴板失败：{err}")
+                    } else {
+                        format!("Failed to write clipboard: {err}")
+                    };
+                    self.send_toast(msg, true);
                 }
             }
         }
 
         fn copy_text_with_toast(&self, text: &str, toast_message: Option<String>) {
+            let is_zh = self.core.borrow().is_zh();
             match write_clipboard_text_with_seq(text) {
                 Ok(seq) => {
                     self.core.borrow_mut().mark_clipboard_self_write(seq, true);
@@ -4663,7 +5908,36 @@ mod windows_host {
                     }
                 }
                 Err(err) => {
-                    self.send_toast(format!("Failed to copy text: {err}"), true);
+                    let msg = if is_zh {
+                        format!("复制文本失败：{err}")
+                    } else {
+                        format!("Failed to copy text: {err}")
+                    };
+                    self.send_toast(msg, true);
+                }
+            }
+        }
+
+        fn copy_clipboard_item_with_toast(
+            &self,
+            item: &ClipboardHistoryItem,
+            toast_message: Option<String>,
+        ) {
+            let is_zh = self.core.borrow().is_zh();
+            match restore_clipboard_item_with_seq(item) {
+                Ok(seq) => {
+                    self.core.borrow_mut().mark_clipboard_self_write(seq, true);
+                    if let Some(msg) = toast_message {
+                        self.send_toast(msg, false);
+                    }
+                }
+                Err(err) => {
+                    let msg = if is_zh {
+                        format!("复制剪贴板条目失败：{err}")
+                    } else {
+                        format!("Failed to copy clipboard item: {err}")
+                    };
+                    self.send_toast(msg, true);
                 }
             }
         }
@@ -4699,7 +5973,22 @@ mod windows_host {
 
         fn drain_preview_events(self: &Rc<Self>) {
             while let Ok(msg) = self.preview_rx.try_recv() {
-                let effects = self.core.borrow_mut().handle_preview_hydration_event(msg);
+                let effects = match msg {
+                    PreviewWorkerMsg::Hydration(hyd) => {
+                        self.core.borrow_mut().handle_preview_hydration_event(hyd)
+                    }
+                    PreviewWorkerMsg::Render(render) => self
+                        .core
+                        .borrow_mut()
+                        .handle_preview_render_completed(render),
+                };
+                self.execute_effects(effects);
+            }
+        }
+
+        fn drain_search_events(self: &Rc<Self>) {
+            while let Ok(ev) = self.search_rx.try_recv() {
+                let effects = self.core.borrow_mut().handle_search_worker_event(ev);
                 self.execute_effects(effects);
             }
         }
@@ -4722,7 +6011,20 @@ mod windows_host {
 
         fn drain_aux_events(self: &Rc<Self>) {
             while let Ok(event) = self.aux_rx.try_recv() {
+                let is_zh = self.core.borrow().is_zh();
                 match event {
+                    AuxHostEvent::AppsDiscovered(apps) => {
+                        self.core.borrow_mut().refresh_apps(apps);
+                        let msg = self.core.borrow().state_update_message();
+                        self.send_to_ui(msg);
+                        self.resize_main_only();
+                    }
+                    AuxHostEvent::ScriptsLoaded(scripts) => {
+                        self.core.borrow_mut().update_scripts_catalog(scripts);
+                        let msg = self.core.borrow().state_update_message();
+                        self.send_to_ui(msg);
+                        self.resize_main_only();
+                    }
                     AuxHostEvent::CurrencyUpdated {
                         result,
                         notify_user,
@@ -4735,15 +6037,22 @@ mod windows_host {
                                 self.send_to_ui(msg);
                                 self.push_settings_snapshot();
                                 if notify_user {
-                                    self.send_toast("Updated exchange rates", false);
+                                    let msg = if is_zh {
+                                        "已更新汇率"
+                                    } else {
+                                        "Updated exchange rates"
+                                    };
+                                    self.send_toast(msg, false);
                                 }
                             }
                             Err(err) => {
                                 if notify_user {
-                                    self.send_toast(
-                                        format!("Exchange rate refresh failed: {err}"),
-                                        true,
-                                    );
+                                    let msg = if is_zh {
+                                        format!("刷新汇率失败：{err}")
+                                    } else {
+                                        format!("Exchange rate refresh failed: {err}")
+                                    };
+                                    self.send_toast(msg, true);
                                 }
                             }
                         }
@@ -4760,9 +6069,21 @@ mod windows_host {
                             .send_to_ui(&HostToUi::AiModelsResult { models, error });
                     }
                     AuxHostEvent::AiProviderTest { name, result } => match result {
-                        Ok(()) => self.send_toast(format!("AI provider '{name}' is ready"), false),
+                        Ok(()) => {
+                            let msg = if is_zh {
+                                format!("AI 服务商“{name}”连接正常")
+                            } else {
+                                format!("AI provider '{name}' is ready")
+                            };
+                            self.send_toast(msg, false);
+                        }
                         Err(err) => {
-                            self.send_toast(format!("AI test failed ({name}): {err}"), true)
+                            let msg = if is_zh {
+                                format!("AI 连接测试失败（{name}）：{err}")
+                            } else {
+                                format!("AI test failed ({name}): {err}")
+                            };
+                            self.send_toast(msg, true);
                         }
                     },
                     AuxHostEvent::GemmaDownloadProgress { pct, message } => {
@@ -4893,6 +6214,61 @@ mod windows_host {
                     }
                     HostEffect::UpdateLocale(is_zh) => {
                         self.settings_window.set_title(settings_window_title(is_zh));
+                        if let Some(fh) = self.floating_hwnd() {
+                            let title = if is_zh {
+                                FLOATING_WINDOW_TITLE_ZH
+                            } else {
+                                FLOATING_WINDOW_TITLE
+                            };
+                            unsafe {
+                                let _ = SetWindowTextW(fh, title);
+                            }
+                        }
+                        let idx_status = self.core.borrow().engine().cached_status();
+                        let tip = format_tray_tooltip(&idx_status, is_zh);
+                        self.tray.borrow().update_tooltip(&tip);
+                    }
+                    HostEffect::ScheduleAsyncSearch {
+                        generation,
+                        state,
+                        lane1_rows,
+                        settings,
+                        captured_context,
+                        locale,
+                        frecency,
+                        now_ms,
+                    } => {
+                        self.schedule_async_search(AsyncSearchJob {
+                            generation,
+                            state,
+                            lane1_rows,
+                            settings,
+                            captured_context,
+                            locale,
+                            frecency,
+                            now_ms,
+                        });
+                    }
+                    HostEffect::StartPreviewRender {
+                        generation,
+                        path,
+                        query,
+                        sheet_index,
+                        page,
+                        locale,
+                        floating,
+                        allow_cloud_download,
+                    } => {
+                        self.schedule_preview_render(PreviewRenderJob {
+                            generation,
+                            path,
+                            query,
+                            sheet_index,
+                            page,
+                            locale,
+                            floating,
+                            allow_cloud_download,
+                        });
                     }
                     HostEffect::StartPreviewHydration {
                         generation,
@@ -4946,17 +6322,30 @@ mod windows_host {
                     }
                     HostEffect::RefreshCurrencyRates => self.spawn_currency_refresh(true),
                     HostEffect::RefreshBookmarks => self.spawn_bookmarks_refresh(),
-                    HostEffect::RunScript { entry, argument } => {
-                        self.spawn_run_script(entry, argument);
+                    HostEffect::RunScript {
+                        entry,
+                        argument,
+                        selected_paths,
+                    } => {
+                        self.spawn_run_script(entry, argument, selected_paths);
                     }
                     HostEffect::PasteText { text, target_hwnd } => {
                         self.paste_text_into_target(&text, target_hwnd);
+                    }
+                    HostEffect::PasteClipboardItem { item, target_hwnd } => {
+                        self.paste_clipboard_item_into_target(&item, target_hwnd);
                     }
                     HostEffect::CopyText {
                         text,
                         toast_message,
                     } => {
                         self.copy_text_with_toast(&text, toast_message);
+                    }
+                    HostEffect::CopyClipboardItem {
+                        item,
+                        toast_message,
+                    } => {
+                        self.copy_clipboard_item_with_toast(&item, toast_message);
                     }
                     HostEffect::ReplaceForegroundSelection { target_hwnd, text } => {
                         self.replace_foreground_selection(target_hwnd, &text);
@@ -5019,7 +6408,13 @@ mod windows_host {
                     HostEffect::OpenDataDir(dir) => {
                         let _ = ensure_private_dir(&dir);
                         if let Err(err) = execute_action("open", &dir.to_string_lossy()) {
-                            self.send_toast(format!("Failed to open data folder: {err}"), true);
+                            let is_zh = self.core.borrow().is_zh();
+                            let msg = if is_zh {
+                                format!("无法打开数据目录：{err}")
+                            } else {
+                                format!("Failed to open data folder: {err}")
+                            };
+                            self.send_toast(msg, true);
                         }
                     }
                     HostEffect::OpenUrl(url) => {
@@ -5042,7 +6437,13 @@ mod windows_host {
                     HostEffect::OpenGemmaDir(dir) => {
                         let _ = ensure_private_dir(&dir);
                         if let Err(err) = execute_action("open", &dir.to_string_lossy()) {
-                            self.send_toast(format!("Failed to open Gemma folder: {err}"), true);
+                            let is_zh = self.core.borrow().is_zh();
+                            let msg = if is_zh {
+                                format!("无法打开 Gemma 模型目录：{err}")
+                            } else {
+                                format!("Failed to open Gemma folder: {err}")
+                            };
+                            self.send_toast(msg, true);
                         }
                     }
                     HostEffect::CheckForUpdates => {
@@ -5064,10 +6465,13 @@ mod windows_host {
                             unsafe { PostQuitMessage(0) };
                         }
                         Err(err) => {
-                            self.send_toast(
-                                format!("Failed to launch verified update: {err}"),
-                                true,
-                            );
+                            let is_zh = self.core.borrow().is_zh();
+                            let msg = if is_zh {
+                                format!("启动更新安装程序失败：{err}")
+                            } else {
+                                format!("Failed to launch verified update: {err}")
+                            };
+                            self.send_toast(msg, true);
                         }
                     },
                     HostEffect::ExecuteQuickSwitch {
@@ -5086,6 +6490,8 @@ mod windows_host {
                 return;
             }
             self.shutdown_flag.store(true, Ordering::Release);
+            self.pending_search.1.notify_all();
+            self.pending_preview_render.1.notify_all();
             let hook_raw = self.win_event_hook.replace(0);
             if hook_raw != 0 {
                 unsafe {
@@ -5095,6 +6501,8 @@ mod windows_host {
             {
                 let mut core = self.core.borrow_mut();
                 core.cancel_preview_hydration();
+                core.cancel_preview_render();
+                core.next_search_gen();
                 core.cancel_ai_prompt();
                 core.gemma_cancel.store(true, Ordering::Release);
                 core.update_cancel.store(true, Ordering::Release);
@@ -5120,6 +6528,20 @@ mod windows_host {
                     let _ = DestroyWindow(mh);
                 }
             }
+        }
+    }
+
+    fn format_tray_tooltip(status: &IndexStatusView, is_zh: bool) -> String {
+        if status.indexing {
+            if is_zh {
+                "Lumen (正在索引…)".to_string()
+            } else {
+                "Lumen (Indexing...)".to_string()
+            }
+        } else if is_zh {
+            format!("Lumen (已索引 {} 项)", status.total_items)
+        } else {
+            format!("Lumen ({} items)", status.total_items)
         }
     }
 
@@ -5184,12 +6606,13 @@ mod windows_host {
         let settings_path = WinSettings::default_path();
         let settings = WinSettings::load(&settings_path).unwrap_or_default();
         let engine = EngineHandle::open_default()?;
-        let apps = AppCatalog::discover();
         let locale = settings.locale.clone().unwrap_or_else(detect_user_locale);
+        let startup_bookmarks_enabled = settings.bookmarks_enabled;
+        let startup_scripts_enabled = settings.scripts_enabled;
+        let startup_scripts_folder = settings.scripts_folder.clone();
 
-        let core = HostCore::new(
+        let core = HostCore::new_deferred_discovery(
             engine.clone(),
-            apps,
             settings,
             settings_path,
             Box::new(crate::quick_switch::Win32DialogAdapter),
@@ -5200,6 +6623,7 @@ mod windows_host {
 
         let (inbound_tx, inbound_rx) = mpsc::channel();
         let (preview_tx, preview_rx) = mpsc::channel();
+        let (search_tx, search_rx) = mpsc::channel();
         let (ai_tx, ai_rx) = mpsc::channel();
         let (script_tx, script_rx) = mpsc::channel();
         let (aux_tx, aux_rx) = mpsc::channel();
@@ -5220,6 +6644,10 @@ mod windows_host {
             inbound_tx: inbound_tx.clone(),
             preview_rx,
             preview_tx,
+            search_rx,
+            search_tx,
+            pending_search: Arc::new((Mutex::new(None), Condvar::new())),
+            pending_preview_render: Arc::new((Mutex::new(None), Condvar::new())),
             ai_rx,
             ai_tx,
             script_rx,
@@ -5278,6 +6706,12 @@ mod windows_host {
 
         // Install system tray icon and global hotkey.
         runtime.tray.borrow_mut().install(hwnd, WM_APP_TRAY)?;
+        {
+            let is_zh = runtime.core.borrow().is_zh();
+            let idx_status = runtime.core.borrow().engine().cached_status();
+            let tip = format_tray_tooltip(&idx_status, is_zh);
+            runtime.tray.borrow().update_tooltip(&tip);
+        }
         let hotkey_cfg = runtime.core.borrow().hotkey_config();
         runtime.register_hotkey(hotkey_cfg);
 
@@ -5304,11 +6738,52 @@ mod windows_host {
         };
         *runtime.main_webview.borrow_mut() = Some(webview_host);
 
+        // Start persistent Lane 2 search worker and async preview worker.
+        runtime.spawn_search_worker();
+        runtime.spawn_preview_worker();
+
         // Start in-process background scanner + watcher notifying UI thread via PostMessageW.
         let hwnd_raw = hwnd.0 as isize;
         engine.ensure_background_watch(move |_event: EngineEvent| {
             post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
         });
+
+        // Discover apps, bookmarks, and scripts off the UI thread so cold startup shows immediately.
+        {
+            let tx = runtime.aux_tx.clone();
+            let stop = Arc::clone(&runtime.shutdown_flag);
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-startup".to_string())
+                .spawn(move || {
+                    let _com = ComStaGuard::enter().ok();
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let apps = AppCatalog::discover();
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let _ = tx.send(AuxHostEvent::AppsDiscovered(apps));
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+
+                    if startup_bookmarks_enabled && !stop.load(Ordering::Acquire) {
+                        let mut lib = BookmarkLibrary::new(true);
+                        lib.refresh_if_needed();
+                        if !stop.load(Ordering::Acquire) {
+                            let _ = tx.send(AuxHostEvent::BookmarksUpdated(lib));
+                            post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                        }
+                    }
+
+                    if startup_scripts_enabled && !stop.load(Ordering::Acquire) {
+                        let scripts = ScriptCatalog::scan(startup_scripts_folder.as_deref());
+                        if !stop.load(Ordering::Acquire) {
+                            let _ = tx.send(AuxHostEvent::ScriptsLoaded(scripts));
+                            post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                        }
+                    }
+                });
+        }
 
         // Show panel initially unless launched with `--background` / `--hidden`.
         if !start_hidden {
@@ -5473,6 +6948,10 @@ mod windows_host {
                 runtime.drain_aux_events();
                 LRESULT(0)
             }
+            WM_APP_SEARCH_EVENT => {
+                runtime.drain_search_events();
+                LRESULT(0)
+            }
             WM_APP_ENGINE_EVENT => {
                 let idx_status = runtime.core.borrow().engine().refresh_cached_status();
                 runtime.core.borrow_mut().refresh_results();
@@ -5482,11 +6961,8 @@ mod windows_host {
                 let msg = runtime.core.borrow().state_update_message();
                 runtime.send_to_ui(msg);
                 runtime.push_settings_snapshot();
-                let tip = if idx_status.indexing {
-                    "Lumen (Indexing...)".to_string()
-                } else {
-                    format!("Lumen ({} items)", idx_status.total_items)
-                };
+                let is_zh = runtime.core.borrow().is_zh();
+                let tip = format_tray_tooltip(&idx_status, is_zh);
                 runtime.tray.borrow().update_tooltip(&tip);
                 LRESULT(0)
             }
@@ -6401,14 +7877,48 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
         floating: false,
         event: HydrationEvent::Completed,
     });
-    let completed_ready = completed_effs.iter().any(|e| {
-        matches!(
-            e,
-            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
-                state: PreviewUiState::Ready { .. }
-            })
-        )
-    });
+    let mut completed_ready = false;
+    for eff in completed_effs {
+        if let HostEffect::StartPreviewRender {
+            generation,
+            path,
+            query,
+            sheet_index,
+            page,
+            locale,
+            floating,
+            allow_cloud_download,
+        } = eff
+        {
+            let outcome = {
+                let mut reg = smoke_core.preview_registry().lock().unwrap();
+                crate::preview::render_preview_with_options(
+                    Path::new(&path),
+                    query.as_deref(),
+                    &mut reg,
+                    sheet_index,
+                    page,
+                    &locale,
+                    Some(smoke_core.engine()),
+                )
+            };
+            let rendered = smoke_core.handle_preview_render_completed(PreviewRenderResultMsg {
+                generation,
+                path,
+                floating,
+                allow_cloud_download,
+                outcome,
+            });
+            completed_ready = rendered.iter().any(|e| {
+                matches!(
+                    e,
+                    HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                        state: PreviewUiState::Ready { .. }
+                    })
+                )
+            });
+        }
+    }
     let hydration_cancel_state_machine_ok = saw_cancelled
         && started_dl
         && progressed
@@ -8292,5 +9802,244 @@ mod tests {
             format_launch_at_login_command(Path::new(r"C:\Program Files\Lumen\lumen-win.exe")),
             r#""C:\Program Files\Lumen\lumen-win.exe" --background"#
         );
+    }
+
+    #[test]
+    fn wave_b_async_two_lane_search_icons_patched_and_stale_gen_drops() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+
+        let sample_file = temp.0.join("quarterly-report.txt");
+        fs::write(&sample_file, b"quarterly revenue summary").unwrap();
+        core.engine().index_directory(&temp.0, true).unwrap();
+        let _ = core.engine().reload();
+
+        let eff = core.handle_ui_message(UiToHost::QueryChanged {
+            query: "quarterly".to_string(),
+            scope_stack: Vec::new(),
+            mode: None,
+        });
+        let sched_gen = eff
+            .iter()
+            .find_map(|e| match e {
+                HostEffect::ScheduleAsyncSearch { generation, .. } => Some(*generation),
+                _ => None,
+            })
+            .expect("QueryChanged should schedule async Lane 2 / icon search");
+        assert_eq!(sched_gen, core.search_gen_handle().load(Ordering::Acquire));
+
+        let target_row_id = core
+            .results
+            .iter()
+            .find(|r| r.title.contains("quarterly-report.txt"))
+            .map(|r| r.id.clone())
+            .expect("Lane 1 NameFast should return matching file immediately");
+
+        // Stale icon patch and stale ResultsReady from an older generation MUST be ignored.
+        let stale_patch = core.handle_search_worker_event(SearchWorkerEvent::IconsPatched {
+            generation: sched_gen.saturating_sub(1),
+            icons: vec![(
+                target_row_id.clone(),
+                "data:image/png;base64,AAAA".to_string(),
+            )],
+        });
+        assert!(stale_patch.is_empty());
+
+        let stale_results = core.handle_search_worker_event(SearchWorkerEvent::ResultsReady {
+            generation: sched_gen.saturating_sub(1),
+            rows: Vec::new(),
+        });
+        assert!(stale_results.is_empty());
+        assert!(!core.results.is_empty());
+
+        // Matching generation IconsPatched updates row icon_data_uri in-place and emits HostToUi::IconsPatched.
+        let patched = core.handle_search_worker_event(SearchWorkerEvent::IconsPatched {
+            generation: sched_gen,
+            icons: vec![(
+                target_row_id.clone(),
+                "data:image/png;base64,BBBB".to_string(),
+            )],
+        });
+        assert!(patched.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::IconsPatched { icons })
+                if icons.len() == 1 && icons[0].0 == target_row_id
+        )));
+        assert_eq!(
+            core.results
+                .iter()
+                .find(|r| r.id == target_row_id)
+                .and_then(|r| r.icon_data_uri.as_deref()),
+            Some("data:image/png;base64,BBBB")
+        );
+    }
+
+    #[test]
+    fn wave_b_async_preview_dispatch_pdf_page_and_floating_placeholder_guard() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+
+        let pdf_like = temp.0.join("handbook.pdf");
+        fs::write(&pdf_like, b"%PDF-1.4\n").unwrap();
+        core.results = vec![ResultRow {
+            id: "pdf1".to_string(),
+            title: "handbook.pdf".to_string(),
+            subtitle: temp.0.display().to_string(),
+            path: Some(pdf_like.display().to_string()),
+            kind: ResultKind::File,
+            availability: Some("placeholder".to_string()),
+            category_badge: Some("PDF".to_string()),
+            icon_data_uri: None,
+            symbol: None,
+            snippet: None,
+            has_preview: true,
+            highlight_ranges: Vec::new(),
+        }];
+        core.selected_index = 0;
+
+        // OpenFloatingPreview MUST set allow_cloud_download = false initially.
+        let float_effs = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+        let (float_gen, float_path, allow_dl) = float_effs
+            .iter()
+            .find_map(|e| match e {
+                HostEffect::StartPreviewRender {
+                    generation,
+                    path,
+                    floating: true,
+                    allow_cloud_download,
+                    ..
+                } => Some((*generation, path.clone(), *allow_cloud_download)),
+                _ => None,
+            })
+            .expect("OpenFloatingPreview must emit async StartPreviewRender");
+        assert!(
+            !allow_dl,
+            "Space/OpenFloatingPreview must NEVER auto-download cloud files"
+        );
+        assert!(float_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: PreviewUiState::Loading { .. }
+            })
+        )));
+
+        // When worker returns Placeholder with allow_cloud_download=false, HostCore MUST show confirmation, not hydrate.
+        let placeholder_effs = core.handle_preview_render_completed(PreviewRenderResultMsg {
+            generation: float_gen,
+            path: float_path.clone(),
+            floating: true,
+            allow_cloud_download: false,
+            outcome: PreviewOutcome::Placeholder {
+                name: "handbook.pdf".to_string(),
+                path: float_path,
+                provider: "OneDrive".to_string(),
+            },
+        });
+        assert!(
+            !placeholder_effs
+                .iter()
+                .any(|e| matches!(e, HostEffect::StartPreviewHydration { .. }))
+        );
+        assert!(placeholder_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: PreviewUiState::Placeholder { .. }
+            })
+        )));
+
+        // PreviewPdfPage dispatches StartPreviewRender with the requested page and drops stale completions.
+        let page_effs = core.handle_ui_message(UiToHost::PreviewPdfPage { page: 4 });
+        let page_gen = page_effs
+            .iter()
+            .find_map(|e| match e {
+                HostEffect::StartPreviewRender {
+                    generation,
+                    page: 4,
+                    ..
+                } => Some(*generation),
+                _ => None,
+            })
+            .expect("PreviewPdfPage must dispatch StartPreviewRender with page=4");
+        assert!(
+            core.handle_preview_render_completed(PreviewRenderResultMsg {
+                generation: page_gen.saturating_sub(1),
+                path: pdf_like.display().to_string(),
+                floating: false,
+                allow_cloud_download: false,
+                outcome: PreviewOutcome::Unavailable {
+                    path: pdf_like.display().to_string(),
+                    reason: "stale".to_string(),
+                },
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn wave_b_deferred_startup_frecency_selection_passthrough_and_zh_l10n() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let db_path = temp.0.join("lumen.db");
+        let settings_path = temp.0.join("settings.json");
+        let mut settings = WinSettings::default();
+        settings.locale = Some("zh-CN".to_string());
+        settings.scripts_enabled = true;
+        let engine = EngineHandle::open(&db_path).unwrap();
+
+        let mut core = HostCore::new_deferred_discovery(
+            engine,
+            settings,
+            settings_path,
+            Box::new(NoopDialogAdapter),
+            false,
+            "zh-CN".to_string(),
+        );
+        assert!(core.apps_handle().entries().is_empty());
+
+        // Async startup discovery refreshes apps & scripts cleanly.
+        let catalog = AppCatalog::new(vec![crate::apps::AppEntry {
+            id: "wechat".to_string(),
+            name: "微信".to_string(),
+            launch_path: PathBuf::from(r"C:\Apps\WeChat.exe"),
+            ..Default::default()
+        }]);
+        core.refresh_apps(catalog);
+        assert_eq!(core.apps_handle().entries().len(), 1);
+
+        let script_dir = temp.0.join("scripts");
+        fs::create_dir_all(&script_dir).unwrap();
+        let script_file = script_dir.join("selected.bat");
+        fs::write(&script_file, "@echo off\r\necho %LUMEN_SELECTED_PATHS%\r\n").unwrap();
+        core.update_scripts_catalog(ScriptCatalog::scan(Some(&script_dir)));
+
+        // Captured SelectedFiles forwards into HostEffect::RunScript.selected_paths.
+        let file_a = temp.0.join("a.txt").display().to_string();
+        let file_b = temp.0.join("b.txt").display().to_string();
+        let _ = core.prepare_for_show_with_context(
+            0,
+            Some(CapturedContext::SelectedFiles {
+                paths: vec![file_a.clone(), file_b.clone()],
+                app_name: Some("Explorer".to_string()),
+            }),
+        );
+        let script_id = core.scripts.views()[0].id.clone();
+        let script_effs = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: script_id.clone(),
+            path: script_id,
+        });
+        assert!(script_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::RunScript { selected_paths, .. }
+                if selected_paths == &vec![file_a.clone(), file_b.clone()]
+        )));
+
+        // zh-CN localized toasts (e.g. missing snippet delete or AI provider remove).
+        let del_snip = core.handle_ui_message(UiToHost::DeleteSnippet {
+            id: "missing-id".to_string(),
+        });
+        assert!(del_snip.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { message, is_error: true })
+                if message == "未找到该短语"
+        )));
     }
 }

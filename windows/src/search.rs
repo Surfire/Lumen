@@ -7,6 +7,7 @@ use crate::clipboard::ClipboardHistoryStore;
 use crate::currency::CurrencyRateSnapshot;
 use crate::dictionary::{self, DictionaryEntry};
 use crate::engine::EngineHandle;
+use crate::frecency::FrecencyStore;
 use crate::icons::FileIconCache;
 use crate::protocol::{
     ClipboardItemView, ResultKind, ResultRow, ScopeBreadcrumb, ScriptEntryView, SnippetItemView,
@@ -45,6 +46,16 @@ pub struct SearchServices<'a> {
     pub resolved_locale: Option<&'a str>,
 }
 
+/// Evaluation options controlling fast-lane execution, icon caching, and frecency ranking.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchEvalOptions<'a> {
+    pub cached_icons_only: bool,
+    pub fast_lane_only: bool,
+    pub include_semantic: bool,
+    pub frecency: Option<&'a FrecencyStore>,
+    pub now_ms: u64,
+}
+
 struct SearchServicesOpt<'a> {
     engine: &'a EngineHandle,
     apps: &'a AppCatalog,
@@ -81,7 +92,7 @@ pub fn evaluate_search(
         captured_context: None,
         resolved_locale: settings.locale.as_deref(),
     };
-    evaluate_search_core(state, &services)
+    evaluate_search_core(state, &services, SearchEvalOptions::default())
 }
 
 /// Evaluates `state` against all Phase 3 launcher services (`file_icons`, FX, snippets,
@@ -89,6 +100,15 @@ pub fn evaluate_search(
 pub fn evaluate_search_with_services(
     state: &QueryState,
     services: &SearchServices<'_>,
+) -> Vec<ResultRow> {
+    evaluate_search_with_options(state, services, SearchEvalOptions::default())
+}
+
+/// Evaluates `state` against all launcher services with explicit [`SearchEvalOptions`].
+pub fn evaluate_search_with_options(
+    state: &QueryState,
+    services: &SearchServices<'_>,
+    options: SearchEvalOptions<'_>,
 ) -> Vec<ResultRow> {
     let opt = SearchServicesOpt {
         engine: services.engine,
@@ -103,10 +123,159 @@ pub fn evaluate_search_with_services(
         captured_context: services.captured_context,
         resolved_locale: services.resolved_locale,
     };
-    evaluate_search_core(state, &opt)
+    evaluate_search_core(state, &opt, options)
 }
 
-fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) -> Vec<ResultRow> {
+/// Returns the stable frecency tracking key for an activatable `ResultRow`, if applicable.
+pub fn frecency_key_for_row(row: &ResultRow) -> Option<&str> {
+    match row.kind {
+        ResultKind::App => Some(row.id.as_str()),
+        ResultKind::File | ResultKind::QuickSwitchFolder | ResultKind::Bookmark => {
+            row.path.as_deref()
+        }
+        ResultKind::Snippet
+        | ResultKind::Script
+        | ResultKind::SystemAction
+        | ResultKind::Settings
+        | ResultKind::WindowAction => Some(row.id.as_str()),
+        ResultKind::Calculation
+        | ResultKind::ClipboardItem
+        | ResultKind::Dictionary
+        | ResultKind::Translation
+        | ResultKind::QuickAnswer
+        | ResultKind::WebQuicklink => None,
+    }
+}
+
+pub(crate) fn apply_frecency_bonus(
+    base_score: i32,
+    row: &ResultRow,
+    frecency: Option<&FrecencyStore>,
+    now_ms: u64,
+) -> i32 {
+    let Some(store) = frecency else {
+        return base_score;
+    };
+    let Some(key) = frecency_key_for_row(row) else {
+        return base_score;
+    };
+    let bonus = store.bonus_for(key, now_ms);
+    if bonus <= 0 {
+        return base_score;
+    }
+    if base_score >= 100 {
+        base_score + bonus
+    } else {
+        (base_score + bonus).min(109)
+    }
+}
+
+pub(crate) fn score_for_hit(hit: &Hit) -> i32 {
+    if hit.matched_by == "path" {
+        62
+    } else if hit.matched_by == "semantic" {
+        68
+    } else {
+        79
+    }
+}
+
+/// Describes the parsed file/semantic portion of a query for background Lane 2 execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Lane2FilePlan {
+    pub engine_query: String,
+    pub highlight_terms: Vec<String>,
+    pub allow_text: bool,
+    pub allow_semantic: bool,
+    pub is_image_query: Option<String>,
+    pub scoped_mode: bool,
+}
+
+pub(crate) fn plan_lane2_query(
+    state: &QueryState,
+    settings: &WinSettings,
+    captured_context: Option<&CapturedContext>,
+) -> Option<Lane2FilePlan> {
+    let raw_trimmed = state.query.trim();
+    let active_scope = state.scope_stack.last().map(|c| c.path.as_str());
+    if raw_trimmed.is_empty() && active_scope.is_none() {
+        return None;
+    }
+
+    if active_scope.is_none() && !raw_trimmed.starts_with('@') {
+        if let Some(sub) = split_command_prefix(raw_trimmed, &["img", "图"]) {
+            if !sub.is_empty() && lumen::query_allows_semantic(sub) {
+                return Some(Lane2FilePlan {
+                    engine_query: String::new(),
+                    highlight_terms: sub.split_whitespace().map(str::to_string).collect(),
+                    allow_text: false,
+                    allow_semantic: false,
+                    is_image_query: Some(sub.to_string()),
+                    scoped_mode: false,
+                });
+            }
+            return None;
+        }
+        if is_explicit_unscoped_command(raw_trimmed, settings, captured_context) {
+            return None;
+        }
+    }
+
+    let (effective_raw, effective_scope) = if let Some(scope) = active_scope {
+        (raw_trimmed.to_string(), Some(scope.to_string()))
+    } else if let Some((folder_path, remainder)) = resolve_folder_alias(raw_trimmed, settings) {
+        (remainder, Some(folder_path))
+    } else {
+        (raw_trimmed.to_string(), None)
+    };
+
+    let scoped_mode = effective_scope.is_some();
+    let file_query = ParsedFileQuery::parse(&effective_raw, effective_scope.as_deref());
+    let engine_query = file_query.engine_query();
+    if engine_query.is_empty() {
+        return None;
+    }
+    let mode = parse_mode(state.mode.as_deref());
+    let allow_text = matches!(mode, Mode::Text | Mode::All);
+    let allow_semantic = settings.gemma_semantic_enabled
+        && !scoped_mode
+        && !file_query.is_filtered()
+        && matches!(mode, Mode::All)
+        && is_descriptive_semantic_query(&engine_query)
+        && lumen::query_allows_semantic(&engine_query);
+
+    Some(Lane2FilePlan {
+        engine_query,
+        highlight_terms: file_query.highlight_terms(),
+        allow_text,
+        allow_semantic,
+        is_image_query: None,
+        scoped_mode,
+    })
+}
+
+fn is_explicit_unscoped_command(
+    raw_trimmed: &str,
+    settings: &WinSettings,
+    captured_context: Option<&CapturedContext>,
+) -> bool {
+    let _ = settings;
+    match_web_quicklink(raw_trimmed, captured_context, false).is_some()
+        || split_command_prefix(raw_trimmed, &["cb", "clip", "剪贴板"]).is_some()
+        || split_command_prefix(raw_trimmed, &["sn", "短语"]).is_some()
+        || split_command_prefix(raw_trimmed, &["win", "分屏", "窗口"]).is_some()
+        || is_tr_command(raw_trimmed)
+        || is_qa_command(raw_trimmed)
+        || dictionary::parse_dictionary_query(raw_trimmed).is_some()
+        || split_command_prefix(raw_trimmed, &["bm", "书签"]).is_some()
+        || split_command_prefix(raw_trimmed, &["img", "图"]).is_some()
+}
+
+fn evaluate_search_core(
+    state: &QueryState,
+    services: &SearchServicesOpt<'_>,
+    options: SearchEvalOptions<'_>,
+) -> Vec<ResultRow> {
     let raw_trimmed = state.query.trim();
     let is_zh = services
         .resolved_locale
@@ -121,7 +290,8 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
 
     // 1. Explicit unscoped command prefixes (unless starting with `@` folder alias syntax).
     if active_scope.is_none() && !raw_trimmed.starts_with('@') {
-        if let Some(quicklink) = match_web_quicklink(raw_trimmed, is_zh) {
+        if let Some(quicklink) = match_web_quicklink(raw_trimmed, services.captured_context, is_zh)
+        {
             return vec![quicklink];
         }
         if let Some(rows) = match_clipboard_command(
@@ -132,7 +302,7 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
         ) {
             return rows;
         }
-        if let Some(rows) = match_snippet_command(raw_trimmed, services.snippets) {
+        if let Some(rows) = match_snippet_command(raw_trimmed, services.snippets, is_zh) {
             return rows;
         }
         if let Some(rows) = match_window_command(raw_trimmed, is_zh) {
@@ -154,19 +324,25 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
         ) {
             return vec![row];
         }
-        if let Some(rows) = match_dictionary_command(raw_trimmed) {
+        if let Some(rows) = match_dictionary_command(raw_trimmed, is_zh) {
             return rows;
         }
         if let Some(rows) = match_bookmark_command(
             raw_trimmed,
             services.bookmarks,
             services.settings.bookmarks_enabled,
+            is_zh,
         ) {
             return rows;
         }
-        if let Some(rows) =
-            match_image_command(raw_trimmed, services.engine, services.file_icons, is_zh)
-        {
+        if let Some(rows) = match_image_command(
+            raw_trimmed,
+            services.engine,
+            services.file_icons,
+            is_zh,
+            options.fast_lane_only,
+            options.cached_icons_only,
+        ) {
             return rows;
         }
     }
@@ -179,7 +355,12 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
         resolve_folder_alias(raw_trimmed, services.settings)
     {
         if remainder.is_empty() {
-            alias_folder_row = Some(build_alias_folder_row(&folder_path, services.file_icons));
+            alias_folder_row = Some(build_alias_folder_row(
+                &folder_path,
+                services.file_icons,
+                is_zh,
+                options.cached_icons_only,
+            ));
         }
         (remainder, Some(folder_path))
     } else {
@@ -199,7 +380,7 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
             path: Some(res.copy_value),
             kind: ResultKind::Calculation,
             availability: None,
-            category_badge: Some("Calc".to_string()),
+            category_badge: Some(if is_zh { "计算" } else { "Calc" }.to_string()),
             icon_data_uri: None,
             symbol: Some("calculator".to_string()),
             snippet: None,
@@ -213,13 +394,22 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
     // 4. Normalize path/kind/ext qualifiers before invoking the lexical engine.
     let file_query = ParsedFileQuery::parse(&effective_raw, effective_scope.as_deref());
     let engine_query = file_query.engine_query();
-    let mode = parse_mode(state.mode.as_deref());
+    let requested_mode = parse_mode(state.mode.as_deref());
     let hits = if engine_query.is_empty() {
         Vec::new()
+    } else if options.fast_lane_only {
+        if requested_mode == Mode::Text {
+            Vec::new()
+        } else {
+            services
+                .engine
+                .search(&engine_query, Mode::Name, MAX_RESULTS)
+                .unwrap_or_default()
+        }
     } else {
         services
             .engine
-            .search(&engine_query, mode, MAX_RESULTS)
+            .search(&engine_query, requested_mode, MAX_RESULTS)
             .unwrap_or_default()
     };
 
@@ -240,11 +430,30 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
             }
         }
         let highlight_terms = file_query.highlight_terms();
-        for hit in hits {
+        let mut scoped_ranked: Vec<(i32, usize, ResultRow)> = hits
+            .into_iter()
+            .enumerate()
+            .map(|(idx, hit)| {
+                let base = score_for_hit(&hit);
+                let row = hit_to_row_with_options(
+                    hit,
+                    &highlight_terms,
+                    services.file_icons,
+                    is_zh,
+                    options.cached_icons_only,
+                );
+                let score = apply_frecency_bonus(base, &row, options.frecency, options.now_ms);
+                (score, idx, row)
+            })
+            .collect();
+        if options.frecency.is_some() {
+            scoped_ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        for (_, _, row) in scoped_ranked {
             if rows.len() >= MAX_RESULTS {
                 break;
             }
-            rows.push(hit_to_row(hit, &highlight_terms, services.file_icons));
+            rows.push(row);
         }
         return rows;
     }
@@ -260,13 +469,17 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
     let mut matched_app_paths = HashSet::new();
     if allow_apps_and_actions {
         if !file_query.is_filtered() {
-            for (action_row, score) in match_system_actions(raw_trimmed, is_zh) {
+            for (action_row, base_score) in match_system_actions(raw_trimmed, is_zh) {
+                let score =
+                    apply_frecency_bonus(base_score, &action_row, options.frecency, options.now_ms);
                 ranked.push((score, seq, action_row));
                 seq += 1;
             }
 
             if let Some(snippets) = services.snippets {
-                for (row, score) in blend_snippet_matches(raw_trimmed, snippets) {
+                for (row, base_score) in blend_snippet_matches(raw_trimmed, snippets, is_zh) {
+                    let score =
+                        apply_frecency_bonus(base_score, &row, options.frecency, options.now_ms);
                     ranked.push((score, seq, row));
                     seq += 1;
                 }
@@ -275,7 +488,9 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
             if services.settings.scripts_enabled
                 && let Some(scripts) = services.scripts
             {
-                for (row, score) in blend_script_matches(raw_trimmed, scripts) {
+                for (row, base_score) in blend_script_matches(raw_trimmed, scripts, is_zh) {
+                    let score =
+                        apply_frecency_bonus(base_score, &row, options.frecency, options.now_ms);
                     ranked.push((score, seq, row));
                     seq += 1;
                 }
@@ -284,7 +499,9 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
             if services.settings.bookmarks_enabled
                 && let Some(bookmarks) = services.bookmarks
             {
-                for (row, score) in blend_bookmark_matches(raw_trimmed, bookmarks) {
+                for (row, base_score) in blend_bookmark_matches(raw_trimmed, bookmarks, is_zh) {
+                    let score =
+                        apply_frecency_bonus(base_score, &row, options.frecency, options.now_ms);
                     ranked.push((score, seq, row));
                     seq += 1;
                 }
@@ -299,17 +516,30 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
         if app_filter_only && app_query.is_empty() {
             for entry in services.apps.entries().iter().take(8) {
                 matched_app_paths.insert(normalize_cmp_path(&entry.launch_path.to_string_lossy()));
-                ranked.push((90, seq, app_to_row(entry, services.apps, &highlight_terms)));
+                let row = app_to_row(
+                    entry,
+                    services.apps,
+                    &highlight_terms,
+                    is_zh,
+                    options.cached_icons_only,
+                );
+                let score = apply_frecency_bonus(90, &row, options.frecency, options.now_ms);
+                ranked.push((score, seq, row));
                 seq += 1;
             }
         } else {
-            for (entry, score) in services.apps.search_scored(app_query, 8) {
+            for (entry, base_score) in services.apps.search_scored(app_query, 8) {
                 matched_app_paths.insert(normalize_cmp_path(&entry.launch_path.to_string_lossy()));
-                ranked.push((
-                    score,
-                    seq,
-                    app_to_row(entry, services.apps, &highlight_terms),
-                ));
+                let row = app_to_row(
+                    entry,
+                    services.apps,
+                    &highlight_terms,
+                    is_zh,
+                    options.cached_icons_only,
+                );
+                let score =
+                    apply_frecency_bonus(base_score, &row, options.frecency, options.now_ms);
+                ranked.push((score, seq, row));
                 seq += 1;
             }
         }
@@ -323,16 +553,21 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
         if matched_app_paths.contains(&cmp) {
             continue;
         }
-        let score = if hit.matched_by == "path" { 62 } else { 79 };
-        ranked.push((
-            score,
-            seq,
-            hit_to_row(hit, &highlight_terms, services.file_icons),
-        ));
+        let base_score = score_for_hit(&hit);
+        let row = hit_to_row_with_options(
+            hit,
+            &highlight_terms,
+            services.file_icons,
+            is_zh,
+            options.cached_icons_only,
+        );
+        let score = apply_frecency_bonus(base_score, &row, options.frecency, options.now_ms);
+        ranked.push((score, seq, row));
         seq += 1;
     }
 
-    if services.settings.gemma_semantic_enabled
+    if (!options.fast_lane_only || options.include_semantic)
+        && services.settings.gemma_semantic_enabled
         && !file_query.is_filtered()
         && lexical_hit_count < 5
         && is_descriptive_semantic_query(&engine_query)
@@ -346,11 +581,15 @@ fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) ->
             if matched_app_paths.contains(&cmp) || !seen_file_paths.insert(cmp) {
                 continue;
             }
-            ranked.push((
-                68,
-                seq,
-                hit_to_row(hit, &highlight_terms, services.file_icons),
-            ));
+            let row = hit_to_row_with_options(
+                hit,
+                &highlight_terms,
+                services.file_icons,
+                is_zh,
+                options.cached_icons_only,
+            );
+            let score = apply_frecency_bonus(68, &row, options.frecency, options.now_ms);
+            ranked.push((score, seq, row));
             seq += 1;
         }
     }
@@ -483,7 +722,12 @@ fn resolve_folder_alias(raw: &str, settings: &WinSettings) -> Option<(String, St
     None
 }
 
-fn build_alias_folder_row(folder_path: &str, file_icons: &FileIconCache) -> ResultRow {
+fn build_alias_folder_row(
+    folder_path: &str,
+    file_icons: &FileIconCache,
+    is_zh: bool,
+    cached_icons_only: bool,
+) -> ResultRow {
     let name = folder_path
         .trim_end_matches(['\\', '/'])
         .rsplit(['\\', '/'])
@@ -491,7 +735,11 @@ fn build_alias_folder_row(folder_path: &str, file_icons: &FileIconCache) -> Resu
         .filter(|n| !n.is_empty())
         .unwrap_or(folder_path)
         .to_string();
-    let icon_data_uri = file_icons.icon_for_path(folder_path, true, false);
+    let icon_data_uri = if cached_icons_only {
+        file_icons.cached_icon_for_path(folder_path, true, false)
+    } else {
+        file_icons.icon_for_path(folder_path, true, false)
+    };
     ResultRow {
         id: folder_path.to_string(),
         title: name,
@@ -499,7 +747,7 @@ fn build_alias_folder_row(folder_path: &str, file_icons: &FileIconCache) -> Resu
         path: Some(folder_path.to_string()),
         kind: ResultKind::File,
         availability: Some("local".to_string()),
-        category_badge: Some("Folder".to_string()),
+        category_badge: Some(if is_zh { "文件夹" } else { "Folder" }.to_string()),
         icon_data_uri,
         symbol: Some("folder".to_string()),
         snippet: None,
@@ -508,13 +756,51 @@ fn build_alias_folder_row(folder_path: &str, file_icons: &FileIconCache) -> Resu
     }
 }
 
-fn match_web_quicklink(query: &str, is_zh: bool) -> Option<ResultRow> {
-    let split = query.find([' ', '\t'])?;
-    let keyword = &query[..split];
+fn truncate_utf8_chars(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn match_web_quicklink(
+    query: &str,
+    captured_context: Option<&CapturedContext>,
+    is_zh: bool,
+) -> Option<ResultRow> {
+    let (keyword, explicit_payload) = match query.find([' ', '\t']) {
+        Some(split) => (&query[..split], query[split + 1..].trim()),
+        None => (query, ""),
+    };
     if keyword.is_empty() || keyword.len() > 8 || !keyword.is_ascii() {
         return None;
     }
-    let payload = query[split + 1..].trim();
+
+    let lower_kw = keyword.to_ascii_lowercase();
+    if !matches!(lower_kw.as_str(), "g" | "gh" | "wiki" | "map" | "bd" | "zh") {
+        return None;
+    }
+
+    let mut from_context = false;
+    let payload_owned: String;
+    let payload = if !explicit_payload.is_empty() {
+        explicit_payload
+    } else if let Some(ctx_text) = captured_context.and_then(|c| c.text_payload()) {
+        let collapsed = ctx_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return None;
+        }
+        payload_owned = truncate_utf8_chars(&collapsed, 2048);
+        from_context = true;
+        payload_owned.as_str()
+    } else {
+        return None;
+    };
+
     if payload.is_empty()
         || payload.len() > 2048
         || payload.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
@@ -523,7 +809,6 @@ fn match_web_quicklink(query: &str, is_zh: bool) -> Option<ResultRow> {
     }
 
     let encoded = percent_encode_query(payload);
-    let lower_kw = keyword.to_ascii_lowercase();
     let (id, label, url) = match lower_kw.as_str() {
         "g" => (
             "quicklink:google",
@@ -573,12 +858,26 @@ fn match_web_quicklink(query: &str, is_zh: bool) -> Option<ResultRow> {
             },
             format!("https://www.baidu.com/s?wd={encoded}"),
         ),
+        "zh" => (
+            "quicklink:zhihu",
+            if is_zh {
+                "知乎搜索"
+            } else {
+                "Search Zhihu"
+            },
+            format!("https://www.zhihu.com/search?type=content&q={encoded}"),
+        ),
         _ => return None,
     };
 
-    let title = format!("{label}: {payload}");
+    let display_payload = if from_context {
+        collapse_single_line(payload, 72)
+    } else {
+        payload.to_string()
+    };
+    let title = format!("{label}: {display_payload}");
     let prefix_utf16 = format!("{label}: ").encode_utf16().count();
-    let payload_utf16 = payload.encode_utf16().count();
+    let payload_utf16 = display_payload.encode_utf16().count();
 
     Some(ResultRow {
         id: id.to_string(),
@@ -587,7 +886,7 @@ fn match_web_quicklink(query: &str, is_zh: bool) -> Option<ResultRow> {
         path: Some(url),
         kind: ResultKind::WebQuicklink,
         availability: None,
-        category_badge: Some("Web".to_string()),
+        category_badge: Some(if is_zh { "网页" } else { "Web" }.to_string()),
         icon_data_uri: None,
         symbol: Some("globe".to_string()),
         snippet: None,
@@ -755,6 +1054,15 @@ fn match_system_actions(query: &str, is_zh: bool) -> Vec<(ResultRow, i32)> {
                     },
                 )
             };
+            let badge = if is_zh {
+                if spec.kind == ResultKind::Settings {
+                    "设置"
+                } else {
+                    "系统"
+                }
+            } else {
+                spec.badge
+            };
             let highlight_ranges = compute_highlight_ranges(&title, &query_terms);
             out.push((
                 ResultRow {
@@ -764,7 +1072,7 @@ fn match_system_actions(query: &str, is_zh: bool) -> Vec<(ResultRow, i32)> {
                     path: Some(spec.id.to_string()),
                     kind: spec.kind,
                     availability: None,
-                    category_badge: Some(spec.badge.to_string()),
+                    category_badge: Some(badge.to_string()),
                     icon_data_uri: None,
                     symbol: Some(spec.symbol.to_string()),
                     snippet: None,
@@ -857,13 +1165,29 @@ fn match_clipboard_command(
 }
 
 fn clipboard_item_to_row(item: ClipboardItemView, terms: &[String], is_zh: bool) -> ResultRow {
-    let target = item
-        .text
-        .clone()
-        .or_else(|| item.file_path.clone())
-        .unwrap_or_else(|| item.preview.clone());
+    let target = if item.kind == "files" && !item.paths.is_empty() {
+        item.paths.join("\n")
+    } else {
+        item.text
+            .clone()
+            .or_else(|| item.file_path.clone())
+            .unwrap_or_else(|| item.preview.clone())
+    };
     let title = if !item.preview.is_empty() {
         item.preview
+    } else if item.kind == "image" {
+        if is_zh {
+            "剪贴板图片".to_string()
+        } else {
+            "Clipboard Image".to_string()
+        }
+    } else if item.kind == "files" {
+        let count = item.paths.len().max(1);
+        if is_zh {
+            format!("{count} 个文件")
+        } else {
+            format!("{count} file(s)")
+        }
     } else {
         collapse_single_line(&target, 120)
     };
@@ -880,11 +1204,45 @@ fn clipboard_item_to_row(item: ClipboardItemView, terms: &[String], is_zh: bool)
         } else {
             "Pinned".to_string()
         }
-    } else if is_zh {
-        "剪贴板".to_string()
     } else {
-        "Clipboard".to_string()
+        match item.kind.as_str() {
+            "image" => if is_zh { "图片" } else { "Image" }.to_string(),
+            "files" => if is_zh { "文件" } else { "Files" }.to_string(),
+            _ => if is_zh { "剪贴板" } else { "Clipboard" }.to_string(),
+        }
     });
+    let badge = if item.pinned {
+        if is_zh { "置顶" } else { "Pinned" }
+    } else {
+        match item.kind.as_str() {
+            "image" => {
+                if is_zh {
+                    "图片"
+                } else {
+                    "IMG"
+                }
+            }
+            "files" => {
+                if is_zh {
+                    "文件"
+                } else {
+                    "FILES"
+                }
+            }
+            _ => {
+                if is_zh {
+                    "剪贴板"
+                } else {
+                    "Clipboard"
+                }
+            }
+        }
+    };
+    let symbol = match item.kind.as_str() {
+        "image" => "image",
+        "files" => "file",
+        _ => "clipboard",
+    };
     let highlight_ranges = compute_highlight_ranges(&title, terms);
     ResultRow {
         id: item.id,
@@ -893,20 +1251,20 @@ fn clipboard_item_to_row(item: ClipboardItemView, terms: &[String], is_zh: bool)
         path: Some(target),
         kind: ResultKind::ClipboardItem,
         availability: None,
-        category_badge: Some(if item.pinned {
-            "Pinned".to_string()
-        } else {
-            "Clipboard".to_string()
-        }),
-        icon_data_uri: None,
-        symbol: Some("clipboard".to_string()),
+        category_badge: Some(badge.to_string()),
+        icon_data_uri: item.image_data_uri,
+        symbol: Some(symbol.to_string()),
         snippet: None,
         has_preview: false,
         highlight_ranges,
     }
 }
 
-fn match_snippet_command(raw: &str, snippets: Option<&SnippetLibrary>) -> Option<Vec<ResultRow>> {
+fn match_snippet_command(
+    raw: &str,
+    snippets: Option<&SnippetLibrary>,
+    is_zh: bool,
+) -> Option<Vec<ResultRow>> {
     let rest = split_command_prefix(raw, &["sn", "短语"])?;
     let Some(lib) = snippets else {
         return Some(Vec::new());
@@ -923,12 +1281,16 @@ fn match_snippet_command(raw: &str, snippets: Option<&SnippetLibrary>) -> Option
     Some(
         items
             .into_iter()
-            .map(|snip| snippet_to_row(snip, &terms))
+            .map(|snip| snippet_to_row(snip, &terms, is_zh))
             .collect(),
     )
 }
 
-fn blend_snippet_matches(raw: &str, snippets: &SnippetLibrary) -> Vec<(ResultRow, i32)> {
+fn blend_snippet_matches(
+    raw: &str,
+    snippets: &SnippetLibrary,
+    is_zh: bool,
+) -> Vec<(ResultRow, i32)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 64 {
         return Vec::new();
@@ -952,12 +1314,12 @@ fn blend_snippet_matches(raw: &str, snippets: &SnippetLibrary) -> Vec<(ResultRow
         } else {
             continue;
         };
-        out.push((snippet_to_row(snip, &terms), score));
+        out.push((snippet_to_row(snip, &terms, is_zh), score));
     }
     out
 }
 
-fn snippet_to_row(snip: SnippetItemView, terms: &[String]) -> ResultRow {
+fn snippet_to_row(snip: SnippetItemView, terms: &[String], is_zh: bool) -> ResultRow {
     let title = if !snip.title.trim().is_empty() {
         snip.title.trim().to_string()
     } else {
@@ -987,11 +1349,16 @@ fn snippet_to_row(snip: SnippetItemView, terms: &[String]) -> ResultRow {
         path: Some(snip.id),
         kind: ResultKind::Snippet,
         availability: None,
-        category_badge: Some(if snip.pinned_to_home {
-            "Pinned".to_string()
-        } else {
-            "Snippet".to_string()
-        }),
+        category_badge: Some(
+            if snip.pinned_to_home {
+                if is_zh { "置顶" } else { "Pinned" }
+            } else if is_zh {
+                "短语"
+            } else {
+                "Snippet"
+            }
+            .to_string(),
+        ),
         icon_data_uri: None,
         symbol: Some("snippet".to_string()),
         snippet: None,
@@ -1016,7 +1383,7 @@ fn match_window_command(raw: &str, is_zh: bool) -> Option<Vec<ResultRow>> {
                 path: Some(cmd_id),
                 kind: ResultKind::WindowAction,
                 availability: None,
-                category_badge: Some("Window".to_string()),
+                category_badge: Some(if is_zh { "窗口" } else { "Window" }.to_string()),
                 icon_data_uri: None,
                 symbol: Some("window".to_string()),
                 snippet: None,
@@ -1047,10 +1414,20 @@ fn match_image_command(
     engine: &EngineHandle,
     file_icons: &FileIconCache,
     is_zh: bool,
+    fast_lane_only: bool,
+    cached_icons_only: bool,
 ) -> Option<Vec<ResultRow>> {
     let subquery = split_command_prefix(raw, &["img", "图"])?;
     if subquery.is_empty() {
         return Some(vec![image_settings_prompt_row(is_zh, false, None)]);
+    }
+
+    if fast_lane_only {
+        return Some(if engine.image_search_ready() {
+            vec![image_warming_prompt_row(is_zh, subquery)]
+        } else {
+            vec![image_settings_prompt_row(is_zh, true, None)]
+        });
     }
 
     match engine.try_search_images_cached(subquery, MAX_RESULTS) {
@@ -1059,8 +1436,9 @@ fn match_image_command(
             let rows = hits
                 .into_iter()
                 .map(|hit| {
-                    let mut row = hit_to_row(hit, &terms, file_icons);
-                    row.category_badge = Some("IMG".to_string());
+                    let mut row =
+                        hit_to_row_with_options(hit, &terms, file_icons, is_zh, cached_icons_only);
+                    row.category_badge = Some(if is_zh { "图片" } else { "IMG" }.to_string());
                     row.has_preview = row.availability.as_deref() != Some("placeholder");
                     row.symbol = Some("image".to_string());
                     row
@@ -1103,7 +1481,7 @@ fn image_warming_prompt_row(is_zh: bool, query: &str) -> ResultRow {
         path: Some("open-settings:ai".to_string()),
         kind: ResultKind::Settings,
         availability: None,
-        category_badge: Some("IMG".to_string()),
+        category_badge: Some(if is_zh { "图片" } else { "IMG" }.to_string()),
         icon_data_uri: None,
         symbol: Some("image".to_string()),
         snippet: None,
@@ -1156,7 +1534,7 @@ fn image_settings_prompt_row(
         path: Some("open-settings:ai".to_string()),
         kind: ResultKind::Settings,
         availability: None,
-        category_badge: Some("IMG".to_string()),
+        category_badge: Some(if is_zh { "图片" } else { "IMG" }.to_string()),
         icon_data_uri: None,
         symbol: Some("image".to_string()),
         snippet: None,
@@ -1305,18 +1683,34 @@ fn match_qa_command(
     }
     let (parsed_text, _) =
         translation::parse_ai_query(raw, false, &settings.translation_target_lang);
-    let mut from_context = false;
-    let text = if !parsed_text.is_empty() {
-        parsed_text
-    } else if let Some(ctx_text) = captured_context.and_then(|c| c.text_payload()) {
-        from_context = true;
-        ctx_text.trim().to_string()
-    } else {
-        String::new()
+    let selected_text = match captured_context {
+        Some(CapturedContext::SelectedText { text, .. }) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        _ => None,
     };
 
-    let (title, subtitle) = if !text.is_empty() {
-        let preview = collapse_single_line(&text, 72);
+    let mut from_context = false;
+    let mut with_selection = false;
+    let (display_text, resolved_prompt) = if !parsed_text.is_empty() {
+        if let Some(sel) = selected_text {
+            with_selection = true;
+            let combined = format!("{parsed_text}\n\n---\n{sel}");
+            (parsed_text, combined)
+        } else {
+            (parsed_text.clone(), parsed_text)
+        }
+    } else if let Some(ctx_text) = captured_context.and_then(|c| c.text_payload()) {
+        from_context = true;
+        let trimmed = ctx_text.trim().to_string();
+        (trimmed.clone(), trimmed)
+    } else {
+        (String::new(), String::new())
+    };
+
+    let (title, subtitle) = if !display_text.is_empty() {
+        let preview = collapse_single_line(&display_text, 72);
         let title = if is_zh {
             format!("AI 问答：{preview}")
         } else {
@@ -1327,6 +1721,12 @@ fn match_qa_command(
                 "使用当前捕获文本提问 · 按 Enter 生成回答".to_string()
             } else {
                 "Using captured context · Press Enter for quick answer".to_string()
+            }
+        } else if with_selection {
+            if is_zh {
+                "将附带当前选中文本提问 · 按 Enter 生成回答".to_string()
+            } else {
+                "Includes selected text · Press Enter for quick answer".to_string()
             }
         } else if is_zh {
             "按 Enter 获取 AI 回答".to_string()
@@ -1352,7 +1752,7 @@ fn match_qa_command(
         id: "ai:qa".to_string(),
         title,
         subtitle,
-        path: Some(text),
+        path: Some(resolved_prompt),
         kind: ResultKind::QuickAnswer,
         availability: None,
         category_badge: Some("AI · qa".to_string()),
@@ -1460,19 +1860,19 @@ fn format_target_lang_label(code: &str, is_zh: bool) -> &'static str {
     }
 }
 
-fn match_dictionary_command(raw: &str) -> Option<Vec<ResultRow>> {
+fn match_dictionary_command(raw: &str, is_zh: bool) -> Option<Vec<ResultRow>> {
     let term = dictionary::parse_dictionary_query(raw)?;
     let entries = dictionary::lookup(term);
     let terms = vec![term.to_string()];
     Some(
         entries
             .into_iter()
-            .map(|entry| dictionary_entry_to_row(entry, &terms))
+            .map(|entry| dictionary_entry_to_row(entry, &terms, is_zh))
             .collect(),
     )
 }
 
-fn dictionary_entry_to_row(entry: DictionaryEntry, terms: &[String]) -> ResultRow {
+fn dictionary_entry_to_row(entry: DictionaryEntry, terms: &[String], is_zh: bool) -> ResultRow {
     let mut title_parts = vec![entry.word.to_string()];
     if !entry.phonetic.is_empty() {
         title_parts.push(entry.phonetic.to_string());
@@ -1490,7 +1890,7 @@ fn dictionary_entry_to_row(entry: DictionaryEntry, terms: &[String]) -> ResultRo
         path: Some(copy_val),
         kind: ResultKind::Dictionary,
         availability: None,
-        category_badge: Some("Dict".to_string()),
+        category_badge: Some(if is_zh { "词典" } else { "Dict" }.to_string()),
         icon_data_uri: None,
         symbol: Some("dictionary".to_string()),
         snippet: None,
@@ -1503,6 +1903,7 @@ fn match_bookmark_command(
     raw: &str,
     bookmarks: Option<&BookmarkLibrary>,
     enabled: bool,
+    is_zh: bool,
 ) -> Option<Vec<ResultRow>> {
     let rest = split_command_prefix(raw, &["bm", "书签"])?;
     if !enabled {
@@ -1515,12 +1916,16 @@ fn match_bookmark_command(
     let rows = lib
         .search(rest, 16)
         .into_iter()
-        .map(|b| bookmark_to_row(b, &terms))
+        .map(|b| bookmark_to_row(b, &terms, is_zh))
         .collect();
     Some(rows)
 }
 
-fn blend_bookmark_matches(raw: &str, bookmarks: &BookmarkLibrary) -> Vec<(ResultRow, i32)> {
+fn blend_bookmark_matches(
+    raw: &str,
+    bookmarks: &BookmarkLibrary,
+    is_zh: bool,
+) -> Vec<(ResultRow, i32)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -1541,12 +1946,12 @@ fn blend_bookmark_matches(raw: &str, bookmarks: &BookmarkLibrary) -> Vec<(Result
             } else {
                 58 - idx as i32
             };
-            (bookmark_to_row(b, &terms), score)
+            (bookmark_to_row(b, &terms, is_zh), score)
         })
         .collect()
 }
 
-fn bookmark_to_row(b: IndexedBookmark, terms: &[String]) -> ResultRow {
+fn bookmark_to_row(b: IndexedBookmark, terms: &[String], is_zh: bool) -> ResultRow {
     let title = if b.title.trim().is_empty() {
         b.domain.clone()
     } else {
@@ -1561,7 +1966,7 @@ fn bookmark_to_row(b: IndexedBookmark, terms: &[String]) -> ResultRow {
         path: Some(b.url),
         kind: ResultKind::Bookmark,
         availability: None,
-        category_badge: Some("Bookmark".to_string()),
+        category_badge: Some(if is_zh { "书签" } else { "Bookmark" }.to_string()),
         icon_data_uri: None,
         symbol: Some("bookmark".to_string()),
         snippet: None,
@@ -1570,7 +1975,7 @@ fn bookmark_to_row(b: IndexedBookmark, terms: &[String]) -> ResultRow {
     }
 }
 
-fn blend_script_matches(raw: &str, scripts: &ScriptCatalog) -> Vec<(ResultRow, i32)> {
+fn blend_script_matches(raw: &str, scripts: &ScriptCatalog, is_zh: bool) -> Vec<(ResultRow, i32)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -1593,12 +1998,12 @@ fn blend_script_matches(raw: &str, scripts: &ScriptCatalog) -> Vec<(ResultRow, i
             } else {
                 66 - idx as i32
             };
-            (script_to_row(s, &terms), score)
+            (script_to_row(s, &terms, is_zh), score)
         })
         .collect()
 }
 
-fn script_to_row(s: ScriptEntryView, terms: &[String]) -> ResultRow {
+fn script_to_row(s: ScriptEntryView, terms: &[String], is_zh: bool) -> ResultRow {
     let subtitle = match (s.alias.trim().is_empty(), s.description.trim().is_empty()) {
         (false, false) => format!("{} · {}", s.alias, s.description),
         (true, false) => s.description,
@@ -1613,7 +2018,7 @@ fn script_to_row(s: ScriptEntryView, terms: &[String]) -> ResultRow {
         path: Some(s.id),
         kind: ResultKind::Script,
         availability: None,
-        category_badge: Some("Script".to_string()),
+        category_badge: Some(if is_zh { "脚本" } else { "Script" }.to_string()),
         icon_data_uri: None,
         symbol: Some("script".to_string()),
         snippet: None,
@@ -1782,8 +2187,16 @@ fn app_to_row(
     entry: &crate::apps::AppEntry,
     apps: &AppCatalog,
     highlight_terms: &[String],
+    is_zh: bool,
+    cached_icons_only: bool,
 ) -> ResultRow {
-    let icon_data_uri = entry.icon_data_uri.clone().or_else(|| apps.icon_for(entry));
+    let icon_data_uri = entry.icon_data_uri.clone().or_else(|| {
+        if cached_icons_only {
+            apps.cached_icon(&entry.id)
+        } else {
+            apps.icon_for(entry)
+        }
+    });
     let highlight_ranges = compute_highlight_ranges(&entry.name, highlight_terms);
     ResultRow {
         id: entry.id.clone(),
@@ -1792,7 +2205,7 @@ fn app_to_row(
         path: Some(entry.launch_path.to_string_lossy().into_owned()),
         kind: ResultKind::App,
         availability: Some("local".to_string()),
-        category_badge: Some("App".to_string()),
+        category_badge: Some(if is_zh { "应用" } else { "App" }.to_string()),
         icon_data_uri,
         symbol: Some("app".to_string()),
         snippet: None,
@@ -1801,22 +2214,37 @@ fn app_to_row(
     }
 }
 
+#[cfg(test)]
 fn hit_to_row(hit: Hit, highlight_terms: &[String], file_icons: &FileIconCache) -> ResultRow {
+    hit_to_row_with_options(hit, highlight_terms, file_icons, false, false)
+}
+
+pub(crate) fn hit_to_row_with_options(
+    hit: Hit,
+    highlight_terms: &[String],
+    file_icons: &FileIconCache,
+    is_zh: bool,
+    cached_icons_only: bool,
+) -> ResultRow {
     let is_dir = hit.kind == "directory";
     let is_placeholder = hit.availability == "placeholder";
     let category_badge = if is_dir {
-        Some("Folder".to_string())
+        Some(if is_zh { "文件夹" } else { "Folder" }.to_string())
     } else if let Some(ext) = extension_of(&hit.name).or_else(|| extension_of(&hit.path)) {
         Some(ext.to_ascii_uppercase())
     } else {
-        Some("File".to_string())
+        Some(if is_zh { "文件" } else { "File" }.to_string())
     };
     let symbol = symbol_for_hit(&hit.name, &hit.path, is_dir).to_string();
     let has_preview =
         hit.availability != "placeholder" && hit.snippet.as_ref().is_some_and(|s| !s.is_empty());
     let subtitle = parent_display(&hit.path);
     let highlight_ranges = compute_highlight_ranges(&hit.name, highlight_terms);
-    let icon_data_uri = file_icons.icon_for_path(&hit.path, is_dir, is_placeholder);
+    let icon_data_uri = if cached_icons_only {
+        file_icons.cached_icon_for_path(&hit.path, is_dir, is_placeholder)
+    } else {
+        file_icons.icon_for_path(&hit.path, is_dir, is_placeholder)
+    };
 
     ResultRow {
         id: hit.path.clone(),
@@ -2402,7 +2830,8 @@ mod tests {
             score: Some(1.0),
         };
         let placeholder_row = hit_to_row(fake_placeholder_hit, &[], &file_icons);
-        let alias_row = build_alias_folder_row(r"C:\NonExistent\CloudFolder", &file_icons);
+        let alias_row =
+            build_alias_folder_row(r"C:\NonExistent\CloudFolder", &file_icons, false, false);
         if cfg!(windows) {
             assert!(
                 placeholder_row
@@ -2531,7 +2960,33 @@ mod tests {
             &services,
         );
         assert_eq!(qa_explicit[0].kind, ResultKind::QuickAnswer);
-        assert_eq!(qa_explicit[0].path.as_deref(), Some("什么是异步"));
+        assert_eq!(
+            qa_explicit[0].path.as_deref(),
+            Some("什么是异步\n\n---\nSelected paragraph")
+        );
+
+        let no_ctx_services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: settings.locale.as_deref(),
+        };
+        let qa_no_ctx = evaluate_search_with_services(
+            &QueryState {
+                query: "问 什么是异步".to_string(),
+                ..Default::default()
+            },
+            &no_ctx_services,
+        );
+        assert_eq!(qa_no_ctx[0].kind, ResultKind::QuickAnswer);
+        assert_eq!(qa_no_ctx[0].path.as_deref(), Some("什么是异步"));
 
         // `dict ` / `define ` / `词典 `
         for q in ["dict cache", "define: cache", "词典 缓存"] {
@@ -2727,6 +3182,256 @@ mod tests {
             resolve_translation_target_lang("tr ja", "你好，世界", "zh-CN"),
             "japanese"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frecency_boosts_matching_results_without_overpowering_exact_matches_or_empty_query() {
+        let (root, docs, engine) = setup_engine_fixture("frecency");
+        let extra = docs.join("Alpha Report.txt");
+        let alpha_primary = docs.join("Alpha Budget.txt");
+        fs::write(&extra, b"alpha report").unwrap();
+        fs::write(&alpha_primary, b"alpha budget").unwrap();
+        engine.index_directory(&root, false).unwrap();
+
+        let apps = AppCatalog::new(vec![AppEntry {
+            id: "app:calc".to_string(),
+            name: "calc".to_string(),
+            launch_path: PathBuf::from(r"C:\Windows\System32\calc.exe"),
+            subtitle: "System".to_string(),
+            keywords: vec![],
+            icon_data_uri: None,
+            is_uwp: false,
+        }]);
+        let file_icons = FileIconCache::new();
+        let settings = WinSettings::default();
+        let rates = CurrencyRateSnapshot::fallback();
+        let snippets = SnippetLibrary::load(root.join("Snippets").join("snippets.json")).unwrap();
+        let clipboard = ClipboardHistoryStore::load(root.join("clipboard.json"), 50).unwrap();
+        let bookmarks = BookmarkLibrary::new(false);
+        let scripts = ScriptCatalog::default();
+        let services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("en-US"),
+        };
+
+        let now_ms = 1_700_000_000_000u64;
+        let mut frecency = FrecencyStore::with_path(root.join("frecency.json"));
+        let canonical_extra = fs::canonicalize(&extra).unwrap_or(extra.clone());
+        let extra_str = canonical_extra.to_string_lossy().into_owned();
+        for i in 0..10 {
+            frecency.record_activation(&extra_str, now_ms + i);
+        }
+
+        // Empty unscoped query still returns empty even with frecency entries.
+        let empty = evaluate_search_with_options(
+            &QueryState::default(),
+            &services,
+            SearchEvalOptions {
+                frecency: Some(&frecency),
+                now_ms: now_ms + 20,
+                ..Default::default()
+            },
+        );
+        assert!(empty.is_empty());
+
+        // Frequently activated `Alpha Report.txt` outranks `Alpha Budget.txt` for query "alpha".
+        let alpha_rows = evaluate_search_with_options(
+            &QueryState {
+                query: "alpha".to_string(),
+                ..Default::default()
+            },
+            &services,
+            SearchEvalOptions {
+                frecency: Some(&frecency),
+                now_ms: now_ms + 20,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            alpha_rows.first().map(|r| r.title.as_str()),
+            Some("Alpha Report.txt")
+        );
+
+        // Exact app match `calc` (110) stays above a heavily-frecency-boosted file `calc-notes.txt`.
+        let calc_file = docs.join("calc-notes.txt");
+        fs::write(&calc_file, b"calc").unwrap();
+        engine.index_directory(&root, false).unwrap();
+        let canonical_calc = fs::canonicalize(&calc_file).unwrap_or(calc_file);
+        for i in 0..40 {
+            frecency.record_activation(&canonical_calc.to_string_lossy(), now_ms + 100 + i);
+        }
+        let calc_rows = evaluate_search_with_options(
+            &QueryState {
+                query: "calc".to_string(),
+                ..Default::default()
+            },
+            &services,
+            SearchEvalOptions {
+                frecency: Some(&frecency),
+                now_ms: now_ms + 200,
+                ..Default::default()
+            },
+        );
+        assert_eq!(calc_rows[0].kind, ResultKind::App);
+        assert_eq!(calc_rows[0].id, "app:calc");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quicklinks_context_passthrough_rich_clipboard_rows_and_zh_badges() {
+        let (root, _, engine) = setup_engine_fixture("waveb-badges");
+        let apps = sample_apps();
+        let file_icons = FileIconCache::new();
+        let settings = WinSettings::default();
+        let rates = CurrencyRateSnapshot::fallback();
+        let snippets = SnippetLibrary::load(root.join("Snippets").join("snippets.json")).unwrap();
+        let clipboard = ClipboardHistoryStore::load(root.join("clipboard.json"), 50).unwrap();
+        let bookmarks = BookmarkLibrary::new(false);
+        let scripts = ScriptCatalog::default();
+
+        let sel_ctx = CapturedContext::SelectedText {
+            text: "rust\nasync runtime".to_string(),
+            app_name: Some("Code".to_string()),
+            can_replace: false,
+        };
+        let zh_services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: Some(&sel_ctx),
+            resolved_locale: Some("zh-CN"),
+        };
+
+        for (prefix, expected_prefix) in [
+            (
+                "g",
+                "https://www.google.com/search?q=rust%20async%20runtime",
+            ),
+            ("gh", "https://github.com/search?q=rust%20async%20runtime"),
+            ("bd", "https://www.baidu.com/s?wd=rust%20async%20runtime"),
+            (
+                "zh",
+                "https://www.zhihu.com/search?type=content&q=rust%20async%20runtime",
+            ),
+            (
+                "wiki",
+                "https://zh.wikipedia.org/w/index.php?search=rust%20async%20runtime",
+            ),
+        ] {
+            let rows = evaluate_search_with_services(
+                &QueryState {
+                    query: prefix.to_string(),
+                    ..Default::default()
+                },
+                &zh_services,
+            );
+            assert_eq!(rows.len(), 1, "prefix `{prefix}`");
+            assert_eq!(rows[0].kind, ResultKind::WebQuicklink);
+            assert_eq!(rows[0].path.as_deref(), Some(expected_prefix));
+            assert_eq!(rows[0].category_badge.as_deref(), Some("网页"));
+        }
+
+        // Fast lane skips slow SQLite Mode::Text queries while keeping Calc/NameFast instant.
+        let fast_text = evaluate_search_with_options(
+            &QueryState {
+                query: "Quarterly revenue".to_string(),
+                mode: Some("text".to_string()),
+                ..Default::default()
+            },
+            &zh_services,
+            SearchEvalOptions {
+                cached_icons_only: true,
+                fast_lane_only: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            fast_text.is_empty(),
+            "fast_lane_only must not run blocking Mode::Text queries"
+        );
+
+        let calc_zh = evaluate_search_with_services(
+            &QueryState {
+                query: "2 + 3".to_string(),
+                ..Default::default()
+            },
+            &zh_services,
+        );
+        assert_eq!(calc_zh[0].category_badge.as_deref(), Some("计算"));
+
+        let dict_zh = evaluate_search_with_services(
+            &QueryState {
+                query: "dict cache".to_string(),
+                ..Default::default()
+            },
+            &zh_services,
+        );
+        assert_eq!(dict_zh[0].category_badge.as_deref(), Some("词典"));
+
+        // Rich clipboard image & files rows
+        let img_view = ClipboardItemView {
+            id: "clip-img-1".to_string(),
+            kind: "image".to_string(),
+            preview: "Screenshot 1200x800".to_string(),
+            text: None,
+            file_path: Some(
+                r"C:\Users\Alice\AppData\Local\Lumen\clipboard-media\clip-img-1.png".to_string(),
+            ),
+            source_app: Some("SnippingTool".to_string()),
+            pinned: false,
+            alias: None,
+            captured_at: 100,
+            image_data_uri: Some("data:image/png;base64,iVBOR==".to_string()),
+            paths: Vec::new(),
+        };
+        let img_row_zh = clipboard_item_to_row(img_view.clone(), &[], true);
+        assert_eq!(img_row_zh.category_badge.as_deref(), Some("图片"));
+        assert_eq!(
+            img_row_zh.icon_data_uri.as_deref(),
+            Some("data:image/png;base64,iVBOR==")
+        );
+        let img_row_en = clipboard_item_to_row(img_view, &[], false);
+        assert_eq!(img_row_en.category_badge.as_deref(), Some("IMG"));
+
+        let files_view = ClipboardItemView {
+            id: "clip-files-1".to_string(),
+            kind: "files".to_string(),
+            preview: "a.txt (+1 file)".to_string(),
+            text: None,
+            file_path: Some(r"C:\Docs\a.txt".to_string()),
+            source_app: Some("explorer".to_string()),
+            pinned: false,
+            alias: None,
+            captured_at: 101,
+            image_data_uri: None,
+            paths: vec![r"C:\Docs\a.txt".to_string(), r"C:\Docs\b.pdf".to_string()],
+        };
+        let files_row_zh = clipboard_item_to_row(files_view.clone(), &[], true);
+        assert_eq!(files_row_zh.category_badge.as_deref(), Some("文件"));
+        assert_eq!(
+            files_row_zh.path.as_deref(),
+            Some("C:\\Docs\\a.txt\nC:\\Docs\\b.pdf")
+        );
+        let files_row_en = clipboard_item_to_row(files_view, &[], false);
+        assert_eq!(files_row_en.category_badge.as_deref(), Some("FILES"));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod currency;
 pub mod dictionary;
 pub mod engine;
+pub mod frecency;
 pub mod gemma_runtime;
 pub mod hotkey;
 pub mod icons;

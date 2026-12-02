@@ -40,6 +40,70 @@ pub enum UpdateCheckOutcome {
     Error(String),
 }
 
+/// Returns a localized user-facing summary message for an [`UpdateCheckOutcome`].
+pub fn localized_update_status_message(outcome: &UpdateCheckOutcome, is_zh: bool) -> String {
+    match outcome {
+        UpdateCheckOutcome::Available(manifest) => {
+            if is_zh {
+                format!("发现新版本 Lumen v{}", manifest.version)
+            } else {
+                format!("Lumen v{} is available", manifest.version)
+            }
+        }
+        UpdateCheckOutcome::UpToDate { .. } => {
+            if is_zh {
+                "Lumen 已是最新版本".to_string()
+            } else {
+                "Lumen is up to date".to_string()
+            }
+        }
+        UpdateCheckOutcome::Error(err) => {
+            let localized = localize_updater_error(err, is_zh);
+            if is_zh {
+                format!("检查更新失败：{localized}")
+            } else {
+                format!("Update check failed: {localized}")
+            }
+        }
+    }
+}
+
+/// Translates known updater validation/download error messages when `is_zh` is `true`.
+pub fn localize_updater_error(err: &str, is_zh: bool) -> String {
+    if !is_zh {
+        return err.to_string();
+    }
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("invalid current version") {
+        format!("当前版本号无效：{err}")
+    } else if lower.contains("release manifest exceeded") {
+        "更新清单体积超过安全上限".to_string()
+    } else if lower.contains("invalid windows release manifest json") {
+        "更新清单 JSON 格式无效".to_string()
+    } else if lower.contains("invalid manifest version") {
+        "更新清单中的版本号无效".to_string()
+    } else if lower.contains("manifest sha256") {
+        "更新清单缺少有效的 64 位 SHA-256 校验值".to_string()
+    } else if lower.contains("security validation") || lower.contains("unsafe installer") {
+        "更新下载链接未通过安全校验".to_string()
+    } else if lower.contains("outside allowed bounds") {
+        "安装包大小超出允许范围".to_string()
+    } else if lower.contains("cancelled") {
+        "已取消更新下载".to_string()
+    } else if lower.contains("sha-256 mismatch") {
+        "安装包 SHA-256 校验不匹配，已拒绝执行".to_string()
+    } else if lower.contains("missing installer") {
+        "找不到已下载的安装包".to_string()
+    } else if lower.contains("symlinked")
+        || lower.contains("reparse")
+        || lower.contains("cloud placeholder")
+    {
+        "已拒绝启动符号链接或云端占位安装包".to_string()
+    } else {
+        err.to_string()
+    }
+}
+
 /// Parsed SemVer 2.0.0 version supporting optional prerelease identifiers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemVer {
@@ -609,5 +673,25 @@ mod tests {
         let active = AtomicBool::new(false);
         let bad_dir = Path::new("foo/../bar");
         assert!(download_verified_installer(&manifest, bad_dir, &active, false).is_err());
+    }
+
+    #[test]
+    fn localized_update_helpers_cover_zh_and_en() {
+        let up_to_date = UpdateCheckOutcome::UpToDate {
+            current: "0.8.0".to_string(),
+            latest: "0.8.0".to_string(),
+        };
+        assert_eq!(
+            localized_update_status_message(&up_to_date, false),
+            "Lumen is up to date"
+        );
+        assert_eq!(
+            localized_update_status_message(&up_to_date, true),
+            "Lumen 已是最新版本"
+        );
+
+        let err_outcome = UpdateCheckOutcome::Error("manifest sha256 must be 64 hex".to_string());
+        assert!(localized_update_status_message(&err_outcome, true).contains("检查更新失败"));
+        assert!(localize_updater_error("SHA-256 mismatch for file", true).contains("SHA-256"));
     }
 }

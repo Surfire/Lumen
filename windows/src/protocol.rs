@@ -82,6 +82,9 @@ pub enum UiToHost {
     PreviewSheetSelect {
         index: usize,
     },
+    PreviewPdfPage {
+        page: usize,
+    },
     HydrateAndPreview {
         path: String,
         #[serde(default)]
@@ -257,6 +260,9 @@ pub enum HostToUi {
     },
     SelectionUpdate {
         selected_index: usize,
+    },
+    IconsPatched {
+        icons: Vec<(String, String)>,
     },
     ContextMenuUpdate {
         open: bool,
@@ -440,6 +446,10 @@ pub struct ClipboardItemView {
     pub alias: Option<String>,
     #[serde(default)]
     pub captured_at: u64,
+    #[serde(default)]
+    pub image_data_uri: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
 }
 
 /// Removable or network volume exposed in index settings.
@@ -677,6 +687,10 @@ pub struct PreviewPayload {
     pub sheet_names: Vec<String>,
     #[serde(default)]
     pub active_sheet: usize,
+    #[serde(default)]
+    pub total_pages: usize,
+    #[serde(default)]
+    pub current_page: usize,
 }
 
 /// Entry shown in the keyboard-accessible context action menu (`Ctrl+K` / `Alt+Enter`).
@@ -1108,6 +1122,8 @@ mod tests {
                 match_count: 3,
                 sheet_names: vec!["Overview".to_string(), "Q1".to_string()],
                 active_sheet: 1,
+                total_pages: 0,
+                current_page: 0,
             }),
             PreviewUiState::Placeholder {
                 name: "Cloud.docx".to_string(),
@@ -1167,6 +1183,8 @@ mod tests {
                 pinned: true,
                 alias: Some("hello".to_string()),
                 captured_at: 1_760_000_123,
+                image_data_uri: None,
+                paths: Vec::new(),
             }],
             selection_enabled: true,
             bookmarks_enabled: true,
@@ -1277,6 +1295,12 @@ mod tests {
         let mut messages = vec![
             state_update,
             HostToUi::SelectionUpdate { selected_index: 3 },
+            HostToUi::IconsPatched {
+                icons: vec![(
+                    r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string(),
+                    "data:image/png;base64,AA==".to_string(),
+                )],
+            },
             HostToUi::ContextMenuUpdate {
                 open: true,
                 items: vec![ContextActionItem {
@@ -1457,5 +1481,41 @@ mod tests {
         );
         let encoded = serde_json::to_string(&decoded).expect("encode SetHotKey");
         assert!(encoded.contains(r#""type":"set_hotkey""#), "{encoded}");
+    }
+
+    #[test]
+    fn wave_b_protocol_variants_and_defaults_roundtrip() {
+        let pdf_page: UiToHost = serde_json::from_str(r#"{"type":"preview_pdf_page","page":3}"#)
+            .expect("decode preview_pdf_page");
+        assert_eq!(pdf_page, UiToHost::PreviewPdfPage { page: 3 });
+
+        let patched = HostToUi::IconsPatched {
+            icons: vec![(
+                "row-1".to_string(),
+                "data:image/png;base64,AA==".to_string(),
+            )],
+        };
+        let patched_json = serde_json::to_string(&patched).expect("encode IconsPatched");
+        assert!(
+            patched_json.contains(r#""type":"icons_patched""#),
+            "{patched_json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<HostToUi>(&patched_json).expect("decode IconsPatched"),
+            patched
+        );
+
+        let legacy_clip: ClipboardItemView =
+            serde_json::from_str(r#"{"id":"c1","kind":"text","preview":"hi"}"#)
+                .expect("decode legacy clipboard item");
+        assert_eq!(legacy_clip.image_data_uri, None);
+        assert!(legacy_clip.paths.is_empty());
+
+        let legacy_preview: PreviewPayload = serde_json::from_str(
+            r#"{"path":"C:\\a.pdf","title":"a.pdf","format":"pdf","token":"t","url":"https://preview.lumen.local/preview/t","csp_nonce":"n","viewport_height":400,"match_count":0}"#,
+        )
+        .expect("decode legacy preview payload");
+        assert_eq!(legacy_preview.total_pages, 0);
+        assert_eq!(legacy_preview.current_page, 0);
     }
 }

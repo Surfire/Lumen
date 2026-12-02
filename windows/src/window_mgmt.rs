@@ -1576,15 +1576,33 @@ impl WindowController {
         target_hwnd: Option<isize>,
         launcher_hwnd: Option<isize>,
     ) -> Result<WindowExecReport> {
+        self.execute_localized(cmd, target_hwnd, launcher_hwnd, false)
+    }
+
+    /// Localized variant of [`Self::execute`] producing Chinese errors/UIPI notices when `is_zh` is `true`.
+    pub fn execute_localized(
+        &mut self,
+        cmd: &WindowCommand,
+        target_hwnd: Option<isize>,
+        launcher_hwnd: Option<isize>,
+        is_zh: bool,
+    ) -> Result<WindowExecReport> {
         #[cfg(windows)]
         {
             let mut backend = Win32WindowPlatform;
-            self.execute_with_backend(&mut backend, cmd, target_hwnd, launcher_hwnd)
+            self.execute_with_backend(&mut backend, cmd, target_hwnd, launcher_hwnd, is_zh)
         }
         #[cfg(not(windows))]
         {
             let _ = (cmd, target_hwnd, launcher_hwnd);
-            bail!("window management execution is only supported on Windows")
+            bail!(
+                "{}",
+                localize(
+                    is_zh,
+                    "窗口管理仅支持在 Windows 上执行",
+                    "window management execution is only supported on Windows",
+                )
+            )
         }
     }
 }
@@ -1597,24 +1615,33 @@ impl WindowController {
         cmd: &WindowCommand,
         target_hwnd: Option<isize>,
         launcher_hwnd: Option<isize>,
+        is_zh: bool,
     ) -> Result<WindowExecReport> {
         let displays = backend.displays()?;
         if displays.is_empty() {
-            bail!("no active monitors available");
+            bail!(
+                "{}",
+                localize(is_zh, "未检测到可用显示器", "no active monitors available")
+            );
         }
         let planner = WindowLayoutPlanner::with_gap(displays, self.gap_px);
 
         match cmd {
             WindowCommand::AutoTile => {
-                self.execute_auto_tile(backend, &planner, target_hwnd, launcher_hwnd, None)
+                self.execute_auto_tile(backend, &planner, target_hwnd, launcher_hwnd, None, is_zh)
             }
-            WindowCommand::AutoTileRatio(ratio) => {
-                self.execute_auto_tile(backend, &planner, target_hwnd, launcher_hwnd, Some(ratio))
-            }
+            WindowCommand::AutoTileRatio(ratio) => self.execute_auto_tile(
+                backend,
+                &planner,
+                target_hwnd,
+                launcher_hwnd,
+                Some(ratio),
+                is_zh,
+            ),
             WindowCommand::Restore => {
-                self.execute_restore(backend, &planner, target_hwnd, launcher_hwnd)
+                self.execute_restore(backend, &planner, target_hwnd, launcher_hwnd, is_zh)
             }
-            _ => self.execute_single(backend, &planner, cmd, target_hwnd, launcher_hwnd),
+            _ => self.execute_single(backend, &planner, cmd, target_hwnd, launcher_hwnd, is_zh),
         }
     }
 
@@ -1625,25 +1652,43 @@ impl WindowController {
         cmd: &WindowCommand,
         target_hwnd: Option<isize>,
         launcher_hwnd: Option<isize>,
+        is_zh: bool,
     ) -> Result<WindowExecReport> {
         let hwnd = self
             .resolve_target_hwnd(backend, target_hwnd, launcher_hwnd)
-            .context("no eligible target window found")?;
-        let current = backend
-            .window_rect(hwnd)
-            .context("unable to read target window bounds")?;
+            .with_context(|| {
+                localize(
+                    is_zh,
+                    "未找到可操作的目标窗口",
+                    "no eligible target window found",
+                )
+            })?;
+        let current = backend.window_rect(hwnd).with_context(|| {
+            localize(
+                is_zh,
+                "无法读取目标窗口位置和大小",
+                "unable to read target window bounds",
+            )
+        })?;
 
         if matches!(
             cmd,
             WindowCommand::NextDisplay | WindowCommand::PreviousDisplay
         ) && planner.displays().len() < 2
         {
-            bail!("no other display connected");
+            bail!(
+                "{}",
+                localize(is_zh, "未检测到其他显示器", "no other display connected")
+            );
         }
 
-        let target = planner
-            .placement(cmd, &current, None)
-            .context("window layout could not be computed")?;
+        let target = planner.placement(cmd, &current, None).with_context(|| {
+            localize(
+                is_zh,
+                "无法计算目标窗口布局",
+                "window layout could not be computed",
+            )
+        })?;
         if approx_equal_rect(&current, &target) {
             return Ok(WindowExecReport::default());
         }
@@ -1669,9 +1714,16 @@ impl WindowController {
                 moved_count: 0,
                 skipped_elevated: 1,
                 restored_count: 0,
-                message: Some("Skipped elevated target window (UIPI)".to_string()),
+                message: Some(localize(
+                    is_zh,
+                    "已跳过高权限窗口（UIPI 保护）",
+                    "Skipped elevated target window (UIPI)",
+                )),
             }),
-            SetBoundsStatus::Failed => bail!("failed to move target window"),
+            SetBoundsStatus::Failed => bail!(
+                "{}",
+                localize(is_zh, "移动目标窗口失败", "failed to move target window")
+            ),
         }
     }
 
@@ -1681,6 +1733,7 @@ impl WindowController {
         planner: &WindowLayoutPlanner,
         target_hwnd: Option<isize>,
         launcher_hwnd: Option<isize>,
+        is_zh: bool,
     ) -> Result<WindowExecReport> {
         let resolved = self.resolve_target_hwnd(backend, target_hwnd, launcher_hwnd);
         let should_restore_batch = !self.batch_history.is_empty()
@@ -1716,17 +1769,36 @@ impl WindowController {
             });
         }
 
-        let hwnd = resolved.context("no target window to restore")?;
+        let hwnd = resolved.with_context(|| {
+            localize(is_zh, "没有可恢复的目标窗口", "no target window to restore")
+        })?;
         let Some(pos) = self.history.iter().rposition(|(h, _)| *h == hwnd) else {
-            bail!("no previous frame saved for target window");
+            bail!(
+                "{}",
+                localize(
+                    is_zh,
+                    "没有可恢复的窗口尺寸记录",
+                    "no previous frame saved for target window",
+                )
+            );
         };
         let (_, prev) = self.history.remove(pos);
-        let current = backend
-            .window_rect(hwnd)
-            .context("unable to read target window bounds")?;
+        let current = backend.window_rect(hwnd).with_context(|| {
+            localize(
+                is_zh,
+                "无法读取目标窗口位置和大小",
+                "unable to read target window bounds",
+            )
+        })?;
         let target = planner
             .placement(&WindowCommand::Restore, &current, Some(&prev))
-            .context("restore placement out of bounds")?;
+            .with_context(|| {
+                localize(
+                    is_zh,
+                    "恢复窗口位置超出显示器边界",
+                    "restore placement out of bounds",
+                )
+            })?;
         if approx_equal_rect(&current, &target) {
             return Ok(WindowExecReport {
                 moved_count: 0,
@@ -1748,12 +1820,19 @@ impl WindowController {
                     moved_count: 0,
                     skipped_elevated: 1,
                     restored_count: 0,
-                    message: Some("Skipped elevated target window (UIPI)".to_string()),
+                    message: Some(localize(
+                        is_zh,
+                        "已跳过高权限窗口（UIPI 保护）",
+                        "Skipped elevated target window (UIPI)",
+                    )),
                 })
             }
             SetBoundsStatus::Failed => {
                 self.history.push((hwnd, prev));
-                bail!("failed to restore target window")
+                bail!(
+                    "{}",
+                    localize(is_zh, "恢复目标窗口失败", "failed to restore target window")
+                )
             }
         }
     }
@@ -1765,10 +1844,18 @@ impl WindowController {
         target_hwnd: Option<isize>,
         launcher_hwnd: Option<isize>,
         ratio: Option<&WindowSplitRatio>,
+        is_zh: bool,
     ) -> Result<WindowExecReport> {
         let candidates = backend.visible_windows(launcher_hwnd)?;
         if candidates.is_empty() {
-            bail!("no eligible visible windows to tile");
+            bail!(
+                "{}",
+                localize(
+                    is_zh,
+                    "没有可平铺的可见窗口",
+                    "no eligible visible windows to tile",
+                )
+            );
         }
         let active = self.resolve_target_hwnd(backend, target_hwnd, launcher_hwnd);
         let anchor_rect = active
@@ -1781,9 +1868,13 @@ impl WindowController {
             })
             .unwrap_or(candidates[0].1);
 
-        let display_idx = planner
-            .display_index_for(&anchor_rect)
-            .context("unable to resolve monitor for auto-tile")?;
+        let display_idx = planner.display_index_for(&anchor_rect).with_context(|| {
+            localize(
+                is_zh,
+                "无法定位当前显示器以自动分屏",
+                "unable to resolve monitor for auto-tile",
+            )
+        })?;
         let work_area = planner.displays()[display_idx].work_area;
 
         let mut on_display: Vec<(isize, RectPx)> = candidates
@@ -1791,12 +1882,25 @@ impl WindowController {
             .filter(|(_, rect)| planner.display_index_for(rect) == Some(display_idx))
             .collect();
         if on_display.is_empty() {
-            bail!("no eligible windows on active monitor");
+            bail!(
+                "{}",
+                localize(
+                    is_zh,
+                    "当前显示器上没有可平铺的窗口",
+                    "no eligible windows on active monitor",
+                )
+            );
         }
 
         let layout = planner
             .auto_tile_layout(on_display.len(), display_idx, ratio)
-            .context("unable to compute auto-tile layout")?;
+            .with_context(|| {
+                localize(
+                    is_zh,
+                    "无法计算自动分屏布局",
+                    "unable to compute auto-tile layout",
+                )
+            })?;
         let initial_cells = layout.cells();
         on_display.truncate(initial_cells.len());
 
@@ -1883,8 +1987,13 @@ impl WindowController {
             moved_count,
             skipped_elevated,
             restored_count: 0,
-            message: (skipped_elevated > 0)
-                .then(|| format!("Skipped {skipped_elevated} elevated window(s) due to UIPI")),
+            message: (skipped_elevated > 0).then(|| {
+                if is_zh {
+                    format!("已跳过 {skipped_elevated} 个高权限窗口（UIPI 保护）")
+                } else {
+                    format!("Skipped {skipped_elevated} elevated window(s) due to UIPI")
+                }
+            }),
         })
     }
 
@@ -2399,6 +2508,7 @@ mod tests {
                     &WindowCommand::LeftHalf,
                     Some(888),
                     Some(777),
+                    false,
                 )
                 .is_err()
         );
@@ -2413,13 +2523,20 @@ mod tests {
                 &WindowCommand::LeftHalf,
                 Some(101),
                 Some(777),
+                false,
             )
             .expect("left half");
         assert_eq!(r1.moved_count, 1);
         assert_eq!(platform.windows[&101], RectPx::new(0, 0, 960, 1040));
 
         let r_rest = controller
-            .execute_with_backend(&mut platform, &WindowCommand::Restore, Some(101), Some(777))
+            .execute_with_backend(
+                &mut platform,
+                &WindowCommand::Restore,
+                Some(101),
+                Some(777),
+                false,
+            )
             .expect("restore single");
         assert_eq!(r_rest.restored_count, 1);
         assert_eq!(platform.windows[&101], orig_1);
@@ -2431,10 +2548,39 @@ mod tests {
                 &WindowCommand::LeftHalf,
                 Some(999),
                 Some(777),
+                false,
             )
             .expect("elevated window skips gracefully");
         assert_eq!(r_elev.moved_count, 0);
         assert_eq!(r_elev.skipped_elevated, 1);
+
+        // Localized Chinese UIPI & error messages.
+        let r_elev_zh = controller
+            .execute_with_backend(
+                &mut platform,
+                &WindowCommand::LeftHalf,
+                Some(999),
+                Some(777),
+                true,
+            )
+            .expect("elevated zh skips gracefully");
+        assert!(
+            r_elev_zh
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("UIPI 保护"))
+        );
+        let err_zh = controller
+            .execute_with_backend(
+                &mut platform,
+                &WindowCommand::Restore,
+                Some(101),
+                Some(777),
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err_zh.contains("没有可恢复的窗口尺寸记录"), "{err_zh}");
 
         // Auto-tile across mixed normal + elevated windows succeeds for normal windows and counts skipped elevated.
         let r_tile = controller
@@ -2443,6 +2589,7 @@ mod tests {
                 &WindowCommand::AutoTile,
                 Some(101),
                 Some(777),
+                false,
             )
             .expect("auto-tile skips elevated");
         assert_eq!(r_tile.moved_count, 2);
@@ -2450,7 +2597,13 @@ mod tests {
 
         // Batch restore returns moved windows to their original frames.
         let r_batch_rest = controller
-            .execute_with_backend(&mut platform, &WindowCommand::Restore, Some(101), Some(777))
+            .execute_with_backend(
+                &mut platform,
+                &WindowCommand::Restore,
+                Some(101),
+                Some(777),
+                false,
+            )
             .expect("batch restore");
         assert_eq!(r_batch_rest.restored_count, 2);
         assert_eq!(platform.windows[&101], orig_1);

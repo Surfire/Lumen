@@ -1,8 +1,12 @@
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 use anyhow::Context;
 use anyhow::{Result, bail};
+#[cfg(any(target_os = "macos", test))]
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(target_os = "macos")]
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -373,8 +377,71 @@ pub(crate) fn pace_stream_batch(work: Duration, stop: &AtomicBool) {
     );
 }
 
+#[cfg(any(target_os = "macos", test))]
+struct ReentrantPolicyTracker {
+    state: Cell<Option<(usize, i32)>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl ReentrantPolicyTracker {
+    const fn new() -> Self {
+        Self {
+            state: Cell::new(None),
+        }
+    }
+
+    fn enter(
+        &self,
+        get_policy: impl FnOnce() -> i32,
+        set_policy: impl FnOnce(i32) -> i32,
+    ) -> Result<()> {
+        match self.state.get() {
+            None => {
+                let old = get_policy();
+                if old < 0 || set_policy(1) != 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("disable APFS materialization");
+                }
+                self.state.set(Some((1, old)));
+                Ok(())
+            }
+            Some((depth, old)) => {
+                let Some(next) = depth.checked_add(1) else {
+                    bail!("APFS materialization guard depth overflow");
+                };
+                self.state.set(Some((next, old)));
+                Ok(())
+            }
+        }
+    }
+
+    fn exit(&self, set_policy: impl FnOnce(i32) -> i32) {
+        match self.state.get() {
+            Some((1, old)) => {
+                self.state.set(None);
+                let rc = set_policy(old);
+                #[cfg(target_os = "macos")]
+                if rc != 0 {
+                    eprintln!("lumen: could not restore thread I/O policy");
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = rc;
+            }
+            Some((depth, old)) if depth > 1 => {
+                self.state.set(Some((depth - 1, old)));
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
-pub struct NoMaterialization(i32);
+thread_local! {
+    static NO_MATERIALIZATION: ReentrantPolicyTracker = const { ReentrantPolicyTracker::new() };
+}
+
+#[cfg(target_os = "macos")]
+pub struct NoMaterialization(PhantomData<*const ()>);
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn setiopolicy_np(kind: i32, scope: i32, policy: i32) -> i32;
@@ -384,20 +451,23 @@ unsafe extern "C" {
 impl NoMaterialization {
     pub fn enter() -> Result<Self> {
         // Darwin <sys/resource.h>: materialization policy, current thread, OFF.
-        let old = unsafe { getiopolicy_np(3, 1) };
-        if old < 0 || unsafe { setiopolicy_np(3, 1, 1) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("disable APFS materialization");
-        }
-        Ok(Self(old))
+        NO_MATERIALIZATION.with(|tracker| {
+            tracker.enter(
+                || unsafe { getiopolicy_np(3, 1) },
+                |policy| unsafe { setiopolicy_np(3, 1, policy) },
+            )
+        })?;
+        Ok(Self(PhantomData))
     }
 }
 #[cfg(target_os = "macos")]
 impl Drop for NoMaterialization {
     fn drop(&mut self) {
-        // Destructor only restores the policy for the thread that entered it.
-        if unsafe { setiopolicy_np(3, 1, self.0) } != 0 {
-            eprintln!("lumen: could not restore thread I/O policy");
-        }
+        // Destructor only restores the policy on the originating thread once
+        // the outermost active guard exits.
+        let _ = NO_MATERIALIZATION.try_with(|tracker| {
+            tracker.exit(|policy| unsafe { setiopolicy_np(3, 1, policy) });
+        });
     }
 }
 
@@ -516,14 +586,15 @@ pub(crate) fn open_local_checked(
 }
 
 /// Open a resident regular file on Windows, rejecting reparse points and cloud
-/// placeholders before opening `File::open` and re-verifying after open.
+/// placeholders before opening with `FILE_FLAG_OPEN_REPARSE_POINT` and re-verifying after open.
 #[cfg(windows)]
 pub(crate) fn open_local_checked(
     path: &Path,
     limit: u64,
     stamp: Option<&str>,
 ) -> Result<CheckedLocalFile> {
-    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let preflight = fs::symlink_metadata(path)?;
     if !preflight.is_file()
         || is_windows_reparse_point(preflight.file_attributes())
@@ -532,7 +603,10 @@ pub(crate) fn open_local_checked(
     {
         bail!("not a small resident regular file");
     }
-    let file = File::open(path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
     let opened = file.metadata()?;
     if !opened.is_file()
         || is_windows_reparse_point(opened.file_attributes())
@@ -612,6 +686,11 @@ pub(crate) fn decode_codepage(codepage: u32, bytes: &[u8]) -> Option<String> {
     }
     use std::ffi::c_void;
     type Cf = *const c_void;
+    #[repr(C)]
+    struct CfRange {
+        location: isize,
+        length: isize,
+    }
     const K_CF_STRING_ENCODING_INVALID_ID: u32 = 0xffff_ffff;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -626,7 +705,16 @@ pub(crate) fn decode_codepage(codepage: u32, bytes: &[u8]) -> Option<String> {
         ) -> Cf;
         fn CFStringGetLength(text: Cf) -> isize;
         fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
-        fn CFStringGetCString(text: Cf, buffer: *mut u8, size: isize, encoding: u32) -> u8;
+        fn CFStringGetBytes(
+            text: Cf,
+            range: CfRange,
+            encoding: u32,
+            loss_byte: u8,
+            is_external: u8,
+            buffer: *mut u8,
+            max_buf_len: isize,
+            used_buf_len: *mut isize,
+        ) -> isize;
         fn CFRelease(object: Cf);
     }
     let encoding = unsafe { CFStringConvertWindowsCodepageToEncoding(codepage) };
@@ -638,31 +726,44 @@ pub(crate) fn decode_codepage(codepage: u32, bytes: &[u8]) -> Option<String> {
     if cf.is_null() {
         return None;
     }
-    let max_size = unsafe {
-        let cf_len = CFStringGetLength(cf);
-        CFStringGetMaximumSizeForEncoding(cf_len, K_CF_STRING_ENCODING_UTF8)
-    };
+    let cf_len = unsafe { CFStringGetLength(cf) };
+    if cf_len == 0 {
+        unsafe { CFRelease(cf) };
+        return Some(String::new());
+    }
+    if cf_len < 0 {
+        unsafe { CFRelease(cf) };
+        return None;
+    }
+    let max_size = unsafe { CFStringGetMaximumSizeForEncoding(cf_len, K_CF_STRING_ENCODING_UTF8) };
     if max_size < 0 {
         unsafe { CFRelease(cf) };
         return None;
     }
-    let cap = (max_size as usize).checked_add(1)?;
+    let cap = usize::try_from(max_size).ok()?;
     let mut buf = vec![0u8; cap];
-    let ok = unsafe {
-        let ok = CFStringGetCString(
+    let mut used_len: isize = 0;
+    let converted = unsafe {
+        let converted = CFStringGetBytes(
             cf,
+            CfRange {
+                location: 0,
+                length: cf_len,
+            },
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+            0,
             buf.as_mut_ptr(),
             buf.len() as isize,
-            K_CF_STRING_ENCODING_UTF8,
-        ) != 0;
+            &mut used_len,
+        );
         CFRelease(cf);
-        ok
+        converted
     };
-    if !ok {
+    if converted != cf_len || used_len < 0 || (used_len as usize) > buf.len() {
         return None;
     }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    buf.truncate(end);
+    buf.truncate(used_len as usize);
     String::from_utf8(buf).ok()
 }
 
@@ -1549,5 +1650,372 @@ mod tests {
         }
         // Unknown Windows codepage returns None.
         assert_eq!(decode_codepage(999_999, b"abc"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_materialization_and_checked_local_file_are_not_send_or_sync() {
+        struct Probe<T: ?Sized>(PhantomData<T>);
+        impl<T: Send + ?Sized> Probe<T> {
+            const IS_SEND: bool = true;
+        }
+        impl<T: Sync + ?Sized> Probe<T> {
+            const IS_SYNC: bool = true;
+        }
+        trait FallbackSend {
+            const IS_SEND: bool = false;
+        }
+        impl<T: ?Sized> FallbackSend for Probe<T> {}
+        trait FallbackSync {
+            const IS_SYNC: bool = false;
+        }
+        impl<T: ?Sized> FallbackSync for Probe<T> {}
+
+        const _: () = {
+            assert!(Probe::<u32>::IS_SEND);
+            assert!(Probe::<u32>::IS_SYNC);
+            assert!(!Probe::<NoMaterialization>::IS_SEND);
+            assert!(!Probe::<NoMaterialization>::IS_SYNC);
+            assert!(!Probe::<CheckedLocalFile>::IS_SEND);
+            assert!(!Probe::<CheckedLocalFile>::IS_SYNC);
+        };
+
+        let _ = Probe::<u32>(PhantomData).0;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_materialization_non_lifo_nested_drop_restores_policy_only_on_outermost() {
+        let before = unsafe { getiopolicy_np(3, 1) };
+        assert!(before >= 0);
+
+        let a = NoMaterialization::enter().unwrap();
+        assert_eq!(unsafe { getiopolicy_np(3, 1) }, 1);
+
+        let b = NoMaterialization::enter().unwrap();
+        assert_eq!(unsafe { getiopolicy_np(3, 1) }, 1);
+
+        drop(a);
+        assert_eq!(unsafe { getiopolicy_np(3, 1) }, 1);
+
+        drop(b);
+        assert_eq!(unsafe { getiopolicy_np(3, 1) }, before);
+    }
+
+    #[test]
+    fn reentrant_policy_tracker_exhaustive_interleavings_and_error_paths() {
+        #[derive(Clone, Copy)]
+        enum EnterError {
+            GetFails,
+            SetFails,
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn explore(
+            tracker: &ReentrantPolicyTracker,
+            os_policy: &Cell<i32>,
+            initial_policy: i32,
+            n: usize,
+            entered_mask: u8,
+            exited_mask: u8,
+            active: usize,
+            tracked_old: i32,
+            branch_restore_errors: bool,
+            had_restore_error: bool,
+            leaves: &mut usize,
+        ) {
+            let full_mask = (1u8 << n) - 1;
+            if entered_mask == full_mask && exited_mask == full_mask {
+                assert_eq!(active, 0);
+                assert_eq!(tracker.state.get(), None);
+                if !had_restore_error {
+                    assert_eq!(os_policy.get(), initial_policy);
+                }
+                *leaves += 1;
+                return;
+            }
+
+            for i in 0..n {
+                let bit = 1u8 << i;
+                if entered_mask & bit == 0 {
+                    // Exercise enter error paths on every 0 -> 1 transition without altering state.
+                    if active == 0 {
+                        for err_mode in [EnterError::GetFails, EnterError::SetFails] {
+                            let saved_state = tracker.state.get();
+                            let saved_policy = os_policy.get();
+                            let get_calls = Cell::new(0usize);
+                            let set_calls = Cell::new(0usize);
+                            let res = tracker.enter(
+                                || {
+                                    get_calls.set(get_calls.get() + 1);
+                                    match err_mode {
+                                        EnterError::GetFails => -1,
+                                        EnterError::SetFails => os_policy.get(),
+                                    }
+                                },
+                                |policy| {
+                                    set_calls.set(set_calls.get() + 1);
+                                    assert_eq!(policy, 1);
+                                    match err_mode {
+                                        EnterError::SetFails => -1,
+                                        EnterError::GetFails => unreachable!(),
+                                    }
+                                },
+                            );
+                            assert!(res.is_err());
+                            assert_eq!(get_calls.get(), 1);
+                            assert_eq!(
+                                set_calls.get(),
+                                usize::from(matches!(err_mode, EnterError::SetFails))
+                            );
+                            assert_eq!(tracker.state.get(), saved_state);
+                            assert_eq!(os_policy.get(), saved_policy);
+                        }
+                    }
+
+                    let saved_state = tracker.state.get();
+                    let saved_policy = os_policy.get();
+                    let expected_old = if active == 0 {
+                        saved_policy
+                    } else {
+                        tracked_old
+                    };
+                    let get_calls = Cell::new(0usize);
+                    let set_calls = Cell::new(0usize);
+                    tracker
+                        .enter(
+                            || {
+                                get_calls.set(get_calls.get() + 1);
+                                os_policy.get()
+                            },
+                            |policy| {
+                                set_calls.set(set_calls.get() + 1);
+                                assert_eq!(policy, 1);
+                                os_policy.set(policy);
+                                0
+                            },
+                        )
+                        .unwrap();
+                    if active == 0 {
+                        assert_eq!(get_calls.get(), 1);
+                        assert_eq!(set_calls.get(), 1);
+                    } else {
+                        assert_eq!(get_calls.get(), 0);
+                        assert_eq!(set_calls.get(), 0);
+                    }
+                    assert_eq!(os_policy.get(), 1);
+                    assert_eq!(tracker.state.get(), Some((active + 1, expected_old)));
+
+                    explore(
+                        tracker,
+                        os_policy,
+                        initial_policy,
+                        n,
+                        entered_mask | bit,
+                        exited_mask,
+                        active + 1,
+                        expected_old,
+                        branch_restore_errors,
+                        had_restore_error,
+                        leaves,
+                    );
+
+                    tracker.state.set(saved_state);
+                    os_policy.set(saved_policy);
+                } else if exited_mask & bit == 0 {
+                    let saved_state = tracker.state.get();
+                    let saved_policy = os_policy.get();
+                    let set_calls = Cell::new(0usize);
+                    tracker.exit(|policy| {
+                        set_calls.set(set_calls.get() + 1);
+                        assert_eq!(policy, tracked_old);
+                        os_policy.set(policy);
+                        0
+                    });
+                    if active == 1 {
+                        assert_eq!(set_calls.get(), 1);
+                        assert_eq!(os_policy.get(), tracked_old);
+                        assert_eq!(tracker.state.get(), None);
+                    } else {
+                        assert_eq!(set_calls.get(), 0);
+                        assert_eq!(os_policy.get(), 1);
+                        assert_eq!(tracker.state.get(), Some((active - 1, tracked_old)));
+                    }
+
+                    explore(
+                        tracker,
+                        os_policy,
+                        initial_policy,
+                        n,
+                        entered_mask,
+                        exited_mask | bit,
+                        active - 1,
+                        tracked_old,
+                        branch_restore_errors,
+                        had_restore_error,
+                        leaves,
+                    );
+
+                    tracker.state.set(saved_state);
+                    os_policy.set(saved_policy);
+
+                    // Also explore failure on outermost exit (set_policy(old) != 0):
+                    // tracker state must still reset to None so future enters are unblocked.
+                    if branch_restore_errors && active == 1 {
+                        let set_calls = Cell::new(0usize);
+                        tracker.exit(|policy| {
+                            set_calls.set(set_calls.get() + 1);
+                            assert_eq!(policy, tracked_old);
+                            -1
+                        });
+                        assert_eq!(set_calls.get(), 1);
+                        assert_eq!(tracker.state.get(), None);
+                        assert_eq!(os_policy.get(), 1);
+
+                        explore(
+                            tracker,
+                            os_policy,
+                            initial_policy,
+                            n,
+                            entered_mask,
+                            exited_mask | bit,
+                            0,
+                            tracked_old,
+                            branch_restore_errors,
+                            true,
+                            leaves,
+                        );
+
+                        tracker.state.set(saved_state);
+                        os_policy.set(saved_policy);
+                    }
+                }
+            }
+        }
+
+        // Exact interleaving counts (2n)! / 2^n for n = 1..=4 guards across initial policies.
+        let expected_pure_leaves = [1usize, 6, 90, 2520];
+        for initial_policy in [0, 1, 2] {
+            for n in 1..=4 {
+                let tracker = ReentrantPolicyTracker::new();
+                let os_policy = Cell::new(initial_policy);
+                let mut leaves = 0usize;
+                explore(
+                    &tracker,
+                    &os_policy,
+                    initial_policy,
+                    n,
+                    0,
+                    0,
+                    0,
+                    initial_policy,
+                    false,
+                    false,
+                    &mut leaves,
+                );
+                assert_eq!(leaves, expected_pure_leaves[n - 1]);
+            }
+        }
+
+        // Full interleavings including restore-failure error branches for n = 1..=4 guards.
+        for n in 1..=4 {
+            let tracker = ReentrantPolicyTracker::new();
+            let os_policy = Cell::new(0);
+            let mut leaves = 0usize;
+            explore(
+                &tracker,
+                &os_policy,
+                0,
+                n,
+                0,
+                0,
+                0,
+                0,
+                true,
+                false,
+                &mut leaves,
+            );
+            assert!(leaves > expected_pure_leaves[n - 1]);
+        }
+
+        // Verify depth overflow check via checked_add(1).
+        let overflow = ReentrantPolicyTracker::new();
+        overflow.state.set(Some((usize::MAX, 0)));
+        assert!(
+            overflow
+                .enter(|| unreachable!(), |_| unreachable!())
+                .is_err()
+        );
+        assert_eq!(overflow.state.get(), Some((usize::MAX, 0)));
+    }
+
+    #[test]
+    fn decode_codepage_preserves_embedded_nuls() {
+        for codepage in [1252, 65001] {
+            assert_eq!(
+                decode_codepage(codepage, b"abc\0def").as_deref(),
+                Some("abc\0def"),
+                "codepage {codepage} truncated embedded NUL"
+            );
+            assert_eq!(
+                decode_codepage(codepage, b"\0\0").as_deref(),
+                Some("\0\0"),
+                "codepage {codepage} truncated all-NUL input"
+            );
+            assert_eq!(
+                decode_codepage(codepage, b"\0").as_deref(),
+                Some("\0"),
+                "codepage {codepage} truncated single-NUL input"
+            );
+        }
+        assert_eq!(
+            decode_codepage(1252, &[0x80, 0x00, b'a', 0xE9, 0x00, b'b']).as_deref(),
+            Some("€\0aé\0b")
+        );
+        assert_eq!(
+            decode_codepage(65001, "中文\0abc".as_bytes()).as_deref(),
+            Some("中文\0abc")
+        );
+
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            for codepage in [936, 950, 932] {
+                assert_eq!(
+                    decode_codepage(codepage, b"abc\0def").as_deref(),
+                    Some("abc\0def"),
+                    "codepage {codepage} truncated embedded NUL"
+                );
+                assert_eq!(
+                    decode_codepage(codepage, b"\0\0").as_deref(),
+                    Some("\0\0"),
+                    "codepage {codepage} truncated all-NUL input"
+                );
+            }
+            // Mixed CJK + \0 + ASCII across GBK (936), Big5 (950), Shift-JIS (932).
+            assert_eq!(
+                decode_codepage(
+                    936,
+                    &[
+                        0xD6, 0xD0, 0xCE, 0xC4, 0x00, b'A', b'B', 0xB2, 0xE2, 0xCA, 0xD4
+                    ]
+                )
+                .as_deref(),
+                Some("中文\0AB测试")
+            );
+            assert_eq!(
+                decode_codepage(
+                    950,
+                    &[
+                        0xC1, 0x63, 0xC5, 0xE9, 0x00, b'x', b'y', 0xA4, 0xA4, 0xA4, 0xE5
+                    ]
+                )
+                .as_deref(),
+                Some("繁體\0xy中文")
+            );
+            assert_eq!(
+                decode_codepage(932, &[0x93, 0xFA, 0x96, 0x7B, 0x00, b'z', 0x8C, 0xEA]).as_deref(),
+                Some("日本\0z語")
+            );
+        }
     }
 }

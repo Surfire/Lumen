@@ -86,11 +86,13 @@ mod macos {
     const BURST_QUIET: Duration = Duration::from_secs(3);
     const BURST_MAX_HOLD: Duration = Duration::from_secs(10);
     const MAX_BURST_PARENTS: usize = 256;
+    const MAX_BURST_PENDING_PER_PARENT: usize = 1024;
 
     struct BurstWindow {
         started: Instant,
         last_event: Instant,
         pending: BTreeMap<PathBuf, bool>,
+        collapsed: bool,
     }
 
     impl BurstWindow {
@@ -169,6 +171,17 @@ mod macos {
                     .get_mut(parent)
                     .and_then(|state| state.burst.as_mut())
                 {
+                    if burst.collapsed {
+                        continue;
+                    }
+                    if burst.pending.len() >= MAX_BURST_PENDING_PER_PARENT
+                        && !burst.pending.contains_key(&change.path)
+                    {
+                        burst.pending.clear();
+                        burst.pending.insert(parent.to_path_buf(), true);
+                        burst.collapsed = true;
+                        continue;
+                    }
                     merge_target(&mut burst.pending, change.path, change.subtree);
                 } else {
                     add_target(targets, change);
@@ -230,6 +243,7 @@ mod macos {
                     started: now,
                     last_event: now,
                     pending: BTreeMap::new(),
+                    collapsed: false,
                 });
             }
         }
@@ -651,6 +665,7 @@ mod macos {
             .context("reconcile configured watch roots")?;
         report_unreadable(&stats);
         if !sub.sink.lost.load(Ordering::Acquire)
+            && stats.entries_unreadable == 0
             && sub
                 .journal
                 .as_ref()
@@ -1537,6 +1552,344 @@ mod macos {
             assert_eq!(
                 result.unwrap_err().root_cause().to_string(),
                 "rearm complete"
+            );
+        }
+
+        #[test]
+        fn burst_coalescer_collapses_2000_file_storm_to_parent_subtree() {
+            let mut coalescer = BurstCoalescer::new();
+            let t0 = Instant::now();
+            let parent = Path::new("/tmp/storm_2000");
+
+            let mut batch: Vec<Change> = (0..2000)
+                .map(|i| make_change(parent.join(format!("file_{i:04}.txt")), i == 42))
+                .collect();
+            let mut targets = BTreeMap::new();
+            coalescer.ingest_batch(&mut batch, t0, &mut targets);
+
+            assert!(targets.is_empty());
+            assert!(coalescer.has_pending());
+            let burst = coalescer
+                .parents
+                .get(parent)
+                .and_then(|s| s.burst.as_ref())
+                .expect("active burst window for storm parent");
+            assert!(burst.collapsed);
+            assert_eq!(burst.pending.len(), 1);
+            assert_eq!(burst.pending.get(parent), Some(&true));
+
+            // Subsequent changes under the collapsed parent must stay O(1) without growing pending.
+            let t1 = t0 + Duration::from_secs(1);
+            let mut extra: Vec<Change> = (0..500)
+                .map(|i| make_change(parent.join(format!("extra_{i:04}.txt")), false))
+                .collect();
+            coalescer.ingest_batch(&mut extra, t1, &mut targets);
+            assert!(targets.is_empty());
+            let burst = coalescer
+                .parents
+                .get(parent)
+                .and_then(|s| s.burst.as_ref())
+                .expect("collapsed burst window remains active");
+            assert!(burst.collapsed);
+            assert_eq!(burst.pending.len(), 1);
+            assert_eq!(burst.pending.get(parent), Some(&true));
+
+            // Flushing emits `(parent, true)` so the entire directory is reconciled safely.
+            coalescer.flush_due(t1 + BURST_QUIET, &mut targets);
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets.get(parent), Some(&true));
+            assert!(!coalescer.has_pending());
+
+            // After flush, the parent recovers cleanly to uncollapsed tracking.
+            targets.clear();
+            let mut after = vec![make_change(parent.join("after.txt"), false)];
+            coalescer.ingest_batch(
+                &mut after,
+                t1 + BURST_QUIET + Duration::from_secs(2),
+                &mut targets,
+            );
+            assert_eq!(targets.get(&parent.join("after.txt")), Some(&false));
+            assert!(!coalescer.has_pending());
+        }
+
+        #[test]
+        fn burst_coalescer_model_check_1000_schedules() {
+            struct Rng(u64);
+            impl Rng {
+                fn next(&mut self) -> u64 {
+                    self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = self.0;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    z ^ (z >> 31)
+                }
+
+                fn range(&mut self, bound: usize) -> usize {
+                    (self.next() as usize) % bound
+                }
+            }
+
+            let is_covered = |targets: &BTreeMap<PathBuf, bool>, path: &Path, subtree: bool| {
+                targets.get(path).is_some_and(|&t_sub| !subtree || t_sub)
+                    || path
+                        .ancestors()
+                        .skip(1)
+                        .any(|anc| targets.get(anc) == Some(&true))
+            };
+
+            let assert_bounds = |coalescer: &BurstCoalescer| {
+                assert!(coalescer.parents.len() <= MAX_BURST_PARENTS);
+                for (parent, state) in &coalescer.parents {
+                    if let Some(burst) = &state.burst {
+                        assert!(burst.pending.len() <= MAX_BURST_PENDING_PER_PARENT);
+                        if burst.collapsed {
+                            assert_eq!(burst.pending.len(), 1);
+                            assert_eq!(burst.pending.get(parent), Some(&true));
+                        }
+                    }
+                }
+            };
+
+            let resolve_and_check_liveness =
+                |unresolved: &mut Vec<(PathBuf, bool, Instant)>,
+                 targets: &BTreeMap<PathBuf, bool>,
+                 now: Instant| {
+                    unresolved.retain(|(path, subtree, arrived_at)| {
+                        let covered = is_covered(targets, path, *subtree);
+                        if covered {
+                            let held = now.saturating_duration_since(*arrived_at);
+                            assert!(
+                                held <= BURST_MAX_HOLD,
+                                "liveness violated: held {held:?} > {BURST_MAX_HOLD:?} for {}",
+                                path.display()
+                            );
+                        }
+                        !covered
+                    });
+                };
+
+            let parent_dirs: Vec<PathBuf> = (0..300)
+                .map(|p| PathBuf::from(format!("/m/p_{p}")))
+                .collect();
+
+            let mut total_collapses = 0usize;
+            let mut total_evictions = 0usize;
+            let mut total_subtree_events = 0usize;
+
+            for sched in 0..1000_u64 {
+                let mut rng =
+                    Rng(0x5EED_CAFE_BABE_0001 ^ sched.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let mut coalescer = BurstCoalescer::new();
+                let mut now = Instant::now();
+                let mut unresolved: Vec<(PathBuf, bool, Instant)> = Vec::new();
+                let mut step_targets = BTreeMap::new();
+
+                let steps = match sched % 4 {
+                    0 => 16,
+                    1 => 10,
+                    2 => 18,
+                    _ => 24,
+                };
+
+                for step in 0..steps {
+                    let delta_ms = match sched % 4 {
+                        2 => 500 + rng.range(1500) as u64,
+                        _ => 50 + rng.range(2200) as u64,
+                    };
+                    let target_now = now + Duration::from_millis(delta_ms);
+                    while let Some(deadline) = coalescer.next_deadline() {
+                        if deadline > target_now {
+                            break;
+                        }
+                        now = deadline;
+                        step_targets.clear();
+                        coalescer.flush_due(now, &mut step_targets);
+                        assert_bounds(&coalescer);
+                        if !step_targets.is_empty() {
+                            resolve_and_check_liveness(&mut unresolved, &step_targets, now);
+                        }
+                    }
+                    now = target_now;
+                    step_targets.clear();
+                    coalescer.flush_due(now, &mut step_targets);
+                    assert_bounds(&coalescer);
+                    if !step_targets.is_empty() {
+                        resolve_and_check_liveness(&mut unresolved, &step_targets, now);
+                    }
+
+                    let mut batch = Vec::new();
+                    match sched % 4 {
+                        // Profile 0: exceed MAX_BURST_PARENTS (256) with mixed bursting and normal parents.
+                        0 if step == 0 => {
+                            let n_parents = 265 + rng.range(25);
+                            for (p, parent_dir) in parent_dirs.iter().enumerate().take(n_parents) {
+                                let count = if p < 4 { 66 } else { 1 };
+                                for f in 0..count {
+                                    let subtree = rng.range(8) == 0;
+                                    batch.push(make_change(
+                                        parent_dir.join(format!("f_{f}")),
+                                        subtree,
+                                    ));
+                                }
+                            }
+                        }
+                        // Profile 1: exceed MAX_BURST_PENDING_PER_PARENT (1024) in a hot parent.
+                        1 if step == 0 => {
+                            let hot = rng.range(8);
+                            let n_files = 1100 + rng.range(400);
+                            for f in 0..n_files {
+                                let subtree = rng.range(16) == 0;
+                                batch.push(make_change(
+                                    parent_dirs[hot].join(format!("s_{f}")),
+                                    subtree,
+                                ));
+                            }
+                        }
+                        // Profile 2: sustained storm on 1-3 parents testing BURST_MAX_HOLD liveness.
+                        2 => {
+                            let hot = rng.range(3);
+                            let count = if step == 0 { 70 } else { 5 + rng.range(30) };
+                            for _ in 0..count {
+                                let f = rng.range(200);
+                                let subtree = rng.range(5) == 0;
+                                batch.push(make_change(
+                                    parent_dirs[hot].join(format!("h_{f}")),
+                                    subtree,
+                                ));
+                            }
+                        }
+                        // Profile 3: arbitrary mixed traffic across parents, file counts, and subtrees.
+                        _ => {
+                            let count = 1 + rng.range(110);
+                            for _ in 0..count {
+                                let p = if rng.range(4) == 0 {
+                                    rng.range(4)
+                                } else {
+                                    rng.range(parent_dirs.len())
+                                };
+                                let f = rng.range(1400);
+                                let subtree = rng.range(6) == 0;
+                                batch.push(make_change(
+                                    parent_dirs[p].join(format!("r_{f}")),
+                                    subtree,
+                                ));
+                            }
+                        }
+                    }
+
+                    for change in &batch {
+                        if change.subtree {
+                            total_subtree_events += 1;
+                        }
+                        unresolved.push((change.path.clone(), change.subtree, now));
+                    }
+
+                    let prev_parents = coalescer.parents.len();
+                    let new_parents_hit = prev_parents == MAX_BURST_PARENTS;
+                    step_targets.clear();
+                    coalescer.ingest_batch(&mut batch, now, &mut step_targets);
+                    assert_bounds(&coalescer);
+                    if new_parents_hit && !step_targets.is_empty() {
+                        total_evictions += 1;
+                    }
+                    total_collapses += coalescer
+                        .parents
+                        .values()
+                        .filter(|s| s.burst.as_ref().is_some_and(|b| b.collapsed))
+                        .count();
+
+                    if !step_targets.is_empty() {
+                        resolve_and_check_liveness(&mut unresolved, &step_targets, now);
+                    }
+                }
+
+                // Drain remaining pending burst windows at their exact deadlines.
+                let mut guard = 0usize;
+                while let Some(deadline) = coalescer.next_deadline() {
+                    guard += 1;
+                    assert!(guard <= MAX_BURST_PARENTS + 4);
+                    now = deadline.max(now);
+                    step_targets.clear();
+                    coalescer.flush_due(now, &mut step_targets);
+                    assert_bounds(&coalescer);
+                    if !step_targets.is_empty() {
+                        resolve_and_check_liveness(&mut unresolved, &step_targets, now);
+                    }
+                }
+                assert!(!coalescer.has_pending());
+                assert!(
+                    unresolved.is_empty(),
+                    "schedule {sched} lost {} events",
+                    unresolved.len()
+                );
+            }
+
+            assert!(total_collapses > 0);
+            assert!(total_evictions > 0);
+            assert!(total_subtree_events > 0);
+        }
+
+        #[test]
+        fn reconcile_startup_withholds_checkpoint_when_entries_unreadable() {
+            use std::os::unix::fs::PermissionsExt;
+            if unsafe { libc::geteuid() } == 0 {
+                return;
+            }
+            let dir = TestDirectory::new();
+            let root = dir.0.join("root");
+            let private = root.join("private");
+            fs::create_dir_all(&private).unwrap();
+            fs::write(private.join("secret.txt"), "unreadable startup entry").unwrap();
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o0)).unwrap();
+
+            let db = absolute(&dir.0.join("index.sqlite")).unwrap();
+            let (mut conn, _lease) = open_write(&db, true).unwrap();
+            let coverage = Arc::new(
+                Coverage::new(
+                    db,
+                    &Scope {
+                        roots: vec![root],
+                        ..Scope::default()
+                    },
+                )
+                .unwrap(),
+            );
+            resume::install_invalidation(&conn).unwrap();
+
+            let (mut sub, attempt_resume) =
+                Subscription::start(&mut conn, &coverage, true, false, &|_, _| Ok(())).unwrap();
+            assert!(!attempt_resume);
+            assert!(sub.journal.is_some());
+            assert!(sub.cursor > 0);
+
+            reconcile_startup(&mut conn, &coverage, &mut sub, None).unwrap();
+            assert!(
+                sub.journal.is_none(),
+                "reconcile_startup must drop journal when entries_unreadable != 0"
+            );
+            assert!(
+                resume::Journal::open(&coverage, &configured_watches(&coverage))
+                    .unwrap()
+                    .load(&conn, &coverage.scope)
+                    .unwrap()
+                    .is_none(),
+                "reconcile_startup must withhold checkpoint when entries_unreadable != 0"
+            );
+
+            // Once permissions are restored and all entries are readable, checkpoint is persisted.
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+            let (mut sub_clean, _) =
+                Subscription::start(&mut conn, &coverage, true, false, &|_, _| Ok(())).unwrap();
+            assert!(sub_clean.journal.is_some());
+            reconcile_startup(&mut conn, &coverage, &mut sub_clean, None).unwrap();
+            assert!(sub_clean.journal.is_some());
+            assert!(
+                resume::Journal::open(&coverage, &configured_watches(&coverage))
+                    .unwrap()
+                    .load(&conn, &coverage.scope)
+                    .unwrap()
+                    .is_some(),
+                "reconcile_startup should save checkpoint once entries_unreadable == 0"
             );
         }
     }

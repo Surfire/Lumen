@@ -191,32 +191,9 @@ pub struct GemmaHomeStatus {
     pub expected_projector_sha256: String,
 }
 
-/// Returns the default per-user Gemma 2 asset directory (`%LOCALAPPDATA%\Lumen\Gemma2` on Windows).
+/// Returns the active Gemma 2 asset directory (portable `<exe_dir>/data/Gemma2` or per-user default).
 pub fn default_gemma_home() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return dir.join("Lumen").join("Gemma2");
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return profile
-                .join("AppData")
-                .join("Local")
-                .join("Lumen")
-                .join("Gemma2");
-        }
-    }
-    let base = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(".lumen").join("Gemma2")
+    crate::paths::gemma_home()
 }
 
 /// Inspects `home` for present Gemma 2 assets and `runtime/llama-server.exe` without mutating disk.
@@ -719,12 +696,10 @@ pub(crate) struct StreamWriteSpec<'a> {
     pub total_hint: Option<u64>,
 }
 
-#[cfg(any(windows, test))]
 struct PartFileGuard {
     path: Option<PathBuf>,
 }
 
-#[cfg(any(windows, test))]
 impl PartFileGuard {
     fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
@@ -735,7 +710,6 @@ impl PartFileGuard {
     }
 }
 
-#[cfg(any(windows, test))]
 impl Drop for PartFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
@@ -774,7 +748,6 @@ pub(crate) fn validate_dest_path(dest: &Path) -> Result<(PathBuf, OsString)> {
     Ok((parent, file_name))
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn stream_verified_to_file(
     spec: StreamWriteSpec<'_>,
     cancel: &AtomicBool,
@@ -878,7 +851,6 @@ pub(crate) fn stream_verified_to_file(
     Ok(())
 }
 
-#[cfg(any(windows, test))]
 fn apply_private_permissions_and_rename(part_path: &Path, dest: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -1771,6 +1743,138 @@ pub fn install_verified_runtime_archive(archive_path: &Path, runtime_dir: &Path)
     Ok(())
 }
 
+/// Asset kind recognized and verified during offline Gemma 2 import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OfflineGemmaImportKind {
+    Model,
+    Projector,
+    RuntimeArchive,
+}
+
+fn copy_verified_file_atomic(
+    src_path: &Path,
+    dest: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<()> {
+    let mut src_file = open_regular_no_follow(src_path)?;
+    let opened_meta = src_file
+        .metadata()
+        .with_context(|| format!("failed to stat opened file {}", src_path.display()))?;
+    ensure!(
+        opened_meta.is_file() && !is_non_resident_or_reparse(&opened_meta),
+        "refusing non-resident or non-regular file {}",
+        src_path.display()
+    );
+    let cancel = AtomicBool::new(false);
+    let spec = StreamWriteSpec {
+        dest,
+        expected_size: Some(expected_size),
+        max_bytes: expected_size,
+        expected_sha256,
+        total_hint: Some(expected_size),
+    };
+    let mut read_chunk = |buf: &mut [u8]| -> Result<usize> {
+        loop {
+            match src_file.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed reading {}", src_path.display()));
+                }
+            }
+        }
+    };
+    let mut on_progress = |_done: u64, _total: u64| {};
+    stream_verified_to_file(spec, &cancel, &mut read_chunk, &mut on_progress)
+}
+
+fn import_offline_gemma_asset_with_specs(
+    src_path: &Path,
+    home: &Path,
+    model_spec: (u64, &str),
+    projector_spec: (u64, &str),
+    cpu_runtime_spec: (u64, &str),
+    vulkan_runtime_spec: (u64, &str),
+) -> Result<OfflineGemmaImportKind> {
+    ensure!(!home.as_os_str().is_empty(), "Gemma home path is empty");
+    ensure!(
+        !home.components().any(|c| c == Component::ParentDir),
+        "Gemma home path must not contain '..'"
+    );
+    if let Ok(meta) = fs::symlink_metadata(home) {
+        ensure!(
+            meta.is_dir() && !meta.file_type().is_symlink() && !is_non_resident_or_reparse(&meta),
+            "Gemma home {} is not a local directory",
+            home.display()
+        );
+    }
+
+    let (byte_size, sha256_hex) = sha256_file_stream(src_path)?;
+    let model_sha = normalize_sha256_hex(model_spec.1)?;
+    let projector_sha = normalize_sha256_hex(projector_spec.1)?;
+    let cpu_sha = normalize_sha256_hex(cpu_runtime_spec.1)?;
+    let vulkan_sha = normalize_sha256_hex(vulkan_runtime_spec.1)?;
+
+    if byte_size == model_spec.0 && sha256_hex == model_sha {
+        copy_verified_file_atomic(
+            src_path,
+            &home.join(GEMMA_MODEL_FILENAME),
+            model_spec.0,
+            &model_sha,
+        )?;
+        return Ok(OfflineGemmaImportKind::Model);
+    }
+    if byte_size == projector_spec.0 && sha256_hex == projector_sha {
+        copy_verified_file_atomic(
+            src_path,
+            &home.join(GEMMA_PROJECTOR_FILENAME),
+            projector_spec.0,
+            &projector_sha,
+        )?;
+        return Ok(OfflineGemmaImportKind::Projector);
+    }
+    if (byte_size == cpu_runtime_spec.0 && sha256_hex == cpu_sha)
+        || (byte_size == vulkan_runtime_spec.0 && sha256_hex == vulkan_sha)
+    {
+        install_verified_runtime_archive(src_path, &home.join("runtime"))?;
+        return Ok(OfflineGemmaImportKind::RuntimeArchive);
+    }
+
+    bail!(
+        "offline asset {} failed verification (size={byte_size} bytes, sha256={sha256_hex}); expected pinned model, projector, or Windows llama.cpp runtime archive",
+        src_path.display()
+    );
+}
+
+/// Verifies a locally staged offline Gemma 2 asset (model, projector, or Windows runtime archive)
+/// by streaming its byte size and SHA-256 once before atomically installing it into `home`.
+pub fn import_offline_gemma_asset(src_path: &Path, home: &Path) -> Result<OfflineGemmaImportKind> {
+    let (_, cpu_size, cpu_sha) = runtime_archive_spec(&HardwareCapability {
+        vulkan_available: false,
+        gpu_name: None,
+        vram_mb: 0,
+        avx2_available: false,
+        recommended_backend: compute_recommended_backend(false, false),
+    });
+    let (_, vulkan_size, vulkan_sha) = runtime_archive_spec(&HardwareCapability {
+        vulkan_available: true,
+        gpu_name: Some("Vulkan".to_string()),
+        vram_mb: 0,
+        avx2_available: false,
+        recommended_backend: compute_recommended_backend(true, true),
+    });
+    import_offline_gemma_asset_with_specs(
+        src_path,
+        home,
+        (GEMMA_MODEL_SIZE, GEMMA_MODEL_SHA256),
+        (GEMMA_PROJECTOR_SIZE, GEMMA_PROJECTOR_SHA256),
+        (cpu_size, cpu_sha),
+        (vulkan_size, vulkan_sha),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2266,6 +2370,107 @@ mod tests {
             exe_bytes
         );
         assert!(runtime_dir.join("runtime-manifest.json").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_offline_gemma_asset_classifies_installs_and_rejects_unverified_files() {
+        let dir = unique_temp_dir("offline-import");
+        let staging = dir.join("staging");
+        let home = dir.join("Gemma2");
+        fs::create_dir_all(&staging).unwrap();
+
+        // Unverified file is rejected with clear size/sha256 mismatch and leaves `home` untouched.
+        let bogus_path = staging.join(GEMMA_MODEL_FILENAME);
+        fs::write(&bogus_path, b"not-a-real-gemma-model").unwrap();
+        let err = import_offline_gemma_asset(&bogus_path, &home).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("size=22"), "unexpected error: {msg}");
+        assert!(msg.contains("sha256="), "unexpected error: {msg}");
+        assert!(!home.exists());
+
+        // Symlink source is rejected without copying.
+        #[cfg(unix)]
+        {
+            let link_path = staging.join("symlink-model.gguf");
+            std::os::unix::fs::symlink(&bogus_path, &link_path).unwrap();
+            assert!(import_offline_gemma_asset(&link_path, &home).is_err());
+            assert!(!home.exists());
+        }
+
+        // Verify Model, Projector, and RuntimeArchive classification regardless of source filename.
+        let model_bytes = b"offline-model-payload";
+        let projector_bytes = b"offline-projector-payload";
+        let cpu_zip_path = staging.join("arbitrary-cpu.bin");
+        write_synthetic_zip(
+            &cpu_zip_path,
+            &[SyntheticZipEntry::File("llama-server.exe", b"MZ-server")],
+        );
+        let cpu_zip_bytes = fs::read(&cpu_zip_path).unwrap();
+        let vulkan_zip_bytes = b"unused-vulkan-zip-placeholder";
+
+        let model_src = staging.join("download-1.tmp");
+        let projector_src = staging.join("download-2.tmp");
+        fs::write(&model_src, model_bytes).unwrap();
+        fs::write(&projector_src, projector_bytes).unwrap();
+
+        let model_spec = (model_bytes.len() as u64, sha256_hex(model_bytes));
+        let projector_spec = (projector_bytes.len() as u64, sha256_hex(projector_bytes));
+        let cpu_spec = (cpu_zip_bytes.len() as u64, sha256_hex(&cpu_zip_bytes));
+        let vulkan_spec = (vulkan_zip_bytes.len() as u64, sha256_hex(vulkan_zip_bytes));
+
+        assert_eq!(
+            import_offline_gemma_asset_with_specs(
+                &model_src,
+                &home,
+                (model_spec.0, &model_spec.1),
+                (projector_spec.0, &projector_spec.1),
+                (cpu_spec.0, &cpu_spec.1),
+                (vulkan_spec.0, &vulkan_spec.1),
+            )
+            .unwrap(),
+            OfflineGemmaImportKind::Model
+        );
+        assert_eq!(
+            fs::read(home.join(GEMMA_MODEL_FILENAME)).unwrap(),
+            model_bytes
+        );
+
+        assert_eq!(
+            import_offline_gemma_asset_with_specs(
+                &projector_src,
+                &home,
+                (model_spec.0, &model_spec.1),
+                (projector_spec.0, &projector_spec.1),
+                (cpu_spec.0, &cpu_spec.1),
+                (vulkan_spec.0, &vulkan_spec.1),
+            )
+            .unwrap(),
+            OfflineGemmaImportKind::Projector
+        );
+        assert_eq!(
+            fs::read(home.join(GEMMA_PROJECTOR_FILENAME)).unwrap(),
+            projector_bytes
+        );
+
+        assert_eq!(
+            import_offline_gemma_asset_with_specs(
+                &cpu_zip_path,
+                &home,
+                (model_spec.0, &model_spec.1),
+                (projector_spec.0, &projector_spec.1),
+                (cpu_spec.0, &cpu_spec.1),
+                (vulkan_spec.0, &vulkan_spec.1),
+            )
+            .unwrap(),
+            OfflineGemmaImportKind::RuntimeArchive
+        );
+        assert_eq!(
+            fs::read(home.join("runtime").join("llama-server.exe")).unwrap(),
+            b"MZ-server"
+        );
+        assert!(home.join("runtime").join("runtime-manifest.json").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

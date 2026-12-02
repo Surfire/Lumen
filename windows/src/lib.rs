@@ -13,6 +13,7 @@ pub mod gemma_runtime;
 pub mod hotkey;
 pub mod icons;
 pub mod mft;
+pub mod paths;
 pub mod preview;
 pub mod protocol;
 pub mod quick_switch;

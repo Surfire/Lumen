@@ -37,6 +37,11 @@ pub struct FrecencyStore {
 }
 
 impl FrecencyStore {
+    /// Returns the default `frecency.json` path (portable or per-user).
+    pub fn default_path() -> PathBuf {
+        crate::paths::lumen_data_dir().join("frecency.json")
+    }
+
     /// Creates an in-memory store backed by `path` without touching disk.
     pub fn with_path(path: impl AsRef<Path>) -> Self {
         Self {

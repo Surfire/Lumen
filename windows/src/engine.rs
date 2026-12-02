@@ -3,8 +3,8 @@
 use crate::protocol::{ExternalVolumeView, FileDiagnosisView, IndexScopeView, IndexStatusView};
 use anyhow::Result;
 use lumen::{
-    DiagnoseReason, GemmaSearchSession, Hit, Mode, ScanStats, Scope, SearchSession, scan,
-    standard_database,
+    DiagnoseReason, GemmaSearchSession, Hit, LocalOpenAiConfig, LocalOpenAiWorker, Mode, ScanStats,
+    Scope, SearchSession, SemanticSearchSession, scan,
 };
 use serde::Deserialize;
 use std::fs;
@@ -53,6 +53,7 @@ pub struct EngineHandle {
     session: Arc<Mutex<Option<SearchSession>>>,
     slow_session: Arc<Mutex<Option<SearchSession>>>,
     gemma_session: Arc<Mutex<Option<GemmaSearchSession>>>,
+    local_openai_session: Arc<Mutex<Option<(LocalOpenAiConfig, SemanticSearchSession)>>>,
     last_gemma_used: Arc<Mutex<Option<Instant>>>,
     gemma_reaper_running: Arc<AtomicBool>,
     gemma_reaper_signal: Arc<(Mutex<bool>, Condvar)>,
@@ -68,7 +69,15 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn open_default() -> Result<Self> {
-        Self::open(&standard_database())
+        Self::open(&crate::paths::database_path())
+    }
+
+    /// Validates a loopback Local OpenAI endpoint and probes its embedding vector dimensions.
+    pub fn test_local_openai_embedding(
+        url: &str,
+        model: &str,
+    ) -> std::result::Result<usize, String> {
+        test_local_openai_embedding(url, model)
     }
 
     pub fn open(db_path: &Path) -> Result<Self> {
@@ -85,6 +94,7 @@ impl EngineHandle {
             session: Arc::new(Mutex::new(session)),
             slow_session: Arc::new(Mutex::new(None)),
             gemma_session: Arc::new(Mutex::new(None)),
+            local_openai_session: Arc::new(Mutex::new(None)),
             last_gemma_used: Arc::new(Mutex::new(None)),
             gemma_reaper_running: Arc::new(AtomicBool::new(false)),
             gemma_reaper_signal: Arc::new((Mutex::new(false), Condvar::new())),
@@ -146,9 +156,12 @@ impl EngineHandle {
         }
     }
 
-    /// Clears any cached `GemmaSearchSession` and its idle-tracking timestamp.
+    /// Clears any cached `GemmaSearchSession` and Local OpenAI semantic session.
     pub fn reset_gemma_session(&self) {
         if let Ok(mut guard) = self.gemma_session.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.local_openai_session.lock() {
             *guard = None;
         }
         if let Ok(mut used) = self.last_gemma_used.lock() {
@@ -1138,7 +1151,7 @@ impl EngineHandle {
         if image_vectors == 0 {
             return false;
         }
-        lumen::GemmaModel::installed(None).is_ok_and(|model| {
+        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home())).is_ok_and(|model| {
             let st = model.install_status();
             st.has_model && st.has_projector && st.has_runtime
         })
@@ -1156,7 +1169,7 @@ impl EngineHandle {
         if !searchable {
             return false;
         }
-        lumen::GemmaModel::installed(None).is_ok_and(|model| {
+        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home())).is_ok_and(|model| {
             let st = model.install_status();
             st.has_model && st.has_runtime
         })
@@ -1182,7 +1195,7 @@ impl EngineHandle {
             self.mark_gemma_used();
             return Ok(true);
         }
-        let model = lumen::GemmaModel::installed(None)?;
+        let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
         let st = model.install_status();
         if !st.has_model || !st.has_runtime {
             return Ok(false);
@@ -1222,6 +1235,47 @@ impl EngineHandle {
         }
     }
 
+    /// Runs semantic text search ONLY if the configured backend session (`"gemma"` or `"local_openai"`)
+    /// is already warm in memory for that exact configuration (never blocks or connects on keystrokes).
+    pub fn try_search_semantic_cached_with_config(
+        &self,
+        query: &str,
+        limit: usize,
+        backend: &str,
+        local_url: &str,
+        local_model: &str,
+    ) -> Option<Vec<Hit>> {
+        if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
+            return self.try_search_semantic_cached(query, limit);
+        }
+        let trimmed = query.trim();
+        let trimmed_model = local_model.trim();
+        if !self.db_path.exists()
+            || trimmed.is_empty()
+            || trimmed_model.is_empty()
+            || !lumen::query_allows_semantic(trimmed)
+            || lumen::validate_loopback_url(local_url).is_err()
+        {
+            return None;
+        }
+        let cfg = LocalOpenAiConfig {
+            url: local_url.trim().to_string(),
+            model: trimmed_model.to_string(),
+        };
+        let mut guard = self.local_openai_session.try_lock().ok()?;
+        let (cached_cfg, session) = guard.as_mut()?;
+        if *cached_cfg != cfg {
+            return None;
+        }
+        match session.search(trimmed, limit) {
+            Ok(hits) => Some(hits),
+            Err(_) => {
+                *guard = None;
+                None
+            }
+        }
+    }
+
     /// Runs `img <query>` image search ONLY if `GemmaSearchSession` is already warm in memory.
     /// Returns `None` without blocking when cold or warming so keystroke handlers never stall the UI thread.
     pub fn try_search_images_cached(&self, query: &str, limit: usize) -> Option<Result<Vec<Hit>>> {
@@ -1252,7 +1306,7 @@ impl EngineHandle {
             .lock()
             .map_err(|_| anyhow::anyhow!("gemma session lock poisoned"))?;
         if guard.is_none() {
-            let model = lumen::GemmaModel::installed(None)?;
+            let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
             let st = model.install_status();
             if !st.has_model || !st.has_projector || !st.has_runtime {
                 return Ok(Vec::new());
@@ -1291,7 +1345,7 @@ impl EngineHandle {
             if !cov.searchable() {
                 return Ok(Vec::new());
             }
-            let model = lumen::GemmaModel::installed(None)?;
+            let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
             let st = model.install_status();
             if !st.has_model || !st.has_runtime {
                 return Ok(Vec::new());
@@ -1310,13 +1364,163 @@ impl EngineHandle {
         res
     }
 
+    /// Lazily opens and queries either built-in Gemma or loopback Local OpenAI semantic search.
+    pub fn search_semantic_with_config(
+        &self,
+        query: &str,
+        limit: usize,
+        backend: &str,
+        local_url: &str,
+        local_model: &str,
+    ) -> Result<Vec<Hit>> {
+        if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
+            return self.search_semantic(query, limit);
+        }
+        let trimmed = query.trim();
+        if trimmed.is_empty() || !lumen::query_allows_semantic(trimmed) {
+            return Ok(Vec::new());
+        }
+        lumen::validate_loopback_url(local_url)?;
+        let trimmed_model = local_model.trim();
+        anyhow::ensure!(
+            !trimmed_model.is_empty(),
+            "local OpenAI embedding model must not be empty"
+        );
+        if !self.db_path.exists() || self.local_openai_coverage_count(local_url, trimmed_model) == 0
+        {
+            return Ok(Vec::new());
+        }
+        let cfg = LocalOpenAiConfig {
+            url: local_url.trim().to_string(),
+            model: trimmed_model.to_string(),
+        };
+        let mut guard = self
+            .local_openai_session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("local OpenAI session lock poisoned"))?;
+        let needs_open = guard
+            .as_ref()
+            .is_none_or(|(cached_cfg, _)| *cached_cfg != cfg);
+        if needs_open {
+            let session = SemanticSearchSession::open_local_openai(&self.db_path, &cfg, None)?;
+            *guard = Some((cfg, session));
+        }
+        let (_, session) = guard.as_mut().expect("local OpenAI session initialized");
+        let res = session.search(trimmed, limit);
+        if res.is_err() {
+            *guard = None;
+        }
+        res
+    }
+
+    /// Reads stored Local OpenAI text chunk coverage from SQLite without probing the network.
+    pub fn local_openai_coverage_count(&self, url: &str, model: &str) -> u64 {
+        if !self.db_path.exists() {
+            return 0;
+        }
+        let trimmed_model = model.trim();
+        if trimmed_model.is_empty()
+            || lumen::validate_loopback_url(url).is_err()
+            || lumen::local_openai::sanitize_model_name(trimmed_model).is_empty()
+        {
+            return 0;
+        }
+        let Ok(conn) = lumen::open_read(&self.db_path) else {
+            return 0;
+        };
+        let Some((model_id, dims)) =
+            resolve_stored_local_openai_model_from_db(&conn, trimmed_model)
+        else {
+            return 0;
+        };
+        lumen::local_openai_coverage(&conn, &model_id, dims)
+            .ok()
+            .map(|cov| u64::try_from(cov.embedded_chunks.max(0)).unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    /// Drains pending content extraction and text/image embeddings for `"gemma"` or `"local_openai"`.
+    pub fn run_embedding_index_now(
+        &self,
+        backend: &str,
+        local_url: &str,
+        local_model: &str,
+    ) -> Result<(usize, usize)> {
+        if crate::settings::normalize_embedding_backend(backend) != "local_openai" {
+            return self.run_gemma_index_now();
+        }
+        anyhow::ensure!(
+            self.db_path.exists(),
+            "Index database has not been created yet"
+        );
+        lumen::validate_loopback_url(local_url)?;
+        let trimmed_model = local_model.trim();
+        anyhow::ensure!(
+            !trimmed_model.is_empty(),
+            "Local OpenAI embedding model must not be empty"
+        );
+        let cfg = LocalOpenAiConfig {
+            url: local_url.trim().to_string(),
+            model: trimmed_model.to_string(),
+        };
+
+        let saved_scope = self.saved_scope();
+        if saved_scope
+            .as_ref()
+            .is_some_and(|s| s.documents && s.content_roots.is_some())
+        {
+            let stop = AtomicBool::new(false);
+            let _ = lumen::ContentBatch::stream(&self.db_path, 64, &stop, |batch| {
+                if batch.pending == 0 || (batch.processed == 0 && batch.skipped == 0) {
+                    stop.store(true, Ordering::Release);
+                }
+                Ok(())
+            });
+        }
+
+        let docs_enabled = lumen::open_read(&self.db_path)
+            .and_then(|conn| lumen::gemma_coverage(&conn))
+            .is_ok_and(|cov| cov.documents_enabled);
+        anyhow::ensure!(
+            docs_enabled,
+            "Enable Document Indexing and select at least one content folder in Index settings first"
+        );
+
+        let mut semantic_indexed = 0usize;
+        let stop = AtomicBool::new(false);
+        let mut batches = 0usize;
+        lumen::EmbedBatch::stream(
+            &self.db_path,
+            lumen::ModelBackend::LocalOpenAi(&cfg),
+            64,
+            &stop,
+            |batch| {
+                semantic_indexed = semantic_indexed.saturating_add(batch.new_embeddings);
+                batches += 1;
+                if batches >= 64 || !batch.has_more {
+                    stop.store(true, Ordering::Release);
+                }
+                Ok(())
+            },
+        )?;
+
+        if semantic_indexed > 0
+            && let Ok(mut guard) = self.local_openai_session.lock()
+        {
+            *guard = None;
+        }
+        let _ = self.reload();
+        let _ = self.refresh_cached_status();
+        Ok((semantic_indexed, 0))
+    }
+
     /// Verifies local Gemma 2 assets and drains pending text semantic & image embedding batches.
     pub fn run_gemma_index_now(&self) -> Result<(usize, usize)> {
         anyhow::ensure!(
             self.db_path.exists(),
             "Index database has not been created yet"
         );
-        let model = lumen::GemmaModel::installed(None)?;
+        let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
         model.inspect(false)?;
 
         let saved_scope = self.saved_scope();
@@ -1544,6 +1748,75 @@ fn diagnose_reason_code(reason: DiagnoseReason) -> String {
         .ok()
         .and_then(|val| val.as_str().map(str::to_owned))
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Strictly validates a loopback Local OpenAI URL and model name, connects, and probes embedding dimensions.
+pub fn test_local_openai_embedding(url: &str, model: &str) -> std::result::Result<usize, String> {
+    let trimmed_model = model.trim();
+    if trimmed_model.is_empty() {
+        return Err("Local OpenAI embedding model must not be empty".to_string());
+    }
+    lumen::validate_loopback_url(url).map_err(|e| format!("{e:#}"))?;
+    let cfg = LocalOpenAiConfig {
+        url: url.trim().to_string(),
+        model: trimmed_model.to_string(),
+    };
+    let worker = LocalOpenAiWorker::new(&cfg).map_err(|e| format!("{e:#}"))?;
+    let (_model_id, dims) = worker.probe().map_err(|e| format!("{e:#}"))?;
+    Ok(dims)
+}
+
+fn parse_prefixed_model_dims(model_id: &str, prefix: &str) -> Option<usize> {
+    let suffix = model_id.strip_prefix(prefix)?;
+    let dims: usize = suffix.parse().ok()?;
+    (8..=4096).contains(&dims).then_some(dims)
+}
+
+fn resolve_stored_local_openai_model_from_db(
+    conn: &rusqlite::Connection,
+    model_name: &str,
+) -> Option<(String, usize)> {
+    let has_store: bool = conn
+        .query_row(
+            "SELECT count(*)=2 FROM sqlite_schema WHERE type='table' AND name IN ('semantic_vector','semantic_chunk')",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    if !has_store {
+        return None;
+    }
+    let prefix = format!(
+        "openai-local:{}@",
+        lumen::local_openai::sanitize_model_name(model_name)
+    );
+    let mut upper = prefix.clone();
+    upper.pop();
+    upper.push('A');
+
+    if let Ok(Some(model_id)) = conn.query_row(
+        "SELECT model FROM semantic_vector_count WHERE model >= ?1 AND model < ?2 ORDER BY vectors DESC, model ASC LIMIT 1",
+        rusqlite::params![&prefix, &upper],
+        |row| row.get::<_, String>(0),
+    )
+    .map(Some)
+    .or_else(|err| match err {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        other => Err(other),
+    }) && let Some(dims) = parse_prefixed_model_dims(&model_id, &prefix)
+    {
+        return Some((model_id, dims));
+    }
+
+    if let Ok(model_id) = conn.query_row(
+        "SELECT model FROM semantic_vector WHERE model >= ?1 AND model < ?2 LIMIT 1",
+        rusqlite::params![&prefix, &upper],
+        |row| row.get::<_, String>(0),
+    ) && let Some(dims) = parse_prefixed_model_dims(&model_id, &prefix)
+    {
+        return Some((model_id, dims));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2160,5 +2433,225 @@ mod tests {
             None
         );
         assert_eq!(engine.pdf_matched_page(&pdf_path_str, None), None);
+    }
+
+    #[test]
+    fn local_openai_probe_index_coverage_and_cached_search_roundtrip() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_server);
+
+        let server = std::thread::spawn(move || {
+            let vector_for = |text: &str| -> Vec<f32> {
+                let mut vec = vec![0.0_f32; 16];
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("solar") || lower.contains("photovoltaic") {
+                    vec[0] = 1.0;
+                } else {
+                    vec[1] = 1.0;
+                }
+                vec
+            };
+
+            while !stop_clone.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut n = 0usize;
+                        loop {
+                            match stream.read(&mut buf[n..]) {
+                                Ok(0) => break,
+                                Ok(read) => {
+                                    n += read;
+                                    if let Some(hdr_end) =
+                                        buf[..n].windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let headers = String::from_utf8_lossy(&buf[..hdr_end]);
+                                        let content_len = headers
+                                            .lines()
+                                            .find_map(|line| {
+                                                let (k, v) = line.split_once(':')?;
+                                                k.trim()
+                                                    .eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(0);
+                                        if n >= hdr_end + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(err)
+                                    if err.kind() == std::io::ErrorKind::WouldBlock
+                                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let Some((_, body)) = req.split_once("\r\n\r\n") else {
+                            continue;
+                        };
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body).unwrap_or_default();
+                        let inputs: Vec<String> = parsed["input"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let data: Vec<serde_json::Value> = inputs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, text)| {
+                                serde_json::json!({
+                                    "index": i,
+                                    "embedding": vector_for(text),
+                                })
+                            })
+                            .collect();
+                        let payload =
+                            serde_json::to_string(&serde_json::json!({ "data": data })).unwrap();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/v1");
+        let model = "nomic-embed-text";
+
+        // Rejects empty model and non-loopback / https endpoints strictly.
+        assert!(test_local_openai_embedding(&url, "   ").is_err());
+        assert!(test_local_openai_embedding("https://api.openai.com/v1", model).is_err());
+        assert!(test_local_openai_embedding("http://192.168.1.25:11434/v1", model).is_err());
+        assert_eq!(test_local_openai_embedding(&url, model).unwrap(), 16);
+
+        let temp = make_temp_dir("local-openai-engine");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(
+            docs.join("solar-guide.txt"),
+            "Solar photovoltaic panel installation tilt angle guide for winter sun.\n",
+        )
+        .unwrap();
+        fs::write(
+            docs.join("recipe.txt"),
+            "Sourdough starter hydration ratio and oven baking schedule.\n",
+        )
+        .unwrap();
+
+        let db_path = temp.0.join("index.sqlite");
+        let engine = EngineHandle::open(&db_path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine
+            .apply_scope_and_reindex(
+                IndexScopeView {
+                    roots: vec![docs.to_string_lossy().into_owned()],
+                    allow: Vec::new(),
+                    deny: Vec::new(),
+                    documents: true,
+                    content_roots: vec![docs.to_string_lossy().into_owned()],
+                    image_ocr: false,
+                    enable_images: false,
+                },
+                move |evt| {
+                    let _ = tx.send(evt);
+                },
+            )
+            .unwrap();
+        while let Ok(evt) = rx.recv_timeout(Duration::from_secs(10)) {
+            if evt == EngineEvent::Ready {
+                break;
+            }
+            assert_ne!(evt, EngineEvent::ReindexFailed);
+        }
+
+        assert_eq!(engine.local_openai_coverage_count(&url, model), 0);
+        assert!(
+            engine
+                .try_search_semantic_cached_with_config(
+                    "solar panel",
+                    5,
+                    "local_openai",
+                    &url,
+                    model
+                )
+                .is_none()
+        );
+        assert!(
+            engine
+                .search_semantic_with_config(
+                    "solar panel",
+                    5,
+                    "local_openai",
+                    "https://evil.example/v1",
+                    model
+                )
+                .is_err()
+        );
+
+        let (indexed, images) = engine
+            .run_embedding_index_now("local_openai", &url, model)
+            .expect("index local openai embeddings");
+        assert_eq!(indexed, 2);
+        assert_eq!(images, 0);
+        assert_eq!(engine.local_openai_coverage_count(&url, model), 2);
+        assert_eq!(
+            engine.local_openai_coverage_count("https://evil.example/v1", model),
+            0
+        );
+
+        let hits = engine
+            .search_semantic_with_config("solar panel", 5, "local_openai", &url, model)
+            .expect("semantic search via local openai");
+        assert_eq!(
+            hits.first().map(|h| h.name.as_str()),
+            Some("solar-guide.txt")
+        );
+
+        // Warm cache returns hits on keystroke fast-path for matching config, and misses on config mismatch.
+        let cached = engine
+            .try_search_semantic_cached_with_config("solar panel", 5, "local_openai", &url, model)
+            .expect("warm local openai cache hit");
+        assert_eq!(
+            cached.first().map(|h| h.name.as_str()),
+            Some("solar-guide.txt")
+        );
+        assert!(
+            engine
+                .try_search_semantic_cached_with_config(
+                    "solar panel",
+                    5,
+                    "local_openai",
+                    &url,
+                    "different-model"
+                )
+                .is_none()
+        );
+
+        stop_server.store(true, Ordering::Release);
+        let _ = server.join();
     }
 }

@@ -1,8 +1,6 @@
 //! User text snippets library and strictly single-pass template expansion.
 
-use crate::clipboard::{
-    bounded_non_empty_text, current_unix_secs, default_lumen_data_dir, truncate_utf8_boundary,
-};
+use crate::clipboard::{bounded_non_empty_text, current_unix_secs, truncate_utf8_boundary};
 use crate::protocol::SnippetItemView;
 use crate::security::{ensure_private_dir, write_private_atomic};
 use anyhow::{Context, Result, bail};
@@ -257,9 +255,9 @@ pub struct SnippetLibrary {
 }
 
 impl SnippetLibrary {
-    /// Returns the default per-user `snippets.json` path.
+    /// Returns the default `snippets.json` path (portable or per-user).
     pub fn default_path() -> PathBuf {
-        default_lumen_data_dir()
+        crate::paths::lumen_data_dir()
             .join("Snippets")
             .join("snippets.json")
     }

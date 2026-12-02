@@ -2378,7 +2378,7 @@ fn parse_pdf_version(header: &[u8]) -> Option<String> {
 }
 
 fn lookup_pdf_excerpt(path_str: &str, query: Option<&str>) -> Option<String> {
-    let db_path = lumen::standard_database();
+    let db_path = crate::paths::database_path();
     if !db_path.is_file() {
         return None;
     }

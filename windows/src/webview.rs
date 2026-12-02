@@ -147,28 +147,9 @@ pub fn decode_ui_message(raw_json: &str) -> Result<UiToHost> {
     }
 }
 
-/// Returns the default WebView2 user-data directory (`%LOCALAPPDATA%\Lumen\WebView2`).
+/// Returns the default WebView2 user-data directory (portable or per-user).
 pub fn default_user_data_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return local_app_data.join("Lumen").join("WebView2");
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return profile
-                .join("AppData")
-                .join("Local")
-                .join("Lumen")
-                .join("WebView2");
-        }
-    }
-    std::env::temp_dir().join("Lumen").join("WebView2")
+    crate::paths::webview_user_data_dir()
 }
 
 /// Queries the installed Evergreen WebView2 runtime version string on Windows.

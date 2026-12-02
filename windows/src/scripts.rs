@@ -196,32 +196,16 @@ pub struct ScriptCatalog {
 }
 
 impl ScriptCatalog {
-    /// Returns the default per-user scripts folder (`%LOCALAPPDATA%\Lumen\Scripts`).
+    /// Returns the default scripts folder (portable or per-user).
     pub fn default_folder() -> PathBuf {
         #[cfg(windows)]
         {
-            if let Some(dir) = std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return dir.join("Lumen").join("Scripts");
-            }
-            if let Some(profile) = std::env::var_os("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return profile
-                    .join("AppData")
-                    .join("Local")
-                    .join("Lumen")
-                    .join("Scripts");
-            }
+            crate::paths::lumen_data_dir().join("Scripts")
         }
-        let base = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        base.join(".lumen").join("scripts")
+        #[cfg(not(windows))]
+        {
+            crate::paths::lumen_data_dir().join("scripts")
+        }
     }
 
     /// Non-recursively scans `folder` (or default folder if `None`), rejecting symlinks & cloud placeholders.

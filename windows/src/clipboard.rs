@@ -115,29 +115,9 @@ pub(crate) fn collapse_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Returns the per-user Lumen application data root (`%LOCALAPPDATA%\Lumen` on Windows,
-/// `$HOME/.lumen` on non-Windows).
+/// Returns the active Lumen application data root (portable or per-user default).
 pub(crate) fn default_lumen_data_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return dir.join("Lumen");
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return profile.join("AppData").join("Local").join("Lumen");
-        }
-    }
-    let base = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(".lumen")
+    crate::paths::lumen_data_dir()
 }
 
 /// Returns the current Unix epoch timestamp in seconds.

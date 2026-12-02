@@ -67,6 +67,10 @@
     previewPopoutLabel: document.getElementById("preview-popout-label"),
     previewCloseBtn: document.getElementById("preview-close-btn"),
     previewSheets: document.getElementById("preview-sheets"),
+    previewPages: document.getElementById("preview-pages"),
+    previewPagePrev: document.getElementById("preview-page-prev"),
+    previewPageIndicator: document.getElementById("preview-page-indicator"),
+    previewPageNext: document.getElementById("preview-page-next"),
     previewLoading: document.getElementById("preview-loading"),
     previewLoadingText: document.getElementById("preview-loading-text"),
     previewLoadingPath: document.getElementById("preview-loading-path"),
@@ -251,6 +255,24 @@
       return uri;
     }
     return null;
+  }
+
+  function isClipboardImageBadge(badge) {
+    const norm = String(badge || "").trim().toLowerCase();
+    return norm === "img" || norm === "image" || norm === "图片";
+  }
+
+  function isClipboardFilesBadge(badge) {
+    const norm = String(badge || "").trim().toLowerCase();
+    return norm === "files" || norm === "file" || norm === "文件";
+  }
+
+  function isClipboardImageRow(row, iconUri) {
+    return Boolean(row && row.kind === "clipboard_item" && iconUri);
+  }
+
+  function isClipboardFilesRow(row) {
+    return Boolean(row && row.kind === "clipboard_item" && isClipboardFilesBadge(row.category_badge));
   }
 
   function isAllowedPreviewUrl(url) {
@@ -449,6 +471,36 @@
     }
 
     if (kind === "clipboard_item") {
+      if (isClipboardFilesRow(row)) {
+        return createSvgElement("0 0 16 16", [
+          {
+            attrs: {
+              d: "M5 2.2h4.6L12.8 5.4v6.8a1.2 1.2 0 0 1-1.2 1.2H5a1.2 1.2 0 0 1-1.2-1.2V3.4A1.2 1.2 0 0 1 5 2.2Z",
+              fill: "currentColor",
+              opacity: "0.14",
+            },
+          },
+          {
+            attrs: {
+              d: "M5 2.2h4.6L12.8 5.4v6.8a1.2 1.2 0 0 1-1.2 1.2H5a1.2 1.2 0 0 1-1.2-1.2V3.4A1.2 1.2 0 0 1 5 2.2Z",
+              fill: "none",
+              stroke: "currentColor",
+              "stroke-width": "1.2",
+              "stroke-linejoin": "round",
+            },
+          },
+          {
+            attrs: {
+              d: "M9.4 2.2v3.2h3.4M2.4 5.4v7.2a1.4 1.4 0 0 0 1.4 1.4h6.4",
+              fill: "none",
+              stroke: "currentColor",
+              "stroke-width": "1.15",
+              "stroke-linecap": "round",
+              "stroke-linejoin": "round",
+            },
+          },
+        ]);
+      }
       return createSvgElement("0 0 16 16", [
         {
           tag: "rect",
@@ -1019,21 +1071,31 @@
   }
 
   function createResultRowNode(row, index, selected, isQuickSwitchSynth) {
+    const iconUri = sanitizeIconUri(row.icon_data_uri);
+    const isClipImg = isClipboardImageRow(row, iconUri);
+    const isClipFiles = isClipboardFilesRow(row);
+
     const el = document.createElement("div");
     el.className = "result-row" +
       (row.has_preview && row.snippet ? " is-preview-row" : "") +
+      (isClipImg ? " is-clipboard-image" : "") +
+      (isClipFiles ? " is-clipboard-files" : "") +
       (selected ? " is-selected" : "");
     el.setAttribute("role", "option");
     el.setAttribute("aria-selected", selected ? "true" : "false");
     el.dataset.index = String(index);
+    if (row.id !== undefined && row.id !== null) {
+      el.dataset.rowId = String(row.id);
+    }
 
     const iconWrap = document.createElement("div");
-    iconWrap.className = "row-icon" + (row.kind === "settings" ? " row-icon--settings" : "");
-    const iconUri = sanitizeIconUri(row.icon_data_uri);
+    iconWrap.className = "row-icon" +
+      (row.kind === "settings" ? " row-icon--settings" : "") +
+      (isClipImg ? " row-icon--thumb" : "");
     if (iconUri) {
       iconWrap.classList.add("has-img");
       const img = document.createElement("img");
-      img.className = "row-icon-img";
+      img.className = "row-icon-img" + (isClipImg ? " row-icon-img--thumb" : "");
       img.src = iconUri;
       img.alt = "";
       iconWrap.appendChild(img);
@@ -1083,10 +1145,10 @@
       badges.appendChild(cloudBadge);
     } else if (row.category_badge) {
       const catBadge = document.createElement("span");
-      const badgeNorm = String(row.category_badge).trim().toLowerCase();
       catBadge.className = "row-badge" +
         (row.kind === "settings" ? " row-badge--settings" : "") +
-        (badgeNorm === "img" || badgeNorm === "image" ? " row-badge--img" : "");
+        (isClipboardImageBadge(row.category_badge) ? " row-badge--img" : "") +
+        (isClipboardFilesBadge(row.category_badge) ? " row-badge--files" : "");
       catBadge.textContent = row.category_badge;
       badges.appendChild(catBadge);
     }
@@ -1255,6 +1317,67 @@
     scrollSelectedRowIntoView();
   }
 
+  function applyPatchedIcons(icons) {
+    if (!Array.isArray(icons) || icons.length === 0) return;
+
+    const patchMap = new Map();
+    for (const entry of icons) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const id = entry[0] === undefined || entry[0] === null ? "" : String(entry[0]);
+      const uri = sanitizeIconUri(entry[1]);
+      if (id && uri) {
+        patchMap.set(id, uri);
+      }
+    }
+    if (patchMap.size === 0) return;
+
+    const rowsById = new Map();
+    for (let i = 0; i < state.results.length; i++) {
+      const row = state.results[i];
+      if (!row || row.id === undefined || row.id === null) continue;
+      const rowId = String(row.id);
+      const uri = patchMap.get(rowId);
+      if (uri) {
+        row.icon_data_uri = uri;
+        rowsById.set(rowId, row);
+      }
+    }
+
+    if (!dom.resultsList) return;
+    const children = dom.resultsList.children;
+    for (let i = 0; i < children.length; i++) {
+      const rowEl = children[i];
+      if (!rowEl || !rowEl.classList || !rowEl.classList.contains("result-row")) continue;
+      const rowId = rowEl.dataset ? rowEl.dataset.rowId : "";
+      if (!rowId || !patchMap.has(rowId)) continue;
+
+      const uri = patchMap.get(rowId);
+      const row = rowsById.get(rowId) || state.results[Number(rowEl.dataset.index)] || null;
+      const isClipImg = isClipboardImageRow(row, uri);
+      const iconWrap = rowEl.querySelector(".row-icon");
+      if (!iconWrap) continue;
+
+      iconWrap.classList.add("has-img");
+      iconWrap.classList.toggle("row-icon--thumb", isClipImg);
+      rowEl.classList.toggle("is-clipboard-image", isClipImg);
+
+      let img = iconWrap.querySelector("img.row-icon-img");
+      if (img) {
+        img.classList.toggle("row-icon-img--thumb", isClipImg);
+        if (img.src !== uri) {
+          img.src = uri;
+        }
+      } else {
+        iconWrap.textContent = "";
+        img = document.createElement("img");
+        img.className = "row-icon-img" + (isClipImg ? " row-icon-img--thumb" : "");
+        img.src = uri;
+        img.alt = "";
+        iconWrap.appendChild(img);
+      }
+    }
+  }
+
   function renderInlinePreview() {
     const open = isInlinePreviewOpen() && !isAiStreamOpen() && !isScriptOutputOpen();
     dom.previewPane.hidden = !open;
@@ -1277,6 +1400,9 @@
     dom.previewDownloading.hidden = true;
     dom.previewUnavailable.hidden = true;
     dom.previewSheets.hidden = true;
+    if (dom.previewPages) {
+      dom.previewPages.hidden = true;
+    }
     dom.previewMatchBadge.hidden = true;
     dom.previewFormatBadge.hidden = true;
 
@@ -1297,6 +1423,7 @@
       const sheets = Array.isArray(pState.sheet_names) ? pState.sheet_names : [];
       if (sheets.length > 1) {
         dom.previewSheets.hidden = false;
+        dom.previewSheets.setAttribute("aria-label", t("工作表", "Sheets"));
         dom.previewSheets.textContent = "";
         sheets.forEach((name, idx) => {
           const tab = document.createElement("button");
@@ -1310,6 +1437,33 @@
           });
           dom.previewSheets.appendChild(tab);
         });
+      }
+
+      const totalPages = Number(pState.total_pages) || 0;
+      const isPdf = String(pState.format || "").toLowerCase() === "pdf";
+      if (dom.previewPages && isPdf && totalPages > 0) {
+        const rawCur = Number(pState.current_page);
+        const currentPage = Number.isFinite(rawCur) && rawCur >= 1
+          ? Math.min(totalPages, Math.floor(rawCur))
+          : 1;
+        dom.previewPages.hidden = false;
+        dom.previewPages.setAttribute("aria-label", t("PDF 页码导航", "PDF page navigation"));
+        if (dom.previewPagePrev) {
+          dom.previewPagePrev.disabled = currentPage <= 1;
+          dom.previewPagePrev.title = t("上一页", "Previous page");
+          dom.previewPagePrev.setAttribute("aria-label", t("上一页", "Previous page"));
+        }
+        if (dom.previewPageNext) {
+          dom.previewPageNext.disabled = currentPage >= totalPages;
+          dom.previewPageNext.title = t("下一页", "Next page");
+          dom.previewPageNext.setAttribute("aria-label", t("下一页", "Next page"));
+        }
+        if (dom.previewPageIndicator) {
+          dom.previewPageIndicator.textContent = t(
+            `第 ${currentPage} / ${totalPages} 页`,
+            `Page ${currentPage} / ${totalPages}`
+          );
+        }
       }
 
       if (isAllowedPreviewUrl(pState.url)) {
@@ -1718,6 +1872,10 @@
         break;
       }
 
+      case "icons_patched":
+        applyPatchedIcons(msg.icons);
+        break;
+
       case "inline_preview_update":
         state.inlinePreview = msg.state || { type: "hidden" };
         renderInlinePreview();
@@ -1930,6 +2088,34 @@
   dom.previewCancelDownloadBtn.addEventListener("click", () => {
     postToHost({ type: "cancel_preview_hydration" });
   });
+
+  if (dom.previewPagePrev) {
+    dom.previewPagePrev.addEventListener("click", () => {
+      const p = state.inlinePreview;
+      if (!p || p.type !== "ready") return;
+      const total = Number(p.total_pages) || 0;
+      if (total <= 0) return;
+      const rawCur = Number(p.current_page);
+      const cur = Number.isFinite(rawCur) && rawCur >= 1 ? Math.min(total, Math.floor(rawCur)) : 1;
+      if (cur > 1) {
+        postToHost({ type: "preview_pdf_page", page: cur - 1 });
+      }
+    });
+  }
+
+  if (dom.previewPageNext) {
+    dom.previewPageNext.addEventListener("click", () => {
+      const p = state.inlinePreview;
+      if (!p || p.type !== "ready") return;
+      const total = Number(p.total_pages) || 0;
+      if (total <= 0) return;
+      const rawCur = Number(p.current_page);
+      const cur = Number.isFinite(rawCur) && rawCur >= 1 ? Math.min(total, Math.floor(rawCur)) : 1;
+      if (cur < total) {
+        postToHost({ type: "preview_pdf_page", page: cur + 1 });
+      }
+    });
+  }
 
   dom.aiTargetLang.addEventListener("change", () => {
     const ai = state.aiStream;

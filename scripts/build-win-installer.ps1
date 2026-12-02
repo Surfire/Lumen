@@ -27,7 +27,7 @@ $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 function Write-Utf8NoBom {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Content
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Content
     )
     [System.IO.File]::WriteAllText($Path, $Content, $Utf8NoBom)
 }
@@ -165,7 +165,7 @@ try {
 
     Copy-Item -LiteralPath $SourceExe -Destination $StagedExePath -Force
     Copy-Item -LiteralPath $GemmaAssetsManifest -Destination $StagedGemmaPath -Force
-    Write-Utf8NoBom -Path $StagedPortableFlagPath -Content ""
+    Write-Utf8NoBom -Path $StagedPortableFlagPath -Content "# Keep this file next to lumen-win.exe to enable portable mode (stores data in .\data).`n"
 
     Compress-Archive -LiteralPath @(
         $StagedExePath,

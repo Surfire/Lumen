@@ -4,15 +4,27 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     io::{Read, Write},
-    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+fn is_executable_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        metadata.is_file() && metadata.mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
 
 const APP_PDF_HELPER: &str = "LumenPdfExtractor";
 const APP_IMAGE_OCR_HELPER: &str = "LumenImageOcrExtractor";
@@ -69,7 +81,7 @@ impl ImageOcrExtractor {
         let metadata = fs::symlink_metadata(path)
             .context("read the current app's bundled image OCR extractor")?;
         ensure!(
-            metadata.is_file() && metadata.mode() & 0o111 != 0,
+            is_executable_file(&metadata),
             "the current app's image OCR extractor must be an executable regular file"
         );
         Ok(stamp(&metadata))
@@ -135,7 +147,7 @@ impl PdfExtractor {
         let metadata =
             fs::symlink_metadata(path).context("read the current app's bundled PDF extractor")?;
         ensure!(
-            metadata.is_file() && metadata.mode() & 0o111 != 0,
+            is_executable_file(&metadata),
             "the current app's PDF extractor must be an executable regular file"
         );
         Ok(stamp(&metadata))
@@ -260,12 +272,12 @@ impl Coverage {
         };
         let roots = paths(&scope.roots())?;
         let allow = paths(&scope.allow)?;
-        let contains_volume = roots.iter().any(|p| p == Path::new("/"))
-            && (allow.is_empty() || allow.iter().any(|p| p == Path::new("/")));
+        let contains_volume = roots.iter().any(|p| crate::is_volume_root(p))
+            && (allow.is_empty() || allow.iter().any(|p| crate::is_volume_root(p)));
         let mut content_roots = scope.content_roots.as_deref().map(paths).transpose()?;
         if let Some(roots) = &mut content_roots {
             ensure!(
-                !roots.iter().any(|root| root == Path::new("/")),
+                !roots.iter().any(|root| crate::is_volume_root(root)),
                 "choose a document folder below the volume root"
             );
             roots.sort();
@@ -334,7 +346,7 @@ impl Coverage {
 
     // Traversal may pass through these paths without publishing rows for them.
     pub(super) fn visible_entry_path(&self, path: &Path) -> bool {
-        path != Path::new("/") && !self.scope.is_traversal_ancestor(path)
+        !crate::is_volume_root(path) && !self.scope.is_traversal_ancestor(path)
     }
 
     pub(super) fn contains(&self, path: &Path) -> bool {
@@ -981,7 +993,8 @@ struct Walk<'a> {
     progress: Option<&'a ScanProgressReporter>,
     readable_roots: usize,
     changed: bool,
-    seen_directories: HashSet<(u64, u64)>,
+    #[cfg(unix)]
+    seen_directories: std::collections::HashSet<(u64, u64)>,
     pinyin: HashMap<String, (String, String)>,
 }
 
@@ -999,7 +1012,8 @@ impl<'a> Walk<'a> {
             progress: None,
             readable_roots: 0,
             changed: false,
-            seen_directories: HashSet::new(),
+            #[cfg(unix)]
+            seen_directories: std::collections::HashSet::new(),
             pinyin: HashMap::new(),
         }
     }
@@ -1089,11 +1103,15 @@ impl<'a> Walk<'a> {
                     },
                 };
             if let Some(boundary) = &self.coverage.external {
+                let same_device = |meta: &fs::Metadata| {
+                    metadata_dev(meta)
+                        .zip(boundary.device())
+                        .is_some_and(|(a, b)| a == b)
+                };
                 let on_device = match (&metadata, &symlink_entry) {
-                    (Some(meta), _) => Some(meta.dev()) == boundary.device(),
+                    (Some(meta), _) => same_device(meta),
                     (None, Some((link_meta, resolved))) => {
-                        Some(link_meta.dev()) == boundary.device()
-                            && Some(resolved.metadata.dev()) == boundary.device()
+                        same_device(link_meta) && same_device(&resolved.metadata)
                     }
                     (None, None) => false,
                 };
@@ -1210,8 +1228,8 @@ impl<'a> Walk<'a> {
                     directory,
                     availability,
                     mtime: match (&metadata, &symlink_entry) {
-                        (Some(meta), _) => meta.mtime(),
-                        (None, Some((_, resolved))) => resolved.metadata.mtime(),
+                        (Some(meta), _) => mtime_seconds(meta),
+                        (None, Some((_, resolved))) => mtime_seconds(&resolved.metadata),
                         (None, None) => cached.as_ref().expect("bulk file metadata").mtime,
                     },
                     legacy,
@@ -1230,10 +1248,15 @@ impl<'a> Walk<'a> {
             if !descend {
                 continue;
             }
-            let meta = metadata.expect("directory metadata was read");
-            if !self.seen_directories.insert((meta.dev(), meta.ino())) && !is_root {
-                continue;
+            #[cfg(unix)]
+            {
+                let meta = metadata.expect("directory metadata was read");
+                if !self.seen_directories.insert((meta.dev(), meta.ino())) && !is_root {
+                    continue;
+                }
             }
+            #[cfg(not(unix))]
+            debug_assert!(metadata.is_some());
             if self.coverage.external.is_none()
                 && let Some(children) = platform::bulk_children(&path, &mut self.scratch)
             {
@@ -1291,10 +1314,12 @@ impl<'a> Walk<'a> {
             match entry {
                 Pending::Gap(path) => {
                     if let Some(path) = path.to_str() {
-                        let base = path.strip_suffix('/').unwrap_or(path);
-                        self.tx().prepare_cached(
+                        let mut mark = self.tx().prepare_cached(
                             "INSERT OR IGNORE INTO unverified SELECT id FROM item WHERE path=?1 OR (path>=?2 AND path<?3)",
-                        )?.execute(params![path, format!("{base}/"), format!("{base}0")])?;
+                        )?;
+                        for (lo, hi) in crate::child_prefix_bounds(path) {
+                            mark.execute(params![path, lo, hi])?;
+                        }
                     }
                 }
                 Pending::Item {
@@ -1558,6 +1583,7 @@ pub(super) fn check_document_access(path: &Path, expected: &fs::Metadata) -> std
 
 // The caller has authorized this path for content and disabled materialization
 // on this thread. Check both the observed entry and the descriptor before access.
+#[cfg(unix)]
 fn open_resident_document(
     path: &Path,
     expected: &fs::Metadata,
@@ -1576,6 +1602,44 @@ fn open_resident_document(
         .read(true)
         .custom_flags(flags)
         .open(path)?;
+    let opened = file.metadata()?;
+    Ok((resident(&opened) && stamp(&opened) == stamp(expected)).then_some(file))
+}
+
+#[cfg(windows)]
+fn open_resident_document(
+    path: &Path,
+    expected: &fs::Metadata,
+) -> std::io::Result<Option<fs::File>> {
+    use std::os::windows::fs::MetadataExt;
+    let resident = |m: &fs::Metadata| {
+        m.is_file()
+            && !platform::is_windows_reparse_point(m.file_attributes())
+            && platform::availability(path, m) != "placeholder"
+    };
+    if !resident(expected) {
+        return Ok(None);
+    }
+    let preflight = fs::symlink_metadata(path)?;
+    if !resident(&preflight) || stamp(&preflight) != stamp(expected) {
+        return Ok(None);
+    }
+    let file = fs::File::open(path)?;
+    let opened = file.metadata()?;
+    Ok((resident(&opened) && stamp(&opened) == stamp(expected)).then_some(file))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_resident_document(
+    path: &Path,
+    expected: &fs::Metadata,
+) -> std::io::Result<Option<fs::File>> {
+    let resident =
+        |m: &fs::Metadata| m.is_file() && platform::availability(path, m) != "placeholder";
+    if !resident(expected) {
+        return Ok(None);
+    }
+    let file = fs::File::open(path)?;
     let opened = file.metadata()?;
     Ok((resident(&opened) && stamp(&opened) == stamp(expected)).then_some(file))
 }
@@ -1683,6 +1747,47 @@ fn confirmed_absent(error: &std::io::Error) -> bool {
     )
 }
 
+fn metadata_dev(meta: &fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        Some(meta.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn win_filetime_to_unix(filetime_100ns: u64) -> (i64, u32) {
+    const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+    const TICKS_PER_SEC: u64 = 10_000_000;
+    let secs = (filetime_100ns / TICKS_PER_SEC) as i64 - WINDOWS_TO_UNIX_EPOCH_SECS;
+    let nanos = ((filetime_100ns % TICKS_PER_SEC) * 100) as u32;
+    (secs, nanos)
+}
+
+fn mtime_seconds(meta: &fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        meta.mtime()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        win_filetime_to_unix(meta.last_write_time()).0
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs() as i64)
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn stamp(meta: &fs::Metadata) -> String {
     format!(
         "{}:{}:{}:{}:{}",
@@ -1692,6 +1797,29 @@ pub(crate) fn stamp(meta: &fs::Metadata) -> String {
         meta.mtime(),
         meta.mtime_nsec(),
     )
+}
+
+#[cfg(windows)]
+pub(crate) fn stamp(meta: &fs::Metadata) -> String {
+    use std::os::windows::fs::MetadataExt;
+    let (mtime, mtime_nsec) = win_filetime_to_unix(meta.last_write_time());
+    format!(
+        "0:{}:{}:{}:{}",
+        meta.file_attributes(),
+        meta.len(),
+        mtime,
+        mtime_nsec,
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn stamp(meta: &fs::Metadata) -> String {
+    let (mtime, mtime_nsec) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos()));
+    format!("0:0:{}:{}:{}", meta.len(), mtime, mtime_nsec)
 }
 
 /// Extract the validated 5-field `dev:ino:size:mtime:mtime_nsec` prefix from
@@ -1868,8 +1996,12 @@ fn run_extractor(
     limit: u64,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command
-        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1893,7 +2025,12 @@ fn run_extractor(
             Ok(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
             other => {
                 // Kill the helper group so inherited pipe descriptors also close.
-                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                }
+                #[cfg(not(unix))]
+                let _ = child.kill();
                 let _ = child.wait();
                 other.context("wait for extractor")?;
                 return Err(std::io::Error::new(
@@ -2336,5 +2473,27 @@ mod tests {
         }
         assert!(!indexed.contains(&auth_link.to_str().unwrap().to_owned()));
         assert!(!indexed.contains(&ancestor_link.to_str().unwrap().to_owned()));
+    }
+
+    #[test]
+    fn windows_filetime_and_five_field_stamp_contract() {
+        assert_eq!(win_filetime_to_unix(116_444_736_000_000_000), (0, 0));
+        assert_eq!(
+            win_filetime_to_unix(116_444_736_000_000_000 + 17_000_000_005_000_000),
+            (1_700_000_000, 500_000_000)
+        );
+        assert_eq!(win_filetime_to_unix(0), (-11_644_473_600, 0));
+
+        let stamp_a = "0:32:4096:1700000000:500000000";
+        let stamp_b = "0:32:4096:1700000000:500000000:docx-v1";
+        assert_eq!(stamp_prefix(stamp_a), Some(stamp_a));
+        assert_eq!(stamp_prefix(stamp_b), Some(stamp_a));
+        assert!(stamp_matches(stamp_a, stamp_b));
+        assert_eq!(split_document_version(stamp_b), Some((stamp_a, "docx-v1")));
+        assert!(document_version_matches(stamp_b, stamp_b));
+        assert!(!document_version_matches(
+            stamp_b,
+            "0:36:4096:1700000000:500000000:docx-v1"
+        ));
     }
 }

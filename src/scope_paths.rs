@@ -178,10 +178,15 @@ const IM_CONTAINER_MARKERS: &[&str] = &[
 ];
 
 fn current_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    #[cfg(windows)]
+    let raw = std::env::var_os("USERPROFILE")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()));
+    #[cfg(not(windows))]
+    let raw = std::env::var_os("HOME").filter(|value| !value.is_empty());
+    raw.map(PathBuf::from)
         .and_then(|home| crate::absolute(&home).ok())
-        .filter(|home| home != Path::new("/"))
+        .filter(|home| home.parent().is_some())
 }
 
 pub(crate) fn home_relative_tail(path: &Path) -> Option<&Path> {
@@ -192,13 +197,47 @@ pub(crate) fn home_relative_tail(path: &Path) -> Option<&Path> {
     {
         return Some(tail);
     }
-    let mut parts = path.strip_prefix("/Users").ok()?.components();
-    let user = parts.next()?;
-    match user {
-        Component::Normal(name) if name != "Shared" && name != "Deleted Users" => {
-            Some(parts.as_path())
+    #[cfg(windows)]
+    {
+        let mut parts = path.components().peekable();
+        let mut saw_root = false;
+        while matches!(
+            parts.peek(),
+            Some(Component::Prefix(_) | Component::RootDir)
+        ) {
+            if matches!(parts.next(), Some(Component::RootDir)) {
+                saw_root = true;
+            }
         }
-        _ => None,
+        if saw_root
+            && matches!(
+                parts.next(),
+                Some(Component::Normal(users))
+                    if users.to_str().is_some_and(|s| s.eq_ignore_ascii_case("Users"))
+            )
+            && let Some(Component::Normal(user)) = parts.next()
+        {
+            let is_reserved = user.to_str().is_some_and(|name| {
+                name.eq_ignore_ascii_case("Shared")
+                    || name.eq_ignore_ascii_case("Deleted Users")
+                    || name.eq_ignore_ascii_case("Public")
+            });
+            if !is_reserved {
+                return Some(parts.as_path());
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let mut parts = path.strip_prefix("/Users").ok()?.components();
+        let user = parts.next()?;
+        match user {
+            Component::Normal(name) if name != "Shared" && name != "Deleted Users" => {
+                Some(parts.as_path())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -219,7 +258,45 @@ pub(crate) fn scope_ancestor(path: &Path) -> bool {
         || home_library_tail(path).is_some_and(|p| p.as_os_str().is_empty())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_windows_system_segments(at_root: bool, segments: &[&str]) -> bool {
+    if at_root
+        && segments
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case("windows"))
+    {
+        return true;
+    }
+    segments.iter().any(|seg| {
+        seg.eq_ignore_ascii_case("$recycle.bin")
+            || seg.eq_ignore_ascii_case("system volume information")
+    })
+}
+
+#[cfg(windows)]
+fn is_windows_system_path(path: &Path) -> bool {
+    let mut saw_root = false;
+    let mut normals = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) => {}
+            Component::RootDir => saw_root = true,
+            Component::Normal(seg) => {
+                if let Some(text) = seg.to_str() {
+                    normals.push(text);
+                }
+            }
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    is_windows_system_segments(saw_root, &normals)
+}
+
 pub(crate) fn system_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    if is_windows_system_path(path) {
+        return true;
+    }
     if path.starts_with("/System")
         && path != Path::new("/System")
         && !path.starts_with("/System/Applications")
@@ -622,4 +699,54 @@ pub(crate) fn collect_default_seed_paths(
         return Vec::new();
     };
     collect_default_seed_paths_under(&home, allows, is_traversal_ancestor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_system_segment_guard_blocks_os_dirs_and_allows_user_windows_folder() {
+        assert!(is_windows_system_segments(true, &["Windows"]));
+        assert!(is_windows_system_segments(
+            true,
+            &["windows", "System32", "cmd.exe"]
+        ));
+        assert!(is_windows_system_segments(true, &["$Recycle.Bin", "S-1-5"]));
+        assert!(is_windows_system_segments(
+            true,
+            &["system volume information", "WPSettings.dat"]
+        ));
+        assert!(is_windows_system_segments(
+            true,
+            &["Users", "alice", "$RECYCLE.BIN", "item"]
+        ));
+        assert!(!is_windows_system_segments(
+            true,
+            &["Users", "alice", "Projects", "Windows", "notes.md"]
+        ));
+        assert!(!is_windows_system_segments(false, &["Windows", "System32"]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_system_path_and_home_tail_handle_slashes_and_backslashes() {
+        assert!(system_path(Path::new(r"C:\Windows\System32\notepad.exe")));
+        assert!(system_path(Path::new("C:/Windows/win.ini")));
+        assert!(system_path(Path::new(r"D:\$Recycle.Bin\S-1-5-21")));
+        assert!(system_path(Path::new(
+            r"C:\System Volume Information\IndexerVolumeGuid"
+        )));
+        assert!(!system_path(Path::new(
+            r"C:\Users\alice\Documents\Windows\plan.md"
+        )));
+        assert_eq!(
+            home_relative_tail(Path::new(r"C:\Users\alice\.codex\skills")),
+            Some(Path::new(r".codex\skills"))
+        );
+        assert_eq!(
+            home_relative_tail(Path::new("C:/Users/alice/.codex/skills")),
+            Some(Path::new(".codex/skills"))
+        );
+    }
 }

@@ -169,13 +169,15 @@ pub(super) fn restrict_and_seed(conn: &Connection, coverage: &Coverage) -> Resul
             let Some(root) = root.to_str() else {
                 continue;
             };
-            let mut rows = select.query(params![format!("{root}/"), format!("{root}0")])?;
-            while let Some(row) = rows.next()? {
-                let path: String = row.get(1)?;
-                if coverage.permits_content(Path::new(&path))
-                    && eligible_kind(coverage, Path::new(&path)).is_some()
-                {
-                    add.execute([row.get::<_, i64>(0)?])?;
+            for (lo, hi) in crate::child_prefix_bounds(root) {
+                let mut rows = select.query(params![lo, hi])?;
+                while let Some(row) = rows.next()? {
+                    let path: String = row.get(1)?;
+                    if coverage.permits_content(Path::new(&path))
+                        && eligible_kind(coverage, Path::new(&path)).is_some()
+                    {
+                        add.execute([row.get::<_, i64>(0)?])?;
+                    }
                 }
             }
         }
@@ -963,7 +965,7 @@ pub fn preview_content_scope(
             .map(|root| absolute(root))
             .collect::<Result<_>>()?
     };
-    roots.retain(|root| root != Path::new("/"));
+    roots.retain(|root| !crate::is_volume_root(root));
     roots.sort();
     roots.dedup();
     let nested = |root: &PathBuf| {
@@ -982,48 +984,50 @@ pub fn preview_content_scope(
         let Some(text) = root.to_str() else {
             continue;
         };
-        let mut rows = select.query(params![format!("{text}/"), format!("{text}0")])?;
-        while let Some(row) = rows.next()? {
-            let path = Path::new(row.get_ref(0)?.as_str()?);
-            if is_ai_weight_file(path)
-                && let Some(parent) = path.strip_prefix(root).ok().and_then(Path::parent)
-            {
+        for (lo, hi) in crate::child_prefix_bounds(text) {
+            let mut rows = select.query(params![lo, hi])?;
+            while let Some(row) = rows.next()? {
+                let path = Path::new(row.get_ref(0)?.as_str()?);
+                if is_ai_weight_file(path)
+                    && let Some(parent) = path.strip_prefix(root).ok().and_then(Path::parent)
+                {
+                    let mut folder = root.clone();
+                    for part in parent.components().take(2) {
+                        folder.push(part);
+                        folders.entry(folder.clone()).or_default().ai_artifacts += 1;
+                    }
+                }
+                if filter.excludes(path, &roots) {
+                    continue;
+                }
+                let Some(category) = filter.category(path) else {
+                    continue;
+                };
+                preview.total_files += 1;
+                let counter = &mut preview.by_category;
+                *match category {
+                    ContentCategory::Pdf => &mut counter.pdf,
+                    ContentCategory::Docx => &mut counter.docx,
+                    ContentCategory::Text => &mut counter.text,
+                    ContentCategory::Image => &mut counter.images,
+                    ContentCategory::Code => &mut counter.code,
+                } += 1;
+                let is_image = category == ContentCategory::Image;
+                let is_frame = is_sequential_frame(path, category);
+                let Some(parent) = path.strip_prefix(root).ok().and_then(Path::parent) else {
+                    continue;
+                };
                 let mut folder = root.clone();
                 for part in parent.components().take(2) {
                     folder.push(part);
-                    folders.entry(folder.clone()).or_default().ai_artifacts += 1;
-                }
-            }
-            if filter.excludes(path, &roots) {
-                continue;
-            }
-            let Some(category) = filter.category(path) else {
-                continue;
-            };
-            preview.total_files += 1;
-            let counter = &mut preview.by_category;
-            *match category {
-                ContentCategory::Pdf => &mut counter.pdf,
-                ContentCategory::Docx => &mut counter.docx,
-                ContentCategory::Text => &mut counter.text,
-                ContentCategory::Image => &mut counter.images,
-                ContentCategory::Code => &mut counter.code,
-            } += 1;
-            let is_image = category == ContentCategory::Image;
-            let is_frame = is_sequential_frame(path, category);
-            let Some(parent) = path.strip_prefix(root).ok().and_then(Path::parent) else {
-                continue;
-            };
-            let mut folder = root.clone();
-            for part in parent.components().take(2) {
-                folder.push(part);
-                let stats = folders.entry(folder.clone()).or_default();
-                stats.count += 1;
-                if is_image {
-                    stats.images += 1;
-                }
-                if is_frame {
-                    stats.sequential_frames += 1;
+                    let stats = folders.entry(folder.clone()).or_default();
+                    stats.count += 1;
+                    if is_image {
+                        stats.images += 1;
+                    }
+                    if is_frame {
+                        stats.sequential_frames += 1;
+                    }
                 }
             }
         }
@@ -1096,8 +1100,10 @@ pub(super) fn matching_page<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     fn retry_extractor(timeout: bool) {
         let root = fs::canonicalize(std::env::temp_dir())
             .unwrap()
@@ -1162,6 +1168,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn permission_denied_metadata_remains_pending() {
         let root = fs::canonicalize(std::env::temp_dir())
@@ -1211,6 +1218,7 @@ mod tests {
             "#!/bin/sh\ncat >/dev/null\nprintf 'untrusted OCR'\n",
         )
         .unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
         let database = root.join("index.db");
         crate::scan(
@@ -1248,11 +1256,13 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn permission_denied_extraction_remains_pending() {
         retry_extractor(false);
     }
 
+    #[cfg(unix)]
     #[test]
     fn pdf_timeout_extraction_remains_pending() {
         retry_extractor(true);
@@ -1276,9 +1286,9 @@ mod tests {
                 .unwrap()
                 .components()
                 .skip(2)
-                .collect::<PathBuf>()
-                .to_string_lossy()
-                .into_owned();
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
         }
         paths
     }

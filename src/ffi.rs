@@ -301,17 +301,35 @@ mod tests {
     #[test]
     fn serve_json_contract_across_repeated_sessions() {
         struct Fixture(PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
+        impl Fixture {
+            fn new(name: &str) -> Self {
+                static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let base =
+                    fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+                for _ in 0..64 {
+                    let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let candidate =
+                        base.join(format!("lumen-ffi-{name}-{}-{seq}", std::process::id()));
+                    match fs::create_dir(&candidate) {
+                        Ok(()) => return Self(candidate),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(err) => {
+                            panic!(
+                                "failed to create temp fixture {}: {err}",
+                                candidate.display()
+                            )
+                        }
+                    }
+                }
+                panic!("failed to allocate unique temp fixture directory");
             }
         }
-        let mut template = *b"/tmp/lumen-ffi-XXXXXX\0";
-        let dir = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
-        assert!(!dir.is_null());
-        let fixture = Fixture(PathBuf::from(
-            unsafe { CStr::from_ptr(dir) }.to_str().unwrap(),
-        ));
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture::new("session");
         let root = fixture.0.join("corpus");
         let db = fixture.0.join("index.sqlite");
         let c_db = CString::new(db.to_str().unwrap()).unwrap();

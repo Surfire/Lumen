@@ -30,15 +30,29 @@ fn is_provider_folder_name(value: &[u8]) -> bool {
         || equals(b"dropbox")
         || equals(b"google drive")
         || equals(b"icloud drive")
+        || equals(b"iclouddrive")
         || equals(b"box sync")
         || starts(b"onedrive - ")
         || starts(b"onedrive-")
 }
 
+fn home_env() -> Option<std::ffi::OsString> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").filter(|value| !value.is_empty())
+    }
+}
+
 fn direct_home_provider(path: &Path) -> bool {
     use std::path::{Component, PathBuf};
     static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    let home = HOME.get_or_init(|| crate::absolute(Path::new(&std::env::var_os("HOME")?)).ok());
+    let home = HOME.get_or_init(|| crate::absolute(Path::new(&home_env()?)).ok());
     if let Some(home) = home
         && let Ok(tail) = path.strip_prefix(home)
         && let Some(Component::Normal(first)) = tail.components().next()
@@ -47,13 +61,19 @@ fn direct_home_provider(path: &Path) -> bool {
         return true;
     }
     let normalized = path.strip_prefix("/System/Volumes/Data").unwrap_or(path);
-    let mut parts = match normalized.strip_prefix("/Users") {
-        Ok(rest) => rest.components(),
-        Err(_) => match normalized.strip_prefix("Users") {
-            Ok(rest) => rest.components(),
-            Err(_) => return false,
-        },
-    };
+    let mut parts = normalized.components().peekable();
+    while matches!(
+        parts.peek(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        parts.next();
+    }
+    if !matches!(
+        parts.next(),
+        Some(Component::Normal(users)) if users.as_encoded_bytes().eq_ignore_ascii_case(b"users")
+    ) {
+        return false;
+    }
     if !matches!(parts.next(), Some(Component::Normal(_))) {
         return false;
     }
@@ -85,7 +105,28 @@ fn dataless(meta: &fs::Metadata) -> bool {
 pub(super) fn dataless_flags(flags: u32) -> bool {
     flags & 0x4000_0000 != 0 // SF_DATALESS, Darwin <sys/stat.h>.
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn dataless(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    dataless_win_attributes(meta.file_attributes())
+}
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn dataless_win_attributes(attrs: u32) -> bool {
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    attrs
+        & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_OFFLINE)
+        != 0
+}
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_windows_reparse_point(attrs: u32) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+#[cfg(not(any(target_os = "macos", windows)))]
 fn dataless(_: &fs::Metadata) -> bool {
     false
 }
@@ -112,7 +153,44 @@ pub(crate) fn physical_memory_bytes() -> u64 {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub(crate) fn physical_memory_bytes() -> u64 {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+    if ok != 0 && status.total_phys > 0 {
+        status.total_phys
+    } else {
+        DEFAULT_PHYSICAL_MEMORY_BYTES
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn physical_memory_bytes() -> u64 {
     DEFAULT_PHYSICAL_MEMORY_BYTES
 }
@@ -331,27 +409,44 @@ pub(crate) struct CheckedLocalFile {
     file: File,
     path: PathBuf,
     limit: u64,
+    #[cfg(unix)]
     dev: u64,
+    #[cfg(unix)]
     ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
     expected_stamp: String,
     #[cfg(target_os = "macos")]
     _io: NoMaterialization,
 }
 
 impl CheckedLocalFile {
-    /// Re-verify via `fstat` that the open file remained a resident regular
-    /// file within `limit` and with an unchanged metadata stamp.
+    /// Re-verify via descriptor metadata that the open file remained a resident
+    /// regular file within `limit` and with an unchanged metadata stamp.
     pub(crate) fn verify_unchanged(&self) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
         let after = self.file.metadata()?;
         if !after.is_file()
-            || after.dev() != self.dev
-            || after.ino() != self.ino
             || after.len() > self.limit
             || !is_resident(&self.path, &after)
             || !crate::index::stamp_matches(&self.expected_stamp, &crate::index::stamp(&after))
         {
             bail!("file changed while reading");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if after.dev() != self.dev || after.ino() != self.ino {
+                bail!("file changed while reading");
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if is_windows_reparse_point(after.file_attributes())
+                || after.creation_time() != self.creation_time
+            {
+                bail!("file changed while reading");
+            }
         }
         Ok(())
     }
@@ -369,9 +464,9 @@ impl Seek for CheckedLocalFile {
     }
 }
 
-/// Open a resident regular file (local or hydrated cloud file with
-/// `SF_DATALESS == 0`) without following symlinks on any path component and
-/// without materializing cloud placeholders.
+/// Open a resident regular file (local or hydrated cloud file) without following
+/// symlinks/reparse points and without materializing cloud placeholders.
+#[cfg(unix)]
 pub(crate) fn open_local_checked(
     path: &Path,
     limit: u64,
@@ -414,6 +509,75 @@ pub(crate) fn open_local_checked(
         expected_stamp: opened_stamp,
         #[cfg(target_os = "macos")]
         _io: io,
+    })
+}
+
+/// Open a resident regular file on Windows, rejecting reparse points and cloud
+/// placeholders before opening `File::open` and re-verifying after open.
+#[cfg(windows)]
+pub(crate) fn open_local_checked(
+    path: &Path,
+    limit: u64,
+    stamp: Option<&str>,
+) -> Result<CheckedLocalFile> {
+    use std::os::windows::fs::MetadataExt;
+    let preflight = fs::symlink_metadata(path)?;
+    if !preflight.is_file()
+        || is_windows_reparse_point(preflight.file_attributes())
+        || preflight.len() > limit
+        || !is_resident(path, &preflight)
+    {
+        bail!("not a small resident regular file");
+    }
+    let file = File::open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file()
+        || is_windows_reparse_point(opened.file_attributes())
+        || opened.creation_time() != preflight.creation_time()
+        || opened.last_write_time() != preflight.last_write_time()
+        || opened.len() != preflight.len()
+        || opened.len() > limit
+        || !is_resident(path, &opened)
+    {
+        bail!("file changed or is not resident");
+    }
+    let opened_stamp = crate::index::stamp(&opened);
+    if stamp.is_some_and(|expected| !crate::index::stamp_matches(expected, &opened_stamp)) {
+        bail!("file changed before reading");
+    }
+    Ok(CheckedLocalFile {
+        file,
+        path: path.to_path_buf(),
+        limit,
+        creation_time: opened.creation_time(),
+        expected_stamp: opened_stamp,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn open_local_checked(
+    path: &Path,
+    limit: u64,
+    stamp: Option<&str>,
+) -> Result<CheckedLocalFile> {
+    let preflight = fs::symlink_metadata(path)?;
+    if !preflight.is_file() || preflight.len() > limit || !is_resident(path, &preflight) {
+        bail!("not a small resident regular file");
+    }
+    let file = File::open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.len() > limit || !is_resident(path, &opened) {
+        bail!("file changed or is not resident");
+    }
+    let opened_stamp = crate::index::stamp(&opened);
+    if stamp.is_some_and(|expected| !crate::index::stamp_matches(expected, &opened_stamp)) {
+        bail!("file changed before reading");
+    }
+    Ok(CheckedLocalFile {
+        file,
+        path: path.to_path_buf(),
+        limit,
+        expected_stamp: opened_stamp,
     })
 }
 
@@ -499,7 +663,57 @@ pub(crate) fn decode_codepage(codepage: u32, bytes: &[u8]) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub(crate) fn decode_codepage(codepage: u32, bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    if codepage == 65001 {
+        return std::str::from_utf8(bytes).ok().map(str::to_owned);
+    }
+    if codepage == 1252 {
+        return Some(
+            bytes
+                .iter()
+                .map(|&b| crate::legacy_office::cp1252_byte(b))
+                .collect(),
+        );
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multi_byte_str: *const u8,
+            multi_byte_len: i32,
+            wide_char_str: *mut u16,
+            wide_char_len: i32,
+        ) -> i32;
+    }
+    let wide_len =
+        unsafe { MultiByteToWideChar(codepage, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if wide_len <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; wide_len as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            0,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            wide_len,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    String::from_utf16(&wide[..written as usize]).ok()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn decode_codepage(codepage: u32, bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return Some(String::new());
@@ -850,7 +1064,24 @@ pub fn denied_by(path: &Path, rule: &Path) -> bool {
             })
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let mut actual = path.components();
+        rule.components().all(|prefix| {
+            actual.next().is_some_and(|part| {
+                part == prefix
+                    || match (part.as_os_str().to_str(), prefix.as_os_str().to_str()) {
+                        (Some(a), Some(b)) => {
+                            a.eq_ignore_ascii_case(b)
+                                || ((!a.is_ascii() || !b.is_ascii())
+                                    && a.to_lowercase() == b.to_lowercase())
+                        }
+                        _ => false,
+                    }
+            })
+        })
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     false
 }
 
@@ -883,10 +1114,11 @@ fn equal_folded(a: &[u8], b: &[u8]) -> bool {
     same
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn bulk_enumeration_reuses_scratch_between_directories() {
         let root = fs::canonicalize(std::env::temp_dir())
@@ -913,6 +1145,33 @@ mod tests {
     }
 
     #[test]
+    fn dataless_win_attributes_detects_cloud_placeholders_cross_platform() {
+        const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+        assert!(!dataless_win_attributes(0));
+        assert!(!dataless_win_attributes(FILE_ATTRIBUTE_NORMAL));
+        assert!(!dataless_win_attributes(FILE_ATTRIBUTE_ARCHIVE));
+        assert!(!dataless_win_attributes(FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(dataless_win_attributes(FILE_ATTRIBUTE_OFFLINE));
+        assert!(dataless_win_attributes(FILE_ATTRIBUTE_RECALL_ON_OPEN));
+        assert!(dataless_win_attributes(
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        ));
+        assert!(dataless_win_attributes(
+            FILE_ATTRIBUTE_ARCHIVE
+                | FILE_ATTRIBUTE_REPARSE_POINT
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        ));
+        assert!(!is_windows_reparse_point(FILE_ATTRIBUTE_ARCHIVE));
+        assert!(is_windows_reparse_point(FILE_ATTRIBUTE_REPARSE_POINT));
+    }
+
+    #[test]
     fn provider_narrows_to_cloud_roots_and_direct_home_folders() {
         for local in [
             "/Users/alice/Projects/dropbox/readme.md",
@@ -932,6 +1191,7 @@ mod tests {
             "/Users/alice/Dropbox/doc.md",
             "/Users/alice/Google Drive/doc.md",
             "/Users/alice/iCloud Drive/doc.md",
+            "/Users/alice/iCloudDrive/doc.md",
             "/Users/alice/Box Sync/doc.md",
         ] {
             assert_eq!(
@@ -940,6 +1200,33 @@ mod tests {
                 "{cloud}"
             );
             assert_eq!(classify(Path::new(cloud), true), "placeholder", "{cloud}");
+        }
+
+        #[cfg(windows)]
+        {
+            for local in [
+                r"C:\Users\alice\Projects\dropbox\readme.md",
+                r"C:\Users\alice\Documents\OneDrive\plan.md",
+                r"D:\Temp\OneDrive-Fixture\image.heic",
+            ] {
+                assert_eq!(classify(Path::new(local), false), "local", "{local}");
+            }
+            for cloud in [
+                r"C:\Users\alice\OneDrive\doc.md",
+                r"C:\Users\alice\OneDrive - Contoso\doc.md",
+                r"C:\Users\alice\OneDrive-Work\doc.md",
+                r"C:\Users\alice\Dropbox\doc.md",
+                r"C:\Users\alice\Google Drive\doc.md",
+                r"C:\Users\alice\iCloudDrive\doc.md",
+                r"C:\Users\alice\Box Sync\doc.md",
+            ] {
+                assert_eq!(
+                    classify(Path::new(cloud), false),
+                    "provider_metadata_only",
+                    "{cloud}"
+                );
+                assert_eq!(classify(Path::new(cloud), true), "placeholder", "{cloud}");
+            }
         }
     }
 
@@ -969,6 +1256,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn bulk_enumeration_emits_symlinks_instead_of_dropping_them() {
         use std::os::unix::fs::symlink;
@@ -1175,8 +1463,6 @@ mod tests {
 
     #[test]
     fn open_local_checked_enforces_symlink_cap_stamp_seek_and_verify() {
-        use std::os::unix::fs::symlink;
-
         let root = fs::canonicalize(std::env::temp_dir())
             .unwrap()
             .join(format!("lumen-open-checked-{}", std::process::id()));
@@ -1189,17 +1475,21 @@ mod tests {
         let live_stamp = crate::index::stamp(&meta);
 
         // Symlink leaf and symlink ancestor must be rejected.
-        let link_file = root.join("link.bin");
-        symlink(&file_path, &link_file).unwrap();
-        assert!(open_local_checked(&link_file, 64, None).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_file = root.join("link.bin");
+            symlink(&file_path, &link_file).unwrap();
+            assert!(open_local_checked(&link_file, 64, None).is_err());
 
-        let subdir = root.join("real_dir");
-        fs::create_dir_all(&subdir).unwrap();
-        let nested = subdir.join("inside.bin");
-        fs::write(&nested, b"hello").unwrap();
-        let link_dir = root.join("link_dir");
-        symlink(&subdir, &link_dir).unwrap();
-        assert!(open_local_checked(&link_dir.join("inside.bin"), 64, None).is_err());
+            let subdir = root.join("real_dir");
+            fs::create_dir_all(&subdir).unwrap();
+            let nested = subdir.join("inside.bin");
+            fs::write(&nested, b"hello").unwrap();
+            let link_dir = root.join("link_dir");
+            symlink(&subdir, &link_dir).unwrap();
+            assert!(open_local_checked(&link_dir.join("inside.bin"), 64, None).is_err());
+        }
 
         // Size cap rejection.
         assert!(open_local_checked(&file_path, 8, None).is_err());
@@ -1232,21 +1522,24 @@ mod tests {
             decode_codepage(1252, &[0x80, b' ', 0x93, b'c', b'a', b'f', 0xE9, 0x94]).as_deref(),
             Some("€ “café”")
         );
-        // GBK (936): "中文测试"
-        assert_eq!(
-            decode_codepage(936, &[0xD6, 0xD0, 0xCE, 0xC4, 0xB2, 0xE2, 0xCA, 0xD4]).as_deref(),
-            Some("中文测试")
-        );
-        // Big5 (950): "繁體中文"
-        assert_eq!(
-            decode_codepage(950, &[0xC1, 0x63, 0xC5, 0xE9, 0xA4, 0xA4, 0xA4, 0xE5]).as_deref(),
-            Some("繁體中文")
-        );
-        // Shift-JIS (932): "日本語"
-        assert_eq!(
-            decode_codepage(932, &[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA]).as_deref(),
-            Some("日本語")
-        );
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            // GBK (936): "中文测试"
+            assert_eq!(
+                decode_codepage(936, &[0xD6, 0xD0, 0xCE, 0xC4, 0xB2, 0xE2, 0xCA, 0xD4]).as_deref(),
+                Some("中文测试")
+            );
+            // Big5 (950): "繁體中文"
+            assert_eq!(
+                decode_codepage(950, &[0xC1, 0x63, 0xC5, 0xE9, 0xA4, 0xA4, 0xA4, 0xE5]).as_deref(),
+                Some("繁體中文")
+            );
+            // Shift-JIS (932): "日本語"
+            assert_eq!(
+                decode_codepage(932, &[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA]).as_deref(),
+                Some("日本語")
+            );
+        }
         // Unknown Windows codepage returns None.
         assert_eq!(decode_codepage(999_999, b"abc"), None);
     }

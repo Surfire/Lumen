@@ -58,7 +58,6 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -70,10 +69,74 @@ const LEGACY_SCHEMA_VERSIONS: std::ops::RangeInclusive<i64> = 1..=4;
 const DATABASE_APPLICATION_ID: i64 = 0x4c554d4e; // LUMN
 
 pub fn standard_database() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    home.join("Library/Application Support/Lumen/index.sqlite")
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+        {
+            return local_app_data.join("Lumen").join("index.sqlite");
+        }
+        let home = std::env::var_os("USERPROFILE")
+            .filter(|value| !value.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        home.join("AppData/Local/Lumen/index.sqlite")
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        home.join("Library/Application Support/Lumen/index.sqlite")
+    }
+}
+
+pub(crate) fn default_volume_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(drive) = std::env::var_os("SystemDrive")
+            .or_else(|| std::env::var_os("SYSTEMDRIVE"))
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| !value.is_empty())
+        {
+            let trimmed = drive.trim_end_matches(['\\', '/']);
+            return PathBuf::from(format!("{trimmed}\\"));
+        }
+        PathBuf::from(r"C:\")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/")
+    }
+}
+
+pub(crate) fn is_volume_root(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path == Path::new("/") || (path.is_absolute() && path.parent().is_none())
+    }
+    #[cfg(not(windows))]
+    {
+        path == Path::new("/")
+    }
+}
+
+pub(crate) fn child_prefix_bounds(root: &str) -> Vec<(String, String)> {
+    #[cfg(windows)]
+    {
+        let base = root.trim_end_matches(['/', '\\']);
+        vec![
+            (format!("{base}\\"), format!("{base}]")),
+            (format!("{base}/"), format!("{base}0")),
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        let base = root.strip_suffix('/').unwrap_or(root);
+        vec![(format!("{base}/"), format!("{base}0"))]
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,10 +340,13 @@ impl ContentFilter {
             .collect();
         folders.iter().any(|folder| content_noise_dir(folder))
             || self.deny_folders.iter().any(|denied| {
+                #[cfg(windows)]
+                let denied = denied.trim().trim_end_matches(['/', '\\']);
+                #[cfg(not(windows))]
                 let denied = denied.trim().trim_end_matches('/');
                 if denied.is_empty() {
                     false
-                } else if denied.starts_with('/') {
+                } else if Path::new(denied).is_absolute() || denied.starts_with('/') {
                     path.starts_with(denied)
                 } else {
                     folders
@@ -316,7 +382,7 @@ impl Scope {
         } else if !self.allow.is_empty() {
             self.allow.clone()
         } else {
-            vec![PathBuf::from("/")]
+            vec![default_volume_root()]
         }
     }
 
@@ -474,7 +540,7 @@ impl Scope {
     }
 
     pub(crate) fn default_seed_paths(&self) -> Vec<PathBuf> {
-        if !self.roots.iter().any(|root| root == Path::new("/")) || !self.allow.is_empty() {
+        if !self.roots.iter().any(|root| is_volume_root(root)) || !self.allow.is_empty() {
             return Vec::new();
         }
         scope_paths::collect_default_seed_paths(
@@ -607,10 +673,11 @@ fn secure_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt;
     if !path.exists() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder.create(path)?;
     }
     if !fs::symlink_metadata(path)?.is_dir() {
         bail!("index directory is not a regular directory");
@@ -624,8 +691,9 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+#[cfg(unix)]
 fn open_private_file(path: &Path) -> Result<fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     // Create with restrictive permissions before SQLite creates WAL side files.
     #[cfg(target_os = "macos")]
     let flags = libc::O_NOFOLLOW_ANY;
@@ -650,7 +718,43 @@ fn open_private_file(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+#[cfg(windows)]
+fn open_private_file(path: &Path) -> Result<fs::File> {
+    use std::os::windows::fs::MetadataExt;
+    if let Ok(existing) = fs::symlink_metadata(path)
+        && (!existing.is_file() || platform::is_windows_reparse_point(existing.file_attributes()))
+    {
+        bail!("index must be a regular file");
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || platform::is_windows_reparse_point(metadata.file_attributes()) {
+        bail!("index must be a regular file");
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_private_file(path: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        bail!("index must be a regular file");
+    }
+    Ok(file)
+}
+
 fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Option<fs::File>)> {
+    #[cfg(unix)]
     use std::os::fd::AsRawFd;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         secure_dir(parent)?;
@@ -659,8 +763,21 @@ fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Optio
     let lease = if exclusive_indexer {
         let lock = open_private_file(&with_suffix(path, "-watch-lock"))
             .context("open index writer lease")?;
+        #[cfg(unix)]
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(std::io::Error::last_os_error()).context(
+                "cannot acquire index writer lease; another index or watch may be running",
+            );
+        }
+        #[cfg(windows)]
+        if let Err(err) = lock.try_lock() {
+            let io_err = match err {
+                fs::TryLockError::WouldBlock => {
+                    std::io::Error::from(std::io::ErrorKind::WouldBlock)
+                }
+                fs::TryLockError::Error(inner) => inner,
+            };
+            return Err(io_err).context(
                 "cannot acquire index writer lease; another index or watch may be running",
             );
         }
@@ -810,6 +927,13 @@ pub struct ScanStats {
 
 fn absolute(p: &Path) -> Result<PathBuf> {
     use std::path::Component::*;
+    #[cfg(windows)]
+    let p = if p.as_os_str().is_empty() {
+        std::env::current_dir()?
+    } else {
+        std::path::absolute(p)?
+    };
+    #[cfg(not(windows))]
     let p = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -1624,7 +1748,7 @@ mod scope_tests {
         let reader = open_read(&db).unwrap();
         let leaked: i64 = reader
             .query_row(
-                "SELECT count(*) FROM item WHERE path LIKE '%kokoro-tts/%'",
+                "SELECT count(*) FROM item WHERE path LIKE '%kokoro-tts/%' OR path LIKE '%kokoro-tts\\%'",
                 [],
                 |r| r.get(0),
             )
@@ -2236,5 +2360,70 @@ mod scope_tests {
         assert!(!seeds.contains(&fake_home.join(".codex/auth.json")));
 
         fs::remove_dir_all(fake_home).unwrap();
+    }
+
+    #[test]
+    fn exclusive_writer_lease_rejects_concurrent_holder_with_would_block() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-lease-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("index.sqlite");
+
+        let (conn, lease) = open_write(&db, true).unwrap();
+        let err = match open_write(&db, true) {
+            Ok(_) => panic!("second exclusive open_write must fail while lease is held"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("index writer lease"), "unexpected msg: {msg}");
+        assert!(
+            err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
+            }),
+            "expected WouldBlock in error chain: {err:#}"
+        );
+
+        drop(lease);
+        drop(conn);
+        let (reacquired, lease2) = open_write(&db, true).unwrap();
+        drop(lease2);
+        drop(reacquired);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn child_prefix_bounds_and_absolute_preserve_roots_and_boundaries() {
+        let bounds = child_prefix_bounds("/Users/alice/docs/");
+        assert!(bounds.iter().any(|(lo, hi)| {
+            "/Users/alice/docs/file.txt" >= lo.as_str()
+                && "/Users/alice/docs/file.txt" < hi.as_str()
+                && !("/Users/alice/docs2/file.txt" >= lo.as_str()
+                    && "/Users/alice/docs2/file.txt" < hi.as_str())
+        }));
+        #[cfg(windows)]
+        {
+            let win_bounds = child_prefix_bounds(r"C:\Users\alice\docs\");
+            assert!(win_bounds.iter().any(|(lo, hi)| {
+                r"C:\Users\alice\docs\file.txt" >= lo.as_str()
+                    && r"C:\Users\alice\docs\file.txt" < hi.as_str()
+                    && !(r"C:\Users\alice\docs2\file.txt" >= lo.as_str()
+                        && r"C:\Users\alice\docs2\file.txt" < hi.as_str())
+                    && !(r"C:\Users\alice\docs_other\file.txt" >= lo.as_str()
+                        && r"C:\Users\alice\docs_other\file.txt" < hi.as_str())
+            }));
+            assert!(is_volume_root(Path::new(r"C:\")));
+            assert!(!is_volume_root(Path::new(r"C:\Windows")));
+            assert_eq!(
+                absolute(Path::new(r"C:\Users\alice\..\bob\")).unwrap(),
+                PathBuf::from(r"C:\Users\bob")
+            );
+            assert_eq!(absolute(Path::new(r"C:\")).unwrap(), PathBuf::from(r"C:\"));
+        }
+        assert!(is_volume_root(Path::new("/")));
+        assert!(!is_volume_root(Path::new("/Users")));
     }
 }

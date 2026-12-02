@@ -4,7 +4,7 @@ use crate::gemma_runtime::{
     StreamWriteSpec, is_non_resident_or_reparse, normalize_sha256_hex, sha256_file_stream,
     verify_file_size_and_sha256, winhttp_download_bytes, winhttp_stream_download,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering as CmpOrdering;
 use std::fs;
@@ -361,7 +361,7 @@ pub fn launch_verified_installer(path: &Path, expected_sha256: &str) -> Result<(
 
     #[cfg(not(windows))]
     {
-        bail!("launching Windows installer is only supported on Windows")
+        anyhow::bail!("launching Windows installer is only supported on Windows")
     }
 }
 

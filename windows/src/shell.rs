@@ -3738,7 +3738,7 @@ mod windows_host {
                     let mut last_pct: Option<u8> = None;
                     let mut last_emit = Instant::now() - Duration::from_secs(1);
 
-                    let mut run = || -> Result<()> {
+                    let run = || -> Result<()> {
                         ensure_private_dir(&home)?;
                         for (label, dest, size, sha256, primary_url, mirror_url) in assets {
                             if cancel.load(Ordering::Relaxed) {
@@ -5908,7 +5908,8 @@ fn verify_phase4_ocr_and_wic(smoke_root: &Path, ocr_languages: &[String]) -> Res
             lumen::scan(&ocr_db, &scope)?;
             lumen::apply_content_scope_with_image_ocr(&ocr_db, vec![ocr_dir], false, true)?;
             lumen::index_content(&ocr_db, 16)?;
-            let hits = lumen::search(&ocr_db, "Lumen", lumen::Mode::Text, 10)?;
+            let mut session = lumen::SearchSession::open(&ocr_db)?;
+            let hits = session.search("Lumen", lumen::Mode::Text, 10)?;
             if !hits.iter().any(|h| h.name == "ocr-banner.png") {
                 anyhow::bail!("OCR-indexed banner missing from FTS5 search hits: {hits:?}");
             }

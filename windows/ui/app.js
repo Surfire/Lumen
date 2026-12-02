@@ -12,6 +12,7 @@
     quickSwitchKind: document.getElementById("quick-switch-kind"),
     quickSwitchPills: document.getElementById("quick-switch-pills"),
     quickSwitchDismiss: document.getElementById("quick-switch-dismiss"),
+    launcherShell: document.getElementById("launcher-shell"),
     scopeChips: document.getElementById("scope-chips"),
     searchInput: document.getElementById("search-input"),
     hotkeyConflictBadge: document.getElementById("hotkey-conflict-badge"),
@@ -123,6 +124,7 @@
     contextItems: [],
     contextSelectedIndex: 0,
     localQuickSwitchIndex: 0,
+    navigatedSelection: false,
   };
 
   let isComposing = false;
@@ -196,7 +198,10 @@
   }
 
   function isImeActive(e) {
-    return isComposing || Boolean(e && (e.isComposing || e.keyCode === 229 || e.which === 229));
+    return (
+      isComposing ||
+      Boolean(e && (e.isComposing || e.key === "Process" || e.keyCode === 229 || e.which === 229))
+    );
   }
 
   function isContextMenuOpen() {
@@ -213,6 +218,14 @@
 
   function isScriptOutputOpen() {
     return Boolean(state.scriptOutput);
+  }
+
+  function hasSelectedPreviewableRow() {
+    if (isAiStreamOpen() || isScriptOutputOpen() || isContextMenuOpen()) return false;
+    if (isInlinePreviewOpen()) return true;
+    if (state.results.length === 0) return false;
+    const selectedRow = state.results[state.selectedIndex];
+    return Boolean(selectedRow && (selectedRow.kind === "file" || selectedRow.has_preview));
   }
 
   function isLocalQuickSwitchMode() {
@@ -1087,9 +1100,12 @@
       popBtn.appendChild(createPopoutSvg());
       popBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
+        state.navigatedSelection = true;
         const delta = index - state.selectedIndex;
         if (delta !== 0) {
           state.selectedIndex = index;
+          updateSelectedRowHighlight();
+          renderHeaderControls();
           postToHost({ type: "move_selection", delta });
         }
         postToHost({ type: "open_floating_preview" });
@@ -1102,19 +1118,20 @@
     }
 
     el.addEventListener("click", () => {
+      state.navigatedSelection = true;
       if (isQuickSwitchSynth) {
         state.localQuickSwitchIndex = index;
+        updateSelectedRowHighlight();
         postToHost({ type: "quick_switch_select", path: row.path, is_dir: true });
         return;
       }
       const delta = index - state.selectedIndex;
       if (delta !== 0) {
         state.selectedIndex = index;
-        postToHost({ type: "move_selection", delta });
-        renderResults();
+        updateSelectedRowHighlight();
         renderHeaderControls();
+        postToHost({ type: "move_selection", delta });
       }
-      dom.resultsList.focus({ preventScroll: true });
     });
 
     el.addEventListener("dblclick", () => {
@@ -1135,10 +1152,36 @@
     }
   }
 
+  function updateSelectedRowHighlight() {
+    const localQuickSwitch = isLocalQuickSwitchMode();
+    const targetIndex = localQuickSwitch ? state.localQuickSwitchIndex : state.selectedIndex;
+
+    if (!localQuickSwitch && targetIndex >= renderedRowLimit && targetIndex < state.results.length) {
+      const prevEnd = dom.resultsList.children.length;
+      renderedRowLimit = Math.min(state.results.length, targetIndex + RENDER_CHUNK_SIZE);
+      for (let i = prevEnd; i < renderedRowLimit; i++) {
+        dom.resultsList.appendChild(
+          createResultRowNode(state.results[i], i, i === targetIndex, false)
+        );
+      }
+    }
+
+    const rows = dom.resultsList.querySelectorAll(".result-row");
+    rows.forEach((rowEl) => {
+      const idx = Number(rowEl.dataset.index);
+      const isSel = idx === targetIndex;
+      rowEl.classList.toggle("is-selected", isSel);
+      rowEl.setAttribute("aria-selected", isSel ? "true" : "false");
+    });
+    scrollSelectedRowIntoView();
+  }
+
   function renderResults() {
     const cardActive = isAiStreamOpen() || isScriptOutputOpen();
     dom.resultsPane.hidden = cardActive;
     if (cardActive) {
+      dom.resultsPane.classList.remove("is-empty");
+      if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
       return;
     }
     dom.resultsPane.classList.toggle("is-split", isInlinePreviewOpen());
@@ -1146,6 +1189,8 @@
 
     const localQuickSwitch = isLocalQuickSwitchMode();
     if (localQuickSwitch) {
+      dom.resultsPane.classList.remove("is-empty");
+      if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
       dom.emptyState.hidden = true;
       const maxIndex = state.quickSwitchFolders.length - 1;
       if (state.localQuickSwitchIndex > maxIndex) state.localQuickSwitchIndex = 0;
@@ -1174,6 +1219,8 @@
     }
 
     if (state.results.length === 0) {
+      dom.resultsPane.classList.add("is-empty");
+      if (dom.launcherShell) dom.launcherShell.classList.add("is-empty");
       const hasQuery = dom.searchInput.value.trim().length > 0 || state.scopeStack.length > 0;
       if (hasQuery) {
         dom.emptyState.hidden = false;
@@ -1188,6 +1235,8 @@
       return;
     }
 
+    dom.resultsPane.classList.remove("is-empty");
+    if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
     dom.emptyState.hidden = true;
 
     const total = state.results.length;
@@ -1531,10 +1580,10 @@
         ]
       : [
           ["↑↓", "Select"],
-          ["↵", "Open/Reveal"],
+          ["↵", "Open"],
           ["Tab", "Scope"],
-          ["Ctrl+Y", "Inline"],
-          ["Space", "Pop-out"],
+          ["Ctrl+Y", "Preview"],
+          ["Space", "Float"],
           ["Ctrl+K", "Actions"],
         ];
 
@@ -1591,6 +1640,7 @@
     if (!isComposing && dom.searchInput.value !== q) {
       dom.searchInput.value = q;
       lastSentQuery = q;
+      state.navigatedSelection = false;
     }
   }
 
@@ -1623,11 +1673,19 @@
     switch (msg.type) {
       case "state_update": {
         const prevQuery = state.query;
+        const prevScopeLen = state.scopeStack.length;
         state.query = String(msg.query || "");
         state.scopeStack = Array.isArray(msg.scope_stack) ? msg.scope_stack : [];
         state.results = Array.isArray(msg.results) ? msg.results : [];
         if (state.query !== prevQuery || state.results.length <= INITIAL_RENDER_LIMIT) {
           renderedRowLimit = INITIAL_RENDER_LIMIT;
+        }
+        if (
+          state.query !== prevQuery ||
+          state.scopeStack.length !== prevScopeLen ||
+          state.results.length === 0
+        ) {
+          state.navigatedSelection = false;
         }
         state.selectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
         state.panelMode = msg.panel_mode || "search";
@@ -1650,6 +1708,13 @@
         }
         syncQueryFromHost(state.query);
         renderAll();
+        break;
+      }
+
+      case "selection_update": {
+        state.selectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
+        updateSelectedRowHighlight();
+        renderHeaderControls();
         break;
       }
 
@@ -1703,6 +1768,7 @@
 
   function emitQueryChanged() {
     const query = dom.searchInput.value;
+    state.navigatedSelection = false;
     if (query === lastSentQuery) {
       renderHeaderControls();
       renderPinnedSnippets();
@@ -1734,6 +1800,16 @@
     renderPinnedSnippets();
     renderResults();
     renderInlinePreview();
+    postToHost({ type: "dismiss_card" });
+  }
+
+  function closeScriptCard() {
+    state.scriptOutput = null;
+    renderScriptOutputCard();
+    renderPinnedSnippets();
+    renderResults();
+    renderInlinePreview();
+    postToHost({ type: "dismiss_card" });
   }
 
   function handleEscape() {
@@ -1746,15 +1822,11 @@
       return;
     }
     if (isScriptOutputOpen()) {
-      state.scriptOutput = null;
-      renderScriptOutputCard();
-      renderPinnedSnippets();
-      renderResults();
-      renderInlinePreview();
+      closeScriptCard();
       return;
     }
     if (isInlinePreviewOpen()) {
-      postToHost({ type: "toggle_inline_preview" });
+      postToHost({ type: "close_inline_preview" });
       return;
     }
     if (state.scopeStack.length > 0) {
@@ -1784,11 +1856,19 @@
   });
 
   dom.searchInput.addEventListener("input", (e) => {
+    state.navigatedSelection = false;
     if (isImeActive(e)) {
       isComposing = true;
       return;
     }
     emitQueryChanged();
+  });
+
+  // Prevent row clicks from stealing focus from #search-input (keeps IME, Backspace, Ctrl+V & dblclick intact)
+  dom.resultsList.addEventListener("mousedown", (e) => {
+    if (e.target.closest(".result-row")) {
+      e.preventDefault();
+    }
   });
 
   // Header, context, preview, AI, script, and footer button wiring
@@ -1799,6 +1879,7 @@
 
   dom.clearQueryBtn.addEventListener("click", () => {
     dom.searchInput.value = "";
+    state.navigatedSelection = false;
     emitQueryChanged();
     dom.searchInput.focus();
   });
@@ -1835,7 +1916,8 @@
   });
 
   dom.previewCloseBtn.addEventListener("click", () => {
-    postToHost({ type: "toggle_inline_preview" });
+    postToHost({ type: "close_inline_preview" });
+    dom.searchInput.focus();
   });
 
   dom.previewHydrateBtn.addEventListener("click", () => {
@@ -1863,6 +1945,10 @@
 
   dom.aiCancelBtn.addEventListener("click", () => {
     postToHost({ type: "cancel_ai_prompt" });
+    if (state.aiStream) {
+      state.aiStream = Object.assign({}, state.aiStream, { status: "cancelled" });
+      renderAiStreamCard();
+    }
   });
 
   dom.aiRetryBtn.addEventListener("click", () => {
@@ -1906,11 +1992,7 @@
   });
 
   dom.scriptCloseBtn.addEventListener("click", () => {
-    state.scriptOutput = null;
-    renderScriptOutputCard();
-    renderPinnedSnippets();
-    renderResults();
-    renderInlinePreview();
+    closeScriptCard();
     dom.searchInput.focus();
   });
 
@@ -2013,13 +2095,20 @@
       return;
     }
 
-    // Open floating preview: Space when not interacting with form controls, or F4 / Ctrl+Shift+Space anytime
+    // Open floating preview: Space when navigated onto a previewable row (or outside inputs),
+    // or F4 / Ctrl+Shift+Space anytime.
     const isSpaceKey = e.code === "Space" || key === " ";
     const inputFocused = document.activeElement === dom.searchInput;
+    const noModifiers = !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
+    const canSpacePreview =
+      noModifiers &&
+      isSpaceKey &&
+      hasSelectedPreviewableRow() &&
+      ((inputFocused && state.navigatedSelection) || !isInteractiveFormControlFocused());
     if (
       key === "F4" ||
       (e.ctrlKey && e.shiftKey && isSpaceKey) ||
-      (!isInteractiveFormControlFocused() && isSpaceKey && !e.ctrlKey && !e.altKey && !e.metaKey)
+      canSpacePreview
     ) {
       e.preventDefault();
       postToHost({ type: "open_floating_preview" });
@@ -2030,17 +2119,19 @@
     if (isLocalQuickSwitchMode()) {
       if (key === "ArrowDown") {
         e.preventDefault();
+        state.navigatedSelection = true;
         state.localQuickSwitchIndex =
           (state.localQuickSwitchIndex + 1) % state.quickSwitchFolders.length;
-        renderResults();
+        updateSelectedRowHighlight();
         return;
       }
       if (key === "ArrowUp") {
         e.preventDefault();
+        state.navigatedSelection = true;
         state.localQuickSwitchIndex =
           (state.localQuickSwitchIndex - 1 + state.quickSwitchFolders.length) %
           state.quickSwitchFolders.length;
-        renderResults();
+        updateSelectedRowHighlight();
         return;
       }
       if (key === "Enter") {
@@ -2064,11 +2155,13 @@
     // Selection navigation (ArrowUp / ArrowDown)
     if (key === "ArrowDown") {
       e.preventDefault();
+      state.navigatedSelection = true;
       postToHost({ type: "move_selection", delta: 1 });
       return;
     }
     if (key === "ArrowUp") {
       e.preventDefault();
+      state.navigatedSelection = true;
       postToHost({ type: "move_selection", delta: -1 });
       return;
     }

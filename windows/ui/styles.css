@@ -123,6 +123,7 @@ body {
   flex-direction: column;
   width: 100%;
   height: 100%;
+  overflow: hidden;
   background: var(--bg);
   color: var(--text);
   position: relative;
@@ -447,6 +448,10 @@ kbd {
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
+.results-pane.is-empty {
+  overflow: hidden;
+}
+
 .results-pane.is-split {
   flex: 0 0 430px;
   max-width: 430px;
@@ -669,21 +674,33 @@ kbd {
 }
 
 .empty-state {
-  padding: 14px 16px;
+  height: 100%;
+  max-height: 56px;
+  padding: 8px 16px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  justify-content: center;
+  gap: 2px;
+  overflow: hidden;
 }
 
 .empty-state-title {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
+  line-height: 1.25;
   color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .empty-state-hint {
-  font-size: 11.5px;
+  font-size: 11px;
+  line-height: 1.25;
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Inline Preview Split Pane */
@@ -1072,21 +1089,22 @@ kbd {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 12px;
+  padding: 0 10px 0 12px;
   background: var(--footer-bg);
   border-top: 1px solid var(--border);
   color: var(--muted);
   font-size: 11px;
   font-weight: 500;
   min-width: 0;
+  overflow: hidden;
 }
 
 .footer-status {
   display: flex;
   align-items: center;
   gap: 5px;
-  flex: 0 1 auto;
-  min-width: 0;
+  flex: 1 1 auto;
+  min-width: 68px;
 }
 
 .status-dot {
@@ -1122,7 +1140,7 @@ kbd {
 .footer-legend {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex: 0 1 auto;
   min-width: 0;
   font-size: 10.5px;

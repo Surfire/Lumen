@@ -144,7 +144,6 @@
     scopeApplyBtn: document.getElementById("scope-apply-btn"),
     externalVolumesList: document.getElementById("external-volumes-list"),
     mftDisclosure: document.getElementById("mft-disclosure"),
-    mftAccelerationToggle: document.getElementById("mft-acceleration-toggle"),
     mftVolumesList: document.getElementById("mft-volumes-list"),
     gemmaBackendBadge: document.getElementById("gemma-backend-badge"),
     gemmaVramBadge: document.getElementById("gemma-vram-badge"),
@@ -220,6 +219,7 @@
     diagnosisErrorBanner: document.getElementById("diagnosis-error-banner"),
     updateStatusBadge: document.getElementById("update-status-badge"),
     updateCurrentVersion: document.getElementById("update-current-version"),
+    autoCheckUpdatesToggle: document.getElementById("auto-check-updates-toggle"),
     updateNotesWrap: document.getElementById("update-notes-wrap"),
     updateNotesBody: document.getElementById("update-notes-body"),
     updateShaWrap: document.getElementById("update-sha-wrap"),
@@ -275,6 +275,7 @@
     mft_status: { enabled: false, volumes: [] },
     mft_acceleration_enabled: false,
     gemma_semantic_enabled: false,
+    auto_check_updates: true,
     gemma_status: {
       vulkan_available: false,
       gpu_name: null,
@@ -344,7 +345,10 @@
   }
 
   function isImeActive(e) {
-    return isComposing || Boolean(e && (e.isComposing || e.keyCode === 229 || e.which === 229));
+    return (
+      isComposing ||
+      Boolean(e && (e.isComposing || e.key === "Process" || e.keyCode === 229 || e.which === 229))
+    );
   }
 
   function cloneScope(scope) {
@@ -371,7 +375,14 @@
     return VALID_TABS.includes(mapped) ? mapped : "general";
   }
 
+  function stopHotkeyRecording() {
+    if (!recordingHotkey) return;
+    recordingHotkey = false;
+    renderHotkeySection();
+  }
+
   function setActiveTab(tabName, updateHash) {
+    stopHotkeyRecording();
     const tab = normalizeTab(tabName);
     activeTab = tab;
 
@@ -885,9 +896,8 @@
       }
     }
 
-    // Opt-in NTFS MFT Acceleration
+    // Read-only NTFS USN Journal & drive access diagnostics
     const mft = snapshot.mft_status || {};
-    dom.mftAccelerationToggle.checked = Boolean(snapshot.mft_acceleration_enabled || mft.enabled);
     const mftVols = Array.isArray(mft.volumes) ? mft.volumes : [];
     dom.mftVolumesList.textContent = "";
     if (mftVols.length === 0) {
@@ -921,8 +931,8 @@
         const accessBadge = document.createElement("span");
         accessBadge.className = "badge " + (vol.mft_accessible ? "badge-ok" : "badge-warn");
         accessBadge.textContent = vol.mft_accessible
-          ? t("可用", "Available")
-          : t("常规枚举回退 (无需管理员)", "Standard Fallback (No UAC)");
+          ? t("变更日志可读", "Journal Readable")
+          : t("常规目录监听 (无需管理员)", "Standard Watcher (No UAC)");
         top.appendChild(accessBadge);
 
         main.appendChild(top);
@@ -1456,6 +1466,9 @@
   function renderUpdatesSection() {
     const ver = normalizedAppVersion();
     dom.updateCurrentVersion.textContent = "v" + ver;
+    if (dom.autoCheckUpdatesToggle) {
+      dom.autoCheckUpdatesToggle.checked = Boolean(snapshot.auto_check_updates);
+    }
 
     const upd = snapshot.update_status || {};
     const st = String(upd.state || "idle").toLowerCase();
@@ -1742,9 +1755,12 @@
     });
 
     dom.hotkeyResetBtn.addEventListener("click", () => {
-      recordingHotkey = false;
+      stopHotkeyRecording();
       postToHost({ type: "set_hotkey", modifiers: MOD_ALT, vk: 0x20 });
     });
+
+    window.addEventListener("blur", stopHotkeyRecording);
+    document.addEventListener("visibilitychange", stopHotkeyRecording);
 
     document.addEventListener("keydown", (e) => {
       if (!recordingHotkey) return;
@@ -1771,9 +1787,8 @@
       e.preventDefault();
       e.stopPropagation();
 
-      if ((code === "Escape" || key === "Escape") && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-        recordingHotkey = false;
-        renderHotkeySection();
+      if (code === "Escape" || key === "Escape") {
+        stopHotkeyRecording();
         return;
       }
 
@@ -1884,10 +1899,6 @@
       scopeDraft.image_ocr = dom.scopeImageOcrToggle.checked;
       scopeDirty = true;
       renderIndexTab();
-    });
-
-    dom.mftAccelerationToggle.addEventListener("change", () => {
-      postToHost({ type: "set_mft_acceleration", enabled: dom.mftAccelerationToggle.checked });
     });
 
     dom.addScopeContentBtn.addEventListener("click", () => {
@@ -2081,6 +2092,13 @@
     });
 
     // Status & About
+    dom.autoCheckUpdatesToggle.addEventListener("change", () => {
+      postToHost({
+        type: "set_auto_check_updates",
+        enabled: dom.autoCheckUpdatesToggle.checked,
+      });
+    });
+
     dom.updateCheckBtn.addEventListener("click", () => {
       postToHost({ type: "check_for_updates" });
     });

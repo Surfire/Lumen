@@ -338,20 +338,9 @@
 
             <article class="card">
               <details id="mft-disclosure" class="disclosure">
-                <summary data-i18n-zh="高级：NTFS MFT 快速索引服务（可选）" data-i18n-en="Advanced: NTFS MFT Acceleration (Opt-in)">高级：NTFS MFT 快速索引服务（可选）</summary>
+                <summary data-i18n-zh="诊断：NTFS 变更日志与卷访问状态" data-i18n-en="Diagnostics: NTFS Journal &amp; Volume Access">诊断：NTFS 变更日志与卷访问状态</summary>
                 <div class="disclosure-body">
-                  <div class="well">
-                    <div class="row-between">
-                      <div>
-                        <div class="row-label" data-i18n-zh="启用 NTFS MFT 快速枚举" data-i18n-en="Enable NTFS MFT Acceleration">启用 NTFS MFT 快速枚举</div>
-                        <div class="row-sub" data-i18n-zh="完全可选且绝不弹出 UAC 提权提示；若权限不足将自动回退至常规枚举（无需管理员）。" data-i18n-en="Opt-in with zero UAC prompts. Automatically falls back to standard user-mode enumeration if direct MFT access requires elevation.">完全可选且绝不弹出 UAC 提权提示；若权限不足将自动回退至常规枚举（无需管理员）。</div>
-                      </div>
-                      <label class="switch">
-                        <input id="mft-acceleration-toggle" type="checkbox" />
-                        <span class="switch-slider"></span>
-                      </label>
-                    </div>
-                  </div>
+                  <p class="note" data-i18n-zh="只读显示各固定 NTFS 驱动器的变更日志（USN Journal）与卷句柄访问能力；Lumen 默认以普通用户权限运行，绝不弹出 UAC 提权。" data-i18n-en="Read-only diagnostics for fixed NTFS drive USN journal and volume handle access. Lumen runs in standard user mode with zero UAC prompts.">只读显示各固定 NTFS 驱动器的变更日志（USN Journal）与卷句柄访问能力；Lumen 默认以普通用户权限运行，绝不弹出 UAC 提权。</p>
                   <div id="mft-volumes-list" class="well list-stack"></div>
                 </div>
               </details>
@@ -739,6 +728,17 @@
                 <div class="row-between">
                   <span class="row-label" data-i18n-zh="当前版本" data-i18n-en="Current Version">当前版本</span>
                   <span id="update-current-version" class="mono-value">v1.0.0</span>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="auto-check-updates-toggle" class="row-label" data-i18n-zh="自动检查更新" data-i18n-en="Auto Check Updates">自动检查更新</label>
+                    <div class="row-sub" data-i18n-zh="启动时静默检查 GitHub Releases 新版本（下载与安装仍需手动确认并校验 SHA-256）。" data-i18n-en="Silently check GitHub Releases for new versions on startup (downloads and installs remain manual with SHA-256 verification).">启动时静默检查 GitHub Releases 新版本（下载与安装仍需手动确认并校验 SHA-256）。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="auto-check-updates-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
                 </div>
                 <div id="update-notes-wrap" hidden>
                   <div class="hairline"></div>

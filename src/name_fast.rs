@@ -12,7 +12,20 @@ use std::{
 
 #[path = "name_soa.rs"]
 mod soa;
+#[cfg(test)]
+pub(crate) use soa::{
+    DIRECTORY, HAS_EXTRA, INSTALLED_APP, MAX_INDEX_BYTES, NameIndex as SoaNameIndex, PLACEHOLDER,
+    PROVIDER, Pool, contains_path, find_bytes, fold_sigma, rank_prefix, scan_pool_chunk,
+};
 use soa::{NameIndex, default_index_budget};
+#[cfg(test)]
+pub(crate) fn prefix_end_test(query: &str) -> Option<String> {
+    prefix_end(query)
+}
+#[cfg(test)]
+pub(crate) fn literal_prefix_safe_test(query: &str) -> bool {
+    literal_prefix_safe(query)
+}
 
 // SQLite remains the query path while building or when the byte budget is exceeded.
 const REBUILD_DELAY: Duration = Duration::from_millis(1200);

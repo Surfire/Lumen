@@ -13,7 +13,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
-pub(super) const MAX_INDEX_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_INDEX_BYTES: usize = 256 * 1024 * 1024;
 const HIGH_RAM_INDEX_BYTES: usize = 512 * 1024 * 1024;
 
 pub(super) fn default_index_budget() -> usize {
@@ -32,15 +32,15 @@ fn path_has_noise_or_backup_segment(path: &Path) -> bool {
     })
 }
 
-const DIRECTORY: u8 = 1;
-const PACKAGE: u8 = 2;
-const USER_AREA: u8 = 4;
-const NOISE: u8 = 8;
-const LOCAL: u8 = 0;
-const PROVIDER: u8 = 16;
-const PLACEHOLDER: u8 = 32;
-const HAS_EXTRA: u8 = 64;
-const INSTALLED_APP: u8 = 128;
+pub(crate) const DIRECTORY: u8 = 1;
+pub(crate) const PACKAGE: u8 = 2;
+pub(crate) const USER_AREA: u8 = 4;
+pub(crate) const NOISE: u8 = 8;
+pub(crate) const LOCAL: u8 = 0;
+pub(crate) const PROVIDER: u8 = 16;
+pub(crate) const PLACEHOLDER: u8 = 32;
+pub(crate) const HAS_EXTRA: u8 = 64;
+pub(crate) const INSTALLED_APP: u8 = 128;
 
 fn is_installed_app_dir(parent: &Path, home: Option<&Path>) -> bool {
     parent.starts_with("/Applications")
@@ -49,7 +49,7 @@ fn is_installed_app_dir(parent: &Path, home: Option<&Path>) -> bool {
 }
 
 #[inline]
-fn rank_prefix(
+pub(crate) fn rank_prefix(
     worst: u8,
     sum: u16,
     flags: u8,
@@ -78,13 +78,13 @@ fn rank_prefix(
 }
 
 #[derive(Default)]
-struct Pool {
-    bytes: String,
-    ends: Vec<u32>,
+pub(crate) struct Pool {
+    pub(crate) bytes: String,
+    pub(crate) ends: Vec<u32>,
 }
 
 impl Pool {
-    fn push(&mut self, pieces: &[&str]) {
+    pub(crate) fn push(&mut self, pieces: &[&str]) {
         let additional = pieces.iter().map(|s| s.len()).sum::<usize>();
         if self.bytes.len() + additional > self.bytes.capacity() {
             self.bytes.reserve_exact(additional.max(64 * 1024));
@@ -95,7 +95,7 @@ impl Pool {
         push(&mut self.ends, self.bytes.len() as u32);
     }
 
-    fn range(&self, id: usize) -> (usize, usize) {
+    pub(crate) fn range(&self, id: usize) -> (usize, usize) {
         let start = if id == 0 {
             0
         } else {
@@ -104,7 +104,7 @@ impl Pool {
         (start, self.ends[id] as usize)
     }
 
-    fn get(&self, id: usize) -> &str {
+    pub(crate) fn get(&self, id: usize) -> &str {
         let (start, end) = self.range(id);
         &self.bytes[start..end]
     }
@@ -132,7 +132,7 @@ fn capacity_bytes<T>(column: &Vec<T>) -> usize {
 
 // NFKC and lowercase leave Greek final sigma distinct; FTS5 folds it to σ.
 // Fold only when needed without changing stored spellings used for ranking.
-fn fold_sigma(text: &str) -> Cow<'_, str> {
+pub(crate) fn fold_sigma(text: &str) -> Cow<'_, str> {
     if text.contains('ς') {
         Cow::Owned(text.replace('ς', "σ"))
     } else {
@@ -142,7 +142,7 @@ fn fold_sigma(text: &str) -> Cow<'_, str> {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     use std::arch::aarch64::*;
 
     let nlen = needle.len();
@@ -199,7 +199,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
@@ -207,7 +207,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[inline]
-fn scan_pool_chunk(
+pub(crate) fn scan_pool_chunk(
     pool: &Pool,
     row_start: usize,
     row_end: usize,
@@ -245,18 +245,18 @@ fn scan_pool_chunk(
 }
 
 #[derive(Default)]
-pub(super) struct NameIndex {
-    names: Pool,
+pub(crate) struct NameIndex {
+    pub(crate) names: Pool,
     // Sparse data in a byte pool: original display (when it differs), full
     // pinyin, initials. Rows without any of these have an empty slice.
-    extras: Pool,
-    parent_ids: Vec<u32>,
-    flags: Vec<u8>,
-    kinds: Vec<Kind>,
-    mtime: Vec<u32>,
-    parent_paths: Pool,
-    parent_folded: Pool,
-    parent_flags: Vec<u8>,
+    pub(crate) extras: Pool,
+    pub(crate) parent_ids: Vec<u32>,
+    pub(crate) flags: Vec<u8>,
+    pub(crate) kinds: Vec<Kind>,
+    pub(crate) mtime: Vec<u32>,
+    pub(crate) parent_paths: Pool,
+    pub(crate) parent_folded: Pool,
+    pub(crate) parent_flags: Vec<u8>,
 }
 
 struct Word<'a> {
@@ -316,7 +316,7 @@ impl PartialOrd for Ranked<'_> {
 }
 
 impl NameIndex {
-    fn parent_folded_str(&self, parent_id: usize) -> &str {
+    pub(crate) fn parent_folded_str(&self, parent_id: usize) -> &str {
         let (start, end) = self.parent_folded.range(parent_id);
         if end > start {
             &self.parent_folded.bytes[start..end]
@@ -325,7 +325,7 @@ impl NameIndex {
         }
     }
 
-    pub(super) fn load(
+    pub(crate) fn load(
         db: &Path,
         cancel: &AtomicBool,
         budget: usize,
@@ -489,7 +489,7 @@ impl NameIndex {
             + capacity_bytes(&self.parent_flags)
     }
 
-    fn extras(&self, id: usize) -> (&str, &str, &str) {
+    pub(crate) fn extras(&self, id: usize) -> (&str, &str, &str) {
         if self.flags[id] & HAS_EXTRA == 0 {
             return ("", "", "");
         }
@@ -664,7 +664,7 @@ impl NameIndex {
         }
     }
 
-    pub(super) fn search(&self, query: &str, terms: Option<&Terms>, limit: usize) -> Vec<Hit> {
+    pub(crate) fn search(&self, query: &str, terms: Option<&Terms>, limit: usize) -> Vec<Hit> {
         if terms.is_some_and(|t| t.conflicting || t.is_empty()) || self.flags.is_empty() {
             return Vec::new();
         }
@@ -908,7 +908,7 @@ fn starts_with_path_sep(text: &str) -> bool {
     }
 }
 
-fn matches_prefix(parent: &str, name: &str, prefix: &str) -> bool {
+pub(crate) fn matches_prefix(parent: &str, name: &str, prefix: &str) -> bool {
     if let Some(rest) = strip_path_prefix(prefix, parent) {
         name.strip_prefix(rest).is_some_and(|tail| {
             tail.is_empty() || ends_with_path_sep(prefix) || starts_with_path_sep(tail)
@@ -919,7 +919,7 @@ fn matches_prefix(parent: &str, name: &str, prefix: &str) -> bool {
     }
 }
 
-fn contains_path(parent: &str, name: &str, word: &str) -> bool {
+pub(crate) fn contains_path(parent: &str, name: &str, word: &str) -> bool {
     if parent.contains(word) {
         return true;
     }

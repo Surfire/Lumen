@@ -544,6 +544,31 @@ fn find_text(conn: &Connection, terms: &Terms, words: &str, limit: usize) -> Res
 }
 
 #[cfg(test)]
+pub(crate) mod test_api {
+    use super::*;
+
+    pub(crate) fn parse_kind(word: &str) -> Option<Kind> {
+        Kind::parse(word)
+    }
+
+    pub(crate) fn is_quoted(terms: &Terms) -> bool {
+        terms.quoted
+    }
+
+    pub(crate) fn explicit_extension_test(word: &str) -> Option<&str> {
+        explicit_extension(word)
+    }
+
+    pub(crate) fn common_extension_test(word: &str) -> bool {
+        common_extension(word)
+    }
+
+    pub(crate) fn path_prefix_test(word: &str) -> Option<String> {
+        path_prefix(word)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

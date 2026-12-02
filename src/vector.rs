@@ -283,6 +283,29 @@ pub(super) fn adaptive_floor(scores: &[f32], min_cosine: f32, z_threshold: f64) 
 }
 
 #[cfg(test)]
+pub(crate) mod test_api {
+    #[inline(always)]
+    pub(crate) fn to_half(value: f32) -> u16 {
+        super::to_half(value)
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_half(bits: u16) -> f32 {
+        super::from_half(bits)
+    }
+
+    #[inline(always)]
+    pub(crate) fn dot_f16_f32(row: &[u16], query: &[f32]) -> f32 {
+        super::dot_f16_f32(row, query)
+    }
+
+    #[inline(always)]
+    pub(crate) fn dot_f16_f32_scalar(row: &[u16], query: &[f32]) -> f32 {
+        super::dot_f16_f32_scalar(row, query)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

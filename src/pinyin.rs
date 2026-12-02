@@ -95,3 +95,27 @@ pub(super) fn legacy(term: &str) -> Option<LegacyReading> {
             initials: true,
         })
 }
+
+#[cfg(test)]
+pub(crate) fn readings_for_test() -> Vec<(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+)> {
+    READINGS
+        .iter()
+        .map(|r| {
+            (
+                r.phrase,
+                r.syllables,
+                r.full,
+                r.old_full,
+                r.initials,
+                r.old_initials,
+            )
+        })
+        .collect()
+}

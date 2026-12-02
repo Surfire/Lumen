@@ -4,6 +4,8 @@ mod diagnose;
 mod docx;
 mod external;
 mod ffi;
+#[cfg(test)]
+mod formal_proofs;
 mod gemma;
 mod image_decode;
 mod image_search;

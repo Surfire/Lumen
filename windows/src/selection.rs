@@ -335,6 +335,7 @@ pub fn truncate_selection_text(text: &str) -> &str {
 
 /// Permits `ValuePattern::SetValue` ONLY when a non-empty `TextPattern` selection covers 100%
 /// of the control's current value, preventing partial multi-word selections from being overwritten.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn value_pattern_covers_entire_field(
     selected: Option<&str>,
     current_value: Option<&str>,

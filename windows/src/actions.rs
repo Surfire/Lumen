@@ -46,6 +46,7 @@ pub enum RecycleBinOutcome {
 
 /// Classifies Win32 `SHEmptyRecycleBinW` HRESULT codes, treating `E_UNEXPECTED` (`0x8000FFFF`)
 /// as an already-empty Recycle Bin rather than an error.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn classify_empty_recycle_bin_hresult(
     hr: i32,
 ) -> std::result::Result<RecycleBinOutcome, i32> {

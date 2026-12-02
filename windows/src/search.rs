@@ -2715,7 +2715,7 @@ mod tests {
         assert_eq!(tr_rows.len(), 1);
         assert_eq!(tr_rows[0].kind, ResultKind::Translation);
         assert!(
-            tr_rows[0].title.contains("英语"),
+            tr_rows[0].title.contains("英文"),
             "Chinese captured text must default translate target to English, got: {}",
             tr_rows[0].title
         );

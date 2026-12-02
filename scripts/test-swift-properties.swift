@@ -1657,7 +1657,7 @@ private func testCloudBoundaryAndPreviewRenderer() async throws {
         try propCheck(bodyIdx != nil && unclosedCSP != nil && unclosedCSP! < bodyIdx!,
                       "unclosed comment trapped CSP injection: \(unclosedOut.prefix(220))")
 
-        // Carbon Finding #1: all 4 HTML CSP injection / meta-strip bypass vectors + live WKWebView DOM check
+        // Carbon Finding #1/#17: HTML5 CSP injection, abrupt/bang comment & meta-strip bypass vectors + live WKWebView DOM check
         let carbonVectors: [(String, String)] = [
             ("attr-gt", "<html><head title='>'></head><body>hi</body></html>"),
             ("attr-head", "<html data-x='<head>'><head><title>t</title></head><body>hi</body></html>"),
@@ -1666,6 +1666,16 @@ private func testCloudBoundaryAndPreviewRenderer() async throws {
             ("rcdata-textarea", "<textarea><head></textarea><body>hi</body>"),
             ("rcdata-xmp", "<xmp><head></xmp><body>hi</body>"),
             ("meta-attr-gt", "<html><head><meta title=\">\" http-equiv=\"refresh\" content=\"0;url=https://example.com\"></head><body>hi</body></html>"),
+            ("body-div-before-head", "<div>x</div><head></head><script>window.__ran=42;</script>"),
+            ("text-before-head", "hello <head></head><script>window.__ran=42;</script>"),
+            ("close-head-before-head", "</head><head></head><script>window.__ran=42;</script>"),
+            ("html-div-before-head", "<html><div>x</div><head></head></html>"),
+            ("abrupt-comment-gt", "<!--><head><meta http-equiv=\"refresh\" content=\"5;url=https://evil.example\"></head>--><html><head></head></html>"),
+            ("abrupt-comment-dash-gt", "<!---><head><meta http-equiv=\"refresh\" content=\"5;url=https://evil.example\"></head>--><html><head></head></html>"),
+            ("bang-comment-end", "<!-- x --!><head><meta http-equiv=\"refresh\" content=\"5;url=https://evil.example\"></head>--><html><head></head></html>"),
+            ("meta-attr-masking", "<html><head><meta data-http-equiv=\"x\" title=\"http-equiv=y\" http-equiv=\"x\" http-equiv=\"refresh\" content=\"0;url=https://evil.example\"></head><body>hi</body></html>"),
+            ("template-before-head", "<html><template><head></head></template><body>hi</body></html>"),
+            ("meta-entity-refresh", "<html><head><meta http-equiv=\"&#114;efresh\" content=\"0;url=https://evil.example\"></head><body>hi</body></html>"),
         ]
         for (name, payload) in carbonVectors {
             let vURL = tmp.appendingPathComponent("carbon-\(name).html")
@@ -1677,11 +1687,21 @@ private func testCloudBoundaryAndPreviewRenderer() async throws {
             try propCheck(!vOut.lowercased().contains("http-equiv=\"refresh\""),
                           "\(name) failed to strip http-equiv=refresh: \(vOut.prefix(220))")
 
-            // Live WKWebView DOM verification (on MainActor): exactly 1 active CSP <meta> and 0 refresh <meta>
+            // Live WKWebView DOM verification (on MainActor): CSP must sit inside <head>, zero refresh meta, zero script execution
             let counts = try await evaluateWebKitMetaCounts(html: vOut)
-            try propCheck(counts.csp == 1 && counts.refresh == 0,
-                          "WKWebView DOM check failed for \(name): csp=\(counts.csp) refresh=\(counts.refresh) html=\(vOut.prefix(240))")
+            try propCheck(counts.headCSP == 1 && counts.totalCSP == 1 && counts.refresh == 0 && counts.scriptRan == 0,
+                          "WKWebView DOM check failed for \(name): headCSP=\(counts.headCSP) totalCSP=\(counts.totalCSP) refresh=\(counts.refresh) scriptRan=\(counts.scriptRan) html=\(vOut.prefix(240))")
         }
+
+        // Direct injectHeadSnippet CSP enforcement proof (without <script> stripping)
+        let directSnippet = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none';\">"
+        let directInjected = DocumentPreviewRenderer.injectHeadSnippet(
+            directSnippet,
+            into: "<div>x</div><head></head><script>window.__ran=42;</script>"
+        )
+        let directCounts = try await evaluateWebKitMetaCounts(html: directInjected)
+        try propCheck(directCounts.headCSP == 1 && directCounts.totalCSP == 1 && directCounts.scriptRan == 0,
+                      "WKWebView live CSP enforcement failed on injectHeadSnippet: \(directCounts) html=\(directInjected.prefix(240))")
     }
 }
 
@@ -1706,7 +1726,7 @@ private final class WebKitTestDelegate: NSObject, WKNavigationDelegate {
 }
 
 @MainActor
-private func evaluateWebKitMetaCounts(html: String) async throws -> (csp: Int, refresh: Int) {
+private func evaluateWebKitMetaCounts(html: String) async throws -> (headCSP: Int, totalCSP: Int, refresh: Int, scriptRan: Int) {
     let config = WKWebViewConfiguration()
     let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), configuration: config)
     let delegate = WebKitTestDelegate()
@@ -1718,12 +1738,12 @@ private func evaluateWebKitMetaCounts(html: String) async throws -> (csp: Int, r
         webView.loadHTMLString(html, baseURL: nil)
     }
     let raw = try await webView.evaluateJavaScript(
-        "[document.querySelectorAll('meta[http-equiv=\"Content-Security-Policy\"]').length, document.querySelectorAll('meta[http-equiv=\"refresh\"]').length]"
+        "[document.querySelectorAll('head meta[http-equiv=\"Content-Security-Policy\"]').length, document.querySelectorAll('meta[http-equiv=\"Content-Security-Policy\"]').length, document.querySelectorAll('meta[http-equiv=\"refresh\" i]').length, window.__ran ? 1 : 0]"
     )
-    guard let arr = raw as? [NSNumber], arr.count == 2 else {
+    guard let arr = raw as? [NSNumber], arr.count == 4 else {
         throw TestFailure(message: "unexpected WKWebView JS result: \(String(describing: raw))")
     }
-    return (arr[0].intValue, arr[1].intValue)
+    return (arr[0].intValue, arr[1].intValue, arr[2].intValue, arr[3].intValue)
 }
 
 private final class MockFileDialogAXAdapter: FileDialogAXAdapter, @unchecked Sendable {

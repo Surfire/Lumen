@@ -7,16 +7,16 @@ use formal_support::{
     gen_unicode_string, gen_unicode_with_nul,
 };
 use lumen::{
-    ContentFilter, GemmaModel, LocalOpenAiConfig, Mode, ScanPhase, ScanProgressReporter, Scope,
-    SearchSession, apply_content_scope, apply_content_scope_with_filter, diagnose, embed_batch,
-    image_status, index_content,
+    ContentFilter, GemmaModel, LocalOpenAiConfig, Mode, ModelBackend, ScanPhase,
+    ScanProgressReporter, Scope, SearchSession, apply_content_scope,
+    apply_content_scope_with_filter, diagnose, embed_batch, image_status, index_content,
     local_openai::{canonical_model_id, list_models_for_url, sanitize_model_name},
     open_read, query_allows_semantic, saved_index_scope, scan, scan_with_progress,
     standard_database, status_with_local_openai, validate_hit, validate_loopback_url,
     verify_cached_access,
 };
 #[cfg(unix)]
-use lumen::{Model, ModelBackend, search, stream_local_openai};
+use lumen::{Model, search, stream_local_openai};
 #[cfg(target_os = "macos")]
 use lumen::{WatchEvent, watch_with_progress};
 use rusqlite::Connection;

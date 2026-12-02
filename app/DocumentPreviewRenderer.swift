@@ -754,11 +754,7 @@ enum DocumentPreviewRenderer {
                 continue
             }
             if !parsed.isClosing && parsed.nameLower == "meta" {
-                let tag = String(html[lt..<tagEnd])
-                let httpEquiv = attributeValue("http-equiv", in: tag)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased()
-                if httpEquiv == "content-security-policy" || httpEquiv == "refresh" {
+                if metaHasBlockedHTTPEquiv(in: utf8, from: parsed.afterName, to: tagEnd) {
                     out += String(html[copyCursor..<lt])
                     copyCursor = tagEnd
                 }
@@ -773,6 +769,131 @@ enum DocumentPreviewRenderer {
             return html
         }
         out += String(html[copyCursor...])
+        return out
+    }
+
+    private static func metaHasBlockedHTTPEquiv(
+        in utf8: String.UTF8View,
+        from afterName: String.UTF8View.Index,
+        to tagEnd: String.UTF8View.Index
+    ) -> Bool {
+        guard afterName < tagEnd else { return false }
+        let limit = utf8.index(before: tagEnd)
+        var idx = afterName
+
+        while idx < limit {
+            while idx < limit && (utf8[idx] <= 0x20 || utf8[idx] == 0x2F) {
+                idx = utf8.index(after: idx)
+            }
+            guard idx < limit else { break }
+
+            let nameStart = idx
+            while idx < limit && utf8[idx] > 0x20 && utf8[idx] != 0x3D && utf8[idx] != 0x2F {
+                idx = utf8.index(after: idx)
+            }
+            let attrName = String(decoding: utf8[nameStart..<idx], as: UTF8.self).lowercased()
+
+            while idx < limit && utf8[idx] <= 0x20 {
+                idx = utf8.index(after: idx)
+            }
+            guard idx < limit, utf8[idx] == 0x3D else {
+                continue
+            }
+            idx = utf8.index(after: idx)
+            while idx < limit && utf8[idx] <= 0x20 {
+                idx = utf8.index(after: idx)
+            }
+
+            let rawValue: String
+            if idx < limit && (utf8[idx] == 0x22 || utf8[idx] == 0x27) {
+                let quote = utf8[idx]
+                idx = utf8.index(after: idx)
+                let valStart = idx
+                while idx < limit && utf8[idx] != quote {
+                    idx = utf8.index(after: idx)
+                }
+                let valEnd = idx
+                if idx < limit && utf8[idx] == quote {
+                    idx = utf8.index(after: idx)
+                }
+                rawValue = String(decoding: utf8[valStart..<valEnd], as: UTF8.self)
+            } else {
+                let valStart = idx
+                while idx < limit && utf8[idx] > 0x20 {
+                    idx = utf8.index(after: idx)
+                }
+                rawValue = String(decoding: utf8[valStart..<idx], as: UTF8.self)
+            }
+
+            if attrName == "http-equiv" {
+                let normalized = decodeMetaAttributeValue(rawValue)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if normalized == "content-security-policy" || normalized == "refresh" {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func decodeMetaAttributeValue(_ value: String) -> String {
+        guard value.contains("&") else { return value }
+        var out = ""
+        out.reserveCapacity(value.count)
+        var idx = value.startIndex
+        while idx < value.endIndex {
+            if value[idx] == "&" {
+                let afterAmp = value.index(after: idx)
+                if afterAmp < value.endIndex && value[afterAmp] == "#" {
+                    let afterHash = value.index(after: afterAmp)
+                    let isHex = afterHash < value.endIndex && (value[afterHash] == "x" || value[afterHash] == "X")
+                    var cursor = isHex ? value.index(after: afterHash) : afterHash
+                    let digitsStart = cursor
+                    while cursor < value.endIndex {
+                        let ch = value[cursor]
+                        let valid = isHex ? ch.isHexDigit : (ch >= "0" && ch <= "9")
+                        if !valid { break }
+                        cursor = value.index(after: cursor)
+                    }
+                    if cursor > digitsStart,
+                       let code = UInt32(value[digitsStart..<cursor], radix: isHex ? 16 : 10),
+                       let scalar = UnicodeScalar(code) {
+                        out.append(Character(scalar))
+                        if cursor < value.endIndex && value[cursor] == ";" {
+                            idx = value.index(after: cursor)
+                        } else {
+                            idx = cursor
+                        }
+                        continue
+                    }
+                }
+                let rest = value[afterAmp...]
+                if rest.hasPrefix("amp;") {
+                    out.append("&")
+                    idx = value.index(afterAmp, offsetBy: 4)
+                    continue
+                } else if rest.hasPrefix("quot;") {
+                    out.append("\"")
+                    idx = value.index(afterAmp, offsetBy: 5)
+                    continue
+                } else if rest.hasPrefix("apos;") {
+                    out.append("'")
+                    idx = value.index(afterAmp, offsetBy: 5)
+                    continue
+                } else if rest.hasPrefix("lt;") {
+                    out.append("<")
+                    idx = value.index(afterAmp, offsetBy: 3)
+                    continue
+                } else if rest.hasPrefix("gt;") {
+                    out.append(">")
+                    idx = value.index(afterAmp, offsetBy: 3)
+                    continue
+                }
+            }
+            out.append(value[idx])
+            idx = value.index(after: idx)
+        }
         return out
     }
 
@@ -792,15 +913,20 @@ enum DocumentPreviewRenderer {
         return "<!DOCTYPE html><html><head>\(headSnippet)</head><body>\(html)</body></html>"
     }
 
-    /// Finds the first `<tagName ...>` outside HTML comments, quoted attributes, and RCDATA/raw-text elements.
+    /// Finds the first `<tagName ...>` in the HTML prologue before any body-opening text, closing tag,
+    /// `<template>`, or unexpected element so CSP `<meta>` is never stranded inside `<body>`.
     static func firstUncommentedTagRange(named tagName: String, in html: String) -> Range<String.Index>? {
         guard !tagName.isEmpty else { return nil }
         let targetLower = tagName.lowercased()
         let utf8 = html.utf8
         var cursor = utf8.startIndex
+        var seenHTML = false
 
         while cursor < utf8.endIndex {
             guard let lt = utf8[cursor...].firstIndex(of: 0x3C) else { return nil }
+            if utf8[cursor..<lt].contains(where: { !isHTMLWhitespace($0) }) {
+                return nil
+            }
             if hasCommentPrefix(in: utf8, at: lt) {
                 let bodyStart = utf8.index(lt, offsetBy: 4)
                 guard let afterComment = findCommentEnd(in: utf8, from: bodyStart) else {
@@ -816,33 +942,31 @@ enum DocumentPreviewRenderer {
                 cursor = utf8.index(after: endDecl)
                 continue
             }
-            guard let parsed = extractASCIITagName(in: utf8, from: next) else {
-                cursor = next
-                continue
-            }
-            guard let tagEnd = htmlTagEnd(in: utf8, from: parsed.afterName) else {
+            guard let parsed = extractASCIITagName(in: utf8, from: next),
+                  let tagEnd = htmlTagEnd(in: utf8, from: parsed.afterName),
+                  !parsed.isClosing else {
                 return nil
             }
-            if !parsed.isClosing {
-                if parsed.nameLower == targetLower {
-                    return lt..<tagEnd
-                }
-                if parsed.nameLower == "body" {
-                    return nil
-                }
-                if isHTMLRawTextElement(parsed.nameLower) {
-                    cursor = skipRawTextElement(named: parsed.nameLower, in: utf8, from: tagEnd)
-                    continue
-                }
+            if parsed.nameLower == targetLower {
+                return lt..<tagEnd
             }
-            cursor = tagEnd
+            if targetLower == "head" && parsed.nameLower == "html" && !seenHTML {
+                seenHTML = true
+                cursor = tagEnd
+                continue
+            }
+            return nil
         }
         return nil
     }
 
+    private static func isHTMLWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0C || byte == 0x0D
+    }
+
     private static func isHTMLRawTextElement(_ lowerTag: String) -> Bool {
         switch lowerTag {
-        case "title", "style", "textarea", "xmp", "noscript", "script", "iframe":
+        case "title", "style", "textarea", "xmp", "script", "iframe":
             return true
         default:
             return false
@@ -932,14 +1056,31 @@ enum DocumentPreviewRenderer {
     }
 
     private static func findCommentEnd(in utf8: String.UTF8View, from start: String.UTF8View.Index) -> String.UTF8View.Index? {
+        if start < utf8.endIndex && utf8[start] == 0x3E {
+            return utf8.index(after: start)
+        }
+        if start < utf8.endIndex && utf8[start] == 0x2D {
+            let afterDash = utf8.index(after: start)
+            if afterDash < utf8.endIndex && utf8[afterDash] == 0x3E {
+                return utf8.index(after: afterDash)
+            }
+        }
         var idx = start
         while idx < utf8.endIndex {
             if utf8[idx] == 0x2D {
                 let i1 = utf8.index(after: idx)
                 if i1 < utf8.endIndex, utf8[i1] == 0x2D {
                     let i2 = utf8.index(after: i1)
-                    if i2 < utf8.endIndex, utf8[i2] == 0x3E {
-                        return utf8.index(after: i2)
+                    if i2 < utf8.endIndex {
+                        if utf8[i2] == 0x3E {
+                            return utf8.index(after: i2)
+                        }
+                        if utf8[i2] == 0x21 {
+                            let i3 = utf8.index(after: i2)
+                            if i3 < utf8.endIndex, utf8[i3] == 0x3E {
+                                return utf8.index(after: i3)
+                            }
+                        }
                     }
                 }
             }

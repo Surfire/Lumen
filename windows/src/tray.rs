@@ -3,12 +3,15 @@
 pub const CMD_TRAY_SHOW: u16 = 1001;
 pub const CMD_TRAY_REINDEX: u16 = 1002;
 pub const CMD_TRAY_QUIT: u16 = 1003;
+pub const CMD_TRAY_SETTINGS: u16 = 1004;
 
 /// Controller for the Windows notification-area tray icon and menu.
 #[derive(Debug, Default)]
 pub struct TrayController {
     #[cfg(windows)]
     hwnd_raw: Option<isize>,
+    #[cfg(windows)]
+    owned_icon_raw: Option<isize>,
     #[cfg(windows)]
     installed: bool,
 }
@@ -27,11 +30,14 @@ impl TrayController {
         use windows::Win32::UI::Shell::{
             NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW, Shell_NotifyIconW,
         };
-        use windows::Win32::UI::WindowsAndMessaging::{IDI_APPLICATION, LoadIconW};
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, IDI_APPLICATION, LoadIconW};
 
         self.remove();
 
-        let icon = unsafe { LoadIconW(None, IDI_APPLICATION)? };
+        let (icon, owned_icon_raw) = match crate::icons::load_embedded_app_icon(true) {
+            Some(embedded) => (embedded, Some(embedded.0 as isize)),
+            None => (unsafe { LoadIconW(None, IDI_APPLICATION)? }, None),
+        };
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -45,9 +51,17 @@ impl TrayController {
 
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
         if !ok {
+            if let Some(raw) = owned_icon_raw {
+                unsafe {
+                    let _ = DestroyIcon(windows::Win32::UI::WindowsAndMessaging::HICON(
+                        raw as *mut core::ffi::c_void,
+                    ));
+                }
+            }
             anyhow::bail!("Shell_NotifyIconW(NIM_ADD) failed");
         }
         self.hwnd_raw = Some(hwnd.0 as isize);
+        self.owned_icon_raw = owned_icon_raw;
         self.installed = true;
         Ok(())
     }
@@ -80,6 +94,16 @@ impl TrayController {
         hwnd: windows::Win32::Foundation::HWND,
         lparam: windows::Win32::Foundation::LPARAM,
     ) {
+        self.handle_callback_localized(hwnd, lparam, false);
+    }
+
+    #[cfg(windows)]
+    pub fn handle_callback_localized(
+        &self,
+        hwnd: windows::Win32::Foundation::HWND,
+        lparam: windows::Win32::Foundation::LPARAM,
+        zh: bool,
+    ) {
         use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_SEPARATOR, MF_STRING,
@@ -107,16 +131,28 @@ impl TrayController {
                 let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
                     return;
                 };
-                unsafe {
-                    let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_SHOW as usize, w!("Show Lumen"));
-                    let _ = AppendMenuW(
-                        menu,
-                        MF_STRING,
-                        CMD_TRAY_REINDEX as usize,
+                let (show_label, settings_label, reindex_label, quit_label) = if zh {
+                    (
+                        w!("显示 Lumen"),
+                        w!("设置…"),
+                        w!("立即重建索引"),
+                        w!("退出"),
+                    )
+                } else {
+                    (
+                        w!("Show Lumen"),
+                        w!("Settings..."),
                         w!("Reindex Now"),
-                    );
+                        w!("Quit"),
+                    )
+                };
+                unsafe {
+                    let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_SHOW as usize, show_label);
+                    let _ =
+                        AppendMenuW(menu, MF_STRING, CMD_TRAY_SETTINGS as usize, settings_label);
+                    let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_REINDEX as usize, reindex_label);
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                    let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_QUIT as usize, w!("Quit"));
+                    let _ = AppendMenuW(menu, MF_STRING, CMD_TRAY_QUIT as usize, quit_label);
 
                     let selected = TrackPopupMenu(
                         menu,
@@ -144,10 +180,9 @@ impl TrayController {
 
     #[cfg(windows)]
     pub fn remove(&mut self) {
-        if !self.installed {
-            return;
-        }
-        if let Some(hwnd) = self.hwnd() {
+        if self.installed
+            && let Some(hwnd) = self.hwnd()
+        {
             use windows::Win32::UI::Shell::{NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
             let nid = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -157,6 +192,15 @@ impl TrayController {
             };
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+        }
+        if let Some(raw) = self.owned_icon_raw.take() {
+            use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+            let hicon = HICON(raw as *mut core::ffi::c_void);
+            if !hicon.is_invalid() {
+                unsafe {
+                    let _ = DestroyIcon(hicon);
+                }
             }
         }
         self.installed = false;
@@ -189,9 +233,34 @@ fn encode_utf16_fixed<const N: usize>(text: &str) -> [u16; N] {
     buf
 }
 
+#[cfg(any(windows, test))]
+fn tray_menu_labels(zh: bool) -> [&'static str; 4] {
+    if zh {
+        ["显示 Lumen", "设置…", "立即重建索引", "退出"]
+    } else {
+        ["Show Lumen", "Settings...", "Reindex Now", "Quit"]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_command_ids_and_localized_labels_are_consistent() {
+        assert_eq!(CMD_TRAY_SHOW, 1001);
+        assert_eq!(CMD_TRAY_REINDEX, 1002);
+        assert_eq!(CMD_TRAY_QUIT, 1003);
+        assert_eq!(CMD_TRAY_SETTINGS, 1004);
+        assert_eq!(
+            tray_menu_labels(true),
+            ["显示 Lumen", "设置…", "立即重建索引", "退出"]
+        );
+        assert_eq!(
+            tray_menu_labels(false),
+            ["Show Lumen", "Settings...", "Reindex Now", "Quit"]
+        );
+    }
 
     #[test]
     fn encodes_utf16_tooltip_within_fixed_buffer() {

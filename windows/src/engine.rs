@@ -1,8 +1,9 @@
 //! In-process handle to `lumen`'s persistent `SearchSession` and background indexer.
 
-use crate::protocol::IndexStatusView;
+use crate::protocol::{ExternalVolumeView, FileDiagnosisView, IndexScopeView, IndexStatusView};
 use anyhow::Result;
-use lumen::{Hit, Mode, ScanStats, Scope, SearchSession, scan, standard_database};
+use lumen::{DiagnoseReason, Hit, Mode, ScanStats, Scope, SearchSession, scan, standard_database};
+use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -342,6 +343,236 @@ impl EngineHandle {
         lumen::saved_index_scope(&conn).ok().flatten()
     }
 
+    /// Returns the active persisted index scope (or default Windows/dev scope before first scan).
+    pub fn current_scope_view(&self) -> IndexScopeView {
+        let scope = self.saved_scope().unwrap_or_else(Self::default_scope);
+        IndexScopeView {
+            roots: paths_to_strings(&scope.roots),
+            allow: paths_to_strings(&scope.allow),
+            deny: paths_to_strings(&scope.deny),
+            documents: scope.documents,
+            content_roots: scope
+                .content_roots
+                .as_deref()
+                .map(paths_to_strings)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Updates the index scope and triggers a background reindex using `lumen` APIs.
+    pub fn apply_scope_and_reindex<F>(&self, scope: IndexScopeView, on_event: F) -> Result<()>
+    where
+        F: Fn(EngineEvent) + Send + Sync + 'static,
+    {
+        if self
+            .reindexing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            anyhow::bail!("Reindex already in progress");
+        }
+
+        struct ResetFlag(Arc<AtomicBool>);
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let reset = ResetFlag(Arc::clone(&self.reindexing));
+
+        if let Some(parent) = self.db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut roots = parse_scope_paths(&scope.roots);
+        if roots.is_empty() {
+            roots = Self::default_scope().roots;
+        }
+        let allow = parse_scope_paths(&scope.allow);
+        let deny = parse_scope_paths(&scope.deny);
+        let content_vec = parse_scope_paths(&scope.content_roots);
+        let documents = scope.documents || !content_vec.is_empty();
+        let content_roots = if content_vec.is_empty() {
+            None
+        } else {
+            Some(content_vec.clone())
+        };
+
+        let new_scope = Scope {
+            roots,
+            allow,
+            deny,
+            documents,
+            content_roots,
+            ..Scope::default()
+        };
+
+        let handle = self.clone();
+        let notifier = Arc::new(on_event);
+        std::thread::Builder::new()
+            .name("lumen-win-scope-reindex".to_string())
+            .spawn(move || {
+                let _guard = reset;
+                handle.set_runtime_state(true, Some("Applying index scope...".to_string()));
+                notifier(EngineEvent::Updated);
+
+                let same_name_scope = handle.saved_scope().is_some_and(|prior| {
+                    prior.roots == new_scope.roots
+                        && prior.allow == new_scope.allow
+                        && prior.deny == new_scope.deny
+                });
+                let result: Result<()> = if handle.db_path.exists()
+                    && same_name_scope
+                    && (!new_scope.documents || new_scope.content_roots.is_some())
+                {
+                    let target_content_roots = if new_scope.documents {
+                        content_vec
+                    } else {
+                        Vec::new()
+                    };
+                    lumen::apply_content_scope(&handle.db_path, target_content_roots, false)
+                        .map(|_| ())
+                } else {
+                    lumen::scan_with_progress(&handle.db_path, &new_scope, None).map(|_| ())
+                };
+
+                match result {
+                    Ok(()) => {
+                        let _ = handle.reload();
+                        handle.set_runtime_state(false, None);
+                        notifier(EngineEvent::Ready);
+                    }
+                    Err(err) => {
+                        handle
+                            .set_runtime_state(false, Some(format!("Scope update failed: {err}")));
+                        notifier(EngineEvent::ReindexFailed);
+                    }
+                }
+            })?;
+        Ok(())
+    }
+
+    /// Lists removable and network volumes known to `lumen`.
+    pub fn list_external_volumes(&self) -> Vec<ExternalVolumeView> {
+        #[derive(Deserialize)]
+        struct RawVolumeStatus {
+            uuid: String,
+            path: PathBuf,
+            #[serde(default)]
+            kind: String,
+            #[serde(default)]
+            protocol: Option<String>,
+            #[serde(default)]
+            available: bool,
+            #[serde(default)]
+            indexed: bool,
+            #[serde(default)]
+            needs_refresh: bool,
+        }
+
+        lumen::volumes(&self.db_path)
+            .into_iter()
+            .filter_map(|vol| {
+                let value = serde_json::to_value(&vol).ok()?;
+                let raw: RawVolumeStatus = serde_json::from_value(value).ok()?;
+                let path_str = raw.path.to_string_lossy().into_owned();
+                let name = raw
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path_str.clone());
+                Some(ExternalVolumeView {
+                    id: raw.uuid,
+                    name,
+                    path: path_str,
+                    kind: raw.kind,
+                    protocol_badge: raw.protocol.map(|p| p.to_ascii_uppercase()),
+                    available: raw.available,
+                    indexed: raw.indexed,
+                    needs_refresh: raw.needs_refresh,
+                })
+            })
+            .collect()
+    }
+
+    /// Indexes an external or network volume root in a background thread.
+    pub fn index_external_volume<F>(&self, root: PathBuf, on_event: F)
+    where
+        F: Fn(EngineEvent) + Send + Sync + 'static,
+    {
+        let handle = self.clone();
+        let notifier = Arc::new(on_event);
+        let notifier_worker = Arc::clone(&notifier);
+        if std::thread::Builder::new()
+            .name("lumen-win-volume-index".to_string())
+            .spawn(move || {
+                handle.set_runtime_state(
+                    true,
+                    Some(format!("Indexing volume {}...", root.display())),
+                );
+                notifier_worker(EngineEvent::Updated);
+                match lumen::index_volume(&handle.db_path, &root, None, None) {
+                    Ok(_) => {
+                        let _ = handle.reload();
+                        handle.set_runtime_state(false, None);
+                        notifier_worker(EngineEvent::Ready);
+                    }
+                    Err(err) => {
+                        handle
+                            .set_runtime_state(false, Some(format!("Volume index failed: {err}")));
+                        notifier_worker(EngineEvent::ReindexFailed);
+                    }
+                }
+            })
+            .is_err()
+        {
+            self.set_runtime_state(
+                false,
+                Some("Failed to spawn volume index worker".to_string()),
+            );
+            notifier(EngineEvent::ReindexFailed);
+        }
+    }
+
+    /// Retires and forgets the sidecar index bound to `root` (or matching volume UUID).
+    pub fn forget_external_volume(&self, root: &Path) -> Result<()> {
+        let needle = normalize_volume_cmp(&root.to_string_lossy());
+        let volumes = self.list_external_volumes();
+        let target = volumes
+            .into_iter()
+            .find(|v| normalize_volume_cmp(&v.path) == needle || v.id.eq_ignore_ascii_case(&needle))
+            .ok_or_else(|| anyhow::anyhow!("External volume not found: {}", root.display()))?;
+
+        lumen::forget_volume(&self.db_path, &target.id)?;
+        let _ = self.reload();
+        Ok(())
+    }
+
+    /// Diagnoses filename, content, and semantic indexing coverage for `path`.
+    pub fn diagnose_file(&self, path: &Path) -> FileDiagnosisView {
+        if path.as_os_str().is_empty() {
+            return FileDiagnosisView {
+                path: String::new(),
+                name: "unknown".to_string(),
+                text: "unknown".to_string(),
+                semantic: "unknown".to_string(),
+                error: Some("Path cannot be empty".to_string()),
+            };
+        }
+        let diag = lumen::diagnose(&self.db_path, path);
+        FileDiagnosisView {
+            path: path.to_string_lossy().into_owned(),
+            name: diagnose_reason_code(diag.name),
+            text: diagnose_reason_code(diag.text),
+            semantic: diagnose_reason_code(diag.semantic),
+            error: None,
+        }
+    }
+
     fn set_runtime_state(&self, indexing: bool, message: Option<String>) {
         if let Ok(mut st) = self.state.lock() {
             st.indexing = indexing;
@@ -404,6 +635,40 @@ impl EngineHandle {
             },
         }
     }
+}
+
+fn paths_to_strings(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn parse_scope_paths(raw: &[String]) -> Vec<PathBuf> {
+    raw.iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn normalize_volume_cmp(raw: &str) -> String {
+    let trimmed = raw.trim().replace('/', "\\");
+    let stripped = trimmed.trim_end_matches('\\');
+    if stripped.len() == 2 && stripped.as_bytes()[1] == b':' {
+        format!("{stripped}\\").to_ascii_lowercase()
+    } else if stripped.is_empty() && !trimmed.is_empty() {
+        "\\".to_string()
+    } else {
+        stripped.to_ascii_lowercase()
+    }
+}
+
+fn diagnose_reason_code(reason: DiagnoseReason) -> String {
+    serde_json::to_value(reason)
+        .ok()
+        .and_then(|val| val.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 #[cfg(test)]
@@ -476,5 +741,89 @@ mod tests {
             roadmap_hits.iter().any(|h| h.name == "windows-roadmap.txt"),
             "expected roadmap hit, got {roadmap_hits:?}"
         );
+    }
+
+    #[test]
+    fn current_scope_view_diagnose_file_and_apply_scope_work_with_temp_db() {
+        let temp = make_temp_dir("scope-diagnose");
+        let root = temp.0.join("workspace");
+        let allowed_dir = root.join("allowed");
+        let other_dir = root.join("other");
+        let denied_dir = root.join("denied");
+        fs::create_dir_all(&allowed_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::create_dir_all(&denied_dir).unwrap();
+
+        let indexed_file = allowed_dir.join("plan.txt");
+        let missing_file = allowed_dir.join("missing.txt");
+        let outside_file = other_dir.join("other.txt");
+        let denied_file = denied_dir.join("secret.txt");
+        fs::write(&indexed_file, "Phase 3 scope test\n").unwrap();
+        fs::write(&outside_file, "Outside allowlist\n").unwrap();
+        fs::write(&denied_file, "Denied dir\n").unwrap();
+
+        let db_path = temp.0.join("index.sqlite");
+        let engine = EngineHandle::open(&db_path).expect("open handle");
+
+        // Before initial scan, current_scope_view falls back cleanly to default_scope().
+        let initial_scope = engine.current_scope_view();
+        assert!(!initial_scope.roots.is_empty());
+        assert!(!initial_scope.documents);
+
+        // Apply custom scope and wait for background completion.
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine
+            .apply_scope_and_reindex(
+                IndexScopeView {
+                    roots: vec![root.to_string_lossy().into_owned()],
+                    allow: vec![allowed_dir.to_string_lossy().into_owned()],
+                    deny: vec![denied_dir.to_string_lossy().into_owned()],
+                    documents: false,
+                    content_roots: Vec::new(),
+                },
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .expect("apply scope and reindex");
+
+        let mut saw_ready = false;
+        while let Ok(evt) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            if evt == EngineEvent::Ready {
+                saw_ready = true;
+                break;
+            }
+            assert_ne!(evt, EngineEvent::ReindexFailed, "scope reindex failed");
+        }
+        assert!(
+            saw_ready,
+            "expected EngineEvent::Ready from apply_scope_and_reindex"
+        );
+
+        let saved_view = engine.current_scope_view();
+        assert_eq!(saved_view.roots.len(), 1);
+        assert_eq!(saved_view.allow.len(), 1);
+        assert_eq!(saved_view.deny.len(), 1);
+        assert!(!saved_view.documents);
+
+        let diag_indexed = engine.diagnose_file(&indexed_file);
+        assert_eq!(diag_indexed.name, "indexed");
+        assert!(diag_indexed.error.is_none());
+
+        let diag_missing = engine.diagnose_file(&missing_file);
+        assert_eq!(diag_missing.name, "missing");
+
+        let diag_outside = engine.diagnose_file(&outside_file);
+        assert_eq!(diag_outside.name, "outside_scope");
+
+        let diag_denied = engine.diagnose_file(&denied_file);
+        assert_eq!(diag_denied.name, "excluded");
+
+        let diag_empty = engine.diagnose_file(Path::new(""));
+        assert!(diag_empty.error.is_some());
+
+        // External volumes query & forget error on missing path.
+        let _volumes = engine.list_external_volumes();
+        assert!(engine.forget_external_volume(&other_dir).is_err());
     }
 }

@@ -20,6 +20,21 @@ pub const MAX_DOCUMENT_BYTES: usize = lumen::MAX_DOCUMENT as usize;
 pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum Office Open XML archive size (`16 MiB`).
 pub const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum resident PDF byte size loaded into WinRT in-memory stream (`64 MiB`).
+pub const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum RTF byte size (`16 MiB`).
+const MAX_RTF_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum SVG byte size (`4 MiB`).
+const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_IMAGE_PREVIEW_SIDE: u32 = 1200;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_ENCODED_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_PDF_RENDER_DIM: u32 = 1200;
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_RENDERED_PDF_PNG_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RTF_DEPTH: usize = 256;
 
 const MAX_DELIMITED_ROWS: usize = 1500;
 const MAX_DELIMITED_COLS: usize = 64;
@@ -679,8 +694,40 @@ where
     )
 }
 
+fn is_zh_locale(locale: &str) -> bool {
+    locale.trim().to_ascii_lowercase().starts_with("zh")
+}
+
+#[inline]
+fn l10n<'a>(is_zh: bool, zh: &'a str, en: &'a str) -> &'a str {
+    if is_zh { zh } else { en }
+}
+
 /// Renders an isolated CSP-protected HTML card for cloud-only placeholder files.
 pub fn render_placeholder_html(name: &str, path: &str, provider: &str, nonce: &str) -> String {
+    render_placeholder_html_localized(name, path, provider, nonce, "zh-CN")
+}
+
+/// Renders a localized isolated CSP-protected HTML card for cloud-only placeholder files.
+pub fn render_placeholder_html_localized(
+    name: &str,
+    path: &str,
+    provider: &str,
+    nonce: &str,
+    locale: &str,
+) -> String {
+    let is_zh = is_zh_locale(locale);
+    let html_lang = if is_zh { "zh-CN" } else { "en" };
+    let pill_suffix = l10n(
+        is_zh,
+        "仅云端占位 · 零下载",
+        "Cloud Placeholder · Zero Download",
+    );
+    let desc = l10n(
+        is_zh,
+        "此文件当前仅保存在云端，未下载到本地。为避免自动触发流量下载，Lumen 不会读取其内容；按 Enter 可在默认应用中打开并按需同步。",
+        "This file is stored in the cloud only and has not been downloaded locally. To avoid automatic downloads, Lumen will not read its contents; press Enter to open it in the default app and sync on demand.",
+    );
     let csp = build_csp_meta(nonce);
     let css = base_document_css();
     let esc_name = escape_html(name);
@@ -688,7 +735,7 @@ pub fn render_placeholder_html(name: &str, path: &str, provider: &str, nonce: &s
     let esc_provider = escape_html(provider);
     format!(
         r#"<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="{html_lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -750,9 +797,9 @@ pub fn render_placeholder_html(name: &str, path: &str, provider: &str, nonce: &s
 <main class="lumen-doc-body">
   <div class="lumen-placeholder-wrap">
     <section class="lumen-placeholder-card">
-      <div class="lumen-placeholder-pill">{esc_provider} · 仅云端占位 · 零下载</div>
+      <div class="lumen-placeholder-pill">{esc_provider} · {pill_suffix}</div>
       <h1 class="lumen-placeholder-title">{esc_name}</h1>
-      <p class="lumen-placeholder-desc">此文件当前仅保存在云端，未下载到本地。为避免自动触发流量下载，Lumen 不会读取其内容；按 Enter 可在默认应用中打开并按需同步。</p>
+      <p class="lumen-placeholder-desc">{desc}</p>
       <div class="lumen-placeholder-path">{esc_path}</div>
     </section>
   </div>
@@ -799,6 +846,12 @@ pub fn render_preview_with_synthetic_attrs(
 /// Returns `Some(reason)` when `path` has a file extension or type that Lumen preview does not
 /// support (e.g. `.mp4`, `.zip`, `.iso`), checked passively without opening or hydrating the file.
 pub fn unsupported_preview_reason(path: &Path) -> Option<String> {
+    unsupported_preview_reason_localized(path, "en-US")
+}
+
+/// Localized variant of [`unsupported_preview_reason`].
+pub fn unsupported_preview_reason_localized(path: &Path, locale: &str) -> Option<String> {
+    let is_zh = is_zh_locale(locale);
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
         return None;
     }
@@ -816,12 +869,23 @@ pub fn unsupported_preview_reason(path: &Path) -> Option<String> {
         if is_supported_extensionless_text_name(&name) {
             return None;
         }
-        return Some("Preview is not supported for this file type".to_string());
+        return Some(
+            l10n(
+                is_zh,
+                "暂不支持预览此文件类型",
+                "Preview is not supported for this file type",
+            )
+            .to_string(),
+        );
     }
     if is_supported_preview_extension(&ext) {
         return None;
     }
-    Some(format!("Preview is not supported for .{ext} files"))
+    Some(if is_zh {
+        format!("暂不支持预览 .{ext} 文件")
+    } else {
+        format!("Preview is not supported for .{ext} files")
+    })
 }
 
 fn is_supported_extensionless_text_name(lower_name: &str) -> bool {
@@ -869,6 +933,9 @@ fn is_supported_preview_extension(ext: &str) -> bool {
             | "webp"
             | "bmp"
             | "ico"
+            | "heic"
+            | "heif"
+            | "rtf"
             | "txt"
             | "text"
             | "rst"
@@ -929,6 +996,20 @@ pub fn render_preview_with_engine(
     sheet_index: usize,
     engine: Option<&crate::engine::EngineHandle>,
 ) -> PreviewOutcome {
+    render_preview_with_options(path, query, registry, sheet_index, 0, "zh-CN", engine)
+}
+
+/// Renders a localized, non-hydrating preview package for `path`, supporting explicit PDF `page`
+/// selection (`1`-based, or `0` to auto-select matched page / page 1) and `locale`.
+pub fn render_preview_with_options(
+    path: &Path,
+    query: Option<&str>,
+    registry: &mut PreviewResourceRegistry,
+    sheet_index: usize,
+    page: usize,
+    locale: &str,
+    engine: Option<&crate::engine::EngineHandle>,
+) -> PreviewOutcome {
     let path_str = path.display().to_string();
     let title = file_display_name(path);
     let ext = path
@@ -936,26 +1017,43 @@ pub fn render_preview_with_engine(
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-
     let format = PreviewFormat::from_extension(&ext);
     match format {
-        PreviewFormat::Pdf => render_pdf_preview(path, &title, &path_str, query, registry, engine),
-        PreviewFormat::Image => render_image_preview(path, &title, &path_str, &ext, registry),
-        PreviewFormat::Docx => render_docx_preview(path, &title, &path_str, query, registry),
-        PreviewFormat::Xlsx => {
-            render_xlsx_preview(path, &title, &path_str, query, registry, sheet_index)
+        PreviewFormat::Pdf => render_pdf_preview(
+            path, &title, &path_str, query, registry, page, locale, engine,
+        ),
+        PreviewFormat::Image => {
+            render_image_preview(path, &title, &path_str, &ext, locale, registry)
         }
+        PreviewFormat::Svg => render_svg_preview(path, &title, &path_str, locale, registry),
+        PreviewFormat::Rtf => render_rtf_preview(path, &title, &path_str, query, locale, registry),
+        PreviewFormat::Docx => {
+            render_docx_preview(path, &title, &path_str, query, locale, registry)
+        }
+        PreviewFormat::Xlsx => render_xlsx_preview(
+            path,
+            &title,
+            &path_str,
+            query,
+            registry,
+            sheet_index,
+            locale,
+        ),
         PreviewFormat::Delimited => {
             let delimiter = if ext == "tsv" { '\t' } else { ',' };
-            render_delimited_preview(path, &title, &path_str, &ext, delimiter, query, registry)
+            render_delimited_preview(
+                path, &title, &path_str, &ext, delimiter, query, locale, registry,
+            )
         }
         PreviewFormat::Markdown => {
-            render_markdown_preview(path, &title, &path_str, query, registry)
+            render_markdown_preview(path, &title, &path_str, query, locale, registry)
         }
-        PreviewFormat::Html => render_html_preview(path, &title, &path_str, query, registry),
-        PreviewFormat::CodeOrText { is_code } => {
-            render_text_preview(path, &title, &path_str, &ext, is_code, query, registry)
+        PreviewFormat::Html => {
+            render_html_preview(path, &title, &path_str, query, locale, registry)
         }
+        PreviewFormat::CodeOrText { is_code } => render_text_preview(
+            path, &title, &path_str, &ext, is_code, query, locale, registry,
+        ),
     }
 }
 
@@ -987,6 +1085,8 @@ enum PreviewFormat {
     Delimited,
     Pdf,
     Image,
+    Svg,
+    Rtf,
     CodeOrText { is_code: bool },
 }
 
@@ -999,7 +1099,11 @@ impl PreviewFormat {
             "xlsx" => Self::Xlsx,
             "csv" | "tsv" => Self::Delimited,
             "pdf" => Self::Pdf,
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" => Self::Image,
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "heic" | "heif" => {
+                Self::Image
+            }
+            "svg" => Self::Svg,
+            "rtf" => Self::Rtf,
             _ if is_code_extension(ext) => Self::CodeOrText { is_code: true },
             _ => Self::CodeOrText { is_code: false },
         }
@@ -1387,10 +1491,63 @@ fn read_resident_impl(path: &Path, max_bytes: usize, header_only: bool) -> Resid
     }
 }
 
+fn localize_resident_reason(reason: String, is_zh: bool) -> String {
+    if !is_zh {
+        return reason;
+    }
+    if reason == "Symlink targets are not previewed" {
+        return "不支持预览符号链接目标".to_string();
+    }
+    if reason == "Target is not a regular file" {
+        return "目标不是常规文件".to_string();
+    }
+    if reason == "File changed or exceeded preview limit" {
+        return "文件在读取期间发生变更或超出预览大小限制".to_string();
+    }
+    if reason == "Reparse point or junction is not a resident local file" {
+        return "重解析点或目录联接不是本地常驻文件".to_string();
+    }
+    if reason == "Directories cannot be previewed" {
+        return "不支持预览文件夹".to_string();
+    }
+    if reason == "Cannot access file" {
+        return "无法访问文件".to_string();
+    }
+    if reason == "Unsupported or oversized file" {
+        return "不支持的文件类型或文件过大".to_string();
+    }
+    if let Some(rest) = reason.strip_prefix("Cannot access file: ") {
+        return format!("无法访问文件: {rest}");
+    }
+    if let Some(rest) = reason.strip_prefix("Failed to open file: ") {
+        return format!("打开文件失败: {rest}");
+    }
+    if let Some(rest) = reason.strip_prefix("Failed to stat file: ") {
+        return format!("读取文件属性失败: {rest}");
+    }
+    if let Some(rest) = reason.strip_prefix("Failed to read file: ") {
+        return format!("读取文件内容失败: {rest}");
+    }
+    if let Some(rest) = reason.strip_prefix("Failed to read header: ") {
+        return format!("读取文件头失败: {rest}");
+    }
+    if let Some(rest) = reason.strip_prefix("Could not disable cloud recall: ") {
+        return format!("无法启用零下载防护策略: {rest}");
+    }
+    if let Some(mid) = reason
+        .strip_prefix("File exceeds ")
+        .and_then(|s| s.strip_suffix(" MiB preview limit"))
+    {
+        return format!("文件超过 {mid} MiB 预览大小限制");
+    }
+    reason
+}
+
 fn read_bytes_or_outcome(
     path: &Path,
     path_str: &str,
     max_bytes: usize,
+    is_zh: bool,
 ) -> Result<Vec<u8>, Box<PreviewOutcome>> {
     match read_resident_bounded(path, max_bytes) {
         ResidentRead::Bytes(bytes) => Ok(bytes),
@@ -1404,13 +1561,14 @@ fn read_bytes_or_outcome(
         }
         ResidentRead::Unavailable(reason) => Err(Box::new(PreviewOutcome::Unavailable {
             path: path_str.to_string(),
-            reason,
+            reason: localize_resident_reason(reason, is_zh),
         })),
     }
 }
 
 // MARK: - Format Renderers
 
+#[allow(clippy::too_many_arguments)]
 fn render_text_preview(
     path: &Path,
     title: &str,
@@ -1418,16 +1576,23 @@ fn render_text_preview(
     ext: &str,
     is_code: bool,
     query: Option<&str>,
+    locale: &str,
     registry: &mut PreviewResourceRegistry,
 ) -> PreviewOutcome {
-    let bytes = match read_bytes_or_outcome(path, path_str, MAX_DOCUMENT_BYTES) {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_DOCUMENT_BYTES, is_zh) {
         Ok(bytes) => bytes,
         Err(outcome) => return *outcome,
     };
     let Some(text) = decode_utf8_text(&bytes) else {
         return PreviewOutcome::Unavailable {
             path: path_str.to_string(),
-            reason: "Binary or non-UTF-8 file cannot be previewed as text".to_string(),
+            reason: l10n(
+                is_zh,
+                "二进制或非 UTF-8 文件，无法作为文本预览",
+                "Binary or non-UTF-8 file cannot be previewed as text",
+            )
+            .to_string(),
         };
     };
 
@@ -1442,11 +1607,13 @@ fn render_text_preview(
     } else {
         ext.to_ascii_uppercase()
     };
+    let line_unit = l10n(is_zh, "行", "lines");
     let header_html = format!(
-        "<div class=\"lumen-file-header\"><span class=\"lumen-file-name\">{}</span><span class=\"lumen-file-meta\">{} · {} lines</span></div>",
+        "<div class=\"lumen-file-header\"><span class=\"lumen-file-name\">{}</span><span class=\"lumen-file-meta\">{} · {} {}</span></div>",
         escape_html(title),
         escape_html(&badge),
-        lines.len()
+        lines.len(),
+        line_unit
     );
 
     let body_html = if is_code {
@@ -1492,7 +1659,10 @@ fn render_text_preview(
         Some(match_count),
         Vec::new(),
         0,
+        0,
+        0,
         460,
+        locale,
         registry,
     )
 }
@@ -1502,21 +1672,28 @@ fn render_markdown_preview(
     title: &str,
     path_str: &str,
     query: Option<&str>,
+    locale: &str,
     registry: &mut PreviewResourceRegistry,
 ) -> PreviewOutcome {
-    let bytes = match read_bytes_or_outcome(path, path_str, MAX_DOCUMENT_BYTES) {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_DOCUMENT_BYTES, is_zh) {
         Ok(bytes) => bytes,
         Err(outcome) => return *outcome,
     };
     let Some(text) = decode_utf8_text(&bytes) else {
         return PreviewOutcome::Unavailable {
             path: path_str.to_string(),
-            reason: "Markdown file is not valid UTF-8".to_string(),
+            reason: l10n(
+                is_zh,
+                "Markdown 文件不是有效的 UTF-8 编码",
+                "Markdown file is not valid UTF-8",
+            )
+            .to_string(),
         };
     };
 
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut ctx = MarkdownContext::new(base_dir, registry);
+    let mut ctx = MarkdownContext::new(base_dir, is_zh, registry);
     let rendered = ctx.render_document(&text);
     let body_html = format!("<article class=\"lumen-markdown\">{rendered}</article>");
     let needles = extract_query_needles(query);
@@ -1533,7 +1710,10 @@ fn render_markdown_preview(
         Some(match_count),
         Vec::new(),
         0,
+        0,
+        0,
         460,
+        locale,
         registry,
     )
 }
@@ -1543,22 +1723,30 @@ fn render_html_preview(
     title: &str,
     path_str: &str,
     query: Option<&str>,
+    locale: &str,
     registry: &mut PreviewResourceRegistry,
 ) -> PreviewOutcome {
-    let bytes = match read_bytes_or_outcome(path, path_str, MAX_DOCUMENT_BYTES) {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_DOCUMENT_BYTES, is_zh) {
         Ok(bytes) => bytes,
         Err(outcome) => return *outcome,
     };
     let Some(raw_html) = decode_html_text(&bytes) else {
         return PreviewOutcome::Unavailable {
             path: path_str.to_string(),
-            reason: "Empty or undecodable HTML document".to_string(),
+            reason: l10n(
+                is_zh,
+                "HTML 文档为空或无法解码",
+                "Empty or undecodable HTML document",
+            )
+            .to_string(),
         };
     };
 
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut resolver = LocalSiblingImageResolver::new(base_dir, registry);
-    let sanitized = HTMLSanitizer::sanitize(&raw_html, &mut |raw_src| resolver.resolve(raw_src));
+    let sanitized =
+        HTMLSanitizer::sanitize(&raw_html, is_zh, &mut |raw_src| resolver.resolve(raw_src));
     let body_html = format!("<div class=\"lumen-html-doc\">{sanitized}</div>");
     let needles = extract_query_needles(query);
     let match_count = count_html_text_matches(&body_html, &needles);
@@ -1574,11 +1762,15 @@ fn render_html_preview(
         Some(match_count),
         Vec::new(),
         0,
+        0,
+        0,
         460,
+        locale,
         registry,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_delimited_preview(
     path: &Path,
     title: &str,
@@ -1586,16 +1778,23 @@ fn render_delimited_preview(
     ext: &str,
     delimiter: char,
     query: Option<&str>,
+    locale: &str,
     registry: &mut PreviewResourceRegistry,
 ) -> PreviewOutcome {
-    let bytes = match read_bytes_or_outcome(path, path_str, MAX_DOCUMENT_BYTES) {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_DOCUMENT_BYTES, is_zh) {
         Ok(bytes) => bytes,
         Err(outcome) => return *outcome,
     };
     let Some(text) = decode_utf8_text(&bytes) else {
         return PreviewOutcome::Unavailable {
             path: path_str.to_string(),
-            reason: "Delimited file is not valid UTF-8".to_string(),
+            reason: l10n(
+                is_zh,
+                "表格文本文件不是有效的 UTF-8 编码",
+                "Delimited file is not valid UTF-8",
+            )
+            .to_string(),
         };
     };
     let (rows, truncated) =
@@ -1603,7 +1802,12 @@ fn render_delimited_preview(
     if rows.is_empty() {
         return PreviewOutcome::Unavailable {
             path: path_str.to_string(),
-            reason: "Delimited file has no rows".to_string(),
+            reason: l10n(
+                is_zh,
+                "表格文件为空，没有可显示的行",
+                "Delimited file has no rows",
+            )
+            .to_string(),
         };
     }
 
@@ -1641,9 +1845,14 @@ fn render_delimited_preview(
     }
     html.push_str("</tbody></table></div>");
     if truncated {
-        html.push_str(&format!(
-            "<div class=\"lumen-truncated-note\">Preview truncated at {MAX_DELIMITED_ROWS} rows / {MAX_DELIMITED_COLS} columns.</div>"
-        ));
+        let note = if is_zh {
+            format!("预览已截断（最多显示 {MAX_DELIMITED_ROWS} 行 / {MAX_DELIMITED_COLS} 列）。")
+        } else {
+            format!(
+                "Preview truncated at {MAX_DELIMITED_ROWS} rows / {MAX_DELIMITED_COLS} columns."
+            )
+        };
+        html.push_str(&format!("<div class=\"lumen-truncated-note\">{note}</div>"));
     }
     html.push_str("</div>");
 
@@ -1661,7 +1870,10 @@ fn render_delimited_preview(
         Some(match_count),
         Vec::new(),
         0,
+        0,
+        0,
         480,
+        locale,
         registry,
     )
 }
@@ -1685,27 +1897,44 @@ fn render_xlsx_preview(
     query: Option<&str>,
     registry: &mut PreviewResourceRegistry,
     sheet_index: usize,
+    locale: &str,
 ) -> PreviewOutcome {
-    let bytes = match read_bytes_or_outcome(path, path_str, MAX_ARCHIVE_BYTES) {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_ARCHIVE_BYTES, is_zh) {
         Ok(bytes) => bytes,
         Err(outcome) => return *outcome,
     };
     let Some(raw_json) = preview_xlsx_via_ffi(&bytes) else {
         return PreviewOutcome::Unavailable {
             path: path_str.to_string(),
-            reason: "Could not decode .xlsx workbook".to_string(),
+            reason: l10n(
+                is_zh,
+                "无法解析 .xlsx 工作簿",
+                "Could not decode .xlsx workbook",
+            )
+            .to_string(),
         };
     };
     let Ok(decoded) = serde_json::from_str::<XlsxPayloadJson>(&raw_json) else {
         return PreviewOutcome::Unavailable {
             path: path_str.to_string(),
-            reason: "Invalid .xlsx preview payload".to_string(),
+            reason: l10n(
+                is_zh,
+                ".xlsx 预览数据格式无效",
+                "Invalid .xlsx preview payload",
+            )
+            .to_string(),
         };
     };
     if decoded.sheets.is_empty() {
         return PreviewOutcome::Unavailable {
             path: path_str.to_string(),
-            reason: "Workbook contains no worksheets".to_string(),
+            reason: l10n(
+                is_zh,
+                "工作簿不包含任何工作表",
+                "Workbook contains no worksheets",
+            )
+            .to_string(),
         };
     }
 
@@ -1730,6 +1959,13 @@ fn render_xlsx_preview(
     }
     html.push_str("</div>");
 
+    let empty_sheet_label = l10n(is_zh, "空白工作表", "Empty sheet");
+    let truncated_note = l10n(
+        is_zh,
+        "大型工作簿预览已截断，以保持即时渲染响应。",
+        "Large workbook preview truncated to keep rendering instant.",
+    );
+
     for (idx, sheet) in decoded.sheets.iter().enumerate() {
         let active = if idx == active_sheet {
             " is-active"
@@ -1741,7 +1977,9 @@ fn render_xlsx_preview(
             escape_html(&sheet.name)
         ));
         if sheet.rows.is_empty() {
-            html.push_str("<div class=\"lumen-sheet-empty\">Empty sheet</div>");
+            html.push_str(&format!(
+                "<div class=\"lumen-sheet-empty\">{empty_sheet_label}</div>"
+            ));
         } else {
             let col_count = sheet.rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
             html.push_str("<div class=\"lumen-sheet-wrap\"><table class=\"lumen-grid-table\"><thead><tr><th class=\"lumen-row-num\">#</th>");
@@ -1777,7 +2015,9 @@ fn render_xlsx_preview(
             html.push_str("</tbody></table></div>");
         }
         if sheet.truncated {
-            html.push_str("<div class=\"lumen-truncated-note\">Large workbook preview truncated to keep rendering instant.</div>");
+            html.push_str(&format!(
+                "<div class=\"lumen-truncated-note\">{truncated_note}</div>"
+            ));
         }
         html.push_str("</section>");
     }
@@ -1797,7 +2037,10 @@ fn render_xlsx_preview(
         Some(match_count),
         sheet_names,
         active_sheet,
+        0,
+        0,
         500,
+        locale,
         registry,
     )
 }
@@ -1807,25 +2050,36 @@ fn render_docx_preview(
     title: &str,
     path_str: &str,
     query: Option<&str>,
+    locale: &str,
     registry: &mut PreviewResourceRegistry,
 ) -> PreviewOutcome {
-    let bytes = match read_bytes_or_outcome(path, path_str, MAX_ARCHIVE_BYTES) {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_ARCHIVE_BYTES, is_zh) {
         Ok(bytes) => bytes,
         Err(outcome) => return *outcome,
     };
 
-    let body_inner = match extract_docx_html(&bytes, registry) {
+    let body_inner = match extract_docx_html(&bytes, is_zh, registry) {
         Ok(html) if !html.trim().is_empty() => html,
         Ok(_) => {
             return PreviewOutcome::Unavailable {
                 path: path_str.to_string(),
-                reason: "DOCX document has no visible content".to_string(),
+                reason: l10n(
+                    is_zh,
+                    "DOCX 文档没有可显示的文本内容",
+                    "DOCX document has no visible content",
+                )
+                .to_string(),
             };
         }
         Err(err) => {
             return PreviewOutcome::Unavailable {
                 path: path_str.to_string(),
-                reason: format!("Could not decode .docx archive: {err}"),
+                reason: if is_zh {
+                    format!("无法解析 .docx 文档: {err}")
+                } else {
+                    format!("Could not decode .docx archive: {err}")
+                },
             };
         }
     };
@@ -1847,19 +2101,95 @@ fn render_docx_preview(
         Some(match_count),
         Vec::new(),
         0,
+        0,
+        0,
         500,
+        locale,
         registry,
     )
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PdfRenderOutcome {
+    Rendered {
+        png_bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        current_page: usize,
+        total_pages: usize,
+    },
+    PasswordProtected,
+    Unavailable,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn resolve_pdf_target_page(
+    requested_page: usize,
+    matched_page: Option<usize>,
+    total_pages: usize,
+) -> usize {
+    if total_pages == 0 {
+        return 0;
+    }
+    let raw = if requested_page > 0 {
+        requested_page
+    } else {
+        matched_page.unwrap_or(1)
+    };
+    raw.clamp(1, total_pages)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn compute_scaled_dimensions(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || max_side == 0 {
+        return (max_side.max(1), max_side.max(1));
+    }
+    if width <= max_side && height <= max_side {
+        return (width, height);
+    }
+    if width >= height {
+        let scaled_h =
+            (u64::from(height) * u64::from(max_side) + u64::from(width) / 2) / u64::from(width);
+        (max_side, scaled_h.clamp(1, u64::from(max_side)) as u32)
+    } else {
+        let scaled_w =
+            (u64::from(width) * u64::from(max_side) + u64::from(height) / 2) / u64::from(height);
+        (scaled_w.clamp(1, u64::from(max_side)) as u32, max_side)
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn compute_pdf_render_dimensions(width: f32, height: f32, max_side: u32) -> (u32, u32) {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 || max_side == 0 {
+        return (850.min(max_side.max(1)), 1100.min(max_side.max(1)));
+    }
+    let wf = f64::from(width);
+    let hf = f64::from(height);
+    let long = wf.max(hf);
+    let target_long = if long > f64::from(max_side) {
+        f64::from(max_side)
+    } else {
+        (long * 1.5).min(f64::from(max_side))
+    };
+    let scale = target_long / long;
+    let out_w = (wf * scale).round().clamp(1.0, f64::from(max_side)) as u32;
+    let out_h = (hf * scale).round().clamp(1.0, f64::from(max_side)) as u32;
+    (out_w, out_h)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_pdf_preview(
     path: &Path,
     title: &str,
     path_str: &str,
     query: Option<&str>,
     registry: &mut PreviewResourceRegistry,
+    page: usize,
+    locale: &str,
     engine: Option<&crate::engine::EngineHandle>,
 ) -> PreviewOutcome {
+    let is_zh = is_zh_locale(locale);
     let (header, total_len) = match verify_resident_header_only(path, 32) {
         ResidentRead::Header { bytes, total_len } => (bytes, total_len),
         ResidentRead::Bytes(bytes) => {
@@ -1876,7 +2206,7 @@ fn render_pdf_preview(
         ResidentRead::Unavailable(reason) => {
             return PreviewOutcome::Unavailable {
                 path: path_str.to_string(),
-                reason,
+                reason: localize_resident_reason(reason, is_zh),
             };
         }
     };
@@ -1886,6 +2216,39 @@ fn render_pdf_preview(
         Some(eng) => eng.excerpt(path_str, query, None, 1800),
         None => lookup_pdf_excerpt(path_str, query),
     };
+    let matched_page: Option<usize> = if page == 0 {
+        engine.and_then(|eng| eng.pdf_matched_page(path_str, query))
+    } else {
+        None
+    };
+
+    #[cfg(windows)]
+    let render_result = if total_len <= MAX_PDF_BYTES as u64 {
+        match read_resident_bounded(path, MAX_PDF_BYTES) {
+            ResidentRead::Bytes(pdf_bytes) => {
+                win_native::render_pdf_page_png(&pdf_bytes, page, matched_page)
+            }
+            ResidentRead::Placeholder { name, provider } => {
+                return PreviewOutcome::Placeholder {
+                    name,
+                    path: path_str.to_string(),
+                    provider,
+                };
+            }
+            ResidentRead::Header { .. } | ResidentRead::Unavailable(_) => {
+                PdfRenderOutcome::Unavailable
+            }
+        }
+    } else {
+        PdfRenderOutcome::Unavailable
+    };
+
+    #[cfg(not(windows))]
+    let render_result = {
+        let _ = (page, matched_page);
+        PdfRenderOutcome::Unavailable
+    };
+
     let needles = extract_query_needles(query);
     let mut active_set = false;
     let mut match_count = 0usize;
@@ -1896,18 +2259,90 @@ fn render_pdf_preview(
         .map(|v| format!("PDF {v}"))
         .unwrap_or_else(|| "PDF".to_string());
 
+    let (
+        total_pages,
+        current_page,
+        page_badge_html,
+        page_frame_html,
+        viewport_height,
+        password_locked,
+    ) = match render_result {
+        PdfRenderOutcome::Rendered {
+            png_bytes,
+            width,
+            height,
+            current_page,
+            total_pages,
+        } => {
+            let img_token = format!("img-{}", generate_random_hex(12));
+            registry.insert(img_token.clone(), "image/png".to_string(), png_bytes);
+            let img_src = format!("{PREVIEW_ORIGIN}/preview/{img_token}");
+            let page_label = if is_zh {
+                format!("第 {current_page} / {total_pages} 页")
+            } else {
+                format!("Page {current_page} / {total_pages}")
+            };
+            let badge = format!("<span class=\"lumen-pdf-page-badge\">{page_label}</span>");
+            let frame = format!(
+                "<div class=\"lumen-pdf-page-frame\"><img class=\"lumen-image-fit lumen-pdf-page-img\" src=\"{}\" alt=\"{}\"></div>",
+                escape_html(&img_src),
+                escape_html(title)
+            );
+            let vh = compute_image_viewport_height(width, height).max(460);
+            (total_pages, current_page, badge, frame, vh, false)
+        }
+        PdfRenderOutcome::PasswordProtected => (0, 0, String::new(), String::new(), 460, true),
+        PdfRenderOutcome::Unavailable => (0, 0, String::new(), String::new(), 460, false),
+    };
+
     let excerpt_html = if let Some(text) = excerpt.as_deref() {
         let highlighted = highlight_text_to_html(text, &needles, &mut match_count, &mut active_set);
-        format!("<div class=\"lumen-pdf-excerpt\">{highlighted}</div>")
+        if page_frame_html.is_empty() {
+            format!("<div class=\"lumen-pdf-excerpt\">{highlighted}</div>")
+        } else {
+            let summary_label = l10n(is_zh, "文本摘要", "Text Excerpt");
+            let open_attr = if !needles.is_empty() { " open" } else { "" };
+            format!(
+                "<details class=\"lumen-pdf-excerpt-box\"{open_attr}><summary>{summary_label}</summary><div class=\"lumen-pdf-excerpt\">{highlighted}</div></details>"
+            )
+        }
+    } else if page_frame_html.is_empty() {
+        let note = if password_locked {
+            l10n(
+                is_zh,
+                "此 PDF 受密码保护，无法渲染页面内容。可按 Enter 使用系统默认 PDF 阅读器打开。",
+                "This PDF is password-protected and cannot be rendered inline. Press Enter to open it in your default PDF viewer.",
+            )
+        } else {
+            l10n(
+                is_zh,
+                "此 PDF 尚未提取正文摘要或不包含可索引文本层。可按 Enter 使用系统默认 PDF 阅读器查看完整页面。",
+                "No indexed text excerpt is available for this PDF. Press Enter to open it in your default PDF viewer.",
+            )
+        };
+        format!("<div class=\"lumen-pdf-empty\">{note}</div>")
     } else {
-        "<div class=\"lumen-pdf-empty\">此 PDF 尚未提取正文摘要或不包含可索引文本层。可按 Enter 使用系统默认 PDF 阅读器查看完整页面。</div>".to_string()
+        String::new()
+    };
+
+    let password_banner = if password_locked && !excerpt_html.is_empty() && excerpt.is_some() {
+        let note = l10n(
+            is_zh,
+            "此 PDF 受密码保护，无法渲染页面图像，以下仅展示已索引文本摘要。",
+            "This PDF is password-protected; page rendering is unavailable, showing indexed excerpt below.",
+        );
+        format!("<div class=\"lumen-pdf-empty\">{note}</div>")
+    } else {
+        String::new()
     };
 
     let body_html = format!(
         "<div class=\"lumen-paper-stage\"><div class=\"lumen-paper-sheet\">\
-        <div class=\"lumen-pdf-header\"><span class=\"lumen-remote-badge\">{version_badge}</span>\
+        <div class=\"lumen-pdf-header\"><div class=\"lumen-pdf-badges\"><span class=\"lumen-remote-badge\">{version_badge}</span>{page_badge_html}</div>\
         <span class=\"lumen-file-meta\">{size_label}</span></div>\
         <h2 class=\"lumen-pdf-title\">{}</h2>\
+        {page_frame_html}\
+        {password_banner}\
         {excerpt_html}\
         </div></div>",
         escape_html(title)
@@ -1924,7 +2359,10 @@ fn render_pdf_preview(
         Some(match_count),
         Vec::new(),
         0,
-        460,
+        total_pages,
+        current_page,
+        viewport_height,
+        locale,
         registry,
     )
 }
@@ -1953,26 +2391,61 @@ fn render_image_preview(
     title: &str,
     path_str: &str,
     ext: &str,
+    locale: &str,
     registry: &mut PreviewResourceRegistry,
 ) -> PreviewOutcome {
-    let bytes = match read_bytes_or_outcome(path, path_str, MAX_IMAGE_BYTES) {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_IMAGE_BYTES, is_zh) {
         Ok(bytes) => bytes,
         Err(outcome) => return *outcome,
     };
     let Some(mime) = sniff_raster_image_mime(&bytes, Some(ext)) else {
         return PreviewOutcome::Unavailable {
             path: path_str.to_string(),
-            reason: "Unsupported or corrupted image file".to_string(),
-        };
-    };
-    let Some((width, height)) = parse_image_dimensions(&bytes) else {
-        return PreviewOutcome::Unavailable {
-            path: path_str.to_string(),
-            reason: "Could not decode image dimensions".to_string(),
+            reason: l10n(
+                is_zh,
+                "不支持或已损坏的图片文件",
+                "Unsupported or corrupted image file",
+            )
+            .to_string(),
         };
     };
 
-    let data_uri = format!("data:{mime};base64,{}", crate::apps::base64_encode(&bytes));
+    #[cfg(windows)]
+    let prepared: Option<(u32, u32, &'static str, Vec<u8>)> =
+        match win_native::process_image_with_wic(&bytes, mime) {
+            Some(res) => Some(res),
+            None => {
+                // Header-only synthetic images or web-native formats <= 2 MiB fall back cleanly.
+                if bytes.len() <= MAX_ENCODED_IMAGE_BYTES
+                    && !matches!(mime, "image/heic" | "image/heif")
+                {
+                    parse_image_dimensions(&bytes).map(|(w, h)| (w, h, mime, bytes))
+                } else {
+                    None
+                }
+            }
+        };
+
+    #[cfg(not(windows))]
+    let prepared: Option<(u32, u32, &'static str, Vec<u8>)> =
+        parse_image_dimensions(&bytes).map(|(w, h)| (w, h, mime, bytes));
+
+    let Some((width, height, out_mime, out_bytes)) = prepared else {
+        return PreviewOutcome::Unavailable {
+            path: path_str.to_string(),
+            reason: l10n(
+                is_zh,
+                "无法解析图片尺寸或解码图像",
+                "Could not decode image dimensions",
+            )
+            .to_string(),
+        };
+    };
+
+    let img_token = format!("img-{}", generate_random_hex(12));
+    registry.insert(img_token.clone(), out_mime.to_string(), out_bytes);
+    let img_src = format!("{PREVIEW_ORIGIN}/preview/{img_token}");
     let viewport_height = compute_image_viewport_height(width, height);
 
     let body_html = format!(
@@ -1980,7 +2453,7 @@ fn render_image_preview(
         <img class=\"lumen-image-fit\" src=\"{}\" alt=\"{}\">\
         <div class=\"lumen-image-meta\">{} × {} px</div>\
         </div>",
-        escape_html(&data_uri),
+        escape_html(&img_src),
         escape_html(title),
         width,
         height
@@ -1997,12 +2470,195 @@ fn render_image_preview(
         Some(0),
         Vec::new(),
         0,
+        0,
+        0,
         viewport_height,
+        locale,
+        registry,
+    )
+}
+
+fn render_svg_preview(
+    path: &Path,
+    title: &str,
+    path_str: &str,
+    locale: &str,
+    registry: &mut PreviewResourceRegistry,
+) -> PreviewOutcome {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_SVG_BYTES, is_zh) {
+        Ok(bytes) => bytes,
+        Err(outcome) => return *outcome,
+    };
+    let Some(raw_svg) = decode_utf8_text(&bytes) else {
+        return PreviewOutcome::Unavailable {
+            path: path_str.to_string(),
+            reason: l10n(
+                is_zh,
+                "SVG 文件不是有效的 UTF-8 编码",
+                "SVG file is not valid UTF-8",
+            )
+            .to_string(),
+        };
+    };
+    let Some((sanitized_svg, dims)) = sanitize_svg_with_dims(&raw_svg) else {
+        return PreviewOutcome::Unavailable {
+            path: path_str.to_string(),
+            reason: l10n(
+                is_zh,
+                "SVG 文档无效或无法安全净化",
+                "SVG document is invalid or could not be sanitized",
+            )
+            .to_string(),
+        };
+    };
+
+    let img_token = format!("img-{}", generate_random_hex(12));
+    registry.insert(
+        img_token.clone(),
+        "image/svg+xml; charset=utf-8".to_string(),
+        sanitized_svg.into_bytes(),
+    );
+    let img_src = format!("{PREVIEW_ORIGIN}/preview/{img_token}");
+    let (viewport_height, meta_label) = match dims {
+        Some((w, h)) => (
+            compute_image_viewport_height(w, h),
+            format!("SVG · {w} × {h}"),
+        ),
+        None => (420, "SVG".to_string()),
+    };
+
+    let body_html = format!(
+        "<div class=\"lumen-image-stage\">\
+        <img class=\"lumen-image-fit\" src=\"{}\" alt=\"{}\">\
+        <div class=\"lumen-image-meta\">{meta_label}</div>\
+        </div>",
+        escape_html(&img_src),
+        escape_html(title)
+    );
+
+    wrap_and_register(
+        path_str,
+        title,
+        "svg",
+        &body_html,
+        "lumen-mode-image",
+        "",
+        None,
+        Some(0),
+        Vec::new(),
+        0,
+        0,
+        0,
+        viewport_height,
+        locale,
+        registry,
+    )
+}
+
+fn render_rtf_preview(
+    path: &Path,
+    title: &str,
+    path_str: &str,
+    query: Option<&str>,
+    locale: &str,
+    registry: &mut PreviewResourceRegistry,
+) -> PreviewOutcome {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_RTF_BYTES, is_zh) {
+        Ok(bytes) => bytes,
+        Err(outcome) => return *outcome,
+    };
+
+    let text = match extract_rtf_text(&bytes) {
+        Ok(text) if !text.trim().is_empty() => text,
+        Ok(_) => {
+            return PreviewOutcome::Unavailable {
+                path: path_str.to_string(),
+                reason: l10n(
+                    is_zh,
+                    "RTF 文档没有可显示的文本内容",
+                    "RTF document has no visible content",
+                )
+                .to_string(),
+            };
+        }
+        Err(err) => {
+            return PreviewOutcome::Unavailable {
+                path: path_str.to_string(),
+                reason: if is_zh {
+                    format!("无法解析 .rtf 文档: {err}")
+                } else {
+                    format!("Could not decode .rtf document: {err}")
+                },
+            };
+        }
+    };
+
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let line_count = normalized.lines().count().max(1);
+    let needles = extract_query_needles(query);
+    let mut active_set = false;
+    let mut match_count = 0usize;
+    let highlighted =
+        highlight_text_to_html(&normalized, &needles, &mut match_count, &mut active_set);
+    let line_unit = l10n(is_zh, "行", "lines");
+    let body_html = format!(
+        "<div class=\"lumen-paper-stage\"><div class=\"lumen-paper-sheet\">\
+        <div class=\"lumen-pdf-header\"><span class=\"lumen-remote-badge\">RTF</span>\
+        <span class=\"lumen-file-meta\">{line_count} {line_unit}</span></div>\
+        <h2 class=\"lumen-pdf-title\">{}</h2>\
+        <div class=\"lumen-rtf-body\">{highlighted}</div>\
+        </div></div>",
+        escape_html(title)
+    );
+
+    wrap_and_register(
+        path_str,
+        title,
+        "rtf",
+        &body_html,
+        "lumen-mode-word",
+        "",
+        query,
+        Some(match_count),
+        Vec::new(),
+        0,
+        0,
+        0,
+        480,
+        locale,
         registry,
     )
 }
 
 // MARK: - Image Header Parser
+
+fn sniff_heif_brand(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 16 || bytes.get(4..8)? != b"ftyp" {
+        return None;
+    }
+    let (header, size) = match u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?) {
+        1 => (
+            16,
+            usize::try_from(u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?)).ok()?,
+        ),
+        0 => (8, bytes.len()),
+        size => (8, size as usize),
+    };
+    let size = size.min(bytes.len());
+    let major = bytes.get(header..header + 4)?;
+    let compatible = bytes.get(header + 8..size)?;
+    let mut heif = false;
+    for brand in std::iter::once(major).chain(compatible.chunks_exact(4)) {
+        match brand {
+            b"heic" | b"heix" | b"hevc" | b"hevx" => return Some("image/heic"),
+            b"mif1" | b"msf1" => heif = true,
+            _ => {}
+        }
+    }
+    heif.then_some("image/heif")
+}
 
 fn sniff_raster_image_mime(bytes: &[u8], ext: Option<&str>) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -2025,6 +2681,9 @@ fn sniff_raster_image_mime(bytes: &[u8], ext: Option<&str>) -> Option<&'static s
         && (bytes[2..4] == [1, 0] || bytes[2..4] == [2, 0])
     {
         return Some("image/x-icon");
+    }
+    if let Some(heif_mime) = sniff_heif_brand(bytes) {
+        return Some(heif_mime);
     }
     let _ = ext;
     None
@@ -2125,6 +2784,103 @@ pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         return parse_jpeg_dimensions(bytes);
     }
 
+    // HEIC / HEIF ISOBMFF `meta` -> `iprp` -> `ipco` -> `ispe`
+    if sniff_heif_brand(bytes).is_some() {
+        return parse_heif_dimensions(bytes);
+    }
+
+    None
+}
+
+fn next_isobmff_box(slice: &[u8], offset: usize) -> Option<([u8; 4], usize, usize)> {
+    let raw_size = u32::from_be_bytes(slice.get(offset..offset + 4)?.try_into().ok()?);
+    let box_type: [u8; 4] = slice.get(offset + 4..offset + 8)?.try_into().ok()?;
+    let (hdr_len, total_len) = match raw_size {
+        0 => (8usize, slice.len().saturating_sub(offset)),
+        1 => {
+            let ext = u64::from_be_bytes(slice.get(offset + 8..offset + 16)?.try_into().ok()?);
+            let total = usize::try_from(ext).ok()?;
+            if total < 16 {
+                return None;
+            }
+            (16usize, total)
+        }
+        s => {
+            let total = s as usize;
+            if total < 8 {
+                return None;
+            }
+            (8usize, total)
+        }
+    };
+    let end = offset.checked_add(total_len)?;
+    if end > slice.len() || offset + hdr_len > end {
+        return None;
+    }
+    Some((box_type, offset + hdr_len, end))
+}
+
+fn scan_ipco_ispe(ipco: &[u8]) -> Option<(u32, u32)> {
+    let mut off = 0usize;
+    let mut best: Option<(u32, u32)> = None;
+    let mut count = 0usize;
+    while off < ipco.len() && count < 128 {
+        count += 1;
+        let (kind, payload_start, end) = next_isobmff_box(ipco, off)?;
+        if &kind == b"ispe" && end.saturating_sub(payload_start) >= 12 {
+            let w = u32::from_be_bytes(ipco[payload_start + 4..payload_start + 8].try_into().ok()?);
+            let h = u32::from_be_bytes(
+                ipco[payload_start + 8..payload_start + 12]
+                    .try_into()
+                    .ok()?,
+            );
+            if w > 0
+                && h > 0
+                && best.is_none_or(|(bw, bh)| {
+                    u64::from(w) * u64::from(h) > u64::from(bw) * u64::from(bh)
+                })
+            {
+                best = Some((w, h));
+            }
+        }
+        off = end;
+    }
+    best
+}
+
+fn parse_heif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut off = 0usize;
+    let mut top_count = 0usize;
+    while off < bytes.len() && top_count < 64 {
+        top_count += 1;
+        let (kind, payload_start, end) = next_isobmff_box(bytes, off)?;
+        if &kind == b"meta" && end.saturating_sub(payload_start) > 4 {
+            let meta_children = &bytes[payload_start + 4..end];
+            let mut m_off = 0usize;
+            let mut m_count = 0usize;
+            while m_off < meta_children.len() && m_count < 64 {
+                m_count += 1;
+                let (m_kind, m_start, m_end) = next_isobmff_box(meta_children, m_off)?;
+                if &m_kind == b"iprp" {
+                    let iprp = &meta_children[m_start..m_end];
+                    let mut p_off = 0usize;
+                    let mut p_count = 0usize;
+                    while p_off < iprp.len() && p_count < 64 {
+                        p_count += 1;
+                        let (p_kind, p_start, p_end) = next_isobmff_box(iprp, p_off)?;
+                        if &p_kind == b"ipco"
+                            && let Some(dims) = scan_ipco_ispe(&iprp[p_start..p_end])
+                        {
+                            return Some(dims);
+                        }
+                        p_off = p_end;
+                    }
+                }
+                m_off = m_end;
+            }
+        }
+        off = end;
+    }
     None
 }
 
@@ -2221,10 +2977,1544 @@ fn parse_exif_orientation(payload: &[u8]) -> Option<u16> {
     None
 }
 
+// MARK: - Native Windows PDF & WIC Image Rendering
+
+#[cfg(windows)]
+mod win_native {
+    use super::{
+        MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_PREVIEW_SIDE, MAX_RENDERED_PDF_PNG_BYTES,
+        PdfRenderOutcome, compute_pdf_render_dimensions, compute_scaled_dimensions,
+        resolve_pdf_target_page,
+    };
+    use std::ptr;
+    use std::sync::Once;
+    use windows::{
+        Data::Pdf::{PdfDocument, PdfPageRenderOptions},
+        Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream},
+        Win32::{
+            Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK},
+            Graphics::Imaging::{
+                CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatGif,
+                GUID_ContainerFormatHeif, GUID_ContainerFormatIco, GUID_ContainerFormatJpeg,
+                GUID_ContainerFormatPng, GUID_ContainerFormatWebp, GUID_WICPixelFormat8bppGray,
+                GUID_WICPixelFormat16bppBGR555, GUID_WICPixelFormat16bppBGR565,
+                GUID_WICPixelFormat16bppGray, GUID_WICPixelFormat24bppBGR,
+                GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat32bppBGR,
+                GUID_WICPixelFormat32bppBGR101010, GUID_WICPixelFormat32bppBGRA,
+                GUID_WICPixelFormat32bppRGB, GUID_WICPixelFormatBlackWhite, IWICBitmapFrameEncode,
+                IWICBitmapSource, IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone,
+                WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
+                WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+            },
+            System::Com::StructuredStorage::IPropertyBag2,
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
+                CoInitializeEx, CoUninitialize, IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
+            },
+            UI::Shell::SHCreateMemStream,
+        },
+        core::{GUID, HRESULT, Interface},
+    };
+
+    const MAX_WIC_INPUT_PIXELS: u64 = 64_000_000;
+    const ERROR_WRONG_PASSWORD_HR: HRESULT = HRESULT(0x8007_052Bu32 as i32);
+
+    static MTA_INIT: Once = Once::new();
+
+    enum ComGuard {
+        OwnedMta,
+        ExistingMta,
+        ForeignSta,
+    }
+
+    impl ComGuard {
+        fn init() -> Option<Self> {
+            MTA_INIT.call_once(|| {
+                let _ = unsafe { CoIncrementMTAUsage() };
+            });
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr == S_OK {
+                Some(Self::OwnedMta)
+            } else if hr == S_FALSE {
+                Some(Self::ExistingMta)
+            } else if hr == RPC_E_CHANGED_MODE {
+                Some(Self::ForeignSta)
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if matches!(self, Self::OwnedMta | Self::ExistingMta) {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    fn run_in_mta<T: Send>(work: impl FnOnce() -> T + Send) -> Option<T> {
+        let com = ComGuard::init()?;
+        if matches!(com, ComGuard::ForeignSta) {
+            return std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _mta = ComGuard::init()?;
+                        Some(work())
+                    })
+                    .join()
+                    .ok()
+                    .flatten()
+            });
+        }
+        Some(work())
+    }
+
+    pub(super) fn render_pdf_page_png(
+        pdf_bytes: &[u8],
+        requested_page: usize,
+        matched_page: Option<usize>,
+    ) -> PdfRenderOutcome {
+        if pdf_bytes.is_empty() || u32::try_from(pdf_bytes.len()).is_err() {
+            return PdfRenderOutcome::Unavailable;
+        }
+        run_in_mta(|| render_pdf_page_inner(pdf_bytes, requested_page, matched_page))
+            .unwrap_or(PdfRenderOutcome::Unavailable)
+    }
+
+    fn render_pdf_page_inner(
+        pdf_bytes: &[u8],
+        requested_page: usize,
+        matched_page: Option<usize>,
+    ) -> PdfRenderOutcome {
+        let Ok(in_stream) = InMemoryRandomAccessStream::new() else {
+            return PdfRenderOutcome::Unavailable;
+        };
+        let Ok(writer) = DataWriter::CreateDataWriter(&in_stream) else {
+            let _ = in_stream.Close();
+            return PdfRenderOutcome::Unavailable;
+        };
+        if writer.WriteBytes(pdf_bytes).is_err()
+            || writer.StoreAsync().and_then(|op| op.join()).is_err()
+        {
+            let _ = writer.Close();
+            let _ = in_stream.Close();
+            return PdfRenderOutcome::Unavailable;
+        }
+        let _ = writer.DetachStream();
+        let _ = writer.Close();
+        if in_stream.Seek(0).is_err() {
+            let _ = in_stream.Close();
+            return PdfRenderOutcome::Unavailable;
+        }
+
+        let doc = match PdfDocument::LoadFromStreamAsync(&in_stream).and_then(|op| op.join()) {
+            Ok(doc) => doc,
+            Err(err) => {
+                let _ = in_stream.Close();
+                if err.code() == ERROR_WRONG_PASSWORD_HR {
+                    return PdfRenderOutcome::PasswordProtected;
+                }
+                return PdfRenderOutcome::Unavailable;
+            }
+        };
+        let total_pages = doc.PageCount().unwrap_or(0) as usize;
+        if total_pages == 0 {
+            let locked = doc.IsPasswordProtected().unwrap_or(false);
+            let _ = in_stream.Close();
+            return if locked {
+                PdfRenderOutcome::PasswordProtected
+            } else {
+                PdfRenderOutcome::Unavailable
+            };
+        }
+
+        let target_page = resolve_pdf_target_page(requested_page, matched_page, total_pages);
+        let Ok(page) = doc.GetPage((target_page - 1) as u32) else {
+            let _ = in_stream.Close();
+            return PdfRenderOutcome::Unavailable;
+        };
+        let Ok(size) = page.Size() else {
+            let _ = page.Close();
+            let _ = in_stream.Close();
+            return PdfRenderOutcome::Unavailable;
+        };
+        let (render_w, render_h) =
+            compute_pdf_render_dimensions(size.Width, size.Height, MAX_PDF_RENDER_DIM);
+
+        let Ok(options) = PdfPageRenderOptions::new() else {
+            let _ = page.Close();
+            let _ = in_stream.Close();
+            return PdfRenderOutcome::Unavailable;
+        };
+        let _ = options.SetDestinationWidth(render_w);
+        let _ = options.SetDestinationHeight(render_h);
+        let _ = options.SetBitmapEncoderId(GUID_ContainerFormatPng);
+        let _ = options.SetIsIgnoringHighContrast(true);
+
+        let Ok(out_stream) = InMemoryRandomAccessStream::new() else {
+            let _ = page.Close();
+            let _ = in_stream.Close();
+            return PdfRenderOutcome::Unavailable;
+        };
+        if page
+            .RenderWithOptionsToStreamAsync(&out_stream, &options)
+            .and_then(|op| op.join())
+            .is_err()
+        {
+            let _ = out_stream.Close();
+            let _ = page.Close();
+            let _ = in_stream.Close();
+            return PdfRenderOutcome::Unavailable;
+        }
+
+        let png_bytes = read_random_access_stream_bytes(&out_stream, MAX_RENDERED_PDF_PNG_BYTES);
+        let _ = out_stream.Close();
+        let _ = page.Close();
+        let _ = in_stream.Close();
+
+        match png_bytes {
+            Some(png_bytes) if !png_bytes.is_empty() => PdfRenderOutcome::Rendered {
+                png_bytes,
+                width: render_w,
+                height: render_h,
+                current_page: target_page,
+                total_pages,
+            },
+            _ => PdfRenderOutcome::Unavailable,
+        }
+    }
+
+    fn read_random_access_stream_bytes(
+        stream: &InMemoryRandomAccessStream,
+        max_bytes: u64,
+    ) -> Option<Vec<u8>> {
+        let size = stream.Size().ok()?;
+        if size == 0 || size > max_bytes {
+            return None;
+        }
+        let total = usize::try_from(size).ok()?;
+        let input = stream.GetInputStreamAt(0).ok()?;
+        let reader = DataReader::CreateDataReader(&input).ok()?;
+        let mut out = Vec::with_capacity(total);
+        while out.len() < total {
+            let remaining = u32::try_from(total - out.len()).ok()?;
+            let loaded = reader.LoadAsync(remaining).and_then(|op| op.join()).ok()?;
+            if loaded == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; loaded as usize];
+            if reader.ReadBytes(&mut chunk).is_err() {
+                let _ = reader.DetachStream();
+                let _ = reader.Close();
+                return None;
+            }
+            out.extend_from_slice(&chunk);
+        }
+        let _ = reader.DetachStream();
+        let _ = reader.Close();
+        (out.len() == total).then_some(out)
+    }
+
+    fn expected_wic_container(mime: &str) -> Option<GUID> {
+        match mime {
+            "image/png" => Some(GUID_ContainerFormatPng),
+            "image/jpeg" => Some(GUID_ContainerFormatJpeg),
+            "image/gif" => Some(GUID_ContainerFormatGif),
+            "image/webp" => Some(GUID_ContainerFormatWebp),
+            "image/bmp" => Some(GUID_ContainerFormatBmp),
+            "image/x-icon" => Some(GUID_ContainerFormatIco),
+            "image/heic" | "image/heif" => Some(GUID_ContainerFormatHeif),
+            _ => None,
+        }
+    }
+
+    fn is_known_opaque_format(format: &GUID) -> bool {
+        *format == GUID_WICPixelFormat24bppBGR
+            || *format == GUID_WICPixelFormat24bppRGB
+            || *format == GUID_WICPixelFormat32bppBGR
+            || *format == GUID_WICPixelFormat32bppRGB
+            || *format == GUID_WICPixelFormat32bppBGR101010
+            || *format == GUID_WICPixelFormat16bppBGR555
+            || *format == GUID_WICPixelFormat16bppBGR565
+            || *format == GUID_WICPixelFormat8bppGray
+            || *format == GUID_WICPixelFormat16bppGray
+            || *format == GUID_WICPixelFormatBlackWhite
+    }
+
+    fn convert_source(
+        factory: &IWICImagingFactory,
+        source: &IWICBitmapSource,
+        format: &GUID,
+    ) -> Option<IWICBitmapSource> {
+        let converter = unsafe { factory.CreateFormatConverter() }.ok()?;
+        unsafe {
+            converter.Initialize(
+                source,
+                format,
+                WICBitmapDitherTypeNone,
+                None::<&IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+        }
+        .ok()?;
+        converter.cast().ok()
+    }
+
+    fn source_has_alpha(
+        factory: &IWICImagingFactory,
+        source: &IWICBitmapSource,
+        width: u32,
+        height: u32,
+    ) -> Option<(bool, Option<IWICBitmapSource>)> {
+        let format = unsafe { source.GetPixelFormat() }.ok()?;
+        if is_known_opaque_format(&format) {
+            return Some((false, None));
+        }
+        let bgra = if format == GUID_WICPixelFormat32bppBGRA {
+            source.clone()
+        } else {
+            convert_source(factory, source, &GUID_WICPixelFormat32bppBGRA)?
+        };
+        let stride = width.checked_mul(4)?;
+        let len = usize::try_from(stride.checked_mul(height)?).ok()?;
+        let mut pixels = vec![0u8; len];
+        unsafe { bgra.CopyPixels(ptr::null(), stride, &mut pixels) }.ok()?;
+        let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 255);
+        Some((has_alpha, Some(bgra)))
+    }
+
+    fn set_jpeg_quality(bag: &IPropertyBag2, quality: f32) -> windows::core::Result<()> {
+        const VT_R4: u16 = 4;
+        const PROPBAG2_TYPE_DATA: u32 = 1;
+
+        #[repr(C)]
+        struct RawPropBag2 {
+            dw_type: u32,
+            vt: u16,
+            cf_type: u16,
+            dw_hint: u32,
+            pstr_name: *mut u16,
+            clsid: GUID,
+        }
+
+        #[repr(C)]
+        union RawVariantData {
+            flt_val: f32,
+            _record: [*mut core::ffi::c_void; 2],
+        }
+
+        #[repr(C)]
+        struct RawVariant {
+            vt: u16,
+            w_reserved1: u16,
+            w_reserved2: u16,
+            w_reserved3: u16,
+            data: RawVariantData,
+        }
+
+        type WriteFn = unsafe extern "system" fn(
+            this: *mut core::ffi::c_void,
+            cproperties: u32,
+            ppropbag: *const RawPropBag2,
+            pvarvalue: *const RawVariant,
+        ) -> HRESULT;
+
+        let mut name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+        let prop = RawPropBag2 {
+            dw_type: PROPBAG2_TYPE_DATA,
+            vt: VT_R4,
+            cf_type: 0,
+            dw_hint: 0,
+            pstr_name: name.as_mut_ptr(),
+            clsid: GUID::zeroed(),
+        };
+        let val = RawVariant {
+            vt: VT_R4,
+            w_reserved1: 0,
+            w_reserved2: 0,
+            w_reserved3: 0,
+            data: RawVariantData { flt_val: quality },
+        };
+        let raw = bag.as_raw();
+        let vtbl = unsafe { *raw.cast::<*const *const core::ffi::c_void>() };
+        let write_fn: WriteFn =
+            unsafe { std::mem::transmute::<*const core::ffi::c_void, WriteFn>(*vtbl.add(4)) };
+        unsafe { write_fn(raw, 1, &prop, &val) }.ok()
+    }
+
+    fn read_istream_bytes(stream: &IStream, max_bytes: usize) -> Option<Vec<u8>> {
+        let mut stat = STATSTG::default();
+        unsafe { stream.Stat(&mut stat, STATFLAG_NONAME) }.ok()?;
+        if stat.cbSize == 0 || stat.cbSize > max_bytes as u64 {
+            return None;
+        }
+        let total = usize::try_from(stat.cbSize).ok()?;
+        unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.ok()?;
+        let mut out = vec![0u8; total];
+        let mut offset = 0usize;
+        while offset < total {
+            let chunk = u32::try_from(total - offset).unwrap_or(u32::MAX);
+            let mut read = 0u32;
+            let hr =
+                unsafe { stream.Read(out[offset..].as_mut_ptr().cast(), chunk, Some(&mut read)) };
+            if hr.is_err() || read == 0 {
+                return None;
+            }
+            offset += read as usize;
+        }
+        Some(out)
+    }
+
+    fn encode_wic_source(
+        factory: &IWICImagingFactory,
+        source: &IWICBitmapSource,
+        bgra_source: Option<&IWICBitmapSource>,
+        width: u32,
+        height: u32,
+        as_jpeg: bool,
+        jpeg_quality: f32,
+    ) -> Option<Vec<u8>> {
+        let out_container = if as_jpeg {
+            GUID_ContainerFormatJpeg
+        } else {
+            GUID_ContainerFormatPng
+        };
+        let out_stream = unsafe { SHCreateMemStream(None) }?;
+        let encoder = unsafe { factory.CreateEncoder(&out_container, ptr::null()) }.ok()?;
+        unsafe { encoder.Initialize(&out_stream, WICBitmapEncoderNoCache) }.ok()?;
+
+        let mut frame_encode: Option<IWICBitmapFrameEncode> = None;
+        let mut props: Option<IPropertyBag2> = None;
+        unsafe { encoder.CreateNewFrame(&mut frame_encode, &mut props) }.ok()?;
+        let frame_encode = frame_encode?;
+        if as_jpeg && let Some(bag) = props.as_ref() {
+            set_jpeg_quality(bag, jpeg_quality).ok()?;
+        }
+        unsafe { frame_encode.Initialize(props.as_ref()) }.ok()?;
+        unsafe { frame_encode.SetSize(width, height) }.ok()?;
+
+        let mut target_fmt = if as_jpeg {
+            GUID_WICPixelFormat24bppBGR
+        } else {
+            GUID_WICPixelFormat32bppBGRA
+        };
+        unsafe { frame_encode.SetPixelFormat(&mut target_fmt) }.ok()?;
+        let encode_source = if !as_jpeg
+            && target_fmt == GUID_WICPixelFormat32bppBGRA
+            && let Some(bgra) = bgra_source
+        {
+            bgra.clone()
+        } else if unsafe { source.GetPixelFormat() }.ok()? == target_fmt {
+            source.clone()
+        } else {
+            convert_source(factory, source, &target_fmt)?
+        };
+        unsafe { frame_encode.WriteSource(&encode_source, ptr::null()) }.ok()?;
+        unsafe { frame_encode.Commit() }.ok()?;
+        unsafe { encoder.Commit() }.ok()?;
+        read_istream_bytes(&out_stream, MAX_ENCODED_IMAGE_BYTES)
+    }
+
+    pub(super) fn process_image_with_wic(
+        bytes: &[u8],
+        expected_mime: &'static str,
+    ) -> Option<(u32, u32, &'static str, Vec<u8>)> {
+        let expected_container = expected_wic_container(expected_mime)?;
+        let _ = u32::try_from(bytes.len()).ok()?;
+        run_in_mta(|| {
+            let factory: IWICImagingFactory =
+                unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                    .ok()?;
+            let in_stream = unsafe { SHCreateMemStream(Some(bytes)) }?;
+            let decoder = unsafe {
+                factory.CreateDecoderFromStream(
+                    &in_stream,
+                    ptr::null(),
+                    WICDecodeMetadataCacheOnDemand,
+                )
+            }
+            .ok()?;
+            let container = unsafe { decoder.GetContainerFormat() }.ok()?;
+            if container != expected_container {
+                return None;
+            }
+            if unsafe { decoder.GetFrameCount() }.ok()? == 0 {
+                return None;
+            }
+            let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+            let (mut orig_w, mut orig_h) = (0u32, 0u32);
+            unsafe { frame.GetSize(&mut orig_w, &mut orig_h) }.ok()?;
+            if orig_w == 0
+                || orig_h == 0
+                || u64::from(orig_w).checked_mul(u64::from(orig_h))? > MAX_WIC_INPUT_PIXELS
+            {
+                return None;
+            }
+
+            if orig_w <= MAX_IMAGE_PREVIEW_SIDE
+                && orig_h <= MAX_IMAGE_PREVIEW_SIDE
+                && bytes.len() <= MAX_ENCODED_IMAGE_BYTES
+                && matches!(
+                    expected_mime,
+                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                )
+            {
+                return Some((orig_w, orig_h, expected_mime, bytes.to_vec()));
+            }
+
+            let (out_w, out_h, source): (u32, u32, IWICBitmapSource) =
+                if orig_w > MAX_IMAGE_PREVIEW_SIDE || orig_h > MAX_IMAGE_PREVIEW_SIDE {
+                    let (sw, sh) =
+                        compute_scaled_dimensions(orig_w, orig_h, MAX_IMAGE_PREVIEW_SIDE);
+                    let scaler = unsafe { factory.CreateBitmapScaler() }.ok()?;
+                    unsafe { scaler.Initialize(&frame, sw, sh, WICBitmapInterpolationModeFant) }
+                        .ok()?;
+                    (sw, sh, scaler.cast().ok()?)
+                } else {
+                    (orig_w, orig_h, frame.cast().ok()?)
+                };
+
+            let (has_alpha, bgra_source) = source_has_alpha(&factory, &source, out_w, out_h)?;
+            if !has_alpha {
+                if let Some(jpeg) = encode_wic_source(
+                    &factory, &source, None, out_w, out_h, true, 0.86,
+                )
+                .or_else(|| encode_wic_source(&factory, &source, None, out_w, out_h, true, 0.70))
+                {
+                    return Some((orig_w, orig_h, "image/jpeg", jpeg));
+                }
+            }
+
+            if let Some(png) = encode_wic_source(
+                &factory,
+                &source,
+                bgra_source.as_ref(),
+                out_w,
+                out_h,
+                false,
+                1.0,
+            ) {
+                return Some((orig_w, orig_h, "image/png", png));
+            }
+            if let Some(jpeg) = encode_wic_source(&factory, &source, None, out_w, out_h, true, 0.78)
+            {
+                return Some((orig_w, orig_h, "image/jpeg", jpeg));
+            }
+            None
+        })
+        .flatten()
+    }
+}
+
+// MARK: - RTF Text Extractor
+
+#[derive(Clone, Copy)]
+struct RtfGroupState {
+    uc: usize,
+    skip: bool,
+    codepage: u32,
+}
+
+fn is_skipped_rtf_destination(word: &str) -> bool {
+    matches!(
+        word,
+        "fonttbl"
+            | "colortbl"
+            | "stylesheet"
+            | "pict"
+            | "object"
+            | "info"
+            | "header"
+            | "headerl"
+            | "headerr"
+            | "headerf"
+            | "footer"
+            | "footerl"
+            | "footerr"
+            | "footerf"
+            | "fldinst"
+            | "listtable"
+            | "listoverridetable"
+            | "revtbl"
+            | "rsidtbl"
+            | "generator"
+            | "themedata"
+            | "colorschememapping"
+            | "datastore"
+            | "latentstyles"
+            | "pgdsctbl"
+            | "xmlnstbl"
+            | "datafield"
+            | "objdata"
+    )
+}
+
+fn rtf_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn rtf_cp1252_byte(b: u8) -> char {
+    match b {
+        0x80 => '€',
+        0x82 => '‚',
+        0x83 => 'ƒ',
+        0x84 => '„',
+        0x85 => '…',
+        0x86 => '†',
+        0x87 => '‡',
+        0x88 => 'ˆ',
+        0x89 => '‰',
+        0x8A => 'Š',
+        0x8B => '‹',
+        0x8C => 'Œ',
+        0x8E => 'Ž',
+        0x91 => '‘',
+        0x92 => '’',
+        0x93 => '“',
+        0x94 => '”',
+        0x95 => '•',
+        0x96 => '–',
+        0x97 => '—',
+        0x98 => '˜',
+        0x99 => '™',
+        0x9A => 'š',
+        0x9B => '›',
+        0x9C => 'œ',
+        0x9E => 'ž',
+        0x9F => 'Ÿ',
+        _ => char::from(b),
+    }
+}
+
+fn decode_rtf_codepage(codepage: u32, bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if codepage == 65001 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    #[cfg(windows)]
+    if codepage != 1252
+        && let Ok(len) = i32::try_from(bytes.len())
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MultiByteToWideChar(
+                code_page: u32,
+                flags: u32,
+                multi_byte_str: *const u8,
+                multi_byte_len: i32,
+                wide_char_str: *mut u16,
+                wide_char_len: i32,
+            ) -> i32;
+        }
+        let wide_len = unsafe {
+            MultiByteToWideChar(codepage, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0)
+        };
+        if wide_len > 0 {
+            let mut wide = vec![0u16; wide_len as usize];
+            let written = unsafe {
+                MultiByteToWideChar(
+                    codepage,
+                    0,
+                    bytes.as_ptr(),
+                    len,
+                    wide.as_mut_ptr(),
+                    wide_len,
+                )
+            };
+            if written > 0
+                && let Ok(decoded) = String::from_utf16(&wide[..written as usize])
+            {
+                return decoded;
+            }
+        }
+    }
+    bytes.iter().map(|&b| rtf_cp1252_byte(b)).collect()
+}
+
+fn rtf_push_bounded(out: &mut String, text: &str) -> bool {
+    if out.len() >= MAX_DOCUMENT_BYTES {
+        return false;
+    }
+    let remaining = MAX_DOCUMENT_BYTES - out.len();
+    if text.len() <= remaining {
+        out.push_str(text);
+        true
+    } else {
+        let mut end = remaining;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push_str(&text[..end]);
+        false
+    }
+}
+
+fn rtf_push_char_bounded(out: &mut String, ch: char) -> bool {
+    if out.len() + ch.len_utf8() > MAX_DOCUMENT_BYTES {
+        return false;
+    }
+    out.push(ch);
+    true
+}
+
+fn flush_rtf_hex_run(hex_buf: &mut Vec<u8>, codepage: u32, out: &mut String) -> bool {
+    if hex_buf.is_empty() {
+        return true;
+    }
+    let decoded = decode_rtf_codepage(codepage, hex_buf);
+    hex_buf.clear();
+    rtf_push_bounded(out, &decoded)
+}
+
+/// Extracts bounded plain text from an RTF document (`{\rtf...}`), skipping non-body
+/// destinations and decoding `\uN` Unicode escapes and codepage `\'hh` runs safely.
+pub fn extract_rtf_text(bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() > MAX_RTF_BYTES {
+        return Err("RTF exceeds size limit".to_string());
+    }
+    let Some(start) = bytes.iter().position(|b| !b.is_ascii_whitespace()) else {
+        return Err("empty RTF document".to_string());
+    };
+    if !bytes[start..].starts_with(b"{\\rtf") {
+        return Err("invalid RTF header signature".to_string());
+    }
+
+    let mut stack = Vec::<RtfGroupState>::new();
+    let mut doc_codepage = 1252u32;
+    let mut hex_buf = Vec::<u8>::new();
+    let mut pending_surrogate: Option<u16> = None;
+    let mut out = String::new();
+    let mut i = start;
+    let mut at_group_start = false;
+
+    let flush_surrogate = |surrogate: &mut Option<u16>, out: &mut String| -> bool {
+        if surrogate.take().is_some() {
+            return rtf_push_char_bounded(out, '\u{FFFD}');
+        }
+        true
+    };
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                if let Some(top) = stack.last()
+                    && !top.skip
+                {
+                    if !flush_rtf_hex_run(&mut hex_buf, top.codepage, &mut out)
+                        || !flush_surrogate(&mut pending_surrogate, &mut out)
+                    {
+                        break;
+                    }
+                } else {
+                    hex_buf.clear();
+                    pending_surrogate = None;
+                }
+                if stack.len() >= MAX_RTF_DEPTH {
+                    return Err("RTF group nesting exceeds limit".to_string());
+                }
+                let next = stack.last().copied().unwrap_or(RtfGroupState {
+                    uc: 1,
+                    skip: false,
+                    codepage: doc_codepage,
+                });
+                stack.push(next);
+                at_group_start = true;
+                i += 1;
+            }
+            b'}' => {
+                if let Some(top) = stack.last()
+                    && !top.skip
+                {
+                    if !flush_rtf_hex_run(&mut hex_buf, top.codepage, &mut out)
+                        || !flush_surrogate(&mut pending_surrogate, &mut out)
+                    {
+                        break;
+                    }
+                } else {
+                    hex_buf.clear();
+                    pending_surrogate = None;
+                }
+                if stack.pop().is_none() {
+                    return Err("unbalanced RTF closing brace".to_string());
+                }
+                at_group_start = false;
+                i += 1;
+                if stack.is_empty() {
+                    break;
+                }
+            }
+            b'\r' | b'\n' => {
+                i += 1;
+            }
+            b'\\' => {
+                i += 1;
+                let Some(&next) = bytes.get(i) else {
+                    break;
+                };
+                if next == b'\'' {
+                    if let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2))
+                        && let (Some(h), Some(l)) = (rtf_hex_nibble(hi), rtf_hex_nibble(lo))
+                    {
+                        if stack.last().is_some_and(|g| !g.skip) {
+                            if !flush_surrogate(&mut pending_surrogate, &mut out) {
+                                break;
+                            }
+                            hex_buf.push((h << 4) | l);
+                        }
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                    at_group_start = false;
+                    continue;
+                }
+
+                let skip = stack.last().is_none_or(|g| g.skip);
+                let cp = stack.last().map_or(doc_codepage, |g| g.codepage);
+
+                if !next.is_ascii_alphabetic() {
+                    if !skip {
+                        if !flush_rtf_hex_run(&mut hex_buf, cp, &mut out)
+                            || !flush_surrogate(&mut pending_surrogate, &mut out)
+                        {
+                            break;
+                        }
+                    } else {
+                        hex_buf.clear();
+                        pending_surrogate = None;
+                    }
+                    match next {
+                        b'*' => {
+                            if let Some(top) = stack.last_mut()
+                                && at_group_start
+                            {
+                                top.skip = true;
+                            }
+                        }
+                        b'\\' | b'{' | b'}' if !skip => {
+                            if !rtf_push_char_bounded(&mut out, next as char) {
+                                break;
+                            }
+                        }
+                        b'~' if !skip => {
+                            if !rtf_push_char_bounded(&mut out, ' ') {
+                                break;
+                            }
+                        }
+                        b'_' if !skip => {
+                            if !rtf_push_char_bounded(&mut out, '-') {
+                                break;
+                            }
+                        }
+                        b'\r' | b'\n' if !skip && !rtf_push_char_bounded(&mut out, '\n') => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                    at_group_start = false;
+                    continue;
+                }
+
+                let word_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let word = std::str::from_utf8(&bytes[word_start..i]).unwrap_or("");
+                let param_start = i;
+                if i < bytes.len() && bytes[i] == b'-' {
+                    i += 1;
+                }
+                let digits_start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let param: Option<i32> = if i > digits_start {
+                    std::str::from_utf8(&bytes[param_start..i])
+                        .ok()
+                        .and_then(|s| s.parse::<i32>().ok())
+                } else {
+                    i = param_start;
+                    None
+                };
+                if bytes.get(i) == Some(&b' ') {
+                    i += 1;
+                }
+
+                if word == "bin" {
+                    let n = param.unwrap_or(0).max(0) as usize;
+                    i = i.saturating_add(n).min(bytes.len());
+                    at_group_start = false;
+                    continue;
+                }
+
+                if word == "ansicpg"
+                    && let Some(cpg) = param
+                    && cpg > 0
+                {
+                    doc_codepage = cpg as u32;
+                    for group in &mut stack {
+                        group.codepage = doc_codepage;
+                    }
+                } else if word == "uc"
+                    && let Some(uc) = param
+                    && let Some(top) = stack.last_mut()
+                {
+                    top.uc = uc.clamp(0, 16) as usize;
+                } else if is_skipped_rtf_destination(word)
+                    && let Some(top) = stack.last_mut()
+                {
+                    top.skip = true;
+                    hex_buf.clear();
+                    pending_surrogate = None;
+                    at_group_start = false;
+                    continue;
+                }
+
+                if word == "u"
+                    && let Some(raw_val) = param
+                {
+                    if !skip {
+                        if !flush_rtf_hex_run(&mut hex_buf, cp, &mut out) {
+                            break;
+                        }
+                        let unit = (raw_val & 0xFFFF) as u16;
+                        if (0xD800..=0xDBFF).contains(&unit) {
+                            if !flush_surrogate(&mut pending_surrogate, &mut out) {
+                                break;
+                            }
+                            pending_surrogate = Some(unit);
+                        } else if (0xDC00..=0xDFFF).contains(&unit) {
+                            let ch = if let Some(hi) = pending_surrogate.take() {
+                                let code = 0x10000
+                                    + (((hi as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
+                                char::from_u32(code).unwrap_or('\u{FFFD}')
+                            } else {
+                                '\u{FFFD}'
+                            };
+                            if !rtf_push_char_bounded(&mut out, ch) {
+                                break;
+                            }
+                        } else {
+                            if !flush_surrogate(&mut pending_surrogate, &mut out) {
+                                break;
+                            }
+                            if let Some(ch) = char::from_u32(unit as u32)
+                                && !rtf_push_char_bounded(&mut out, ch)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    let mut to_skip = stack.last().map_or(1, |g| g.uc);
+                    while to_skip > 0 && i < bytes.len() {
+                        match bytes[i] {
+                            b'\r' | b'\n' => i += 1,
+                            b'{' | b'}' => break,
+                            b'\\' => {
+                                if bytes.get(i + 1) == Some(&b'\'')
+                                    && bytes
+                                        .get(i + 2)
+                                        .is_some_and(|&c| rtf_hex_nibble(c).is_some())
+                                    && bytes
+                                        .get(i + 3)
+                                        .is_some_and(|&c| rtf_hex_nibble(c).is_some())
+                                {
+                                    i += 4;
+                                    to_skip -= 1;
+                                } else if bytes.get(i + 1).is_some_and(|c| !c.is_ascii_alphabetic())
+                                {
+                                    i += 2;
+                                    to_skip -= 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            _ => {
+                                i += 1;
+                                to_skip -= 1;
+                            }
+                        }
+                    }
+                    at_group_start = false;
+                    continue;
+                }
+
+                if !skip {
+                    if !flush_rtf_hex_run(&mut hex_buf, cp, &mut out)
+                        || !flush_surrogate(&mut pending_surrogate, &mut out)
+                    {
+                        break;
+                    }
+                    let emit = match word {
+                        "par" | "line" => Some('\n'),
+                        "tab" => Some('\t'),
+                        "emdash" => Some('—'),
+                        "endash" => Some('–'),
+                        "lquote" => Some('‘'),
+                        "rquote" => Some('’'),
+                        "ldblquote" => Some('“'),
+                        "rdblquote" => Some('”'),
+                        "bullet" => Some('•'),
+                        _ => None,
+                    };
+                    if let Some(ch) = emit
+                        && !rtf_push_char_bounded(&mut out, ch)
+                    {
+                        break;
+                    }
+                }
+                at_group_start = false;
+            }
+            other => {
+                if let Some(top) = stack.last()
+                    && !top.skip
+                {
+                    if !flush_rtf_hex_run(&mut hex_buf, top.codepage, &mut out)
+                        || !flush_surrogate(&mut pending_surrogate, &mut out)
+                    {
+                        break;
+                    }
+                    if !rtf_push_char_bounded(&mut out, rtf_cp1252_byte(other)) {
+                        break;
+                    }
+                }
+                at_group_start = false;
+                i += 1;
+            }
+        }
+    }
+
+    if let Some(top) = stack.last()
+        && !top.skip
+    {
+        let _ = flush_rtf_hex_run(&mut hex_buf, top.codepage, &mut out);
+        let _ = flush_surrogate(&mut pending_surrogate, &mut out);
+    }
+
+    Ok(out.trim().to_owned())
+}
+
+// MARK: - Strict Zero-Script SVG Sanitizer
+
+const DROPPED_SVG_SUBTREE_TAGS: &[&str] = &[
+    "script",
+    "foreignobject",
+    "iframe",
+    "frame",
+    "frameset",
+    "object",
+    "embed",
+    "applet",
+    "audio",
+    "video",
+    "canvas",
+    "form",
+    "input",
+    "button",
+    "textarea",
+    "select",
+    "option",
+    "meta",
+    "link",
+    "base",
+    "handler",
+    "listener",
+    "feimage",
+    "metadata",
+];
+
+fn canonical_allowed_svg_tag(lower: &str) -> Option<&'static str> {
+    match lower {
+        "svg" => Some("svg"),
+        "g" => Some("g"),
+        "defs" => Some("defs"),
+        "symbol" => Some("symbol"),
+        "use" => Some("use"),
+        "switch" => Some("switch"),
+        "a" => Some("a"),
+        "title" => Some("title"),
+        "desc" => Some("desc"),
+        "style" => Some("style"),
+        "path" => Some("path"),
+        "rect" => Some("rect"),
+        "circle" => Some("circle"),
+        "ellipse" => Some("ellipse"),
+        "line" => Some("line"),
+        "polyline" => Some("polyline"),
+        "polygon" => Some("polygon"),
+        "text" => Some("text"),
+        "tspan" => Some("tspan"),
+        "textpath" => Some("textPath"),
+        "image" => Some("image"),
+        "clippath" => Some("clipPath"),
+        "mask" => Some("mask"),
+        "pattern" => Some("pattern"),
+        "marker" => Some("marker"),
+        "lineargradient" => Some("linearGradient"),
+        "radialgradient" => Some("radialGradient"),
+        "stop" => Some("stop"),
+        "filter" => Some("filter"),
+        "feblend" => Some("feBlend"),
+        "fecolormatrix" => Some("feColorMatrix"),
+        "fecomponenttransfer" => Some("feComponentTransfer"),
+        "fecomposite" => Some("feComposite"),
+        "feconvolvematrix" => Some("feConvolveMatrix"),
+        "fediffuselighting" => Some("feDiffuseLighting"),
+        "fedisplacementmap" => Some("feDisplacementMap"),
+        "fedistantlight" => Some("feDistantLight"),
+        "fedropshadow" => Some("feDropShadow"),
+        "feflood" => Some("feFlood"),
+        "fefunca" => Some("feFuncA"),
+        "fefuncb" => Some("feFuncB"),
+        "fefuncg" => Some("feFuncG"),
+        "fefuncr" => Some("feFuncR"),
+        "fegaussianblur" => Some("feGaussianBlur"),
+        "femerge" => Some("feMerge"),
+        "femergenode" => Some("feMergeNode"),
+        "femorphology" => Some("feMorphology"),
+        "feoffset" => Some("feOffset"),
+        "fepointlight" => Some("fePointLight"),
+        "fespecularlighting" => Some("feSpecularLighting"),
+        "fespotlight" => Some("feSpotLight"),
+        "fetile" => Some("feTile"),
+        "feturbulence" => Some("feTurbulence"),
+        "animate" => Some("animate"),
+        "animatemotion" => Some("animateMotion"),
+        "animatetransform" => Some("animateTransform"),
+        "set" => Some("set"),
+        "mpath" => Some("mpath"),
+        _ => None,
+    }
+}
+
+fn is_safe_svg_fragment_ref(value: &str) -> bool {
+    let decoded = decode_html_entities(value);
+    let trimmed = decoded.trim();
+    let Some(id) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 128
+        && !id
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+}
+
+fn contains_unsafe_svg_scheme(value: &str) -> bool {
+    let decoded = decode_html_entities(value);
+    let compact: String = decoded
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    compact.contains("javascript:")
+        || compact.contains("vbscript:")
+        || compact.contains("data:text/html")
+        || compact.contains("data:image/svg")
+        || compact.contains("http://")
+        || compact.contains("https://")
+        || compact.contains("file://")
+        || compact.starts_with("//")
+}
+
+fn sanitize_svg_css_urls(raw: &str) -> Option<String> {
+    let decoded = decode_html_entities(raw);
+    let compact: String = decoded
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_ascii_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact.contains("@import")
+        || compact.contains("expression(")
+        || compact.contains("javascript:")
+        || compact.contains("vbscript:")
+        || compact.contains("-moz-binding")
+        || compact.contains("behavior:")
+    {
+        return None;
+    }
+
+    let lower = decoded.to_ascii_lowercase();
+    let mut scan = 0usize;
+    while let Some(rel) = lower[scan..].find("url(") {
+        let paren_start = scan + rel + 4;
+        let close_rel = lower[paren_start..].find(')')?;
+        let inner = decoded[paren_start..paren_start + close_rel]
+            .trim()
+            .trim_matches(['"', '\''])
+            .trim();
+        if !is_safe_svg_fragment_ref(inner) {
+            return None;
+        }
+        scan = paren_start + close_rel + 1;
+    }
+    Some(decoded)
+}
+
+fn sanitize_svg_attr(
+    tag: &str,
+    raw_name: &str,
+    local_name: &str,
+    raw_val: &str,
+) -> Option<(String, String)> {
+    let lower_raw = raw_name.to_ascii_lowercase();
+    let lower_local = local_name.to_ascii_lowercase();
+    if lower_raw.starts_with("on") || lower_local.starts_with("on") {
+        return None;
+    }
+    if matches!(
+        lower_local.as_str(),
+        "srcdoc" | "action" | "formaction" | "ping"
+    ) {
+        return None;
+    }
+    if !raw_name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+    {
+        return None;
+    }
+
+    let decoded_val = decode_html_entities(raw_val);
+
+    if lower_local == "href"
+        || lower_raw == "xlink:href"
+        || matches!(lower_local.as_str(), "src" | "data" | "poster")
+    {
+        let trimmed = decoded_val.trim();
+        let allowed = if tag == "image" {
+            is_safe_svg_fragment_ref(trimmed) || is_safe_raster_data_uri(trimmed)
+        } else {
+            is_safe_svg_fragment_ref(trimmed)
+        };
+        if !allowed {
+            return None;
+        }
+        let emit_name = if lower_raw == "xlink:href" {
+            "xlink:href"
+        } else {
+            "href"
+        };
+        return Some((emit_name.to_string(), trimmed.to_string()));
+    }
+
+    if matches!(
+        tag,
+        "animate" | "animateMotion" | "animateTransform" | "set"
+    ) {
+        if lower_local == "attributename" {
+            let target = decoded_val.trim().to_ascii_lowercase();
+            if target.starts_with("on")
+                || matches!(
+                    target.as_str(),
+                    "href" | "xlink:href" | "src" | "data" | "action" | "formaction"
+                )
+            {
+                return None;
+            }
+        }
+        if matches!(lower_local.as_str(), "from" | "to" | "by" | "values")
+            && contains_unsafe_svg_scheme(&decoded_val)
+        {
+            return None;
+        }
+    }
+
+    if lower_local == "style"
+        || matches!(
+            lower_local.as_str(),
+            "fill"
+                | "stroke"
+                | "clip-path"
+                | "mask"
+                | "filter"
+                | "marker-start"
+                | "marker-mid"
+                | "marker-end"
+                | "cursor"
+        )
+    {
+        let clean_css = sanitize_svg_css_urls(&decoded_val)?;
+        return Some((raw_name.to_string(), clean_css));
+    }
+
+    if contains_unsafe_svg_scheme(&decoded_val) {
+        return None;
+    }
+
+    Some((raw_name.to_string(), decoded_val))
+}
+
+fn parse_svg_length_px(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let num_str = trimmed.strip_suffix("px").unwrap_or(&trimmed);
+    let val: f64 = num_str.parse().ok()?;
+    if val.is_finite() && val > 0.0 && val <= 16384.0 {
+        Some(val.round().max(1.0) as u32)
+    } else {
+        None
+    }
+}
+
+fn parse_svg_viewbox_dims(raw: &str) -> Option<(u32, u32)> {
+    let nums: Vec<f64> = raw
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f64>().ok())
+        .collect();
+    if nums.len() == 4
+        && nums[2].is_finite()
+        && nums[3].is_finite()
+        && nums[2] > 0.0
+        && nums[3] > 0.0
+    {
+        Some((
+            nums[2].round().clamp(1.0, 16384.0) as u32,
+            nums[3].round().clamp(1.0, 16384.0) as u32,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Strictly sanitizes an SVG document: removes `<script>`, `<foreignObject>`, `<iframe>`,
+/// `<object>`, `<embed>`, all `on*` event attributes, unsafe `javascript:`/`vbscript:`/`data:text/html`
+/// URIs, and external `http://`/`https://` references while preserving safe `#id` fragments and geometry.
+pub fn sanitize_svg(raw_svg: &str) -> Option<String> {
+    sanitize_svg_with_dims(raw_svg).map(|(svg, _)| svg)
+}
+
+fn sanitize_svg_with_dims(raw_svg: &str) -> Option<(String, Option<(u32, u32)>)> {
+    let mut reader = quick_xml::Reader::from_str(raw_svg);
+    reader.config_mut().trim_text(false);
+    let mut out = String::with_capacity(raw_svg.len());
+    let mut depth = 0usize;
+    let mut skip_depth = 0usize;
+    let mut in_style = false;
+    let mut style_buf = String::new();
+    let mut saw_root_svg = false;
+    let mut dims: Option<(u32, u32)> = None;
+    let mut open_stack: Vec<Option<&'static str>> = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(node)) => {
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return None;
+                }
+                if skip_depth > 0 {
+                    skip_depth += 1;
+                    continue;
+                }
+                let qname = node.name();
+                let raw_tag = qname.as_ref();
+                let local_tag = raw_tag
+                    .rsplit_once(':')
+                    .map(|(_, l)| l)
+                    .unwrap_or(raw_tag)
+                    .to_ascii_lowercase();
+                if DROPPED_SVG_SUBTREE_TAGS.contains(&local_tag.as_str()) {
+                    skip_depth = 1;
+                    continue;
+                }
+                let Some(canonical) = canonical_allowed_svg_tag(&local_tag) else {
+                    open_stack.push(None);
+                    continue;
+                };
+                if canonical == "svg" {
+                    saw_root_svg = true;
+                }
+                if canonical == "style" {
+                    in_style = true;
+                    style_buf.clear();
+                    open_stack.push(Some("style"));
+                    out.push_str("<style>");
+                    continue;
+                }
+                open_stack.push(Some(canonical));
+                emit_sanitized_svg_tag(&mut out, canonical, &node, false, &mut dims);
+            }
+            Ok(Event::Empty(node)) => {
+                if skip_depth > 0 {
+                    continue;
+                }
+                let qname = node.name();
+                let raw_tag = qname.as_ref();
+                let local_tag = raw_tag
+                    .rsplit_once(':')
+                    .map(|(_, l)| l)
+                    .unwrap_or(raw_tag)
+                    .to_ascii_lowercase();
+                if DROPPED_SVG_SUBTREE_TAGS.contains(&local_tag.as_str()) {
+                    continue;
+                }
+                let Some(canonical) = canonical_allowed_svg_tag(&local_tag) else {
+                    continue;
+                };
+                if canonical == "svg" {
+                    saw_root_svg = true;
+                }
+                emit_sanitized_svg_tag(&mut out, canonical, &node, true, &mut dims);
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+                if skip_depth > 0 {
+                    skip_depth -= 1;
+                    continue;
+                }
+                if let Some(Some(canonical)) = open_stack.pop() {
+                    if canonical == "style" && in_style {
+                        if let Some(clean_css) = sanitize_svg_css_urls(&style_buf) {
+                            out.push_str(&escape_html(&clean_css));
+                        }
+                        in_style = false;
+                        style_buf.clear();
+                    }
+                    out.push_str(&format!("</{canonical}>"));
+                }
+            }
+            Ok(Event::Text(text)) => {
+                if skip_depth > 0 {
+                    continue;
+                }
+                let content = text.xml10_content();
+                if in_style {
+                    style_buf.push_str(&content);
+                } else {
+                    out.push_str(&escape_html(&content));
+                }
+            }
+            Ok(Event::CData(text)) => {
+                if skip_depth > 0 {
+                    continue;
+                }
+                let content = text.xml10_content();
+                if in_style {
+                    style_buf.push_str(&content);
+                } else {
+                    out.push_str(&escape_html(&content));
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                if skip_depth > 0 {
+                    continue;
+                }
+                if let Some(ch) = reference.resolve_char_ref().ok().flatten() {
+                    let mut tmp = [0u8; 4];
+                    let s = ch.encode_utf8(&mut tmp);
+                    if in_style {
+                        style_buf.push_str(s);
+                    } else {
+                        out.push_str(&escape_html(s));
+                    }
+                } else {
+                    let name = reference.into_inner();
+                    if let Some(resolved) = resolve_xml_entity(&name) {
+                        if in_style {
+                            style_buf.push_str(resolved);
+                        } else {
+                            out.push_str(&escape_html(resolved));
+                        }
+                    }
+                }
+            }
+            Ok(Event::DocType(_) | Event::Comment(_) | Event::PI(_) | Event::Decl(_)) => {}
+            Ok(Event::Eof) => break,
+            Err(_) => return None,
+        }
+    }
+
+    (saw_root_svg && !out.trim().is_empty()).then_some((out, dims))
+}
+
+fn emit_sanitized_svg_tag(
+    out: &mut String,
+    canonical: &str,
+    node: &quick_xml::events::BytesStart<'_>,
+    self_closing: bool,
+    dims: &mut Option<(u32, u32)>,
+) {
+    out.push('<');
+    out.push_str(canonical);
+    let mut has_xmlns = false;
+    let mut attr_w: Option<u32> = None;
+    let mut attr_h: Option<u32> = None;
+    let mut viewbox_dims: Option<(u32, u32)> = None;
+
+    for attr in node.attributes().flatten() {
+        let raw_name = attr.key.as_ref();
+        let local_name = raw_name
+            .rsplit_once(':')
+            .map(|(_, l)| l)
+            .unwrap_or(raw_name);
+        let Ok(val) = attr.normalized_value(XmlVersion::Implicit1_0) else {
+            continue;
+        };
+        if raw_name.eq_ignore_ascii_case("xmlns") {
+            has_xmlns = true;
+            out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+            continue;
+        }
+        if raw_name.eq_ignore_ascii_case("xmlns:xlink") {
+            out.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+            continue;
+        }
+        let Some((clean_name, clean_val)) =
+            sanitize_svg_attr(canonical, raw_name, local_name, &val)
+        else {
+            continue;
+        };
+        if canonical == "svg" {
+            if clean_name.eq_ignore_ascii_case("width") {
+                attr_w = parse_svg_length_px(&clean_val);
+            } else if clean_name.eq_ignore_ascii_case("height") {
+                attr_h = parse_svg_length_px(&clean_val);
+            } else if clean_name.eq_ignore_ascii_case("viewBox") {
+                viewbox_dims = parse_svg_viewbox_dims(&clean_val);
+            }
+        }
+        out.push(' ');
+        out.push_str(&clean_name);
+        out.push_str("=\"");
+        out.push_str(&escape_html(&clean_val));
+        out.push('"');
+    }
+
+    if canonical == "svg" {
+        if !has_xmlns {
+            out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+        }
+        if dims.is_none() {
+            *dims = match (attr_w, attr_h) {
+                (Some(w), Some(h)) => Some((w, h)),
+                _ => viewbox_dims,
+            };
+        }
+    }
+
+    if self_closing {
+        out.push_str("/>");
+    } else {
+        out.push('>');
+    }
+}
+
 // MARK: - DOCX Extraction
 
 fn extract_docx_html(
     bytes: &[u8],
+    is_zh: bool,
     registry: &mut PreviewResourceRegistry,
 ) -> Result<String, String> {
     let mut archive =
@@ -2312,7 +4602,7 @@ fn extract_docx_html(
         Some(url)
     };
 
-    render_word_xml_to_html(&doc_xml, &mut register_media)
+    render_word_xml_to_html(&doc_xml, is_zh, &mut register_media)
 }
 
 fn read_zip_bytes_optional<R: Read + std::io::Seek>(
@@ -2485,6 +4775,7 @@ struct RunStyle {
 
 fn render_word_xml_to_html(
     xml: &str,
+    is_zh: bool,
     register_media: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<String, String> {
     let mut reader = NsReader::from_str(xml);
@@ -2618,13 +4909,16 @@ fn render_word_xml_to_html(
                             }
                         }
                         if let Some(id) = rel_id {
+                            let img_alt = l10n(is_zh, "图片", "Image");
                             if let Some(url) = register_media(&id) {
                                 run_buf.push_str(&format!(
-                                    "<img class=\"lumen-docx-img\" src=\"{}\" alt=\"Image\">",
+                                    "<img class=\"lumen-docx-img\" src=\"{}\" alt=\"{img_alt}\">",
                                     escape_html(&url)
                                 ));
                             } else {
-                                run_buf.push_str("<span class=\"lumen-img-fallback\">Image</span>");
+                                run_buf.push_str(&format!(
+                                    "<span class=\"lumen-img-fallback\">{img_alt}</span>"
+                                ));
                             }
                         }
                     }
@@ -2859,13 +5153,15 @@ impl<'a> LocalSiblingImageResolver<'a> {
 struct MarkdownContext<'a> {
     resolver: LocalSiblingImageResolver<'a>,
     used_slugs: HashMap<String, usize>,
+    is_zh: bool,
 }
 
 impl<'a> MarkdownContext<'a> {
-    fn new(base_dir: &'a Path, registry: &'a mut PreviewResourceRegistry) -> Self {
+    fn new(base_dir: &'a Path, is_zh: bool, registry: &'a mut PreviewResourceRegistry) -> Self {
         Self {
             resolver: LocalSiblingImageResolver::new(base_dir, registry),
             used_slugs: HashMap::new(),
+            is_zh,
         }
     }
 
@@ -3015,8 +5311,9 @@ impl<'a> MarkdownContext<'a> {
                     }
                 }
                 let raw = block.join("\n");
-                let sanitized =
-                    HTMLSanitizer::sanitize(&raw, &mut |src| self.resolver.resolve(src));
+                let sanitized = HTMLSanitizer::sanitize(&raw, self.is_zh, &mut |src| {
+                    self.resolver.resolve(src)
+                });
                 out.push_str(&sanitized);
                 out.push('\n');
                 continue;
@@ -3294,9 +5591,11 @@ impl<'a> MarkdownContext<'a> {
                         continue;
                     }
                     if is_likely_html_tag(&inside) {
-                        out.push_str(&HTMLSanitizer::sanitize(&tag_snip, &mut |src| {
-                            self.resolver.resolve(src)
-                        }));
+                        out.push_str(&HTMLSanitizer::sanitize(
+                            &tag_snip,
+                            self.is_zh,
+                            &mut |src| self.resolver.resolve(src),
+                        ));
                         i = close + 1;
                         continue;
                     }
@@ -3383,8 +5682,9 @@ impl<'a> MarkdownContext<'a> {
                 )
             }
             ResolvedImage::Remote(remote_url) => {
+                let fallback = l10n(self.is_zh, "远程图片", "Remote image");
                 let label = if alt.trim().is_empty() {
-                    url_host(&remote_url).unwrap_or("Remote image").to_string()
+                    url_host(&remote_url).unwrap_or(fallback).to_string()
                 } else {
                     alt.trim().to_string()
                 };
@@ -3395,7 +5695,11 @@ impl<'a> MarkdownContext<'a> {
             }
             ResolvedImage::BlockedCloud => {
                 let label = if alt.trim().is_empty() {
-                    "Cloud image (not downloaded)"
+                    l10n(
+                        self.is_zh,
+                        "云端图片（未下载）",
+                        "Cloud image (not downloaded)",
+                    )
                 } else {
                     alt.trim()
                 };
@@ -3935,7 +6239,11 @@ const VOID_HTML_TAGS: &[&str] = &["br", "hr", "img", "source", "col"];
 struct HTMLSanitizer;
 
 impl HTMLSanitizer {
-    fn sanitize(html: &str, resolve_image: &mut dyn FnMut(&str) -> ResolvedImage) -> String {
+    fn sanitize(
+        html: &str,
+        is_zh: bool,
+        resolve_image: &mut dyn FnMut(&str) -> ResolvedImage,
+    ) -> String {
         let chars: Vec<char> = html.chars().collect();
         let mut out = String::with_capacity(html.len());
         let mut i = 0usize;
@@ -4031,8 +6339,9 @@ impl HTMLSanitizer {
                         out.push_str(&rebuilt);
                     }
                     ResolvedImage::Remote(remote_url) => {
+                        let fallback = l10n(is_zh, "远程图片", "Remote image");
                         let label = if alt.trim().is_empty() {
-                            url_host(&remote_url).unwrap_or("Remote image")
+                            url_host(&remote_url).unwrap_or(fallback)
                         } else {
                             alt.trim()
                         };
@@ -4043,7 +6352,7 @@ impl HTMLSanitizer {
                     }
                     ResolvedImage::BlockedCloud => {
                         let label = if alt.trim().is_empty() {
-                            "Cloud image (not downloaded)"
+                            l10n(is_zh, "云端图片（未下载）", "Cloud image (not downloaded)")
                         } else {
                             alt.trim()
                         };
@@ -4390,9 +6699,13 @@ fn wrap_and_register(
     precomputed_matches: Option<usize>,
     sheet_names: Vec<String>,
     active_sheet: usize,
+    total_pages: usize,
+    current_page: usize,
     viewport_height: i32,
+    locale: &str,
     registry: &mut PreviewResourceRegistry,
 ) -> PreviewOutcome {
+    let html_lang = if is_zh_locale(locale) { "zh-CN" } else { "en" };
     let nonce = generate_random_hex(16);
     let token = generate_random_hex(12);
     let needles = extract_query_needles(query);
@@ -4411,7 +6724,7 @@ fn wrap_and_register(
 
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="{html_lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -4441,6 +6754,8 @@ fn wrap_and_register(
         el.classList.contains('lumen-truncated-note') ||
         el.classList.contains('lumen-row-num') ||
         el.classList.contains('lumen-file-header') ||
+        el.classList.contains('lumen-pdf-header') ||
+        el.classList.contains('lumen-pdf-page-badge') ||
         el.classList.contains('lumen-image-meta')
       )) return true;
       el = el.parentElement;
@@ -4636,6 +6951,8 @@ fn wrap_and_register(
         match_count,
         sheet_names,
         active_sheet,
+        total_pages,
+        current_page,
     })
 }
 
@@ -4799,10 +7116,49 @@ html, body {
   line-height: 1.6;
 }
 .lumen-docx-img { max-width: 100%; height: auto; border-radius: 4px; }
-.lumen-pdf-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.lumen-pdf-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.lumen-pdf-badges { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.lumen-pdf-page-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
 .lumen-pdf-title { margin: 0 0 12px; font-size: 15.5px; font-weight: 650; }
+.lumen-pdf-page-frame {
+  display: flex;
+  justify-content: center;
+  padding: 8px;
+  margin-bottom: 14px;
+  border-radius: 8px;
+  background: var(--paper-stage);
+  border: 1px solid var(--border-soft);
+}
+.lumen-pdf-page-img { max-height: 76vh; border-radius: 4px; }
+.lumen-pdf-excerpt-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-soft);
+}
+.lumen-pdf-excerpt-box > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  user-select: none;
+}
+.lumen-pdf-excerpt-box[open] > summary { margin-bottom: 8px; }
 .lumen-pdf-excerpt { white-space: pre-wrap; font-size: 13px; line-height: 1.65; }
 .lumen-pdf-empty { color: var(--text-secondary); font-size: 13px; }
+.lumen-rtf-body { white-space: pre-wrap; font-size: 13px; line-height: 1.68; word-break: break-word; }
 .lumen-mode-spreadsheet { font-size: 12.5px; overflow: hidden; }
 .lumen-sheet-shell { display: flex; flex-direction: column; height: 100vh; overflow: hidden; background: var(--bg); }
 .lumen-sheet-tabs {
@@ -5856,14 +8212,25 @@ mod tests {
         assert_eq!(png_p.viewport_height, h_wide);
         let png_html = doc_html(&reg, &png_p);
         assert!(png_html.contains("1920 × 1080 px"));
-        let expected_src = format!(
-            "src=\"data:image/png;base64,{}\"",
-            crate::apps::base64_encode(&png)
+        let prefix = format!("src=\"{PREVIEW_ORIGIN}/preview/");
+        let start = png_html
+            .find(&prefix)
+            .expect("PNG preview must embed virtual-origin preview asset URL");
+        let rest = &png_html[start + prefix.len()..];
+        let img_token = rest.split('"').next().unwrap();
+        assert!(img_token.starts_with("img-"));
+        assert!(!png_html.contains("data:image/"));
+        let (mime, asset_bytes) = reg
+            .get(img_token)
+            .expect("PNG asset registered in registry");
+        assert_eq!(mime, "image/png");
+        assert_eq!(asset_bytes, png.as_slice());
+        let resolved = crate::webview::resolve_virtual_request(
+            &format!("{PREVIEW_ORIGIN}/preview/{img_token}"),
+            &reg,
         );
-        assert!(
-            png_html.contains(&expected_src),
-            "PNG preview must embed self-contained base64 data URI for sandboxed iframe reliability"
-        );
+        assert_eq!(resolved.status, 200);
+        assert_eq!(resolved.body, png);
         assert!(png_html.contains(&format!("img-src {PREVIEW_ORIGIN} data:;")));
 
         let PreviewOutcome::Ready(jpg_p) = render_preview(&jpg_path, None, &mut reg, 0) else {
@@ -6099,6 +8466,10 @@ mod tests {
             "data.csv",
             "main.rs",
             "photo.png",
+            "photo.heic",
+            "shot.heif",
+            "vector.svg",
+            "memo.rtf",
             "plain.txt",
             "README",
             ".gitignore",
@@ -6108,5 +8479,219 @@ mod tests {
                 "{name} should be previewable"
             );
         }
+    }
+
+    #[test]
+    fn svg_sanitizer_strips_xss_vectors_and_preserves_safe_geometry() {
+        let dirty = r###"<svg width="240" height="120" onload="alert(1)" ONMOUSEOVER="alert(2)">
+            <defs>
+                <linearGradient id="grad1"><stop offset="0%" stop-color="#0a66e0"/></linearGradient>
+                <rect id="box" width="40" height="40"/>
+            </defs>
+            <script>alert('xss')</script>
+            <foreignObject width="100" height="100"><body xmlns="http://www.w3.org/1999/xhtml"><script>alert(3)</script></body></foreignObject>
+            <iframe src="https://evil.invalid/frame"></iframe>
+            <object data="https://evil.invalid/obj"></object>
+            <embed src="https://evil.invalid/emb"/>
+            <style>@import url("https://evil.invalid/x.css"); .ok { fill: url(#grad1); } .bad { background: url(https://evil.invalid/t.png); }</style>
+            <a href="javascript:alert(4)"><text x="10" y="20" ONCLICK="alert(5)">SafeLabel</text></a>
+            <a xlink:href="https://evil.invalid/phish"><rect x="1" y="1" width="10" height="10"/></a>
+            <a href="&#106;&#97;vascript:alert(6)"><circle cx="20" cy="20" r="5"/></a>
+            <use xlink:href="https://evil.invalid/sprite.svg#x"/>
+            <use href="#box" x="10" y="10" fill="url(#grad1)"/>
+            <animate attributeName="href" onbegin="alert(7)" to="javascript:alert(8)" dur="1s"/>
+            <circle cx="60" cy="60" r="30" fill="url(#grad1)" style="stroke: url(https://evil.invalid/s.png)"/>
+        </svg>"###;
+
+        let clean = sanitize_svg(dirty).expect("sanitized SVG");
+        let lower = clean.to_ascii_lowercase();
+        assert!(!lower.contains("<script"));
+        assert!(!lower.contains("alert("));
+        assert!(!lower.contains("onload"));
+        assert!(!lower.contains("onmouseover"));
+        assert!(!lower.contains("onclick"));
+        assert!(!lower.contains("onbegin"));
+        assert!(!lower.contains("javascript:"));
+        assert!(!lower.contains("https://evil.invalid"));
+        assert!(!lower.contains("<foreignobject"));
+        assert!(!lower.contains("<iframe"));
+        assert!(!lower.contains("<object"));
+        assert!(!lower.contains("<embed"));
+        assert!(!lower.contains("@import"));
+        assert!(clean.contains("href=\"#box\""));
+        assert!(clean.contains("fill=\"url(#grad1)\""));
+        assert!(clean.contains("SafeLabel"));
+
+        let temp = TempDirGuard::new("svg-preview");
+        let svg_path = temp.0.join("diagram.svg");
+        fs::write(&svg_path, dirty).unwrap();
+        let mut reg = PreviewResourceRegistry::new();
+        let PreviewOutcome::Ready(payload) =
+            render_preview_with_options(&svg_path, None, &mut reg, 0, 0, "en-US", None)
+        else {
+            panic!("expected ready svg preview");
+        };
+        assert_eq!(payload.format, "svg");
+        let html = doc_html(&reg, &payload);
+        assert!(html.contains("<html lang=\"en\">"));
+        assert!(html.contains("SVG · 240 × 120"));
+        let prefix = format!("src=\"{PREVIEW_ORIGIN}/preview/");
+        let start = html.find(&prefix).expect("svg virtual asset url");
+        let token = html[start + prefix.len()..].split('"').next().unwrap();
+        let (mime, svg_bytes) = reg.get(token).expect("svg bytes in registry");
+        assert!(mime.starts_with("image/svg+xml"));
+        let served = std::str::from_utf8(svg_bytes).unwrap();
+        assert!(!served.to_ascii_lowercase().contains("<script"));
+        assert!(served.contains("href=\"#box\""));
+    }
+
+    #[test]
+    fn rtf_extractor_and_preview_decode_unicode_and_highlight_matches() {
+        let rtf = concat!(
+            r"{\rtf1\ansi\ansicpg1252\uc1",
+            r"{\fonttbl{\f0 Arial;}}",
+            r"{\*\generator SecretGen;}",
+            r"{\pict\pngblip 89504e47}",
+            r"Hello \u20013?\u25991? World!\par ",
+            r"Quarterly \u-10179?\u-8576? Revenue Target\par ",
+            r"Caf\'e9 notes}"
+        );
+        let extracted = extract_rtf_text(rtf.as_bytes()).expect("valid rtf");
+        assert!(!extracted.contains("Arial"));
+        assert!(!extracted.contains("SecretGen"));
+        assert!(!extracted.contains("89504e47"));
+        assert!(extracted.contains("Hello 中文 World!"));
+        assert!(extracted.contains("Quarterly 🚀 Revenue Target"));
+        assert!(extracted.contains("Café notes"));
+        assert!(extract_rtf_text(b"not rtf").is_err());
+
+        let temp = TempDirGuard::new("rtf-preview");
+        let rtf_path = temp.0.join("memo.rtf");
+        fs::write(&rtf_path, rtf.as_bytes()).unwrap();
+
+        let mut reg = PreviewResourceRegistry::new();
+        let PreviewOutcome::Ready(en_payload) =
+            render_preview_with_options(&rtf_path, Some("Revenue"), &mut reg, 0, 0, "en-US", None)
+        else {
+            panic!("expected ready rtf preview");
+        };
+        assert_eq!(en_payload.format, "rtf");
+        assert_eq!(en_payload.match_count, 1);
+        let en_html = doc_html(&reg, &en_payload);
+        assert!(en_html.contains("<html lang=\"en\">"));
+        assert!(en_html.contains("3 lines"));
+        assert!(en_html.contains("<mark class=\"lumen-hit lumen-hit-active\">Revenue</mark>"));
+
+        let PreviewOutcome::Ready(zh_payload) =
+            render_preview_with_options(&rtf_path, Some("Revenue"), &mut reg, 0, 0, "zh-CN", None)
+        else {
+            panic!("expected ready zh rtf preview");
+        };
+        let zh_html = doc_html(&reg, &zh_payload);
+        assert!(zh_html.contains("<html lang=\"zh-CN\">"));
+        assert!(zh_html.contains("3 行"));
+    }
+
+    #[test]
+    fn heic_heif_dimensions_scaling_bounds_and_pdf_localization_work() {
+        // Construct minimal valid ISOBMFF HEIC container: ftyp + meta(iprp(ipco(ispe 4032x3024))).
+        fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+        let mut ispe_payload = vec![0u8; 12];
+        ispe_payload[4..8].copy_from_slice(&4032u32.to_be_bytes());
+        ispe_payload[8..12].copy_from_slice(&3024u32.to_be_bytes());
+        let ipco = make_box(b"ipco", &make_box(b"ispe", &ispe_payload));
+        let iprp = make_box(b"iprp", &ipco);
+        let mut meta_payload = vec![0u8; 4]; // FullBox version + flags
+        meta_payload.extend_from_slice(&iprp);
+        let meta = make_box(b"meta", &meta_payload);
+
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(b"heic");
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"mif1heic");
+        let mut heic = make_box(b"ftyp", &ftyp_payload);
+        heic.extend_from_slice(&meta);
+
+        assert_eq!(
+            sniff_raster_image_mime(&heic, Some("heic")),
+            Some("image/heic")
+        );
+        assert_eq!(parse_image_dimensions(&heic), Some((4032, 3024)));
+        assert_eq!(compute_scaled_dimensions(4032, 3024, 1200), (1200, 900));
+        assert_eq!(compute_scaled_dimensions(800, 2400, 1200), (400, 1200));
+        assert_eq!(compute_scaled_dimensions(800, 600, 1200), (800, 600));
+
+        let (rw, rh) = compute_pdf_render_dimensions(2400.0, 3200.0, 1200);
+        assert!(rw.max(rh) <= 1200);
+        assert_eq!((rw, rh), (900, 1200));
+
+        // PDF page clamp & matched_page fallback.
+        assert_eq!(resolve_pdf_target_page(0, None, 10), 1);
+        assert_eq!(resolve_pdf_target_page(0, Some(4), 10), 4);
+        assert_eq!(resolve_pdf_target_page(0, Some(99), 10), 10);
+        assert_eq!(resolve_pdf_target_page(3, Some(7), 10), 3);
+        assert_eq!(resolve_pdf_target_page(99, None, 10), 10);
+        assert_eq!(resolve_pdf_target_page(1, None, 0), 0);
+
+        // Localized strings check (zh-CN vs en-US).
+        let ph_en = render_placeholder_html_localized(
+            "Doc.pdf",
+            "C:\\Cloud\\Doc.pdf",
+            "OneDrive",
+            "n1",
+            "en-US",
+        );
+        assert!(ph_en.contains("<html lang=\"en\">"));
+        assert!(ph_en.contains("Cloud Placeholder · Zero Download"));
+        assert!(!ph_en.contains("仅云端占位"));
+
+        let ph_zh = render_placeholder_html_localized(
+            "Doc.pdf",
+            "C:\\Cloud\\Doc.pdf",
+            "OneDrive",
+            "n1",
+            "zh-CN",
+        );
+        assert!(ph_zh.contains("<html lang=\"zh-CN\">"));
+        assert!(ph_zh.contains("仅云端占位 · 零下载"));
+
+        assert!(
+            unsupported_preview_reason_localized(Path::new("video.mp4"), "zh-CN")
+                .unwrap()
+                .contains("暂不支持预览")
+        );
+        assert!(
+            unsupported_preview_reason_localized(Path::new("video.mp4"), "en-US")
+                .unwrap()
+                .contains("Preview is not supported")
+        );
+
+        let temp = TempDirGuard::new("pdf-locale");
+        let pdf_path = temp.0.join("sample.pdf");
+        fs::write(&pdf_path, b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n").unwrap();
+        let mut reg = PreviewResourceRegistry::new();
+        let PreviewOutcome::Ready(pdf_en) =
+            render_preview_with_options(&pdf_path, None, &mut reg, 0, 2, "en-US", None)
+        else {
+            panic!("expected ready en pdf preview");
+        };
+        let en_html = doc_html(&reg, &pdf_en);
+        assert!(en_html.contains("<html lang=\"en\">"));
+        assert!(en_html.contains("No indexed text excerpt is available for this PDF."));
+
+        let PreviewOutcome::Ready(pdf_zh) =
+            render_preview_with_options(&pdf_path, None, &mut reg, 0, 2, "zh-CN", None)
+        else {
+            panic!("expected ready zh pdf preview");
+        };
+        let zh_html = doc_html(&reg, &pdf_zh);
+        assert!(zh_html.contains("<html lang=\"zh-CN\">"));
+        assert!(zh_html.contains("此 PDF 尚未提取正文摘要"));
     }
 }

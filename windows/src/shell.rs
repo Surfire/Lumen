@@ -2444,6 +2444,17 @@ mod windows_host {
         state: TranslationStateView,
     }
 
+    struct AiPromptTask {
+        generation: u64,
+        mode: String,
+        text: String,
+        target_lang: String,
+        provider: TranslationProviderView,
+        api_key: Option<String>,
+        can_replace: bool,
+        cancel: Arc<AtomicBool>,
+    }
+
     enum AuxHostEvent {
         CurrencyUpdated {
             result: Result<CurrencyRateStore, String>,
@@ -3067,17 +3078,17 @@ mod windows_host {
                 });
         }
 
-        fn spawn_ai_prompt(
-            &self,
-            generation: u64,
-            mode: String,
-            text: String,
-            target_lang: String,
-            provider: TranslationProviderView,
-            api_key: Option<String>,
-            can_replace: bool,
-            cancel: Arc<AtomicBool>,
-        ) {
+        fn spawn_ai_prompt(&self, task: AiPromptTask) {
+            let AiPromptTask {
+                generation,
+                mode,
+                text,
+                target_lang,
+                provider,
+                api_key,
+                can_replace,
+                cancel,
+            } = task;
             let hwnd_raw = self.hwnd.get();
             let tx = self.ai_tx.clone();
             let _ = std::thread::Builder::new()
@@ -3425,7 +3436,7 @@ mod windows_host {
                         can_replace,
                         cancel,
                     } => {
-                        self.spawn_ai_prompt(
+                        self.spawn_ai_prompt(AiPromptTask {
                             generation,
                             mode,
                             text,
@@ -3434,7 +3445,7 @@ mod windows_host {
                             api_key,
                             can_replace,
                             cancel,
-                        );
+                        });
                     }
                     HostEffect::FetchAiModels { base_url, api_key } => {
                         self.spawn_fetch_ai_models(base_url, api_key);

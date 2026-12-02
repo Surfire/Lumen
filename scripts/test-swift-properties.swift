@@ -97,7 +97,6 @@ private var gSeed: UInt64 = 0x4C55_4D45_4E50_5231
 private var gCases: Int = 200
 private var gChecksPassed: Int = 0
 private var gSuitesPassed: Int = 0
-private var gSuitesSkippedPreFix: Int = 0
 
 @inline(__always)
 func propCheck(_ condition: @autoclosure () throws -> Bool, _ message: @autoclosure () -> String,
@@ -728,8 +727,8 @@ private func testTemplatesAndSnippets(rng: inout SplitMix64) throws {
     let reloaded = SnippetLibrary(directory: root)
     try propCheck(reloaded.snippets.map(\.alias) == ["big"], "snippets lost after clipboard clearAll")
 
-    // Post-fix assertion for swift-critical-fixes (2708695): corrupt/unreadable/symlink snippets.json protection
-    if ProcessInfo.processInfo.environment["LUMEN_PHASE1_POST_FIX"] == "1" {
+    // Post-fix assertion for swift-critical-fixes (a3f49c8): corrupt/unreadable/symlink snippets.json protection
+    do {
         let corruptDir = try makeTempDirectory("snippets-corrupt")
         defer { try? FileManager.default.removeItem(at: corruptDir) }
         let jsonURL = corruptDir.appendingPathComponent("snippets.json")
@@ -754,9 +753,6 @@ private func testTemplatesAndSnippets(rng: inout SplitMix64) throws {
         let uReload = SnippetLibrary(directory: unreadableDir)
         try propCheck(uReload.save(alias: "other", content: "body") == .storageFailed,
                       "unreadable snippets.json allowed overwrite")
-    } else {
-        gSuitesSkippedPreFix += 1
-        print("  [SKIP pre-fix] SnippetLibrary corrupt snippets.json protection (set LUMEN_PHASE1_POST_FIX=1)")
     }
 }
 
@@ -1013,8 +1009,8 @@ private func testWindowManagement(rng: inout SplitMix64) throws {
     try propCheck(adapter.states[1]?.enhancedUI == true && adapter.states[2]?.enhancedUI == true,
                   "AXEnhancedUserInterface was not restored after autoTile")
 
-    // Post-fix assertions for swift-critical-fixes:
-    if ProcessInfo.processInfo.environment["LUMEN_PHASE1_POST_FIX"] == "1" {
+    // Post-fix assertions for swift-critical-fixes (a3f49c8):
+    do {
         let uwPlanner = WindowLayoutPlanner(displays: [displayConfigs[1]])
         let uwBounds = uwPlanner.axFrame(displayConfigs[1].visibleFrame)
         for count in 5...6 {
@@ -1058,30 +1054,63 @@ private func testWindowManagement(rng: inout SplitMix64) throws {
             }
         }
 
-        // Cascading water-filling check: total=1090, constrained=90, remaining=1000, flex=[300,300,400], minFlex=240 -> [90, 240, 240, 520]
+        // Cascading 2-round water-filling check: total=1090, constrained=90, remaining=1000, flex=[100,250,670], minFlex=240
+        // Round 1 clamps slot 1 (98<240 -> 240, pool=760); Round 2 cascades to slot 2 (floor(760*250/920)=206<240 -> 240, pool=520) -> [90, 240, 240, 520]
         let cascadeCols = WindowLayoutPlanner.AutoTileLayout.columns([
             CGRect(x: 0, y: 0, width: 70, height: 800),
-            CGRect(x: 70, y: 0, width: 300, height: 800),
-            CGRect(x: 370, y: 0, width: 300, height: 800),
-            CGRect(x: 670, y: 0, width: 420, height: 800),
+            CGRect(x: 70, y: 0, width: 100, height: 800),
+            CGRect(x: 170, y: 0, width: 250, height: 800),
+            CGRect(x: 420, y: 0, width: 670, height: 800),
         ])
         let cascadeBounds = CGRect(x: 0, y: 0, width: 1090, height: 800)
         let cascadeReflow = flexPlanner.reflow(
             cascadeCols,
             actualSizes: [
                 CGSize(width: 90, height: 800),
-                CGSize(width: 240, height: 800),
-                CGSize(width: 240, height: 800),
-                CGSize(width: 420, height: 800),
+                CGSize(width: 100, height: 800),
+                CGSize(width: 250, height: 800),
+                CGSize(width: 670, height: 800),
             ],
             bounds: cascadeBounds
         )
         try propCheck(cascadeReflow?.map(\.width) == [90, 240, 240, 520],
                       "cascading water-filling reflow mismatch: \(String(describing: cascadeReflow?.map(\.width)))")
+
+        // Randomized water-filling reflow property: when constrained slots fit in total, reflow never overlaps or exceeds bounds
+        for _ in 0..<min(gCases, 100) {
+            let count = rng.nextInt(in: 2...6)
+            let totalW = CGFloat(rng.nextInt(in: 800...2600))
+            let b = CGRect(x: 0, y: 0, width: totalW, height: 900)
+            var rawW = (0..<count).map { _ in CGFloat(rng.nextInt(in: 80...600)) }
+            let sumRaw = rawW.reduce(0, +)
+            var xAcc: CGFloat = 0
+            var initCols: [CGRect] = []
+            for idx in 0..<count {
+                let w = idx == count - 1 ? max(10, totalW - xAcc) : max(10, floor(totalW * rawW[idx] / sumRaw))
+                initCols.append(CGRect(x: xAcc, y: 0, width: w, height: 900))
+                xAcc += w
+                rawW[idx] = w
+            }
+            var acts = initCols.map { CGSize(width: $0.width, height: 900) }
+            let lockedIdx = rng.nextInt(upperBound: count)
+            let bump = CGFloat(rng.nextInt(in: 10...220))
+            let maxSafe = max(initCols[lockedIdx].width + 10, floor(totalW * 0.6))
+            acts[lockedIdx].width = min(initCols[lockedIdx].width + bump, maxSafe)
+            if let rf = flexPlanner.reflow(.columns(initCols), actualSizes: acts, bounds: b) {
+                try propCheck(rf.count == count, "reflow cell count mismatch")
+                let rfSum = rf.reduce(CGFloat(0)) { $0 + $1.width }
+                try propCheck(rfSum <= totalW + 0.5, "reflow total width exceeded bounds: \(rfSum) > \(totalW)")
+                for i in 0..<rf.count {
+                    try propCheck(b.contains(rf[i]), "randomized reflow escaped bounds: \(rf[i]) not in \(b)")
+                    for j in (i + 1)..<rf.count {
+                        let inter = rf[i].intersection(rf[j])
+                        try propCheck(inter.isNull || inter.width <= 0 || inter.height <= 0,
+                                      "randomized reflow overlapped: \(rf[i]) vs \(rf[j])")
+                    }
+                }
+            }
+        }
         _ = uwBounds
-    } else {
-        gSuitesSkippedPreFix += 2
-        print("  [SKIP pre-fix] WindowManagement 5-6 window 2-weight & distribute1D water-filling (set LUMEN_PHASE1_POST_FIX=1)")
     }
 }
 
@@ -1569,8 +1598,8 @@ private func testCloudBoundaryAndPreviewRenderer() throws {
                   "HTML preview admitted cloud-pending image")
     try propCheck(htmlRich?.html.contains("default-src 'none'") == true, "HTML preview missing strict CSP")
 
-    // Post-fix assertion for swift-critical-fixes (2708695): HTML comment <head> CSP bypass & unclosed comment
-    if ProcessInfo.processInfo.environment["LUMEN_PHASE1_POST_FIX"] == "1" {
+    // Post-fix assertion for swift-critical-fixes (a3f49c8): HTML comment <head> CSP bypass & unclosed comment
+    do {
         let bypassURL = tmp.appendingPathComponent("bypass.html")
         let bypassHTML = "<!-- <head> --><html><head><title>x</title></head><body>ok</body></html>"
         try Data(bypassHTML.utf8).write(to: bypassURL)
@@ -1590,9 +1619,6 @@ private func testCloudBoundaryAndPreviewRenderer() throws {
         let unclosedCSP = unclosedOut.range(of: "http-equiv=\"Content-Security-Policy\"")?.lowerBound
         try propCheck(bodyIdx != nil && unclosedCSP != nil && unclosedCSP! < bodyIdx!,
                       "unclosed comment trapped CSP injection: \(unclosedOut.prefix(220))")
-    } else {
-        gSuitesSkippedPreFix += 1
-        print("  [SKIP pre-fix] DocumentPreviewRenderer CSP comment-bypass check (set LUMEN_PHASE1_POST_FIX=1)")
     }
 }
 
@@ -2057,8 +2083,8 @@ struct SwiftPropertyRunner {
             gCases = parsed
         }
 
-        print(String(format: "Running Lumen Swift Property Suite (LUMEN_PROP_SEED=0x%016llx, LUMEN_PROP_CASES=%d, POST_FIX=%@)",
-                     gSeed, gCases, ProcessInfo.processInfo.environment["LUMEN_PHASE1_POST_FIX"] == "1" ? "1" : "0"))
+        print(String(format: "Running Lumen Swift Property Suite (LUMEN_PROP_SEED=0x%016llx, LUMEN_PROP_CASES=%d)",
+                     gSeed, gCases))
 
         var rng = SplitMix64(seed: gSeed)
 
@@ -2096,6 +2122,6 @@ struct SwiftPropertyRunner {
             try await testStateMachinesAndBanners(rng: &rng)
         }
 
-        print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed) pre_fix_skips=\(gSuitesSkippedPreFix)")
+        print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")
     }
 }

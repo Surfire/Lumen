@@ -139,14 +139,14 @@
 | `INV-68` | `app/ClipboardStore.swift:536-556, 700-715, 824-836` | `ClipboardStore` never evicts pinned items when enforcing or lowering the retention limit and refuses unpinned inserts once pinned count reaches limit. | `bfs-model-check` | `[TESTED: Property+Oracle]` |
 | `INV-69` | `app/LauncherHighlight.swift:92-124` | `LauncherHighlight.text(_:size:colorScheme:mode:)` assumes `String.Index` positions produced on the newly allocated `scanned` prefix string map 1-to-1 into `AttributedString(value)`. | `type-system` | `[DEFERRED TO PHASE 2]` |
 | `INV-70` | `app/LauncherHighlight.swift:191-218, 288-345` | `PinyinAlias` assumes its joined text is pure ASCII so `NSString` UTF-16 ranges in `contiguous()` and UTF-8 byte offsets in `subsequence()` index the same `owners` array. | `kani/proptest` | `[TESTED: Property+Oracle]` |
-| `INV-71` | `app/WindowManagement.swift:24-28, 241-246, 317-354` | `WindowLayoutPlanner.distribute1D` allocates flexible window shares summing to at most `remaining = max(total - lockedSum, 0)` so reflowed cells tile bounds without overlap. | `kani/proptest` | `[FIXED: Phase 1]` `[TESTED: Property+Oracle]` *(post-fix gated under `LUMEN_PHASE1_POST_FIX=1` until `swift-critical-fixes` merges)* |
-| `INV-72` | `app/WindowManagement.swift:176-229, 447-456` | `WindowLayoutPlanner.autoTileLayout(windowCount:on:ratio:)` returns `min(windowCount, 6)` cells matching `windowCount` up to the 6-window tiling cap on wide landscape displays (`>= 2000pt`). | `exhaustive` | `[FIXED: Phase 1]` `[PROVED: Exhaustive]` *(post-fix gated under `LUMEN_PHASE1_POST_FIX=1`)* |
-| `INV-73` | `app/SnippetLibrary.swift:105-111, 257-268, 325-416` | `SnippetLibrary` distinguishes a missing `snippets.json` file from a failed/corrupted load so subsequent saves or migrations never overwrite existing user snippets. | `bfs-model-check` | `[FIXED: Phase 1]` `[TESTED: Property+Oracle]` *(post-fix gated under `LUMEN_PHASE1_POST_FIX=1`)* |
+| `INV-71` | `app/WindowManagement.swift:24-28, 241-246, 317-354` | `WindowLayoutPlanner.distribute1D` allocates flexible window shares summing to at most `remaining = max(total - lockedSum, 0)` so reflowed cells tile bounds without overlap. | `kani/proptest` | `[FIXED: Phase 1]` `[TESTED: Property+Oracle]` |
+| `INV-72` | `app/WindowManagement.swift:176-229, 447-456` | `WindowLayoutPlanner.autoTileLayout(windowCount:on:ratio:)` returns `min(windowCount, 6)` cells matching `windowCount` up to the 6-window tiling cap on wide landscape displays (`>= 2000pt`). | `exhaustive` | `[FIXED: Phase 1]` `[PROVED: Exhaustive]` |
+| `INV-73` | `app/SnippetLibrary.swift:105-111, 257-268, 325-416` | `SnippetLibrary` distinguishes a missing `snippets.json` file from a failed/corrupted load so subsequent saves or migrations never overwrite existing user snippets. | `bfs-model-check` | `[FIXED: Phase 1]` `[TESTED: Property+Oracle]` |
 | `INV-74` | `app/SnippetLibrary.swift:270-279` | `boundedContent` / `cappedUTF8` / `boundedText` byte-capping at 16 KiB or 32 KiB never splits a multi-byte UTF-8 scalar. | `kani/proptest` | `[TESTED: Property+Oracle]` |
 | `INV-75` | `app/LauncherCalculation.swift:34-38, 328-362` | `CalculationResult.evaluate` never emits non-numeric IEEE-754 strings (`"inf"` or `"nan"`) into `display` or `copyValue`. | `kani/proptest` | `[DEFERRED TO PHASE 2]` |
 | `INV-76` | `app/LauncherBookmarks.swift:360-383, 484-503` | `BookmarkLibrary.syncNow(force: false)` waits for an active sync to publish up-to-date entries before returning, and `inFlightTask` serializes concurrent refreshes. | `bfs-model-check` | `[DEFERRED TO PHASE 2]` |
 | `INV-77` | `app/DocumentPreviewRenderer.swift:539-555, 1794-1812` | HTML and Markdown preview asset resolvers fail closed (`?? true`) if cloud-materialization protection cannot be enabled and never admit cloud-only placeholders into `localResources`. | `bfs-model-check` | `[FIXED: Phase 1]` `[INTENTIONAL SECURITY BOUNDARY]` |
-| `INV-78` | `app/DocumentPreviewRenderer.swift:499-512, 648-668` | `renderHTML` always injects its strict Content-Security-Policy meta tag into an active `<head>` element rather than inside an HTML comment or attribute. | `kani/proptest` | `[FIXED: Phase 1]` `[TESTED: Property+Oracle]` *(post-fix gated under `LUMEN_PHASE1_POST_FIX=1`)* |
+| `INV-78` | `app/DocumentPreviewRenderer.swift:499-512, 648-668` | `renderHTML` always injects its strict Content-Security-Policy meta tag into an active `<head>` element rather than inside an HTML comment or attribute. | `kani/proptest` | `[FIXED: Phase 1]` `[TESTED: Property+Oracle]` |
 | `INV-79` | `app/DocumentPreviewRenderer.swift:2351-2389, 2499-2573, 2671-2676, 2857-2871` | Markdown inline parsing and `HTMLSanitizer` run in $O(N)$ time on bounded inputs up to `maxMarkdownBytes` (2 MiB) and `maxHTMLBytes` (4 MiB). | `kani/proptest` | `[DEFERRED TO PHASE 2]` |
 | `INV-80` | `app/DocumentPreviewRenderer.swift:2029-2041` | Markdown paragraph rendering preserves an even number of trailing backslashes (e.g. `\\`) as a literal backslash rather than converting it into a `<br>` hard line break. | `oracle-diff` | `[DEFERRED TO PHASE 2]` |
 | `INV-81` | `app/LauncherModel.swift:1441-1468, 1851-1986` | `applyTextEmbeddingBackend` invalidates any in-flight embedding writer so stale batch completions cannot mutate the newly configured backend's state. | `bfs-model-check` | `[DEFERRED TO PHASE 2]` |
@@ -186,17 +186,17 @@
    - *Counterexample*: `read_chunked_body` returned `Ok` via `None => break` if EOF occurred after `0\r\n` without the terminating trailer `\r\n`.
    - *Phase 1 Fix & Verification*: Changed EOF before trailer terminator to `bail!("truncated chunked response trailer")` (`local_openai::tests::read_chunked_body_rejects_truncated_trailer_and_accepts_valid_trailers`).
 
-8. **2-Weight 5–6 Window Tiling Drop & `distribute1D` Over-Allocation (`INV-71`, `INV-72`, `app/WindowManagement.swift`, fixed in `2708695`)**
+8. **2-Weight 5–6 Window Tiling Drop & `distribute1D` Over-Allocation (`INV-71`, `INV-72`, `app/WindowManagement.swift`, fixed in `2708695` / `a3f49c8`)**
    - *Counterexample*: `weightedAutoTileLayout` returned a 2×2 grid (4 cells) for 5–6 windows with 2-weight ratios on ultrawide displays (`>=2000pt`), and `distribute1D` clamped flexible slots up to `floorMin` without deducting from `remaining` (e.g. `total=1000, locked=600, flex=[100,300,100], minFlexible=240` $\to [133, 240, 133] = 506 > 400$, overlapping windows).
-   - *Phase 1 Fix & Verification*: Guarded 2×2 grid with `ratio.weights.count == 2 && windowCount <= 4` so 5–6 windows fall through to `autoTileLayout(..., ratio: nil)`, and replaced `distribute1D` clamping with iterative water-filling preserving exact `[840, 600]` / `[600, 666, 334]` parity. Verified in `testWindowManagement` under `LUMEN_PHASE1_POST_FIX=1`.
+   - *Phase 1 Fix & Verification*: Guarded 2×2 grid with `ratio.weights.count == 2 && windowCount <= 4` so 5–6 windows fall through to `autoTileLayout(..., ratio: nil)`, and replaced `distribute1D` clamping with iterative water-filling preserving exact `[840, 600]` / `[600, 666, 334]` parity. Verified unconditionally in `testWindowManagement`.
 
-9. **Corrupt `snippets.json` Silent Overwrite (`INV-73`, `app/SnippetLibrary.swift`, fixed in `2708695`)**
+9. **Corrupt `snippets.json` Silent Overwrite (`INV-73`, `app/SnippetLibrary.swift`, fixed in `2708695` / `a3f49c8`)**
    - *Counterexample*: `SnippetLibrary.init(directory:)` ignored load errors with `try? Self.loadEnvelope(...)`, leaving `snippets=[]`; subsequent `save()` or `migrateLegacyClipboardTemplates` overwrote the user's `snippets.json`.
-   - *Phase 1 Fix & Verification*: Added `private(set) var storageLoadFailed = false` on load failure and made `commitEnvelope` refuse writes (`return false`) when `storageLoadFailed == true` (protecting corrupt, unreadable, and symlinked `snippets.json`). Verified in `testTemplatesAndSnippets` under `LUMEN_PHASE1_POST_FIX=1`.
+   - *Phase 1 Fix & Verification*: Added `private(set) var storageLoadFailed = false` on load failure and made `commitEnvelope` refuse writes (`return false`) when `storageLoadFailed == true` (protecting corrupt, unreadable, and symlinked `snippets.json`). Verified unconditionally in `testTemplatesAndSnippets`.
 
-10. **HTML Preview CSP Comment Bypass & Fail-Open Cloud Check (`INV-77`, `INV-78`, `app/DocumentPreviewRenderer.swift`, fixed in `2708695`)**
+10. **HTML Preview CSP Comment Bypass & Fail-Open Cloud Check (`INV-77`, `INV-78`, `app/DocumentPreviewRenderer.swift`, fixed in `2708695` / `a3f49c8`)**
     - *Counterexample*: `<!-- <head> --><html><head>...</head>` caused regex `<head\b[^>]*>` to inject the CSP meta tag inside the HTML comment; `withMaterializationDisabled` failure fell back via `?? false` instead of failing closed.
-    - *Phase 1 Fix & Verification*: Changed both fallbacks (`resolveLocalAsset` line 546 and `resolveImageSource` line 1801) to `?? true` and replaced raw `<head>`/`<html>` regex matching with `firstUncommentedTagRange(named:in:)` skipping `<!-- ... -->` and unclosed `<!--` to EOF. Verified in `testCloudBoundaryAndPreviewRenderer` under `LUMEN_PHASE1_POST_FIX=1`.
+    - *Phase 1 Fix & Verification*: Changed both fallbacks (`resolveLocalAsset` line 546 and `resolveImageSource` line 1801) to `?? true` and replaced raw `<head>`/`<html>` regex matching with `firstUncommentedTagRange(named:in:)` skipping `<!-- ... -->` and unclosed `<!--` to EOF. Verified unconditionally in `testCloudBoundaryAndPreviewRenderer`.
 
 ---
 
@@ -309,14 +309,11 @@ Every commit from the 55-commit historical bug audit (`phase1_audit_results.json
 Runs deterministic SplitMix64 property tests linking the real unmodified `app/*.swift` modules against `target/release/liblumen.a`:
 
 ```sh
-# Default seed and 200 cases per randomized suite (pre-merge safe)
+# Default seed and 200 cases per randomized suite (all post-fix assertions active unconditionally)
 scripts/run-swift-properties.sh
 
 # Custom seed & increased case budget
 LUMEN_PROP_SEED=0x123456789ABCDEF0 LUMEN_PROP_CASES=500 scripts/run-swift-properties.sh
-
-# Enable post-fix assertions after merging swift-critical-fixes (WindowManagement, SnippetLibrary, DocumentPreviewRenderer)
-LUMEN_PHASE1_POST_FIX=1 scripts/run-swift-properties.sh
 ```
 
 ### 4.2 Rust Unit, Property, and Exhaustive Proof Suites

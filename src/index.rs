@@ -7,11 +7,16 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -720,6 +725,52 @@ pub(super) fn reconcile(
         && tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM item)", [], |row| {
             row.get::<_, bool>(0)
         })?;
+    let has_docs_or_jobs = if cold {
+        false
+    } else {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM document) OR EXISTS(SELECT 1 FROM content_job)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    };
+    let existing = if cold {
+        None
+    } else {
+        let mut stmt = tx.prepare("SELECT id,path,kind,availability,mtime FROM item")?;
+        let mut rows = stmt.query([])?;
+        let mut map = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let path: String = row.get(1)?;
+            let kind_raw = row.get_ref(2)?.as_str()?;
+            let avail_raw = row.get_ref(3)?.as_str()?;
+            let mtime: i64 = row.get(4)?;
+            map.insert(
+                path,
+                ExistingEntry {
+                    id,
+                    kind: ItemKind::from_str(kind_raw),
+                    availability: Avail::from_str(avail_raw),
+                    mtime,
+                    seen: false,
+                },
+            );
+        }
+        Some(map)
+    };
+    let legacy_doc_stamps = if coverage.scope.documents && coverage.scope.content_roots.is_none() {
+        let mut stmt =
+            tx.prepare("SELECT i.path, ds.stamp FROM item i JOIN document_state ds ON i.id=ds.id")?;
+        let mut rows = stmt.query([])?;
+        let mut map = HashMap::new();
+        while let Some(row) = rows.next()? {
+            map.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+        }
+        Some(map)
+    } else {
+        None
+    };
     if let Some(progress) = progress {
         let estimate = previous_walk_entries(&tx)?;
         progress.phase(ScanPhase::Scanning, 0, estimate);
@@ -727,10 +778,10 @@ pub(super) fn reconcile(
     tx.commit()?;
     let mut walk = Walk::new(conn, coverage);
     walk.cold = cold;
+    walk.need_retire = coverage.scope.documents || has_docs_or_jobs;
+    walk.existing = existing;
     walk.progress = progress;
-    for root in &coverage.scope.roots {
-        walk.visit(root, true, true)?;
-    }
+    walk_reconcile_parallel(&mut walk, legacy_doc_stamps.as_ref())?;
     walk.flush()?;
     let entries = walk.entries;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -742,13 +793,19 @@ pub(super) fn reconcile(
         // Preserve the previous data on a failed manual scan and avoid
         // returning paths or contents we could not verify.
         tx.execute("INSERT OR IGNORE INTO unverified SELECT id FROM item", [])?;
-    } else {
-        if !cold {
-            tx.execute(
-                "INSERT INTO stale SELECT id FROM item WHERE id NOT IN (SELECT id FROM observed)
-                 AND id NOT IN (SELECT id FROM unverified)",
-                [],
+    } else if !cold {
+        let mut stale_added = 0usize;
+        if let Some(existing) = &walk.existing {
+            let mut add_stale = tx.prepare_cached(
+                "INSERT OR IGNORE INTO stale SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM unverified WHERE id=?1)",
             )?;
+            for entry in existing.values() {
+                if !entry.seen {
+                    stale_added += add_stale.execute([entry.id])?;
+                }
+            }
+        }
+        if stale_added > 0 {
             purge(&tx)?;
         }
     }
@@ -964,6 +1021,62 @@ fn purge(tx: &Transaction<'_>) -> Result<usize> {
 }
 
 const WRITE_BATCH: usize = 5000;
+const WORKER_BATCH: usize = 1024;
+const WALK_CACHE_CAP: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemKind {
+    Directory,
+    File,
+    Other,
+}
+
+impl ItemKind {
+    fn from_str(raw: &str) -> Self {
+        match raw {
+            "directory" => Self::Directory,
+            "file" => Self::File,
+            _ => Self::Other,
+        }
+    }
+
+    fn from_bool(directory: bool) -> Self {
+        if directory {
+            Self::Directory
+        } else {
+            Self::File
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Avail {
+    Local,
+    ProviderMetadataOnly,
+    Placeholder,
+    Unverified,
+    Other,
+}
+
+impl Avail {
+    fn from_str(raw: &str) -> Self {
+        match raw {
+            "local" => Self::Local,
+            "provider_metadata_only" => Self::ProviderMetadataOnly,
+            "placeholder" => Self::Placeholder,
+            "unverified" => Self::Unverified,
+            _ => Self::Other,
+        }
+    }
+}
+
+struct ExistingEntry {
+    id: i64,
+    kind: ItemKind,
+    availability: Avail,
+    mtime: i64,
+    seen: bool,
+}
 
 enum Pending {
     Item {
@@ -990,38 +1103,908 @@ enum LegacyDocument {
 
 struct Walk<'a> {
     conn: &'a Connection,
-    tx: Option<Transaction<'a>>,
     pending: Vec<Pending>,
     scratch: Vec<u64>,
     coverage: &'a Coverage,
     stats: ScanStats,
     cold: bool,
+    need_retire: bool,
     entries: u64,
     progress: Option<&'a ScanProgressReporter>,
     readable_roots: usize,
     changed: bool,
     #[cfg(unix)]
-    seen_directories: std::collections::HashSet<(u64, u64)>,
+    seen_directories: HashSet<(u64, u64)>,
+    seen_observed: HashSet<i64>,
+    existing: Option<HashMap<String, ExistingEntry>>,
     pinyin: HashMap<String, (String, String)>,
+    parent_norm: HashMap<String, String>,
+}
+
+/// Normalize `path_text` using a directory prefix cache whenever `path_text`
+/// equals `<parent_prefix><display>` and `<parent_prefix>` ends with a path
+/// separator (`/` or `\`). Guaranteed identical to `norm(path_text)` because
+/// ASCII `/` and `\` are `CCC=0` NFKC boundaries.
+fn normalize_path(
+    parent_norm: &mut HashMap<String, String>,
+    path_text: &str,
+    display: &str,
+    name_norm: &str,
+) -> String {
+    if let Some(prefix) = path_text.strip_suffix(display)
+        && prefix.ends_with(['/', '\\'])
+    {
+        let parent = if let Some(cached) = parent_norm.get(prefix) {
+            cached.as_str()
+        } else {
+            if parent_norm.len() >= WALK_CACHE_CAP {
+                parent_norm.clear();
+            }
+            parent_norm
+                .entry(prefix.to_owned())
+                .or_insert_with(|| norm(prefix))
+                .as_str()
+        };
+        let mut out = String::with_capacity(parent.len() + name_norm.len());
+        out.push_str(parent);
+        out.push_str(name_norm);
+        return out;
+    }
+    norm(path_text)
+}
+
+fn prewarm_pinyin(
+    pinyin: &mut HashMap<String, (String, String)>,
+    existing: Option<&HashMap<String, ExistingEntry>>,
+    cold: bool,
+    pending: &[Pending],
+) {
+    let mut seen_displays = HashSet::new();
+    let mut uncached = Vec::new();
+    for entry in pending {
+        let Pending::Item { path, .. } = entry else {
+            continue;
+        };
+        let Some(path_text) = path.to_str() else {
+            continue;
+        };
+        let display = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(path_text);
+        if display.is_ascii() || pinyin.contains_key(display) {
+            continue;
+        }
+        if !cold && existing.is_some_and(|map| map.contains_key(path_text)) {
+            continue;
+        }
+        if seen_displays.insert(display) {
+            uncached.push(display);
+        }
+    }
+    if uncached.is_empty() {
+        return;
+    }
+    if pinyin.len() + uncached.len() > WALK_CACHE_CAP * 2 {
+        pinyin.clear();
+    }
+    let batch = platform::pinyin_batch(&uncached);
+    for (display, pair) in uncached.into_iter().zip(batch) {
+        pinyin.insert(display.to_owned(), pair);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_item_with_stmt(
+    tx: &Connection,
+    insert_stmt: &mut rusqlite::CachedStatement<'_>,
+    fts_stmt: Option<&mut rusqlite::CachedStatement<'_>>,
+    pinyin: &mut HashMap<String, (String, String)>,
+    parent_norm: &mut HashMap<String, String>,
+    changed_flag: &mut bool,
+    path: &str,
+    display: &str,
+    kind: &str,
+    availability: &str,
+    mtime: i64,
+) -> Result<Option<i64>> {
+    let (full, initials) = if display.is_ascii() {
+        ("", "")
+    } else {
+        if !pinyin.contains_key(display) {
+            if pinyin.len() >= WALK_CACHE_CAP {
+                pinyin.clear();
+            }
+            pinyin.insert(display.to_owned(), platform::pinyin(display));
+        }
+        let (full, initials) = &pinyin[display];
+        (full.as_str(), initials.as_str())
+    };
+    let name = norm(display);
+    let searchable_path = normalize_path(parent_norm, path, display, &name);
+    let changed = insert_stmt.execute(params![
+        path,
+        display,
+        kind,
+        availability,
+        name,
+        full,
+        initials,
+        searchable_path,
+        mtime
+    ])?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    *changed_flag = true;
+    let id = tx.last_insert_rowid();
+    if let Some(fts_stmt) = fts_stmt {
+        fts_stmt.execute(params![id, name, full, initials, searchable_path])?;
+    }
+    Ok(Some(id))
+}
+
+fn apply_document_in_tx(
+    tx: &Connection,
+    stats: &mut ScanStats,
+    changed: &mut bool,
+    id: i64,
+    document: &LegacyDocument,
+) -> Result<()> {
+    match document {
+        LegacyDocument::Current => stats.documents += 1,
+        LegacyDocument::Unreadable => unreachable!("staged as an access gap"),
+        LegacyDocument::Empty => {
+            *changed |= remove_document(tx, id)?;
+            stats.documents_not_read += 1;
+        }
+        LegacyDocument::Extracted {
+            stamp,
+            restamp,
+            text,
+        } => {
+            let unchanged_legacy = *restamp
+                && tx
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM document WHERE id=? AND body=?)")?
+                    .query_row(params![id, text.body], |r| r.get::<_, bool>(0))?;
+            if unchanged_legacy {
+                store_document_state(tx, id, stamp, &text.pages)?;
+            } else {
+                *changed |= save_document(tx, id, stamp, text)?;
+            }
+            stats.documents += 1;
+        }
+    }
+    Ok(())
+}
+
+enum DocumentReadEnv<'a> {
+    Conn(&'a Connection),
+    Parallel {
+        database: &'a Path,
+        doc_stamps: Option<&'a HashMap<String, String>>,
+        lazy_conn: &'a mut Option<Connection>,
+    },
+}
+
+impl<'a> DocumentReadEnv<'a> {
+    fn prepare_explicit(
+        &mut self,
+        coverage: &Coverage,
+        path: &Path,
+        meta: Option<&fs::Metadata>,
+        kind: DocumentKind,
+    ) -> Result<Option<crate::content::Observation>> {
+        match self {
+            Self::Conn(conn) => crate::content::prepare(conn, coverage, path, meta, kind),
+            Self::Parallel {
+                database,
+                lazy_conn,
+                ..
+            } => {
+                let conn = match lazy_conn {
+                    Some(conn) => conn,
+                    None => {
+                        let opened = super::open_read(database)?;
+                        lazy_conn.insert(opened)
+                    }
+                };
+                crate::content::prepare(conn, coverage, path, meta, kind)
+            }
+        }
+    }
+
+    fn previous_doc_stamp(&self, path_text: &str) -> Result<Option<String>> {
+        match self {
+            Self::Conn(conn) => Ok(conn
+                .prepare_cached(
+                    "SELECT ds.stamp FROM item i JOIN document_state ds ON i.id=ds.id WHERE i.path=?",
+                )?
+                .query_row([path_text], |r| r.get(0))
+                .optional()?),
+            Self::Parallel { doc_stamps, .. } => {
+                Ok(doc_stamps.and_then(|map| map.get(path_text).cloned()))
+            }
+        }
+    }
+
+    fn non_recursive_prior(&self, path_text: &str) -> Result<Option<(String, String)>> {
+        match self {
+            Self::Conn(conn) => Ok(conn
+                .prepare_cached("SELECT kind,availability FROM item WHERE path=?")?
+                .query_row([path_text], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?),
+            Self::Parallel { .. } => unreachable!("parallel reconcile always sets recurse=true"),
+        }
+    }
+}
+
+#[cfg(unix)]
+enum DirDeduper<'a> {
+    Local(&'a mut HashSet<(u64, u64)>),
+    Shared(&'a Mutex<HashSet<(u64, u64)>>),
+}
+
+#[cfg(unix)]
+impl DirDeduper<'_> {
+    fn insert(&mut self, key: (u64, u64)) -> bool {
+        match self {
+            Self::Local(set) => set.insert(key),
+            Self::Shared(mutex) => mutex.lock().unwrap().insert(key),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct DirDeduper<'a>(std::marker::PhantomData<&'a ()>);
+
+type StackTask = (PathBuf, bool, bool, Option<platform::FastInfo>);
+
+struct VisitOutcome {
+    subtree: bool,
+    pushed_gap: bool,
+    flush_document: bool,
+    dirs: Vec<StackTask>,
+    files: Vec<StackTask>,
+}
+
+fn check_ancestors(
+    target: &Path,
+    is_root: bool,
+    stats: &mut ScanStats,
+    pending: &mut Vec<Pending>,
+) -> Option<bool> {
+    let mut parents: Vec<_> = target.ancestors().skip(1).collect();
+    while let Some(parent) = parents.pop() {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) if meta.is_dir() && platform::availability(parent, &meta) != "placeholder" => {
+            }
+            Ok(_) => return Some(false),
+            Err(error) => {
+                if !confirmed_absent(&error) {
+                    stats.entries_unreadable += 1;
+                    pending.push(Pending::Gap(target.to_owned()));
+                    return Some(true);
+                } else if is_root {
+                    stats.entries_unreadable += 1;
+                }
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_entry(
+    coverage: &Coverage,
+    target: &Path,
+    path: PathBuf,
+    is_root: bool,
+    recurse: bool,
+    cached: Option<platform::FastInfo>,
+    doc_env: &mut DocumentReadEnv<'_>,
+    deduper: &mut DirDeduper<'_>,
+    scratch: &mut Vec<u64>,
+    stats: &mut ScanStats,
+    readable_roots: &mut usize,
+    pending: &mut Vec<Pending>,
+) -> Result<VisitOutcome> {
+    let mut out = VisitOutcome {
+        subtree: false,
+        pushed_gap: false,
+        flush_document: false,
+        dirs: Vec::new(),
+        files: Vec::new(),
+    };
+    if !coverage.allows(&path) {
+        stats.skipped += 1;
+        return Ok(out);
+    }
+    let mut symlink_entry: Option<(fs::Metadata, ResolvedSymlink)> = None;
+    let metadata = match cached {
+        Some(platform::FastInfo {
+            directory: false, ..
+        }) => None,
+        _ => match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() || m.is_dir() => Some(m),
+            Ok(m) if m.file_type().is_symlink() && coverage.external.is_none() => {
+                match resolve_one_level_symlink(&path) {
+                    Some(resolved)
+                        if !coverage
+                            .scope
+                            .deny
+                            .iter()
+                            .any(|rule| platform::denied_by(&resolved.target, rule))
+                            && !coverage.scope.is_sensitive_excluded(&resolved.target)
+                            && !coverage.scope.is_traversal_ancestor(&resolved.target) =>
+                    {
+                        symlink_entry = Some((m, resolved));
+                        None
+                    }
+                    _ => {
+                        stats.skipped += 1;
+                        out.subtree |= path == target;
+                        return Ok(out);
+                    }
+                }
+            }
+            Ok(_) => {
+                stats.skipped += 1;
+                out.subtree |= path == target;
+                return Ok(out);
+            }
+            Err(error) => {
+                if !confirmed_absent(&error) {
+                    stats.entries_unreadable += 1;
+                    pending.push(Pending::Gap(path.clone()));
+                    out.pushed_gap = true;
+                } else if is_root {
+                    stats.entries_unreadable += 1;
+                }
+                out.subtree |= path == target;
+                return Ok(out);
+            }
+        },
+    };
+    if let Some(boundary) = &coverage.external {
+        let same_device = |meta: &fs::Metadata| {
+            metadata_dev(meta)
+                .zip(boundary.device())
+                .is_some_and(|(a, b)| a == b)
+        };
+        let on_device = match (&metadata, &symlink_entry) {
+            (Some(meta), _) => same_device(meta),
+            (None, Some((link_meta, resolved))) => {
+                same_device(link_meta) && same_device(&resolved.metadata)
+            }
+            (None, None) => false,
+        };
+        if !on_device {
+            stats.skipped += 1;
+            return Ok(out);
+        }
+    }
+    let is_symlink = symlink_entry.is_some();
+    let (directory, availability) = match (&metadata, &symlink_entry) {
+        (Some(meta), _) => (meta.is_dir(), platform::availability(&path, meta)),
+        (None, Some((link_meta, resolved))) => (
+            resolved.metadata.is_dir(),
+            symlink_availability(platform::availability(&path, link_meta), resolved),
+        ),
+        (None, None) => (
+            false,
+            platform::classify(&path, cached.as_ref().unwrap().dataless),
+        ),
+    };
+    if availability == "placeholder" {
+        stats.placeholders += 1;
+    } else if availability == "provider_metadata_only" {
+        stats.provider_metadata_only += 1;
+    }
+    let Some(path_text) = path.to_str() else {
+        stats.skipped += 1;
+        return Ok(out);
+    };
+    let opaque = directory
+        && (opaque_package(&path)
+            || (!is_root && availability != "placeholder" && crate::is_python_venv_dir(&path)));
+    let mut descend =
+        recurse && directory && !is_symlink && availability != "placeholder" && !opaque;
+    if !recurse
+        && directory
+        && !is_symlink
+        && availability != "placeholder"
+        && !opaque
+        && coverage.visible_entry_path(&path)
+    {
+        let prior = doc_env.non_recursive_prior(path_text)?;
+        // New, replaced, or re-materialized directory, even if
+        // the notification described only the directory itself.
+        descend = prior
+            .as_ref()
+            .is_none_or(|(kind, old)| kind != "directory" || old != availability);
+    }
+    if coverage.visible_entry_path(&path) {
+        let mut legacy = None;
+        let mut content = None;
+        let explicit = coverage.scope.content_roots.is_some();
+        let resident = resident_content_availability(availability, explicit);
+        if !directory
+            && !is_symlink
+            && coverage.permits_content(&path)
+            && let Some(kind) = crate::content::eligible_kind(coverage, &path)
+            && (resident || !explicit)
+        {
+            // Bulk enumeration omits document version metadata. Fetch
+            // it here, before the pending batch can acquire a write lock.
+            let fetched;
+            let meta = match (resident, metadata.as_ref()) {
+                (true, Some(meta)) => Some(meta),
+                (true, None) => match fs::symlink_metadata(&path) {
+                    Ok(meta) => {
+                        fetched = meta;
+                        Some(&fetched)
+                    }
+                    Err(error) if confirmed_absent(&error) => None,
+                    Err(_) => {
+                        stats.entries_unreadable += 1;
+                        pending.push(Pending::Gap(path));
+                        out.pushed_gap = true;
+                        return Ok(out);
+                    }
+                },
+                _ => None,
+            }
+            .filter(|meta| {
+                meta.is_file()
+                    && resident_content_availability(platform::availability(&path, meta), explicit)
+            });
+            if !explicit {
+                let document = read_document_with_env(coverage, doc_env, &path, meta, kind)?;
+                if matches!(document, LegacyDocument::Unreadable) {
+                    stats.documents_not_read += 1;
+                    stats.entries_unreadable += 1;
+                    pending.push(Pending::Gap(path));
+                    out.pushed_gap = true;
+                    return Ok(out);
+                }
+                legacy = Some(Box::new(document));
+            } else if meta.is_some() {
+                match doc_env.prepare_explicit(coverage, &path, meta, kind)? {
+                    Some(observation) => content = Some(observation),
+                    None => {
+                        stats.entries_unreadable += 1;
+                        pending.push(Pending::Gap(path));
+                        out.pushed_gap = true;
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        // Do not accumulate extracted document bodies in a metadata batch.
+        out.flush_document = legacy.is_some();
+        pending.push(Pending::Item {
+            path: path.clone(),
+            directory,
+            availability,
+            mtime: match (&metadata, &symlink_entry) {
+                (Some(meta), _) => mtime_seconds(meta),
+                (None, Some((_, resolved))) => mtime_seconds(&resolved.metadata),
+                (None, None) => cached.as_ref().expect("bulk file metadata").mtime,
+            },
+            legacy,
+            content,
+        });
+    }
+    if path == target {
+        out.subtree |=
+            descend || opaque || is_symlink || !directory || availability == "placeholder";
+        *readable_roots += usize::from(
+            is_root && (opaque || is_symlink || !directory) && availability != "placeholder",
+        );
+    }
+    if !descend {
+        return Ok(out);
+    }
+    #[cfg(unix)]
+    {
+        let meta = metadata.expect("directory metadata was read");
+        if !deduper.insert((meta.dev(), meta.ino())) && !is_root {
+            return Ok(out);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = deduper;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let meta = metadata.expect("directory metadata was read");
+        if platform::is_windows_reparse_point(meta.file_attributes()) {
+            return Ok(out);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    debug_assert!(metadata.is_some());
+    if coverage.external.is_none()
+        && let Some(children) = platform::bulk_children(&path, scratch)
+    {
+        stats.bulk_directories += 1;
+        *readable_roots += usize::from(is_root);
+        for (name, info) in children {
+            let child = path.join(name);
+            if matches!(
+                info,
+                Some(platform::FastInfo {
+                    directory: false,
+                    ..
+                })
+            ) {
+                out.files.push((child, false, true, info));
+            } else {
+                out.dirs.push((child, false, true, info));
+            }
+        }
+    } else {
+        stats.fallback_directories += 1;
+        match platform::children_on_device(
+            &path,
+            coverage
+                .external
+                .as_ref()
+                .and_then(|boundary| boundary.device()),
+        ) {
+            Ok(children) => {
+                *readable_roots += usize::from(is_root);
+                for name in children {
+                    out.dirs.push((path.join(name), false, true, None));
+                }
+            }
+            Err(_) => {
+                stats.entries_unreadable += 1;
+                pending.push(Pending::Gap(path));
+                out.pushed_gap = true;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn walk_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(2)
+        .clamp(2, 4)
+}
+
+struct WorkQueueState {
+    tasks: VecDeque<StackTask>,
+    active: usize,
+    closed: bool,
+}
+
+struct WorkQueue {
+    state: Mutex<WorkQueueState>,
+    cvar: Condvar,
+    needs_work: AtomicBool,
+}
+
+impl WorkQueue {
+    fn new(roots: &[PathBuf]) -> Self {
+        let mut tasks = VecDeque::with_capacity(roots.len());
+        for root in roots {
+            tasks.push_back((root.clone(), true, true, None));
+        }
+        Self {
+            state: Mutex::new(WorkQueueState {
+                tasks,
+                active: 0,
+                closed: false,
+            }),
+            cvar: Condvar::new(),
+            needs_work: AtomicBool::new(false),
+        }
+    }
+
+    fn pop(&self) -> Option<StackTask> {
+        let mut q = self.state.lock().unwrap();
+        loop {
+            if let Some(task) = q.tasks.pop_front() {
+                q.active += 1;
+                self.needs_work.store(q.tasks.len() < 8, Ordering::Relaxed);
+                return Some(task);
+            }
+            if q.active == 0 || q.closed {
+                q.closed = true;
+                self.cvar.notify_all();
+                return None;
+            }
+            self.needs_work.store(true, Ordering::Relaxed);
+            q = self.cvar.wait(q).unwrap();
+        }
+    }
+
+    fn push_dirs(&self, dirs: impl IntoIterator<Item = StackTask>, workers: usize) {
+        let mut q = self.state.lock().unwrap();
+        if q.closed {
+            return;
+        }
+        q.tasks.extend(dirs);
+        self.needs_work
+            .store(q.tasks.len() < workers * 2, Ordering::Relaxed);
+        self.cvar.notify_all();
+    }
+
+    fn finish_task(&self) {
+        let mut q = self.state.lock().unwrap();
+        q.active = q.active.saturating_sub(1);
+        if q.tasks.is_empty() && q.active == 0 {
+            q.closed = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    fn abort(&self) {
+        let mut q = self.state.lock().unwrap();
+        q.closed = true;
+        q.tasks.clear();
+        self.cvar.notify_all();
+    }
+}
+
+enum WorkerMsg {
+    Batch(Vec<Pending>),
+    Done {
+        stats: ScanStats,
+        readable_roots: usize,
+    },
+    Failed(anyhow::Error),
+}
+
+fn walk_reconcile_parallel(
+    walk: &mut Walk<'_>,
+    doc_stamps: Option<&HashMap<String, String>>,
+) -> Result<()> {
+    let workers = walk_workers();
+    let queue = WorkQueue::new(&walk.coverage.scope.roots);
+    #[cfg(unix)]
+    let seen_directories = Mutex::new(std::mem::take(&mut walk.seen_directories));
+    let shared_entries = AtomicU64::new(walk.entries);
+    let (msg_tx, msg_rx) = mpsc::sync_channel::<WorkerMsg>(workers * 4);
+    let mut writer_error: Option<anyhow::Error> = None;
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let queue = &queue;
+            #[cfg(unix)]
+            let seen_directories = &seen_directories;
+            let shared_entries = &shared_entries;
+            let coverage = walk.coverage;
+            let progress = walk.progress;
+            let msg_tx = msg_tx.clone();
+            scope.spawn(move || {
+                #[cfg(target_os = "macos")]
+                let _io = match platform::NoMaterialization::enter() {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        queue.abort();
+                        let _ = msg_tx.send(WorkerMsg::Failed(err));
+                        return;
+                    }
+                };
+                struct ActiveGuard<'q> {
+                    queue: &'q WorkQueue,
+                    active: bool,
+                }
+                impl Drop for ActiveGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.active {
+                            self.queue.finish_task();
+                            self.active = false;
+                        }
+                        if std::thread::panicking() {
+                            self.queue.abort();
+                        }
+                    }
+                }
+                let mut stats = ScanStats::default();
+                let mut readable_roots = 0usize;
+                let mut scratch = Vec::new();
+                let mut local_batch = Vec::with_capacity(WORKER_BATCH);
+                let mut lazy_conn = None;
+                let mut doc_env = DocumentReadEnv::Parallel {
+                    database: &coverage.database,
+                    doc_stamps,
+                    lazy_conn: &mut lazy_conn,
+                };
+                #[cfg(unix)]
+                let mut deduper = DirDeduper::Shared(seen_directories);
+                #[cfg(not(unix))]
+                let mut deduper = DirDeduper(std::marker::PhantomData);
+                let mut local_files: Vec<StackTask> = Vec::new();
+                let mut local_dirs: Vec<StackTask> = Vec::new();
+
+                while let Some(root_or_dir) = queue.pop() {
+                    let _guard = ActiveGuard {
+                        queue,
+                        active: true,
+                    };
+                    let (start_path, start_is_root, start_recurse, start_cached) = root_or_dir;
+                    if start_is_root {
+                        if !coverage.allows(&start_path) {
+                            continue;
+                        }
+                        if let Some(has_gap) =
+                            check_ancestors(&start_path, true, &mut stats, &mut local_batch)
+                        {
+                            if has_gap
+                                && msg_tx
+                                    .send(WorkerMsg::Batch(std::mem::replace(
+                                        &mut local_batch,
+                                        Vec::with_capacity(WORKER_BATCH),
+                                    )))
+                                    .is_err()
+                            {
+                                queue.abort();
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                    let root_target = start_path.clone();
+                    local_dirs.push((start_path, start_is_root, start_recurse, start_cached));
+
+                    while let Some((path, is_root, recurse, cached)) =
+                        local_files.pop().or_else(|| local_dirs.pop())
+                    {
+                        let count = shared_entries.fetch_add(1, Ordering::Relaxed);
+                        if let Some(progress) = progress
+                            && (count <= 16 || count.is_multiple_of(64))
+                        {
+                            progress.entries(count);
+                        }
+                        let target = if is_root { &root_target } else { Path::new("") };
+                        let outcome = match visit_entry(
+                            coverage,
+                            target,
+                            path,
+                            is_root,
+                            recurse,
+                            cached,
+                            &mut doc_env,
+                            &mut deduper,
+                            &mut scratch,
+                            &mut stats,
+                            &mut readable_roots,
+                            &mut local_batch,
+                        ) {
+                            Ok(outcome) => outcome,
+                            Err(err) => {
+                                queue.abort();
+                                let _ = msg_tx.send(WorkerMsg::Failed(err));
+                                return;
+                            }
+                        };
+                        if outcome.flush_document || local_batch.len() >= WORKER_BATCH {
+                            let send_batch = std::mem::replace(
+                                &mut local_batch,
+                                Vec::with_capacity(WORKER_BATCH),
+                            );
+                            if msg_tx.send(WorkerMsg::Batch(send_batch)).is_err() {
+                                queue.abort();
+                                return;
+                            }
+                        }
+                        local_files.extend(outcome.files);
+                        if !outcome.dirs.is_empty() {
+                            local_dirs.extend(outcome.dirs);
+                        }
+                        if local_dirs.len() > 1
+                            && (queue.needs_work.load(Ordering::Relaxed)
+                                || local_dirs.len() >= workers * 4)
+                        {
+                            let keep = if local_files.is_empty() {
+                                (local_dirs.len() / workers).max(1)
+                            } else {
+                                0
+                            };
+                            if keep < local_dirs.len() {
+                                queue.push_dirs(local_dirs.drain(keep..), workers);
+                            }
+                        }
+                    }
+                }
+                if !local_batch.is_empty() && msg_tx.send(WorkerMsg::Batch(local_batch)).is_err() {
+                    queue.abort();
+                    return;
+                }
+                let _ = msg_tx.send(WorkerMsg::Done {
+                    stats,
+                    readable_roots,
+                });
+            });
+        }
+        drop(msg_tx);
+
+        for msg in msg_rx {
+            match msg {
+                WorkerMsg::Batch(items) => {
+                    for item in items {
+                        let flush_doc = matches!(
+                            item,
+                            Pending::Item {
+                                legacy: Some(_),
+                                ..
+                            }
+                        );
+                        walk.pending.push(item);
+                        if (flush_doc || walk.pending.len() >= WRITE_BATCH)
+                            && let Err(err) = walk.flush()
+                        {
+                            queue.abort();
+                            writer_error = Some(err);
+                            break;
+                        }
+                    }
+                    if writer_error.is_some() {
+                        break;
+                    }
+                }
+                WorkerMsg::Done {
+                    stats,
+                    readable_roots,
+                } => {
+                    walk.stats.skipped += stats.skipped;
+                    walk.stats.entries_unreadable += stats.entries_unreadable;
+                    walk.stats.bulk_directories += stats.bulk_directories;
+                    walk.stats.fallback_directories += stats.fallback_directories;
+                    walk.stats.provider_metadata_only += stats.provider_metadata_only;
+                    walk.stats.placeholders += stats.placeholders;
+                    walk.stats.documents_not_read += stats.documents_not_read;
+                    walk.readable_roots += readable_roots;
+                }
+                WorkerMsg::Failed(err) => {
+                    queue.abort();
+                    if writer_error.is_none() {
+                        writer_error = Some(err);
+                    }
+                    break;
+                }
+            }
+        }
+    });
+
+    walk.entries = shared_entries.load(Ordering::Relaxed);
+    #[cfg(unix)]
+    {
+        walk.seen_directories = seen_directories.into_inner().unwrap();
+    }
+    if let Some(err) = writer_error {
+        return Err(err);
+    }
+    Ok(())
 }
 
 impl<'a> Walk<'a> {
     fn new(conn: &'a Connection, coverage: &'a Coverage) -> Self {
         Self {
             conn,
-            tx: None,
             pending: Vec::with_capacity(WRITE_BATCH),
             scratch: Vec::new(),
             coverage,
             stats: ScanStats::default(),
             cold: false,
+            need_retire: true,
             entries: 0,
             progress: None,
             readable_roots: 0,
             changed: false,
             #[cfg(unix)]
-            seen_directories: std::collections::HashSet::new(),
+            seen_directories: HashSet::new(),
+            seen_observed: HashSet::new(),
+            existing: None,
             pinyin: HashMap::new(),
+            parent_norm: HashMap::new(),
         }
     }
 
@@ -1032,21 +2015,11 @@ impl<'a> Walk<'a> {
         }
         // Targets may arrive directly, without the normal top-down walk of each
         // parent. Refuse symlink and dataless ancestors before probing a child.
-        let mut parents: Vec<_> = target.ancestors().skip(1).collect();
-        while let Some(parent) = parents.pop() {
-            match fs::symlink_metadata(parent) {
-                Ok(meta)
-                    if meta.is_dir() && platform::availability(parent, &meta) != "placeholder" => {}
-                Ok(_) => return Ok(true),
-                Err(error) => {
-                    if !confirmed_absent(&error) {
-                        self.gap(target)?;
-                    } else if root {
-                        self.stats.entries_unreadable += 1;
-                    }
-                    return Ok(true);
-                }
+        if let Some(has_gap) = check_ancestors(target, root, &mut self.stats, &mut self.pending) {
+            if has_gap && self.pending.len() >= WRITE_BATCH {
+                self.flush()?;
             }
+            return Ok(true);
         }
         let mut stack = vec![(target.to_path_buf(), root, recursive, None)];
         let mut subtree = recursive;
@@ -1057,537 +2030,396 @@ impl<'a> Walk<'a> {
                 progress.entries(self.entries);
             }
             self.entries += 1;
-            if !self.coverage.allows(&path) {
-                self.stats.skipped += 1;
-                continue;
-            }
-            let mut symlink_entry: Option<(fs::Metadata, ResolvedSymlink)> = None;
-            let metadata =
-                match cached {
-                    Some(platform::FastInfo {
-                        directory: false, ..
-                    }) => None,
-                    _ => match fs::symlink_metadata(&path) {
-                        Ok(m) if m.is_file() || m.is_dir() => Some(m),
-                        Ok(m) if m.file_type().is_symlink() && self.coverage.external.is_none() => {
-                            match resolve_one_level_symlink(&path) {
-                                Some(resolved)
-                                    if !self.coverage.scope.deny.iter().any(|rule| {
-                                        platform::denied_by(&resolved.target, rule)
-                                    }) && !self
-                                        .coverage
-                                        .scope
-                                        .is_sensitive_excluded(&resolved.target)
-                                        && !self
-                                            .coverage
-                                            .scope
-                                            .is_traversal_ancestor(&resolved.target) =>
-                                {
-                                    symlink_entry = Some((m, resolved));
-                                    None
-                                }
-                                _ => {
-                                    self.stats.skipped += 1;
-                                    subtree |= path == target;
-                                    continue;
-                                }
-                            }
-                        }
-                        Ok(_) => {
-                            self.stats.skipped += 1;
-                            subtree |= path == target;
-                            continue;
-                        }
-                        Err(error) => {
-                            if !confirmed_absent(&error) {
-                                self.gap(&path)?;
-                            } else if is_root {
-                                self.stats.entries_unreadable += 1;
-                            }
-                            subtree |= path == target;
-                            continue;
-                        }
-                    },
-                };
-            if let Some(boundary) = &self.coverage.external {
-                let same_device = |meta: &fs::Metadata| {
-                    metadata_dev(meta)
-                        .zip(boundary.device())
-                        .is_some_and(|(a, b)| a == b)
-                };
-                let on_device = match (&metadata, &symlink_entry) {
-                    (Some(meta), _) => same_device(meta),
-                    (None, Some((link_meta, resolved))) => {
-                        same_device(link_meta) && same_device(&resolved.metadata)
-                    }
-                    (None, None) => false,
-                };
-                if !on_device {
-                    self.stats.skipped += 1;
-                    continue;
-                }
-            }
-            let is_symlink = symlink_entry.is_some();
-            let (directory, availability) = match (&metadata, &symlink_entry) {
-                (Some(meta), _) => (meta.is_dir(), platform::availability(&path, meta)),
-                (None, Some((link_meta, resolved))) => (
-                    resolved.metadata.is_dir(),
-                    symlink_availability(platform::availability(&path, link_meta), resolved),
-                ),
-                (None, None) => (
-                    false,
-                    platform::classify(&path, cached.as_ref().unwrap().dataless),
-                ),
-            };
-            if availability == "placeholder" {
-                self.stats.placeholders += 1;
-            } else if availability == "provider_metadata_only" {
-                self.stats.provider_metadata_only += 1;
-            }
-            let Some(path_text) = path.to_str() else {
-                self.stats.skipped += 1;
-                continue;
-            };
-            let opaque = directory
-                && (opaque_package(&path)
-                    || (!is_root
-                        && availability != "placeholder"
-                        && crate::is_python_venv_dir(&path)));
-            let mut descend =
-                recurse && directory && !is_symlink && availability != "placeholder" && !opaque;
-            if !recurse
-                && directory
-                && !is_symlink
-                && availability != "placeholder"
-                && !opaque
-                && self.coverage.visible_entry_path(&path)
-            {
-                let prior: Option<(String, String)> = self
-                    .conn
-                    .prepare_cached("SELECT kind,availability FROM item WHERE path=?")?
-                    .query_row([path_text], |row| Ok((row.get(0)?, row.get(1)?)))
-                    .optional()?;
-                // New, replaced, or re-materialized directory, even if
-                // the notification described only the directory itself.
-                descend = prior
-                    .as_ref()
-                    .is_none_or(|(kind, old)| kind != "directory" || old != availability);
-            }
-            if self.coverage.visible_entry_path(&path) {
-                let mut legacy = None;
-                let mut content = None;
-                let explicit = self.coverage.scope.content_roots.is_some();
-                let resident = resident_content_availability(availability, explicit);
-                if !directory
-                    && !is_symlink
-                    && self.coverage.permits_content(&path)
-                    && let Some(kind) = crate::content::eligible_kind(self.coverage, &path)
-                    && (resident || !explicit)
-                {
-                    // Bulk enumeration omits document version metadata. Fetch
-                    // it here, before the pending batch can acquire a write lock.
-                    let fetched;
-                    let meta = match (resident, metadata.as_ref()) {
-                        (true, Some(meta)) => Some(meta),
-                        (true, None) => match fs::symlink_metadata(&path) {
-                            Ok(meta) => {
-                                fetched = meta;
-                                Some(&fetched)
-                            }
-                            Err(error) if confirmed_absent(&error) => None,
-                            Err(_) => {
-                                self.gap(&path)?;
-                                continue;
-                            }
-                        },
-                        _ => None,
-                    }
-                    .filter(|meta| {
-                        meta.is_file()
-                            && resident_content_availability(
-                                platform::availability(&path, meta),
-                                explicit,
-                            )
-                    });
-                    if !explicit {
-                        let document = self.read_document(&path, meta, kind)?;
-                        if matches!(document, LegacyDocument::Unreadable) {
-                            self.stats.documents_not_read += 1;
-                            self.gap(&path)?;
-                            continue;
-                        }
-                        legacy = Some(Box::new(document));
-                    } else if meta.is_some() {
-                        match crate::content::prepare(self.conn, self.coverage, &path, meta, kind)?
-                        {
-                            Some(observation) => content = Some(observation),
-                            None => {
-                                self.gap(&path)?;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                // Do not accumulate extracted document bodies in a metadata batch.
-                let flush_document = legacy.is_some();
-                self.pending.push(Pending::Item {
-                    path: path.clone(),
-                    directory,
-                    availability,
-                    mtime: match (&metadata, &symlink_entry) {
-                        (Some(meta), _) => mtime_seconds(meta),
-                        (None, Some((_, resolved))) => mtime_seconds(&resolved.metadata),
-                        (None, None) => cached.as_ref().expect("bulk file metadata").mtime,
-                    },
-                    legacy,
-                    content,
-                });
-                if flush_document || self.pending.len() >= WRITE_BATCH {
-                    self.flush()?;
-                }
-            }
-            if path == target {
-                subtree |=
-                    descend || opaque || is_symlink || !directory || availability == "placeholder";
-                self.readable_roots += usize::from(
-                    is_root
-                        && (opaque || is_symlink || !directory)
-                        && availability != "placeholder",
-                );
-            }
-            if !descend {
-                continue;
-            }
+            let mut doc_env = DocumentReadEnv::Conn(self.conn);
             #[cfg(unix)]
-            {
-                let meta = metadata.expect("directory metadata was read");
-                if !self.seen_directories.insert((meta.dev(), meta.ino())) && !is_root {
-                    continue;
-                }
+            let mut deduper = DirDeduper::Local(&mut self.seen_directories);
+            #[cfg(not(unix))]
+            let mut deduper = DirDeduper(std::marker::PhantomData);
+            let outcome = visit_entry(
+                self.coverage,
+                target,
+                path,
+                is_root,
+                recurse,
+                cached,
+                &mut doc_env,
+                &mut deduper,
+                &mut self.scratch,
+                &mut self.stats,
+                &mut self.readable_roots,
+                &mut self.pending,
+            )?;
+            subtree |= outcome.subtree;
+            if outcome.flush_document || self.pending.len() >= WRITE_BATCH {
+                self.flush()?;
             }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                let meta = metadata.expect("directory metadata was read");
-                if platform::is_windows_reparse_point(meta.file_attributes()) {
-                    continue;
-                }
-            }
-            #[cfg(not(any(unix, windows)))]
-            debug_assert!(metadata.is_some());
-            if self.coverage.external.is_none()
-                && let Some(children) = platform::bulk_children(&path, &mut self.scratch)
-            {
-                self.stats.bulk_directories += 1;
-                self.readable_roots += usize::from(is_root);
-                stack.extend(
-                    children
-                        .into_iter()
-                        .map(|(name, info)| (path.join(name), false, true, info)),
-                );
-            } else {
-                self.stats.fallback_directories += 1;
-                match platform::children_on_device(
-                    &path,
-                    self.coverage
-                        .external
-                        .as_ref()
-                        .and_then(|boundary| boundary.device()),
-                ) {
-                    Ok(children) => {
-                        self.readable_roots += usize::from(is_root);
-                        stack.extend(
-                            children
-                                .into_iter()
-                                .map(|name| (path.join(name), false, true, None)),
-                        );
-                    }
-                    Err(_) => self.gap(&path)?,
-                }
-            }
+            stack.extend(outcome.dirs);
+            stack.extend(outcome.files);
         }
         Ok(subtree)
-    }
-
-    fn tx(&self) -> &Transaction<'a> {
-        self.tx.as_ref().expect("writer batch is active")
     }
 
     fn flush(&mut self) -> Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        self.tx = Some(Transaction::new_unchecked(
-            self.conn,
-            TransactionBehavior::Immediate,
-        )?);
-        let first_id: i64 = if self.cold {
-            self.tx()
-                .query_row("SELECT coalesce(max(id),0) FROM item", [], |row| row.get(0))?
-        } else {
-            0
-        };
         let pending = std::mem::take(&mut self.pending);
-        for entry in &pending {
-            match entry {
-                Pending::Gap(path) => {
-                    if let Some(path) = path.to_str() {
-                        let mut mark = self.tx().prepare_cached(
-                            "INSERT OR IGNORE INTO unverified SELECT id FROM item WHERE path=?1 OR (path>=?2 AND path<?3)",
-                        )?;
-                        for (lo, hi) in crate::child_prefix_bounds(path) {
-                            mark.execute(params![path, lo, hi])?;
+        prewarm_pinyin(
+            &mut self.pinyin,
+            self.existing.as_ref(),
+            self.cold,
+            &pending,
+        );
+        let tx = Transaction::new_unchecked(self.conn, TransactionBehavior::Immediate)?;
+        if self.cold {
+            let first_id: i64 =
+                tx.query_row("SELECT coalesce(max(id),0) FROM item", [], |row| row.get(0))?;
+            {
+                let mut insert_stmt = tx.prepare_cached(
+                    "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                     VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING",
+                )?;
+                let mut mark_unverified: Option<rusqlite::CachedStatement<'_>> = None;
+                for entry in &pending {
+                    match entry {
+                        Pending::Gap(path) => {
+                            if let Some(path) = path.to_str() {
+                                let mark = match mark_unverified.as_mut() {
+                                    Some(stmt) => stmt,
+                                    None => mark_unverified.insert(tx.prepare_cached(
+                                        "INSERT OR IGNORE INTO unverified SELECT id FROM item WHERE path=?1 OR (path>=?2 AND path<?3)",
+                                    )?),
+                                };
+                                for (lo, hi) in crate::child_prefix_bounds(path) {
+                                    mark.execute(params![path, lo, hi])?;
+                                }
+                            }
+                        }
+                        Pending::Item {
+                            path,
+                            directory,
+                            availability,
+                            mtime,
+                            ..
+                        } => {
+                            let path_text = path.to_str().expect("checked UTF-8 path");
+                            let display = path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or(path_text);
+                            let kind = if *directory { "directory" } else { "file" };
+                            if insert_item_with_stmt(
+                                &tx,
+                                &mut insert_stmt,
+                                None,
+                                &mut self.pinyin,
+                                &mut self.parent_norm,
+                                &mut self.changed,
+                                path_text,
+                                display,
+                                kind,
+                                availability,
+                                *mtime,
+                            )?
+                            .is_some()
+                            {
+                                self.stats.items += 1;
+                            }
                         }
                     }
                 }
-                Pending::Item {
-                    path,
-                    directory,
-                    availability,
-                    mtime,
-                    legacy,
-                    content,
-                } => {
-                    let path_text = path.to_str().expect("checked UTF-8 path");
-                    let display = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(path_text);
-                    let kind = if *directory { "directory" } else { "file" };
-                    if self.cold {
-                        if self
-                            .insert_item(path_text, display, kind, availability, *mtime)?
-                            .is_some()
-                        {
-                            self.stats.items += 1;
+            }
+            tx.execute(
+                "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+                 SELECT id,name,full,initials,searchable_path FROM item WHERE id>? ORDER BY id",
+                [first_id],
+            )?;
+        } else {
+            {
+                let mut update_stmt =
+                    tx.prepare_cached("UPDATE item SET kind=?,availability=?,mtime=? WHERE id=?")?;
+                let mut insert_stmt = tx.prepare_cached(
+                    "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                     VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING",
+                )?;
+                let mut fts_stmt = tx.prepare_cached(
+                    "INSERT INTO name_fts(rowid,name,full,initials,searchable_path) VALUES(?,?,?,?,?)",
+                )?;
+                let mut select_stmt = self
+                    .existing
+                    .is_none()
+                    .then(|| {
+                        tx.prepare_cached(
+                            "SELECT id,kind,availability,mtime FROM item WHERE path=?",
+                        )
+                    })
+                    .transpose()?;
+                let mut observed_stmt = self
+                    .existing
+                    .is_none()
+                    .then(|| tx.prepare_cached("INSERT OR IGNORE INTO observed VALUES(?)"))
+                    .transpose()?;
+                let mut mark_unverified: Option<rusqlite::CachedStatement<'_>> = None;
+
+                for entry in &pending {
+                    match entry {
+                        Pending::Gap(path) => {
+                            if let Some(path) = path.to_str() {
+                                let mark = match mark_unverified.as_mut() {
+                                    Some(stmt) => stmt,
+                                    None => mark_unverified.insert(tx.prepare_cached(
+                                        "INSERT OR IGNORE INTO unverified SELECT id FROM item WHERE path=?1 OR (path>=?2 AND path<?3)",
+                                    )?),
+                                };
+                                for (lo, hi) in crate::child_prefix_bounds(path) {
+                                    mark.execute(params![path, lo, hi])?;
+                                }
+                            }
                         }
-                    } else {
-                        let (id, _, first) =
-                            self.observe(path_text, display, kind, availability, *mtime)?;
-                        if first {
-                            if let Some(document) = legacy {
-                                self.apply_document(id, document)?;
-                            } else if let Some(observation) = content {
-                                self.changed |=
-                                    crate::content::observe(self.tx(), id, observation)?;
-                            } else if DocumentKind::for_path(path).is_some_and(|kind| {
-                                kind != DocumentKind::Image || self.coverage.scope.image_ocr
-                            }) {
-                                self.changed |= crate::content::retire(self.tx(), id)?;
+                        Pending::Item {
+                            path,
+                            directory,
+                            availability,
+                            mtime,
+                            legacy,
+                            content,
+                        } => {
+                            let path_text = path.to_str().expect("checked UTF-8 path");
+                            let display = path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or(path_text);
+                            let kind = if *directory { "directory" } else { "file" };
+                            let (id, first) = if let Some(existing) = &mut self.existing {
+                                if let Some(row) = existing.get_mut(path_text) {
+                                    let kind_enum = ItemKind::from_bool(*directory);
+                                    let avail_enum = Avail::from_str(availability);
+                                    if row.kind == ItemKind::Other
+                                        || row.availability == Avail::Other
+                                    {
+                                        let (old_kind, old_avail, old_mtime): (String, String, i64) = tx
+                                            .prepare_cached(
+                                                "SELECT kind,availability,mtime FROM item WHERE id=?",
+                                            )?
+                                            .query_row([row.id], |r| {
+                                                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                                            })?;
+                                        if old_kind != kind
+                                            || old_avail != *availability
+                                            || old_mtime != *mtime
+                                        {
+                                            self.changed = true;
+                                            update_stmt.execute(params![
+                                                kind,
+                                                availability,
+                                                *mtime,
+                                                row.id
+                                            ])?;
+                                        }
+                                        row.kind = kind_enum;
+                                        row.availability = avail_enum;
+                                        row.mtime = *mtime;
+                                    } else if row.kind != kind_enum
+                                        || row.availability != avail_enum
+                                        || row.mtime != *mtime
+                                    {
+                                        self.changed = true;
+                                        update_stmt.execute(params![
+                                            kind,
+                                            availability,
+                                            *mtime,
+                                            row.id
+                                        ])?;
+                                        row.kind = kind_enum;
+                                        row.availability = avail_enum;
+                                        row.mtime = *mtime;
+                                    }
+                                    let first = !row.seen;
+                                    row.seen = true;
+                                    self.stats.items += u64::from(first);
+                                    (row.id, first)
+                                } else {
+                                    let id = insert_item_with_stmt(
+                                        &tx,
+                                        &mut insert_stmt,
+                                        Some(&mut fts_stmt),
+                                        &mut self.pinyin,
+                                        &mut self.parent_norm,
+                                        &mut self.changed,
+                                        path_text,
+                                        display,
+                                        kind,
+                                        availability,
+                                        *mtime,
+                                    )?
+                                    .context(
+                                        "new index row unexpectedly conflicts with an existing path",
+                                    )?;
+                                    existing.insert(
+                                        path_text.to_owned(),
+                                        ExistingEntry {
+                                            id,
+                                            kind: ItemKind::from_bool(*directory),
+                                            availability: Avail::from_str(availability),
+                                            mtime: *mtime,
+                                            seen: true,
+                                        },
+                                    );
+                                    self.stats.items += 1;
+                                    (id, true)
+                                }
+                            } else {
+                                let previous: Option<(i64, String, String, i64)> = select_stmt
+                                    .as_mut()
+                                    .expect("select stmt prepared")
+                                    .query_row([path_text], |r| {
+                                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                                    })
+                                    .optional()?;
+                                let id = if let Some((id, old_kind, old_avail, old_mtime)) =
+                                    previous
+                                {
+                                    if old_kind != kind
+                                        || old_avail != *availability
+                                        || old_mtime != *mtime
+                                    {
+                                        self.changed = true;
+                                        update_stmt.execute(params![
+                                            kind,
+                                            availability,
+                                            *mtime,
+                                            id
+                                        ])?;
+                                    }
+                                    id
+                                } else {
+                                    insert_item_with_stmt(
+                                        &tx,
+                                        &mut insert_stmt,
+                                        Some(&mut fts_stmt),
+                                        &mut self.pinyin,
+                                        &mut self.parent_norm,
+                                        &mut self.changed,
+                                        path_text,
+                                        display,
+                                        kind,
+                                        availability,
+                                        *mtime,
+                                    )?
+                                    .context(
+                                        "new index row unexpectedly conflicts with an existing path",
+                                    )?
+                                };
+                                let first = if self.seen_observed.insert(id) {
+                                    observed_stmt
+                                        .as_mut()
+                                        .expect("observed stmt prepared")
+                                        .execute([id])?
+                                        != 0
+                                } else {
+                                    false
+                                };
+                                self.stats.items += u64::from(first);
+                                (id, first)
+                            };
+                            if first {
+                                if let Some(document) = legacy {
+                                    apply_document_in_tx(
+                                        &tx,
+                                        &mut self.stats,
+                                        &mut self.changed,
+                                        id,
+                                        document,
+                                    )?;
+                                } else if let Some(observation) = content {
+                                    self.changed |= crate::content::observe(&tx, id, observation)?;
+                                } else if self.need_retire
+                                    && DocumentKind::for_path(path).is_some_and(|kind| {
+                                        kind != DocumentKind::Image || self.coverage.scope.image_ocr
+                                    })
+                                {
+                                    self.changed |= crate::content::retire(&tx, id)?;
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        if self.cold {
-            self.tx().execute(
-                "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
-                 SELECT id,name,full,initials,searchable_path FROM item WHERE id>? ORDER BY id",
-                [first_id],
-            )?;
-        }
         // Lookups may run between flushes. Publish access gaps atomically
         // with observations instead of waiting for finalization to hide them.
-        self.changed |= hide_unverified(self.tx())? != 0;
-        self.tx.take().expect("writer batch is active").commit()?;
+        self.changed |= hide_unverified(&tx)? != 0;
+        tx.commit()?;
         self.pending = pending;
         self.pending.clear();
         Ok(())
     }
+}
 
-    fn gap(&mut self, path: &Path) -> Result<()> {
-        self.stats.entries_unreadable += 1;
-        self.pending.push(Pending::Gap(path.to_owned()));
-        if self.pending.len() >= WRITE_BATCH {
-            self.flush()?;
+fn read_document_with_env(
+    coverage: &Coverage,
+    doc_env: &DocumentReadEnv<'_>,
+    path: &Path,
+    metadata: Option<&fs::Metadata>,
+    kind: DocumentKind,
+) -> Result<LegacyDocument> {
+    let version = |meta: &fs::Metadata| document_version(coverage, kind, meta);
+    if let Some(meta) = metadata {
+        let current = version(meta);
+        let previous = doc_env.previous_doc_stamp(path.to_str().expect("checked UTF-8 path"))?;
+        if previous
+            .as_deref()
+            .is_some_and(|prior| document_version_matches(prior, &current))
+        {
+            return Ok(if can_open_document(path, meta) {
+                LegacyDocument::Current
+            } else {
+                LegacyDocument::Unreadable
+            });
         }
-        Ok(())
-    }
-
-    fn observe(
-        &mut self,
-        path: &str,
-        display: &str,
-        kind: &str,
-        availability: &str,
-        mtime: i64,
-    ) -> Result<(i64, Option<String>, bool)> {
-        let previous: Option<(i64, String, String, i64)> = self
-            .tx()
-            .prepare_cached("SELECT id,kind,availability,mtime FROM item WHERE path=?")?
-            .query_row([path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .optional()?;
-        let (id, prior) = if let Some((id, old_kind, old_availability, old_mtime)) = previous {
-            if old_kind != kind || old_availability != availability || old_mtime != mtime {
-                self.changed = true;
-                self.tx()
-                    .prepare_cached("UPDATE item SET kind=?,availability=?,mtime=? WHERE id=?")?
-                    .execute(params![kind, availability, mtime, id])?;
+        let extracted = extract_document(coverage, path, kind, meta);
+        if kind == DocumentKind::Pdf
+            && let Some(pdf) = &coverage.pdf
+        {
+            pdf.executable()?;
+        }
+        let body = match extracted {
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                return Ok(LegacyDocument::Unreadable);
             }
-            (id, (old_kind == kind).then_some(old_availability))
-        } else {
-            let id = self
-                .insert_item(path, display, kind, availability, mtime)?
-                .context("new index row unexpectedly conflicts with an existing path")?;
-            (id, None)
+            other => other,
         };
-        let first = self
-            .tx()
-            .prepare_cached("INSERT OR IGNORE INTO observed VALUES(?)")?
-            .execute([id])?
-            != 0;
-        self.stats.items += u64::from(first);
-        Ok((id, prior, first))
-    }
-
-    fn insert_item(
-        &mut self,
-        path: &str,
-        display: &str,
-        kind: &str,
-        availability: &str,
-        mtime: i64,
-    ) -> Result<Option<i64>> {
-        let tx = self.tx.as_ref().expect("writer batch is active");
-        let (full, initials) = if display.is_ascii() {
-            ("", "")
-        } else {
-            if self.pinyin.len() >= 4096 {
-                self.pinyin.clear();
-            }
-            let (full, initials) = self
-                .pinyin
-                .entry(display.to_owned())
-                .or_insert_with(|| platform::pinyin(display));
-            (full.as_str(), initials.as_str())
-        };
-        let name = norm(display);
-        let searchable_path = norm(path);
-        let changed = tx.prepare_cached(
-            "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path,mtime)
-             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING",
-        )?.execute(params![path, display, kind, availability, name, full, initials, searchable_path, mtime])?;
-        if changed == 0 {
-            return Ok(None);
+        if let Ok(body) = body
+            && !body.body.is_empty()
+            && fs::symlink_metadata(path).is_ok_and(|m| {
+                m.is_file()
+                    && resident_content_availability(platform::availability(path, &m), false)
+                    && version(&m) == current
+            })
+        {
+            // The old stamp identified a binary path, not an extraction
+            // format. Verify its text once with the current app. Existing
+            // vectors are valid only if the exact same text was produced.
+            let legacy = previous.is_none()
+                || (kind == DocumentKind::Pdf
+                    && previous.as_deref().is_some_and(|prior| {
+                        coverage
+                            .pdf
+                            .as_ref()
+                            .is_some_and(|pdf| pdf.can_restamp_legacy(prior, &stamp(meta)))
+                    }));
+            return Ok(LegacyDocument::Extracted {
+                stamp: current,
+                restamp: legacy,
+                text: body,
+            });
         }
-        self.changed = true;
-        let id = tx.last_insert_rowid();
-        if !self.cold {
-            tx.prepare_cached(
-                "INSERT INTO name_fts(rowid,name,full,initials,searchable_path) VALUES(?,?,?,?,?)",
-            )?
-            .execute(params![id, name, full, initials, searchable_path])?;
-        }
-        Ok(Some(id))
     }
-
-    fn read_document(
-        &self,
-        path: &Path,
-        metadata: Option<&fs::Metadata>,
-        kind: DocumentKind,
-    ) -> Result<LegacyDocument> {
-        let version = |meta: &fs::Metadata| document_version(self.coverage, kind, meta);
-        if let Some(meta) = metadata {
-            let current = version(meta);
-            let previous: Option<String> = self
-                    .conn
-                    .prepare_cached(
-                        "SELECT ds.stamp FROM item i JOIN document_state ds ON i.id=ds.id WHERE i.path=?",
-                    )?
-                    .query_row([path.to_str().expect("checked UTF-8 path")], |r| r.get(0))
-                    .optional()?;
-            if previous
-                .as_deref()
-                .is_some_and(|prior| document_version_matches(prior, &current))
-            {
-                return Ok(if can_open_document(path, meta) {
-                    LegacyDocument::Current
-                } else {
-                    LegacyDocument::Unreadable
-                });
-            }
-            let extracted = extract_document(self.coverage, path, kind, meta);
-            if kind == DocumentKind::Pdf
-                && let Some(pdf) = &self.coverage.pdf
-            {
-                pdf.executable()?;
-            }
-            let body = match extracted {
-                Err(error)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied) =>
-                {
-                    return Ok(LegacyDocument::Unreadable);
-                }
-                other => other,
-            };
-            if let Ok(body) = body
-                && !body.body.is_empty()
-                && fs::symlink_metadata(path).is_ok_and(|m| {
-                    m.is_file()
-                        && resident_content_availability(platform::availability(path, &m), false)
-                        && version(&m) == current
-                })
-            {
-                // The old stamp identified a binary path, not an extraction
-                // format. Verify its text once with the current app. Existing
-                // vectors are valid only if the exact same text was produced.
-                let legacy = previous.is_none()
-                    || (kind == DocumentKind::Pdf
-                        && previous.as_deref().is_some_and(|prior| {
-                            self.coverage
-                                .pdf
-                                .as_ref()
-                                .is_some_and(|pdf| pdf.can_restamp_legacy(prior, &stamp(meta)))
-                        }));
-                return Ok(LegacyDocument::Extracted {
-                    stamp: current,
-                    restamp: legacy,
-                    text: body,
-                });
-            }
-        }
-        Ok(LegacyDocument::Empty)
-    }
-
-    fn apply_document(&mut self, id: i64, document: &LegacyDocument) -> Result<()> {
-        match document {
-            LegacyDocument::Current => self.stats.documents += 1,
-            LegacyDocument::Unreadable => unreachable!("staged as an access gap"),
-            LegacyDocument::Empty => {
-                self.clear_document(id)?;
-                self.stats.documents_not_read += 1;
-            }
-            LegacyDocument::Extracted {
-                stamp,
-                restamp,
-                text,
-            } => {
-                let unchanged_legacy = *restamp
-                    && self
-                        .tx()
-                        .prepare_cached(
-                            "SELECT EXISTS(SELECT 1 FROM document WHERE id=? AND body=?)",
-                        )?
-                        .query_row(params![id, text.body], |r| r.get::<_, bool>(0))?;
-                if unchanged_legacy {
-                    store_document_state(self.tx(), id, stamp, &text.pages)?;
-                } else {
-                    self.changed |= save_document(self.tx(), id, stamp, text)?;
-                }
-                self.stats.documents += 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn clear_document(&mut self, id: i64) -> Result<()> {
-        self.changed |= remove_document(self.tx(), id)?;
-        Ok(())
-    }
+    Ok(LegacyDocument::Empty)
 }
 
 /// Verify access to the same resident document version without reading bytes.
@@ -1725,20 +2557,29 @@ pub(super) fn remove_document(conn: &Connection, id: i64) -> Result<bool> {
     Ok(changed)
 }
 
+pub(super) fn save_document_with_normalized(
+    tx: &Connection,
+    id: i64,
+    stamp: &str,
+    text: &crate::content::Extracted,
+    normalized: &str,
+) -> Result<bool> {
+    remove_document(tx, id)?;
+    tx.prepare_cached("INSERT INTO document VALUES(?,?,?)")?
+        .execute(params![id, text.body, normalized])?;
+    tx.prepare_cached("INSERT INTO content_fts(rowid,body) VALUES(?,?)")?
+        .execute(params![id, normalized])?;
+    store_document_state(tx, id, stamp, &text.pages)?;
+    Ok(true)
+}
+
 pub(super) fn save_document(
     conn: &Connection,
     id: i64,
     version: &str,
     extracted: &crate::content::Extracted,
 ) -> Result<bool> {
-    remove_document(conn, id)?;
-    let normalized = norm(&extracted.body);
-    conn.prepare_cached("INSERT INTO document VALUES(?,?,?)")?
-        .execute(params![id, extracted.body, normalized])?;
-    conn.prepare_cached("INSERT INTO content_fts(rowid,body) VALUES(?,?)")?
-        .execute(params![id, normalized])?;
-    store_document_state(conn, id, version, &extracted.pages)?;
-    Ok(true)
+    save_document_with_normalized(conn, id, version, extracted, &norm(&extracted.body))
 }
 
 fn store_document_state(
@@ -1986,6 +2827,25 @@ impl DocumentKind {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PDF_TIMEOUT: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::from_secs(15)) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_pdf_timeout<R>(timeout: std::time::Duration, f: impl FnOnce() -> R) -> R {
+    struct Reset(Duration);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_PDF_TIMEOUT.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = TEST_PDF_TIMEOUT.with(|cell| cell.replace(timeout));
+    let _reset = Reset(previous);
+    f()
+}
+
 fn extract_pdf(bytes: Vec<u8>, helper: &PdfExtractor) -> Result<crate::content::Extracted> {
     let mut command = Command::new(helper.executable()?);
     let pages = helper.bundled_binary.is_some();
@@ -1997,7 +2857,11 @@ fn extract_pdf(bytes: Vec<u8>, helper: &PdfExtractor) -> Result<crate::content::
     } else {
         MAX_DOCUMENT
     };
-    let text = run_extractor(&mut command, bytes, limit, Duration::from_secs(15))?;
+    #[cfg(test)]
+    let timeout = TEST_PDF_TIMEOUT.with(|cell| cell.get());
+    #[cfg(not(test))]
+    let timeout = Duration::from_secs(15);
+    let text = run_extractor(&mut command, bytes, limit, timeout)?;
     if pages {
         crate::content::parse_pages(&text)
     } else {
@@ -2625,5 +3489,313 @@ mod tests {
         drop(conn);
         let _ = fs::remove_dir(&junction);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parent_norm_cache_matches_full_norm_across_root_nested_and_nfkc_paths() {
+        let mut cache = HashMap::new();
+        let samples = [
+            "/",
+            "/Applications",
+            "/Users/Alice/Desktop/代谢研究-001.txt",
+            "/Users/Alice/Desktop/e\u{301}cole/RE\u{301}SUME\u{301}.PDF",
+            "/Users/Alice/Desktop/ＡＢＣ/\u{FB01}le\u{2024}txt",
+            "/private/tmp//double/slash.txt",
+            "/private/tmp/trailing/",
+            r"C:\Users\Alice\Doc.TXT",
+            r"C:\RootFile.txt",
+            "relative.txt",
+        ];
+        for raw in samples {
+            let path = Path::new(raw);
+            let display = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(raw);
+            let name_norm = norm(display);
+            assert_eq!(
+                normalize_path(&mut cache, raw, display, &name_norm),
+                norm(raw),
+                "normalize_path diverged for {raw:?}"
+            );
+        }
+        // Repeated sibling children must reuse cached prefix identically.
+        for i in 0..20 {
+            let p = format!("/Users/Alice/Desktop/e\u{301}cole/Report-{i:02}.TXT");
+            let display = format!("Report-{i:02}.TXT");
+            assert_eq!(
+                normalize_path(&mut cache, &p, &display, &norm(&display)),
+                norm(&p)
+            );
+        }
+    }
+
+    #[test]
+    fn save_document_with_normalized_matches_save_document() {
+        let fixture = Fixture::new("save-doc-norm");
+        let root = fixture.0.join("files");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("doc.txt");
+        fs::write(&file, "hello").unwrap();
+        let database = fixture.0.join("index.db");
+        scan(
+            &database,
+            &Scope {
+                roots: vec![root],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        let (conn, _lease) = open_write(&database, true).unwrap();
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM item WHERE path=?1",
+                [file.to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let extracted = crate::content::Extracted {
+            body: "RE\u{301}SUME\u{301} Alpha".to_owned(),
+            pages: vec![crate::content::PageSpan {
+                number: 1,
+                start: 0,
+                end: 10,
+            }],
+        };
+        let pre_norm = norm(&extracted.body);
+        assert!(
+            save_document_with_normalized(&conn, id, "1:2:3:4:5:docx-v1", &extracted, &pre_norm)
+                .unwrap()
+        );
+        let (stored_body, stored_norm): (String, String) = conn
+            .query_row(
+                "SELECT body,normalized FROM document WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_body, extracted.body);
+        assert_eq!(stored_norm, pre_norm);
+        assert!(save_document(&conn, id, "1:2:3:4:6:docx-v1", &extracted).unwrap());
+        let stored_norm_2: String = conn
+            .query_row("SELECT normalized FROM document WHERE id=?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored_norm_2, pre_norm);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn with_test_pdf_timeout_overrides_and_restores_on_return_and_panic() {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(TEST_PDF_TIMEOUT.with(|c| c.get()), Duration::from_secs(15));
+        let fixture = Fixture::new("pdf-timeout-tls");
+        let helper_path = fixture.0.join("slow-pdf-helper");
+        fs::write(&helper_path, "#!/bin/sh\ncat >/dev/null\nsleep 2\n").unwrap();
+        fs::set_permissions(&helper_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let helper = PdfExtractor::manual(&helper_path);
+
+        let elapsed = with_test_pdf_timeout(Duration::from_millis(80), || {
+            assert_eq!(
+                TEST_PDF_TIMEOUT.with(|c| c.get()),
+                Duration::from_millis(80)
+            );
+            let started = Instant::now();
+            let err = extract_pdf(b"%PDF-1.4\n".to_vec(), &helper)
+                .err()
+                .expect("slow helper must time out");
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                Some(std::io::ErrorKind::TimedOut)
+            );
+            started.elapsed()
+        });
+        assert!(elapsed < Duration::from_secs(1));
+        assert_eq!(TEST_PDF_TIMEOUT.with(|c| c.get()), Duration::from_secs(15));
+
+        let panicked = std::panic::catch_unwind(|| {
+            with_test_pdf_timeout(Duration::from_millis(25), || {
+                panic!("unwind check");
+            });
+        });
+        assert!(panicked.is_err());
+        assert_eq!(TEST_PDF_TIMEOUT.with(|c| c.get()), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn parallel_reconcile_preserves_multi_dir_incremental_changes_and_deletions() {
+        let fixture = Fixture::new("parallel-reconcile");
+        let root = fixture.0.join("corpus");
+        for dir in 0..8 {
+            let sub = root.join(format!("dir-{dir:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for file in 0..25 {
+                let name = if file % 4 == 0 {
+                    format!("代谢研究-{dir:02}-{file:02}.txt")
+                } else {
+                    format!("item-{dir:02}-{file:02}.txt")
+                };
+                fs::write(sub.join(name), "").unwrap();
+            }
+        }
+        let database = fixture.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![root.clone()],
+            ..Scope::default()
+        };
+        let s1 = scan(&database, &scope).unwrap();
+        assert_eq!(s1.items, 1 + 8 + 200);
+        assert_eq!(
+            s1.bulk_directories,
+            if cfg!(target_os = "macos") { 9 } else { 0 }
+        );
+
+        // Delete 4 files, rename 2, create 3, modify mtime on 1 -> rescan (!cold).
+        fs::remove_file(root.join("dir-00/item-00-01.txt")).unwrap();
+        fs::remove_file(root.join("dir-01/代谢研究-01-04.txt")).unwrap();
+        fs::remove_file(root.join("dir-02/item-02-02.txt")).unwrap();
+        fs::remove_file(root.join("dir-03/item-03-03.txt")).unwrap();
+        fs::rename(
+            root.join("dir-04/item-04-05.txt"),
+            root.join("dir-04/renamed-04-05.txt"),
+        )
+        .unwrap();
+        fs::rename(
+            root.join("dir-05/代谢研究-05-08.txt"),
+            root.join("dir-05/房颤入组-05-08.txt"),
+        )
+        .unwrap();
+        for n in 0..3 {
+            fs::write(root.join(format!("dir-06/new-{n}.txt")), "").unwrap();
+        }
+        let touched = root.join("dir-07/item-07-01.txt");
+        fs::File::options()
+            .write(true)
+            .open(&touched)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+
+        let s2 = scan(&database, &scope).unwrap();
+        assert_eq!(s2.items, 1 + 8 + 200 - 4 + 3);
+        let conn = super::super::open_read(&database).unwrap();
+        let indexed = paths(&conn);
+        assert_eq!(indexed.len(), s2.items as usize);
+        assert!(
+            !indexed.contains(
+                &root
+                    .join("dir-00/item-00-01.txt")
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            )
+        );
+        assert!(
+            !indexed.contains(
+                &root
+                    .join("dir-04/item-04-05.txt")
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            )
+        );
+        assert!(
+            indexed.contains(
+                &root
+                    .join("dir-04/renamed-04-05.txt")
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            )
+        );
+        assert!(
+            indexed.contains(
+                &root
+                    .join("dir-05/房颤入组-05-08.txt")
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            )
+        );
+        let touched_mtime: i64 = conn
+            .query_row(
+                "SELECT mtime FROM item WHERE path=?1",
+                [touched.to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(touched_mtime, 1_700_000_000);
+        // Verify pinyin populated accurately on renamed Han file.
+        let (full, initials): (String, String) = conn
+            .query_row(
+                "SELECT full,initials FROM item WHERE display='房颤入组-05-08.txt'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(full, "fangchanruzu0508txt");
+        assert_eq!(initials, "fcrz00t");
+
+        // Overlapping roots on non-cold rescan must preserve exact distinct item count.
+        let overlap_scope = Scope {
+            roots: vec![root.clone(), root.join("dir-00")],
+            ..Scope::default()
+        };
+        let s3 = scan(&database, &overlap_scope).unwrap();
+        assert_eq!(s3.items, s2.items);
+        assert_eq!(paths(&conn).len(), s2.items as usize);
+    }
+
+    #[test]
+    fn parallel_reconcile_streams_multiple_write_batches_cleanly() {
+        let fixture = Fixture::new("parallel-batches");
+        let root = fixture.0.join("corpus");
+        for dir in 0..10 {
+            let sub = root.join(format!("bucket-{dir:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for file in 0..(WRITE_BATCH / 10 + 15) {
+                fs::write(sub.join(format!("entry-{dir:02}-{file:04}.txt")), "").unwrap();
+            }
+        }
+        let expected_total = 1 + 10 + 10 * (WRITE_BATCH / 10 + 15);
+        let database = fixture.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![root.clone()],
+            ..Scope::default()
+        };
+        let s1 = scan(&database, &scope).unwrap();
+        assert_eq!(s1.items as usize, expected_total);
+
+        let conn = super::super::open_read(&database).unwrap();
+        assert_eq!(paths(&conn).len(), expected_total);
+        drop(conn);
+
+        // Second full reconcile with 1 deletion and 1 creation exercises multi-batch !cold fast path.
+        fs::remove_file(root.join("bucket-00/entry-00-0000.txt")).unwrap();
+        fs::write(root.join("bucket-09/added.txt"), "").unwrap();
+        let s2 = scan(&database, &scope).unwrap();
+        assert_eq!(s2.items as usize, expected_total);
+        let conn = super::super::open_read(&database).unwrap();
+        let indexed = paths(&conn);
+        assert_eq!(indexed.len(), expected_total);
+        assert!(
+            !indexed.contains(
+                &root
+                    .join("bucket-00/entry-00-0000.txt")
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            )
+        );
+        assert!(
+            indexed.contains(
+                &root
+                    .join("bucket-09/added.txt")
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            )
+        );
     }
 }

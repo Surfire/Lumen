@@ -1013,10 +1013,26 @@ pub(crate) fn decode_codepage(codepage: u32, bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn pinyin(name: &str) -> (String, String) {
+#[inline]
+fn is_bmp_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9fff}')
+}
+
+#[cfg(target_os = "macos")]
+#[inline]
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{2ffff}')
+}
+
+#[cfg(target_os = "macos")]
+mod cf_pinyin {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::ffi::c_void;
+
     type Cf = *const c_void;
     type CfMut = *mut c_void;
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFStringCreateWithBytes(
@@ -1033,55 +1049,243 @@ pub fn pinyin(name: &str) -> (String, String) {
         static kCFStringTransformMandarinLatin: Cf;
         static kCFStringTransformStripDiacritics: Cf;
     }
-    if !name
-        .chars()
-        .any(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{2ffff}'))
-    {
-        return Default::default();
+
+    const SEGMENT_CACHE_CAP: usize = 8192;
+    const BATCH_MAX_BYTES: usize = 4096;
+    const BATCH_DELIM: char = '\x1f';
+
+    struct State {
+        segments: HashMap<String, String>,
+        c_buf: Vec<u8>,
+        latin_buf: String,
     }
-    let name = crate::pinyin::contextual_input(name);
-    let null = std::ptr::null();
-    let raw = unsafe {
-        CFStringCreateWithBytes(null, name.as_ptr(), name.len() as isize, 0x0800_0100, 0)
-    };
-    if raw.is_null() {
-        return Default::default();
+
+    impl State {
+        fn new() -> Self {
+            Self {
+                segments: HashMap::new(),
+                c_buf: Vec::new(),
+                latin_buf: String::new(),
+            }
+        }
     }
-    let mutable = unsafe { CFStringCreateMutableCopy(null, 0, raw) };
-    unsafe { CFRelease(raw) };
-    if mutable.is_null() {
-        return Default::default();
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::new());
     }
-    let mut data = vec![0u8; name.len() * 8 + 16];
-    let ok = unsafe {
-        let range = std::ptr::null_mut();
-        let ok = CFStringTransform(mutable, range, kCFStringTransformMandarinLatin, 0) != 0
-            && CFStringTransform(mutable, range, kCFStringTransformStripDiacritics, 0) != 0
-            && CFStringGetCString(mutable, data.as_mut_ptr(), data.len() as isize, 0x0800_0100)
-                != 0;
-        CFRelease(mutable);
-        ok
-    };
-    if !ok {
-        return Default::default();
+
+    fn transform_raw(text: &str, buf: &mut Vec<u8>) -> Option<String> {
+        let null = std::ptr::null();
+        let raw = unsafe {
+            CFStringCreateWithBytes(null, text.as_ptr(), text.len() as isize, 0x0800_0100, 0)
+        };
+        if raw.is_null() {
+            return None;
+        }
+        let mutable = unsafe { CFStringCreateMutableCopy(null, 0, raw) };
+        unsafe { CFRelease(raw) };
+        if mutable.is_null() {
+            return None;
+        }
+        let needed = text.len().saturating_mul(8).saturating_add(16);
+        buf.clear();
+        buf.resize(needed, 0);
+        let ok = unsafe {
+            let range = std::ptr::null_mut();
+            let ok = CFStringTransform(mutable, range, kCFStringTransformMandarinLatin, 0) != 0
+                && CFStringTransform(mutable, range, kCFStringTransformStripDiacritics, 0) != 0
+                && CFStringGetCString(mutable, buf.as_mut_ptr(), buf.len() as isize, 0x0800_0100)
+                    != 0;
+            CFRelease(mutable);
+            ok
+        };
+        if !ok {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let out = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if buf.capacity() > 65_536 {
+            buf.shrink_to(4096);
+        }
+        Some(out)
     }
-    let latin =
-        String::from_utf8_lossy(&data[..data.iter().position(|&b| b == 0).unwrap_or(data.len())]);
-    let words: Vec<_> = latin
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let full = words.join("").to_ascii_lowercase();
-    let initials = words
-        .iter()
-        .filter_map(|w| w.chars().next())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    (full, initials)
+
+    fn finish_latin(latin: &str) -> (String, String) {
+        let mut full = String::with_capacity(latin.len());
+        let mut initials = String::new();
+        for word in latin
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+        {
+            if let Some(&first) = word.as_bytes().first() {
+                initials.push(first.to_ascii_lowercase() as char);
+            }
+            for &b in word.as_bytes() {
+                full.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        (full, initials)
+    }
+
+    /// Reassemble cached BMP-Han segments with ASCII boundaries so the resulting
+    /// token stream is bit-for-bit identical to running `CFStringTransform` on
+    /// `contextual` as a whole: ICU inserts spaces between BMP Han and ASCII
+    /// letters, leaves digits unspaced, and splits on non-alphanumeric ASCII.
+    fn try_fast_from_contextual(contextual: &str, state: &mut State) -> Option<(String, String)> {
+        if !contextual
+            .chars()
+            .all(|c| (c.is_ascii() && c != '\0') || super::is_bmp_han(c))
+        {
+            return None;
+        }
+        state.latin_buf.clear();
+        let bytes = contextual.as_bytes();
+        let mut i = 0;
+        while i < contextual.len() {
+            if bytes[i] < 0x80 {
+                let start = i;
+                while i < contextual.len() && bytes[i] < 0x80 {
+                    i += 1;
+                }
+                state.latin_buf.push_str(&contextual[start..i]);
+            } else {
+                let start = i;
+                let mut end = i;
+                while end < contextual.len() && bytes[end] >= 0x80 {
+                    let ch = contextual[end..].chars().next()?;
+                    end += ch.len_utf8();
+                }
+                let seg = &contextual[start..end];
+                if !state.segments.contains_key(seg) {
+                    let transformed = transform_raw(seg, &mut state.c_buf)?;
+                    if state.segments.len() >= SEGMENT_CACHE_CAP {
+                        state.segments.clear();
+                    }
+                    state.segments.insert(seg.to_owned(), transformed);
+                }
+                let trans = &state.segments[seg];
+                if trans.is_empty()
+                    || !trans.bytes().all(|b| b.is_ascii_lowercase() || b == b' ')
+                    || !trans.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+                    || !trans.bytes().last().is_some_and(|b| b.is_ascii_lowercase())
+                {
+                    return None;
+                }
+                if start > 0 && bytes[start - 1].is_ascii_alphabetic() {
+                    state.latin_buf.push(' ');
+                }
+                state.latin_buf.push_str(trans);
+                if end < contextual.len() && bytes[end].is_ascii_alphabetic() {
+                    state.latin_buf.push(' ');
+                }
+                i = end;
+            }
+        }
+        Some(finish_latin(&state.latin_buf))
+    }
+
+    pub(super) fn pinyin(name: &str) -> (String, String) {
+        if name.is_ascii() || !name.chars().any(super::is_han) {
+            return Default::default();
+        }
+        let contextual = crate::pinyin::contextual_input(name);
+        if let Ok(result) = STATE.try_with(|cell| {
+            let mut state = cell.borrow_mut();
+            if let Some(pair) = try_fast_from_contextual(&contextual, &mut state) {
+                return pair;
+            }
+            transform_raw(&contextual, &mut state.c_buf)
+                .map(|latin| finish_latin(&latin))
+                .unwrap_or_default()
+        }) {
+            return result;
+        }
+        let mut buf = Vec::new();
+        transform_raw(&contextual, &mut buf)
+            .map(|latin| finish_latin(&latin))
+            .unwrap_or_default()
+    }
+
+    /// Convert a slice of names to `(full, initials)` pinyin pairs using the
+    /// thread-local Han-segment cache and `\x1f`-isolated batch transforms for
+    /// non-fast-path entries.
+    pub(super) fn pinyin_batch(names: &[&str]) -> Vec<(String, String)> {
+        let mut out = vec![Default::default(); names.len()];
+        let Ok(()) = STATE.try_with(|cell| {
+            let mut state = cell.borrow_mut();
+            let mut fallback: Vec<(usize, String)> = Vec::new();
+            for (idx, &name) in names.iter().enumerate() {
+                if name.is_ascii() || !name.chars().any(super::is_han) {
+                    continue;
+                }
+                let contextual = crate::pinyin::contextual_input(name);
+                if let Some(pair) = try_fast_from_contextual(&contextual, &mut state) {
+                    out[idx] = pair;
+                } else if contextual.contains(BATCH_DELIM) || contextual.contains('\0') {
+                    if let Some(latin) = transform_raw(&contextual, &mut state.c_buf) {
+                        out[idx] = finish_latin(&latin);
+                    }
+                } else {
+                    fallback.push((idx, contextual.into_owned()));
+                }
+            }
+            let mut pos = 0;
+            while pos < fallback.len() {
+                let start = pos;
+                let mut joined = String::new();
+                while pos < fallback.len()
+                    && (pos == start || joined.len() + 1 + fallback[pos].1.len() <= BATCH_MAX_BYTES)
+                {
+                    if pos > start {
+                        joined.push(BATCH_DELIM);
+                    }
+                    joined.push_str(&fallback[pos].1);
+                    pos += 1;
+                }
+                let slice = &fallback[start..pos];
+                if slice.len() == 1 {
+                    if let Some(latin) = transform_raw(&slice[0].1, &mut state.c_buf) {
+                        out[slice[0].0] = finish_latin(&latin);
+                    }
+                } else if let Some(latin) = transform_raw(&joined, &mut state.c_buf)
+                    && latin.split(BATCH_DELIM).count() == slice.len()
+                {
+                    for ((idx, _), part) in slice.iter().zip(latin.split(BATCH_DELIM)) {
+                        out[*idx] = finish_latin(part);
+                    }
+                } else {
+                    for (idx, item) in slice {
+                        if let Some(latin) = transform_raw(item, &mut state.c_buf) {
+                            out[*idx] = finish_latin(&latin);
+                        }
+                    }
+                }
+            }
+        }) else {
+            return names.iter().map(|name| pinyin(name)).collect();
+        };
+        out
+    }
 }
+
+#[cfg(target_os = "macos")]
+pub fn pinyin(name: &str) -> (String, String) {
+    cf_pinyin::pinyin(name)
+}
+
+#[cfg(target_os = "macos")]
+pub fn pinyin_batch(names: &[&str]) -> Vec<(String, String)> {
+    cf_pinyin::pinyin_batch(names)
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn pinyin(_: &str) -> (String, String) {
     Default::default()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pinyin_batch(names: &[&str]) -> Vec<(String, String)> {
+    vec![Default::default(); names.len()]
 }
 
 #[derive(Debug)]
@@ -2459,5 +2663,258 @@ mod tests {
 
         drop(checked);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pinyin_fast_and_batched_match_reference_cfstring_across_600_cases() {
+        fn reference_pinyin(name: &str) -> (String, String) {
+            use std::ffi::c_void;
+            type Cf = *const c_void;
+            type CfMut = *mut c_void;
+            #[link(name = "CoreFoundation", kind = "framework")]
+            unsafe extern "C" {
+                fn CFStringCreateWithBytes(
+                    allocator: Cf,
+                    bytes: *const u8,
+                    n: isize,
+                    encoding: u32,
+                    is_external: u8,
+                ) -> Cf;
+                fn CFStringCreateMutableCopy(allocator: Cf, capacity: isize, text: Cf) -> CfMut;
+                fn CFStringTransform(
+                    text: CfMut,
+                    range: *mut c_void,
+                    transform: Cf,
+                    reverse: u8,
+                ) -> u8;
+                fn CFStringGetCString(text: Cf, buffer: *mut u8, size: isize, encoding: u32) -> u8;
+                fn CFRelease(object: Cf);
+                static kCFStringTransformMandarinLatin: Cf;
+                static kCFStringTransformStripDiacritics: Cf;
+            }
+            if !name
+                .chars()
+                .any(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{20000}'..='\u{2ffff}'))
+            {
+                return Default::default();
+            }
+            let name = crate::pinyin::contextual_input(name);
+            let null = std::ptr::null();
+            let raw = unsafe {
+                CFStringCreateWithBytes(null, name.as_ptr(), name.len() as isize, 0x0800_0100, 0)
+            };
+            if raw.is_null() {
+                return Default::default();
+            }
+            let mutable = unsafe { CFStringCreateMutableCopy(null, 0, raw) };
+            unsafe { CFRelease(raw) };
+            if mutable.is_null() {
+                return Default::default();
+            }
+            let mut data = vec![0u8; name.len() * 8 + 16];
+            let ok = unsafe {
+                let range = std::ptr::null_mut();
+                let ok = CFStringTransform(mutable, range, kCFStringTransformMandarinLatin, 0) != 0
+                    && CFStringTransform(mutable, range, kCFStringTransformStripDiacritics, 0) != 0
+                    && CFStringGetCString(
+                        mutable,
+                        data.as_mut_ptr(),
+                        data.len() as isize,
+                        0x0800_0100,
+                    ) != 0;
+                CFRelease(mutable);
+                ok
+            };
+            if !ok {
+                return Default::default();
+            }
+            let latin = String::from_utf8_lossy(
+                &data[..data.iter().position(|&b| b == 0).unwrap_or(data.len())],
+            );
+            let words: Vec<_> = latin
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            let full = words.join("").to_ascii_lowercase();
+            let initials = words
+                .iter()
+                .filter_map(|w| w.chars().next())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            (full, initials)
+        }
+
+        let mut cases: Vec<String> = [
+            "",
+            "alpha",
+            "Équipe.txt",
+            "成都",
+            "成都1",
+            "成都卫生Health.PDF",
+            "长沙银行纪要.md",
+            "重庆火锅",
+            "西安",
+            "西'安",
+            "中a",
+            "a中",
+            "中1",
+            "1中",
+            "第1章",
+            "第10章",
+            "v2版本",
+            "a1中",
+            "中1a",
+            "中-a",
+            "中_a",
+            "中.a",
+            "a.中",
+            "中(a)",
+            "(a)中",
+            "中[a]",
+            "{a}中",
+            "中\u{20000}",
+            "\u{20000}中",
+            "中\u{3402}",
+            "\u{3402}",
+            "\u{3402}a",
+            "a\u{3402}",
+            "Équipe松林",
+            "松林Équipe",
+            "松林ü",
+            "中。",
+            "。中",
+            "中、文",
+            "〇",
+            "中〇",
+            "中\0文",
+            "成都\0卫生",
+            "中\x1f文",
+            "中\n文",
+            "中\t文",
+            "代谢研究-0000000-alpha report.txt",
+            "心脏影像-0000002-alpha report.txt",
+            "便宜",
+            "朝阳",
+            "银行",
+            "音乐",
+            "长安",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let tokens = [
+            "中",
+            "国",
+            "成",
+            "都",
+            "长",
+            "沙",
+            "银",
+            "行",
+            "音",
+            "乐",
+            "西",
+            "安",
+            "第",
+            "章",
+            "代",
+            "谢",
+            "研",
+            "究",
+            "\u{3400}",
+            "\u{3402}",
+            "\u{9fff}",
+            "\u{20000}",
+            "〇",
+            "々",
+            "a",
+            "Z",
+            "m",
+            "0",
+            "1",
+            "9",
+            "-",
+            "_",
+            ".",
+            "'",
+            " ",
+            "/",
+            "(",
+            ")",
+            "[",
+            "]",
+            ":",
+            ",",
+            "!",
+            "?",
+            "é",
+            "É",
+            "ü",
+            "ñ",
+            "。",
+            "、",
+            "（",
+            "）",
+            "\x1f",
+            "\n",
+            "\t",
+            "α",
+            "あ",
+            "한",
+        ];
+        let mut seed: u64 = 0x5eed_cafe_beef_1234;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..640 {
+            let count = (next() % 12) + 1;
+            let mut s = String::new();
+            for _ in 0..count {
+                s.push_str(tokens[(next() as usize) % tokens.len()]);
+            }
+            if (next() % 23) == 0 {
+                s.push('\0');
+                s.push('尾');
+            }
+            cases.push(s);
+        }
+        assert!(cases.len() >= 650);
+
+        let expected: Vec<(String, String)> = cases.iter().map(|s| reference_pinyin(s)).collect();
+        // Verify both cold-segment population and warm-cache single calls.
+        for (s, exp) in cases.iter().zip(&expected) {
+            assert_eq!(&pinyin(s), exp, "single cold/warm mismatch for {s:?}");
+        }
+        for (s, exp) in cases.iter().zip(&expected) {
+            assert_eq!(&pinyin(s), exp, "single cached mismatch for {s:?}");
+        }
+        // Verify delimited batch execution across chunk boundaries.
+        for chunk in cases.chunks(47) {
+            let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
+            let got = pinyin_batch(&refs);
+            for (i, pair) in got.iter().enumerate() {
+                let idx = (chunk.as_ptr() as usize - cases.as_ptr() as usize)
+                    / std::mem::size_of::<String>()
+                    + i;
+                assert_eq!(pair, &expected[idx], "batch mismatch for {:?}", refs[i]);
+            }
+        }
+        // Verify multithreaded CoreFoundation + thread-local cache parity.
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let refs: Vec<&str> = cases.iter().map(String::as_str).collect();
+                    assert_eq!(pinyin_batch(&refs), expected);
+                    for (s, exp) in cases.iter().zip(&expected).take(120) {
+                        assert_eq!(&pinyin(s), exp);
+                    }
+                });
+            }
+        });
     }
 }

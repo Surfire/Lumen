@@ -1980,6 +1980,7 @@ impl HostCore {
             bookmarks: &self.bookmarks,
             scripts: &self.scripts,
             captured_context: self.captured_context.as_ref(),
+            resolved_locale: Some(self.locale.as_str()),
         };
         let mut rows = evaluate_search_with_services(&state, &services);
 

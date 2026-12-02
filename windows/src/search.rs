@@ -42,6 +42,7 @@ pub struct SearchServices<'a> {
     pub bookmarks: &'a BookmarkLibrary,
     pub scripts: &'a ScriptCatalog,
     pub captured_context: Option<&'a CapturedContext>,
+    pub resolved_locale: Option<&'a str>,
 }
 
 struct SearchServicesOpt<'a> {
@@ -55,6 +56,7 @@ struct SearchServicesOpt<'a> {
     bookmarks: Option<&'a BookmarkLibrary>,
     scripts: Option<&'a ScriptCatalog>,
     captured_context: Option<&'a CapturedContext>,
+    resolved_locale: Option<&'a str>,
 }
 
 /// Evaluates `state` against the engine, app catalog, and settings to produce ranked `ResultRow`s.
@@ -77,6 +79,7 @@ pub fn evaluate_search(
         bookmarks: None,
         scripts: None,
         captured_context: None,
+        resolved_locale: settings.locale.as_deref(),
     };
     evaluate_search_core(state, &services)
 }
@@ -98,6 +101,7 @@ pub fn evaluate_search_with_services(
         bookmarks: Some(services.bookmarks),
         scripts: Some(services.scripts),
         captured_context: services.captured_context,
+        resolved_locale: services.resolved_locale,
     };
     evaluate_search_core(state, &opt)
 }
@@ -105,9 +109,8 @@ pub fn evaluate_search_with_services(
 fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) -> Vec<ResultRow> {
     let raw_trimmed = state.query.trim();
     let is_zh = services
-        .settings
-        .locale
-        .as_deref()
+        .resolved_locale
+        .or(services.settings.locale.as_deref())
         .is_some_and(|loc| loc.to_ascii_lowercase().starts_with("zh"));
 
     let active_scope = state.scope_stack.last().map(|c| c.path.as_str());
@@ -2349,6 +2352,7 @@ mod tests {
             bookmarks: &bookmarks,
             scripts: &scripts,
             captured_context: Some(&ctx),
+            resolved_locale: settings.locale.as_deref(),
         };
 
         // File icons cache wiring (no real disk access needed)
@@ -2591,6 +2595,31 @@ mod tests {
                 .iter()
                 .any(|r| r.kind == ResultKind::File && r.title == "image-notes.txt"),
             "normal filename `image-notes` must not be hijacked by img command: {non_command_rows:?}"
+        );
+
+        let zh_system_services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("zh-CN"),
+        };
+        let zh_img_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "img sunset".to_string(),
+                ..Default::default()
+            },
+            &zh_system_services,
+        );
+        assert!(
+            zh_img_rows[0].title.contains("前往 AI 与模型设置"),
+            "system locale zh-CN with settings.locale=None must localize prompt rows: {zh_img_rows:?}"
         );
 
         let _ = fs::remove_dir_all(&root);

@@ -273,5 +273,11 @@ mod tests {
                 "settings.js missing HostToUi type {host_type}"
             );
         }
+
+        assert!(SETTINGS_HTML.contains("用爱和"));
+        assert!(SETTINGS_HTML.contains("Built with love and"));
+        assert!(SETTINGS_HTML.contains("Gemini"));
+        assert!(SETTINGS_HTML.contains("打造"));
+        assert!(!SETTINGS_JS.contains("if (!recordingHotkey || isImeActive(e))"));
     }
 }

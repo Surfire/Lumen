@@ -302,6 +302,32 @@ fn probe_uia_element(probe: &dyn UiaElementProbe, app_name: Option<String>) -> S
     })
 }
 
+#[cfg(any(windows, test))]
+const MAX_UIA_ANCESTOR_HOPS: usize = 6;
+
+#[cfg(any(windows, test))]
+fn probe_uia_with_next<F>(initial: SelectionProbe, mut next_probe: F) -> SelectionProbe
+where
+    F: FnMut() -> Option<SelectionProbe>,
+{
+    match initial {
+        SelectionProbe::PasswordBlocked => return SelectionProbe::PasswordBlocked,
+        SelectionProbe::Captured(ctx) => return SelectionProbe::Captured(ctx),
+        SelectionProbe::Empty => {}
+    }
+    for _ in 0..MAX_UIA_ANCESTOR_HOPS {
+        let Some(outcome) = next_probe() else {
+            break;
+        };
+        match outcome {
+            SelectionProbe::PasswordBlocked => return SelectionProbe::PasswordBlocked,
+            SelectionProbe::Captured(ctx) => return SelectionProbe::Captured(ctx),
+            SelectionProbe::Empty => {}
+        }
+    }
+    SelectionProbe::Empty
+}
+
 /// Truncates `text` safely at a UTF-8 character boundary within `MAX_SELECTION_TEXT_BYTES`.
 pub fn truncate_selection_text(text: &str) -> &str {
     truncate_utf8_boundary(text, MAX_SELECTION_TEXT_BYTES)
@@ -338,8 +364,9 @@ mod win32 {
         SIGDN_FILESYSPATH, SVGIO_SELECTION, ShellWindows,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-        OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, WM_GETOBJECT,
+        GUITHREADINFO, GetClassNameW, GetGUIThreadInfo, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindow, OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+        SetForegroundWindow, WM_GETOBJECT,
     };
     use windows_core::{BSTR, Interface, PWSTR};
 
@@ -513,10 +540,9 @@ mod win32 {
                 return SelectionProbe::Empty;
             };
 
-            let focused = focused_non_self_element(&automation);
+            let focused = focused_element_for_target(&automation, hwnd, pid);
             if let Some(ref elem) = focused {
-                let probe = LiveUiaElement { elem };
-                match probe_uia_element(&probe, app_name.clone()) {
+                match probe_element_with_ancestors(&automation, elem, pid, app_name.clone()) {
                     SelectionProbe::PasswordBlocked => return SelectionProbe::PasswordBlocked,
                     SelectionProbe::Captured(ctx) => return SelectionProbe::Captured(ctx),
                     SelectionProbe::Empty => {}
@@ -536,22 +562,38 @@ mod win32 {
             }
 
             // Wake Chromium/Electron lazy accessibility tree gently and retry once.
-            unsafe {
-                let _ = SendMessageTimeoutW(
-                    hwnd,
-                    WM_GETOBJECT,
-                    WPARAM(0),
-                    LPARAM(OBJID_CLIENT.0 as isize),
-                    SMTO_ABORTIFHUNG,
-                    150,
-                    None,
-                );
+            let mut wake_targets = vec![hwnd];
+            let target_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+            if target_tid != 0 {
+                let mut gui = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GetGUIThreadInfo(target_tid, &mut gui) }.is_ok()
+                    && !gui.hwndFocus.0.is_null()
+                    && gui.hwndFocus != hwnd
+                    && unsafe { IsWindow(Some(gui.hwndFocus)).as_bool() }
+                {
+                    wake_targets.push(gui.hwndFocus);
+                }
             }
-            let Some(retried) = focused_non_self_element(&automation) else {
+            for target in wake_targets {
+                unsafe {
+                    let _ = SendMessageTimeoutW(
+                        target,
+                        WM_GETOBJECT,
+                        WPARAM(0),
+                        LPARAM(OBJID_CLIENT.0 as isize),
+                        SMTO_ABORTIFHUNG,
+                        150,
+                        None,
+                    );
+                }
+            }
+            let Some(retried) = focused_element_for_target(&automation, hwnd, pid) else {
                 return SelectionProbe::Empty;
             };
-            let retry_probe = LiveUiaElement { elem: &retried };
-            probe_uia_element(&retry_probe, app_name)
+            probe_element_with_ancestors(&automation, &retried, pid, app_name)
         }
 
         fn replace_foreground_selection(
@@ -562,7 +604,7 @@ mod win32 {
             if replacement.is_empty() {
                 return Ok(false);
             }
-            let Some((hwnd, _pid)) = validate_target_window(target_hwnd) else {
+            let Some((hwnd, pid)) = validate_target_window(target_hwnd) else {
                 return Ok(false);
             };
             if !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
@@ -573,7 +615,7 @@ mod win32 {
                 && let Ok(automation) = unsafe {
                     CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL)
                 }
-                && let Some(focused) = focused_non_self_element(&automation)
+                && let Some(focused) = focused_element_for_target(&automation, hwnd, pid)
             {
                 let is_pw = unsafe { focused.CurrentIsPassword() }.is_ok_and(|b| b.as_bool());
                 if is_pw {
@@ -667,13 +709,68 @@ mod win32 {
         Some((hwnd, pid))
     }
 
-    fn focused_non_self_element(automation: &IUIAutomation) -> Option<IUIAutomationElement> {
-        let elem = unsafe { automation.GetFocusedElement() }.ok()?;
-        let elem_pid = unsafe { elem.CurrentProcessId() }.ok()?;
-        if elem_pid <= 0 || (elem_pid as u32) == std::process::id() {
-            return None;
+    fn element_matches_pid(elem: &IUIAutomationElement, target_pid: u32) -> bool {
+        unsafe { elem.CurrentProcessId() }.is_ok_and(|pid| pid > 0 && (pid as u32) == target_pid)
+    }
+
+    fn focused_element_for_target(
+        automation: &IUIAutomation,
+        hwnd: HWND,
+        target_pid: u32,
+    ) -> Option<IUIAutomationElement> {
+        if let Ok(elem) = unsafe { automation.GetFocusedElement() }
+            && element_matches_pid(&elem, target_pid)
+        {
+            return Some(elem);
         }
-        Some(elem)
+
+        let target_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        if target_tid != 0 {
+            let mut gui = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetGUIThreadInfo(target_tid, &mut gui) }.is_ok() {
+                for candidate in [gui.hwndFocus, gui.hwndActive] {
+                    if !candidate.0.is_null()
+                        && unsafe { IsWindow(Some(candidate)).as_bool() }
+                        && let Ok(elem) = unsafe { automation.ElementFromHandle(candidate) }
+                        && element_matches_pid(&elem, target_pid)
+                    {
+                        return Some(elem);
+                    }
+                }
+            }
+        }
+
+        if let Ok(elem) = unsafe { automation.ElementFromHandle(hwnd) }
+            && element_matches_pid(&elem, target_pid)
+        {
+            return Some(elem);
+        }
+        None
+    }
+
+    fn probe_element_with_ancestors(
+        automation: &IUIAutomation,
+        start: &IUIAutomationElement,
+        target_pid: u32,
+        app_name: Option<String>,
+    ) -> SelectionProbe {
+        let initial = probe_uia_element(&LiveUiaElement { elem: start }, app_name.clone());
+        let Ok(walker) = (unsafe { automation.ControlViewWalker() }) else {
+            return initial;
+        };
+        let mut current = start.clone();
+        probe_uia_with_next(initial, || {
+            let parent = unsafe { walker.GetParentElement(&current) }.ok()?;
+            if !element_matches_pid(&parent, target_pid) {
+                return None;
+            }
+            let outcome = probe_uia_element(&LiveUiaElement { elem: &parent }, app_name.clone());
+            current = parent;
+            Some(outcome)
+        })
     }
 
     fn query_explorer_selected_paths(target_hwnd: isize) -> Vec<String> {
@@ -1009,5 +1106,71 @@ mod tests {
         let clip_payload = clip_ctx.text_payload().unwrap();
         assert!(clip_payload.len() <= MAX_SELECTION_TEXT_BYTES);
         assert_eq!(clip_payload.len() % 4, 0);
+    }
+
+    #[test]
+    fn uia_ancestor_walk_recovers_selection_but_hard_stops_on_password_field() {
+        let leaf_empty = MockUiaProbe {
+            is_password: false,
+            is_enabled: true,
+            can_replace: false,
+            secret_text: "",
+            pattern_accessed: Cell::new(false),
+        };
+        let parent_selected = MockUiaProbe {
+            is_password: false,
+            is_enabled: true,
+            can_replace: true,
+            secret_text: "selected from ancestor TextPattern",
+            pattern_accessed: Cell::new(false),
+        };
+        let mut hops = 0usize;
+        let recovered = probe_uia_with_next(
+            probe_uia_element(&leaf_empty, Some("Edge".to_string())),
+            || {
+                hops += 1;
+                if hops == 1 {
+                    Some(probe_uia_element(
+                        &parent_selected,
+                        Some("Edge".to_string()),
+                    ))
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(
+            recovered,
+            SelectionProbe::Captured(CapturedContext::SelectedText {
+                text: "selected from ancestor TextPattern".to_string(),
+                app_name: Some("Edge".to_string()),
+                can_replace: true,
+            })
+        );
+
+        let leaf_password = MockUiaProbe {
+            is_password: true,
+            is_enabled: true,
+            can_replace: true,
+            secret_text: "secret",
+            pattern_accessed: Cell::new(false),
+        };
+        let mut climbed_after_password = false;
+        let blocked = probe_uia_with_next(
+            probe_uia_element(&leaf_password, Some("Vault".to_string())),
+            || {
+                climbed_after_password = true;
+                Some(probe_uia_element(
+                    &parent_selected,
+                    Some("Vault".to_string()),
+                ))
+            },
+        );
+        assert_eq!(blocked, SelectionProbe::PasswordBlocked);
+        assert!(
+            !climbed_after_password,
+            "ancestor walk MUST abort immediately when focused element is a password field"
+        );
+        assert!(!leaf_password.pattern_accessed.get());
     }
 }

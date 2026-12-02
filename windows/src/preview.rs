@@ -1816,10 +1816,7 @@ fn render_image_preview(
         };
     };
 
-    let res_token = generate_random_hex(12);
-    let res_key = format!("res/{res_token}");
-    registry.insert(res_key, mime.to_string(), bytes);
-    let res_url = format!("{PREVIEW_ORIGIN}/res/{res_token}");
+    let data_uri = format!("data:{mime};base64,{}", crate::apps::base64_encode(&bytes));
     let viewport_height = compute_image_viewport_height(width, height);
 
     let body_html = format!(
@@ -1827,7 +1824,7 @@ fn render_image_preview(
         <img class=\"lumen-image-fit\" src=\"{}\" alt=\"{}\">\
         <div class=\"lumen-image-meta\">{} × {} px</div>\
         </div>",
-        escape_html(&res_url),
+        escape_html(&data_uri),
         escape_html(title),
         width,
         height
@@ -5701,7 +5698,17 @@ mod tests {
             panic!("png");
         };
         assert_eq!(png_p.viewport_height, h_wide);
-        assert!(doc_html(&reg, &png_p).contains("1920 × 1080 px"));
+        let png_html = doc_html(&reg, &png_p);
+        assert!(png_html.contains("1920 × 1080 px"));
+        let expected_src = format!(
+            "src=\"data:image/png;base64,{}\"",
+            crate::apps::base64_encode(&png)
+        );
+        assert!(
+            png_html.contains(&expected_src),
+            "PNG preview must embed self-contained base64 data URI for sandboxed iframe reliability"
+        );
+        assert!(png_html.contains(&format!("img-src {PREVIEW_ORIGIN} data:;")));
 
         let PreviewOutcome::Ready(jpg_p) = render_preview(&jpg_path, None, &mut reg, 0) else {
             panic!("jpg");

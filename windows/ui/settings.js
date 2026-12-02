@@ -12,6 +12,19 @@
   const MOD_SHIFT = 0x0004;
   const MOD_WIN = 0x0008;
 
+  const MODIFIER_CODES = new Set([
+    "ControlLeft",
+    "ControlRight",
+    "ShiftLeft",
+    "ShiftRight",
+    "AltLeft",
+    "AltRight",
+    "MetaLeft",
+    "MetaRight",
+    "OSLeft",
+    "OSRight",
+  ]);
+
   const OEM_VK_MAP = {
     Semicolon: 0xba,
     Equal: 0xbb,
@@ -218,6 +231,8 @@
     updateReleasesBtn: document.getElementById("update-releases-btn"),
     openDataDirBtn: document.getElementById("open-data-dir-btn"),
     aboutMeta: document.getElementById("about-meta"),
+    aboutColophon: document.getElementById("about-colophon"),
+    aboutColophonSuffix: document.getElementById("about-colophon-suffix"),
     aboutDataDir: document.getElementById("about-data-dir"),
     cheatGlobalHotkey: document.getElementById("cheat-global-hotkey"),
     toast: document.getElementById("settings-toast"),
@@ -424,6 +439,13 @@
       );
     }
 
+    if (dom.aboutColophonSuffix) {
+      dom.aboutColophonSuffix.hidden = !isZh();
+    }
+    if (dom.aboutColophon) {
+      dom.aboutColophon.setAttribute("aria-label", t("用爱和 Gemini 打造", "Built with love and Gemini"));
+    }
+
     dom.aiApikeyInput.placeholder = t("留空则保留已保存的密钥", "Leave blank to keep saved key");
     dom.snippetTitleInput.placeholder = t("留空则取正文首行", "Optional; defaults to first line");
     dom.snippetContentInput.placeholder = t(
@@ -489,6 +511,7 @@
       return OEM_VK_MAP[code];
     }
     const key = String(e.key || "");
+    if (key === " ") return 0x20;
     if (key.length === 1 && /^[a-z0-9]$/i.test(key)) {
       return key.toUpperCase().charCodeAt(0);
     }
@@ -1724,17 +1747,31 @@
     });
 
     document.addEventListener("keydown", (e) => {
-      if (!recordingHotkey || isImeActive(e)) return;
+      if (!recordingHotkey) return;
+      if (e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
 
-      const key = e.key;
-      if (key === "Control" || key === "Shift" || key === "Alt" || key === "Meta" || key === "OS") {
+      const key = String(e.key || "");
+      const code = String(e.code || "");
+      if (
+        MODIFIER_CODES.has(code) ||
+        key === "Control" ||
+        key === "Shift" ||
+        key === "Alt" ||
+        key === "AltGraph" ||
+        key === "Meta" ||
+        key === "OS"
+      ) {
         return;
       }
 
       e.preventDefault();
       e.stopPropagation();
 
-      if (key === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+      if ((code === "Escape" || key === "Escape") && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
         recordingHotkey = false;
         renderHotkeySection();
         return;
@@ -1760,7 +1797,7 @@
       recordingHotkey = false;
       renderHotkeySection();
       postToHost({ type: "set_hotkey", modifiers, vk });
-    });
+    }, true);
 
     dom.themeSegmented.addEventListener("click", (e) => {
       const btn = e.target.closest(".seg-btn");

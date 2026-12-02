@@ -51,6 +51,10 @@ impl SwitchOutcome {
 /// Narrow adapter over Win32 / Shell COM file dialog and Explorer controls.
 pub trait DialogAdapter {
     fn active_dialog(&self) -> Option<DialogContext>;
+    fn active_dialog_for_hwnd(&self, target_hwnd: isize) -> Option<DialogContext> {
+        let _ = target_hwnd;
+        self.active_dialog()
+    }
     fn switch_folder(&self, dialog: &DialogContext, folder: &Path) -> Result<SwitchOutcome>;
     fn select_file(&self, dialog: &DialogContext, file: &Path) -> Result<SwitchOutcome>;
 
@@ -346,12 +350,24 @@ impl Win32DialogAdapter {
     pub fn probe_foreground_dialog() -> Option<DialogContext> {
         Self.active_dialog()
     }
+
+    /// Briefly transfers foreground focus back to `dialog` before hiding Lumen so Quick Switch succeeds.
+    pub fn restore_dialog_focus_and_wait(
+        dialog: &DialogContext,
+        hide_launcher: impl FnOnce(),
+    ) -> bool {
+        win32::restore_dialog_focus_and_wait(dialog, hide_launcher)
+    }
 }
 
 #[cfg(windows)]
 impl DialogAdapter for Win32DialogAdapter {
     fn active_dialog(&self) -> Option<DialogContext> {
         win32::detect_active_dialog()
+    }
+
+    fn active_dialog_for_hwnd(&self, target_hwnd: isize) -> Option<DialogContext> {
+        win32::detect_dialog_for_hwnd(target_hwnd)
     }
 
     fn is_foreground(&self, dialog: &DialogContext) -> bool {
@@ -427,10 +443,11 @@ mod win32 {
         SHGetPathFromIDListW, SID_STopLevelBrowser, ShellWindows,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        BM_CLICK, BS_DEFPUSHBUTTON, EnumChildWindows, GA_ROOT, GW_HWNDNEXT, GWL_ID, GWL_STYLE,
-        GetAncestor, GetClassNameW, GetDlgItem, GetForegroundWindow, GetTopWindow, GetWindow,
-        GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IDOK,
-        IsWindowVisible, PostMessageW, SendMessageW, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
+        AllowSetForegroundWindow, BM_CLICK, BS_DEFPUSHBUTTON, EnumChildWindows, GA_ROOT,
+        GW_HWNDNEXT, GWL_ID, GWL_STYLE, GetAncestor, GetClassNameW, GetDlgItem,
+        GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IDOK, IsIconic, IsWindow, IsWindowVisible,
+        PostMessageW, SendMessageW, SetForegroundWindow, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN,
         WM_KEYUP, WM_SETTEXT,
     };
     use windows_core::{BOOL, Interface, PWSTR};
@@ -604,12 +621,28 @@ mod win32 {
     }
 
     pub(super) fn detect_active_dialog() -> Option<DialogContext> {
-        let fg = unsafe { GetForegroundWindow() };
-        if fg.is_invalid() {
+        detect_dialog_for_hwnd(0)
+    }
+
+    pub(super) fn detect_dialog_for_hwnd(target_hwnd: isize) -> Option<DialogContext> {
+        let seed = if target_hwnd != 0 {
+            let candidate = HWND(target_hwnd as *mut _);
+            if unsafe { IsWindow(Some(candidate)).as_bool() } {
+                candidate
+            } else {
+                unsafe { GetForegroundWindow() }
+            }
+        } else {
+            unsafe { GetForegroundWindow() }
+        };
+        if seed.is_invalid() {
             return None;
         }
-        let root = unsafe { GetAncestor(fg, GA_ROOT) };
-        let hwnd = if root.is_invalid() { fg } else { root };
+        let root = unsafe { GetAncestor(seed, GA_ROOT) };
+        let hwnd = if root.is_invalid() { seed } else { root };
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
+            return None;
+        }
         if window_class_name(hwnd) != "#32770" {
             return None;
         }
@@ -637,6 +670,39 @@ mod win32 {
             app_name,
             kind,
         })
+    }
+
+    pub(super) fn restore_dialog_focus_and_wait(
+        dialog: &DialogContext,
+        hide_launcher: impl FnOnce(),
+    ) -> bool {
+        let hwnd = HWND(dialog.hwnd as *mut _);
+        if hwnd.0.is_null()
+            || !unsafe { IsWindow(Some(hwnd)).as_bool() }
+            || !unsafe { IsWindowVisible(hwnd).as_bool() }
+        {
+            hide_launcher();
+            return false;
+        }
+        if dialog.process_id != 0 {
+            unsafe {
+                let _ = AllowSetForegroundWindow(dialog.process_id);
+            }
+        }
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        hide_launcher();
+        for _ in 0..12 {
+            if is_dialog_foreground(dialog.hwnd) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        is_dialog_foreground(dialog.hwnd)
     }
 
     pub(super) fn is_dialog_foreground(dialog_hwnd_raw: isize) -> bool {

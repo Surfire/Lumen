@@ -1,6 +1,8 @@
 //! Win32 panel window lifecycle, DPI positioning, and host message loop.
 
-use crate::actions::{ActionOutcome, activate_result, build_context_actions, execute_action};
+use crate::actions::{
+    ActionOutcome, activate_result, build_context_actions_localized, execute_action,
+};
 use crate::apps::AppCatalog;
 use crate::bookmarks::BookmarkLibrary;
 use crate::clipboard::{ClipboardHistoryStore, ClipboardTracker};
@@ -29,8 +31,7 @@ use crate::protocol::{
     UiToHost, UpdateStatusView,
 };
 use crate::quick_switch::{
-    DialogAdapter, DialogContext, DialogKind, SwitchOutcome, execute_quick_switch,
-    open_explorer_folders,
+    DialogAdapter, DialogContext, DialogKind, SwitchOutcome, open_explorer_folders,
 };
 use crate::scripts::{ScriptCatalog, ScriptEntry};
 use crate::search::{QueryState, SearchServices, evaluate_search, evaluate_search_with_services};
@@ -89,6 +90,25 @@ pub fn run_with_options(smoke: bool, onedrive_sample: Option<PathBuf>) -> Result
         let _ = onedrive_sample;
         anyhow::bail!("lumen-win desktop shell is only supported on Windows")
     }
+}
+
+/// Returns `true` for desktop/taskbar/tray/popup-menu window classes that must never
+/// replace the tracked external target application window.
+#[cfg(any(windows, test))]
+pub(crate) fn is_ignored_shell_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "TaskListThumbnailWnd"
+            | "Progman"
+            | "WorkerW"
+            | "#32768"
+            | "MultitaskingViewFrame"
+            | "Windows.UI.Core.CoreWindow"
+    )
 }
 
 /// Hydration lifecycle notification posted back from a background worker to `HostCore`.
@@ -189,6 +209,11 @@ pub enum HostEffect {
     LaunchVerifiedUpdate {
         path: PathBuf,
         expected_sha256: String,
+    },
+    ExecuteQuickSwitch {
+        dialog: DialogContext,
+        path: PathBuf,
+        is_dir: bool,
     },
 }
 
@@ -581,7 +606,7 @@ impl HostCore {
         self.ai_card_open = false;
         self.script_card_open = false;
 
-        self.active_dialog = self.dialog_adapter.active_dialog();
+        self.active_dialog = self.dialog_adapter.active_dialog_for_hwnd(foreground_hwnd);
         self.quick_switch_folders = if self.active_dialog.is_some() {
             let explorer = {
                 let adapter_folders = self.dialog_adapter.open_explorer_folders();
@@ -874,10 +899,28 @@ impl HostCore {
                 effects
             }
             UiToHost::SetHotKey { modifiers, vk } => {
-                self.settings.hotkey = HotKeyConfig { modifiers, vk };
+                let clean_mods = modifiers & 0x000F;
+                let is_function_key = (0x70..=0x87).contains(&vk);
+                if vk == 0 || vk > 0xFE || (clean_mods == 0 && !is_function_key) {
+                    let msg = if self.is_zh() {
+                        "快捷键无效，请搭配 Ctrl / Alt / Shift / Win 或使用功能键"
+                    } else {
+                        "Invalid shortcut: combine with Ctrl / Alt / Shift / Win or use an F-key"
+                    };
+                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                }
+                self.settings.hotkey = HotKeyConfig {
+                    modifiers: clean_mods,
+                    vk,
+                };
+                self.hotkey_status = HotKeyStatus {
+                    active: false,
+                    shortcut: self.settings.hotkey.format_shortcut(),
+                    conflict: None,
+                };
                 let mut effects = self.persist_settings();
-                effects.push(HostEffect::RebindHotKey(self.settings.hotkey));
                 effects.push(self.settings_snapshot_effect());
+                effects.push(HostEffect::RebindHotKey(self.settings.hotkey));
                 effects
             }
             UiToHost::ImeComposition { active } => {
@@ -1383,7 +1426,8 @@ impl HostCore {
         let Some(row) = self.results.get(self.selected_index).cloned() else {
             return Vec::new();
         };
-        let items = build_context_actions(&row, self.settings.default_file_action);
+        let items =
+            build_context_actions_localized(&row, self.settings.default_file_action, self.is_zh());
         if items.is_empty() {
             return Vec::new();
         }
@@ -1779,44 +1823,16 @@ impl HostCore {
         path: &str,
         is_dir: bool,
     ) -> Vec<HostEffect> {
-        match execute_quick_switch(
-            self.dialog_adapter.as_ref(),
-            &dialog,
-            Path::new(path),
-            is_dir,
-        ) {
-            Ok(
-                SwitchOutcome::Switched
-                | SwitchOutcome::SwitchedFolder
-                | SwitchOutcome::SelectedFile
-                | SwitchOutcome::SwitchedDirectoryPreservingName,
-            ) => {
-                self.dismiss_transient_state();
-                vec![HostEffect::HideFloatingPreview, HostEffect::HidePanel]
-            }
-            Ok(SwitchOutcome::AbortedFocusLost) => {
-                self.active_dialog = None;
-                self.quick_switch_folders.clear();
-                self.refresh_results();
-                vec![
-                    toast_error("Target file dialog lost focus; Quick Switch aborted"),
-                    self.state_update_effect(),
-                    HostEffect::ResizePanel,
-                ]
-            }
-            Ok(SwitchOutcome::NoActiveDialog) => {
-                self.active_dialog = None;
-                self.quick_switch_folders.clear();
-                self.refresh_results();
-                vec![
-                    toast_error("Target file dialog is no longer active"),
-                    self.state_update_effect(),
-                    HostEffect::ResizePanel,
-                ]
-            }
-            Ok(SwitchOutcome::Unsupported(reason)) => vec![toast_error(reason)],
-            Err(err) => vec![toast_error(err.to_string())],
-        }
+        self.dismiss_transient_state();
+        vec![
+            HostEffect::HideFloatingPreview,
+            HostEffect::ExecuteQuickSwitch {
+                dialog,
+                path: PathBuf::from(path),
+                is_dir,
+            },
+            HostEffect::HidePanel,
+        ]
     }
 
     fn open_inline_preview_for_path(
@@ -2004,9 +2020,19 @@ impl HostCore {
                         kind: ResultKind::QuickSwitchFolder,
                         availability: Some("local".to_string()),
                         category_badge: Some(if folder.pinned {
-                            "Pinned".to_string()
+                            if self.is_zh() {
+                                "置顶目录"
+                            } else {
+                                "Pinned"
+                            }
+                            .to_string()
                         } else {
-                            "Explorer".to_string()
+                            if self.is_zh() {
+                                "当前窗口"
+                            } else {
+                                "Explorer"
+                            }
+                            .to_string()
                         }),
                         icon_data_uri,
                         symbol: Some("folder".to_string()),
@@ -2829,6 +2855,7 @@ mod windows_host {
     use crate::webview::{WebViewConfig, WebViewHost};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::sync::atomic::AtomicIsize;
     use std::sync::mpsc::{self, Receiver, Sender};
     use windows::Win32::Foundation::{
         COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE,
@@ -2852,6 +2879,7 @@ mod windows_host {
         OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
+    use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
@@ -2861,14 +2889,16 @@ mod windows_host {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        FindWindowW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-        GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-        WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-        WM_DPICHANGED, WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_NCCREATE,
-        WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
+        EVENT_SYSTEM_FOREGROUND, FindWindowW, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA,
+        GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IDC_ARROW, IsIconic, IsWindow, IsWindowVisible,
+        LoadCursorW, MSG, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
+        SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+        WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+        WM_NCCREATE, WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
         WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     use windows::core::{PCWSTR, PWSTR, w};
@@ -3163,9 +3193,53 @@ mod windows_host {
         }
     }
 
+    static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    fn hwnd_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    unsafe extern "system" fn foreground_win_event_proc(
+        _hook: HWINEVENTHOOK,
+        event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        _id_child: i32,
+        _id_event_thread: u32,
+        _dwms_event_time: u32,
+    ) {
+        if event != EVENT_SYSTEM_FOREGROUND
+            || id_object != OBJID_WINDOW.0
+            || hwnd.0.is_null()
+            || !unsafe { IsWindow(Some(hwnd)).as_bool() }
+        {
+            return;
+        }
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        let target = if root.0.is_null() { hwnd } else { root };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(target, Some(&mut pid));
+        }
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        let class_name = hwnd_class_name(target);
+        if super::is_ignored_shell_window_class(&class_name) {
+            return;
+        }
+        LAST_EXTERNAL_HWND.store(target.0 as isize, Ordering::Release);
+    }
+
     struct ShellRuntime {
         hwnd: Cell<isize>,
         floating_hwnd: Cell<isize>,
+        win_event_hook: Cell<isize>,
         core: RefCell<HostCore>,
         main_webview: RefCell<Option<WebViewHost>>,
         floating_webview: RefCell<Option<WebViewHost>>,
@@ -3209,14 +3283,28 @@ mod windows_host {
             // Drop previous registration before attempting the new shortcut.
             *self.hotkey.borrow_mut() = None;
             let reg = HotKeyRegistration::register(Some(hwnd), HOTKEY_ID, config);
-            let status = reg.status().clone();
+            let mut status = reg.status().clone();
             *self.hotkey.borrow_mut() = Some(reg);
+            if self.core.borrow().is_zh()
+                && let Some(raw) = status.conflict.as_deref()
+            {
+                let zh_msg = if raw.contains("already registered") {
+                    format!(
+                        "{} 已被其他程序或远程桌面占用，请更换快捷键（如 Ctrl+Space）",
+                        status.shortcut
+                    )
+                } else {
+                    format!("注册快捷键 {} 失败：{raw}", status.shortcut)
+                };
+                status.conflict = Some(zh_msg);
+            }
             self.core.borrow_mut().set_hotkey_status(status.clone());
             if let Some(conflict) = status.conflict {
                 self.send_toast(conflict, true);
             }
             let state_msg = self.core.borrow().state_update_message();
             self.send_to_ui(state_msg);
+            self.push_settings_snapshot();
         }
 
         fn send_to_ui(&self, msg: HostToUi) {
@@ -3321,16 +3409,80 @@ mod windows_host {
                     || Some(hwnd) == self.settings_window.hwnd())
         }
 
+        fn is_usable_external_root(&self, root: HWND, check_toolwindow: bool) -> bool {
+            if root.0.is_null()
+                || self.is_own_window(root)
+                || !unsafe { IsWindow(Some(root)).as_bool() }
+                || !unsafe { IsWindowVisible(root).as_bool() }
+                || unsafe { IsIconic(root).as_bool() }
+            {
+                return false;
+            }
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(root, Some(&mut pid));
+            }
+            if pid == 0 || pid == std::process::id() {
+                return false;
+            }
+            let class_name = hwnd_class_name(root);
+            if super::is_ignored_shell_window_class(&class_name) {
+                return false;
+            }
+            if check_toolwindow && class_name != "#32770" {
+                let ex_style = unsafe { GetWindowLongW(root, GWL_EXSTYLE) } as u32;
+                if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn resolve_target_foreground_hwnd(&self) -> isize {
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.0.is_null() {
+                let root = unsafe { GetAncestor(fg, GA_ROOT) };
+                let target = if root.0.is_null() { fg } else { root };
+                if self.is_usable_external_root(target, false) {
+                    LAST_EXTERNAL_HWND.store(target.0 as isize, Ordering::Release);
+                    return target.0 as isize;
+                }
+            }
+
+            let tracked_raw = LAST_EXTERNAL_HWND.load(Ordering::Acquire);
+            if tracked_raw != 0 {
+                let tracked = HWND(tracked_raw as *mut core::ffi::c_void);
+                let root = unsafe { GetAncestor(tracked, GA_ROOT) };
+                let target = if root.0.is_null() { tracked } else { root };
+                if self.is_usable_external_root(target, false) {
+                    return target.0 as isize;
+                }
+            }
+
+            let mut cur = match unsafe { GetTopWindow(None) } {
+                Ok(hwnd) => hwnd,
+                Err(_) => return 0,
+            };
+            for _ in 0..64 {
+                if cur.0.is_null() {
+                    break;
+                }
+                if self.is_usable_external_root(cur, true) {
+                    return cur.0 as isize;
+                }
+                cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
+                    Ok(next) => next,
+                    Err(_) => break,
+                };
+            }
+            0
+        }
+
         fn show_panel(self: &Rc<Self>) {
             let Some(hwnd) = self.main_hwnd() else {
                 return;
             };
-            let prev_hwnd = unsafe { GetForegroundWindow() };
-            let prev_isize = if prev_hwnd.0.is_null() || self.is_own_window(prev_hwnd) {
-                0
-            } else {
-                prev_hwnd.0 as isize
-            };
+            let prev_isize = self.resolve_target_foreground_hwnd();
 
             let (selection_enabled, tracker_handle, fresh_clip) = {
                 let core = self.core.borrow();
@@ -3907,6 +4059,43 @@ mod windows_host {
             }
         }
 
+        fn execute_quick_switch_effect(&self, dialog: &DialogContext, path: &Path, is_dir: bool) {
+            self.hide_floating_preview();
+            if !crate::quick_switch::Win32DialogAdapter::restore_dialog_focus_and_wait(
+                dialog,
+                || {
+                    self.hide_panel();
+                },
+            ) {
+                let msg = if self.core.borrow().is_zh() {
+                    "目标文件对话框已失去焦点或已关闭，无法完成快速切换"
+                } else {
+                    "Target file dialog lost focus; Quick Switch aborted"
+                };
+                self.send_toast(msg, true);
+                return;
+            }
+            let adapter = crate::quick_switch::Win32DialogAdapter::new();
+            match crate::quick_switch::execute_quick_switch(&adapter, dialog, path, is_dir) {
+                Ok(
+                    SwitchOutcome::Switched
+                    | SwitchOutcome::SwitchedFolder
+                    | SwitchOutcome::SelectedFile
+                    | SwitchOutcome::SwitchedDirectoryPreservingName,
+                ) => {}
+                Ok(SwitchOutcome::AbortedFocusLost | SwitchOutcome::NoActiveDialog) => {
+                    let msg = if self.core.borrow().is_zh() {
+                        "目标文件对话框已失去焦点或已关闭，无法完成快速切换"
+                    } else {
+                        "Target file dialog lost focus or closed"
+                    };
+                    self.send_toast(msg, true);
+                }
+                Ok(SwitchOutcome::Unsupported(reason)) => self.send_toast(reason, true),
+                Err(err) => self.send_toast(err.to_string(), true),
+            }
+        }
+
         fn paste_text_into_target(&self, text: &str, target_hwnd: isize) {
             match write_clipboard_text_with_seq(text) {
                 Ok(seq) => {
@@ -4275,6 +4464,13 @@ mod windows_host {
                             );
                         }
                     }
+                    HostEffect::ExecuteQuickSwitch {
+                        dialog,
+                        path,
+                        is_dir,
+                    } => {
+                        self.execute_quick_switch_effect(&dialog, &path, is_dir);
+                    }
                 }
             }
         }
@@ -4282,6 +4478,12 @@ mod windows_host {
         fn shutdown(&self) {
             if self.shutting_down.replace(true) {
                 return;
+            }
+            let hook_raw = self.win_event_hook.replace(0);
+            if hook_raw != 0 {
+                unsafe {
+                    let _ = UnhookWinEvent(HWINEVENTHOOK(hook_raw as *mut core::ffi::c_void));
+                }
             }
             {
                 let mut core = self.core.borrow_mut();
@@ -4399,6 +4601,7 @@ mod windows_host {
         let runtime = Rc::new(ShellRuntime {
             hwnd: Cell::new(0),
             floating_hwnd: Cell::new(0),
+            win_event_hook: Cell::new(0),
             core: RefCell::new(core),
             main_webview: RefCell::new(None),
             floating_webview: RefCell::new(None),
@@ -4445,6 +4648,22 @@ mod windows_host {
         apply_window_theme_and_corners(hwnd, effective_dark);
 
         let _ = unsafe { AddClipboardFormatListener(hwnd) };
+
+        // Track non-Lumen/non-taskbar foreground windows so tray clicks retain Quick Switch & selection targets.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground_win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !hook.is_invalid() {
+            runtime.win_event_hook.set(hook.0 as isize);
+        }
 
         // Install system tray icon and global hotkey.
         runtime.tray.borrow_mut().install(hwnd, WM_APP_TRAY)?;
@@ -6990,6 +7209,131 @@ mod tests {
         assert!(rel_eff.iter().any(|e| matches!(
             e,
             HostEffect::OpenUrl(url) if url == RELEASES_PAGE_URL
+        )));
+    }
+
+    #[test]
+    fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l10n() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+
+        // 1. SetHotKey updates SettingsSnapshot immediately BEFORE RebindHotKey runs and rejects invalid hotkeys.
+        let invalid = core.handle_ui_message(UiToHost::SetHotKey {
+            modifiers: 0,
+            vk: b'K' as u32,
+        });
+        assert!(invalid.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )));
+        assert!(
+            !invalid
+                .iter()
+                .any(|e| matches!(e, HostEffect::RebindHotKey(_)))
+        );
+
+        let valid = core.handle_ui_message(UiToHost::SetHotKey {
+            modifiers: 0x0002,
+            vk: 0x20,
+        });
+        let snap_pos = valid
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                        if s.hotkey_modifiers == 0x0002
+                            && s.hotkey_vk == 0x20
+                            && s.hotkey_status.as_ref().is_some_and(|st| st.shortcut == "Ctrl+Space")
+                )
+            })
+            .expect("SetHotKey must push updated SettingsSnapshot with Ctrl+Space");
+        let rebind_pos = valid
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    HostEffect::RebindHotKey(cfg) if cfg.modifiers == 0x0002 && cfg.vk == 0x20
+                )
+            })
+            .expect("SetHotKey must emit RebindHotKey");
+        assert!(
+            snap_pos < rebind_pos,
+            "SettingsSnapshot must precede RebindHotKey so live registration has the final say"
+        );
+
+        // 2. Shell/taskbar/tray classes are filtered so tray clicks preserve previous user window.
+        for shell_cls in [
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow",
+            "TopLevelWindowForOverflowXamlIsland",
+            "Progman",
+            "WorkerW",
+            "#32768",
+        ] {
+            assert!(
+                is_ignored_shell_window_class(shell_cls),
+                "expected ignored shell class {shell_cls}"
+            );
+        }
+        for app_cls in [
+            "#32770",
+            "Chrome_WidgetWin_1",
+            "Notepad",
+            "ApplicationFrameWindow",
+        ] {
+            assert!(
+                !is_ignored_shell_window_class(app_cls),
+                "unexpectedly ignored app class {app_cls}"
+            );
+        }
+
+        // 3. QuickSwitchSelect transfers dialog focus while Lumen still holds foreground lock, then hides Lumen.
+        let _ = core.prepare_for_show();
+        let qs = core.handle_ui_message(UiToHost::QuickSwitchSelect {
+            path: temp.0.display().to_string(),
+            is_dir: true,
+        });
+        let exec_pos = qs
+            .iter()
+            .position(|e| matches!(e, HostEffect::ExecuteQuickSwitch { .. }))
+            .expect("QuickSwitchSelect must emit ExecuteQuickSwitch");
+        let hide_pos = qs
+            .iter()
+            .position(|e| matches!(e, HostEffect::HidePanel))
+            .expect("QuickSwitchSelect must emit HidePanel");
+        assert!(
+            exec_pos < hide_pos,
+            "ExecuteQuickSwitch must hand off foreground lock BEFORE trailing HidePanel"
+        );
+
+        // 4. Ctrl+K context menu uses localized Chinese labels when locale is zh-CN.
+        let _ = core.handle_ui_message(UiToHost::SetLocale {
+            locale: Some("zh-CN".to_string()),
+        });
+        core.results = vec![ResultRow {
+            id: "f-zh".to_string(),
+            title: "note.txt".to_string(),
+            subtitle: r"C:\Users\alice\note.txt".to_string(),
+            path: Some(r"C:\Users\alice\note.txt".to_string()),
+            kind: ResultKind::File,
+            availability: Some("local".to_string()),
+            category_badge: Some("TXT".to_string()),
+            icon_data_uri: None,
+            symbol: None,
+            snippet: None,
+            has_preview: true,
+            highlight_ranges: Vec::new(),
+        }];
+        core.selected_index = 0;
+        let menu_zh = core.handle_ui_message(UiToHost::ToggleContextMenu);
+        assert!(menu_zh.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+                if items.iter().any(|i| i.label == "打开")
+                    && items.iter().any(|i| i.label == "在资源管理器中显示")
+                    && !items.iter().any(|i| i.label == "Reveal in Explorer")
         )));
     }
 }

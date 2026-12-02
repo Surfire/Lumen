@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! CLI and desktop host entrypoint for `lumen-win`.
 
 use anyhow::Result;
@@ -32,5 +33,25 @@ fn main() -> Result<()> {
         }
     }
 
+    if smoke {
+        #[cfg(windows)]
+        attach_parent_console_if_needed();
+    }
+
     lumen_win::shell::run_with_options(smoke, onedrive_sample)
+}
+
+#[cfg(windows)]
+fn attach_parent_console_if_needed() {
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+
+    let has_stdout =
+        unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
+    if !has_stdout {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 }

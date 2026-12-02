@@ -298,7 +298,7 @@ impl<'a> PdfDoc<'a> {
             if let Some(idx_arr) = dict.get(b"Index".as_slice()).and_then(PdfObj::as_array) {
                 ensure!(idx_arr.len() % 2 == 0, "odd /Index array in /XRef stream");
                 let mut pairs = Vec::with_capacity(idx_arr.len() / 2);
-                for pair in idx_arr.chunks_exact(2) {
+                for pair in idx_arr.as_chunks::<2>().0 {
                     let first = u64::try_from(pair[0].as_i64().context("bad /Index start")?)?;
                     let count = u64::try_from(pair[1].as_i64().context("bad /Index count")?)?;
                     pairs.push((first, count));
@@ -1788,8 +1788,10 @@ fn parse_cmap_hex(tok: &[u8]) -> Option<Vec<u8>> {
 fn decode_cmap_dst(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         char::decode_utf16(units)
             .filter_map(Result::ok)
@@ -1846,8 +1848,10 @@ impl FontDecoder {
         }
         if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len().is_multiple_of(2) {
             let units = bytes[2..]
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]));
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c));
             for ch in char::decode_utf16(units).flatten() {
                 if ch != '\0' {
                     out.push(ch);

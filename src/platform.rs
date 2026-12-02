@@ -13,7 +13,7 @@ use std::time::Duration;
 
 #[cfg(windows)]
 #[path = "platform_windows.rs"]
-mod windows;
+pub(crate) mod windows;
 
 pub fn availability(path: &Path, meta: &fs::Metadata) -> &'static str {
     classify(path, dataless(meta))

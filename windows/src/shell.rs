@@ -316,7 +316,9 @@ pub trait OfflineGemmaDialogAdapter {
 fn parse_win32_filter_specs(filter: &str) -> Vec<(String, String)> {
     let parts: Vec<&str> = filter.split('\0').filter(|s| !s.is_empty()).collect();
     parts
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| (pair[0].to_string(), pair[1].to_string()))
         .collect()
 }

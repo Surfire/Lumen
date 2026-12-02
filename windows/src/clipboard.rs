@@ -923,14 +923,24 @@ pub(crate) fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let dst_row = &mut rgba[y * w_usize * 4..(y + 1) * w_usize * 4];
 
         if bpp == 24 {
-            for (src, dst) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+            for (src, dst) in src_row
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = src[2];
                 dst[1] = src[1];
                 dst[2] = src[0];
                 dst[3] = 255;
             }
         } else if let Some((r_mask, g_mask, b_mask, a_mask)) = masks {
-            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            for (src, dst) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
                 let px = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
                 dst[0] = extract_mask_channel(px, r_mask);
                 dst[1] = extract_mask_channel(px, g_mask);
@@ -946,7 +956,12 @@ pub(crate) fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 };
             }
         } else {
-            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            for (src, dst) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
                 let a = src[3];
                 if a != 0 {
                     any_nonzero_alpha = true;
@@ -961,7 +976,7 @@ pub(crate) fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
     // Many Windows producers write 32bpp BI_RGB (BGRX) with alpha=0 for opaque images.
     if bpp == 32 && masks.is_none() && !any_nonzero_alpha {
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }
@@ -1001,7 +1016,7 @@ pub(crate) fn rgba_to_dib(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8
 
     for y in (0..height as usize).rev() {
         let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
-        for px in src_row.chunks_exact(4) {
+        for px in src_row.as_chunks::<4>().0 {
             dib.push(px[2]);
             dib.push(px[1]);
             dib.push(px[0]);
@@ -1063,7 +1078,7 @@ pub(crate) fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Ve
         return None;
     }
 
-    let opaque = rgba.chunks_exact(4).all(|px| px[3] == 255);
+    let opaque = rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
     let (color_type, channels) = if opaque { (2u8, 3usize) } else { (6u8, 4usize) };
     let scanline_payload = (width as usize).checked_mul(channels)?;
     let raw_len = (height as usize).checked_mul(1 + scanline_payload)?;
@@ -1072,7 +1087,7 @@ pub(crate) fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Ve
     if opaque {
         for row in rgba.chunks_exact(rgba_row_bytes) {
             scanlines.push(0u8); // filter None
-            for px in row.chunks_exact(4) {
+            for px in row.as_chunks::<4>().0 {
                 scanlines.push(px[0]);
                 scanlines.push(px[1]);
                 scanlines.push(px[2]);
@@ -1283,7 +1298,7 @@ pub(crate) fn parse_cf_hdrop_bytes(data: &[u8]) -> Option<Vec<String>> {
 
     if f_wide {
         let mut current = Vec::new();
-        for pair in payload.chunks_exact(2) {
+        for pair in payload.as_chunks::<2>().0 {
             let unit = u16::from_le_bytes([pair[0], pair[1]]);
             if unit == 0 {
                 if current.is_empty() {
@@ -2206,7 +2221,7 @@ mod tests {
         let w = 400u32;
         let h = 200u32;
         let mut opaque_rgba = vec![0u8; (w * h * 4) as usize];
-        for px in opaque_rgba.chunks_exact_mut(4) {
+        for px in opaque_rgba.as_chunks_mut::<4>().0 {
             px[0] = 0x20;
             px[1] = 0x80;
             px[2] = 0xE0;

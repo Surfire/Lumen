@@ -36,6 +36,7 @@ const APP_PDF_HELPER: &str = "LumenPdfExtractor";
 const APP_IMAGE_OCR_HELPER: &str = "LumenImageOcrExtractor";
 // Bump this only when PDF extraction changes the indexed text format. Binary
 // rebuilds, code signatures and app installs are compatible with this ID.
+#[cfg_attr(windows, allow(dead_code))]
 const APP_PDF_FORMAT: &str = "lumen-pdf:pdfkit-text-v2";
 
 fn is_app_pdf_helper(path: &Path) -> bool {
@@ -148,6 +149,7 @@ impl ImageOcrExtractor {
 
 #[derive(PartialEq, Eq)]
 enum PdfBackend {
+    #[cfg_attr(windows, allow(dead_code))]
     Bundled {
         executable: PathBuf,
         binary_stamp: String,
@@ -166,6 +168,7 @@ pub(super) struct PdfExtractor {
 }
 
 impl PdfExtractor {
+    #[cfg_attr(windows, allow(dead_code))]
     fn bundled() -> Result<Self> {
         let engine = fs::canonicalize(std::env::current_exe()?)?;
         let executable = engine.with_file_name(APP_PDF_HELPER);

@@ -60,6 +60,8 @@ impl Drop for HandleGuard {
     }
 }
 
+use crate::platform::windows::{CloseHandle, CreateFileW, DeviceIoControl};
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLogicalDriveStringsW(buffer_length: u32, buffer: *mut u16) -> u32;
@@ -79,26 +81,7 @@ unsafe extern "system" {
         file_system_name_buffer: *mut u16,
         file_system_name_size: u32,
     ) -> i32;
-    fn CreateFileW(
-        file_name: *const u16,
-        desired_access: u32,
-        share_mode: u32,
-        security_attributes: *mut c_void,
-        creation_disposition: u32,
-        flags_and_attributes: u32,
-        template_file: *mut c_void,
-    ) -> *mut c_void;
-    fn DeviceIoControl(
-        device: *mut c_void,
-        io_control_code: u32,
-        in_buffer: *const c_void,
-        in_buffer_size: u32,
-        out_buffer: *mut c_void,
-        out_buffer_size: u32,
-        bytes_returned: *mut u32,
-        overlapped: *mut c_void,
-    ) -> i32;
-    fn CloseHandle(object: *mut c_void) -> i32;
+
     fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> FarProc;
     fn GetSystemTimeAsFileTime(system_time_as_file_time: *mut FileTime);
@@ -209,7 +192,7 @@ fn probe_drive_bus_type(drive: u8) -> Option<u32> {
             device_path.as_ptr(),
             0,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            null_mut(),
+            std::ptr::null(),
             OPEN_EXISTING,
             0,
             null_mut(),

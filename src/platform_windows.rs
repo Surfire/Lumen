@@ -100,7 +100,7 @@ struct SystemPowerStatus {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn CreateFileW(
+    pub(crate) fn CreateFileW(
         file_name: *const u16,
         desired_access: u32,
         share_mode: u32,
@@ -109,7 +109,17 @@ unsafe extern "system" {
         flags_and_attributes: u32,
         template_file: RawHandle,
     ) -> RawHandle;
-    fn CloseHandle(object: RawHandle) -> i32;
+    pub(crate) fn CloseHandle(object: RawHandle) -> i32;
+    pub(crate) fn DeviceIoControl(
+        device: RawHandle,
+        io_control_code: u32,
+        in_buffer: *const c_void,
+        in_buffer_size: u32,
+        out_buffer: *mut c_void,
+        out_buffer_size: u32,
+        bytes_returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
     fn GetFileInformationByHandle(
         file: RawHandle,
         file_information: *mut ByHandleFileInformation,

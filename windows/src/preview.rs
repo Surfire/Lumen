@@ -2650,7 +2650,8 @@ fn sniff_heif_brand(bytes: &[u8]) -> Option<&'static str> {
     let major = bytes.get(header..header + 4)?;
     let compatible = bytes.get(header + 8..size)?;
     let mut heif = false;
-    for brand in std::iter::once(major).chain(compatible.chunks_exact(4)) {
+    for brand in std::iter::once(major).chain(compatible.as_chunks::<4>().0.iter().map(|c| &c[..]))
+    {
         match brand {
             b"heic" | b"heix" | b"hevc" | b"hevx" => return Some("image/heic"),
             b"mif1" | b"msf1" => heif = true,
@@ -3281,7 +3282,7 @@ mod win_native {
         let len = usize::try_from(stride.checked_mul(height)?).ok()?;
         let mut pixels = vec![0u8; len];
         unsafe { bgra.CopyPixels(ptr::null(), stride, &mut pixels) }.ok()?;
-        let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 255);
+        let has_alpha = pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 255);
         Some((has_alpha, Some(bgra)))
     }
 

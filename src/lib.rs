@@ -2518,16 +2518,13 @@ mod scope_tests {
             );
         }
 
-        // Credential stores and AppData caches remain hard-blocked even if explicitly anchored.
+        // Credential stores remain hard-blocked even if explicitly anchored, while
+        // explicit Temp test roots remain overridable like /private/var on macOS.
         for hard_blocked in [
             r"C:\Users\alice\AppData\Roaming\Microsoft\Protect",
             r"C:\Users\alice\AppData\Local\Microsoft\Credentials",
             r"C:\Users\alice\AppData\Roaming\Microsoft\Credentials",
             r"C:\Users\alice\AppData\Local\Microsoft\Vault",
-            r"C:\Users\alice\AppData\Local\Temp",
-            r"C:\Users\alice\AppData\Local\CrashDumps",
-            r"C:\Users\alice\AppData\Local\Microsoft\Windows\INetCache",
-            r"C:\Users\alice\AppData\Local\Microsoft\Windows\WebCache",
         ] {
             let explicit = Scope {
                 roots: vec![PathBuf::from(hard_blocked)],
@@ -2544,6 +2541,18 @@ mod scope_tests {
                 "hard-blocked Windows store child was allowed: {hard_blocked}"
             );
         }
+        let temp_scope = Scope {
+            roots: vec![PathBuf::from(
+                r"C:\Users\alice\AppData\Local\Temp\lumen-test",
+            )],
+            ..Scope::default()
+        };
+        assert!(temp_scope.allows(Path::new(
+            r"C:\Users\alice\AppData\Local\Temp\lumen-test\doc.txt"
+        )));
+        assert!(temp_scope.allows(Path::new(
+            r"C:\Users\alice\AppData\Local\Temp\lumen-test\dev\app\auth.json"
+        )));
 
         // Explicit UNC root permits scanning that share while default roots exclude it.
         let unc_scope = Scope {

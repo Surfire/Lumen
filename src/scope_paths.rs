@@ -424,12 +424,7 @@ pub(crate) fn is_windows_appdata_blocked_segments(segments: &[&str]) -> bool {
             .get(idx)
             .is_some_and(|seg| seg.eq_ignore_ascii_case(expected))
     };
-    (eq(0, "local") && (eq(1, "temp") || eq(1, "crashdumps")))
-        || (eq(0, "local")
-            && eq(1, "microsoft")
-            && (eq(2, "credentials")
-                || eq(2, "vault")
-                || (eq(2, "windows") && (eq(3, "inetcache") || eq(3, "webcache")))))
+    (eq(0, "local") && eq(1, "microsoft") && (eq(2, "credentials") || eq(2, "vault")))
         || (eq(0, "roaming") && eq(1, "microsoft") && (eq(2, "protect") || eq(2, "credentials")))
 }
 
@@ -665,7 +660,17 @@ pub(crate) fn has_im_internal_segment(path: &Path) -> bool {
 
 pub(crate) fn is_sensitive_credential_file(path: &Path) -> bool {
     #[cfg(windows)]
-    let in_app_store = home_library_tail(path).is_some() || home_appdata_tail(path).is_some();
+    let in_app_store = home_library_tail(path).is_some()
+        || home_appdata_tail(path).is_some_and(|tail| {
+            let mut parts = tail.components();
+            !(matches!(
+                parts.next(),
+                Some(Component::Normal(a)) if a.to_str().is_some_and(|s| s.eq_ignore_ascii_case("Local"))
+            ) && matches!(
+                parts.next(),
+                Some(Component::Normal(b)) if b.to_str().is_some_and(|s| s.eq_ignore_ascii_case("Temp"))
+            ))
+        });
     #[cfg(not(windows))]
     let in_app_store = home_library_tail(path).is_some();
     if !has_dot_component(path) && !in_app_store {
@@ -984,6 +989,17 @@ mod tests {
     #[test]
     fn windows_appdata_blocked_and_curated_patterns_match_cross_platform() {
         for blocked in [
+            &["Roaming", "Microsoft", "Protect", "S-1-5-21"][..],
+            &["Local", "Microsoft", "Credentials", "blob"],
+            &["Roaming", "Microsoft", "Credentials", "blob"],
+            &["Local", "Microsoft", "Vault", "Policy.vpol"],
+        ] {
+            assert!(
+                is_windows_appdata_blocked_segments(blocked),
+                "expected blocked: {blocked:?}"
+            );
+        }
+        for allowed in [
             &["Local", "Temp"][..],
             &["Local", "Temp", "nested", "a.tmp"],
             &["local", "crashdumps", "app.dmp"],
@@ -995,25 +1011,14 @@ mod tests {
                 "WebCache",
                 "WebCacheV01.dat",
             ],
-            &["Roaming", "Microsoft", "Protect", "S-1-5-21"],
-            &["Local", "Microsoft", "Credentials", "blob"],
-            &["Roaming", "Microsoft", "Credentials", "blob"],
-            &["Local", "Microsoft", "Vault", "Policy.vpol"],
-        ] {
-            assert!(
-                is_windows_appdata_blocked_segments(blocked),
-                "expected blocked: {blocked:?}"
-            );
-        }
-        for allowed in [
-            &["Roaming", "Microsoft", "Windows", "Start Menu", "Programs"][..],
+            &["Roaming", "Microsoft", "Windows", "Start Menu", "Programs"],
             &["Roaming", "Microsoft"],
             &["Local", "Microsoft", "Windows"],
             &["Local", "MyApp", "data.db"],
         ] {
             assert!(
                 !is_windows_appdata_blocked_segments(allowed),
-                "unexpectedly blocked: {allowed:?}"
+                "unexpectedly hard-blocked: {allowed:?}"
             );
         }
 

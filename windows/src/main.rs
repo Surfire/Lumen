@@ -57,6 +57,21 @@ fn main() -> Result<()> {
     lumen_win::shell::run_with_launch_options(opts.smoke, opts.onedrive_sample, opts.start_hidden)
 }
 
+#[cfg(windows)]
+fn attach_parent_console_if_needed() {
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+
+    let has_stdout =
+        unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
+    if !has_stdout {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,20 +107,5 @@ mod tests {
             }
         );
         assert!(parse_cli_args(args(&["--bogus"])).is_err());
-    }
-}
-
-#[cfg(windows)]
-fn attach_parent_console_if_needed() {
-    use windows::Win32::System::Console::{
-        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
-    };
-
-    let has_stdout =
-        unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
-    if !has_stdout {
-        unsafe {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-        }
     }
 }

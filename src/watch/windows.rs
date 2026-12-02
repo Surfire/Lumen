@@ -53,8 +53,9 @@ pub(super) fn parse_notify_buffer(
         }
         name_buf.clear();
         name_buf.reserve(name_bytes / 2);
-        for chunk in buf[name_start..name_end].chunks_exact(2) {
-            name_buf.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        let (chunks, _) = buf[name_start..name_end].as_chunks::<2>();
+        for chunk in chunks {
+            name_buf.push(u16::from_le_bytes(*chunk));
         }
         on_entry(action, &name_buf);
         if next_offset == 0 {
@@ -192,8 +193,9 @@ fn decode_usn_name(
         return None;
     }
     let mut out = Vec::with_capacity(name_len / 2);
-    for chunk in rec[name_off..name_end].chunks_exact(2) {
-        out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    let (chunks, _) = rec[name_off..name_end].as_chunks::<2>();
+    for chunk in chunks {
+        out.push(u16::from_le_bytes(*chunk));
     }
     Some(out)
 }
@@ -280,8 +282,8 @@ mod native {
     const DRIVE_FIXED: u32 = 3;
     const VOLUME_NAME_DOS: u32 = 0;
 
-    const FILE_ATTRIBUTE_TAG_INFO_CLASS: u32 = 9;
-    const FILE_ID_INFO_CLASS: u32 = 18;
+    const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
+    const FILE_ID_INFO_CLASS: i32 = 18;
     const FILE_ID_TYPE_64: u32 = 0;
     const FILE_ID_TYPE_128: u32 = 2;
 
@@ -293,16 +295,11 @@ mod native {
     const ERROR_PATH_NOT_FOUND: u32 = 3;
     const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_INVALID_HANDLE: u32 = 6;
-    const ERROR_NOT_READY: u32 = 21;
-    const ERROR_SHARING_VIOLATION: u32 = 32;
-    const ERROR_LOCK_VIOLATION: u32 = 33;
     const ERROR_NOT_SUPPORTED: u32 = 50;
     const ERROR_NETWORK_ACCESS_DENIED: u32 = 65;
     const ERROR_INVALID_PARAMETER: u32 = 87;
-    const ERROR_SEM_TIMEOUT: u32 = 121;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const ERROR_INVALID_NAME: u32 = 123;
-    const ERROR_BUSY: u32 = 170;
     const ERROR_DIRECTORY: u32 = 267;
     const ERROR_DELETE_PENDING: u32 = 303;
     const ERROR_OPERATION_ABORTED: u32 = 995;
@@ -444,7 +441,7 @@ mod native {
         ) -> u32;
         fn GetFileInformationByHandleEx(
             h_file: Handle,
-            file_information_class: u32,
+            file_information_class: i32,
             lp_file_information: *mut c_void,
             dw_buffer_size: u32,
         ) -> i32;
@@ -1347,18 +1344,9 @@ mod native {
         ) || error.kind() == io::ErrorKind::NotFound
         {
             AccessCheck::Changed
-        } else if matches!(
-            error.raw_os_error().map(|c| c as u32),
-            Some(
-                ERROR_SHARING_VIOLATION
-                    | ERROR_LOCK_VIOLATION
-                    | ERROR_BUSY
-                    | ERROR_NOT_READY
-                    | ERROR_SEM_TIMEOUT
-            )
-        ) {
-            AccessCheck::Transient
         } else {
+            // Treat sharing violations, locks, busy/not-ready, and File Provider
+            // hiccups as transient so they never wipe indexed subtrees to unverified.
             AccessCheck::Transient
         }
     }
@@ -1664,6 +1652,31 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn join_watch_with_nudge(
+        handle: std::thread::JoinHandle<crate::Result<()>>,
+        nudge_path: &std::path::Path,
+    ) -> crate::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let _ = std::fs::write(nudge_path, "nudge");
+        let mut renudged = false;
+        while !handle.is_finished() {
+            let now = std::time::Instant::now();
+            assert!(
+                now < deadline,
+                "watcher thread did not exit within 10s after receiver drop"
+            );
+            if !renudged
+                && deadline.saturating_duration_since(now) <= std::time::Duration::from_secs(8)
+            {
+                let _ = std::fs::write(nudge_path, "nudge2");
+                renudged = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        handle.join().unwrap()
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_live_watch_detects_create_modify_rename_delete_and_stops_cleanly() {
         use crate::{Scope, WatchEvent};
@@ -1773,10 +1786,7 @@ mod tests {
         });
 
         drop(rx);
-        // Trigger one harmless update or wait for watcher shutdown once channel drops;
-        // create a file so emit runs immediately if idle.
-        let _ = fs::write(root.join("stop_nudge.txt"), "nudge");
-        let exit = handle.join().unwrap();
+        let exit = join_watch_with_nudge(handle, &root.join("stop_nudge.txt"));
         assert!(exit.is_err());
     }
 
@@ -1826,8 +1836,7 @@ mod tests {
             WatchEvent::Ready
         );
         drop(rx);
-        let _ = fs::write(root.join("nudge1.txt"), "nudge");
-        let _ = h1.join().unwrap();
+        let _ = join_watch_with_nudge(h1, &root.join("nudge1.txt"));
 
         fs::remove_file(&initial).unwrap();
         fs::write(root.join("offline_added.txt"), "added while stopped").unwrap();
@@ -1848,8 +1857,7 @@ mod tests {
             assert_eq!(ev, WatchEvent::Cached);
         }
         drop(rx2);
-        let _ = fs::write(root.join("nudge2.txt"), "nudge");
-        let _ = h2.join().unwrap();
+        let _ = join_watch_with_nudge(h2, &root.join("nudge2.txt"));
 
         let reader = crate::open_read(&db).unwrap();
         assert_eq!(

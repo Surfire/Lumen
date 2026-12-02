@@ -1026,12 +1026,14 @@ mod windows_impl {
         }
 
         let mut bgra = read_dib_bgra(hdc.0, hbm, width, height)?;
-        let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+        let (bgra_pixels, _) = bgra.as_chunks_mut::<4>();
+        let has_alpha = bgra_pixels.iter().any(|px| px[3] != 0);
         if !has_alpha {
             if let Some(mask_bm) = mask_opt
                 && let Some(mask_bgra) = read_dib_bgra(hdc.0, mask_bm, width, height)
             {
-                for (px, m) in bgra.chunks_exact_mut(4).zip(mask_bgra.chunks_exact(4)) {
+                let (mask_pixels, _) = mask_bgra.as_chunks::<4>();
+                for (px, m) in bgra_pixels.iter_mut().zip(mask_pixels.iter()) {
                     px[3] = if m[0] == 0 && m[1] == 0 && m[2] == 0 {
                         0xFF
                     } else {
@@ -1039,14 +1041,14 @@ mod windows_impl {
                     };
                 }
             } else {
-                for px in bgra.chunks_exact_mut(4) {
+                for px in bgra_pixels.iter_mut() {
                     px[3] = 0xFF;
                 }
             }
         }
 
         // Convert BGRA -> RGBA in place.
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra_pixels {
             px.swap(0, 2);
         }
         Some((width, height, bgra))

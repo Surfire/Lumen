@@ -195,7 +195,7 @@ pub fn normalize_directory_scope(path: &str) -> String {
     }
 
     if is_windows_style_path(trimmed) {
-        let mut normalized = trimmed.replace('/', "\\");
+        let mut normalized = strip_windows_verbatim_prefix(&trimmed.replace('/', "\\"));
         while normalized.len() > 3 && normalized.ends_with('\\') {
             normalized.pop();
         }
@@ -222,6 +222,19 @@ pub fn normalize_directory_scope(path: &str) -> String {
             format!("{normalized}/")
         }
     }
+}
+
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest
+            .strip_prefix(r"UNC\")
+            .or_else(|| rest.strip_prefix(r"unc\"))
+        {
+            return format!(r"\\{unc}");
+        }
+        return rest.to_string();
+    }
+    path.to_string()
 }
 
 fn is_windows_style_path(path: &str) -> bool {
@@ -252,7 +265,10 @@ fn resolve_folder_alias(raw: &str, settings: &WinSettings) -> Option<(String, St
     }
 
     if let Some(target) = settings.resolve_folder_alias(lookup_key) {
-        return Some((target.to_string_lossy().into_owned(), tail.to_string()));
+        return Some((
+            strip_windows_verbatim_prefix(&target.to_string_lossy()),
+            tail.to_string(),
+        ));
     }
 
     // Prefix match only when the user explicitly initiated `@alias` with no extra query words.
@@ -265,7 +281,10 @@ fn resolve_folder_alias(raw: &str, settings: &WinSettings) -> Option<(String, St
             .collect();
         matches.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
         if let Some((_, target)) = matches.first() {
-            return Some((target.to_string_lossy().into_owned(), String::new()));
+            return Some((
+                strip_windows_verbatim_prefix(&target.to_string_lossy()),
+                String::new(),
+            ));
         }
     }
 
@@ -650,16 +669,13 @@ fn parse_path_prefix(token: &str) -> Option<String> {
     if unquoted.starts_with('/') || unquoted.starts_with("~/") || unquoted.starts_with(r"~\") {
         return Some(unquoted.to_string());
     }
-    let bytes = unquoted.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-    {
-        return Some(unquoted.replace('/', "\\"));
+    let clean = strip_windows_verbatim_prefix(&unquoted.replace('/', "\\"));
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return Some(clean);
     }
-    if unquoted.starts_with(r"\\") && unquoted.len() > 2 {
-        return Some(unquoted.to_string());
+    if clean.starts_with(r"\\") && clean.len() > 2 {
+        return Some(clean);
     }
     None
 }
@@ -868,8 +884,7 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 }
 
 fn normalize_cmp_path(path: &str) -> String {
-    path.trim()
-        .replace('/', "\\")
+    strip_windows_verbatim_prefix(&path.trim().replace('/', "\\"))
         .trim_end_matches('\\')
         .to_ascii_lowercase()
 }
@@ -1139,11 +1154,21 @@ mod tests {
         assert!(pdf_hits.iter().any(|r| r.title == "Design.pdf"));
         assert!(!pdf_hits.iter().any(|r| r.kind == ResultKind::App));
 
-        // Windows directory normalization preserves backslash and escapes spaces safely
+        // Windows directory normalization preserves backslash, strips `\\?\` verbatim prefixes,
+        // and escapes spaces safely
         assert_eq!(
             normalize_directory_scope(r"C:/Users/alice/Documents/"),
             r"C:\Users\alice\Documents\"
         );
+        assert_eq!(
+            normalize_directory_scope(r"\\?\C:\Users\alice\Documents"),
+            r"C:\Users\alice\Documents\"
+        );
+        assert_eq!(
+            normalize_directory_scope(r"\\?\UNC\fileserver\share\docs"),
+            r"\\fileserver\share\docs\"
+        );
+        assert_eq!(normalize_directory_scope(r"\\?\C:\"), r"C:\");
         assert_eq!(normalize_directory_scope("C:"), r"C:\");
         assert_eq!(
             format_engine_path(r"C:\Users\Alice Smith\My Docs\"),

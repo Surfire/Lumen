@@ -876,7 +876,7 @@ fn terms_parse_fuzz_permutation_conflict_bare_ext_and_semantic_gate() {
         let e_same = Terms::parse(&format!("{w1} {e1} {e1}")).unwrap();
         assert!(!e_same.conflicting);
 
-        // Bare common extension alone vs alongside search word
+        // Bare common extension alone vs alongside search word (INV-19)
         let bare = *rng.choose(&BARE_EXTS);
         assert!(Terms::parse(bare).is_none());
         let with_word = Terms::parse(&format!("{w1} {bare}")).unwrap();
@@ -885,6 +885,23 @@ fn terms_parse_fuzz_permutation_conflict_bare_ext_and_semantic_gate() {
             Some(format!(".{bare}").as_str())
         );
         assert_eq!(with_word.words, vec![w1]);
+
+        let bare_with_kind = Terms::parse(&format!("{bare} {k1}")).unwrap();
+        assert!(bare_with_kind.suffix.is_none());
+        assert_eq!(bare_with_kind.words, vec![bare]);
+        assert!(bare_with_kind.kind.is_some());
+
+        let bare_with_path = Terms::parse(&format!("{bare} {p1}")).unwrap();
+        assert!(bare_with_path.suffix.is_none());
+        assert_eq!(bare_with_path.words, vec![bare]);
+        assert_eq!(bare_with_path.paths, vec![p1]);
+
+        // Quoted filter syntax stays literal search words (INV-18)
+        let quoted_all = Terms::parse(&format!("\"{p1}\" \"{k1}\" \"{e1}\" \"{bare}\"")).unwrap();
+        assert!(quoted_all.paths.is_empty());
+        assert!(quoted_all.kind.is_none());
+        assert!(quoted_all.suffix.is_none());
+        assert_eq!(quoted_all.words.len(), 4);
     });
 }
 
@@ -1453,6 +1470,9 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
             "厦门指南.txt",
             "银行账单.csv",
             "ﬁle_report.md",
+            "foo\u{2024}pdf",
+            "MyApp\u{2024}app",
+            "pdf_notes.txt",
             "readme",
         ];
 
@@ -1497,7 +1517,10 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
             if !used_paths.insert(full_path.clone()) {
                 continue;
             }
-            let kind = if display.ends_with(".app") || (!display.contains('.') && rng.gen_bool()) {
+            let kind = if display.ends_with(".app")
+                || display.ends_with("\u{2024}app")
+                || (!display.contains('.') && rng.gen_bool())
+            {
                 "directory"
             } else {
                 "file"
@@ -1540,9 +1563,15 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
             .unwrap();
             sample_names.push(display);
         }
+        tx.execute_batch(
+            "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+             SELECT id,name,full,initials,searchable_path FROM item;",
+        )
+        .unwrap();
         tx.commit().unwrap();
         drop(writer);
 
+        let reader = crate::open_read(&db).unwrap();
         let (_gen, index) = SoaNameIndex::load(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
             .unwrap()
             .expect("catalog should load within budget");
@@ -1560,6 +1589,8 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
             "kind:doc kind:app",
             ".pdf",
             "draft .pdf",
+            "pdf kind:doc",
+            "pdf /scope/",
             "chengdu",
             "xiamen",
             "sm",
@@ -1570,6 +1601,7 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
             "方案",
             "projects/alpha",
             "/scope/",
+            "\"/scope/\"",
             "\"alpha\"",
         ];
         let dynamic_q;
@@ -1611,7 +1643,47 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
                 prop_seed(),
                 prop_seed()
             );
+            if let Some(t) = terms.as_ref()
+                && !t.conflicting
+                && !t.is_empty()
+            {
+                let sql_hits = query_api::find_names_test(&reader, t, 100, cfg!(windows)).unwrap();
+                let oracle_full = oracle_name_search(&index, &q, Some(t), 100);
+                let mut sql_set: Vec<_> = shape(&sql_hits)
+                    .into_iter()
+                    .map(|(p, n, k, a, m)| {
+                        (
+                            p.to_owned(),
+                            n.to_owned(),
+                            k.to_owned(),
+                            a.to_owned(),
+                            m.to_owned(),
+                        )
+                    })
+                    .collect();
+                let mut oracle_set: Vec<_> = shape(&oracle_full)
+                    .into_iter()
+                    .map(|(p, n, k, a, m)| {
+                        (
+                            p.to_owned(),
+                            n.to_owned(),
+                            k.to_owned(),
+                            a.to_owned(),
+                            m.to_owned(),
+                        )
+                    })
+                    .collect();
+                sql_set.sort();
+                oracle_set.sort();
+                assert_eq!(
+                    sql_set,
+                    oracle_set,
+                    "SQL vs oracle set mismatch case={case} LUMEN_PROP_SEED=0x{:016x} q={q:?}",
+                    prop_seed()
+                );
+            }
         }
+        drop(reader);
         let _ = fs::remove_file(&db);
         for suffix in ["-wal", "-shm"] {
             let _ = fs::remove_file(format!("{}{suffix}", db.display()));

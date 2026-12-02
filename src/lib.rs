@@ -803,9 +803,17 @@ fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Optio
     conn.pragma_update(None, "cache_size", -16_000)?;
     match catalog_schema(&conn)? {
         (DATABASE_APPLICATION_ID, SCHEMA_VERSION) => {
-            if !name_fast::has_generation_buckets(&conn)? {
+            if !name_fast::has_mtime(&conn)? || !name_fast::has_generation_buckets(&conn)? {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                if !name_fast::has_generation_buckets(&tx)? {
+                let added_mtime = if !name_fast::has_mtime(&tx)? {
+                    tx.execute_batch(
+                        "ALTER TABLE item ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0;",
+                    )?;
+                    true
+                } else {
+                    false
+                };
+                if added_mtime || !name_fast::has_generation_buckets(&tx)? {
                     name_fast::install_generation(&tx)?;
                     tx.commit()?;
                 }
@@ -1027,26 +1035,170 @@ fn read_document_stamp(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Strin
     }))
 }
 
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn is_norm_starter(ch: char) -> bool {
+    ch.is_ascii()
+        || (!unicode_normalization::char::is_combining_mark(ch)
+            && !matches!(ch, '\u{1100}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FF}' | '\u{FF9E}' | '\u{FF9F}'))
+}
+
+fn next_safe_boundary(s: &str, pos: usize, max: usize) -> usize {
+    if pos >= max {
+        return max;
+    }
+    let mut idx = ceil_char_boundary(s, pos);
+    while idx < max {
+        if let Some(ch) = s[idx..].chars().next() {
+            if is_norm_starter(ch) {
+                return idx;
+            }
+            idx += ch.len_utf8();
+        } else {
+            return max;
+        }
+    }
+    max
+}
+
+fn prev_safe_boundary(s: &str, pos: usize, min: usize) -> usize {
+    let mut idx = floor_char_boundary(s, pos);
+    while idx > min {
+        if s[idx..].chars().next().is_some_and(is_norm_starter) {
+            return idx;
+        }
+        idx = floor_char_boundary(s, idx - 1);
+    }
+    min
+}
+
+fn find_ascii_case_insensitive(hay: &[u8], lower_needle: &[u8]) -> Option<usize> {
+    let nlen = lower_needle.len();
+    if nlen == 0 || nlen > hay.len() {
+        return None;
+    }
+    let first_lo = lower_needle[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    for i in 0..=hay.len() - nlen {
+        let b = hay[i];
+        if (b == first_lo || b == first_hi) && hay[i..i + nlen].eq_ignore_ascii_case(lower_needle) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn map_norm_offset_to_source(slice: &str, match_byte: usize) -> usize {
+    if match_byte == 0 {
+        return 0;
+    }
+    let mut boundaries = vec![0usize];
+    for (idx, ch) in slice.char_indices() {
+        if idx > 0 && is_norm_starter(ch) {
+            boundaries.push(idx);
+        }
+    }
+    let mut lo = 0usize;
+    let mut hi = boundaries.len();
+    let mut scratch = String::new();
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        let b = boundaries[mid];
+        scratch.clear();
+        scratch.extend(slice[..b].nfkc().flat_map(char::to_lowercase));
+        if scratch.len() <= match_byte {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    boundaries[lo]
+}
+
+fn find_normalized_match(text: &str, needle: &str) -> Option<usize> {
+    if let Some(pos) = text.find(needle).filter(|pos| text.is_char_boundary(*pos)) {
+        return Some(pos);
+    }
+    let trimmed = needle.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed != needle
+        && let Some(pos) = text.find(trimmed).filter(|pos| text.is_char_boundary(*pos))
+    {
+        return Some(pos);
+    }
+    let query_norm = norm(trimmed);
+    if query_norm.is_empty() {
+        return None;
+    }
+    let scan_end = floor_char_boundary(text, text.len().min(MAX_DOCUMENT as usize));
+    if text.is_ascii() && query_norm.is_ascii() {
+        return find_ascii_case_insensitive(&text.as_bytes()[..scan_end], query_norm.as_bytes());
+    }
+    let min_overlap = query_norm.len().saturating_mul(4).max(512);
+    let chunk_bytes = min_overlap.saturating_mul(2).clamp(16 * 1024, 256 * 1024);
+    let mut norm_buf = String::with_capacity(chunk_bytes.min(32 * 1024));
+    let mut chunk_start = 0usize;
+    while chunk_start < scan_end {
+        let target_end = (chunk_start + chunk_bytes).min(scan_end);
+        let chunk_end = next_safe_boundary(text, target_end, scan_end);
+        let slice = &text[chunk_start..chunk_end];
+        if slice.is_ascii() {
+            if query_norm.is_ascii()
+                && let Some(rel) =
+                    find_ascii_case_insensitive(slice.as_bytes(), query_norm.as_bytes())
+            {
+                return Some(chunk_start + rel);
+            }
+        } else {
+            norm_buf.clear();
+            norm_buf.extend(slice.nfkc().flat_map(char::to_lowercase));
+            if let Some(match_byte) = norm_buf.find(&query_norm) {
+                let rel = map_norm_offset_to_source(slice, match_byte);
+                let abs = chunk_start + rel;
+                debug_assert!(text.is_char_boundary(abs));
+                return Some(abs);
+            }
+        }
+        if chunk_end == scan_end {
+            break;
+        }
+        let next_raw = chunk_end.saturating_sub(min_overlap);
+        let mut next_start = prev_safe_boundary(text, next_raw, chunk_start);
+        if next_start <= chunk_start {
+            next_start = next_safe_boundary(text, chunk_start + 1, chunk_end);
+        }
+        chunk_start = next_start;
+    }
+    None
+}
+
 fn short_snippet(text: &str, query: &str) -> String {
-    let start = text
-        .find(query)
-        .filter(|i| text.is_char_boundary(*i))
-        .map(|i| {
-            text.char_indices()
-                .take_while(|(offset, _)| *offset < i)
-                .count()
-                .saturating_sub(28)
+    let start_byte = find_normalized_match(text, query)
+        .map(|pos| {
+            text[..pos]
+                .char_indices()
+                .rev()
+                .nth(27)
+                .map_or(0, |(idx, _)| idx)
         })
-        .unwrap_or_else(|| {
-            let qchars = query.chars().count();
-            let sample: Vec<char> = text.chars().take(8192).collect();
-            sample
-                .windows(qchars.max(1))
-                .position(|xs| norm(&xs.iter().collect::<String>()) == query)
-                .map(|i| i.saturating_sub(28))
-                .unwrap_or(0)
-        });
-    text.chars().skip(start).take(110).collect()
+        .unwrap_or(0);
+    text[start_byte..].chars().take(110).collect()
 }
 
 pub fn search(
@@ -1183,91 +1335,96 @@ fn search_with_names(
     }
     let limit = limit.clamp(1, 100);
     let terms = query::Terms::parse(&q);
-    let cached = if matches!(mode, Mode::Name | Mode::All) {
-        match names {
-            Some(names) => names.search(conn, &q, terms.as_ref(), limit)?,
-            None => None,
-        }
-    } else {
-        None
-    };
-    if let Some(terms) = terms {
-        let (generation, cached_names) =
-            cached.map_or((None, None), |(v, hits)| (Some(v), Some(hits)));
-        let mut hits = if mode == Mode::Name && cached_names.is_some() {
-            cached_names.unwrap_or_default()
-        } else if mode != Mode::Semantic {
-            query::search(conn, &terms, mode, limit, cached_names)?
+    let run = |snapshot: &Connection| -> Result<(Option<i64>, Vec<Hit>)> {
+        let cached = if matches!(mode, Mode::Name | Mode::All) {
+            match names {
+                Some(names) => names.search(snapshot, &q, terms.as_ref(), limit)?,
+                None => None,
+            }
         } else {
-            Vec::new()
+            None
         };
-        if terms.permits_semantic() {
-            append_semantic_hits(conn, query, mode, limit, model, &mut hits)?;
-        }
-        if generation.is_some() && generation != name_fast::name_generation(conn)? {
-            return search_with_names(conn, query, mode, limit, model, None);
-        }
-        return Ok(hits);
-    }
-    let (version, mut hits) = cached.map_or((None, Vec::new()), |(v, hits)| (Some(v), hits));
-    if version.is_none() && matches!(mode, Mode::Name | Mode::All) {
-        hits = name_fast::search_disk(conn, &q, limit)?;
-    }
-    let mut seen = std::collections::HashSet::new();
-    if mode == Mode::All && hits.len() < limit {
-        seen.extend(hits.iter().map(|hit| hit.path.clone()));
-    }
-    if matches!(mode, Mode::Text | Mode::All) && hits.len() < limit
-        // The short-text query can drive the join in item path order. An
-        // empty document table should not lead to a catalog-wide pass.
-        && (q.chars().count() >= 3 || conn.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM document)"
-        )?.query_row([], |row| row.get::<_, bool>(0))?)
-    {
-        let (stamp, state_join) = document_stamp_sql(conn)?;
-        let sql = if q.chars().count() >= 3 {
-            format!("SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
-                     FROM content_fts JOIN item i ON i.id=content_fts.rowid JOIN document d ON d.id=i.id
-                     {state_join} WHERE content_fts MATCH ?1 AND ?2 IS NOT NULL
-                     AND i.availability<>'unverified' ORDER BY rank,i.path LIMIT ?3")
-        } else {
-            format!(
-                // Start at documents instead of scanning all items for ORDER BY i.path.
-                "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
-                     FROM document d CROSS JOIN item i ON i.id=d.id
-                     {state_join} WHERE ?1 IS NOT NULL AND instr(d.normalized,?2)>0
-                     AND i.availability<>'unverified' ORDER BY i.path LIMIT ?3"
-            )
-        };
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(params![fts_phrase(&q), q, limit as i64], |r| {
-            let mut h = row_hit(r, "text")?;
-            let text: String = r.get(4)?;
-            h.document_stamp = read_document_stamp(r)?;
-            // Attach the page only for a stamped PDF and a same-page match.
-            let page = if h.document_stamp.is_some()
-                && index::DocumentKind::for_path(Path::new(&h.path))
-                    == Some(index::DocumentKind::Pdf)
-            {
-                content::matching_page(conn, r.get(6)?, &text, &[&q])?
+        if let Some(terms) = terms.as_ref() {
+            let (generation, cached_names) =
+                cached.map_or((None, None), |(v, hits)| (Some(v), Some(hits)));
+            let mut hits = if mode == Mode::Name && cached_names.is_some() {
+                cached_names.unwrap_or_default()
+            } else if mode != Mode::Semantic {
+                query::search(snapshot, terms, mode, limit, cached_names)?
             } else {
-                None
+                Vec::new()
             };
-            h.pdf_page = page.map(|(number, _)| number);
-            h.snippet = Some(short_snippet(page.map_or(&text, |(_, page)| page), &q));
-            Ok(h)
-        })?;
-        for hit in rows {
-            let h = hit?;
-            if seen.insert(h.path.clone()) {
-                hits.push(h);
+            if terms.permits_semantic() {
+                append_semantic_hits(snapshot, query, mode, limit, model, &mut hits)?;
             }
-            if hits.len() == limit {
-                break;
+            return Ok((generation, hits));
+        }
+        let (version, mut hits) = cached.map_or((None, Vec::new()), |(v, hits)| (Some(v), hits));
+        if version.is_none() && matches!(mode, Mode::Name | Mode::All) {
+            hits = name_fast::search_disk(snapshot, &q, limit)?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        if mode == Mode::All && hits.len() < limit {
+            seen.extend(hits.iter().map(|hit| hit.path.clone()));
+        }
+        if matches!(mode, Mode::Text | Mode::All) && hits.len() < limit
+            // The short-text query can drive the join in item path order. An
+            // empty document table should not lead to a catalog-wide pass.
+            && (q.chars().count() >= 3 || snapshot.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM document)"
+            )?.query_row([], |row| row.get::<_, bool>(0))?)
+        {
+            let (stamp, state_join) = document_stamp_sql(snapshot)?;
+            let sql = if q.chars().count() >= 3 {
+                format!("SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
+                         FROM content_fts JOIN item i ON i.id=content_fts.rowid JOIN document d ON d.id=i.id
+                         {state_join} WHERE content_fts MATCH ?1 AND ?2 IS NOT NULL
+                         AND i.availability<>'unverified' ORDER BY rank,i.path LIMIT ?3")
+            } else {
+                format!(
+                    // Start at documents instead of scanning all items for ORDER BY i.path.
+                    "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
+                         FROM document d CROSS JOIN item i ON i.id=d.id
+                         {state_join} WHERE ?1 IS NOT NULL AND instr(d.normalized,?2)>0
+                         AND i.availability<>'unverified' ORDER BY i.path LIMIT ?3"
+                )
+            };
+            let mut stmt = snapshot.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params![fts_phrase(&q), q, limit as i64], |r| {
+                let mut h = row_hit(r, "text")?;
+                let text: String = r.get(4)?;
+                h.document_stamp = read_document_stamp(r)?;
+                // Attach the page only for a stamped PDF and a same-page match.
+                let page = if h.document_stamp.is_some()
+                    && index::DocumentKind::for_path(Path::new(&h.path))
+                        == Some(index::DocumentKind::Pdf)
+                {
+                    content::matching_page(snapshot, r.get(6)?, &text, &[&q])?
+                } else {
+                    None
+                };
+                h.pdf_page = page.map(|(number, _)| number);
+                h.snippet = Some(short_snippet(page.map_or(&text, |(_, page)| page), &q));
+                Ok(h)
+            })?;
+            for hit in rows {
+                let h = hit?;
+                if seen.insert(h.path.clone()) {
+                    hits.push(h);
+                }
+                if hits.len() == limit {
+                    break;
+                }
             }
         }
-    }
-    append_semantic_hits(conn, query, mode, limit, model, &mut hits)?;
+        append_semantic_hits(snapshot, query, mode, limit, model, &mut hits)?;
+        Ok((version, hits))
+    };
+    let (version, hits) = if matches!(mode, Mode::All | Mode::Text) {
+        diagnose::read_snapshot(conn, run)?
+    } else {
+        run(conn)?
+    };
     if let Some(version) = version {
         // A concurrent item change may obsolete in-memory name hits while
         // computing names or combining them with text. Read the current view.
@@ -1399,28 +1556,7 @@ pub fn status_with_local_openai(
 }
 
 fn find_excerpt_anchor(text: &str, needle: &str) -> Option<usize> {
-    if let Some(pos) = text.find(needle) {
-        return Some(pos);
-    }
-    let trimmed = needle.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let query_norm = norm(trimmed);
-    let q_chars: Vec<char> = query_norm.chars().collect();
-    if q_chars.is_empty() {
-        return None;
-    }
-    // Bound normalization scan over a single indexed document while preserving UTF-8 byte offsets.
-    let indexed: Vec<(usize, char)> = text
-        .char_indices()
-        .take(262_144)
-        .flat_map(|(byte, ch)| ch.to_lowercase().map(move |lower| (byte, lower)))
-        .collect();
-    indexed
-        .windows(q_chars.len())
-        .find(|win| win.iter().zip(&q_chars).all(|((_, a), b)| a == b))
-        .map(|win| win[0].0)
+    find_normalized_match(text, needle)
 }
 
 fn excerpt_window(
@@ -2434,5 +2570,168 @@ mod scope_tests {
         }
         assert!(is_volume_root(Path::new("/")));
         assert!(!is_volume_root(Path::new("/Users")));
+    }
+
+    #[test]
+    fn inv24_open_write_adds_missing_mtime_before_install_generation() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-inv24-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let db = root.join("index.sqlite");
+
+        // Initialize a real v5 catalog, then strip mtime + generation triggers/buckets to
+        // reproduce an older v5 catalog before mtime and generation buckets existed.
+        let (seed, _) = open_write(&db, false).unwrap();
+        seed.execute_batch(
+            "DROP TRIGGER IF EXISTS item_name_generation_update;
+             DROP TRIGGER IF EXISTS img_generation_image_embedding_insert;
+             DROP TRIGGER IF EXISTS image_skip_moved;
+             DROP INDEX IF EXISTS item_image_mtime;
+             DELETE FROM info WHERE key IN ('name_generation','doc_generation','vec_generation','img_generation');
+             ALTER TABLE item DROP COLUMN mtime;",
+        )
+        .unwrap();
+        assert!(!name_fast::has_mtime(&seed).unwrap());
+        assert!(!name_fast::has_generation_buckets(&seed).unwrap());
+        drop(seed);
+
+        let (conn, _) = open_write(&db, false).unwrap();
+        assert!(name_fast::has_mtime(&conn).unwrap());
+        assert!(name_fast::has_generation_buckets(&conn).unwrap());
+        conn.execute_batch(
+            "INSERT INTO item VALUES(1,'/scope/a.txt','a.txt','file','local','a.txt','','','/scope/a.txt',10);
+             UPDATE item SET mtime=20 WHERE id=1;",
+        )
+        .unwrap();
+        assert_eq!(name_fast::name_generation(&conn).unwrap(), Some(2));
+        drop(conn);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inv25_multi_lane_search_shares_wal_snapshot_and_preserves_caller_tx() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-inv25-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("alpha.txt"), "alpha needle body").unwrap();
+        fs::write(docs.join("beta.txt"), "beta needle body").unwrap();
+        let db = root.join("index.sqlite");
+        scan(
+            &db,
+            &Scope {
+                roots: vec![docs],
+                documents: true,
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+
+        let reader = open_read(&db).unwrap();
+        let mut fast = name_fast::NameFast::new(&db, &reader);
+        diagnose::snapshot_tests::start_benign_writes(&reader, &db);
+        let text_hits = search_with_names(&reader, "ne", Mode::Text, 10, None, None).unwrap();
+        assert_eq!(text_hits.len(), 2);
+        let all_hits =
+            search_with_names(&reader, "needle", Mode::All, 10, None, Some(&mut fast)).unwrap();
+        assert_eq!(all_hits.len(), 2);
+        assert!(diagnose::snapshot_tests::stop_benign_writes(&reader) > 0);
+        drop(fast);
+
+        // Active caller transaction must stay open and remain pinned to its snapshot.
+        let writer = Connection::open(&db).unwrap();
+        let tx = reader.unchecked_transaction().unwrap();
+        assert!(!tx.is_autocommit());
+        assert_eq!(
+            search_with_names(&tx, "needle", Mode::Text, 10, None, None)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            search_with_names(&tx, "alpha", Mode::All, 10, None, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!tx.is_autocommit());
+
+        writer
+            .execute(
+                "UPDATE item SET availability='unverified' WHERE display='alpha.txt'",
+                [],
+            )
+            .unwrap();
+        // Caller's pinned transaction still sees the pre-update snapshot across both lanes.
+        assert_eq!(
+            search_with_names(&tx, "alpha", Mode::All, 10, None, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!tx.is_autocommit());
+        tx.rollback().unwrap();
+
+        assert!(
+            search_with_names(&reader, "alpha", Mode::All, 10, None, None)
+                .unwrap()
+                .is_empty()
+        );
+        drop(writer);
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inv26_short_snippet_and_excerpt_anchor_cover_large_docs_and_nfkc() {
+        // Match past 8,192 chars (short_snippet) and past 262,144 chars (find_excerpt_anchor).
+        let deep_text = format!("{}DEEP_CASE_ANCHOR tail", "a".repeat(300_000));
+        assert_eq!(
+            find_excerpt_anchor(&deep_text, "deep_case_anchor"),
+            Some(300_000)
+        );
+        let deep_snip = short_snippet(&deep_text, "deep_case_anchor");
+        assert!(deep_snip.contains("DEEP_CASE_ANCHOR"));
+
+        // NFKC ligature, fullwidth, combining accent, one-dot-leader, and halfwidth katakana voiced mark.
+        let padding = "中".repeat(9_000);
+        let nfkc_cases = [
+            ("\u{FB01}le_report", "file_report", "\u{FB01}le_report"),
+            ("\u{FB01}le_report", "ile_report", "\u{FB01}le_report"),
+            ("ＦＵＬＬＷＩＤＴＨ", "fullwidth", "ＦＵＬＬＷＩＤＴＨ"),
+            ("RE\u{301}SUME\u{301}", "résumé", "RE\u{301}SUME\u{301}"),
+            ("foo\u{2024}pdf", "foo.pdf", "foo\u{2024}pdf"),
+            ("ｶﾞｲﾄﾞ", "ガイド", "ｶﾞｲﾄﾞ"),
+        ];
+        for (raw, query, expected_prefix) in nfkc_cases {
+            let doc = format!("{padding} {raw} suffix");
+            let pos = find_excerpt_anchor(&doc, query)
+                .unwrap_or_else(|| panic!("missing anchor for {query:?} in {raw:?}"));
+            assert!(doc.is_char_boundary(pos));
+            assert!(
+                doc[pos..].starts_with(expected_prefix),
+                "unexpected anchor slice for {query:?}: {:?}",
+                &doc[pos..pos + expected_prefix.len().min(doc.len() - pos)]
+            );
+            let snip = short_snippet(&doc, query);
+            assert!(
+                snip.contains(expected_prefix),
+                "snippet {snip:?} missed {expected_prefix:?} for {query:?}"
+            );
+        }
+
+        // Cross-chunk match right around ~16 KiB boundary.
+        let boundary_doc = format!("{}RE\u{301}SUME\u{301} end", "Ω".repeat(8190));
+        let pos = find_excerpt_anchor(&boundary_doc, "résumé").unwrap();
+        assert!(boundary_doc.is_char_boundary(pos));
+        assert!(boundary_doc[pos..].starts_with("RE\u{301}SUME\u{301}"));
+
+        // Bounded non-matching 2 MiB document scan returns None cleanly.
+        let huge_miss = "α".repeat((MAX_DOCUMENT as usize) / 2);
+        assert_eq!(find_excerpt_anchor(&huge_miss, "nonexistent_needle"), None);
     }
 }

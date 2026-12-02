@@ -59,14 +59,18 @@ impl Terms {
         // Bare extensions are shorthand only alongside a search term. In
         // particular `json` must search names/text, not list every JSON file.
         let has_search_word = tokens.iter().any(|(word, quoted)| {
-            *quoted || (explicit_extension(word).is_none() && !common_extension(word))
+            *quoted
+                || (Kind::parse(word).is_none()
+                    && path_prefix(word).is_none()
+                    && explicit_extension(word).is_none()
+                    && !common_extension(word))
         });
         for (word, quoted) in tokens {
             if !quoted && let Some(kind) = Kind::parse(&word) {
                 terms.conflicting |= terms.kind.replace(kind).is_some_and(|prior| prior != kind);
                 continue;
             }
-            if let Some(path) = path_prefix(&word) {
+            if !quoted && let Some(path) = path_prefix(&word) {
                 terms.paths.push(path);
                 continue;
             }
@@ -78,7 +82,7 @@ impl Terms {
                 })
             };
             if let Some(ext) = ext {
-                let suffix = format!(".{ext}");
+                let suffix = format!(".{}", ext.to_ascii_lowercase());
                 if let Some(previous) = &terms.suffix {
                     terms.conflicting |= previous != &suffix;
                 } else {
@@ -103,20 +107,34 @@ impl Terms {
     }
 
     fn filters(&self) -> String {
+        self.filters_sql(cfg!(windows))
+    }
+
+    fn filters_sql(&self, windows_sep: bool) -> String {
         let mut sql = self.kind.map_or_else(String::new, Kind::sql_filter);
         if !self.paths.is_empty() {
-            sql.push_str(
-                " AND NOT EXISTS (SELECT 1 FROM json_each(?5) p WHERE
-                instr(i.searchable_path,p.value)<>1 OR
-                (substr(p.value,-1) NOT IN ('/','\\') AND i.searchable_path<>p.value
-                 AND substr(i.searchable_path,length(p.value)+1,1) NOT IN ('/','\\')))",
-            );
+            if windows_sep {
+                sql.push_str(
+                    " AND NOT EXISTS (SELECT 1 FROM json_each(?5) p WHERE
+                    instr(replace(i.searchable_path,'/','\\'),replace(p.value,'/','\\'))<>1 OR
+                    (substr(p.value,-1) NOT IN ('/','\\')
+                     AND replace(i.searchable_path,'/','\\')<>replace(p.value,'/','\\')
+                     AND substr(i.searchable_path,length(p.value)+1,1) NOT IN ('/','\\')))",
+                );
+            } else {
+                sql.push_str(
+                    " AND NOT EXISTS (SELECT 1 FROM json_each(?5) p WHERE
+                    instr(i.searchable_path,p.value)<>1 OR
+                    (substr(p.value,-1) NOT IN ('/','\\') AND i.searchable_path<>p.value
+                     AND substr(i.searchable_path,length(p.value)+1,1) NOT IN ('/','\\')))",
+                );
+            }
         }
         sql
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn is_windows_drive_prefix(word: &str) -> bool {
     let bytes = word.as_bytes();
     bytes.len() >= 3
@@ -126,39 +144,45 @@ fn is_windows_drive_prefix(word: &str) -> bool {
 }
 
 fn path_prefix(word: &str) -> Option<String> {
-    if word.starts_with('/') {
+    path_prefix_with_sep(word, cfg!(windows))
+}
+
+fn path_prefix_with_sep(word: &str, windows_sep: bool) -> Option<String> {
+    if word.starts_with('/') || (windows_sep && word.starts_with('\\')) {
         #[cfg(target_os = "macos")]
-        if ["/tmp", "/var"].iter().any(|alias| {
-            word == *alias
-                || word
-                    .strip_prefix(alias)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        }) {
+        if !windows_sep
+            && ["/tmp", "/var"].iter().any(|alias| {
+                word == *alias
+                    || word
+                        .strip_prefix(alias)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        {
             return Some(format!("/private{word}"));
         }
-        Some(word.to_owned())
+        return Some(if windows_sep {
+            word.replace('/', "\\")
+        } else {
+            word.to_owned()
+        });
+    }
+    #[cfg(any(windows, test))]
+    if windows_sep && is_windows_drive_prefix(word) {
+        return Some(word.replace('/', "\\"));
+    }
+    let relative = if windows_sep {
+        word.strip_prefix("~/")
+            .or_else(|| word.strip_prefix("~\\"))?
     } else {
-        #[cfg(windows)]
-        if is_windows_drive_prefix(word) {
-            return Some(word.replace('/', "\\"));
-        }
-        #[cfg(windows)]
-        let relative = word
-            .strip_prefix("~/")
-            .or_else(|| word.strip_prefix("~\\"))?;
-        #[cfg(not(windows))]
-        let relative = word.strip_prefix("~/")?;
-        let home = crate::platform::home_env()?;
-        let home = crate::absolute(std::path::Path::new(&home)).ok()?;
-        let home_norm = norm(home.to_str()?.trim_end_matches(['/', '\\']));
-        #[cfg(windows)]
-        {
-            Some(format!("{home_norm}\\{}", relative.replace('/', "\\")))
-        }
-        #[cfg(not(windows))]
-        {
-            Some(format!("{home_norm}/{relative}"))
-        }
+        word.strip_prefix("~/")?
+    };
+    let home = crate::platform::home_env()?;
+    let home = crate::absolute(std::path::Path::new(&home)).ok()?;
+    let home_norm = norm(home.to_str()?.trim_end_matches(['/', '\\']));
+    if windows_sep {
+        Some(format!("{home_norm}\\{}", relative.replace('/', "\\")))
+    } else {
+        Some(format!("{home_norm}/{relative}"))
     }
 }
 
@@ -247,15 +271,13 @@ impl Kind {
 
     fn sql_filter(self) -> String {
         match self {
-            Self::App => " AND i.kind='directory' AND lower(i.display) GLOB '*.app'".to_owned(),
-            Self::Folder => {
-                " AND i.kind='directory' AND lower(i.display) NOT GLOB '*.app'".to_owned()
-            }
+            Self::App => " AND i.kind='directory' AND i.name GLOB '*.app'".to_owned(),
+            Self::Folder => " AND i.kind='directory' AND i.name NOT GLOB '*.app'".to_owned(),
             _ => {
                 let tests = self
                     .extensions()
                     .iter()
-                    .map(|ext| format!("lower(i.display) GLOB '*.{ext}'"))
+                    .map(|ext| format!("i.name GLOB '*.{ext}'"))
                     .collect::<Vec<_>>()
                     .join(" OR ");
                 format!(" AND i.kind='file' AND ({tests})")
@@ -333,16 +355,45 @@ pub fn allows_semantic(query: &str) -> bool {
     Terms::parse(&norm(query.trim())).is_none_or(|terms| terms.permits_semantic())
 }
 
-const SUFFIX_FILTER: &str = "(?2 IS NULL OR (i.kind='file' AND length(i.display)>length(?2)
-                             AND lower(substr(i.path,-length(?2)))=?2))";
+const SUFFIX_FILTER: &str = "(?2 IS NULL OR (i.kind='file' AND length(i.name)>length(?2)
+                             AND substr(i.name,-length(?2))=?2))";
+
+fn push_anchor_phrases(
+    phrases: &mut Vec<String>,
+    word: &str,
+    legacy: Option<&pinyin::LegacyReading>,
+    windows_sep: bool,
+) {
+    if windows_sep && word.contains(['/', '\\']) {
+        for segment in word.split(['/', '\\']) {
+            if segment.chars().count() >= 3 && !segment.contains('\0') {
+                phrases.push(fts_phrase(segment));
+            }
+        }
+        return;
+    }
+    if word.chars().count() >= 3 && !word.contains('\0') {
+        let phrase = fts_phrase(word);
+        if let Some(legacy) = legacy {
+            phrases.push(format!("({phrase} OR {})", fts_phrase(&legacy.key)));
+        } else {
+            phrases.push(phrase);
+        }
+    }
+}
+
+pub(super) fn anchors_for_word(word: &str, windows_sep: bool) -> String {
+    let mut phrases = Vec::new();
+    push_anchor_phrases(&mut phrases, word, None, windows_sep);
+    phrases.sort_unstable();
+    phrases.join(" AND ")
+}
 
 fn anchors(terms: impl Iterator<Item = impl AsRef<str>>) -> String {
-    let mut phrases: Vec<_> = terms
-        .filter_map(|term| {
-            let term = term.as_ref();
-            (term.chars().count() >= 3 && !term.contains('\0')).then(|| fts_phrase(term))
-        })
-        .collect();
+    let mut phrases = Vec::new();
+    for term in terms {
+        push_anchor_phrases(&mut phrases, term.as_ref(), None, false);
+    }
     // Stable FTS evaluation and ranking for permutations of the same words.
     phrases.sort_unstable();
     phrases.join(" AND ")
@@ -393,6 +444,15 @@ pub(super) fn search(
 }
 
 fn find_names(conn: &Connection, terms: &Terms, limit: usize) -> Result<Vec<Hit>> {
+    find_names_with_sep(conn, terms, limit, cfg!(windows))
+}
+
+fn find_names_with_sep(
+    conn: &Connection,
+    terms: &Terms,
+    limit: usize,
+    windows_sep: bool,
+) -> Result<Vec<Hit>> {
     #[derive(serde::Serialize)]
     struct Word<'a> {
         word: &'a str,
@@ -413,25 +473,25 @@ fn find_names(conn: &Connection, terms: &Terms, limit: usize) -> Result<Vec<Hit>
         serde_json::to_string(&terms.words)?
     };
     let anchor = if has_alias {
-        let mut phrases: Vec<_> = aliases
-            .iter()
-            .filter(|term| term.word.chars().count() >= 3 && !term.word.contains('\0'))
-            .map(|term| {
-                let phrase = fts_phrase(term.word);
-                if let Some(legacy) = &term.legacy {
-                    format!("({phrase} OR {})", fts_phrase(&legacy.key))
-                } else {
-                    phrase
-                }
-            })
-            .collect();
+        let mut phrases = Vec::new();
+        for term in &aliases {
+            push_anchor_phrases(&mut phrases, term.word, term.legacy.as_ref(), windows_sep);
+        }
         if let Some(suffix) = &terms.suffix {
-            phrases.push(fts_phrase(suffix));
+            push_anchor_phrases(&mut phrases, suffix, None, false);
         }
         phrases.sort_unstable();
         phrases.join(" AND ")
     } else {
-        anchors(terms.words.iter().chain(terms.suffix.iter()))
+        let mut phrases = Vec::new();
+        for word in &terms.words {
+            push_anchor_phrases(&mut phrases, word, None, windows_sep);
+        }
+        if let Some(suffix) = &terms.suffix {
+            push_anchor_phrases(&mut phrases, suffix, None, false);
+        }
+        phrases.sort_unstable();
+        phrases.join(" AND ")
     };
     let (from, input) = if !anchor.is_empty() {
         (
@@ -460,16 +520,21 @@ fn find_names(conn: &Connection, terms: &Terms, limit: usize) -> Result<Vec<Hit>
     } else {
         ""
     };
+    let path_match = if windows_sep {
+        format!("instr(replace(i.searchable_path,'/','\\'),replace({term},'/','\\'))>0")
+    } else {
+        format!("instr(i.searchable_path,{term})>0")
+    };
     let field_rank = format!(
         "CASE
         WHEN i.name={term} THEN 0
         WHEN instr(i.name,{term})=1 THEN 1
         WHEN instr(i.name,{term})>0 THEN 2
         WHEN instr(i.full,{term})>0 OR instr(i.initials,{term})>0{legacy} THEN 3
-        WHEN instr(i.searchable_path,{term})>0 THEN 4
+        WHEN {path_match} THEN 4
         ELSE 5 END"
     );
-    let filters = terms.filters();
+    let filters = terms.filters_sql(windows_sep);
     let paths = serde_json::to_string(&terms.paths)?;
     let sql = format!(
         "SELECT i.path,i.display,i.kind,i.availability,
@@ -566,6 +631,15 @@ pub(crate) mod test_api {
     pub(crate) fn path_prefix_test(word: &str) -> Option<String> {
         path_prefix(word)
     }
+
+    pub(crate) fn find_names_test(
+        conn: &Connection,
+        terms: &Terms,
+        limit: usize,
+        windows_sep: bool,
+    ) -> Result<Vec<Hit>> {
+        find_names_with_sep(conn, terms, limit, windows_sep)
+    }
 }
 
 #[cfg(test)]
@@ -579,5 +653,169 @@ mod tests {
         assert!(sql.contains("NOT IN ('/','\\')"));
         assert_eq!(terms.words, vec!["draft"]);
         assert_eq!(terms.paths.len(), 1);
+    }
+
+    #[test]
+    fn inv18_quoted_tokens_stay_literal_search_words() {
+        let quoted_path = Terms::parse("\"/a\"").unwrap();
+        assert!(quoted_path.paths.is_empty());
+        assert_eq!(quoted_path.words, vec!["/a"]);
+        assert!(quoted_path.kind.is_none());
+        assert!(quoted_path.suffix.is_none());
+
+        let quoted_home = Terms::parse("\"~/desktop/\" pdf").unwrap();
+        assert!(quoted_home.paths.is_empty());
+        assert_eq!(quoted_home.words, vec!["~/desktop/"]);
+        assert_eq!(quoted_home.suffix.as_deref(), Some(".pdf"));
+
+        let quoted_filters = Terms::parse("\"kind:doc\" \"ext:pdf\" \"pdf\"").unwrap();
+        assert!(quoted_filters.kind.is_none());
+        assert!(quoted_filters.suffix.is_none());
+        assert!(quoted_filters.paths.is_empty());
+        assert_eq!(quoted_filters.words, vec!["kind:doc", "ext:pdf", "pdf"]);
+    }
+
+    #[test]
+    fn inv19_bare_extensions_require_search_word_not_filters() {
+        let pdf_kind = Terms::parse("pdf kind:doc").unwrap();
+        assert_eq!(pdf_kind.kind, Some(Kind::Doc));
+        assert!(pdf_kind.suffix.is_none());
+        assert_eq!(pdf_kind.words, vec!["pdf"]);
+
+        let pdf_path = Terms::parse("pdf /tmp").unwrap();
+        assert!(pdf_path.suffix.is_none());
+        assert_eq!(pdf_path.words, vec!["pdf"]);
+        assert_eq!(pdf_path.paths.len(), 1);
+
+        let pdf_explicit = Terms::parse("pdf .txt").unwrap();
+        assert!(!pdf_explicit.conflicting);
+        assert_eq!(pdf_explicit.suffix.as_deref(), Some(".txt"));
+        assert_eq!(pdf_explicit.words, vec!["pdf"]);
+
+        let with_word = Terms::parse("report pdf kind:doc").unwrap();
+        assert_eq!(with_word.kind, Some(Kind::Doc));
+        assert_eq!(with_word.suffix.as_deref(), Some(".pdf"));
+        assert_eq!(with_word.words, vec!["report"]);
+    }
+
+    #[test]
+    fn inv20_and_inv21_sqlite_and_windows_separators_nfkc_parity() -> Result<()> {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-query-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("index.sqlite");
+        let (writer, _) = crate::open_write(&db, false)?;
+        let rows = [
+            ("/scope/foo\u{2024}pdf", "foo\u{2024}pdf", "file"),
+            ("/scope/MyApp\u{2024}app", "MyApp\u{2024}app", "directory"),
+            ("/scope/.pdf", ".pdf", "file"),
+            ("/scope/docs", "docs", "directory"),
+            (r"c:\work\nested\report.txt", "report.txt", "file"),
+            (r"c:/work/alt/draft.txt", "draft.txt", "file"),
+        ];
+        for (path, display, kind) in rows {
+            writer.execute(
+                "INSERT INTO item VALUES(NULL,?1,?2,?3,'local',?4,'','',?5,10)",
+                params![path, display, kind, norm(display), norm(path)],
+            )?;
+        }
+        writer.execute_batch(
+            "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+             SELECT id,name,full,initials,searchable_path FROM item;",
+        )?;
+        drop(writer);
+        let reader = crate::open_read(&db)?;
+        let (_, soa) = name_fast::SoaNameIndex::load(
+            &db,
+            &std::sync::atomic::AtomicBool::new(false),
+            64 << 20,
+        )?
+        .unwrap();
+
+        // INV-21: NFKC suffix & kind parity on `i.name`.
+        for q in [".pdf", ".PDF", "kind:doc", "kind:app", "kind:folder"] {
+            let nq = norm(q);
+            let terms = Terms::parse(&nq).unwrap();
+            let mut sql_names: Vec<_> = find_names(&reader, &terms, 20)?
+                .into_iter()
+                .map(|h| h.path)
+                .collect();
+            let mut ram_names: Vec<_> = soa
+                .search(&nq, Some(&terms), 20)
+                .into_iter()
+                .map(|h| h.path)
+                .collect();
+            sql_names.sort();
+            ram_names.sort();
+            assert_eq!(sql_names, ram_names, "parity mismatch for {q:?}");
+        }
+        let pdf_hits = find_names(&reader, &Terms::parse(".pdf").unwrap(), 20)?;
+        assert_eq!(pdf_hits.len(), 1);
+        assert_eq!(pdf_hits[0].name, "foo\u{2024}pdf");
+
+        // INV-20: Windows `/` vs `\` parity in path_prefix, filters, and path-substring queries.
+        assert_eq!(
+            path_prefix_with_sep("C:/Work/Nested/", true),
+            Some(r"C:\Work\Nested\".to_owned())
+        );
+        assert_eq!(
+            path_prefix_with_sep("/scope/", true),
+            Some(r"\scope\".to_owned())
+        );
+        assert_eq!(
+            path_prefix_with_sep(r"\scope\", true),
+            Some(r"\scope\".to_owned())
+        );
+
+        let prefix_terms = Terms {
+            paths: vec!["c:/work/nested/".to_owned()],
+            ..Terms::default()
+        };
+        let nested_hits = find_names_with_sep(&reader, &prefix_terms, 20, true)?;
+        assert_eq!(
+            nested_hits
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>(),
+            ["report.txt"]
+        );
+
+        let slash_sub = Terms {
+            words: vec!["nested/report".to_owned()],
+            ..Terms::default()
+        };
+        assert_eq!(
+            find_names_with_sep(&reader, &slash_sub, 20, true)?
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>(),
+            ["report.txt"]
+        );
+        let short_sub = Terms {
+            words: vec!["d/r".to_owned()],
+            ..Terms::default()
+        };
+        assert_eq!(
+            find_names_with_sep(&reader, &short_sub, 20, true)?
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>(),
+            ["report.txt"]
+        );
+        let backslash_sub = Terms {
+            words: vec![r"alt\draft".to_owned()],
+            ..Terms::default()
+        };
+        assert_eq!(
+            find_names_with_sep(&reader, &backslash_sub, 20, true)?
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>(),
+            ["draft.txt"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

@@ -385,6 +385,15 @@ pub(super) fn short_han_seed(conn: &Connection, words: &[String]) -> Result<Opti
 }
 
 pub(super) fn search_disk(conn: &Connection, query: &str, limit: usize) -> Result<Vec<Hit>> {
+    search_disk_with_sep(conn, query, limit, cfg!(windows))
+}
+
+fn search_disk_with_sep(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+    windows_sep: bool,
+) -> Result<Vec<Hit>> {
     if let Some(hits) = ranked_prefix(conn, query, limit)? {
         return Ok(hits);
     }
@@ -396,12 +405,22 @@ pub(super) fn search_disk(conn: &Connection, query: &str, limit: usize) -> Resul
     }
     const LONG: &str = "SELECT i.path,i.display,i.kind,i.availability,CASE WHEN instr(i.name,?2)>0 THEN 'name' WHEN instr(i.full,?2)>0 OR instr(i.initials,?2)>0 THEN 'pinyin' ELSE 'path' END FROM name_fts JOIN item i ON i.id=name_fts.rowid WHERE name_fts MATCH ?1 AND i.availability<>'unverified' ORDER BY CASE WHEN i.name=?2 THEN 0 WHEN instr(i.name,?2)=1 THEN 1 WHEN instr(i.name,?2)>0 THEN 2 WHEN instr(i.full,?2)>0 OR instr(i.initials,?2)>0 THEN 3 ELSE 4 END,length(i.display),i.path LIMIT ?3";
     const SHORT: &str = "SELECT i.path,i.display,i.kind,i.availability,CASE WHEN instr(i.name,?2)>0 THEN 'name' WHEN instr(i.full,?2)>0 OR instr(i.initials,?2)>0 THEN 'pinyin' ELSE 'path' END FROM item i WHERE ?1 IS NOT NULL AND i.availability<>'unverified' AND (instr(i.name,?2)>0 OR instr(i.full,?2)>0 OR instr(i.initials,?2)>0 OR instr(i.searchable_path,?2)>0) ORDER BY CASE WHEN i.name=?2 THEN 0 WHEN instr(i.name,?2)=1 THEN 1 WHEN instr(i.name,?2)>0 THEN 2 WHEN instr(i.full,?2)>0 OR instr(i.initials,?2)>0 THEN 3 ELSE 4 END,length(i.display),i.path LIMIT ?3";
-    let mut stmt = conn.prepare_cached(if query.chars().count() >= 3 {
-        LONG
+    const LONG_WINDOWS: &str = "SELECT i.path,i.display,i.kind,i.availability,CASE WHEN instr(i.name,?2)>0 THEN 'name' WHEN instr(i.full,?2)>0 OR instr(i.initials,?2)>0 THEN 'pinyin' ELSE 'path' END FROM name_fts JOIN item i ON i.id=name_fts.rowid WHERE name_fts MATCH ?1 AND i.availability<>'unverified' AND instr(replace(i.searchable_path,'/','\\'),replace(?2,'/','\\'))>0 ORDER BY CASE WHEN i.name=?2 THEN 0 WHEN instr(i.name,?2)=1 THEN 1 WHEN instr(i.name,?2)>0 THEN 2 WHEN instr(i.full,?2)>0 OR instr(i.initials,?2)>0 THEN 3 ELSE 4 END,length(i.display),i.path LIMIT ?3";
+    const SHORT_WINDOWS: &str = "SELECT i.path,i.display,i.kind,i.availability,CASE WHEN instr(i.name,?2)>0 THEN 'name' WHEN instr(i.full,?2)>0 OR instr(i.initials,?2)>0 THEN 'pinyin' ELSE 'path' END FROM item i WHERE ?1 IS NOT NULL AND i.availability<>'unverified' AND (instr(i.name,?2)>0 OR instr(i.full,?2)>0 OR instr(i.initials,?2)>0 OR instr(replace(i.searchable_path,'/','\\'),replace(?2,'/','\\'))>0) ORDER BY CASE WHEN i.name=?2 THEN 0 WHEN instr(i.name,?2)=1 THEN 1 WHEN instr(i.name,?2)>0 THEN 2 WHEN instr(i.full,?2)>0 OR instr(i.initials,?2)>0 THEN 3 ELSE 4 END,length(i.display),i.path LIMIT ?3";
+    let (sql, fts_input) = if windows_sep && query.contains(['/', '\\']) {
+        let anchor = crate::query::anchors_for_word(query, true);
+        if anchor.is_empty() {
+            (SHORT_WINDOWS, anchor)
+        } else {
+            (LONG_WINDOWS, anchor)
+        }
+    } else if query.chars().count() >= 3 {
+        (LONG, fts_phrase(query))
     } else {
-        SHORT
-    })?;
-    let hits = stmt.query_map(params![fts_phrase(query), query, limit as i64], |row| {
+        (SHORT, fts_phrase(query))
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
+    let hits = stmt.query_map(params![fts_input, query, limit as i64], |row| {
         row_hit(row, &row.get::<_, String>(4)?)
     })?;
     Ok(hits.collect::<rusqlite::Result<_>>()?)
@@ -1238,6 +1257,55 @@ mod tests {
             ]
         );
         assert_eq!(shape(partial), shape(search_disk(&baseline, "青梅", 60)?));
+        Ok(())
+    }
+
+    #[test]
+    fn inv20_search_disk_windows_separator_parity() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE item(id INTEGER PRIMARY KEY, path TEXT, display TEXT, kind TEXT,
+                              availability TEXT, name TEXT, full TEXT, initials TEXT, searchable_path TEXT);
+             CREATE VIRTUAL TABLE name_fts USING fts5(name,full,initials,searchable_path,tokenize='trigram');",
+        )?;
+        conn.execute(
+            "INSERT INTO item VALUES(1,?1,'report.txt','file','local','report.txt','','',?1)",
+            [r"c:\work\nested\report.txt"],
+        )?;
+        conn.execute(
+            "INSERT INTO item VALUES(2,?1,'draft.txt','file','local','draft.txt','','',?1)",
+            ["c:/work/alt/draft.txt"],
+        )?;
+        conn.execute_batch(
+            "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+             SELECT id,name,full,initials,searchable_path FROM item;",
+        )?;
+
+        assert_eq!(
+            search_disk_with_sep(&conn, "nested/report", 10, true)?
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>(),
+            ["report.txt"]
+        );
+        assert_eq!(
+            search_disk_with_sep(&conn, "d/r", 10, true)?
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>(),
+            ["report.txt"]
+        );
+        assert_eq!(
+            search_disk_with_sep(&conn, r"alt\draft", 10, true)?
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>(),
+            ["draft.txt"]
+        );
+        assert!(
+            search_disk_with_sep(&conn, "nested/report", 10, false)?.is_empty(),
+            "POSIX mode must keep slash and backslash distinct"
+        );
         Ok(())
     }
 }

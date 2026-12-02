@@ -84,15 +84,41 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
+    #[cfg(test)]
     pub(crate) fn push(&mut self, pieces: &[&str]) {
-        let additional = pieces.iter().map(|s| s.len()).sum::<usize>();
-        if self.bytes.len() + additional > self.bytes.capacity() {
-            self.bytes.reserve_exact(additional.max(64 * 1024));
+        assert!(
+            self.try_push(pieces, u32::MAX as usize),
+            "pool exceeded u32::MAX bytes"
+        );
+    }
+
+    pub(crate) fn try_push(&mut self, pieces: &[&str], budget: usize) -> bool {
+        self.try_push_capped(pieces, budget, u32::MAX as usize)
+    }
+
+    fn try_push_capped(&mut self, pieces: &[&str], budget: usize, cap: usize) -> bool {
+        let Some(additional) = pieces
+            .iter()
+            .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
+        else {
+            return false;
+        };
+        let Some(new_len) = self.bytes.len().checked_add(additional) else {
+            return false;
+        };
+        let limit = budget.min(cap).min(u32::MAX as usize);
+        if new_len > limit || self.ends.len() >= u32::MAX as usize {
+            return false;
+        }
+        if new_len > self.bytes.capacity() {
+            let grow = additional.max(64 * 1024).min(limit - self.bytes.len());
+            self.bytes.reserve_exact(grow);
         }
         for piece in pieces {
             self.bytes.push_str(piece);
         }
-        push(&mut self.ends, self.bytes.len() as u32);
+        push(&mut self.ends, new_len as u32);
+        true
     }
 
     pub(crate) fn range(&self, id: usize) -> (usize, usize) {
@@ -340,8 +366,10 @@ impl NameIndex {
         };
         #[cfg(test)]
         super::maybe_pause_load_for_test(db);
+        let effective_budget = budget.min(u32::MAX as usize);
         let mut index = Self::default();
         let mut intern = HashMap::<Box<str>, u32>::new();
+        let mut used_bytes = 0usize;
         let mtime = if super::has_mtime(&tx)? { "mtime" } else { "0" };
         let mut stmt = tx.prepare(&format!(
             "SELECT path,display,kind,availability,name,full,initials,searchable_path,{mtime}
@@ -379,10 +407,59 @@ impl NameIndex {
             {
                 return Ok(None);
             }
-            let parent_id = if let Some(&parent_id) = intern.get(parent) {
-                if index.parent_folded_str(parent_id as usize) != folded_parent {
+            let existing_parent = intern.get(parent).copied();
+            if let Some(parent_id) = existing_parent
+                && index.parent_folded_str(parent_id as usize) != folded_parent
+            {
+                return Ok(None);
+            }
+            let new_parent_bytes = if existing_parent.is_none() {
+                if u32::try_from(index.parent_flags.len()).is_err() {
                     return Ok(None);
                 }
+                let folded_len = if folded_parent != parent {
+                    folded_parent.len()
+                } else {
+                    0
+                };
+                let Some(parent_bytes) = parent
+                    .len()
+                    .checked_add(folded_len)
+                    .and_then(|n| n.checked_add(size_of::<u32>() * 2 + size_of::<u8>()))
+                else {
+                    return Ok(None);
+                };
+                parent_bytes
+            } else {
+                0
+            };
+            let has_extra = !(name == display && full.is_empty() && initials.is_empty());
+            let extras_bytes = if has_extra {
+                let disp_len = if name != display { display.len() } else { 0 };
+                let Some(n) = disp_len
+                    .checked_add(full.len())
+                    .and_then(|n| n.checked_add(initials.len()))
+                    .and_then(|n| n.checked_add(2))
+                else {
+                    return Ok(None);
+                };
+                n
+            } else {
+                0
+            };
+            let fixed_row_bytes = size_of::<u32>() * 4 + size_of::<u8>() + size_of::<Kind>();
+            let Some(next_used) = used_bytes
+                .checked_add(new_parent_bytes)
+                .and_then(|n| n.checked_add(name.len()))
+                .and_then(|n| n.checked_add(extras_bytes))
+                .and_then(|n| n.checked_add(fixed_row_bytes))
+            else {
+                return Ok(None);
+            };
+            if next_used > effective_budget {
+                return Ok(None);
+            }
+            let parent_id = if let Some(parent_id) = existing_parent {
                 parent_id
             } else {
                 let parent_path = Path::new(parent);
@@ -410,16 +487,24 @@ impl NameIndex {
                 } else {
                     0
                 };
-                let id = index.parent_flags.len();
-                index.parent_paths.push(&[parent]);
-                if folded_parent != parent {
-                    index.parent_folded.push(&[folded_parent]);
+                let id = index.parent_flags.len() as u32;
+                if !index.parent_paths.try_push(&[parent], effective_budget) {
+                    return Ok(None);
+                }
+                let folded_pieces: &[&str] = if folded_parent != parent {
+                    &[folded_parent]
                 } else {
-                    index.parent_folded.push(&[]);
+                    &[]
+                };
+                if !index
+                    .parent_folded
+                    .try_push(folded_pieces, effective_budget)
+                {
+                    return Ok(None);
                 }
                 push(&mut index.parent_flags, flags);
-                intern.insert(parent.into(), id as u32);
-                id as u32
+                intern.insert(parent.into(), id);
+                id
             };
             let pflags = index.parent_flags[parent_id as usize];
             let mut flags = pflags | availability;
@@ -439,19 +524,29 @@ impl NameIndex {
             {
                 flags |= NOISE;
             }
-            index.names.push(&[name]);
-            if name == display && full.is_empty() && initials.is_empty() {
-                index.extras.push(&[]);
+            if !index.names.try_push(&[name], effective_budget) {
+                return Ok(None);
+            }
+            if !has_extra {
+                if !index.extras.try_push(&[], effective_budget) {
+                    return Ok(None);
+                }
             } else {
                 flags |= HAS_EXTRA;
-                index.extras.push(&[
-                    if name != display { display } else { "" },
-                    "\0",
-                    full,
-                    "\0",
-                    initials,
-                ]);
+                if !index.extras.try_push(
+                    &[
+                        if name != display { display } else { "" },
+                        "\0",
+                        full,
+                        "\0",
+                        initials,
+                    ],
+                    effective_budget,
+                ) {
+                    return Ok(None);
+                }
             }
+            used_bytes = next_used;
             let item_kind = Kind::classify(name, directory);
             if item_kind != Kind::App {
                 flags &= !INSTALLED_APP;
@@ -460,7 +555,7 @@ impl NameIndex {
             push(&mut index.flags, flags);
             push(&mut index.kinds, item_kind);
             push(&mut index.mtime, mtime.clamp(0, i64::from(u32::MAX)) as u32);
-            if index.capacity_bytes() > budget {
+            if index.capacity_bytes() > effective_budget {
                 return Ok(None);
             }
         }
@@ -856,7 +951,6 @@ fn run_chunks<'a>(
     });
 }
 
-#[cfg(any(windows, test))]
 #[inline]
 fn path_bytes_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len()
@@ -866,9 +960,12 @@ fn path_bytes_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[inline]
-fn strip_path_prefix<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
-    #[cfg(windows)]
-    {
+fn strip_path_prefix_with_sep<'a>(
+    haystack: &'a str,
+    prefix: &str,
+    windows_sep: bool,
+) -> Option<&'a str> {
+    if windows_sep {
         if haystack.len() >= prefix.len()
             && haystack.is_char_boundary(prefix.len())
             && path_bytes_eq(&haystack.as_bytes()[..prefix.len()], prefix.as_bytes())
@@ -877,54 +974,79 @@ fn strip_path_prefix<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
         } else {
             None
         }
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         haystack.strip_prefix(prefix)
     }
 }
 
 #[inline]
-fn ends_with_path_sep(text: &str) -> bool {
-    #[cfg(windows)]
-    {
+fn strip_path_prefix<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
+    strip_path_prefix_with_sep(haystack, prefix, cfg!(windows))
+}
+
+#[inline]
+fn ends_with_path_sep_for(text: &str, windows_sep: bool) -> bool {
+    if windows_sep {
         text.ends_with(['/', '\\'])
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         text.ends_with('/')
     }
 }
 
 #[inline]
-fn starts_with_path_sep(text: &str) -> bool {
-    #[cfg(windows)]
-    {
+fn ends_with_path_sep(text: &str) -> bool {
+    ends_with_path_sep_for(text, cfg!(windows))
+}
+
+#[inline]
+fn starts_with_path_sep_for(text: &str, windows_sep: bool) -> bool {
+    if windows_sep {
         text.starts_with(['/', '\\'])
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         text.starts_with('/')
     }
 }
 
-pub(crate) fn matches_prefix(parent: &str, name: &str, prefix: &str) -> bool {
-    if let Some(rest) = strip_path_prefix(prefix, parent) {
-        name.strip_prefix(rest).is_some_and(|tail| {
-            tail.is_empty() || ends_with_path_sep(prefix) || starts_with_path_sep(tail)
+#[inline]
+fn starts_with_path_sep(text: &str) -> bool {
+    starts_with_path_sep_for(text, cfg!(windows))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn matches_prefix_with_sep(
+    parent: &str,
+    name: &str,
+    prefix: &str,
+    windows_sep: bool,
+) -> bool {
+    if let Some(rest) = strip_path_prefix_with_sep(prefix, parent, windows_sep) {
+        strip_path_prefix_with_sep(name, rest, windows_sep).is_some_and(|tail| {
+            tail.is_empty()
+                || ends_with_path_sep_for(prefix, windows_sep)
+                || starts_with_path_sep_for(tail, windows_sep)
         })
     } else {
-        strip_path_prefix(parent, prefix)
-            .is_some_and(|tail| ends_with_path_sep(prefix) || starts_with_path_sep(tail))
+        strip_path_prefix_with_sep(parent, prefix, windows_sep).is_some_and(|tail| {
+            ends_with_path_sep_for(prefix, windows_sep)
+                || starts_with_path_sep_for(tail, windows_sep)
+        })
     }
 }
 
-pub(crate) fn contains_path(parent: &str, name: &str, word: &str) -> bool {
+pub(crate) fn matches_prefix(parent: &str, name: &str, prefix: &str) -> bool {
+    matches_prefix_with_sep(parent, name, prefix, cfg!(windows))
+}
+
+pub(crate) fn contains_path_with_sep(
+    parent: &str,
+    name: &str,
+    word: &str,
+    windows_sep: bool,
+) -> bool {
     if parent.contains(word) {
         return true;
     }
-    #[cfg(windows)]
-    {
+    if windows_sep {
         if word.contains(['/', '\\']) {
             let wbytes = word.as_bytes();
             let pbytes = parent.as_bytes();
@@ -938,16 +1060,18 @@ pub(crate) fn contains_path(parent: &str, name: &str, word: &str) -> bool {
             return word.match_indices(['/', '\\']).any(|(i, _)| {
                 pbytes.len() > i
                     && path_bytes_eq(&pbytes[pbytes.len() - (i + 1)..], &wbytes[..=i])
-                    && name.starts_with(&word[i + 1..])
+                    && strip_path_prefix_with_sep(name, &word[i + 1..], true).is_some()
             });
         }
         false
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         word.match_indices('/')
             .any(|(i, _)| parent.ends_with(&word[..=i]) && name.starts_with(&word[i + 1..]))
     }
+}
+
+pub(crate) fn contains_path(parent: &str, name: &str, word: &str) -> bool {
+    contains_path_with_sep(parent, name, word, cfg!(windows))
 }
 
 #[cfg(test)]
@@ -1365,5 +1489,90 @@ mod tests {
             wechat_hits.iter().map(|h| &h.path).collect::<Vec<_>>()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv23_pool_try_push_and_load_reject_overflow_before_mutation() {
+        let mut pool = Pool::default();
+        assert!(pool.try_push(&["alpha"], 10));
+        assert_eq!(pool.bytes, "alpha");
+        assert_eq!(pool.ends, [5]);
+        let cap_before = pool.bytes.capacity();
+
+        // Exceeding budget rejects cleanly before mutating bytes or ends.
+        assert!(!pool.try_push(&["be", "ta!!"], 10));
+        assert_eq!(pool.bytes, "alpha");
+        assert_eq!(pool.ends, [5]);
+        assert_eq!(pool.bytes.capacity(), cap_before);
+
+        // Even when caller passes usize::MAX budget, cap (u32::MAX in prod) bounds the pool.
+        assert!(!pool.try_push_capped(&["123", "456"], usize::MAX, 10));
+        assert_eq!(pool.bytes, "alpha");
+        assert_eq!(pool.ends, [5]);
+        assert!(pool.try_push_capped(&["12345"], usize::MAX, 10));
+        assert_eq!(pool.get(0), "alpha");
+        assert_eq!(pool.get(1), "12345");
+
+        // Single giant row exceeding budget fails pre-push in NameIndex::load without corruption.
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-soa-inv23-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.sqlite");
+        let (writer, _) = crate::open_write(&db, false).unwrap();
+        let big = "x".repeat(4096);
+        writer
+            .execute(
+                "INSERT INTO item VALUES(1,?1,?2,'file','local',?2,'','',?1,10)",
+                rusqlite::params![format!("/scope/{big}"), big],
+            )
+            .unwrap();
+        drop(writer);
+        assert!(
+            NameIndex::load(&db, &AtomicBool::new(false), 128)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            NameIndex::load(&db, &AtomicBool::new(false), usize::MAX)
+                .unwrap()
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inv20_windows_path_separators_match_ram_soa() {
+        assert!(contains_path_with_sep(
+            r"c:\work\nested\",
+            "report.txt",
+            "nested/report",
+            true
+        ));
+        assert!(contains_path_with_sep(
+            "c:/work/nested/",
+            "report.txt",
+            r"nested\report",
+            true
+        ));
+        assert!(!contains_path_with_sep(
+            "/work/nested/",
+            "report.txt",
+            r"nested\report",
+            false
+        ));
+        assert!(matches_prefix_with_sep(
+            r"c:\work\nested\",
+            "report.txt",
+            "c:/work/nested",
+            true
+        ));
+        assert!(!matches_prefix_with_sep(
+            r"c:\work\nested-other\",
+            "report.txt",
+            "c:/work/nested",
+            true
+        ));
     }
 }

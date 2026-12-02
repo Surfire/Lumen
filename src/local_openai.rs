@@ -1075,7 +1075,7 @@ fn read_chunked_body(
                     }
                 };
                 match trailer_end {
-                    None => break,
+                    None => bail!("truncated chunked response trailer"),
                     Some(end) if end == cursor => break,
                     Some(end) => {
                         trailer_bytes += (end - cursor) + 2;
@@ -1647,5 +1647,54 @@ mod tests {
         server.join().unwrap();
         assert_eq!(model_id, "openai-local:multi-addr@8");
         assert_eq!(dims, 8);
+    }
+
+    #[test]
+    fn read_chunked_body_rejects_truncated_trailer_and_accepts_valid_trailers() {
+        let payload = r#"{"data":[{"id":"bge-m3"}]}"#;
+        let chunk_head = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{}\r\n",
+            payload.len(),
+            payload
+        );
+
+        let (port, handle) = spawn_tcp_server(5, move |req_line, _headers, _body| {
+            let suffix = match req_line.as_str() {
+                "GET /trunc-empty/v1/models HTTP/1.1" => "0\r\n",
+                "GET /trunc-half/v1/models HTTP/1.1" => "0\r\nX-Trailer: 1",
+                "GET /trunc-header/v1/models HTTP/1.1" => "0\r\nX-Trailer: 1\r\n",
+                "GET /valid-empty/v1/models HTTP/1.1" => "0\r\n\r\n",
+                "GET /valid-trailer/v1/models HTTP/1.1" => "0\r\nX-Trailer: 1\r\n\r\n",
+                _ => panic!("unexpected request: {req_line}"),
+            };
+            format!("{chunk_head}{suffix}").into_bytes()
+        });
+
+        for path in ["trunc-empty", "trunc-half", "trunc-header"] {
+            let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+                url: format!("http://127.0.0.1:{port}/{path}/v1"),
+                model: "bge-m3".into(),
+            })
+            .unwrap()
+            .with_api_key(None);
+            let err = worker.list_models().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("truncated chunked response trailer"),
+                "expected truncated trailer error for {path}, got: {err:#}"
+            );
+        }
+
+        for path in ["valid-empty", "valid-trailer"] {
+            let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+                url: format!("http://127.0.0.1:{port}/{path}/v1"),
+                model: "bge-m3".into(),
+            })
+            .unwrap()
+            .with_api_key(None);
+            assert_eq!(worker.list_models().unwrap(), ["bge-m3"]);
+        }
+
+        handle.join().unwrap();
     }
 }

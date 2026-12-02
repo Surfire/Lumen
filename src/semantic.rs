@@ -1170,11 +1170,13 @@ impl GemmaSearchSession {
             Err(error) if error.is::<Unencodable>() => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        let mut hits = read_snapshot(&self.conn, |snapshot| {
-            rank_gemma(snapshot, &vector, limit, &mut self.matrix)
-        })?;
         let cap = (limit / IMAGE_BLEND_DIVISOR).max(1);
-        let image_hits = crate::image_search::rank_with_query(&self.conn, images, &vector, cap)?;
+        let (mut hits, image_hits) = read_snapshot(&self.conn, |snapshot| {
+            let hits = rank_gemma(snapshot, &vector, limit, &mut self.matrix)?;
+            let image_hits =
+                crate::image_search::rank_with_query_in_snapshot(snapshot, images, &vector, cap)?;
+            Ok((hits, image_hits))
+        })?;
         blend_image_hits(&mut hits, image_hits, limit);
         hits.retain(|hit| !crate::external::is_external(Path::new(&hit.path)));
         Ok(hits)
@@ -1773,17 +1775,21 @@ fn load_paragraphs(
 }
 
 fn paragraph_path_allowed(scope: &Scope, path: &Path) -> bool {
+    let filter = &scope.content_filter;
+    let filter_roots = scope.content_roots.as_deref().unwrap_or(&scope.roots);
     !crate::external::is_external(path)
         && scope.roots.iter().any(|root| path.starts_with(root))
         && scope.allows(path)
         && (scope.content_roots.is_none() || in_explicit_content_root(scope, path))
+        && !filter.excludes(path, filter_roots)
         && DocumentKind::for_path(path).is_some_and(|kind| match kind {
             DocumentKind::Image => scope.image_ocr,
             DocumentKind::Pdf => {
-                scope.pdf_helper.is_some()
-                    || scope.pdf_helper_policy == Some(PdfHelperPolicy::Bundled)
+                (scope.pdf_helper.is_some()
+                    || scope.pdf_helper_policy == Some(PdfHelperPolicy::Bundled))
+                    && filter.category(path).is_some()
             }
-            _ => true,
+            _ => filter.category(path).is_some(),
         })
 }
 
@@ -3620,6 +3626,267 @@ mod tests {
             assert_eq!(degraded["local_openai"]["coverage"]["pending"], true);
         }
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gemma_search_uses_one_wal_snapshot_across_paragraphs_and_images() {
+        use rusqlite::ffi;
+
+        struct TraceSwap {
+            writer: Connection,
+            next_root: String,
+            fired: bool,
+        }
+        unsafe extern "C" fn swap_scope_during_read(
+            _: std::ffi::c_uint,
+            ctx: *mut std::ffi::c_void,
+            stmt: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int {
+            let db = unsafe { ffi::sqlite3_db_handle(stmt.cast()) };
+            if unsafe { ffi::sqlite3_txn_state(db, c"main".as_ptr()) } == ffi::SQLITE_TXN_READ {
+                let state = unsafe { &mut *ctx.cast::<TraceSwap>() };
+                if !state.fired {
+                    state.fired = true;
+                    state
+                        .writer
+                        .execute(
+                            "UPDATE info SET value=json_set(value,'$.content_roots',json_array(?1)) WHERE key='scope'",
+                            [&state.next_root],
+                        )
+                        .unwrap();
+                }
+            }
+            0
+        }
+        struct TraceGuard(*mut ffi::sqlite3);
+        impl Drop for TraceGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    ffi::sqlite3_trace_v2(self.0, 0, None, std::ptr::null_mut());
+                }
+            }
+        }
+
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-gemma-single-wal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        let media = root.join("media");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&media).unwrap();
+        let doc = docs.join("doc.txt");
+        let photo = media.join("photo.png");
+        fs::write(&doc, "Paragraph fixture inside docs root.").unwrap();
+        fs::write(&photo, "image fixture inside media root").unwrap();
+
+        let database = root.join("index.sqlite");
+        crate::scan(
+            &database,
+            &Scope {
+                roots: vec![docs.clone(), media.clone()],
+                documents: true,
+                content_roots: Some(vec![docs.clone()]),
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        crate::index_content(&database, 10).unwrap();
+        let writer = Connection::open(&database).unwrap();
+        let mut prep_conn = Connection::open(&database).unwrap();
+        while prepare_next_document(&mut prep_conn, true).unwrap() {}
+        drop(prep_conn);
+        let inserted_chunks = writer
+            .execute(
+                "INSERT INTO semantic_vector SELECT ?1,c.id,?2 FROM semantic_chunk c JOIN item i ON i.id=c.document_id WHERE i.display='doc.txt'",
+                params![gemma::ID, pack(&query_vector())],
+            )
+            .unwrap();
+        assert_eq!(inserted_chunks, 1);
+        let stamp = crate::diagnose::local_stamp(&photo, false).unwrap();
+        let inserted_images = writer
+            .execute(
+                "INSERT INTO image_embedding SELECT id,?1,?2,?3 FROM item WHERE path=?4",
+                params![
+                    crate::IMAGE_MODEL_ID,
+                    stamp,
+                    pack(&query_vector()),
+                    photo.to_str().unwrap()
+                ],
+            )
+            .unwrap();
+        assert_eq!(inserted_images, 1);
+
+        let mut session = GemmaSearchSession {
+            conn: crate::open_read(&database).unwrap(),
+            worker: GemmaQuery::Fixture(Box::new(query_vector)),
+            matrix: MatrixCache::default(),
+            images: Some(Default::default()),
+        };
+
+        let names = |session: &mut GemmaSearchSession| -> Vec<String> {
+            session
+                .search("cross modal fixture", 10)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.name)
+                .collect()
+        };
+
+        // Warm caches at T0 (content_roots = [docs] -> doc.txt visible, photo.png hidden).
+        assert_eq!(names(&mut session), ["doc.txt"]);
+
+        // Atomic transition T0 -> T1 ([media]) fired mid-read: both paragraphs and images
+        // must observe T0 without producing a split-brain [doc.txt, photo.png] result.
+        for cold in [false, true] {
+            writer
+                .execute(
+                    "UPDATE info SET value=json_set(value,'$.content_roots',json_array(?1)) WHERE key='scope'",
+                    [docs.to_str().unwrap()],
+                )
+                .unwrap();
+            if cold {
+                session.matrix = MatrixCache::default();
+                session.images = Some(Default::default());
+            } else {
+                assert_eq!(names(&mut session), ["doc.txt"]);
+            }
+
+            let mut swap = TraceSwap {
+                writer: Connection::open(&database).unwrap(),
+                next_root: media.to_str().unwrap().to_owned(),
+                fired: false,
+            };
+            let handle = unsafe { session.conn.handle() };
+            let guard = TraceGuard(handle);
+            unsafe {
+                ffi::sqlite3_trace_v2(
+                    handle,
+                    ffi::SQLITE_TRACE_PROFILE,
+                    Some(swap_scope_during_read),
+                    (&raw mut swap).cast(),
+                );
+            }
+            let mid_hits = names(&mut session);
+            drop(guard);
+            assert!(swap.fired, "expected writer commit during read transaction");
+            assert_eq!(
+                mid_hits,
+                ["doc.txt"],
+                "paragraphs and images split across WAL snapshots (cold={cold})"
+            );
+            assert_eq!(names(&mut session), ["photo.png"]);
+        }
+
+        drop(session);
+        drop(writer);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn paragraph_path_allowed_enforces_content_filter_rules() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-paragraph-filter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(docs.join("secret")).unwrap();
+        fs::create_dir_all(docs.join("dist")).unwrap();
+        fs::create_dir_all(docs.join("src")).unwrap();
+        let note = docs.join("note.txt");
+        let secret = docs.join("secret/hidden.txt");
+        let bundle = docs.join("dist/bundle.txt");
+        let code = docs.join("src/lib.rs");
+        let log = docs.join("run.log");
+        for path in [&note, &secret, &bundle, &code, &log] {
+            fs::write(path, "Searchable paragraph content.").unwrap();
+        }
+
+        let default_scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            ..Scope::default()
+        };
+        assert!(paragraph_path_allowed(&default_scope, &note));
+        assert!(!paragraph_path_allowed(&default_scope, &bundle));
+        assert!(!paragraph_path_allowed(&default_scope, &code));
+        assert!(paragraph_path_allowed(&default_scope, &log));
+
+        let ocr_scope = Scope {
+            image_ocr: true,
+            content_filter: crate::ContentFilter {
+                enable_images: false,
+                ..Default::default()
+            },
+            ..default_scope.clone()
+        };
+        assert!(paragraph_path_allowed(&ocr_scope, &docs.join("scan.png")));
+        assert!(!paragraph_path_allowed(
+            &ocr_scope,
+            &docs.join("dist/scan.png")
+        ));
+
+        let pdf_scope = Scope {
+            pdf_helper_policy: Some(PdfHelperPolicy::Bundled),
+            ..default_scope.clone()
+        };
+        assert!(paragraph_path_allowed(&pdf_scope, &docs.join("paper.pdf")));
+        let no_pdf_scope = Scope {
+            content_filter: crate::ContentFilter {
+                enable_pdf: false,
+                ..Default::default()
+            },
+            ..pdf_scope
+        };
+        assert!(!paragraph_path_allowed(
+            &no_pdf_scope,
+            &docs.join("paper.pdf")
+        ));
+
+        // End-to-end semantic search respects content_filter updates immediately.
+        let database = root.join("index.sqlite");
+        crate::scan(&database, &default_scope).unwrap();
+        let writer = Connection::open(&database).unwrap();
+        let mut prep_conn = Connection::open(&database).unwrap();
+        while prepare_next_document(&mut prep_conn, true).unwrap() {}
+        drop(prep_conn);
+        writer
+            .execute(
+                "INSERT INTO semantic_vector SELECT ?1,c.id,?2 FROM semantic_chunk c",
+                params![gemma::ID, pack(&query_vector())],
+            )
+            .unwrap();
+
+        let mut session = GemmaSearchSession {
+            conn: crate::open_read(&database).unwrap(),
+            worker: GemmaQuery::Fixture(Box::new(query_vector)),
+            matrix: MatrixCache::default(),
+            images: None,
+        };
+        let hits = |session: &mut GemmaSearchSession| -> Vec<String> {
+            let mut names: Vec<String> = session
+                .search("paragraph", 10)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.name)
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(hits(&mut session), ["hidden.txt", "note.txt", "run.log"]);
+
+        writer
+            .execute(
+                "UPDATE info SET value=json_set(value,'$.content_filter',json('{\"deny_folders\":[\"secret\"],\"deny_extensions\":[\"log\"]}')) WHERE key='scope'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(hits(&mut session), ["note.txt"]);
+
+        drop(session);
+        drop(writer);
         fs::remove_dir_all(root).unwrap();
     }
 }

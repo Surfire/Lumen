@@ -582,6 +582,7 @@ pub(super) fn doc_text<R: Read + Seek>(reader: R) -> Result<String> {
 
     let mut out = String::new();
     let mut field_stack: Vec<bool> = Vec::new();
+    let mut instruction_depth: usize = 0;
     let mut prev_cell = false;
 
     let mut push_doc_char = |ch: char| -> bool {
@@ -589,23 +590,29 @@ pub(super) fn doc_text<R: Read + Seek>(reader: R) -> Result<String> {
             '\u{0013}' => {
                 prev_cell = false;
                 field_stack.push(true);
+                instruction_depth += 1;
                 return true;
             }
             '\u{0014}' => {
                 prev_cell = false;
-                if let Some(top) = field_stack.last_mut() {
+                if let Some(top) = field_stack.last_mut()
+                    && *top
+                {
                     *top = false;
+                    instruction_depth -= 1;
                 }
                 return true;
             }
             '\u{0015}' => {
                 prev_cell = false;
-                field_stack.pop();
+                if field_stack.pop() == Some(true) {
+                    instruction_depth -= 1;
+                }
                 return true;
             }
             _ => {}
         }
-        if field_stack.iter().any(|&in_instruction| in_instruction) {
+        if instruction_depth > 0 {
             return true;
         }
         match ch {
@@ -1617,18 +1624,29 @@ fn clean_subtitle_line(raw: &str) -> String {
     let mut stripped = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0usize;
+    let mut next_gt = 0usize;
+    let mut next_brace = 0usize;
     while i < chars.len() {
         if chars[i] == '<' {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '>') {
-                i += rel_end + 2;
+            next_gt = next_gt.max(i + 1);
+            while next_gt < chars.len() && chars[next_gt] != '>' {
+                next_gt += 1;
+            }
+            if next_gt < chars.len() {
+                next_gt += 1;
+                i = next_gt;
                 continue;
             }
-        } else if chars[i] == '{'
-            && chars.get(i + 1) == Some(&'\\')
-            && let Some(rel_end) = chars[i + 2..].iter().position(|&c| c == '}')
-        {
-            i += rel_end + 3;
-            continue;
+        } else if chars[i] == '{' && chars.get(i + 1) == Some(&'\\') {
+            next_brace = next_brace.max(i + 2);
+            while next_brace < chars.len() && chars[next_brace] != '}' {
+                next_brace += 1;
+            }
+            if next_brace < chars.len() {
+                next_brace += 1;
+                i = next_brace;
+                continue;
+            }
         }
         stripped.push(chars[i]);
         i += 1;
@@ -1818,18 +1836,23 @@ pub(crate) mod tests {
             fat.push(next);
         }
 
-        // Append FAT sector(s).
-        let fat_sector_sid = sector_payloads.len() as u32;
-        fat.push(FATSECT);
-        assert!(fat.len() <= 128, "test fixture exceeds single FAT sector");
-        while fat.len() < 128 {
-            fat.push(FREESECT);
+        // Append FAT sector(s). Each 512-byte FAT sector holds 128 entries,
+        // including its own FATSECT marker.
+        let fat_sectors = fat.len().div_ceil(127).max(1);
+        assert!(
+            fat_sectors <= 109,
+            "test fixture exceeds 109 header FAT sectors"
+        );
+        let first_fat_sid = sector_payloads.len() as u32;
+        fat.resize(fat.len() + fat_sectors, FATSECT);
+        fat.resize(fat_sectors * 128, FREESECT);
+        for chunk in fat.chunks_exact(128) {
+            let mut fat_sec = vec![0u8; SECTOR];
+            for (i, entry) in chunk.iter().enumerate() {
+                fat_sec[i * 4..i * 4 + 4].copy_from_slice(&entry.to_le_bytes());
+            }
+            sector_payloads.push(fat_sec);
         }
-        let mut fat_sec = vec![0u8; SECTOR];
-        for (i, entry) in fat.iter().enumerate() {
-            fat_sec[i * 4..i * 4 + 4].copy_from_slice(&entry.to_le_bytes());
-        }
-        sector_payloads.push(fat_sec);
 
         // Build 512-byte CFBF header.
         let mut header = vec![0u8; SECTOR];
@@ -1839,14 +1862,18 @@ pub(crate) mod tests {
         header[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes()); // little-endian
         header[30..32].copy_from_slice(&9u16.to_le_bytes()); // 512B sector
         header[32..34].copy_from_slice(&6u16.to_le_bytes()); // 64B mini sector
-        header[44..48].copy_from_slice(&1u32.to_le_bytes()); // num_fat_sectors
+        header[44..48].copy_from_slice(&(fat_sectors as u32).to_le_bytes()); // num_fat_sectors
         header[48..52].copy_from_slice(&first_dir_sector.to_le_bytes());
         header[56..60].copy_from_slice(&0u32.to_le_bytes()); // mini_cutoff = 0 (regular sectors)
         header[60..64].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
         header[68..72].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
-        header[76..80].copy_from_slice(&fat_sector_sid.to_le_bytes());
-        for i in 1..109 {
-            header[76 + i * 4..80 + i * 4].copy_from_slice(&FREESECT.to_le_bytes());
+        for i in 0..109 {
+            let entry = if i < fat_sectors {
+                first_fat_sid + i as u32
+            } else {
+                FREESECT
+            };
+            header[76 + i * 4..80 + i * 4].copy_from_slice(&entry.to_le_bytes());
         }
 
         let mut file = header;
@@ -2301,6 +2328,216 @@ pub(crate) mod tests {
         assert_eq!(
             vtt_out,
             "[00:01] Rolling line one\n[00:03] Rolling line two"
+        );
+    }
+
+    fn build_synthetic_doc_cp1252(piece0_bytes: &[u8]) -> Vec<u8> {
+        let mut word_doc = vec![0u8; 512];
+        word_doc[0..2].copy_from_slice(&0xA5ECu16.to_le_bytes());
+        word_doc[2..4].copy_from_slice(&0x00C1u16.to_le_bytes());
+        word_doc[10..12].copy_from_slice(&0x0200u16.to_le_bytes()); // 1Table
+        word_doc[32..34].copy_from_slice(&14u16.to_le_bytes()); // csw
+        word_doc[62..64].copy_from_slice(&22u16.to_le_bytes()); // cslw
+        word_doc[152..154].copy_from_slice(&93u16.to_le_bytes()); // cbRgFcLcb
+
+        let p0_off = word_doc.len();
+        word_doc.extend_from_slice(piece0_bytes);
+
+        let mut clx = Vec::new();
+        clx.push(0x02); // Pcdt
+        let pcdt_lcb = 4 + 12;
+        clx.extend_from_slice(&(pcdt_lcb as u32).to_le_bytes());
+        clx.extend_from_slice(&0u32.to_le_bytes());
+        clx.extend_from_slice(&(piece0_bytes.len() as u32).to_le_bytes());
+        clx.extend_from_slice(&0u16.to_le_bytes());
+        clx.extend_from_slice(&(((p0_off as u32) * 2) | 0x4000_0000).to_le_bytes());
+        clx.extend_from_slice(&0u16.to_le_bytes());
+
+        word_doc[418..422].copy_from_slice(&0u32.to_le_bytes());
+        word_doc[422..426].copy_from_slice(&(clx.len() as u32).to_le_bytes());
+
+        build_ole2(&[("WordDocument", &word_doc), ("1Table", &clx)])
+    }
+
+    #[test]
+    fn doc_text_field_stack_matches_nested_oracle_and_runs_linearly() {
+        let oracle = |bytes: &[u8]| -> String {
+            let mut out = String::new();
+            let mut stack: Vec<bool> = Vec::new();
+            let mut prev_cell = false;
+            for &b in bytes {
+                let ch = cp1252_byte(b);
+                match ch {
+                    '\u{0013}' => {
+                        prev_cell = false;
+                        stack.push(true);
+                        continue;
+                    }
+                    '\u{0014}' => {
+                        prev_cell = false;
+                        if let Some(top) = stack.last_mut() {
+                            *top = false;
+                        }
+                        continue;
+                    }
+                    '\u{0015}' => {
+                        prev_cell = false;
+                        stack.pop();
+                        continue;
+                    }
+                    _ => {}
+                }
+                if stack.iter().any(|&in_instr| in_instr) {
+                    continue;
+                }
+                match ch {
+                    '\u{0007}' => {
+                        let emit = if prev_cell {
+                            prev_cell = false;
+                            '\n'
+                        } else {
+                            prev_cell = true;
+                            '\t'
+                        };
+                        append_char_bounded(&mut out, emit);
+                    }
+                    '\r' | '\u{000B}' | '\u{000C}' => {
+                        prev_cell = false;
+                        append_char_bounded(&mut out, '\n');
+                    }
+                    '\n' | '\t' => {
+                        prev_cell = false;
+                        append_char_bounded(&mut out, ch);
+                    }
+                    '\u{001E}' => {
+                        prev_cell = false;
+                        append_char_bounded(&mut out, '-');
+                    }
+                    c if (c as u32) < 0x20 => {
+                        prev_cell = false;
+                    }
+                    c => {
+                        prev_cell = false;
+                        append_char_bounded(&mut out, c);
+                    }
+                }
+            }
+            out.trim().to_owned()
+        };
+
+        for sample in [
+            &b"\x13INSTR1 \x13NESTED\x14hidden_nested_res\x15 outer_instr\x14VisibleResult\x15 After"[..],
+            &b"\x13Outer\x14\x13InnerInstr\x14InnerResult\x15 OuterResult\x15"[..],
+            &b"\x14\x15Lead\x13instr\x14Res1\x14Res2\x15\x15 Tail"[..],
+            &b"Before\x13unclosed\x13nested\x14still_hidden"[..],
+            &b"CellA\x13\x07\x14\x07CellB\x07\x07After"[..],
+        ] {
+            let doc = build_synthetic_doc_cp1252(sample);
+            let actual = doc_text(Cursor::new(&doc)).unwrap();
+            assert_eq!(actual, oracle(sample), "sample={sample:?}");
+        }
+
+        let mut deep_unclosed = vec![0x13u8; 200_000];
+        deep_unclosed.extend(std::iter::repeat_n(b'A', 200_000));
+        let doc_unclosed = build_synthetic_doc_cp1252(&deep_unclosed);
+        let started = std::time::Instant::now();
+        let out_unclosed = doc_text(Cursor::new(&doc_unclosed)).unwrap();
+        let elapsed_unclosed = started.elapsed();
+        assert!(out_unclosed.is_empty());
+        assert!(
+            elapsed_unclosed < std::time::Duration::from_millis(250),
+            "200k unclosed fields took {elapsed_unclosed:?}"
+        );
+
+        let mut all_false_stack = Vec::with_capacity(400_000);
+        for _ in 0..100_000 {
+            all_false_stack.extend_from_slice(&[0x13, 0x14]);
+        }
+        all_false_stack.extend(std::iter::repeat_n(b'B', 200_000));
+        let doc_all_false = build_synthetic_doc_cp1252(&all_false_stack);
+        let started = std::time::Instant::now();
+        let out_all_false = doc_text(Cursor::new(&doc_all_false)).unwrap();
+        let elapsed_all_false = started.elapsed();
+        assert_eq!(out_all_false.len(), 200_000);
+        assert!(out_all_false.bytes().all(|b| b == b'B'));
+        assert!(
+            elapsed_all_false < std::time::Duration::from_millis(250),
+            "100k open-sep pairs + 200k chars took {elapsed_all_false:?}"
+        );
+    }
+
+    #[test]
+    fn clean_subtitle_line_matches_oracle_and_runs_linearly() {
+        let naive_clean = |raw: &str| -> String {
+            let mut stripped = String::with_capacity(raw.len());
+            let chars: Vec<char> = raw.chars().collect();
+            let mut i = 0usize;
+            while i < chars.len() {
+                if chars[i] == '<' {
+                    if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '>') {
+                        i += rel_end + 2;
+                        continue;
+                    }
+                } else if chars[i] == '{'
+                    && chars.get(i + 1) == Some(&'\\')
+                    && let Some(rel_end) = chars[i + 2..].iter().position(|&c| c == '}')
+                {
+                    i += rel_end + 3;
+                    continue;
+                }
+                stripped.push(chars[i]);
+                i += 1;
+            }
+            stripped
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&nbsp;", " ")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&apos;", "'")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        for sample in [
+            "{\\an8}<i>第一句台词</i>",
+            "<a {\\b> c}",
+            "{\\a <b} c>",
+            "<unclosed {\\pos(1,2)} keep &amp; <b >bold</b>",
+            "{plain} {\\i1}italic{\\i0} <c.color>Hi &lt;tag&gt;</c>",
+            "<<<unclosed",
+            "{\\{\\{\\unclosed <ok> {not_ass}",
+            "<> {\\}  &quot;quoted&quot; &#39;s&#39; &apos;x&apos; &nbsp; end",
+        ] {
+            assert_eq!(
+                clean_subtitle_line(sample),
+                naive_clean(sample),
+                "sample={sample:?}"
+            );
+        }
+
+        let repeated_lt = format!("{}tail", "<".repeat(200_000));
+        let started = std::time::Instant::now();
+        let cleaned_lt = clean_subtitle_line(&repeated_lt);
+        let elapsed_lt = started.elapsed();
+        assert_eq!(cleaned_lt.len(), 200_004);
+        assert!(cleaned_lt.ends_with("tail"));
+        assert!(
+            elapsed_lt < std::time::Duration::from_millis(250),
+            "200k repeated '<' took {elapsed_lt:?}"
+        );
+
+        let repeated_ass = format!("{}tail", "{\\".repeat(100_000));
+        let started = std::time::Instant::now();
+        let cleaned_ass = clean_subtitle_line(&repeated_ass);
+        let elapsed_ass = started.elapsed();
+        assert_eq!(cleaned_ass.len(), 200_004);
+        assert!(cleaned_ass.ends_with("tail"));
+        assert!(
+            elapsed_ass < std::time::Duration::from_millis(250),
+            "100k repeated '{{\\' took {elapsed_ass:?}"
         );
     }
 }

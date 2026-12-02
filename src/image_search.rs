@@ -1172,12 +1172,23 @@ pub(crate) fn rank_with_query(
     limit: usize,
 ) -> Result<Vec<Hit>> {
     read_snapshot(conn, |snapshot| {
-        Ok(rank_images(
-            cache.get_for_bucket(snapshot, "img_generation", load_images)?,
-            query,
-            limit,
-        ))
+        rank_with_query_in_snapshot(snapshot, cache, query, limit)
     })
+}
+
+/// Rank stored image vectors inside a caller-held WAL snapshot so callers
+/// blending text and image hits observe a single consistent database view.
+pub(crate) fn rank_with_query_in_snapshot(
+    snapshot: &Connection,
+    cache: &mut ImageCache,
+    query: &[f32],
+    limit: usize,
+) -> Result<Vec<Hit>> {
+    Ok(rank_images(
+        cache.get_for_bucket(snapshot, "img_generation", load_images)?,
+        query,
+        limit,
+    ))
 }
 
 pub(crate) struct ImageRow {

@@ -2,18 +2,26 @@
 use crate::model::Unencodable;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+#[cfg(unix)]
+use std::{
+    ffi::CString,
+    fs,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            net::UnixStream,
+        },
+    },
+    path::{Component, Path},
+};
 use std::{
     fmt,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     path::PathBuf,
     time::{Duration, Instant},
-};
-#[cfg(unix)]
-use std::{
-    fs,
-    os::unix::{fs::FileTypeExt, net::UnixStream},
-    path::{Component, Path},
 };
 
 const API_KEY_ENV: &str = "LUMEN_EMBEDDING_API_KEY";
@@ -139,15 +147,231 @@ fn validate_unix_endpoint(_rest: &str) -> Result<ValidatedEndpoint> {
 }
 
 #[cfg(unix)]
-fn verify_unix_socket(socket_path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(socket_path)
-        .with_context(|| format!("inspect Unix socket {}", socket_path.display()))?;
+fn is_safe_socket_dir(meta: &fs::Metadata, euid: u32) -> bool {
+    const STICKY_BIT: u32 = 0o1000;
+    let owner_ok = meta.uid() == euid || meta.uid() == 0;
+    let mode = meta.permissions().mode();
+    let world_writable = mode & 0o002 != 0;
+    let safe_sticky_system_dir = meta.uid() == 0 && (mode & STICKY_BIT) != 0;
+    meta.is_dir() && owner_ok && (!world_writable || safe_sticky_system_dir)
+}
+
+#[cfg(unix)]
+fn fstatat_nofollow(dir_fd: libc::c_int, leaf: &CString, socket_path: &Path) -> Result<libc::stat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            leaf.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("inspect Unix socket {}", socket_path.display()));
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn verify_unix_peer(stream: &UnixStream, euid: u32, socket_path: &Path) -> Result<()> {
+    let mut peer_uid: libc::uid_t = 0;
+    let mut peer_gid: libc::gid_t = 0;
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error()).with_context(|| {
+            format!(
+                "verify Unix socket peer credentials {}",
+                socket_path.display()
+            )
+        });
+    }
     ensure!(
-        meta.file_type().is_socket(),
-        "unix:// endpoint is not a Unix domain socket: {}",
+        peer_uid == euid || peer_uid == 0,
+        "unix:// socket peer owned by untrusted user ({peer_uid}): {}",
         socket_path.display()
     );
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn verify_unix_peer(stream: &UnixStream, euid: u32, socket_path: &Path) -> Result<()> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error()).with_context(|| {
+            format!(
+                "verify Unix socket peer credentials {}",
+                socket_path.display()
+            )
+        });
+    }
+    ensure!(
+        cred.uid == euid || cred.uid == 0,
+        "unix:// socket peer owned by untrusted user ({}): {}",
+        cred.uid,
+        socket_path.display()
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    ))
+))]
+fn verify_unix_peer(_stream: &UnixStream, _euid: u32, _socket_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_unix_socket_in_dir(
+    socket_path: &Path,
+    parent_fd: libc::c_int,
+    leaf: &CString,
+    euid: u32,
+) -> Result<libc::stat> {
+    let stat = fstatat_nofollow(parent_fd, leaf, socket_path)?;
+    ensure!(
+        (stat.st_mode & libc::S_IFMT) == libc::S_IFSOCK,
+        "unix:// endpoint is not a Unix domain socket: {}",
+        socket_path.display()
+    );
+    ensure!(
+        stat.st_uid == euid || stat.st_uid == 0,
+        "unix:// socket has untrusted owner ({}): {}",
+        stat.st_uid,
+        socket_path.display()
+    );
+    Ok(stat)
+}
+
+#[cfg(unix)]
+fn connect_unix_socket(socket_path: &Path) -> Result<UnixStream> {
+    ensure!(
+        !socket_path.as_os_str().as_encoded_bytes().ends_with(b"/"),
+        "unix:// socket path must not end with '/': {}",
+        socket_path.display()
+    );
+    let file_name = socket_path
+        .file_name()
+        .context("unix:// socket path is missing a file name")?;
+    let parent = socket_path
+        .parent()
+        .context("unix:// socket path is missing a parent directory")?;
+    let leaf_cstr = CString::new(file_name.as_bytes())
+        .context("unix:// socket name contains interior NUL byte")?;
+    let euid = unsafe { libc::geteuid() };
+
+    let mut ancestors: Vec<&Path> = parent.ancestors().collect();
+    ancestors.reverse();
+    for anc in ancestors {
+        let meta = fs::symlink_metadata(anc)
+            .with_context(|| format!("inspect Unix socket ancestor {}", anc.display()))?;
+        if meta.file_type().is_symlink() {
+            ensure!(
+                meta.uid() == 0,
+                "unix:// socket parent must not traverse non-system symlink: {}",
+                anc.display()
+            );
+        } else {
+            ensure!(
+                is_safe_socket_dir(&meta, euid),
+                "unix:// socket ancestor has unsafe ownership or permissions: {}",
+                anc.display()
+            );
+        }
+    }
+
+    let canonical_parent = fs::canonicalize(parent)
+        .with_context(|| format!("resolve Unix socket parent {}", parent.display()))?;
+    let mut canon_ancestors: Vec<&Path> = canonical_parent.ancestors().collect();
+    canon_ancestors.reverse();
+    for anc in canon_ancestors {
+        let meta = fs::symlink_metadata(anc)
+            .with_context(|| format!("inspect canonical Unix socket ancestor {}", anc.display()))?;
+        ensure!(
+            !meta.file_type().is_symlink() && is_safe_socket_dir(&meta, euid),
+            "unix:// socket canonical ancestor has unsafe ownership or permissions: {}",
+            anc.display()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
+    #[cfg(not(target_os = "macos"))]
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let parent_dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(dir_flags)
+        .open(&canonical_parent)
+        .with_context(|| format!("open Unix socket parent {}", canonical_parent.display()))?;
+    let dir_meta = parent_dir
+        .metadata()
+        .with_context(|| format!("stat Unix socket parent {}", canonical_parent.display()))?;
+    ensure!(
+        is_safe_socket_dir(&dir_meta, euid),
+        "unix:// socket parent directory has unsafe ownership or permissions: {}",
+        canonical_parent.display()
+    );
+
+    let leaf_meta = fs::symlink_metadata(socket_path)
+        .with_context(|| format!("inspect Unix socket {}", socket_path.display()))?;
+    ensure!(
+        leaf_meta.file_type().is_socket(),
+        "unix:// endpoint is not a Unix domain socket: {}",
+        socket_path.display()
+    );
+    let pre_stat =
+        verify_unix_socket_in_dir(socket_path, parent_dir.as_raw_fd(), &leaf_cstr, euid)?;
+
+    let canonical_socket = canonical_parent.join(file_name);
+    let connect_target = if canonical_socket.as_os_str().as_encoded_bytes().len() <= 103 {
+        canonical_socket.as_path()
+    } else {
+        socket_path
+    };
+    let stream = UnixStream::connect(connect_target)
+        .with_context(|| format!("connect to Unix socket {}", socket_path.display()))?;
+
+    let post_stat =
+        verify_unix_socket_in_dir(socket_path, parent_dir.as_raw_fd(), &leaf_cstr, euid)?;
+    ensure!(
+        post_stat.st_dev == pre_stat.st_dev && post_stat.st_ino == pre_stat.st_ino,
+        "unix:// socket changed during connect: {}",
+        socket_path.display()
+    );
+    verify_unix_peer(&stream, euid, socket_path)?;
+    Ok(stream)
 }
 
 fn validate_http_loopback(rest: &str) -> Result<ValidatedEndpoint> {
@@ -817,11 +1041,7 @@ impl EndpointStream {
             ValidatedEndpoint::Unix { socket_path, .. } => {
                 #[cfg(unix)]
                 {
-                    verify_unix_socket(socket_path)?;
-                    let stream = UnixStream::connect(socket_path).with_context(|| {
-                        format!("connect to Unix socket {}", socket_path.display())
-                    })?;
-                    Ok(Self::Unix(stream))
+                    Ok(Self::Unix(connect_unix_socket(socket_path)?))
                 }
                 #[cfg(not(unix))]
                 {
@@ -1696,5 +1916,105 @@ mod tests {
         }
 
         handle.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_connect_enforces_parent_safety_allows_tmp_symlink_and_detects_toctou() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        // 1. Socket accessed via macOS `/tmp -> /private/tmp` system symlink succeeds.
+        let tmp_dir = PathBuf::from(format!("/tmp/lumen-unix-safe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let tmp_sock = tmp_dir.join("embed.sock");
+        let tmp_listener = UnixListener::bind(&tmp_sock).unwrap();
+        let tmp_server = thread::spawn(move || {
+            let (mut stream, _) = tmp_listener.accept().unwrap();
+            let (_req, _hdr, _body) = read_test_request(&mut stream);
+            let payload = r#"{"data":[{"id":"tmp-embed"}]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = stream.flush();
+        });
+        let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+            url: format!("unix://{}", tmp_sock.display()),
+            model: "tmp-embed".into(),
+        })
+        .unwrap()
+        .with_api_key(None);
+        assert_eq!(worker.list_models().unwrap(), ["tmp-embed"]);
+        tmp_server.join().unwrap();
+
+        // 2. World-writable non-sticky parent directory MUST be rejected.
+        let unsafe_dir = tmp_dir.join("world-writable");
+        fs::create_dir_all(&unsafe_dir).unwrap();
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let unsafe_sock = unsafe_dir.join("embed.sock");
+        let _unsafe_listener = UnixListener::bind(&unsafe_sock).unwrap();
+        let unsafe_worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+            url: format!("unix://{}", unsafe_sock.display()),
+            model: "unsafe".into(),
+        })
+        .unwrap()
+        .with_api_key(None);
+        let err = unsafe_worker.list_models().unwrap_err();
+        assert!(
+            err.to_string().contains("unsafe ownership or permissions"),
+            "unexpected error for world-writable dir: {err:#}"
+        );
+
+        // 3. Non-system (user-created) symlinked parent directory MUST be rejected.
+        let safe_real = tmp_dir.join("real-dir");
+        fs::create_dir_all(&safe_real).unwrap();
+        let real_sock = safe_real.join("embed.sock");
+        let _real_listener = UnixListener::bind(&real_sock).unwrap();
+        let symlink_parent = tmp_dir.join("link-dir");
+        std::os::unix::fs::symlink(&safe_real, &symlink_parent).unwrap();
+        let via_link_sock = symlink_parent.join("embed.sock");
+        let link_worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+            url: format!("unix://{}", via_link_sock.display()),
+            model: "linked".into(),
+        })
+        .unwrap()
+        .with_api_key(None);
+        let err = link_worker.list_models().unwrap_err();
+        assert!(
+            err.to_string().contains("non-system symlink"),
+            "unexpected error for symlinked parent: {err:#}"
+        );
+
+        // 4. Direct socket replacement check catches symlink/inode swap between pre/post fstatat.
+        let dir_fd = fs::File::open(&safe_real).unwrap();
+        let leaf = CString::new("embed.sock").unwrap();
+        let euid = unsafe { libc::geteuid() };
+        let before =
+            verify_unix_socket_in_dir(&real_sock, dir_fd.as_raw_fd(), &leaf, euid).unwrap();
+        fs::remove_file(&real_sock).unwrap();
+        let replacement_sock = safe_real.join("replacement.sock");
+        let _replacement_listener = UnixListener::bind(&replacement_sock).unwrap();
+        std::os::unix::fs::symlink(&replacement_sock, &real_sock).unwrap();
+        let swapped_err =
+            verify_unix_socket_in_dir(&real_sock, dir_fd.as_raw_fd(), &leaf, euid).unwrap_err();
+        assert!(
+            swapped_err.to_string().contains("not a Unix domain socket"),
+            "expected symlink swap rejection, got: {swapped_err:#}"
+        );
+        fs::remove_file(&real_sock).unwrap();
+        let _rebound_listener = UnixListener::bind(&real_sock).unwrap();
+        let after = verify_unix_socket_in_dir(&real_sock, dir_fd.as_raw_fd(), &leaf, euid).unwrap();
+        assert_ne!(
+            (after.st_dev, after.st_ino),
+            (before.st_dev, before.st_ino),
+            "rebound socket must have a distinct inode caught by pre/post check"
+        );
+
+        fs::remove_dir_all(&tmp_dir).unwrap();
     }
 }

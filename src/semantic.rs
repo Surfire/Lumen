@@ -651,13 +651,37 @@ fn embed_model_batch(
     initial_scope: Option<&str>,
     stop: Option<&AtomicBool>,
 ) -> Result<(EmbedBatch, bool)> {
+    let (batch, yielded, _) =
+        embed_model_batch_with_progress(conn, model_id, dims, encoder, max, initial_scope, stop)?;
+    Ok((batch, yielded))
+}
+
+fn pending_unprepared_documents(conn: &Connection) -> Result<i64> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT count(*) FROM semantic_document p JOIN item i ON i.id=p.document_id
+             JOIN document_state ds ON ds.id=p.document_id
+             WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only')",
+        )?
+        .query_row([], |r| r.get(0))?)
+}
+
+fn embed_model_batch_with_progress(
+    conn: &mut Connection,
+    model_id: &str,
+    dims: usize,
+    encoder: &mut impl PassageEncoder,
+    max: usize,
+    initial_scope: Option<&str>,
+    stop: Option<&AtomicBool>,
+) -> Result<(EmbedBatch, bool, bool)> {
     let (scope_now, enabled) = scope_state(conn)?;
     if !enabled || initial_scope.is_some_and(|expected| scope_now.as_deref() != Some(expected)) {
-        return Ok((EmbedBatch::default(), true));
+        return Ok((EmbedBatch::default(), true, false));
     }
     let limit = vector_limit(dims as i64);
     if model_count(conn, model_id)? >= limit || !model_pending(conn, model_id)? {
-        return Ok((EmbedBatch::default(), false));
+        return Ok((EmbedBatch::default(), false, false));
     }
     let max = max.clamp(1, MAX_BATCH);
     let mut items = Vec::with_capacity(max);
@@ -668,12 +692,12 @@ fn embed_model_batch(
     let fetch_sql = gemma_queue_fetch_sql(fast_queue);
     while items.len() < max {
         if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Ok((EmbedBatch::default(), true));
+            return Ok((EmbedBatch::default(), true, prepared > 0));
         }
         let (scope_now, enabled) = scope_state(conn)?;
         if !enabled || initial_scope.is_some_and(|expected| scope_now.as_deref() != Some(expected))
         {
-            return Ok((EmbedBatch::default(), true));
+            return Ok((EmbedBatch::default(), true, prepared > 0));
         }
         let remaining = (max - items.len()) as i64;
         let mut stmt = conn.prepare_cached(&fetch_sql)?;
@@ -714,6 +738,7 @@ fn embed_model_batch(
                 ..EmbedBatch::default()
             },
             !enabled || scope_mismatch,
+            prepared > 0,
         ));
     }
 
@@ -789,7 +814,7 @@ fn embed_model_batch(
         && model_count(conn, model_id)? < limit
         && model_pending(conn, model_id)?;
     let yielded = stopped || scope_changed || !enabled || scope_mismatch;
-    Ok((report, yielded))
+    Ok((report, yielded, prepared > 0))
 }
 
 fn embed_gemma_batch(
@@ -849,7 +874,8 @@ fn stream_model_with<E: PassageEncoder>(
             break;
         }
         let started = Instant::now();
-        let (batch, yielded) = embed_model_batch(
+        let pending_before = pending_unprepared_documents(conn)?;
+        let (batch, yielded, prepared_docs) = embed_model_batch_with_progress(
             conn,
             model_id,
             dims,
@@ -858,11 +884,14 @@ fn stream_model_with<E: PassageEncoder>(
             initial_scope.as_deref(),
             Some(stop),
         )?;
+        let pending_after = pending_unprepared_documents(conn)?;
         if yielded && batch.new_embeddings == 0 && batch.skipped_chunks == 0 {
             break;
         }
-        let done =
-            !batch.has_more || (batch.new_embeddings == 0 && batch.skipped_chunks == 0) || yielded;
+        let progressed = batch.new_embeddings + batch.skipped_chunks > 0
+            || pending_after < pending_before
+            || prepared_docs;
+        let done = !batch.has_more || !progressed || yielded;
         emit(&batch)?;
         if done {
             break;
@@ -1527,6 +1556,7 @@ fn prepare_next_document(conn: &mut Connection, require_stamp: bool) -> Result<b
         return Ok(false);
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut prepared_any = false;
     for id in documents {
         let Some(body) = tx
             .prepare_cached("SELECT body FROM document WHERE id=?1")?
@@ -1535,13 +1565,13 @@ fn prepare_next_document(conn: &mut Connection, require_stamp: bool) -> Result<b
         else {
             continue;
         };
-        prepare_document(&tx, id, &body, require_stamp)?;
+        prepared_any |= prepare_document(&tx, id, &body, require_stamp)?;
     }
     tx.commit()?;
-    Ok(true)
+    Ok(prepared_any)
 }
 
-fn prepare_document(tx: &Connection, id: i64, body: &str, require_stamp: bool) -> Result<()> {
+fn prepare_document(tx: &Connection, id: i64, body: &str, require_stamp: bool) -> Result<bool> {
     let new = tx
         .prepare_cached(
             "UPDATE semantic_document SET prepared=1 WHERE document_id=?1 AND prepared=0
@@ -1573,7 +1603,7 @@ fn prepare_document(tx: &Connection, id: i64, body: &str, require_stamp: bool) -
             insert.execute(params![id, range.start as i64, range.end as i64])?;
         }
     }
-    Ok(())
+    Ok(new != 0)
 }
 
 fn save_vector(
@@ -3901,6 +3931,110 @@ mod tests {
 
         drop(session);
         drop(writer);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stream_model_drains_zero_chunk_docs_and_terminates_on_true_stall() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-semantic-drain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        for i in 1..=2 {
+            let path = docs.join(format!("real-{i}.txt"));
+            fs::write(&path, format!("Substantive report number {i}")).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+                .unwrap();
+        }
+        let database = root.join("index.db");
+        crate::scan(
+            &database,
+            &Scope {
+                roots: vec![docs.clone()],
+                documents: true,
+                content_roots: Some(vec![docs.clone()]),
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        let content_batch = crate::index_content(&database, 10).unwrap();
+        assert_eq!(content_batch.indexed, 2);
+
+        // Seed 520 newer whitespace-only documents (> 32 * 16 = 512 docs prepared in one batch)
+        // so the first stream batch prepares 512 zero-chunk docs with has_more=true.
+        {
+            let conn = Connection::open(&database).unwrap();
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<=520)
+                 INSERT INTO item(path,display,kind,availability,mtime,name,full,initials,searchable_path)
+                 SELECT '/tmp/empty-'||i||'.txt','empty-'||i||'.txt','file','local',2000000000+i,'empty','empty','e','empty' FROM n;
+                 INSERT INTO document(id,body,normalized)
+                 SELECT id,'   \n\t   ','' FROM item WHERE path LIKE '/tmp/empty-%';
+                 INSERT INTO document_state(id,stamp)
+                 SELECT id,'stub-stamp' FROM item WHERE path LIKE '/tmp/empty-%';",
+            )
+            .unwrap();
+        }
+
+        struct SimpleEncoder;
+        impl PassageEncoder for SimpleEncoder {
+            fn encode_passage(&mut self, _: &str) -> Result<Vec<f32>> {
+                Ok(query_vector())
+            }
+        }
+
+        let (mut conn, _lease) = open_write(&database, false).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut batches = Vec::new();
+        stream_gemma_with(
+            &mut conn,
+            1,
+            &stop,
+            || Ok(SimpleEncoder),
+            |batch| {
+                batches.push((batch.new_embeddings, batch.skipped_chunks, batch.has_more));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(batches, [(0, 0, true), (1, 0, true), (1, 0, false)]);
+        let cov = gemma_coverage(&conn).unwrap();
+        assert_eq!(cov.embedded_chunks, 2);
+        assert!(!cov.pending);
+
+        // True stall (pending semantic_document row missing document body) must terminate cleanly.
+        conn.execute_batch(
+            "INSERT INTO item(path,display,kind,availability,mtime,name,full,initials,searchable_path)
+             VALUES ('/tmp/orphan.txt','orphan.txt','file','local',2100000000,'orphan','orphan','o','orphan');
+             INSERT INTO document_state(id,stamp)
+             SELECT id,'stub' FROM item WHERE path='/tmp/orphan.txt';
+             INSERT INTO semantic_document(document_id,prepared)
+             SELECT id,0 FROM item WHERE path='/tmp/orphan.txt';",
+        )
+        .unwrap();
+        let mut stall_batches = Vec::new();
+        stream_gemma_with(
+            &mut conn,
+            1,
+            &stop,
+            || Ok(SimpleEncoder),
+            |batch| {
+                stall_batches.push((batch.new_embeddings, batch.skipped_chunks, batch.has_more));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(stall_batches, [(0, 0, true)]);
+
+        drop(conn);
+        drop(_lease);
         fs::remove_dir_all(root).unwrap();
     }
 }

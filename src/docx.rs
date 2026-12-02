@@ -215,19 +215,11 @@ fn document_text(xml: &str) -> Result<String> {
     let mut reading_text = false;
     let mut body = String::new();
     let mut separator = "";
-    let append = |body: &mut String, separator: &mut &str, text: &str| -> Result<()> {
-        if !text.is_empty() {
-            ensure!(
-                body.len() + separator.len() + text.len() <= MAX_DOCUMENT as usize,
-                "DOCX exceeds text limit"
-            );
-            if !body.is_empty() {
-                body.push_str(separator);
-            }
-            body.push_str(text);
-            *separator = "";
+    let mut truncated = false;
+    let mut append = |body: &mut String, separator: &mut &str, text: &str| {
+        if !truncated && !append_bounded(body, separator, text) {
+            truncated = true;
         }
-        Ok(())
     };
     loop {
         let (namespace, event) = reader.read_resolved_event()?;
@@ -257,8 +249,8 @@ fn document_text(xml: &str) -> Result<String> {
                     match name.as_ref() {
                         "p" => paragraph += 1,
                         "t" if paragraph != 0 => reading_text = true,
-                        "tab" if paragraph != 0 => append(&mut body, &mut separator, "\t")?,
-                        "br" | "cr" if paragraph != 0 => append(&mut body, &mut separator, "\n")?,
+                        "tab" if paragraph != 0 => append(&mut body, &mut separator, "\t"),
+                        "br" | "cr" if paragraph != 0 => append(&mut body, &mut separator, "\n"),
                         _ => {}
                     }
                 }
@@ -280,19 +272,19 @@ fn document_text(xml: &str) -> Result<String> {
                 depth -= 1;
             }
             Event::Text(text) if reading_text => {
-                append(&mut body, &mut separator, &text.xml10_content())?
+                append(&mut body, &mut separator, &text.xml10_content());
             }
             Event::CData(text) if reading_text => {
-                append(&mut body, &mut separator, &text.xml10_content())?
+                append(&mut body, &mut separator, &text.xml10_content());
             }
             Event::GeneralRef(reference) if reading_text => {
                 if let Some(ch) = reference.resolve_char_ref()? {
-                    append(&mut body, &mut separator, ch.encode_utf8(&mut [0; 4]))?;
+                    append(&mut body, &mut separator, ch.encode_utf8(&mut [0; 4]));
                 } else {
                     let name = reference.into_inner();
                     let value = resolve_xml_entity(&name)
                         .context("custom XML entities are forbidden in DOCX")?;
-                    append(&mut body, &mut separator, value)?;
+                    append(&mut body, &mut separator, value);
                 }
             }
             Event::DocType(_) => bail!("DTD is forbidden in DOCX XML"),
@@ -340,12 +332,12 @@ fn append_bounded(body: &mut String, separator: &mut &str, text: &str) -> bool {
         return true;
     }
     let remaining = budget.saturating_sub(body.len() + sep.len());
-    if remaining > 0 {
+    let mut end = remaining.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end > 0 {
         body.push_str(sep);
-        let mut end = remaining.min(text.len());
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
         body.push_str(&text[..end]);
         *separator = "";
     }
@@ -459,19 +451,21 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
         Some(xml) => parse_shared_strings(&xml)?,
         None => Vec::new(),
     };
-    let sheets = numbered_parts(&archive, "xl/worksheets/sheet", ".xml");
-    ensure!(!sheets.is_empty(), "XLSX has no worksheets");
+    let sheets = resolve_xlsx_sheets(&mut archive, &mut remaining_xml)?;
 
     let mut body = String::new();
     let mut separator = "";
-    'sheets: for sheet_name in sheets {
+    'sheets: for (_, sheet_name) in sheets.into_iter().take(MAX_OFFICE_PARTS) {
         let xml = xml_part(&mut archive, &sheet_name, MAX_SHEET_XML, &mut remaining_xml)?;
         let mut reader = xml_reader(&xml);
         let mut depth = 0usize;
+        let mut in_c = false;
         let mut cell_type = String::new();
         let mut in_value = false;
+        let mut in_is = false;
         let mut in_inline_text = false;
-        let mut cell_buf = String::new();
+        let mut v_buf = String::new();
+        let mut is_buf = String::new();
         loop {
             let (_, event) = reader.read_resolved_event()?;
             match event {
@@ -480,20 +474,28 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
                     ensure!(depth <= MAX_XML_DEPTH, "XLSX XML nesting exceeds limit");
                     match node.local_name().as_ref() {
                         "c" => {
+                            in_c = true;
+                            in_value = false;
+                            in_is = false;
+                            in_inline_text = false;
                             cell_type.clear();
+                            v_buf.clear();
+                            is_buf.clear();
                             if let Some(attr) = node.try_get_attribute("t")? {
                                 cell_type =
                                     attr.normalized_value(XmlVersion::Implicit1_0)?.into_owned();
                             }
-                            cell_buf.clear();
                         }
-                        "v" => {
+                        "v" if in_c => {
                             in_value = true;
-                            cell_buf.clear();
+                            v_buf.clear();
                         }
-                        "t" if cell_type == "inlineStr" => {
+                        "is" if in_c => {
+                            in_is = true;
+                            is_buf.clear();
+                        }
+                        "t" if in_c && (in_is || cell_type == "inlineStr") => {
                             in_inline_text = true;
-                            cell_buf.clear();
                         }
                         _ => {}
                     }
@@ -503,7 +505,7 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
                         "v" if in_value => {
                             in_value = false;
                             let resolved = if cell_type == "s" {
-                                cell_buf
+                                v_buf
                                     .trim()
                                     .parse::<usize>()
                                     .ok()
@@ -513,7 +515,7 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
                             } else if cell_type == "b" {
                                 ""
                             } else {
-                                cell_buf.trim()
+                                v_buf.trim()
                             };
                             if !resolved.is_empty() {
                                 if !append_bounded(&mut body, &mut separator, resolved) {
@@ -524,32 +526,56 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
                         }
                         "t" if in_inline_text => {
                             in_inline_text = false;
-                            let text = cell_buf.trim();
+                        }
+                        "is" if in_is => {
+                            in_is = false;
+                            in_inline_text = false;
+                            let text = is_buf.trim();
                             if !text.is_empty() {
                                 if !append_bounded(&mut body, &mut separator, text) {
                                     break 'sheets;
                                 }
                                 separator = "\t";
                             }
+                            is_buf.clear();
                         }
                         "row" => {
                             if !body.is_empty() {
                                 separator = "\n";
                             }
                         }
-                        "c" => cell_type.clear(),
+                        "c" if in_c => {
+                            let leftover = is_buf.trim();
+                            if !leftover.is_empty() {
+                                if !append_bounded(&mut body, &mut separator, leftover) {
+                                    break 'sheets;
+                                }
+                                separator = "\t";
+                            }
+                            in_c = false;
+                            in_value = false;
+                            in_is = false;
+                            in_inline_text = false;
+                            cell_type.clear();
+                            v_buf.clear();
+                            is_buf.clear();
+                        }
                         _ => {}
                     }
                     depth -= 1;
                 }
                 Event::Text(text) if in_value || in_inline_text => {
-                    cell_buf.push_str(&text.xml10_content());
+                    let target = if in_value { &mut v_buf } else { &mut is_buf };
+                    target.push_str(&text.xml10_content());
                 }
                 Event::CData(text) if in_value || in_inline_text => {
-                    cell_buf.push_str(&text.xml10_content());
+                    let target = if in_value { &mut v_buf } else { &mut is_buf };
+                    target.push_str(&text.xml10_content());
                 }
                 Event::GeneralRef(reference) if in_value || in_inline_text => {
-                    cell_buf.push_str(&decode_xml_ref(reference)?);
+                    let decoded = decode_xml_ref(reference)?;
+                    let target = if in_value { &mut v_buf } else { &mut is_buf };
+                    target.push_str(&decoded);
                 }
                 Event::DocType(_) => bail!("DTD is forbidden in XLSX XML"),
                 Event::Eof => break,
@@ -561,6 +587,42 @@ pub(super) fn xlsx_text_from_reader<R: Read + Seek>(mut reader: R) -> Result<Str
         }
     }
     Ok(body)
+}
+
+fn resolve_xlsx_sheets<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    remaining_xml: &mut u64,
+) -> Result<Vec<(String, String)>> {
+    let workbook_xml =
+        optional_xml_part(archive, "xl/workbook.xml", MAX_WORKBOOK_XML, remaining_xml)?;
+    let workbook_rels_xml = optional_xml_part(
+        archive,
+        "xl/_rels/workbook.xml.rels",
+        MAX_RELATIONSHIPS,
+        remaining_xml,
+    )?;
+
+    let mut resolved = Vec::new();
+    if let (Some(wb_xml), Some(rels_xml)) = (workbook_xml.as_deref(), workbook_rels_xml.as_deref())
+    {
+        let rels = parse_workbook_rels(rels_xml)?;
+        for (name, rel_id) in parse_workbook_sheets(wb_xml)? {
+            if let Some(target) = rels.get(&rel_id)
+                && archive.index_for_name(target).is_some()
+            {
+                resolved.push((name, target.clone()));
+            }
+        }
+    }
+    if resolved.is_empty() {
+        resolved = numbered_parts(archive, "xl/worksheets/sheet", ".xml")
+            .into_iter()
+            .enumerate()
+            .map(|(idx, part)| (format!("Sheet {}", idx + 1), part))
+            .collect();
+    }
+    ensure!(!resolved.is_empty(), "XLSX has no worksheets");
+    Ok(resolved)
 }
 
 fn normalize_workbook_target(target: &str) -> Option<String> {
@@ -903,39 +965,7 @@ pub fn xlsx_preview_json(bytes: &[u8]) -> Result<String> {
         None => Vec::new(),
     };
 
-    let workbook_xml = optional_xml_part(
-        &mut archive,
-        "xl/workbook.xml",
-        MAX_WORKBOOK_XML,
-        &mut remaining_xml,
-    )?;
-    let workbook_rels_xml = optional_xml_part(
-        &mut archive,
-        "xl/_rels/workbook.xml.rels",
-        MAX_RELATIONSHIPS,
-        &mut remaining_xml,
-    )?;
-
-    let mut resolved = Vec::new();
-    if let (Some(wb_xml), Some(rels_xml)) = (workbook_xml.as_deref(), workbook_rels_xml.as_deref())
-    {
-        let rels = parse_workbook_rels(rels_xml)?;
-        for (name, rel_id) in parse_workbook_sheets(wb_xml)? {
-            if let Some(target) = rels.get(&rel_id)
-                && archive.index_for_name(target).is_some()
-            {
-                resolved.push((name, target.clone()));
-            }
-        }
-    }
-    if resolved.is_empty() {
-        resolved = numbered_parts(&archive, "xl/worksheets/sheet", ".xml")
-            .into_iter()
-            .enumerate()
-            .map(|(idx, part)| (format!("Sheet {}", idx + 1), part))
-            .collect();
-    }
-    ensure!(!resolved.is_empty(), "XLSX has no worksheets");
+    let mut resolved = resolve_xlsx_sheets(&mut archive, &mut remaining_xml)?;
 
     let sheets_truncated = resolved.len() > MAX_PREVIEW_SHEETS;
     if sheets_truncated {
@@ -1337,5 +1367,92 @@ mod office_tests {
         assert_eq!(json["sheets"][0]["truncated"], true);
         assert_eq!(json["sheets"][0]["rows"][0][0], expected_cell);
         assert_eq!(json["sheets"][0]["rows"][0].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn xlsx_text_resolves_workbook_rels_and_accumulates_rich_inlinestr_runs() {
+        let bytes = make_zip(&[
+            (
+                "xl/workbook.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                   <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                             xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                     <sheets>
+                       <sheet name="自定义表" sheetId="10" r:id="rIdCustom"/>
+                       <sheet name="主表" sheetId="1" r:id="rIdMain"/>
+                     </sheets>
+                   </workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                   <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                     <Relationship Id="rIdCustom" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/custom_budget.xml"/>
+                     <Relationship Id="rIdMain" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet1.xml"/>
+                   </Relationships>"#,
+            ),
+            (
+                "xl/worksheets/custom_budget.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                   <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                     <sheetData>
+                       <row r="1">
+                         <c r="A1" t="inlineStr"><is><r><t>1200</t></r><r><t>万</t></r></is></c>
+                         <c r="B1" t="inlineStr"><is><r><t xml:space="preserve">Alpha </t></r><r><t>Beta</t></r></is></c>
+                       </row>
+                     </sheetData>
+                   </worksheet>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                   <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                     <sheetData>
+                       <row r="1">
+                         <c r="A1" t="inlineStr"><is><t>第二张工作表</t></is></c>
+                       </row>
+                     </sheetData>
+                   </worksheet>"#,
+            ),
+        ]);
+
+        let extracted = xlsx_text(&bytes).unwrap();
+        assert_eq!(extracted, "1200万\tAlpha Beta\n\n第二张工作表");
+    }
+
+    #[test]
+    fn docx_text_truncates_at_max_document_utf8_boundary_without_losing_prefix() {
+        let prefix = "合同首部核心条款";
+        let repeat_unit = "中";
+        // Exceeds MAX_DOCUMENT (2 MiB) while remaining well under MAX_MAIN_XML (8 MiB).
+        let filler = repeat_unit.repeat(900_000);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+               <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                 <w:body>
+                   <w:p><w:r><w:t>{prefix}</w:t></w:r></w:p>
+                   <w:p><w:r><w:t>{filler}</w:t></w:r></w:p>
+                 </w:body>
+               </w:document>"#
+        );
+        let bytes = make_zip(&[
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                   <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                     <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+                   </Relationships>"#,
+            ),
+            ("word/document.xml", &xml),
+        ]);
+
+        let extracted = text(&bytes).unwrap();
+        assert!(extracted.starts_with(prefix), "prefix missing");
+        assert!(extracted.len() <= MAX_DOCUMENT as usize);
+        assert!(
+            extracted.len() > MAX_DOCUMENT as usize - 4,
+            "expected prefix truncation near MAX_DOCUMENT, got {}",
+            extracted.len()
+        );
     }
 }

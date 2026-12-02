@@ -463,24 +463,27 @@ pub fn index_content(database: &Path, max: usize) -> Result<ContentBatch> {
                 if !flush_group(&mut conn, &configured, &budget, &mut group, &mut batch)? {
                     break 'batch;
                 }
-                if budget.exhausted(&conn, &batch)? {
-                    // Resume at this unattempted job.
-                    save_cursor(&conn, (mtime, id.saturating_sub(1)))?;
-                    break 'batch;
+                match budget.state(&conn, &batch)? {
+                    BudgetState::Ready => {}
+                    BudgetState::Exhausted => {
+                        // Resume at this unattempted job.
+                        save_resume_cursor(
+                            &mut conn,
+                            &scope_identity,
+                            (mtime, id.saturating_sub(1)),
+                        )?;
+                        break 'batch;
+                    }
+                    BudgetState::ScopeChanged => break 'batch,
                 }
-                save_cursor(&conn, (mtime, id))?;
                 // Both metadata passes and extraction must finish before acquiring the
                 // SQLite write lock. Recheck the database scope and job under that lock.
                 let cached = cached_stamp(&conn, id)?;
                 let update =
                     match prepare_update(&configured, ocr.as_ref(), Path::new(&path), cached) {
-                        Ok(Some(update)) => update,
-                        Ok(None) => {
-                            batch.skipped += 1;
-                            continue;
-                        }
+                        Ok(update) => update,
                         Err(error) if has_io_error(&error, ErrorKind::PermissionDenied) => {
-                            Update::Denied
+                            Some(Update::Denied)
                         }
                         Err(error) => return Err(error),
                     };
@@ -488,7 +491,12 @@ pub fn index_content(database: &Path, max: usize) -> Result<ContentBatch> {
                 if saved_scope(&tx)?.0 != scope_identity {
                     break 'batch;
                 }
-                apply_update(&tx, id, &path, update, &mut batch)?;
+                if let Some(update) = update {
+                    apply_update(&tx, id, &path, update, &mut batch)?;
+                } else {
+                    batch.skipped += 1;
+                }
+                save_cursor(&tx, (mtime, id))?;
                 tx.commit()?;
             }
             let budget = Budget {
@@ -508,6 +516,12 @@ pub fn index_content(database: &Path, max: usize) -> Result<ContentBatch> {
 
 type Job = (i64, String, i64);
 
+enum BudgetState {
+    Ready,
+    Exhausted,
+    ScopeChanged,
+}
+
 struct Budget<'a> {
     scope: &'a str,
     limit: usize,
@@ -515,11 +529,26 @@ struct Budget<'a> {
 }
 
 impl Budget<'_> {
-    fn exhausted(&self, conn: &Connection, batch: &ContentBatch) -> Result<bool> {
-        Ok(batch.processed >= self.limit
+    fn state(&self, conn: &Connection, batch: &ContentBatch) -> Result<BudgetState> {
+        if saved_scope(conn)?.0 != self.scope {
+            return Ok(BudgetState::ScopeChanged);
+        }
+        if batch.processed >= self.limit
             || self.started.elapsed() >= std::time::Duration::from_secs(2)
-            || saved_scope(conn)?.0 != self.scope)
+        {
+            return Ok(BudgetState::Exhausted);
+        }
+        Ok(BudgetState::Ready)
     }
+}
+
+fn save_resume_cursor(conn: &mut Connection, scope: &str, pos: JobPosition) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if saved_scope(&tx)?.0 == scope {
+        save_cursor(&tx, pos)?;
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 /// Extract a run of small documents in parallel and publish them in one
@@ -534,36 +563,49 @@ fn flush_group(
     let Some(&(first_id, _, first_mtime)) = group.first() else {
         return Ok(true);
     };
-    if budget.exhausted(conn, batch)? {
-        // Resume at the first unattempted job of the group.
-        save_cursor(conn, (first_mtime, first_id.saturating_sub(1)))?;
-        return Ok(false);
+    match budget.state(conn, batch)? {
+        BudgetState::Ready => {}
+        BudgetState::Exhausted => {
+            // Resume at the first unattempted job of the group.
+            save_resume_cursor(
+                conn,
+                budget.scope,
+                (first_mtime, first_id.saturating_sub(1)),
+            )?;
+            return Ok(false);
+        }
+        BudgetState::ScopeChanged => return Ok(false),
     }
     let &(last_id, _, last_mtime) = group.last().expect("non-empty group");
-    save_cursor(conn, (last_mtime, last_id))?;
     let cached = group
         .iter()
         .map(|(id, _, _)| cached_stamp(conn, *id))
         .collect::<Result<Vec<_>>>()?;
     let prepared = extract_parallel(coverage, group, cached);
+    let mut updates = Vec::with_capacity(group.len());
+    for ((id, path, _), result) in group.iter().zip(prepared) {
+        match result {
+            Ok(update) => updates.push((*id, path.as_str(), update)),
+            Err(error) if has_io_error(&error, ErrorKind::PermissionDenied) => {
+                updates.push((*id, path.as_str(), Some(Update::Denied)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
     // One writer transaction for the whole group, rechecking scope and each
     // job under the lock.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if saved_scope(&tx)?.0 != budget.scope {
         return Ok(false);
     }
-    for ((id, path, _), update) in group.iter().zip(prepared) {
-        let update = match update {
-            Ok(Some(update)) => update,
-            Ok(None) => {
-                batch.skipped += 1;
-                continue;
-            }
-            Err(error) if has_io_error(&error, ErrorKind::PermissionDenied) => Update::Denied,
-            Err(error) => return Err(error),
-        };
-        apply_update(&tx, *id, path, update, batch)?;
+    for (id, path, update) in updates {
+        if let Some(update) = update {
+            apply_update(&tx, id, path, update, batch)?;
+        } else {
+            batch.skipped += 1;
+        }
     }
+    save_cursor(&tx, (last_mtime, last_id))?;
     tx.commit()?;
     group.clear();
     Ok(true)
@@ -1745,6 +1787,175 @@ mod tests {
         }
 
         drop(conn);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn content_cursor_is_atomic_with_immediate_tx_and_preserves_resume_on_budget_exhaustion() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "lumen-content-cursor-atomic-{}",
+                std::process::id()
+            ));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let first_txt = docs.join("first.txt");
+        let second_txt = docs.join("second.txt");
+        fs::write(&first_txt, "first body").unwrap();
+        fs::write(&second_txt, "second body").unwrap();
+        set_mtime(&first_txt, 1_700_000_200);
+        set_mtime(&second_txt, 1_700_000_100);
+
+        let database = root.join("index.db");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![docs.clone()],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        apply_content_scope(&database, vec![docs.clone()], false).unwrap();
+
+        let read_cursor = |db: &Path| -> Option<String> {
+            open_read(db)
+                .unwrap()
+                .query_row(
+                    "SELECT value FROM info WHERE key='content_cursor'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap()
+        };
+
+        // 1. flush_group with mismatched scope leaves content_cursor untouched and aborts cleanly.
+        let (mut conn, _lease) = open_write(&database, false).unwrap();
+        let (scope_identity, scope) = saved_scope(&conn).unwrap();
+        let coverage = Coverage::new(database.clone(), &scope).unwrap();
+        let mut jobs: Vec<Job> = conn
+            .prepare("SELECT i.id,i.path,i.mtime FROM content_job j JOIN item i ON i.id=j.item_id ORDER BY i.mtime DESC, j.item_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(jobs.len(), 2);
+
+        let wrong_scope_budget = Budget {
+            scope: "mismatched-scope",
+            limit: 10,
+            started: std::time::Instant::now(),
+        };
+        let mut batch = ContentBatch::default();
+        assert!(
+            !flush_group(
+                &mut conn,
+                &coverage,
+                &wrong_scope_budget,
+                &mut jobs,
+                &mut batch
+            )
+            .unwrap()
+        );
+        assert_eq!(read_cursor(&database), None);
+        assert_eq!(batch.indexed, 0);
+
+        // 2. flush_group when budget is exhausted under matching scope saves resume cursor before first unattempted job.
+        let exhausted_budget = Budget {
+            scope: &scope_identity,
+            limit: 1,
+            started: std::time::Instant::now(),
+        };
+        let mut exhausted_batch = ContentBatch {
+            processed: 1,
+            ..ContentBatch::default()
+        };
+        let (first_id, _, first_mtime) = jobs[0];
+        assert!(
+            !flush_group(
+                &mut conn,
+                &coverage,
+                &exhausted_budget,
+                &mut jobs,
+                &mut exhausted_batch
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            read_cursor(&database).as_deref(),
+            Some(format!("{first_mtime}:{}", first_id.saturating_sub(1)).as_str())
+        );
+
+        // Reset cursor and verify single-item extraction error leaves cursor untouched.
+        conn.execute("DELETE FROM info WHERE key='content_cursor'", [])
+            .unwrap();
+        drop(conn);
+        drop(_lease);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let pdf_path = docs.join("slow.pdf");
+            fs::write(&pdf_path, b"%PDF-1.4\n").unwrap();
+            set_mtime(&pdf_path, 1_700_000_300);
+
+            let started = root.join("helper.started");
+            let proceed = root.join("helper.proceed");
+            let helper = root.join("helper.sh");
+            fs::write(
+                &helper,
+                format!(
+                    "#!/bin/sh\ncat >/dev/null\n: > \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.01; done\nprintf 'pdf body'\n",
+                    started.display(),
+                    proceed.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+            crate::index::scan(
+                &database,
+                &Scope {
+                    roots: vec![docs.clone()],
+                    documents: true,
+                    content_roots: Some(vec![docs.clone()]),
+                    pdf_helper: Some(helper.clone()),
+                    ..Scope::default()
+                },
+            )
+            .unwrap();
+            apply_content_scope(&database, vec![docs.clone()], false).unwrap();
+
+            let db_for_thread = database.clone();
+            let started_for_thread = started.clone();
+            let proceed_for_thread = proceed.clone();
+            let scope_mutator = std::thread::spawn(move || {
+                while !started_for_thread.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Connection::open(&db_for_thread)
+                    .unwrap()
+                    .execute(
+                        "UPDATE info SET value=json_set(value,'$.deny',json_array('/tmp/changed')) WHERE key='scope'",
+                        [],
+                    )
+                    .unwrap();
+                fs::write(&proceed_for_thread, b"go").unwrap();
+            });
+
+            let result = index_content(&database, 1).unwrap();
+            scope_mutator.join().unwrap();
+            assert_eq!(result.indexed, 0);
+            assert_eq!(
+                read_cursor(&database),
+                None,
+                "single-item scope mismatch must never advance content_cursor"
+            );
+        }
+
         fs::remove_dir_all(root).unwrap();
     }
 }

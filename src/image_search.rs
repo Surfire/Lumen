@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -657,7 +658,7 @@ fn image_batch_step<E: ImageEncoder>(
 
     enum DecodeState {
         Pending,
-        Failed,
+        Failed { cache_skip: bool },
         Thumbnail(Vec<u8>),
     }
 
@@ -713,11 +714,12 @@ fn image_batch_step<E: ImageEncoder>(
             continue;
         }
         let Some(stamp) = local_stamp(source, false) else {
+            let transient = is_transient_metadata_error(source);
             outcomes.push(PreflightRow {
                 id,
                 mtime,
                 outcome: RowOutcome::Skipped {
-                    skip_stamp: Some(format!("unreadable:{mtime}")),
+                    skip_stamp: (!transient).then(|| format!("unreadable:{mtime}")),
                     limited: false,
                 },
             });
@@ -789,12 +791,14 @@ fn image_batch_step<E: ImageEncoder>(
                                 Path::new(path),
                                 MAX_FILE_BYTES,
                                 Some(stamp),
-                            )
-                            .ok()
-                            .and_then(|bytes| thumbnail(&bytes))
-                            {
-                                Some(thumb) => DecodeState::Thumbnail(thumb),
-                                None => DecodeState::Failed,
+                            ) {
+                                Ok(bytes) => match thumbnail(&bytes) {
+                                    Some(thumb) => DecodeState::Thumbnail(thumb),
+                                    None => DecodeState::Failed { cache_skip: true },
+                                },
+                                Err(err) => DecodeState::Failed {
+                                    cache_skip: should_cache_read_failure(Path::new(path), &err),
+                                },
                             };
                             decoded.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(state);
                         }
@@ -825,7 +829,7 @@ fn image_batch_step<E: ImageEncoder>(
                 ..
             } => to_encode.push(row_idx),
             RowOutcome::Ready {
-                decode: DecodeState::Failed,
+                decode: DecodeState::Failed { .. },
                 ..
             } => {}
             RowOutcome::Ready {
@@ -931,9 +935,11 @@ fn image_batch_step<E: ImageEncoder>(
                 packed,
             } => match (decode, packed) {
                 (_, Some(packed)) => encoded.push((row.id, path, stamp, packed)),
-                (DecodeState::Failed, None) => {
+                (DecodeState::Failed { cache_skip }, None) => {
                     batch.skipped += 1;
-                    skips.push((row.id, stamp));
+                    if cache_skip {
+                        skips.push((row.id, stamp));
+                    }
                 }
                 _ => unreachable!("completed ready rows either encoded or failed decode"),
             },
@@ -998,6 +1004,77 @@ fn image_batch_step<E: ImageEncoder>(
     }
     txn.commit()?;
     Ok((Some((batch, rules)), stopped))
+}
+
+fn is_transient_io_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EBUSY
+                | libc::EAGAIN
+                | libc::ETXTBSY
+                | libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOMEM
+                | libc::ENOBUFS
+        )
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+        return true;
+    }
+    false
+}
+
+fn is_transient_metadata_error(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(err) => is_transient_io_error(&err),
+        Ok(meta) => {
+            if !meta.is_file() || platform::availability(path, &meta) == "placeholder" {
+                return false;
+            }
+            match platform::open_local_checked(path, u64::MAX, None) {
+                Err(err) => !should_cache_read_failure(path, &err),
+                Ok(_) => false,
+            }
+        }
+    }
+}
+
+fn should_cache_read_failure(path: &Path, error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            return !is_transient_io_error(io_err) && io_err.kind() != io::ErrorKind::NotFound;
+        }
+    }
+    let msg = error.to_string();
+    if msg.contains("file changed before reading") || msg.contains("file changed while reading") {
+        return false;
+    }
+    if msg.contains("size limit") {
+        return true;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            !meta.is_file()
+                || meta.len() > MAX_FILE_BYTES
+                || platform::availability(path, &meta) == "placeholder"
+        }
+        Err(io_err) => !is_transient_io_error(&io_err) && io_err.kind() != io::ErrorKind::NotFound,
+    }
 }
 
 fn image_stream_with<E: ImageEncoder>(
@@ -2500,6 +2577,136 @@ mod tests {
         .unwrap();
         assert_eq!(*stop_events.borrow(), ["emit"]);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transient_vs_permanent_read_failure_classification() {
+        let missing = Path::new("/nonexistent/image.png");
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::TimedOut,
+        ] {
+            let err = anyhow::Error::new(io::Error::new(kind, "transient"));
+            assert!(
+                !should_cache_read_failure(missing, &err),
+                "transient {kind:?} must not populate image_skip"
+            );
+        }
+        assert!(!should_cache_read_failure(
+            missing,
+            &anyhow::anyhow!("file changed while reading")
+        ));
+        assert!(should_cache_read_failure(
+            missing,
+            &anyhow::anyhow!("file exceeded size limit")
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transient_permission_denied_images_are_not_skipped_and_retry_without_mtime_change() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "lumen-image-retry-transient-{}",
+                std::process::id()
+            ));
+        let _ = fs::remove_dir_all(&root);
+        let images = root.join("images");
+        let blocked_dir = images.join("locked");
+        fs::create_dir_all(&blocked_dir).unwrap();
+
+        let good = images.join("good.png");
+        let corrupt = images.join("corrupt.png");
+        let blocked_file = images.join("blocked.png");
+        let blocked_nested = blocked_dir.join("nested.png");
+        fs::write(&good, TINY_PNG).unwrap();
+        fs::write(&corrupt, b"corrupt image bytes").unwrap();
+        fs::write(&blocked_file, TINY_PNG).unwrap();
+        fs::write(&blocked_nested, TINY_PNG).unwrap();
+
+        let database = root.join("index.db");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![images.clone()],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        image_scope(&database, Some(&images)).unwrap();
+
+        fs::set_permissions(&blocked_file, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct SimpleEncoder;
+        impl ImageEncoder for SimpleEncoder {
+            fn encode_image_bytes(&mut self, _: &[u8]) -> Result<Vec<f32>> {
+                Ok(query_vector())
+            }
+        }
+
+        let reader = open_read(&database).unwrap();
+        let mut writer = None;
+        let mut worker = None;
+        let mut connect = Some(|| Ok(SimpleEncoder));
+        let (step1, _) = image_batch_step(
+            &database,
+            &reader,
+            &mut writer,
+            &mut connect,
+            &mut worker,
+            None,
+            8,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&blocked_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (batch1, _) = step1.unwrap();
+        assert_eq!((batch1.indexed, batch1.skipped), (1, 3));
+
+        // Only the deterministic corrupt image enters image_skip; transient errors stay retryable.
+        let skipped_paths: Vec<String> = reader
+            .prepare("SELECT i.path FROM image_skip s JOIN item i USING(id)")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(skipped_paths, vec![corrupt.to_str().unwrap().to_owned()]);
+        assert!(coverage(&reader).unwrap().pending);
+
+        let (step2, _) = image_batch_step(
+            &database,
+            &reader,
+            &mut writer,
+            &mut connect,
+            &mut worker,
+            None,
+            8,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let (batch2, _) = step2.unwrap();
+        assert_eq!((batch2.indexed, batch2.skipped), (2, 0));
+        assert!(!coverage(&reader).unwrap().pending);
+
+        drop(writer);
+        drop(reader);
         fs::remove_dir_all(root).unwrap();
     }
 }

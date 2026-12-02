@@ -17,6 +17,8 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
 const KEY: &str = "external_volume";
 
@@ -201,16 +203,181 @@ impl Mounted {
 fn mounted() -> Mounted {
     #[cfg(target_os = "macos")]
     return macos::mounted().unwrap_or_default();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return windows::mounted().unwrap_or_default();
+    #[cfg(not(any(target_os = "macos", windows)))]
     Mounted::default()
 }
 
 pub(super) fn is_external(path: &Path) -> bool {
-    path.is_absolute()
-        && path
-            .components()
-            .nth(1)
-            .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case("Volumes"))
+    #[cfg(windows)]
+    {
+        windows::is_external(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.is_absolute()
+            && path
+                .components()
+                .nth(1)
+                .is_some_and(|part| part.as_os_str().eq_ignore_ascii_case("Volumes"))
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    const INIT: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    #[rustfmt::skip]
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let compress = |state: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0_u32; 64];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    };
+
+    let mut state = INIT;
+    let mut chunks = input.chunks_exact(64);
+    for block in &mut chunks {
+        compress(&mut state, block.try_into().expect("64-byte block"));
+    }
+    let rem = chunks.remainder();
+    let mut tail = [0_u8; 64];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    if rem.len() >= 56 {
+        compress(&mut state, &tail);
+        tail.fill(0);
+    }
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut state, &tail);
+
+    let mut digest = [0_u8; 32];
+    for (out, word) in digest.chunks_exact_mut(4).zip(state) {
+        out.copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn network_uuid(protocol: &str, sanitized_source: &str) -> Option<String> {
+    let input = format!("lumen-netvol:{protocol}:{sanitized_source}");
+    let digest = sha256_bytes(input.as_bytes());
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let uuid = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    );
+    uuid_valid(&uuid).then_some(uuid)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn sanitize_network_source(source: &str) -> String {
+    let normalized = if let Some(unc) = source
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| source.strip_prefix(r"\\?\unc\"))
+    {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if source.starts_with(r"\\") || source.contains('\\') {
+        source.replace('\\', "/")
+    } else {
+        source.to_owned()
+    };
+    let (scheme, rest) = match normalized.find("://") {
+        Some(at) => normalized.split_at(at + 3),
+        None if normalized.starts_with("//") => normalized.split_at(2),
+        None => ("", normalized.as_str()),
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let mut base_end = authority.len();
+    loop {
+        let prefix = &authority[..base_end];
+        let Some((before, suffix)) = prefix.rsplit_once('@') else {
+            break;
+        };
+        if !before.is_empty()
+            && (suffix.eq_ignore_ascii_case("ssl")
+                || (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())))
+        {
+            base_end = before.len();
+        } else {
+            break;
+        }
+    }
+    let user_split = authority[..base_end]
+        .rsplit_once('@')
+        .map_or(0, |(user, _)| user.len() + 1);
+    let host = &authority[user_split..];
+    format!(
+        "{}{}{path}",
+        scheme.to_ascii_lowercase(),
+        host.to_ascii_lowercase()
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn extract_volume_guid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end_matches('\0').trim();
+    let prefix = trimmed.get(..11)?;
+    if !prefix.eq_ignore_ascii_case(r"\\?\Volume{") && !prefix.eq_ignore_ascii_case(r"\\.\Volume{")
+    {
+        return None;
+    }
+    let inner = &trimmed[11..];
+    let guid = inner
+        .strip_suffix(r"}\")
+        .or_else(|| inner.strip_suffix('}'))?;
+    let lower = guid.to_ascii_lowercase();
+    uuid_valid(&lower).then_some(lower)
 }
 
 fn folder(database: &Path) -> Result<PathBuf> {
@@ -268,6 +435,17 @@ fn catalogs_in_dir(folder: &Path) -> Vec<PathBuf> {
     paths
 }
 
+fn is_registration_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        crate::is_volume_root(path) && path != Path::new("/")
+    }
+    #[cfg(not(windows))]
+    {
+        path.parent() == Some(Path::new("/Volumes"))
+    }
+}
+
 fn registration(conn: &Connection) -> Option<Mount> {
     let value: String = conn
         .query_row("SELECT value FROM info WHERE key=?1", [KEY], |row| {
@@ -275,8 +453,7 @@ fn registration(conn: &Connection) -> Option<Mount> {
         })
         .ok()?;
     let volume: Mount = serde_json::from_str(&value).ok()?;
-    (uuid_valid(&volume.uuid) && volume.path.parent() == Some(Path::new("/Volumes")))
-        .then_some(volume)
+    (uuid_valid(&volume.uuid) && is_registration_path(&volume.path)).then_some(volume)
 }
 
 #[cfg(not(unix))]
@@ -774,6 +951,12 @@ pub fn index_volume(
     #[cfg(target_os = "macos")]
     let _io = crate::platform::NoMaterialization::enter()?;
     let root = absolute(root)?;
+    #[cfg(windows)]
+    ensure!(
+        crate::is_volume_root(&root) && is_external(&root),
+        "select the mount point of an external or network volume"
+    );
+    #[cfg(not(windows))]
     ensure!(
         root.parent() == Some(Path::new("/Volumes")),
         "select the mount point of an external or network volume"
@@ -818,7 +1001,9 @@ pub fn index_volume(
     conn.execute("DELETE FROM info WHERE key=?1", [KEY])?;
     #[cfg(unix)]
     let device = Some(metadata.dev());
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let device = windows::volume_serial(&root);
+    #[cfg(not(any(unix, windows)))]
     let device = None;
     let boundary = Boundary {
         device,
@@ -1190,7 +1375,8 @@ pub(super) fn check_primary_scope(scope: &crate::Scope) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
+#[cfg_attr(windows, allow(dead_code))]
 pub(super) fn retain_local_watch_scope(scope: &mut crate::Scope) -> Result<()> {
     // An older saved scope may mix local and external roots. Keep its local
     // half, but never let an empty filtered list expand into the default root
@@ -1848,5 +2034,99 @@ mod portable_tests {
         assert!(check_folder_meta(&dir_meta).is_ok());
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn pure_sha256_network_uuid_sanitization_and_guid_parser_match_cross_platform() {
+        let hex =
+            |bytes: [u8; 32]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+        assert_eq!(
+            hex(sha256_bytes(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // Multi-block (>64 bytes) NIST vector: 112 bytes ("abcd...").
+        assert_eq!(
+            hex(sha256_bytes(
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+            )),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+        // Matches macOS CC_SHA256("lumen-netvol:smb:smb://nas/share") first 16 bytes.
+        assert_eq!(
+            network_uuid("smb", "smb://nas/share").as_deref(),
+            Some("277c4245-278e-cdeb-a5bc-0e32d5fe1ddc")
+        );
+        assert_eq!(
+            sanitize_network_source("smb://alice:secret@NAS/share"),
+            "smb://nas/share"
+        );
+        assert_eq!(
+            sanitize_network_source("//alice:secret@NAS/share"),
+            "//nas/share"
+        );
+        assert_eq!(
+            sanitize_network_source(r"\\alice:secret@NAS\Share"),
+            "//nas/Share"
+        );
+        assert_eq!(
+            sanitize_network_source(r"\\?\UNC\NAS\Share\sub"),
+            "//nas/Share/sub"
+        );
+        assert_eq!(
+            sanitize_network_source(r"\\webdav.example.com@SSL\DavWWWRoot\files"),
+            "//webdav.example.com@ssl/DavWWWRoot/files"
+        );
+        assert_eq!(
+            sanitize_network_source(r"\\alice:pw@webdav.example.com@8443\DavWWWRoot"),
+            "//webdav.example.com@8443/DavWWWRoot"
+        );
+        assert_eq!(
+            sanitize_network_source("alice@filer:/export/home"),
+            "filer:/export/home"
+        );
+        assert_eq!(
+            extract_volume_guid(r"\\?\Volume{01234567-89AB-CDEF-0123-456789ABCDEF}\").as_deref(),
+            Some("01234567-89ab-cdef-0123-456789abcdef")
+        );
+        assert_eq!(
+            extract_volume_guid(r"\\.\volume{01234567-89ab-cdef-0123-456789abcdef}").as_deref(),
+            Some("01234567-89ab-cdef-0123-456789abcdef")
+        );
+        assert_eq!(extract_volume_guid(r"\\?\Volume{not-a-guid}\"), None);
+        assert_eq!(extract_volume_guid(r"C:\"), None);
+
+        #[cfg(not(windows))]
+        {
+            assert!(is_registration_path(Path::new("/Volumes/Drive")));
+            assert!(!is_registration_path(Path::new("/Volumes/Drive/sub")));
+            assert!(!is_registration_path(Path::new("/")));
+        }
+        #[cfg(windows)]
+        {
+            assert!(is_registration_path(Path::new(r"E:\")));
+            assert!(!is_registration_path(Path::new(r"E:\sub")));
+            assert!(!is_registration_path(Path::new("/")));
+            assert!(is_external(Path::new(r"\\server\share\file.txt")));
+            assert!(is_external(Path::new(r"\\?\UNC\server\share\file.txt")));
+            assert!(!is_external(&crate::default_volume_root()));
+            assert!(!is_external(Path::new(r"C:\Users\alice\doc.txt")));
+            assert!(!is_external(Path::new(r"relative\Volumes\drive")));
+            let attached = mounted();
+            assert!(attached.points.contains(&crate::default_volume_root()));
+            assert!(
+                !attached
+                    .eligible
+                    .iter()
+                    .any(|vol| vol.path == crate::default_volume_root())
+            );
+            for vol in &attached.eligible {
+                assert!(uuid_valid(&vol.uuid));
+                assert!(is_external(&vol.path));
+            }
+        }
     }
 }

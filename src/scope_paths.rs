@@ -169,12 +169,72 @@ const APP_PATTERNS: &[&[AppSegment]] = &[
 const IM_CONTAINER_MARKERS: &[&str] = &[
     "com.tencent.xinwechat",
     "xwechat_files",
+    "wechat files",
     "com.tencent.weworkmac",
     "88l2q4487u.weworkmac",
+    "wxwork",
     "com.tencent.qq",
+    "tencent files",
     "com.alibaba.dingtalkmac",
     "com.bytedance.feishu",
     "com.larksuite.larkapp",
+];
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_APPDATA_PATTERNS: &[&[AppSegment]] = &[&[
+    AppSegment::Literal("Roaming"),
+    AppSegment::Literal("Microsoft"),
+    AppSegment::Literal("Windows"),
+    AppSegment::Literal("Start Menu"),
+    AppSegment::Literal("Programs"),
+]];
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_PROGRAMDATA_PATTERNS: &[&[AppSegment]] = &[&[
+    AppSegment::Literal("Microsoft"),
+    AppSegment::Literal("Windows"),
+    AppSegment::Literal("Start Menu"),
+    AppSegment::Literal("Programs"),
+]];
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_DOCUMENTS_IM_PATTERNS: &[&[AppSegment]] = &[
+    &[
+        AppSegment::Literal("WeChat Files"),
+        AppSegment::Account,
+        AppSegment::Literal("FileStorage"),
+        AppSegment::Literal("File"),
+    ],
+    &[
+        AppSegment::Literal("xwechat_files"),
+        AppSegment::Account,
+        AppSegment::Literal("msg"),
+        AppSegment::Literal("file"),
+    ],
+    &[
+        AppSegment::Literal("xwechat_files"),
+        AppSegment::Account,
+        AppSegment::Literal("msg"),
+        AppSegment::Literal("attach"),
+    ],
+    &[
+        AppSegment::Literal("WXWork"),
+        AppSegment::Account,
+        AppSegment::Literal("Cache"),
+        AppSegment::Literal("File"),
+    ],
+    &[
+        AppSegment::Literal("Tencent Files"),
+        AppSegment::Account,
+        AppSegment::Literal("FileRecv"),
+    ],
+    &[
+        AppSegment::Literal("Tencent Files"),
+        AppSegment::Account,
+        AppSegment::Literal("nt_qq"),
+        AppSegment::Literal("nt_data"),
+        AppSegment::Literal("File"),
+    ],
 ];
 
 fn current_home() -> Option<PathBuf> {
@@ -251,19 +311,103 @@ pub(crate) fn home_library_tail(path: &Path) -> Option<&Path> {
     .then_some(parts.as_path())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn home_appdata_tail(path: &Path) -> Option<&Path> {
+    let mut parts = home_relative_tail(path)?.components();
+    let first = parts.next()?;
+    matches!(
+        first,
+        Component::Normal(name) if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case("AppData"))
+    )
+    .then_some(parts.as_path())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_programdata_tail(path: &Path) -> Option<&Path> {
+    let mut parts = path.components();
+    let mut saw_root = false;
+    while matches!(
+        parts.clone().next(),
+        Some(Component::Prefix(_) | Component::RootDir)
+    ) {
+        if matches!(parts.next(), Some(Component::RootDir)) {
+            saw_root = true;
+        }
+    }
+    if !saw_root {
+        return None;
+    }
+    let first = parts.next()?;
+    matches!(
+        first,
+        Component::Normal(name) if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case("ProgramData"))
+    )
+    .then_some(parts.as_path())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_im_documents_tail(path: &Path) -> Option<&Path> {
+    let mut parts = home_relative_tail(path)?.components();
+    let first = parts.next()?;
+    if !matches!(
+        first,
+        Component::Normal(name) if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case("Documents"))
+    ) {
+        return None;
+    }
+    let after_docs = parts.as_path();
+    let second = parts.next()?;
+    let Component::Normal(im) = second else {
+        return None;
+    };
+    let im = im.to_str()?;
+    (im.eq_ignore_ascii_case("WeChat Files")
+        || im.eq_ignore_ascii_case("xwechat_files")
+        || im.eq_ignore_ascii_case("WXWork")
+        || im.eq_ignore_ascii_case("Tencent Files"))
+    .then_some(after_docs)
+}
+
 // These directories must be traversable to reach the allowed subtrees, but
 // the traversal ancestors themselves are not searchable scope entries.
 pub(crate) fn scope_ancestor(path: &Path) -> bool {
-    path == Path::new("/System")
+    if path == Path::new("/System")
         || home_library_tail(path).is_some_and(|p| p.as_os_str().is_empty())
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    if home_appdata_tail(path).is_some_and(|p| p.as_os_str().is_empty())
+        || windows_programdata_tail(path).is_some_and(|p| p.as_os_str().is_empty())
+    {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn is_scoped_system_container(path: &Path) -> bool {
+    if home_library_tail(path).is_some() || scope_ancestor(path) {
+        return true;
+    }
+    #[cfg(windows)]
+    if home_appdata_tail(path).is_some()
+        || windows_programdata_tail(path).is_some()
+        || windows_im_documents_tail(path).is_some()
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_windows_system_segments(at_root: bool, segments: &[&str]) -> bool {
     if at_root
-        && segments
-            .first()
-            .is_some_and(|first| first.eq_ignore_ascii_case("windows"))
+        && segments.first().is_some_and(|first| {
+            first.eq_ignore_ascii_case("windows")
+                || first.eq_ignore_ascii_case("recovery")
+                || first.eq_ignore_ascii_case("perflogs")
+                || (first.eq_ignore_ascii_case("programdata") && segments.len() > 1)
+        })
     {
         return true;
     }
@@ -271,6 +415,22 @@ pub(crate) fn is_windows_system_segments(at_root: bool, segments: &[&str]) -> bo
         seg.eq_ignore_ascii_case("$recycle.bin")
             || seg.eq_ignore_ascii_case("system volume information")
     })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_windows_appdata_blocked_segments(segments: &[&str]) -> bool {
+    let eq = |idx: usize, expected: &str| {
+        segments
+            .get(idx)
+            .is_some_and(|seg| seg.eq_ignore_ascii_case(expected))
+    };
+    (eq(0, "local") && (eq(1, "temp") || eq(1, "crashdumps")))
+        || (eq(0, "local")
+            && eq(1, "microsoft")
+            && (eq(2, "credentials")
+                || eq(2, "vault")
+                || (eq(2, "windows") && (eq(3, "inetcache") || eq(3, "webcache")))))
+        || (eq(0, "roaming") && eq(1, "microsoft") && (eq(2, "protect") || eq(2, "credentials")))
 }
 
 #[cfg(windows)]
@@ -307,6 +467,14 @@ pub(crate) fn system_path(path: &Path) -> bool {
         return !tail.as_os_str().is_empty()
             && !tail.starts_with("Mobile Documents")
             && !tail.starts_with("CloudStorage");
+    }
+    #[cfg(windows)]
+    if let Some(tail) = home_appdata_tail(path) {
+        return !tail.as_os_str().is_empty();
+    }
+    #[cfg(windows)]
+    if windows_im_documents_tail(path).is_some() {
+        return true;
     }
     if home_relative_tail(path).is_some() {
         return false;
@@ -444,23 +612,35 @@ pub(crate) fn is_wework_caches_traversal_ancestor(path: &Path) -> bool {
 }
 
 pub(crate) fn has_library_sensitive_tail(path: &Path) -> bool {
-    let Some(tail) = library_sensitive_tail(path) else {
-        return false;
-    };
-    if home_library_tail(path).is_some()
-        && let Some(parts) = normal_utf8_components(tail)
-        && is_wework_caches_files_tail(&parts)
-    {
-        return parts
-            .iter()
-            .enumerate()
-            .any(|(idx, part)| idx != 6 && is_library_sensitive_name(part));
+    if let Some(tail) = library_sensitive_tail(path) {
+        if home_library_tail(path).is_some()
+            && let Some(parts) = normal_utf8_components(tail)
+            && is_wework_caches_files_tail(&parts)
+        {
+            return parts
+                .iter()
+                .enumerate()
+                .any(|(idx, part)| idx != 6 && is_library_sensitive_name(part));
+        }
+        return tail.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(is_library_sensitive_name)
+        });
     }
-    tail.components().any(|part| {
-        part.as_os_str()
-            .to_str()
-            .is_some_and(is_library_sensitive_name)
-    })
+    #[cfg(windows)]
+    if let Some(tail) = home_appdata_tail(path) {
+        let prefix: Vec<&str> = tail
+            .components()
+            .take(4)
+            .filter_map(|part| match part {
+                Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect();
+        return is_windows_appdata_blocked_segments(&prefix);
+    }
+    false
 }
 
 pub(crate) fn has_im_internal_segment(path: &Path) -> bool {
@@ -484,7 +664,11 @@ pub(crate) fn has_im_internal_segment(path: &Path) -> bool {
 }
 
 pub(crate) fn is_sensitive_credential_file(path: &Path) -> bool {
-    if !has_dot_component(path) && home_library_tail(path).is_none() {
+    #[cfg(windows)]
+    let in_app_store = home_library_tail(path).is_some() || home_appdata_tail(path).is_some();
+    #[cfg(not(windows))]
+    let in_app_store = home_library_tail(path).is_some();
+    if !has_dot_component(path) && !in_app_store {
         return false;
     }
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -549,6 +733,7 @@ impl AppSegment {
             Self::Account => {
                 Self::NonDot.matches(seg)
                     && !seg.eq_ignore_ascii_case("all_users")
+                    && !seg.eq_ignore_ascii_case("all users")
                     && !seg.eq_ignore_ascii_case("cache")
                     && !seg.eq_ignore_ascii_case("temp")
             }
@@ -601,8 +786,28 @@ pub(crate) fn curated_harness_match(path: &Path) -> Option<CuratedMatch> {
 }
 
 pub(crate) fn curated_app_match(path: &Path) -> Option<CuratedMatch> {
-    let tail = home_library_tail(path)?;
-    match_curated_tail(tail, APP_PATTERNS, |expected, part| expected.matches(part))
+    if let Some(tail) = home_library_tail(path) {
+        return match_curated_tail(tail, APP_PATTERNS, |expected, part| expected.matches(part));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(tail) = home_appdata_tail(path) {
+            return match_curated_tail(tail, WIN_APPDATA_PATTERNS, |expected, part| {
+                expected.matches(part)
+            });
+        }
+        if let Some(tail) = windows_programdata_tail(path) {
+            return match_curated_tail(tail, WIN_PROGRAMDATA_PATTERNS, |expected, part| {
+                expected.matches(part)
+            });
+        }
+        if let Some(tail) = windows_im_documents_tail(path) {
+            return match_curated_tail(tail, WIN_DOCUMENTS_IM_PATTERNS, |expected, part| {
+                expected.matches(part)
+            });
+        }
+    }
+    None
 }
 
 fn leaf_exists_unfollowed(path: &Path) -> bool {
@@ -685,6 +890,21 @@ pub(crate) fn collect_default_seed_paths_under(
             expand_app_pattern(library.clone(), pattern, &mut candidates);
         }
     }
+    #[cfg(windows)]
+    {
+        let appdata = home.join("AppData");
+        if dir_exists_unfollowed(&appdata) {
+            for pattern in WIN_APPDATA_PATTERNS {
+                expand_app_pattern(appdata.clone(), pattern, &mut candidates);
+            }
+        }
+        let documents = home.join("Documents");
+        if dir_exists_unfollowed(&documents) {
+            for pattern in WIN_DOCUMENTS_IM_PATTERNS {
+                expand_app_pattern(documents.clone(), pattern, &mut candidates);
+            }
+        }
+    }
     candidates
         .into_iter()
         .filter(|path| allows(path) && !is_traversal_ancestor(path))
@@ -698,7 +918,29 @@ pub(crate) fn collect_default_seed_paths(
     let Some(home) = current_home() else {
         return Vec::new();
     };
-    collect_default_seed_paths_under(&home, allows, is_traversal_ancestor)
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut seeds = collect_default_seed_paths_under(&home, &allows, &is_traversal_ancestor);
+    #[cfg(windows)]
+    {
+        let program_data = std::env::var_os("ProgramData")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .and_then(|path| crate::absolute(&path).ok())
+            .unwrap_or_else(|| crate::default_volume_root().join("ProgramData"));
+        if dir_exists_unfollowed(&program_data) {
+            let mut extra = BTreeSet::new();
+            for pattern in WIN_PROGRAMDATA_PATTERNS {
+                expand_app_pattern(program_data.clone(), pattern, &mut extra);
+            }
+            for path in extra {
+                if allows(&path) && !is_traversal_ancestor(&path) && !seeds.contains(&path) {
+                    seeds.push(path);
+                }
+            }
+            seeds.sort();
+        }
+    }
+    seeds
 }
 
 #[cfg(test)]
@@ -726,6 +968,162 @@ mod tests {
             &["Users", "alice", "Projects", "Windows", "notes.md"]
         ));
         assert!(!is_windows_system_segments(false, &["Windows", "System32"]));
+        assert!(is_windows_system_segments(true, &["Recovery", "WindowsRE"]));
+        assert!(is_windows_system_segments(true, &["PerfLogs", "Admin"]));
+        assert!(!is_windows_system_segments(
+            true,
+            &["Users", "alice", "Recovery", "note.txt"]
+        ));
+        assert!(!is_windows_system_segments(true, &["ProgramData"]));
+        assert!(is_windows_system_segments(
+            true,
+            &["ProgramData", "Package Cache"]
+        ));
+    }
+
+    #[test]
+    fn windows_appdata_blocked_and_curated_patterns_match_cross_platform() {
+        for blocked in [
+            &["Local", "Temp"][..],
+            &["Local", "Temp", "nested", "a.tmp"],
+            &["local", "crashdumps", "app.dmp"],
+            &["Local", "Microsoft", "Windows", "INetCache", "x"],
+            &[
+                "Local",
+                "Microsoft",
+                "Windows",
+                "WebCache",
+                "WebCacheV01.dat",
+            ],
+            &["Roaming", "Microsoft", "Protect", "S-1-5-21"],
+            &["Local", "Microsoft", "Credentials", "blob"],
+            &["Roaming", "Microsoft", "Credentials", "blob"],
+            &["Local", "Microsoft", "Vault", "Policy.vpol"],
+        ] {
+            assert!(
+                is_windows_appdata_blocked_segments(blocked),
+                "expected blocked: {blocked:?}"
+            );
+        }
+        for allowed in [
+            &["Roaming", "Microsoft", "Windows", "Start Menu", "Programs"][..],
+            &["Roaming", "Microsoft"],
+            &["Local", "Microsoft", "Windows"],
+            &["Local", "MyApp", "data.db"],
+        ] {
+            assert!(
+                !is_windows_appdata_blocked_segments(allowed),
+                "unexpectedly blocked: {allowed:?}"
+            );
+        }
+
+        let match_segs = |tail: &str, patterns: &[&[AppSegment]]| {
+            match_curated_tail(Path::new(tail), patterns, |expected, part| {
+                expected.matches(part)
+            })
+        };
+        assert_eq!(
+            match_segs("Roaming/Microsoft/Windows", WIN_APPDATA_PATTERNS),
+            Some(CuratedMatch::TraversalAncestor)
+        );
+        assert_eq!(
+            match_segs(
+                "Roaming/Microsoft/Windows/Start Menu/Programs/Code.lnk",
+                WIN_APPDATA_PATTERNS
+            ),
+            Some(CuratedMatch::Allowed)
+        );
+        assert_eq!(
+            match_segs("Roaming/Microsoft/Protect", WIN_APPDATA_PATTERNS),
+            None
+        );
+        assert_eq!(
+            match_segs("Microsoft/Windows/Start Menu", WIN_PROGRAMDATA_PATTERNS),
+            Some(CuratedMatch::TraversalAncestor)
+        );
+        assert_eq!(
+            match_segs(
+                "Microsoft/Windows/Start Menu/Programs/Chrome.lnk",
+                WIN_PROGRAMDATA_PATTERNS
+            ),
+            Some(CuratedMatch::Allowed)
+        );
+        assert_eq!(
+            match_segs("Package Cache/pkg.msi", WIN_PROGRAMDATA_PATTERNS),
+            None
+        );
+        assert_eq!(
+            match_segs("WeChat Files/wxid_1/FileStorage", WIN_DOCUMENTS_IM_PATTERNS),
+            Some(CuratedMatch::TraversalAncestor)
+        );
+        assert_eq!(
+            match_segs(
+                "WeChat Files/wxid_1/FileStorage/File/2026-12/contract.pdf",
+                WIN_DOCUMENTS_IM_PATTERNS
+            ),
+            Some(CuratedMatch::Allowed)
+        );
+        assert_eq!(
+            match_segs("WeChat Files/All Users/config", WIN_DOCUMENTS_IM_PATTERNS),
+            None
+        );
+        assert_eq!(
+            match_segs("WeChat Files/wxid_1/Msg/MSG0.db", WIN_DOCUMENTS_IM_PATTERNS),
+            None
+        );
+        assert_eq!(
+            match_segs(
+                "xwechat_files/wxid_1/msg/file/spec.docx",
+                WIN_DOCUMENTS_IM_PATTERNS
+            ),
+            Some(CuratedMatch::Allowed)
+        );
+        assert_eq!(
+            match_segs(
+                "xwechat_files/wxid_1/msg/attach/img.png",
+                WIN_DOCUMENTS_IM_PATTERNS
+            ),
+            Some(CuratedMatch::Allowed)
+        );
+        assert_eq!(
+            match_segs(
+                "xwechat_files/all_users/msg/file/x.pdf",
+                WIN_DOCUMENTS_IM_PATTERNS
+            ),
+            None
+        );
+        assert_eq!(
+            match_segs(
+                "WXWork/16888/Cache/File/deck.pptx",
+                WIN_DOCUMENTS_IM_PATTERNS
+            ),
+            Some(CuratedMatch::Allowed)
+        );
+        assert_eq!(
+            match_segs(
+                "WXWork/16888/Cache/Image/thumb.jpg",
+                WIN_DOCUMENTS_IM_PATTERNS
+            ),
+            None
+        );
+        assert_eq!(
+            match_segs(
+                "Tencent Files/10001/FileRecv/a.zip",
+                WIN_DOCUMENTS_IM_PATTERNS
+            ),
+            Some(CuratedMatch::Allowed)
+        );
+        assert_eq!(
+            match_segs(
+                "Tencent Files/All Users/QQ/x.dat",
+                WIN_DOCUMENTS_IM_PATTERNS
+            ),
+            None
+        );
+        assert_eq!(
+            match_segs("Tencent Files/10001/Msg3.0.db", WIN_DOCUMENTS_IM_PATTERNS),
+            None
+        );
     }
 
     #[cfg(windows)]
@@ -733,13 +1131,49 @@ mod tests {
     fn windows_system_path_and_home_tail_handle_slashes_and_backslashes() {
         assert!(system_path(Path::new(r"C:\Windows\System32\notepad.exe")));
         assert!(system_path(Path::new("C:/Windows/win.ini")));
+        assert!(system_path(Path::new(r"C:\Recovery\WindowsRE\Winre.wim")));
+        assert!(system_path(Path::new(r"C:\PerfLogs\Admin\trace.etl")));
         assert!(system_path(Path::new(r"D:\$Recycle.Bin\S-1-5-21")));
         assert!(system_path(Path::new(
             r"C:\System Volume Information\IndexerVolumeGuid"
         )));
+        assert!(scope_ancestor(Path::new(r"C:\ProgramData")));
+        assert!(scope_ancestor(Path::new(r"C:\Users\alice\AppData")));
+        assert!(!system_path(Path::new(r"C:\ProgramData")));
+        assert!(!system_path(Path::new(r"C:\Users\alice\AppData")));
+        assert!(system_path(Path::new(
+            r"C:\ProgramData\Package Cache\x.msi"
+        )));
+        assert!(system_path(Path::new(
+            r"C:\Users\alice\AppData\Local\Temp\foo.tmp"
+        )));
+        assert!(has_library_sensitive_tail(Path::new(
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Protect\S-1-5-21\key"
+        )));
         assert!(!system_path(Path::new(
             r"C:\Users\alice\Documents\Windows\plan.md"
         )));
+        assert!(!system_path(Path::new(
+            r"C:\Users\alice\Documents\MyReport.docx"
+        )));
+        assert_eq!(
+            curated_app_match(Path::new(
+                r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Chrome.lnk"
+            )),
+            Some(CuratedMatch::Allowed)
+        );
+        assert_eq!(
+            curated_app_match(Path::new(
+                r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Code.lnk"
+            )),
+            Some(CuratedMatch::Allowed)
+        );
+        assert_eq!(
+            curated_app_match(Path::new(
+                r"C:\Users\alice\Documents\WeChat Files\wxid_1\FileStorage\File\a.pdf"
+            )),
+            Some(CuratedMatch::Allowed)
+        );
         assert_eq!(
             home_relative_tail(Path::new(r"C:\Users\alice\.codex\skills")),
             Some(Path::new(r".codex\skills"))

@@ -42,10 +42,55 @@ const PLACEHOLDER: u8 = 32;
 const HAS_EXTRA: u8 = 64;
 const INSTALLED_APP: u8 = 128;
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_start_menu_dir(parent: &str) -> bool {
+    let mut prev_start_menu = false;
+    for seg in parent.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        if prev_start_menu && seg.eq_ignore_ascii_case("programs") {
+            return true;
+        }
+        prev_start_menu = seg.eq_ignore_ascii_case("start menu");
+    }
+    false
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_windows_app_suffix(name: &str) -> Option<&str> {
+    for suffix in [".lnk", ".appref-ms"] {
+        if name.len() > suffix.len() {
+            let split = name.len() - suffix.len();
+            if name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(suffix) {
+                return Some(&name[..split]);
+            }
+        }
+    }
+    None
+}
+
+fn strip_installed_app_suffix(name: &str) -> Option<&str> {
+    #[cfg(windows)]
+    {
+        name.strip_suffix(".app")
+            .or_else(|| strip_windows_app_suffix(name))
+    }
+    #[cfg(not(windows))]
+    {
+        name.strip_suffix(".app")
+    }
+}
+
 fn is_installed_app_dir(parent: &Path, home: Option<&Path>) -> bool {
-    parent.starts_with("/Applications")
+    let base = parent.starts_with("/Applications")
         || parent.starts_with("/System/Applications")
-        || home.is_some_and(|h| parent.starts_with(h.join("Applications")))
+        || home.is_some_and(|h| parent.starts_with(h.join("Applications")));
+    #[cfg(windows)]
+    {
+        base || parent.to_str().is_some_and(is_windows_start_menu_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        base
+    }
 }
 
 #[inline]
@@ -453,6 +498,14 @@ impl NameIndex {
                 ]);
             }
             let item_kind = Kind::classify(name, directory);
+            #[cfg(windows)]
+            if item_kind != Kind::App
+                || (parent_path.to_str().is_some_and(is_windows_start_menu_dir)
+                    && (directory || strip_windows_app_suffix(name).is_none()))
+            {
+                flags &= !INSTALLED_APP;
+            }
+            #[cfg(not(windows))]
             if item_kind != Kind::App {
                 flags &= !INSTALLED_APP;
             }
@@ -503,7 +556,8 @@ impl NameIndex {
         let name = self.names.get(id);
         let text = word.text;
         if name == text
-            || (self.flags[id] & INSTALLED_APP != 0 && name.strip_suffix(".app") == Some(text))
+            || (self.flags[id] & INSTALLED_APP != 0
+                && strip_installed_app_suffix(name) == Some(text))
         {
             return Some(0);
         }
@@ -745,7 +799,7 @@ impl NameIndex {
                     let name = self.names.get(id);
                     let tier = if name == primary.text
                         || (self.flags[id] & INSTALLED_APP != 0
-                            && name.strip_suffix(".app") == Some(primary.text))
+                            && strip_installed_app_suffix(name) == Some(primary.text))
                     {
                         0
                     } else if name.starts_with(primary.text) {
@@ -1364,6 +1418,102 @@ mod tests {
             "expected curated WeChat file not to be demoted as noise, got {:?}",
             wechat_hits.iter().map(|h| &h.path).collect::<Vec<_>>()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_start_menu_dir_and_suffix_helpers_work_across_platforms() {
+        assert!(is_windows_start_menu_dir(
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\"
+        ));
+        assert!(is_windows_start_menu_dir(
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Accessories\"
+        ));
+        assert!(is_windows_start_menu_dir(
+            "C:/ProgramData/Microsoft/Windows/Start Menu/Programs/"
+        ));
+        assert!(!is_windows_start_menu_dir(
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\"
+        ));
+        assert!(!is_windows_start_menu_dir(r"C:\Program Files\Blender\"));
+
+        assert_eq!(strip_windows_app_suffix("blender.lnk"), Some("blender"));
+        assert_eq!(strip_windows_app_suffix("MyTool.APPREF-MS"), Some("MyTool"));
+        assert_eq!(strip_windows_app_suffix("setup.exe"), None);
+        assert_eq!(strip_windows_app_suffix(".lnk"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_start_menu_shortcuts_outrank_staging_and_ignore_non_shortcuts() {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-soa-win-apps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.sqlite");
+        let (writer, _) = crate::open_write(&db, false).unwrap();
+        let home = crate::absolute(Path::new(&crate::platform::home_env().unwrap())).unwrap();
+        let rows = [
+            (
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Blender.lnk"),
+                "file",
+                500_i64,
+            ),
+            (
+                home.join(
+                    r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\MyTool.appref-ms",
+                ),
+                "file",
+                400_i64,
+            ),
+            (
+                PathBuf::from(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Accessories"),
+                "directory",
+                900_i64,
+            ),
+            (home.join(r"LocalAI\staging\blender"), "directory", 950_i64),
+            (home.join(r"LocalAI\staging\mytool"), "directory", 950_i64),
+        ];
+        for (path, kind, mtime) in rows {
+            let path_str = path.to_str().unwrap();
+            let display = path.file_name().unwrap().to_str().unwrap();
+            writer
+                .execute(
+                    "INSERT INTO item VALUES(NULL,?1,?2,?3,'local',?4,'','',?5,?6)",
+                    rusqlite::params![
+                        path_str,
+                        display,
+                        kind,
+                        crate::norm(display),
+                        crate::norm(path_str),
+                        mtime,
+                    ],
+                )
+                .unwrap();
+        }
+        drop(writer);
+        let (_, index) = NameIndex::load(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
+            .unwrap()
+            .unwrap();
+        let blender_hits = index.search("blender", None, 5);
+        assert_eq!(
+            blender_hits[0].path,
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Blender.lnk"
+        );
+        let tool_hits = index.search("mytool", None, 5);
+        assert!(
+            tool_hits[0]
+                .path
+                .ends_with(r"Start Menu\Programs\MyTool.appref-ms"),
+            "expected ClickOnce app shortcut first, got {:?}",
+            tool_hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+        let app_terms = Terms::parse("kind:app blender");
+        let kind_hits = index.search("kind:app blender", app_terms.as_ref(), 5);
+        assert_eq!(kind_hits.len(), 1);
+        assert_eq!(kind_hits[0].name, "Blender.lnk");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

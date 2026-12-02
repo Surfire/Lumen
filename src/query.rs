@@ -237,6 +237,10 @@ impl Kind {
             };
         }
         if let Some((_, extension)) = name.rsplit_once('.') {
+            #[cfg(windows)]
+            if is_windows_app_extension(extension) {
+                return Self::App;
+            }
             return Self::FILE_KINDS
                 .into_iter()
                 .find(|kind| kind.extensions().contains(&extension))
@@ -247,6 +251,9 @@ impl Kind {
 
     fn sql_filter(self) -> String {
         match self {
+            #[cfg(windows)]
+            Self::App => " AND i.kind='file' AND (lower(i.display) GLOB '*.lnk' OR lower(i.display) GLOB '*.exe' OR lower(i.display) GLOB '*.appref-ms')".to_owned(),
+            #[cfg(not(windows))]
             Self::App => " AND i.kind='directory' AND lower(i.display) GLOB '*.app'".to_owned(),
             Self::Folder => {
                 " AND i.kind='directory' AND lower(i.display) NOT GLOB '*.app'".to_owned()
@@ -262,6 +269,13 @@ impl Kind {
             }
         }
     }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_app_extension(extension: &str) -> bool {
+    extension.eq_ignore_ascii_case("lnk")
+        || extension.eq_ignore_ascii_case("exe")
+        || extension.eq_ignore_ascii_case("appref-ms")
 }
 
 fn quote(c: char) -> bool {
@@ -554,5 +568,39 @@ mod tests {
         assert!(sql.contains("NOT IN ('/','\\')"));
         assert_eq!(terms.words, vec!["draft"]);
         assert_eq!(terms.paths.len(), 1);
+    }
+
+    #[test]
+    fn app_kind_classification_and_sql_filter_match_platform_conventions() {
+        for ext in ["lnk", "LNK", "exe", "EXE", "appref-ms", "AppRef-MS"] {
+            assert!(is_windows_app_extension(ext), "{ext}");
+        }
+        for ext in ["txt", "pdf", "app", ""] {
+            assert!(!is_windows_app_extension(ext), "{ext}");
+        }
+        assert_eq!(Kind::classify("Lumen.app", true), Kind::App);
+        assert_eq!(Kind::classify("Notes", true), Kind::Folder);
+        assert_eq!(
+            Kind::Folder.sql_filter(),
+            " AND i.kind='directory' AND lower(i.display) NOT GLOB '*.app'"
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(Kind::classify("Code.lnk", false), Kind::App);
+            assert_eq!(Kind::classify("setup.EXE", false), Kind::App);
+            assert_eq!(Kind::classify("Tool.appref-ms", false), Kind::App);
+            assert_eq!(
+                Kind::App.sql_filter(),
+                " AND i.kind='file' AND (lower(i.display) GLOB '*.lnk' OR lower(i.display) GLOB '*.exe' OR lower(i.display) GLOB '*.appref-ms')"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(Kind::classify("Code.lnk", false), Kind::Other);
+            assert_eq!(
+                Kind::App.sql_filter(),
+                " AND i.kind='directory' AND lower(i.display) GLOB '*.app'"
+            );
+        }
     }
 }

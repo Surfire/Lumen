@@ -2595,7 +2595,9 @@ mod tests {
         let removed = purge(&tx).unwrap();
         tx.commit().unwrap();
         assert_eq!(removed, 2);
-        assert_eq!(paths(&conn), vec![observed_keep, sibling]);
+        let mut expected = vec![observed_keep, sibling];
+        expected.sort();
+        assert_eq!(paths(&conn), expected);
         drop((conn, _lease));
     }
 

@@ -1118,15 +1118,13 @@ mod tests {
     #[test]
     fn quick_switch_rejects_symlink_or_cloud_placeholder_targets() {
         let seq = std::process::id();
-        let temp = std::env::temp_dir().join(format!("lumen-qs-symlink-{seq}"));
+        let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let temp = base.join(format!("lumen-qs-symlink-{seq}"));
         let real_dir = temp.join("real");
-        let link_dir = temp.join("link");
+        let real_file = temp.join("plain.txt");
         let _ = fs::remove_dir_all(&temp);
         fs::create_dir_all(&real_dir).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
-        #[cfg(not(unix))]
-        fs::create_dir_all(&link_dir).unwrap();
+        fs::write(&real_file, b"hello").unwrap();
 
         let dialog = DialogContext {
             hwnd: 4004,
@@ -1136,8 +1134,16 @@ mod tests {
         };
         let adapter = MockDialogAdapter::new(dialog.clone(), "", PathBuf::from("/tmp"));
 
+        // Mismatched directory/file kinds must be rejected cleanly on all platforms.
+        let file_as_dir = execute_quick_switch(&adapter, &dialog, &real_file, true).unwrap();
+        assert!(matches!(file_as_dir, SwitchOutcome::Unsupported(_)));
+        let dir_as_file = execute_quick_switch(&adapter, &dialog, &real_dir, false).unwrap();
+        assert!(matches!(dir_as_file, SwitchOutcome::Unsupported(_)));
+
         #[cfg(unix)]
         {
+            let link_dir = temp.join("link");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
             let outcome = execute_quick_switch(&adapter, &dialog, &link_dir, true).unwrap();
             assert!(matches!(outcome, SwitchOutcome::Unsupported(_)));
         }

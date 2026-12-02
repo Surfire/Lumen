@@ -683,44 +683,29 @@ fn read_resident_impl(path: &Path, max_bytes: usize, header_only: bool) -> Resid
 #[cfg(windows)]
 fn query_windows_attribute_tag(path: &Path) -> Option<(u32, u32)> {
     use std::mem::{MaybeUninit, size_of};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileAttributeTagInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+        FileAttributeTagInfo, GetFileInformationByHandleEx,
     };
-    use windows_core::PCWSTR;
 
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    let wide = encode_windows_wide_null(path.as_os_str())?;
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL,
-            None,
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(
+            (FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
+                .0,
         )
-    }
-    .ok()?;
-    let _guard = HandleGuard(handle);
+        .open(path)
+        .ok()?;
 
     let mut info = MaybeUninit::<FILE_ATTRIBUTE_TAG_INFO>::zeroed();
     unsafe {
         GetFileInformationByHandleEx(
-            handle,
+            HANDLE(file.as_raw_handle()),
             FileAttributeTagInfo,
             info.as_mut_ptr().cast(),
             size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
@@ -729,17 +714,6 @@ fn query_windows_attribute_tag(path: &Path) -> Option<(u32, u32)> {
     .ok()?;
     let info = unsafe { info.assume_init() };
     Some((info.FileAttributes, info.ReparseTag))
-}
-
-#[cfg(windows)]
-fn encode_windows_wide_null(os: &std::ffi::OsStr) -> Option<Vec<u16>> {
-    use std::os::windows::ffi::OsStrExt;
-    let mut wide: Vec<u16> = os.encode_wide().collect();
-    if wide.is_empty() || wide.contains(&0) {
-        return None;
-    }
-    wide.push(0);
-    Some(wide)
 }
 
 #[cfg(windows)]

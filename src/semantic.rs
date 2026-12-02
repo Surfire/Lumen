@@ -792,127 +792,148 @@ pub(crate) mod http_pool {
         let label = limits.label;
         let mut raw = Vec::new();
         let mut scratch = [0_u8; 8192];
-        let header_end = loop {
-            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos;
-            }
-            if raw.len() >= limits.max_headers {
-                return Err(AttemptError::Fatal(anyhow::anyhow!(
-                    "{label} response headers exceeded limit"
-                )));
-            }
-            let n = match read_chunk(stream, &mut scratch, deadline, label) {
-                Ok(n) => n,
-                Err(err) => {
-                    if from_pool && raw.is_empty() && is_stale_io_error(&err) {
+        let mut allow_stale_retry = from_pool;
+        for interim_count in 0..=4 {
+            let header_end = loop {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+                if raw.len() >= limits.max_headers {
+                    return Err(AttemptError::Fatal(anyhow::anyhow!(
+                        "{label} response headers exceeded limit"
+                    )));
+                }
+                let n = match read_chunk(stream, &mut scratch, deadline, label) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        if allow_stale_retry && raw.is_empty() && is_stale_io_error(&err) {
+                            return Err(AttemptError::RetryableStale(err.into()));
+                        }
+                        return Err(AttemptError::Fatal(err.into()));
+                    }
+                };
+                if n == 0 {
+                    let err = io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("unexpected EOF while reading {label} headers"),
+                    );
+                    if allow_stale_retry && raw.is_empty() {
                         return Err(AttemptError::RetryableStale(err.into()));
                     }
                     return Err(AttemptError::Fatal(err.into()));
                 }
+                raw.extend_from_slice(&scratch[..n]);
             };
-            if n == 0 {
-                let err = io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("unexpected EOF while reading {label} headers"),
-                );
-                if from_pool && raw.is_empty() {
-                    return Err(AttemptError::RetryableStale(err.into()));
-                }
-                return Err(AttemptError::Fatal(err.into()));
+
+            let header_str = std::str::from_utf8(&raw[..header_end])
+                .with_context(|| format!("{label} response headers are not valid UTF-8"))?;
+            let mut lines = header_str.split("\r\n");
+            let status_line = lines
+                .next()
+                .with_context(|| format!("missing HTTP status line from {label} endpoint"))?;
+            let mut status_parts = status_line.split_whitespace();
+            let version = status_parts.next().unwrap_or_default();
+            let is_http_11 = version == "HTTP/1.1";
+            let is_http_10 = version == "HTTP/1.0";
+            if !is_http_11 && !is_http_10 {
+                return Err(AttemptError::Fatal(anyhow::anyhow!(
+                    "unsupported HTTP version '{version}' from {label} endpoint"
+                )));
             }
-            raw.extend_from_slice(&scratch[..n]);
-        };
+            let status: u16 = status_parts
+                .next()
+                .with_context(|| format!("missing HTTP status code from {label} endpoint"))?
+                .parse()
+                .with_context(|| format!("invalid HTTP status code from {label} endpoint"))?;
+            if limits.reject_redirects && (300..=399).contains(&status) {
+                return Err(AttemptError::Fatal(anyhow::anyhow!(
+                    "{label} endpoint returned HTTP {status} redirect; redirects are rejected"
+                )));
+            }
 
-        let header_str = std::str::from_utf8(&raw[..header_end])
-            .with_context(|| format!("{label} response headers are not valid UTF-8"))?;
-        let mut lines = header_str.split("\r\n");
-        let status_line = lines
-            .next()
-            .with_context(|| format!("missing HTTP status line from {label} endpoint"))?;
-        let mut status_parts = status_line.split_whitespace();
-        let version = status_parts.next().unwrap_or_default();
-        let is_http_11 = version == "HTTP/1.1";
-        let is_http_10 = version == "HTTP/1.0";
-        if !is_http_11 && !is_http_10 {
-            return Err(AttemptError::Fatal(anyhow::anyhow!(
-                "unsupported HTTP version '{version}' from {label} endpoint"
-            )));
-        }
-        let status: u16 = status_parts
-            .next()
-            .with_context(|| format!("missing HTTP status code from {label} endpoint"))?
-            .parse()
-            .with_context(|| format!("invalid HTTP status code from {label} endpoint"))?;
-        if limits.reject_redirects && (300..=399).contains(&status) {
-            return Err(AttemptError::Fatal(anyhow::anyhow!(
-                "{label} endpoint returned HTTP {status} redirect; redirects are rejected"
-            )));
-        }
-
-        let mut is_chunked = false;
-        let mut content_length: Option<usize> = None;
-        let mut conn_close = false;
-        let mut conn_keep_alive = false;
-        for line in lines {
-            let Some((name, value)) = line.split_once(':') else {
-                continue;
-            };
-            let name = name.trim();
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("transfer-encoding") {
-                for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                    if token.eq_ignore_ascii_case("chunked") {
-                        is_chunked = true;
-                    } else if !token.eq_ignore_ascii_case("identity") {
+            let mut is_chunked = false;
+            let mut content_length: Option<usize> = None;
+            let mut conn_close = false;
+            let mut conn_keep_alive = false;
+            for line in lines {
+                let Some((name, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let name = name.trim();
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("transfer-encoding") {
+                    for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                        if token.eq_ignore_ascii_case("chunked") {
+                            is_chunked = true;
+                        } else if !token.eq_ignore_ascii_case("identity") {
+                            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                                "unsupported Transfer-Encoding '{token}' from {label} endpoint"
+                            )));
+                        }
+                    }
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
                         return Err(AttemptError::Fatal(anyhow::anyhow!(
-                            "unsupported Transfer-Encoding '{token}' from {label} endpoint"
+                            "invalid Content-Length header '{value}'"
                         )));
                     }
-                }
-            } else if name.eq_ignore_ascii_case("content-length") {
-                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(AttemptError::Fatal(anyhow::anyhow!(
-                        "invalid Content-Length header '{value}'"
-                    )));
-                }
-                let parsed: usize = value.parse().context("Content-Length overflow")?;
-                if let Some(prev) = content_length
-                    && prev != parsed
-                {
-                    return Err(AttemptError::Fatal(anyhow::anyhow!(
-                        "conflicting Content-Length headers"
-                    )));
-                }
-                content_length = Some(parsed);
-            } else if name.eq_ignore_ascii_case("connection") {
-                for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                    if token.eq_ignore_ascii_case("close") {
-                        conn_close = true;
-                    } else if token.eq_ignore_ascii_case("keep-alive") {
-                        conn_keep_alive = true;
+                    let parsed: usize = value.parse().context("Content-Length overflow")?;
+                    if let Some(prev) = content_length
+                        && prev != parsed
+                    {
+                        return Err(AttemptError::Fatal(anyhow::anyhow!(
+                            "conflicting Content-Length headers"
+                        )));
+                    }
+                    content_length = Some(parsed);
+                } else if name.eq_ignore_ascii_case("connection") {
+                    for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                        if token.eq_ignore_ascii_case("close") {
+                            conn_close = true;
+                        } else if token.eq_ignore_ascii_case("keep-alive") {
+                            conn_keep_alive = true;
+                        }
                     }
                 }
             }
+
+            let rest = raw.split_off(header_end + 4);
+            if status == 101 {
+                return Ok((status, rest, false));
+            }
+            if (100..200).contains(&status) {
+                if interim_count == 4 {
+                    return Err(AttemptError::Fatal(anyhow::anyhow!(
+                        "{label} sent too many interim 1xx responses"
+                    )));
+                }
+                // After receiving an interim response block, the request was delivered
+                // cleanly so never issue a duplicate stale retry on subsequent reads.
+                allow_stale_retry = false;
+                raw = rest;
+                continue;
+            }
+            let (body, framing_reusable) = if is_chunked {
+                let (body, clean_end) = read_chunked_body(stream, rest, deadline, limits)?;
+                (body, clean_end && content_length.is_none())
+            } else if let Some(expected) = content_length {
+                let body = read_fixed_body(stream, rest, expected, deadline, limits)?;
+                (body, true)
+            } else if status == 204 || status == 304 {
+                let clean = rest.is_empty();
+                (rest, clean)
+            } else {
+                let body = read_eof_body(stream, rest, deadline, limits)?;
+                (body, false)
+            };
+
+            let keep_alive =
+                framing_reusable && !conn_close && (is_http_11 || (is_http_10 && conn_keep_alive));
+            return Ok((status, body, keep_alive));
         }
-
-        let rest = raw.split_off(header_end + 4);
-        let (body, framing_reusable) = if is_chunked {
-            let (body, clean_end) = read_chunked_body(stream, rest, deadline, limits)?;
-            (body, clean_end && content_length.is_none())
-        } else if let Some(expected) = content_length {
-            let body = read_fixed_body(stream, rest, expected, deadline, limits)?;
-            (body, true)
-        } else if status == 204 || status == 304 || (100..200).contains(&status) {
-            let clean = rest.is_empty();
-            (rest, clean)
-        } else {
-            let body = read_eof_body(stream, rest, deadline, limits)?;
-            (body, false)
-        };
-
-        let keep_alive =
-            framing_reusable && !conn_close && (is_http_11 || (is_http_10 && conn_keep_alive));
-        Ok((status, body, keep_alive))
+        Err(AttemptError::Fatal(anyhow::anyhow!(
+            "{label} sent too many interim 1xx responses"
+        )))
     }
 
     fn read_fixed_body<S: HttpStream>(

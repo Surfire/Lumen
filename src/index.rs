@@ -3652,24 +3652,24 @@ mod tests {
         );
 
         // Delete 4 files, rename 2, create 3, modify mtime on 1 -> rescan (!cold).
-        fs::remove_file(root.join("dir-00/item-00-01.txt")).unwrap();
-        fs::remove_file(root.join("dir-01/代谢研究-01-04.txt")).unwrap();
-        fs::remove_file(root.join("dir-02/item-02-02.txt")).unwrap();
-        fs::remove_file(root.join("dir-03/item-03-03.txt")).unwrap();
+        fs::remove_file(root.join("dir-00").join("item-00-01.txt")).unwrap();
+        fs::remove_file(root.join("dir-01").join("代谢研究-01-04.txt")).unwrap();
+        fs::remove_file(root.join("dir-02").join("item-02-02.txt")).unwrap();
+        fs::remove_file(root.join("dir-03").join("item-03-03.txt")).unwrap();
         fs::rename(
-            root.join("dir-04/item-04-05.txt"),
-            root.join("dir-04/renamed-04-05.txt"),
+            root.join("dir-04").join("item-04-05.txt"),
+            root.join("dir-04").join("renamed-04-05.txt"),
         )
         .unwrap();
         fs::rename(
-            root.join("dir-05/代谢研究-05-08.txt"),
-            root.join("dir-05/房颤入组-05-08.txt"),
+            root.join("dir-05").join("代谢研究-05-08.txt"),
+            root.join("dir-05").join("房颤入组-05-08.txt"),
         )
         .unwrap();
         for n in 0..3 {
-            fs::write(root.join(format!("dir-06/new-{n}.txt")), "").unwrap();
+            fs::write(root.join("dir-06").join(format!("new-{n}.txt")), "").unwrap();
         }
-        let touched = root.join("dir-07/item-07-01.txt");
+        let touched = root.join("dir-07").join("item-07-01.txt");
         fs::File::options()
             .write(true)
             .open(&touched)
@@ -3685,7 +3685,8 @@ mod tests {
         assert!(
             !indexed.contains(
                 &root
-                    .join("dir-00/item-00-01.txt")
+                    .join("dir-00")
+                    .join("item-00-01.txt")
                     .to_str()
                     .unwrap()
                     .to_owned()
@@ -3694,7 +3695,8 @@ mod tests {
         assert!(
             !indexed.contains(
                 &root
-                    .join("dir-04/item-04-05.txt")
+                    .join("dir-04")
+                    .join("item-04-05.txt")
                     .to_str()
                     .unwrap()
                     .to_owned()
@@ -3703,7 +3705,8 @@ mod tests {
         assert!(
             indexed.contains(
                 &root
-                    .join("dir-04/renamed-04-05.txt")
+                    .join("dir-04")
+                    .join("renamed-04-05.txt")
                     .to_str()
                     .unwrap()
                     .to_owned()
@@ -3712,7 +3715,8 @@ mod tests {
         assert!(
             indexed.contains(
                 &root
-                    .join("dir-05/房颤入组-05-08.txt")
+                    .join("dir-05")
+                    .join("房颤入组-05-08.txt")
                     .to_str()
                     .unwrap()
                     .to_owned()
@@ -3726,7 +3730,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(touched_mtime, 1_700_000_000);
-        // Verify pinyin populated accurately on renamed Han file.
+        // Verify pinyin populated accurately on renamed Han file (empty stubs on non-macOS).
         let (full, initials): (String, String) = conn
             .query_row(
                 "SELECT full,initials FROM item WHERE display='房颤入组-05-08.txt'",
@@ -3734,8 +3738,12 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(full, "fangchanruzu0508txt");
-        assert_eq!(initials, "fcrz00t");
+        if cfg!(target_os = "macos") {
+            assert_eq!(full, "fangchanruzu0508txt");
+            assert_eq!(initials, "fcrz00t");
+        } else {
+            assert!(full.is_empty() && initials.is_empty());
+        }
 
         // Overlapping roots on non-cold rescan must preserve exact distinct item count.
         let overlap_scope = Scope {
@@ -3772,8 +3780,8 @@ mod tests {
         drop(conn);
 
         // Second full reconcile with 1 deletion and 1 creation exercises multi-batch !cold fast path.
-        fs::remove_file(root.join("bucket-00/entry-00-0000.txt")).unwrap();
-        fs::write(root.join("bucket-09/added.txt"), "").unwrap();
+        fs::remove_file(root.join("bucket-00").join("entry-00-0000.txt")).unwrap();
+        fs::write(root.join("bucket-09").join("added.txt"), "").unwrap();
         let s2 = scan(&database, &scope).unwrap();
         assert_eq!(s2.items as usize, expected_total);
         let conn = super::super::open_read(&database).unwrap();
@@ -3782,7 +3790,8 @@ mod tests {
         assert!(
             !indexed.contains(
                 &root
-                    .join("bucket-00/entry-00-0000.txt")
+                    .join("bucket-00")
+                    .join("entry-00-0000.txt")
                     .to_str()
                     .unwrap()
                     .to_owned()
@@ -3791,7 +3800,8 @@ mod tests {
         assert!(
             indexed.contains(
                 &root
-                    .join("bucket-09/added.txt")
+                    .join("bucket-09")
+                    .join("added.txt")
                     .to_str()
                     .unwrap()
                     .to_owned()

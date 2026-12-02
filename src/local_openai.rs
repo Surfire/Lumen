@@ -2270,4 +2270,86 @@ mod tests {
         stop.store(true, Ordering::Release);
         server.join().unwrap();
     }
+
+    #[test]
+    fn http_pool_skips_interim_1xx_for_keep_alive_and_never_pools_101() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+
+        let server = thread::spawn(move || {
+            // Connection 1: two requests over one keep-alive socket; request 1 sends split 100 Continue -> 200 OK.
+            let (mut s1, _) = listener.accept().unwrap();
+            s1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            accepts_srv.fetch_add(1, Ordering::AcqRel);
+            assert!(try_read_test_request(&mut s1).is_some());
+            s1.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+            s1.flush().unwrap();
+            thread::sleep(Duration::from_millis(20));
+            let body1 = r#"{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]}]}"#;
+            write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body1.len(),
+                body1
+            )
+            .unwrap();
+            s1.flush().unwrap();
+
+            assert!(try_read_test_request(&mut s1).is_some());
+            let body2 = r#"{"data":[{"index":0,"embedding":[0,1,0,0,0,0,0,0]}]}"#;
+            write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body2.len(),
+                body2
+            )
+            .unwrap();
+            s1.flush().unwrap();
+            drop(s1);
+
+            // Connection 2: HTTP 101 Switching Protocols must never be pooled.
+            let (mut s2, _) = listener.accept().unwrap();
+            s2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            accepts_srv.fetch_add(1, Ordering::AcqRel);
+            assert!(try_read_test_request(&mut s2).is_some());
+            s2.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .unwrap();
+            s2.flush().unwrap();
+        });
+
+        let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+            url: format!("http://127.0.0.1:{port}/v1"),
+            model: "interim-1xx".into(),
+        })
+        .unwrap()
+        .with_api_key(None);
+
+        let first = worker.encode_passages(&["alpha"]).unwrap();
+        assert!((first[0].as_ref().unwrap()[0] - 1.0).abs() < 1e-5);
+        assert_eq!(worker.pool.idle_len(), 1);
+        assert_eq!(accepts.load(Ordering::Acquire), 1);
+
+        let second = worker.encode_passages(&["beta"]).unwrap();
+        assert!((second[0].as_ref().unwrap()[1] - 1.0).abs() < 1e-5);
+        assert_eq!(worker.pool.idle_len(), 1);
+        assert_eq!(accepts.load(Ordering::Acquire), 1);
+
+        // Clear the healthy keep-alive socket so request 3 hits connection 2 (HTTP 101).
+        worker.pool.clear();
+        let third_err = worker.encode_passages(&["gamma"]).unwrap_err();
+        assert!(third_err.to_string().contains("101"));
+        assert_eq!(
+            worker.pool.idle_len(),
+            0,
+            "101 Switching Protocols socket must not be pooled"
+        );
+        assert_eq!(accepts.load(Ordering::Acquire), 2);
+
+        drop(worker);
+        server.join().unwrap();
+    }
 }

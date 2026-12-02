@@ -987,7 +987,7 @@ fn scope_and_privacy_monotonicity_adversarial_trees() {
     let disk_seed_candidates = crate::scope_paths::collect_default_seed_paths(|_| true, |_| false);
 
     let runner = PropRunner::with_cases(500);
-    runner.run("scope_privacy_monotonicity", |rng, _case| {
+    runner.run("scope_privacy_monotonicity", |rng, case| {
         let subtree = gen_posix_path(rng, &home, 2);
         let allowed_dir = gen_posix_path(rng, &home, 2);
         let curated_dir = PathBuf::from(&home).join(".codex").join("skills");
@@ -1150,12 +1150,22 @@ fn scope_and_privacy_monotonicity_adversarial_trees() {
             assert!(!(is_trav && searchable));
         }
         if scope.allow.is_empty() {
-            for seed in disk_seed_candidates
-                .iter()
-                .filter(|seed| scope.allows(seed) && !scope.is_traversal_ancestor(seed))
-            {
-                assert!(scope.allows(seed));
-                assert!(!scope.is_traversal_ancestor(seed));
+            for seed in &disk_seed_candidates {
+                if seed.starts_with(&deny_target) {
+                    assert!(
+                        !scope.allows(seed),
+                        "denied seed remained allowed: {} under {}",
+                        seed.display(),
+                        deny_target.display()
+                    );
+                }
+            }
+            if case < 8 {
+                for seed in scope.default_seed_paths() {
+                    assert!(scope.allows(&seed));
+                    assert!(!scope.is_traversal_ancestor(&seed));
+                    assert!(!seed.starts_with(&deny_target));
+                }
             }
         } else {
             assert!(scope.default_seed_paths().is_empty());

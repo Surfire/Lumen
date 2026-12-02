@@ -1469,7 +1469,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pdf_timeout_extraction_remains_pending() {
-        crate::index::with_test_pdf_timeout(std::time::Duration::from_millis(200), || {
+        crate::index::with_test_pdf_timeout(std::time::Duration::from_millis(1500), || {
             retry_extractor(true);
         });
     }

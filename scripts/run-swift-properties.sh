@@ -35,7 +35,7 @@ xcrun swiftc -O -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGE
     app/InlinePreview.swift app/MacPreview.swift app/DocumentPreviewRenderer.swift \
     app/DocumentWebPreviewView.swift app/MacInlinePreviewView.swift app/LauncherInlinePreview.swift \
     app/TranslationClient.swift app/TranslationModel.swift app/TranslationPanel.swift \
-    app/GemmaAssetManager.swift \
+    app/GemmaAssetManager.swift app/LauncherUpdater.swift \
     scripts/test-swift-properties.swift \
     -o "$BIN"
 

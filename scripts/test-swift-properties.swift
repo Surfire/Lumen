@@ -2593,6 +2593,119 @@ private func testPhase2BCalculationBookmarksAndLauncherModel() async throws {
                   "INV-82 closed Launcher mutated state after close")
 }
 
+// MARK: - SemVer 2.0.0 & LauncherUpdater Manifest Comparison
+
+func testLauncherSemVerAndUpdaterComparison(rng: inout SplitMix64) throws {
+    let orderedVersions = [
+        "0.8.0-alpha",
+        "0.8.0-alpha.1",
+        "0.8.0-alpha.beta",
+        "0.8.0-beta",
+        "0.8.0-beta.2",
+        "0.8.0-beta.11",
+        "0.8.0-rc.1",
+        "0.8.0-rc.2",
+        "0.8.0-rc.10",
+        "0.8.0",
+        "0.8.1",
+    ]
+    let parsedChain = orderedVersions.compactMap { LumenSemVer.parse($0) }
+    try propCheck(parsedChain.count == orderedVersions.count, "Failed to parse SemVer precedence chain")
+    for i in 0..<parsedChain.count {
+        try propCheck(!(parsedChain[i] < parsedChain[i]), "SemVer irreflexivity failed for \(orderedVersions[i])")
+        for j in (i + 1)..<parsedChain.count {
+            try propCheck(parsedChain[i] < parsedChain[j],
+                          "Expected \(orderedVersions[i]) < \(orderedVersions[j])")
+            try propCheck(!(parsedChain[j] < parsedChain[i]),
+                          "Expected !(\(orderedVersions[j]) < \(orderedVersions[i]))")
+        }
+    }
+
+    // Build metadata is ignored for equality and ordering per SemVer 2.0.0.
+    let vWithBuildA = LumenSemVer.parse("0.8.0-rc.1+20261202")
+    let vWithBuildB = LumenSemVer.parse("0.8.0-rc.1+build.99")
+    let vPlain = LumenSemVer.parse("0.8.0-rc.1")
+    try propCheck(vWithBuildA != nil && vWithBuildA == vPlain && vWithBuildA == vWithBuildB,
+                  "Build metadata must not affect SemVer equality")
+
+    // Prerelease & final upgrade / downgrade gating.
+    try propCheck(LauncherUpdater.compareVersions(currentVersion: "0.8.0-rc.1", currentBuild: "48",
+                                                  candidateVersion: "0.8.0-rc.2", candidateBuild: "49") == true,
+                  "Expected 0.8.0-rc.1 b48 -> 0.8.0-rc.2 b49 update offer")
+    try propCheck(LauncherUpdater.compareVersions(currentVersion: "0.8.0-rc.1", currentBuild: "48",
+                                                  candidateVersion: "0.8.0", candidateBuild: "49") == true,
+                  "Expected 0.8.0-rc.1 b48 -> 0.8.0 b49 update offer")
+    try propCheck(LauncherUpdater.compareVersions(currentVersion: "0.8.0-rc.1", currentBuild: "48",
+                                                  candidateVersion: "0.8.0-rc.1", candidateBuild: "49") == true,
+                  "Expected same-version higher-build offer")
+    try propCheck(LauncherUpdater.compareVersions(currentVersion: "0.8.0", currentBuild: "49",
+                                                  candidateVersion: "0.8.0-rc.2", candidateBuild: "50") == false,
+                  "Must reject prerelease downgrade from 0.8.0 to 0.8.0-rc.2")
+    try propCheck(LauncherUpdater.compareVersions(currentVersion: "0.8.0-rc.2", currentBuild: "49",
+                                                  candidateVersion: "0.8.0-rc.1", candidateBuild: "50") == false,
+                  "Must reject rc.2 -> rc.1 downgrade even with higher build")
+    try propCheck(LauncherUpdater.compareVersions(currentVersion: "0.8.0-rc.1", currentBuild: "48",
+                                                  candidateVersion: "0.8.0-rc.2", candidateBuild: "48") == false,
+                  "Must reject equal build number")
+
+    let malformed = [
+        "", "0.8", "0.8.0.1", "v0.8.0", "V0.8.0", "01.0.0", "0.08.0", "0.8.00",
+        "0.8.0-rc.01", "0.8.0-", "0.8.0-rc..1", "0.8.0-.rc", "0.8.0-rc.",
+        "0.8.0+", "0.8.0+build..1", "0.8.0-rc_1", " 0.8.0", "0.8.0 ", "0.8.0+a+b",
+    ]
+    for bad in malformed {
+        try propCheck(LumenSemVer.parse(bad) == nil, "Malformed SemVer accepted: \(bad.debugDescription)")
+        try propCheck(LauncherUpdater.compareVersions(currentVersion: "0.8.0-rc.1", currentBuild: "48",
+                                                      candidateVersion: bad, candidateBuild: "49") == nil,
+                      "Expected nil comparison for malformed candidate \(bad.debugDescription)")
+    }
+
+    // Total order axioms (irreflexivity, asymmetry, transitivity) on generated SemVer values.
+    let prePools = ["alpha", "alpha.1", "beta.2", "beta.10", "rc.0", "rc.1", "rc.2", "rc-hotfix", "01a"]
+    var sample: [LumenSemVer] = []
+    for _ in 0..<max(gCases, 120) {
+        let maj = rng.nextInt(in: 0...2)
+        let min = rng.nextInt(in: 0...3)
+        let pat = rng.nextInt(in: 0...3)
+        let base = "\(maj).\(min).\(pat)"
+        let verStr: String
+        switch rng.nextInt(in: 0...2) {
+        case 0:
+            verStr = base
+        case 1:
+            verStr = "\(base)-\(rng.pick(prePools))"
+        default:
+            verStr = "\(base)-\(rng.pick(prePools))+b\(rng.nextInt(in: 1...99))"
+        }
+        guard let parsed = LumenSemVer.parse(verStr) else {
+            throw TestFailure(message: "Generated valid SemVer failed to parse: \(verStr)")
+        }
+        sample.append(parsed)
+    }
+
+    let checkCount = Swift.min(sample.count, 48)
+    for i in 0..<checkCount {
+        let a = sample[i]
+        try propCheck(!(a < a), "Antireflexivity failed for \(a)")
+        for j in 0..<checkCount {
+            let b = sample[j]
+            if a < b {
+                try propCheck(!(b < a) && a != b, "Asymmetry failed for \(a) < \(b)")
+            } else if b < a {
+                try propCheck(!(a < b) && a != b, "Asymmetry failed for \(b) < \(a)")
+            } else {
+                try propCheck(a == b, "Trichotomy failed for \(a) and \(b)")
+            }
+            for k in 0..<min(checkCount, 24) {
+                let c = sample[k]
+                if a < b && b < c {
+                    try propCheck(a < c, "Transitivity failed for \(a) < \(b) < \(c)")
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Entry Point
 
 @main
@@ -2656,6 +2769,9 @@ struct SwiftPropertyRunner {
         }
         try await runAsyncSuite("Phase 2B Invariants: Calculation Overflow, Bookmarks Sync, LauncherModel Races (INV-75, INV-76, INV-81, INV-82)") {
             try await testPhase2BCalculationBookmarksAndLauncherModel()
+        }
+        try runSuite("LauncherUpdater SemVer 2.0.0 & Prerelease Comparison") {
+            try testLauncherSemVerAndUpdaterComparison(rng: &rng)
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

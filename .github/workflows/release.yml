@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.5.1)'
+        description: 'Release tag (e.g. v0.8.0-rc.1)'
         required: true
         type: string
       release_notes:
@@ -19,8 +19,14 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build-macos:
     runs-on: macos-15
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      signed: ${{ steps.meta.outputs.signed }}
+      has_homebrew_tap_token: ${{ steps.meta.outputs.has_homebrew_tap_token }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,6 +35,8 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
         uses: actions/cache@v4
@@ -45,6 +53,8 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           scripts/build-app.sh
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
@@ -71,10 +81,15 @@ jobs:
           VERSION="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
           if [ -n "$INPUT_NOTES" ]; then
             printf '%s\n' "$INPUT_NOTES" > /tmp/lumen-notes.txt
           else
-            printf 'Lumen %s (Apple Silicon / macOS 14+)\n' "$TAG" > /tmp/lumen-notes.txt
+            printf 'Lumen %s (macOS 14+ & Windows 11)\n' "$TAG" > /tmp/lumen-notes.txt
           fi
           if [ "$HAS_CERT" = "true" ] && [ "$HAS_PASS" = "true" ] && [ "$HAS_ID" = "true" ] && [ "$HAS_MANIFEST_KEY" = "true" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
@@ -122,7 +137,7 @@ jobs:
             echo "LUMEN_NOTARY_PROFILE=lumen-notary" >> "$GITHUB_ENV"
           fi
 
-      - name: Package release artifacts
+      - name: Package macOS release artifacts
         env:
           LUMEN_SIGN_IDENTITY: ${{ secrets.LUMEN_SIGN_IDENTITY }}
         run: |
@@ -141,15 +156,215 @@ jobs:
           security delete-keychain "$RUNNER_TEMP_CLEAN/lumen-signing.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP_CLEAN/cert.p12" "$RUNNER_TEMP_CLEAN/manifest-key.pem" "$RUNNER_TEMP_CLEAN/notary.p8"
 
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 5
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            windows/target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('Cargo.lock', 'windows/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-release-
+
+      - name: Verify tag version matches manifests
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          $targetVersion = $tag -replace '^v', ''
+          if ($targetVersion -match '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$') {
+            $rootMeta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $rootVer = ($rootMeta.packages | Where-Object { $_.name -eq 'lumen' } | Select-Object -First 1).version
+            if ($rootVer -ne $targetVersion) {
+              throw "Cargo.toml package 'lumen' version '$rootVer' does not match tag version '$targetVersion' ($tag)"
+            }
+            $winMeta = cargo metadata --manifest-path windows/Cargo.toml --locked --no-deps --format-version 1 | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $winVer = ($winMeta.packages | Where-Object { $_.name -eq 'lumen-win' } | Select-Object -First 1).version
+            if ($winVer -ne $targetVersion) {
+              throw "windows/Cargo.toml package 'lumen-win' version '$winVer' does not match tag version '$targetVersion' ($tag)"
+            }
+          }
+
+      - name: Verify Rust formatting, lints, and tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-Checked {
+            param([string[]]$Cmd)
+            Write-Host (">> " + ($Cmd -join " "))
+            $exe = $Cmd[0]
+            $cmdArgs = if ($Cmd.Length -gt 1) { $Cmd[1..($Cmd.Length - 1)] } else { @() }
+            & $exe @cmdArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Invoke-Checked @('cargo', 'fmt', '--check')
+          Invoke-Checked @('cargo', 'fmt', '--manifest-path', 'windows/Cargo.toml', '--check')
+          Invoke-Checked @('cargo', 'clippy', '--locked', '--all-targets', '--', '-D', 'warnings')
+          Invoke-Checked @('cargo', 'clippy', '--manifest-path', 'windows/Cargo.toml', '--locked', '--all-targets', '--', '-D', 'warnings')
+          Invoke-Checked @('cargo', 'test', '--locked')
+          Invoke-Checked @('cargo', 'test', '--manifest-path', 'windows/Cargo.toml', '--locked')
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $found = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $found) {
+            $candidates = @(
+              (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe'
+            )
+            $found = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          }
+          if (-not $found) {
+            Write-Host 'Installing Inno Setup 6 via Chocolatey...'
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Package Windows release artifacts
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          $version = $tag -replace '^v', ''
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.ps1 -Version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $distDir = 'windows/dist'
+          $expected = @(
+            "Lumen-$version-win64-setup.exe",
+            "Lumen-$version-win64-portable.zip",
+            'lumen-update-windows.json',
+            'SHA256SUMS.txt'
+          )
+          foreach ($name in $expected) {
+            $p = Join-Path $distDir $name
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+              throw "Expected Windows artifact missing: $p"
+            }
+          }
+          $sumLines = Get-Content -LiteralPath (Join-Path $distDir 'SHA256SUMS.txt')
+          foreach ($line in $sumLines) {
+            if ($line -match '^([0-9a-f]{64})  (.+)$') {
+              $expectedHash = $Matches[1]
+              $fileName = $Matches[2]
+              $actualHash = (Get-FileHash -LiteralPath (Join-Path $distDir $fileName) -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualHash -ne $expectedHash) {
+                throw "SHA256 mismatch for ${fileName}: expected $expectedHash, got $actualHash"
+              }
+            } else {
+              throw "Malformed SHA256SUMS.txt line: $line"
+            }
+          }
+          Get-ChildItem -LiteralPath $distDir | Format-Table Name, Length
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: windows/dist
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [build-macos, build-windows]
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dist
+          path: stage/macos
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-dist
+          path: stage/windows
+
+      - name: Assemble and verify combined release assets
+        run: |
+          rm -rf release-assets
+          mkdir -p release-assets
+          for dir in stage/macos stage/windows; do
+            for f in "$dir"/*; do
+              [ -f "$f" ] || continue
+              base="$(basename "$f")"
+              [ "$base" = "SHA256SUMS.txt" ] && continue
+              if [ -e "release-assets/$base" ]; then
+                echo "error: duplicate release asset filename '$base'" >&2
+                exit 1
+              fi
+              cp "$f" "release-assets/$base"
+            done
+          done
+          (
+            cd release-assets
+            python3 -c '
+          import hashlib, pathlib
+          lines = []
+          for p in sorted(pathlib.Path(".").iterdir(), key=lambda x: x.name):
+              if p.is_file() and p.name != "SHA256SUMS.txt":
+                  digest = hashlib.sha256(p.read_bytes()).hexdigest()
+                  lines.append(f"{digest}  {p.name}\n")
+          pathlib.Path("SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+          '
+            sha256sum -c SHA256SUMS.txt
+          )
+          ls -lh release-assets
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          SIGNED: ${{ steps.meta.outputs.signed }}
+          TAG: ${{ needs.build-macos.outputs.tag }}
+          VERSION: ${{ needs.build-macos.outputs.version }}
+          IS_PRERELEASE: ${{ needs.build-macos.outputs.is_prerelease }}
+          SIGNED: ${{ needs.build-macos.outputs.signed }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
         run: |
-          printf '### Lumen Release (%s)\n- **Requirements**: Apple Silicon Mac (`arm64`), macOS 14+\n' "$TAG" > /tmp/release-body.md
-          if [ "$SIGNED" != "true" ]; then
-            cat >> /tmp/release-body.md <<'BODY'
+          {
+            printf '### Lumen %s (%s)\n\n' "$([ "$IS_PRERELEASE" = "true" ] && echo "Prerelease" || echo "Release")" "$TAG"
+            if [ -n "$INPUT_NOTES" ]; then
+              printf '%s\n\n' "$INPUT_NOTES"
+            fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              printf '> **Prerelease (`%s`)**: This release candidate is intended for verification before `%s` GA and is not published to Homebrew or Winget stable channels.\n\n' "$TAG" "${TAG%%-*}"
+            fi
+            printf '#### macOS\n- **Requirements**: Apple Silicon Mac (`arm64`), macOS 14+\n- **Artifacts**: `Lumen-macos-arm64.dmg`, `Lumen-macos-arm64.zip`, `lumen-update.json`\n'
+            if [ "$SIGNED" != "true" ]; then
+              cat <<'BODY'
 
           > **First-launch note (Community ad-hoc build)**:
           > Open Terminal once after dragging `Lumen.app` to `/Applications`:
@@ -157,20 +372,36 @@ jobs:
           > xattr -dr com.apple.quarantine /Applications/Lumen.app
           > ```
           BODY
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            fi
+            printf '\n#### Windows\n- **Requirements**: Windows 11 / 10 (`x64`) with Microsoft Edge WebView2 Runtime\n- **Installer**: `Lumen-%s-win64-setup.exe` (per-user install, no UAC required)\n- **Portable**: `Lumen-%s-win64-portable.zip`\n- **Update feed**: `lumen-update-windows.json`\n' "$VERSION" "$VERSION"
+          } > /tmp/release-body.md
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber -R "$GITHUB_REPOSITORY"
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --prerelease --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            else
+              gh release edit "$TAG" --prerelease=false --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            fi
           else
-            gh release create "$TAG" dist/* --title "Lumen $TAG" --notes-file /tmp/release-body.md
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              gh release create "$TAG" release-assets/* --prerelease --title "Lumen $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            else
+              gh release create "$TAG" release-assets/* --title "Lumen $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
+            fi
           fi
 
-      - name: Skip Homebrew tap sync when token is unset
-        if: steps.meta.outputs.has_homebrew_tap_token != 'true'
+      - name: Skip Homebrew tap sync on prerelease or unset token
+        if: needs.build-macos.outputs.is_prerelease == 'true' || needs.build-macos.outputs.has_homebrew_tap_token != 'true'
         run: |
-          echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Surfire/homebrew-tap Casks/lumen.rb sync."
+          if [ "${{ needs.build-macos.outputs.is_prerelease }}" = "true" ]; then
+            echo "::notice::Release ${{ needs.build-macos.outputs.tag }} is a prerelease; skipping Surfire/homebrew-tap Casks/lumen.rb sync."
+          else
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipping Surfire/homebrew-tap Casks/lumen.rb sync."
+          fi
 
       - name: Checkout Surfire/homebrew-tap
-        if: steps.meta.outputs.has_homebrew_tap_token == 'true'
+        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
         uses: actions/checkout@v4
         with:
           repository: Surfire/homebrew-tap
@@ -179,16 +410,16 @@ jobs:
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
 
       - name: Sync Casks/lumen.rb to Surfire/homebrew-tap
-        if: steps.meta.outputs.has_homebrew_tap_token == 'true'
+        if: needs.build-macos.outputs.is_prerelease != 'true' && needs.build-macos.outputs.has_homebrew_tap_token == 'true'
         run: |
           python3 -c '
           import json, pathlib, re
-          manifest = json.loads(pathlib.Path("dist/lumen-update.json").read_text(encoding="utf-8"))
+          manifest = json.loads(pathlib.Path("release-assets/lumen-update.json").read_text(encoding="utf-8"))
           version = str(manifest["version"]).strip()
           sha256 = str(manifest["sha256"]).strip().lower()
           if not version or not re.fullmatch(r"[0-9a-f]{64}", sha256):
               raise SystemExit(f"Invalid manifest version/sha256: {version!r} / {sha256!r}")
-          sums = pathlib.Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+          sums = pathlib.Path("release-assets/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
           expected = f"{sha256}  Lumen-macos-arm64.zip"
           if expected not in sums:
               raise SystemExit(f"Expected entry missing in SHA256SUMS.txt: {expected}")
@@ -202,12 +433,14 @@ jobs:
           cask_path.write_text(text, encoding="utf-8")
           print(f"Updated Casks/lumen.rb to v{version} ({sha256})")
           '
-          ruby -c homebrew-tap/Casks/lumen.rb
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c homebrew-tap/Casks/lumen.rb
+          fi
           if git -C homebrew-tap diff --quiet -- Casks/lumen.rb; then
-            echo "::notice::Surfire/homebrew-tap Casks/lumen.rb already matches v${{ steps.meta.outputs.version }}; skipping push."
+            echo "::notice::Surfire/homebrew-tap Casks/lumen.rb already matches v${{ needs.build-macos.outputs.version }}; skipping push."
             exit 0
           fi
-          VERSION="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("dist/lumen-update.json").read_text(encoding="utf-8"))["version"])')"
+          VERSION="$(python3 -c 'import json, pathlib; print(json.loads(pathlib.Path("release-assets/lumen-update.json").read_text(encoding="utf-8"))["version"])')"
           git -C homebrew-tap config user.name "github-actions[bot]"
           git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C homebrew-tap add Casks/lumen.rb

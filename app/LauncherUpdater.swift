@@ -5,6 +5,116 @@ import Darwin
 import Foundation
 import Security
 
+struct LumenSemVer: Equatable, Comparable {
+    enum PreIdentifier: Equatable, Comparable {
+        case numeric(UInt64)
+        case alphanumeric(String)
+
+        static func < (lhs: PreIdentifier, rhs: PreIdentifier) -> Bool {
+            switch (lhs, rhs) {
+            case let (.numeric(a), .numeric(b)):
+                return a < b
+            case (.numeric, .alphanumeric):
+                return true
+            case (.alphanumeric, .numeric):
+                return false
+            case let (.alphanumeric(a), .alphanumeric(b)):
+                return a.utf8.lexicographicallyPrecedes(b.utf8)
+            }
+        }
+    }
+
+    let major: UInt64
+    let minor: UInt64
+    let patch: UInt64
+    let pre: [PreIdentifier]
+
+    static func parse(_ raw: String) -> LumenSemVer? {
+        guard !raw.isEmpty else { return nil }
+        let withoutBuild: Substring
+        if let plus = raw.firstIndex(of: "+") {
+            let buildRaw = raw[raw.index(after: plus)...]
+            guard isValidIdentifierSequence(buildRaw) else { return nil }
+            withoutBuild = raw[..<plus]
+        } else {
+            withoutBuild = raw[...]
+        }
+
+        let coreRaw: Substring
+        let preRaw: Substring?
+        if let dash = withoutBuild.firstIndex(of: "-") {
+            coreRaw = withoutBuild[..<dash]
+            preRaw = withoutBuild[withoutBuild.index(after: dash)...]
+        } else {
+            coreRaw = withoutBuild
+            preRaw = nil
+        }
+
+        let coreParts = coreRaw.split(separator: ".", omittingEmptySubsequences: false)
+        guard coreParts.count == 3,
+              let major = parseNumericComponent(coreParts[0]),
+              let minor = parseNumericComponent(coreParts[1]),
+              let patch = parseNumericComponent(coreParts[2]) else {
+            return nil
+        }
+
+        var parsedPre: [PreIdentifier] = []
+        if let preRaw {
+            guard !preRaw.isEmpty else { return nil }
+            for segment in preRaw.split(separator: ".", omittingEmptySubsequences: false) {
+                guard isValidIdentifierSegment(segment) else { return nil }
+                if segment.utf8.allSatisfy(isAsciiDigit) {
+                    guard let value = parseNumericComponent(segment) else { return nil }
+                    parsedPre.append(.numeric(value))
+                } else {
+                    parsedPre.append(.alphanumeric(String(segment)))
+                }
+            }
+        }
+
+        return LumenSemVer(major: major, minor: minor, patch: patch, pre: parsedPre)
+    }
+
+    static func < (lhs: LumenSemVer, rhs: LumenSemVer) -> Bool {
+        if (lhs.major, lhs.minor, lhs.patch) != (rhs.major, rhs.minor, rhs.patch) {
+            return (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
+        }
+        if lhs.pre.isEmpty != rhs.pre.isEmpty {
+            return !lhs.pre.isEmpty
+        }
+        for (a, b) in zip(lhs.pre, rhs.pre) where a != b {
+            return a < b
+        }
+        return lhs.pre.count < rhs.pre.count
+    }
+
+    private static func isAsciiDigit(_ byte: UInt8) -> Bool {
+        byte >= 0x30 && byte <= 0x39
+    }
+
+    private static func isValidIdentifierChar(_ byte: UInt8) -> Bool {
+        isAsciiDigit(byte)
+            || (byte >= 0x41 && byte <= 0x5A)
+            || (byte >= 0x61 && byte <= 0x7A)
+            || byte == 0x2D
+    }
+
+    private static func isValidIdentifierSegment(_ segment: Substring) -> Bool {
+        !segment.isEmpty && segment.utf8.allSatisfy(isValidIdentifierChar)
+    }
+
+    private static func isValidIdentifierSequence(_ raw: Substring) -> Bool {
+        guard !raw.isEmpty else { return false }
+        return raw.split(separator: ".", omittingEmptySubsequences: false).allSatisfy(isValidIdentifierSegment)
+    }
+
+    private static func parseNumericComponent(_ raw: Substring) -> UInt64? {
+        guard !raw.isEmpty, raw.utf8.allSatisfy(isAsciiDigit) else { return nil }
+        guard raw == "0" || !raw.hasPrefix("0") else { return nil }
+        return UInt64(raw)
+    }
+}
+
 struct LumenRelease: Decodable, Equatable {
     let version: String
     let build: String
@@ -141,18 +251,31 @@ final class LauncherUpdater: Sendable {
         }
     }
 
+    static func compareVersions(currentVersion: String, currentBuild: String,
+                                candidateVersion: String, candidateBuild: String) -> Bool? {
+        guard let oldBuild = UInt64(currentBuild),
+              let newBuild = UInt64(candidateBuild),
+              let oldSemVer = LumenSemVer.parse(currentVersion),
+              let newSemVer = LumenSemVer.parse(candidateVersion) else {
+            return nil
+        }
+        return newBuild > oldBuild && newSemVer >= oldSemVer
+    }
+
     private static func parseAndCompareManifest(_ data: Data, transport: UpdateTransport) throws -> LumenRelease? {
         let release = try JSONDecoder().decode(LumenRelease.self, from: data)
         let current = Bundle.main.infoDictionary ?? [:]
         guard let oldVersion = current["CFBundleShortVersionString"] as? String,
               let oldBuild = current["CFBundleVersion"] as? String,
-              let a = UInt64(oldBuild), let b = UInt64(release.build),
-              [oldVersion, release.version].allSatisfy({
-                  $0.range(of: #"\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z"#,
-                           options: .regularExpression) != nil
-              }), release.sha256.range(of: #"\A[0-9a-fA-F]{64}\z"#, options: .regularExpression) != nil,
+              let shouldOffer = compareVersions(
+                  currentVersion: oldVersion,
+                  currentBuild: oldBuild,
+                  candidateVersion: release.version,
+                  candidateBuild: release.build
+              ),
+              release.sha256.range(of: #"\A[0-9a-fA-F]{64}\z"#, options: .regularExpression) != nil,
               transport.allows(release.url) else { throw UpdateError("Invalid release manifest.") }
-        return b > a && release.version.compare(oldVersion, options: .numeric) != .orderedAscending ? release : nil
+        return shouldOffer ? release : nil
     }
 
     private func downloadBytes(_ url: URL, limit: Int, message: String) async throws -> Data {

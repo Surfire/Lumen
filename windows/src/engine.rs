@@ -463,18 +463,18 @@ impl EngineHandle {
                 };
 
                 if result.is_ok() && new_scope.documents && new_scope.content_roots.is_some() {
-                    for _ in 0..8 {
-                        match lumen::index_content(&handle.db_path, 32) {
-                            Ok(batch) => {
-                                if batch.pending == 0
-                                    || (batch.processed == 0 && batch.skipped == 0)
-                                {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
+                    let stop = AtomicBool::new(false);
+                    let mut batches = 0usize;
+                    let _ = lumen::ContentBatch::stream(&handle.db_path, 64, &stop, |batch| {
+                        batches += 1;
+                        if batches >= 8
+                            || batch.pending == 0
+                            || (batch.processed == 0 && batch.skipped == 0)
+                        {
+                            stop.store(true, Ordering::Release);
                         }
-                    }
+                        Ok(())
+                    });
                 }
 
                 match result {
@@ -828,16 +828,18 @@ impl EngineHandle {
             .as_ref()
             .is_some_and(|s| s.documents && s.content_roots.is_some())
         {
-            for _ in 0..4 {
-                match lumen::index_content(&self.db_path, 32) {
-                    Ok(batch) => {
-                        if batch.pending == 0 || (batch.processed == 0 && batch.skipped == 0) {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+            let stop = AtomicBool::new(false);
+            let mut batches = 0usize;
+            let _ = lumen::ContentBatch::stream(&self.db_path, 64, &stop, |batch| {
+                batches += 1;
+                if batches >= 8
+                    || batch.pending == 0
+                    || (batch.processed == 0 && batch.skipped == 0)
+                {
+                    stop.store(true, Ordering::Release);
                 }
-            }
+                Ok(())
+            });
         }
 
         let cov = lumen::open_read(&self.db_path).and_then(|conn| lumen::gemma_coverage(&conn))?;
@@ -854,29 +856,48 @@ impl EngineHandle {
 
         let mut semantic_indexed = 0usize;
         if cov.documents_enabled {
-            for _ in 0..64 {
-                let batch =
-                    lumen::embed_batch(&self.db_path, lumen::ModelBackend::Gemma(&model), 64)?;
-                semantic_indexed = semantic_indexed.saturating_add(batch.new_embeddings);
-                if !batch.has_more || (batch.new_embeddings == 0 && batch.skipped_chunks == 0) {
-                    break;
-                }
-            }
+            let stop = AtomicBool::new(false);
+            let mut batches = 0usize;
+            lumen::EmbedBatch::stream(
+                &self.db_path,
+                lumen::ModelBackend::Gemma(&model),
+                64,
+                &stop,
+                |batch| {
+                    semantic_indexed = semantic_indexed.saturating_add(batch.new_embeddings);
+                    batches += 1;
+                    if batches >= 64
+                        || !batch.has_more
+                        || (batch.new_embeddings == 0 && batch.skipped_chunks == 0)
+                    {
+                        stop.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                },
+            )?;
         }
 
         let mut images_indexed = 0usize;
         if status.has_projector && has_image_scope {
             let projector = model.home().join("mmproj-embeddinggemma-2-Q8_0.gguf");
-            let mut after: Option<String> = None;
-            for _ in 0..64 {
-                let batch =
-                    lumen::image_batch(&self.db_path, &model, &projector, after.as_deref(), 16)?;
-                images_indexed = images_indexed.saturating_add(batch.indexed);
-                if batch.limited || batch.next_after.is_none() {
-                    break;
-                }
-                after = batch.next_after;
-            }
+            let stop = AtomicBool::new(false);
+            let mut batches = 0usize;
+            lumen::ImageSearchSession::index_stream(
+                &self.db_path,
+                &model,
+                &projector,
+                None,
+                16,
+                &stop,
+                |batch| {
+                    images_indexed = images_indexed.saturating_add(batch.indexed);
+                    batches += 1;
+                    if batches >= 64 || batch.limited || batch.next_after.is_none() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                },
+            )?;
         }
 
         let _ = self.reload();

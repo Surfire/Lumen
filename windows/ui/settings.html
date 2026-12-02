@@ -395,6 +395,17 @@
                   </div>
                 </div>
                 <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="gemma-mirror-select" class="row-label" data-i18n-zh="模型下载镜像源" data-i18n-en="Download Mirror">模型下载镜像源</label>
+                    <div class="row-sub" data-i18n-zh="下载受限时可切换至国内镜像，或导入离线模型文件。" data-i18n-en="Switch mirror if downloads are slow, or import local model files offline.">下载受限时可切换至国内镜像，或导入离线模型文件。</div>
+                  </div>
+                  <select id="gemma-mirror-select" class="field-select" aria-label="模型下载镜像源">
+                    <option value="huggingface">HuggingFace</option>
+                    <option value="hf_mirror" data-i18n-zh="HF-Mirror (国内镜像)" data-i18n-en="HF-Mirror (China Mirror)">HF-Mirror (国内镜像)</option>
+                  </select>
+                </div>
+                <div class="hairline"></div>
                 <div class="path-col">
                   <div class="well-kicker" data-i18n-zh="本地模型目录" data-i18n-en="LOCAL MODEL DIRECTORY">本地模型目录</div>
                   <div id="gemma-home-dir" class="mono-path">%LOCALAPPDATA%\Lumen\Gemma2</div>
@@ -410,9 +421,43 @@
               <div class="btn-row">
                 <button id="gemma-index-btn" class="btn btn-primary" type="button" data-i18n-zh="验证并建立索引" data-i18n-en="Verify &amp; Index">验证并建立索引</button>
                 <button id="gemma-download-btn" class="btn btn-secondary" type="button" data-i18n-zh="下载模型" data-i18n-en="Download Models">下载模型</button>
+                <button id="gemma-import-btn" class="btn btn-secondary" type="button" data-i18n-zh="导入本地文件 (.gguf / .zip)" data-i18n-en="Import Local File (.gguf / .zip)">导入本地文件 (.gguf / .zip)</button>
                 <button id="gemma-open-dir-btn" class="btn btn-secondary" type="button" data-i18n-zh="打开目录" data-i18n-en="Open Folder">打开目录</button>
                 <button id="gemma-refresh-btn" class="btn btn-secondary" type="button" data-i18n-zh="刷新" data-i18n-en="Refresh">刷新</button>
               </div>
+            </article>
+
+            <article class="card">
+              <details id="local-openai-disclosure" class="disclosure">
+                <summary data-i18n-zh="高级：本地 OpenAI 兼容文本向量后端（Ollama / oMLX）" data-i18n-en="Advanced: Local OpenAI Text Embedding (Ollama / oMLX)">高级：本地 OpenAI 兼容文本向量后端（Ollama / oMLX）</summary>
+                <div class="disclosure-body">
+                  <p class="note" data-i18n-zh="可使用本地 Ollama / oMLX 兼容的 /v1/embeddings 接口替代内置模型执行文本语义向量计算（图像向量仍由内置 EmbeddingGemma 2 负责）。" data-i18n-en="Use a local Ollama / oMLX OpenAI-compatible /v1/embeddings endpoint for text semantic vectors (image vectors remain powered by EmbeddingGemma 2).">可使用本地 Ollama / oMLX 兼容的 /v1/embeddings 接口替代内置模型执行文本语义向量计算（图像向量仍由内置 EmbeddingGemma 2 负责）。</p>
+                  <div class="well form-stack">
+                    <div class="row-between">
+                      <label for="embedding-backend-select" class="row-label" data-i18n-zh="文本向量后端" data-i18n-en="Embedding Backend">文本向量后端</label>
+                      <select id="embedding-backend-select" class="field-select" aria-label="文本向量后端">
+                        <option value="gemma" data-i18n-zh="内置 EmbeddingGemma 2（支持搜图）" data-i18n-en="Local EmbeddingGemma 2">内置 EmbeddingGemma 2（支持搜图）</option>
+                        <option value="local_openai" data-i18n-zh="本地 OpenAI 兼容服务" data-i18n-en="Local OpenAI-Compatible">本地 OpenAI 兼容服务</option>
+                      </select>
+                    </div>
+                    <div class="split-grid">
+                      <div class="field-group">
+                        <label for="local-openai-url-input" class="field-label" data-i18n-zh="本地服务基址 (Base URL)" data-i18n-en="Local Base URL">本地服务基址 (Base URL)</label>
+                        <input id="local-openai-url-input" class="field-input" type="url" placeholder="http://127.0.0.1:11434/v1" />
+                      </div>
+                      <div class="field-group">
+                        <label for="local-openai-model-input" class="field-label" data-i18n-zh="向量模型名称" data-i18n-en="Embedding Model">向量模型名称</label>
+                        <input id="local-openai-model-input" class="field-input" type="text" placeholder="nomic-embed-text" />
+                      </div>
+                    </div>
+                    <div id="local-openai-status" class="note" hidden></div>
+                    <div class="btn-row">
+                      <button id="local-openai-save-btn" class="btn btn-primary" type="button" data-i18n-zh="保存向量配置" data-i18n-en="Save Embedding Config">保存向量配置</button>
+                      <button id="local-openai-test-btn" class="btn btn-secondary" type="button" data-i18n-zh="测试连接" data-i18n-en="Test Connection">测试连接</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
             </article>
 
             <article class="card">
@@ -769,7 +814,10 @@
                 <div>
                   <div class="about-name">Lumen</div>
                   <div id="about-meta" class="about-meta">版本 1.0.0 · Windows 原生搜索启动器 · MIT 许可证</div>
-                  <div id="about-data-dir" class="mono-path"></div>
+                  <div class="about-data-dir-row">
+                    <div id="about-data-dir" class="mono-path"></div>
+                    <span id="about-portable-badge" class="badge">标准安装</span>
+                  </div>
                 </div>
               </div>
             </article>

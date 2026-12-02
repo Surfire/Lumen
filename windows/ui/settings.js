@@ -154,14 +154,23 @@
     gemmaChunksCount: document.getElementById("gemma-chunks-count"),
     gemmaImagesCount: document.getElementById("gemma-images-count"),
     gemmaHomeDir: document.getElementById("gemma-home-dir"),
+    gemmaMirrorSelect: document.getElementById("gemma-mirror-select"),
     gemmaProgressWrap: document.getElementById("gemma-progress-wrap"),
     gemmaStatusMsg: document.getElementById("gemma-status-msg"),
     gemmaProgressPct: document.getElementById("gemma-progress-pct"),
     gemmaProgressBar: document.getElementById("gemma-progress-bar"),
     gemmaIndexBtn: document.getElementById("gemma-index-btn"),
     gemmaDownloadBtn: document.getElementById("gemma-download-btn"),
+    gemmaImportBtn: document.getElementById("gemma-import-btn"),
     gemmaOpenDirBtn: document.getElementById("gemma-open-dir-btn"),
     gemmaRefreshBtn: document.getElementById("gemma-refresh-btn"),
+    localOpenAiDisclosure: document.getElementById("local-openai-disclosure"),
+    embeddingBackendSelect: document.getElementById("embedding-backend-select"),
+    localOpenAiUrlInput: document.getElementById("local-openai-url-input"),
+    localOpenAiModelInput: document.getElementById("local-openai-model-input"),
+    localOpenAiStatus: document.getElementById("local-openai-status"),
+    localOpenAiSaveBtn: document.getElementById("local-openai-save-btn"),
+    localOpenAiTestBtn: document.getElementById("local-openai-test-btn"),
     aiDefaultTargetLang: document.getElementById("ai-default-target-lang"),
     aiNewProviderBtn: document.getElementById("ai-new-provider-btn"),
     aiProvidersList: document.getElementById("ai-providers-list"),
@@ -234,6 +243,7 @@
     aboutColophon: document.getElementById("about-colophon"),
     aboutColophonSuffix: document.getElementById("about-colophon-suffix"),
     aboutDataDir: document.getElementById("about-data-dir"),
+    aboutPortableBadge: document.getElementById("about-portable-badge"),
     cheatGlobalHotkey: document.getElementById("cheat-global-hotkey"),
     toast: document.getElementById("settings-toast"),
   };
@@ -309,6 +319,12 @@
     scripts_folder: null,
     scripts: [],
     data_dir: "",
+    is_portable: false,
+    embedding_backend: "gemma",
+    local_openai_url: "",
+    local_openai_model: "",
+    gemma_mirror: "huggingface",
+    local_openai_test_result: null,
   };
 
   let scopeDraft = cloneScope(snapshot.index_scope);
@@ -318,6 +334,7 @@
   let confirmClearClipboard = false;
   let editingProviderId = null;
   let editingSnippetId = null;
+  let localOpenAiDisclosureTouched = false;
   let clipboardDebounceTimer = null;
   let toastTimer = null;
 
@@ -630,13 +647,56 @@
         const row = document.createElement("div");
         row.className = "list-item";
 
+        const kindLower = String(item.kind || "").toLowerCase();
+        const paths = Array.isArray(item.paths)
+          ? item.paths.map((p) => String(p || "").trim()).filter(Boolean)
+          : [];
+        const isFiles = kindLower === "files" || paths.length > 0;
+        const imageUri = typeof item.image_data_uri === "string" ? item.image_data_uri.trim() : "";
+        const hasImageThumb =
+          imageUri.startsWith("data:image/") || imageUri.startsWith("https://lumen-local.invalid/");
+
+        if (hasImageThumb) {
+          const thumb = document.createElement("img");
+          thumb.className = "clip-item-thumb";
+          thumb.src = imageUri;
+          thumb.alt = t("剪贴板图片预览", "Clipboard image thumbnail");
+          row.appendChild(thumb);
+        }
+
         const main = document.createElement("div");
         main.className = "list-item-main";
         const top = document.createElement("div");
         top.className = "list-item-top";
+
+        if (isFiles) {
+          const filesBadge = document.createElement("span");
+          filesBadge.className = "badge";
+          filesBadge.textContent = t("文件", "FILES");
+          top.appendChild(filesBadge);
+        } else if (hasImageThumb || kindLower === "image") {
+          const imgBadge = document.createElement("span");
+          imgBadge.className = "badge";
+          imgBadge.textContent = t("图片", "IMAGE");
+          top.appendChild(imgBadge);
+        }
+
         const title = document.createElement("span");
         title.className = "list-item-title";
-        title.textContent = item.preview || item.text || item.file_path || item.kind;
+        if (isFiles) {
+          const firstPath = paths[0] || String(item.file_path || "").trim();
+          const firstName = firstPath ? firstPath.split(/[\\/]/).filter(Boolean).pop() || firstPath : "";
+          if (paths.length > 1 && firstName) {
+            title.textContent = t(
+              `${firstName} 等 ${paths.length} 个文件`,
+              `${firstName} (+${paths.length - 1} files)`
+            );
+          } else {
+            title.textContent = item.preview || firstName || item.file_path || t("文件", "Files");
+          }
+        } else {
+          title.textContent = item.preview || item.text || item.file_path || item.kind;
+        }
         top.appendChild(title);
         if (item.pinned) {
           const pin = document.createElement("span");
@@ -645,10 +705,24 @@
           top.appendChild(pin);
         }
         main.appendChild(top);
+
+        const subParts = [];
+        if (isFiles) {
+          const summaryPaths = paths.length > 0 ? paths : (item.file_path ? [item.file_path] : []);
+          if (summaryPaths.length > 0) {
+            const shown = summaryPaths.slice(0, 2).join(" · ");
+            const suffix = summaryPaths.length > 2 ? ` (+${summaryPaths.length - 2})` : "";
+            subParts.push(shown + suffix);
+          }
+        }
         if (item.source_app) {
+          subParts.push(item.source_app);
+        }
+        if (subParts.length > 0) {
           const sub = document.createElement("div");
-          sub.className = "list-item-sub";
-          sub.textContent = item.source_app;
+          sub.className = isFiles ? "list-item-sub clip-files-path" : "list-item-sub";
+          sub.textContent = subParts.join(" · ");
+          sub.title = isFiles && paths.length > 0 ? paths.join("\n") : sub.textContent;
           main.appendChild(sub);
         }
         row.appendChild(main);
@@ -1006,6 +1080,41 @@
     dom.gemmaImagesCount.textContent = String(Number(g.image_vectors) || 0);
     dom.gemmaHomeDir.textContent = g.home_dir || "%LOCALAPPDATA%\\Lumen\\Gemma2";
 
+    const gemmaMirror = String(snapshot.gemma_mirror || "huggingface").toLowerCase() === "hf_mirror"
+      ? "hf_mirror"
+      : "huggingface";
+    if (dom.gemmaMirrorSelect && document.activeElement !== dom.gemmaMirrorSelect) {
+      dom.gemmaMirrorSelect.value = gemmaMirror;
+    }
+
+    const embeddingBackend = String(snapshot.embedding_backend || "gemma").toLowerCase() === "local_openai"
+      ? "local_openai"
+      : "gemma";
+    if (dom.embeddingBackendSelect && document.activeElement !== dom.embeddingBackendSelect) {
+      dom.embeddingBackendSelect.value = embeddingBackend;
+    }
+    if (dom.localOpenAiUrlInput && document.activeElement !== dom.localOpenAiUrlInput) {
+      dom.localOpenAiUrlInput.value = snapshot.local_openai_url || "";
+    }
+    if (dom.localOpenAiModelInput && document.activeElement !== dom.localOpenAiModelInput) {
+      dom.localOpenAiModelInput.value = snapshot.local_openai_model || "";
+    }
+    if (dom.localOpenAiDisclosure && !localOpenAiDisclosureTouched) {
+      dom.localOpenAiDisclosure.open = embeddingBackend === "local_openai";
+    }
+    if (dom.localOpenAiStatus) {
+      const testResult = typeof snapshot.local_openai_test_result === "string"
+        ? snapshot.local_openai_test_result.trim()
+        : "";
+      if (testResult) {
+        dom.localOpenAiStatus.hidden = false;
+        dom.localOpenAiStatus.textContent = testResult;
+      } else {
+        dom.localOpenAiStatus.hidden = true;
+        dom.localOpenAiStatus.textContent = "";
+      }
+    }
+
     const downloading = Boolean(g.downloading);
     const indexing = Boolean(g.indexing);
     const hasPct = typeof g.download_progress_pct === "number" && Number.isFinite(g.download_progress_pct);
@@ -1035,6 +1144,9 @@
 
     dom.gemmaIndexBtn.disabled = downloading || indexing;
     dom.gemmaDownloadBtn.disabled = indexing;
+    if (dom.gemmaImportBtn) {
+      dom.gemmaImportBtn.disabled = downloading || indexing;
+    }
     if (downloading) {
       dom.gemmaDownloadBtn.className = "btn btn-danger";
       dom.gemmaDownloadBtn.textContent = t("取消下载", "Cancel Download");
@@ -1543,6 +1655,13 @@
     renderIndexStatusUI();
     renderUpdatesSection();
     dom.aboutDataDir.textContent = snapshot.data_dir || "";
+    if (dom.aboutPortableBadge) {
+      const isPortable = Boolean(snapshot.is_portable);
+      dom.aboutPortableBadge.className = isPortable ? "badge badge-accent" : "badge";
+      dom.aboutPortableBadge.textContent = isPortable
+        ? t("便携模式", "Portable Mode")
+        : t("标准安装", "Standard");
+    }
 
     const diag = snapshot.file_diagnosis;
     if (!diag) {
@@ -1947,6 +2066,87 @@
     dom.gemmaRefreshBtn.addEventListener("click", () => {
       postToHost({ type: "refresh_gemma_status" });
     });
+
+    if (dom.gemmaImportBtn) {
+      dom.gemmaImportBtn.addEventListener("click", () => {
+        postToHost({ type: "import_offline_gemma_file" });
+      });
+    }
+
+    if (dom.gemmaMirrorSelect) {
+      dom.gemmaMirrorSelect.addEventListener("change", () => {
+        const mirror = dom.gemmaMirrorSelect.value === "hf_mirror" ? "hf_mirror" : "huggingface";
+        const backend = String(snapshot.embedding_backend || "gemma").toLowerCase() === "local_openai"
+          ? "local_openai"
+          : "gemma";
+        postToHost({
+          type: "set_embedding_config",
+          backend,
+          local_openai_url: String(snapshot.local_openai_url || ""),
+          local_openai_model: String(snapshot.local_openai_model || ""),
+          gemma_mirror: mirror,
+        });
+      });
+    }
+
+    if (dom.localOpenAiDisclosure) {
+      const summary = dom.localOpenAiDisclosure.querySelector("summary");
+      if (summary) {
+        summary.addEventListener("click", () => {
+          localOpenAiDisclosureTouched = true;
+        });
+      }
+    }
+
+    if (dom.localOpenAiSaveBtn) {
+      dom.localOpenAiSaveBtn.addEventListener("click", () => {
+        const backend = dom.embeddingBackendSelect && dom.embeddingBackendSelect.value === "local_openai"
+          ? "local_openai"
+          : "gemma";
+        const url = dom.localOpenAiUrlInput ? dom.localOpenAiUrlInput.value.trim() : "";
+        const model = dom.localOpenAiModelInput ? dom.localOpenAiModelInput.value.trim() : "";
+        const mirror = dom.gemmaMirrorSelect && dom.gemmaMirrorSelect.value === "hf_mirror"
+          ? "hf_mirror"
+          : "huggingface";
+        if (backend === "local_openai" && (!url || !model)) {
+          showToast(
+            t("请填写本地服务基址和向量模型名称。", "Enter both Local Base URL and Embedding Model."),
+            true
+          );
+          return;
+        }
+        postToHost({
+          type: "set_embedding_config",
+          backend,
+          local_openai_url: url,
+          local_openai_model: model,
+          gemma_mirror: mirror,
+        });
+      });
+    }
+
+    if (dom.localOpenAiTestBtn) {
+      dom.localOpenAiTestBtn.addEventListener("click", () => {
+        const url = dom.localOpenAiUrlInput ? dom.localOpenAiUrlInput.value.trim() : "";
+        const model = dom.localOpenAiModelInput ? dom.localOpenAiModelInput.value.trim() : "";
+        if (!url || !model) {
+          showToast(
+            t("请先填写本地服务基址和向量模型名称。", "Enter Local Base URL and Embedding Model first."),
+            true
+          );
+          return;
+        }
+        if (dom.localOpenAiStatus) {
+          dom.localOpenAiStatus.hidden = false;
+          dom.localOpenAiStatus.textContent = t("正在测试本地向量连接…", "Testing local embedding connection…");
+        }
+        postToHost({
+          type: "test_local_openai_embedding",
+          url,
+          model,
+        });
+      });
+    }
 
     dom.aiDefaultTargetLang.addEventListener("change", () => {
       postToHost({ type: "set_translation_target_lang", lang: dom.aiDefaultTargetLang.value });

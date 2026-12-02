@@ -1617,6 +1617,11 @@ struct LumenSessionHandleOpaque {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct LumenSemanticHandleOpaque {
+    _private: [u8; 0],
+}
+
 unsafe extern "C" {
     fn lumen_session_open(
         database_path: *const c_char,
@@ -1644,7 +1649,17 @@ unsafe extern "C" {
         request_json: *const c_char,
     ) -> *mut c_char;
     fn lumen_preview_xlsx_json(bytes: *const u8, len: usize) -> *mut c_char;
+    fn lumen_rpc_json(database_path: *const c_char, request_json: *const c_char) -> *mut c_char;
+    fn lumen_semantic_open_json(
+        database_path: *const c_char,
+        config_json: *const c_char,
+    ) -> *mut LumenSemanticHandleOpaque;
+    fn lumen_semantic_search_json(
+        handle: *mut LumenSemanticHandleOpaque,
+        request_json: *const c_char,
+    ) -> *mut c_char;
     fn lumen_session_close(handle: *mut LumenSessionHandleOpaque);
+    fn lumen_semantic_close(handle: *mut LumenSemanticHandleOpaque);
     fn lumen_string_free(ptr: *mut c_char);
 }
 
@@ -1727,6 +1742,106 @@ fn ffi_boundary_fuzzing_null_invalid_utf8_json_and_xlsx() {
         lumen_session_close(handle);
         lumen_session_close(ptr::null_mut());
         lumen_string_free(ptr::null_mut());
+    }
+}
+
+#[test]
+fn ffi_rpc_and_semantic_handle_boundary_fuzzing() {
+    let guard = TempDirGuard::new("ffi-rpc-semantic");
+    let root = guard.path.join("corpus");
+    fs::create_dir_all(&root).unwrap();
+    let sample = root.join("notes.txt");
+    fs::write(&sample, "lumen phase2 ffi boundary test").unwrap();
+    let db = guard.db();
+    scan(
+        &db,
+        &Scope {
+            roots: vec![root.clone()],
+            documents: true,
+            content_roots: Some(vec![root.clone()]),
+            ..Scope::default()
+        },
+    )
+    .unwrap();
+
+    let c_db = CString::new(db.to_str().unwrap()).unwrap();
+    let invalid = [0xffu8, 0];
+    let invalid_ptr = invalid.as_ptr().cast::<c_char>();
+    let missing_gemma = guard.path.join("missing-gemma");
+
+    unsafe {
+        // Null / empty / invalid UTF-8 / malformed JSON on lumen_rpc_json & lumen_semantic_*
+        for &req_ptr in &[ptr::null(), invalid_ptr, c"{broken".as_ptr()] {
+            let v = take_ffi_json(lumen_rpc_json(c_db.as_ptr(), req_ptr));
+            assert!(v["error"].is_string());
+            let s = take_ffi_json(lumen_semantic_search_json(ptr::null_mut(), req_ptr));
+            assert!(s["error"].is_string());
+        }
+        assert!(lumen_semantic_open_json(ptr::null(), c"{}".as_ptr()).is_null());
+        assert!(lumen_semantic_open_json(c"".as_ptr(), c"{}".as_ptr()).is_null());
+        assert!(lumen_semantic_open_json(c_db.as_ptr(), ptr::null()).is_null());
+        assert!(lumen_semantic_open_json(c_db.as_ptr(), invalid_ptr).is_null());
+        assert!(
+            lumen_semantic_open_json(c_db.as_ptr(), c"{\"gemma_home\":\"\"}".as_ptr()).is_null()
+        );
+
+        let sem_handle = lumen_semantic_open_json(
+            c_db.as_ptr(),
+            CString::new(json!({ "gemma_home": missing_gemma }).to_string())
+                .unwrap()
+                .as_ptr(),
+        );
+        assert!(!sem_handle.is_null());
+
+        let runner = PropRunner::with_cases(200);
+        runner.run("ffi_rpc_semantic_fuzz", |rng, case| {
+            let s = gen_unicode_with_nul(rng, 40).replace('\0', "");
+            let rpc_req = match case % 6 {
+                0 => json!({"id": rng.next_u64(), "op": "content_preview", "roots": [root.to_string_lossy()]}).to_string(),
+                1 => json!({"id": rng.next_u64(), "op": "diagnose", "path": sample.to_string_lossy()}).to_string(),
+                2 => json!({"id": rng.next_u64(), "op": "volumes"}).to_string(),
+                3 => json!({"id": rng.next_u64(), "op": "image_status"}).to_string(),
+                4 => json!({"id": rng.next_u64(), "op": s, "url": format!("http://169.254.169.254/{s}")}).to_string(),
+                _ => s.clone(),
+            };
+            if let Ok(c_req) = CString::new(rpc_req) {
+                let db_ptr = if case % 6 == 4 && rng.gen_bool() {
+                    ptr::null()
+                } else {
+                    c_db.as_ptr()
+                };
+                let resp = take_ffi_json(lumen_rpc_json(db_ptr, c_req.as_ptr()));
+                assert!(resp.is_object());
+            }
+
+            let sem_req = if rng.gen_bool() {
+                json!({
+                    "id": rng.next_u64(),
+                    "query": s,
+                    "mode": if case % 3 == 0 { "image" } else if case % 3 == 1 { "semantic" } else { "bogus" },
+                    "limit": (rng.next_u32() % 200) as usize,
+                    "check_access": rng.gen_bool(),
+                })
+                .to_string()
+            } else {
+                s
+            };
+            if let Ok(c_sem) = CString::new(sem_req) {
+                let resp = take_ffi_json(lumen_semantic_search_json(sem_handle, c_sem.as_ptr()));
+                assert!(resp.is_object());
+                assert!(resp.get("error").is_some() || resp.get("hits").is_some());
+            }
+        });
+
+        let probe_err = take_ffi_json(lumen_semantic_search_json(
+            sem_handle,
+            c"{\"id\":42,\"query\":\"hello\",\"mode\":\"semantic\"}".as_ptr(),
+        ));
+        assert_eq!(probe_err["id"], json!(42));
+        assert!(probe_err["error"].is_string());
+
+        lumen_semantic_close(sem_handle);
+        lumen_semantic_close(ptr::null_mut());
     }
 }
 

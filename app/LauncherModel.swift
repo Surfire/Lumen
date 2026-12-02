@@ -1495,7 +1495,7 @@ final class Launcher: ObservableObject {
         }
         struct ModelsReply: Decodable { let models: [String] }
         return await withCheckedContinuation { continuation in
-            _ = engine.run(["openai-models", "--url", trimmedURL], priority: .userInitiated) { [weak self] response in
+            _ = engine.fetchOpenAIModels(url: trimmedURL) { [weak self] response in
                 if response.succeeded, let decoded = try? JSONDecoder().decode(ModelsReply.self, from: response.output) {
                     continuation.resume(returning: .success(decoded.models))
                 } else {
@@ -1636,7 +1636,7 @@ final class Launcher: ObservableObject {
         let generation = diagnosisGeneration
         let name = file.lastPathComponent
         indexStatus.set(\.fileDiagnosis, to: .checking(name))
-        diagnosisProcess = engine.run(engine.diagnoseArguments(path: file.path)) { [weak self] response in
+        diagnosisProcess = engine.diagnose(path: file.path) { [weak self] response in
             guard let self, !self.closed, !self.scopePending, self.diagnosisGeneration == generation else { return }
             self.diagnosisProcess = nil
             if response.succeeded, let report = try? JSONDecoder().decode(FileDiagnosis.self, from: response.output) {

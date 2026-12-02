@@ -31,7 +31,7 @@
         </button>
         <button class="nav-pill" type="button" role="tab" data-tab="ai" aria-selected="false">
           <span class="nav-pill-title" data-i18n-zh="AI 与模型" data-i18n-en="AI &amp; Models">AI 与模型</span>
-          <span class="nav-pill-sub" data-i18n-zh="翻译与问答服务提供商" data-i18n-en="Translation &amp; Q&amp;A providers">翻译与问答服务提供商</span>
+          <span class="nav-pill-sub" data-i18n-zh="本地语义、翻译与问答服务" data-i18n-en="Local models, translation &amp; Q&amp;A">本地语义、翻译与问答服务</span>
         </button>
         <button class="nav-pill" type="button" role="tab" data-tab="quicklinks" aria-selected="false">
           <span class="nav-pill-title" data-i18n-zh="快捷链接" data-i18n-en="Quicklinks">快捷链接</span>
@@ -53,7 +53,7 @@
 
       <div class="sidebar-footer">
         <span id="sidebar-status-dot" class="status-dot" aria-hidden="true"></span>
-        <span id="sidebar-version" class="sidebar-version">v0.9.0</span>
+        <span id="sidebar-version" class="sidebar-version">v1.0.0</span>
       </div>
     </aside>
 
@@ -261,6 +261,34 @@
                     <span class="switch-slider"></span>
                   </label>
                 </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <div class="row-label" data-i18n-zh="索引图片文件" data-i18n-en="Index Image Files">索引图片文件</div>
+                    <div class="row-sub" data-i18n-zh="在作用域内收录本地图片以支持名称检索与以文搜图。" data-i18n-en="Include local images within scope for filename and semantic image search.">在作用域内收录本地图片以支持名称检索与以文搜图。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="scope-enable-images-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+                <div class="hairline"></div>
+                <div class="ocr-block">
+                  <div class="row-between">
+                    <div>
+                      <div class="row-label" data-i18n-zh="离线图像文字识别 (Windows.Media.Ocr)" data-i18n-en="Offline Image OCR (Windows.Media.Ocr)">离线图像文字识别 (Windows.Media.Ocr)</div>
+                      <div class="row-sub" data-i18n-zh="仅读取本地图片，绝不触发云端占位下载；提取的文字将进入正文全文索引。" data-i18n-en="Local resident images only; never hydrates cloud placeholders. Extracted text enters full-text search.">仅读取本地图片，绝不触发云端占位下载；提取的文字将进入正文全文索引。</div>
+                    </div>
+                    <label class="switch">
+                      <input id="scope-image-ocr-toggle" type="checkbox" />
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+                  <div class="ocr-lang-row">
+                    <span class="ocr-lang-label" data-i18n-zh="OCR 语言：" data-i18n-en="OCR Languages:">OCR 语言：</span>
+                    <div id="ocr-languages-list" class="pill-row"></div>
+                  </div>
+                </div>
               </div>
 
               <div class="folder-group">
@@ -307,6 +335,27 @@
               </div>
               <div id="external-volumes-list" class="well list-stack"></div>
             </article>
+
+            <article class="card">
+              <details id="mft-disclosure" class="disclosure">
+                <summary data-i18n-zh="高级：NTFS MFT 快速索引服务（可选）" data-i18n-en="Advanced: NTFS MFT Acceleration (Opt-in)">高级：NTFS MFT 快速索引服务（可选）</summary>
+                <div class="disclosure-body">
+                  <div class="well">
+                    <div class="row-between">
+                      <div>
+                        <div class="row-label" data-i18n-zh="启用 NTFS MFT 快速枚举" data-i18n-en="Enable NTFS MFT Acceleration">启用 NTFS MFT 快速枚举</div>
+                        <div class="row-sub" data-i18n-zh="完全可选且绝不弹出 UAC 提权提示；若权限不足将自动回退至常规枚举（无需管理员）。" data-i18n-en="Opt-in with zero UAC prompts. Automatically falls back to standard user-mode enumeration if direct MFT access requires elevation.">完全可选且绝不弹出 UAC 提权提示；若权限不足将自动回退至常规枚举（无需管理员）。</div>
+                      </div>
+                      <label class="switch">
+                        <input id="mft-acceleration-toggle" type="checkbox" />
+                        <span class="switch-slider"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div id="mft-volumes-list" class="well list-stack"></div>
+                </div>
+              </details>
+            </article>
           </section>
 
           <!-- 3. AI & Models -->
@@ -314,8 +363,68 @@
             <header class="page-header">
               <div class="page-kicker">AI &amp; MODELS</div>
               <h1 class="page-title" data-i18n-zh="AI 与模型" data-i18n-en="AI &amp; Models">AI 与模型</h1>
-              <p class="page-desc" data-i18n-zh="配置 OpenAI 兼容服务商与默认翻译目标语言；密钥使用 Windows DPAPI 加密存储。" data-i18n-en="Configure OpenAI-compatible providers and default translation language. API keys are encrypted with Windows DPAPI.">配置 OpenAI 兼容服务商与默认翻译目标语言；密钥使用 Windows DPAPI 加密存储。</p>
+              <p class="page-desc" data-i18n-zh="配置本地 EmbeddingGemma 2 多模态引擎、OpenAI 兼容服务商与默认翻译语言；密钥使用 Windows DPAPI 加密存储。" data-i18n-en="Configure the local EmbeddingGemma 2 multimodal engine, OpenAI-compatible providers, and default translation language. API keys are encrypted with Windows DPAPI.">配置本地 EmbeddingGemma 2 多模态引擎、OpenAI 兼容服务商与默认翻译语言；密钥使用 Windows DPAPI 加密存储。</p>
             </header>
+
+            <article id="gemma-card" class="card">
+              <div class="card-header card-header--wrap">
+                <h2 class="card-title" data-i18n-zh="本地多模态引擎 (EmbeddingGemma 2)" data-i18n-en="Local Multimodal Engine (EmbeddingGemma 2)">本地多模态引擎 (EmbeddingGemma 2)</h2>
+                <div class="pill-row">
+                  <span id="gemma-backend-badge" class="badge">CPU AVX2</span>
+                  <span id="gemma-vram-badge" class="badge" hidden></span>
+                </div>
+              </div>
+              <div class="well">
+                <div class="row-between">
+                  <div>
+                    <div class="row-label" data-i18n-zh="启用本地语义搜索与以文搜图" data-i18n-en="Enable Semantic &amp; Image Search">启用本地语义搜索与以文搜图</div>
+                    <div class="row-sub" data-i18n-zh="完全离线运行文本语义检索与 img &lt;关键词&gt; 以文搜图，不上传任何文件内容。" data-i18n-en="Runs offline semantic retrieval and img &lt;keywords&gt; search locally without uploading files.">完全离线运行文本语义检索与 img &lt;关键词&gt; 以文搜图，不上传任何文件内容。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="gemma-semantic-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+                <div class="hairline"></div>
+                <div class="gemma-assets-row">
+                  <span class="well-kicker" data-i18n-zh="模型资产与运行时" data-i18n-en="ASSET STATUS">模型资产与运行时</span>
+                  <div class="pill-row">
+                    <span id="gemma-asset-model" class="badge">Text Model (309 MB)</span>
+                    <span id="gemma-asset-projector" class="badge">Image Projector (555 MB)</span>
+                    <span id="gemma-asset-runtime" class="badge">llama-server.exe</span>
+                  </div>
+                </div>
+                <div class="hairline"></div>
+                <div class="split-grid">
+                  <div class="metric-box">
+                    <span class="metric-label" data-i18n-zh="语义向量分片" data-i18n-en="Semantic Chunks">语义向量分片</span>
+                    <span id="gemma-chunks-count" class="metric-value">0</span>
+                  </div>
+                  <div class="metric-box">
+                    <span class="metric-label" data-i18n-zh="图像向量" data-i18n-en="Image Vectors">图像向量</span>
+                    <span id="gemma-images-count" class="metric-value">0</span>
+                  </div>
+                </div>
+                <div class="hairline"></div>
+                <div class="path-col">
+                  <div class="well-kicker" data-i18n-zh="本地模型目录" data-i18n-en="LOCAL MODEL DIRECTORY">本地模型目录</div>
+                  <div id="gemma-home-dir" class="mono-path">%LOCALAPPDATA%\Lumen\Gemma2</div>
+                </div>
+              </div>
+              <div id="gemma-progress-wrap" class="well" hidden>
+                <div class="row-between">
+                  <span id="gemma-status-msg" class="note"></span>
+                  <span id="gemma-progress-pct" class="badge" hidden></span>
+                </div>
+                <progress id="gemma-progress-bar" class="progress-bar" max="100" hidden></progress>
+              </div>
+              <div class="btn-row">
+                <button id="gemma-index-btn" class="btn btn-primary" type="button" data-i18n-zh="验证并建立索引" data-i18n-en="Verify &amp; Index">验证并建立索引</button>
+                <button id="gemma-download-btn" class="btn btn-secondary" type="button" data-i18n-zh="下载模型" data-i18n-en="Download Models">下载模型</button>
+                <button id="gemma-open-dir-btn" class="btn btn-secondary" type="button" data-i18n-zh="打开目录" data-i18n-en="Open Folder">打开目录</button>
+                <button id="gemma-refresh-btn" class="btn btn-secondary" type="button" data-i18n-zh="刷新" data-i18n-en="Refresh">刷新</button>
+              </div>
+            </article>
 
             <article class="card">
               <div class="card-header">
@@ -621,6 +730,35 @@
               </div>
             </article>
 
+            <article id="updates-card" class="card">
+              <div class="card-header card-header--wrap">
+                <h2 class="card-title" data-i18n-zh="软件更新" data-i18n-en="Software Updates">软件更新</h2>
+                <span id="update-status-badge" class="badge"></span>
+              </div>
+              <div class="well">
+                <div class="row-between">
+                  <span class="row-label" data-i18n-zh="当前版本" data-i18n-en="Current Version">当前版本</span>
+                  <span id="update-current-version" class="mono-value">v1.0.0</span>
+                </div>
+                <div id="update-notes-wrap" hidden>
+                  <div class="hairline"></div>
+                  <div class="well-kicker" data-i18n-zh="更新说明" data-i18n-en="RELEASE NOTES">更新说明</div>
+                  <div id="update-notes-body" class="update-notes"></div>
+                </div>
+                <div id="update-sha-wrap" hidden>
+                  <div class="hairline"></div>
+                  <div id="update-sha-text" class="mono-path"></div>
+                </div>
+                <div id="update-error-banner" class="alert-banner alert-err" hidden></div>
+              </div>
+              <div class="btn-row">
+                <button id="update-check-btn" class="btn btn-secondary" type="button" data-i18n-zh="检查更新" data-i18n-en="Check for Updates">检查更新</button>
+                <button id="update-download-btn" class="btn btn-primary" type="button" hidden data-i18n-zh="下载并校验" data-i18n-en="Download &amp; Verify">下载并校验</button>
+                <button id="update-install-btn" class="btn btn-primary" type="button" hidden data-i18n-zh="安装更新" data-i18n-en="Install Update">安装更新</button>
+                <button id="update-releases-btn" class="btn btn-secondary" type="button" data-i18n-zh="打开发布页" data-i18n-en="Open Releases">打开发布页</button>
+              </div>
+            </article>
+
             <article class="card">
               <div class="card-header">
                 <h2 class="card-title" data-i18n-zh="本地数据与关于" data-i18n-en="Data &amp; About">本地数据与关于</h2>
@@ -630,7 +768,7 @@
                 <img class="about-logo" src="/lumen-icon.png" alt="Lumen" width="52" height="52" />
                 <div>
                   <div class="about-name">Lumen</div>
-                  <div class="about-meta" data-i18n-zh="版本 0.9.0 · Windows 原生搜索启动器 · MIT 许可证" data-i18n-en="Version 0.9.0 · Native Windows Launcher · MIT License">版本 0.9.0 · Windows 原生搜索启动器 · MIT 许可证</div>
+                  <div id="about-meta" class="about-meta">版本 1.0.0 · Windows 原生搜索启动器 · MIT 许可证</div>
                   <div id="about-data-dir" class="mono-path"></div>
                 </div>
               </div>

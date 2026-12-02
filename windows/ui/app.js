@@ -586,7 +586,7 @@
       ]);
     }
 
-    if (kind === "quick_answer") {
+    if (kind === "quick_answer" || sym.includes("sparkle")) {
       return createSvgElement("0 0 16 16", [
         {
           attrs: {
@@ -602,31 +602,6 @@
             stroke: "currentColor",
             "stroke-width": "1.15",
             "stroke-linejoin": "round",
-          },
-        },
-      ]);
-    }
-
-    if (kind === "system_action" || kind === "settings" || sym.includes("gear") || sym.includes("lock")) {
-      return createSvgElement("0 0 16 16", [
-        {
-          attrs: {
-            d: "M8 2.5l1.2 1.8 2.1-.3.6 2 1.9 1-.8 2 .8 2-1.9 1-.6 2-2.1-.3L8 13.5l-1.2-1.8-2.1.3-.6-2-1.9-1 .8-2-.8-2 1.9-1 .6-2 2.1.3L8 2.5Z",
-            fill: "none",
-            stroke: "currentColor",
-            "stroke-width": "1.15",
-            "stroke-linejoin": "round",
-          },
-        },
-        {
-          tag: "circle",
-          attrs: {
-            cx: "8",
-            cy: "8",
-            r: "1.9",
-            fill: "none",
-            stroke: "currentColor",
-            "stroke-width": "1.15",
           },
         },
       ]);
@@ -658,6 +633,31 @@
             stroke: "currentColor",
             "stroke-width": "1.2",
             "stroke-linejoin": "round",
+          },
+        },
+      ]);
+    }
+
+    if (kind === "system_action" || kind === "settings" || sym.includes("gear") || sym.includes("lock")) {
+      return createSvgElement("0 0 16 16", [
+        {
+          attrs: {
+            d: "M8 2.5l1.2 1.8 2.1-.3.6 2 1.9 1-.8 2 .8 2-1.9 1-.6 2-2.1-.3L8 13.5l-1.2-1.8-2.1.3-.6-2-1.9-1 .8-2-.8-2 1.9-1 .6-2 2.1.3L8 2.5Z",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.15",
+            "stroke-linejoin": "round",
+          },
+        },
+        {
+          tag: "circle",
+          attrs: {
+            cx: "8",
+            cy: "8",
+            r: "1.9",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.15",
           },
         },
       ]);
@@ -890,7 +890,7 @@
 
     dom.searchInput.placeholder = state.scopeStack.length > 0
       ? t("在当前目录内搜索…", "Search inside folder…")
-      : t("搜索文件、应用、命令或计算式…", "Search files, apps, commands, or math…");
+      : t("搜索文件、应用、命令、img 搜图或计算式…", "Search files, apps, img <keywords>, or math…");
 
     const hasInput = dom.searchInput.value.length > 0;
     dom.clearQueryBtn.hidden = !hasInput;
@@ -1015,7 +1015,7 @@
     el.dataset.index = String(index);
 
     const iconWrap = document.createElement("div");
-    iconWrap.className = "row-icon";
+    iconWrap.className = "row-icon" + (row.kind === "settings" ? " row-icon--settings" : "");
     const iconUri = sanitizeIconUri(row.icon_data_uri);
     if (iconUri) {
       iconWrap.classList.add("has-img");
@@ -1070,7 +1070,10 @@
       badges.appendChild(cloudBadge);
     } else if (row.category_badge) {
       const catBadge = document.createElement("span");
-      catBadge.className = "row-badge";
+      const badgeNorm = String(row.category_badge).trim().toLowerCase();
+      catBadge.className = "row-badge" +
+        (row.kind === "settings" ? " row-badge--settings" : "") +
+        (badgeNorm === "img" || badgeNorm === "image" ? " row-badge--img" : "");
       catBadge.textContent = row.category_badge;
       badges.appendChild(catBadge);
     }
@@ -1176,8 +1179,8 @@
         dom.emptyState.hidden = false;
         dom.emptyStateTitle.textContent = t("未找到匹配结果", "No matching results");
         dom.emptyStateHint.textContent = t(
-          "可尝试 ext:pdf、kind:folder、@别名，或缩短关键词。",
-          "Try ext:pdf, kind:folder, @alias, or a shorter query."
+          "可尝试 ext:pdf、kind:folder、img <关键词>、@别名，或缩短关键词。",
+          "Try ext:pdf, kind:folder, img <keywords>, @alias, or a shorter query."
         );
       } else {
         dom.emptyState.hidden = true;

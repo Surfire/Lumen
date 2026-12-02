@@ -1310,13 +1310,16 @@ pub fn pinyin_batch(names: &[&str]) -> Vec<(String, String)> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn pinyin(_: &str) -> (String, String) {
-    Default::default()
+pub fn pinyin(name: &str) -> (String, String) {
+    crate::pinyin::offline_pinyin(name)
 }
 
 #[cfg(not(target_os = "macos"))]
 pub fn pinyin_batch(names: &[&str]) -> Vec<(String, String)> {
-    vec![Default::default(); names.len()]
+    names
+        .iter()
+        .map(|name| crate::pinyin::offline_pinyin(name))
+        .collect()
 }
 
 #[derive(Debug)]

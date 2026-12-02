@@ -11,6 +11,7 @@ crate-type = ["rlib", "staticlib"]
 [dependencies]
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 quick-xml = "0.42"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

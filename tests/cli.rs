@@ -4964,6 +4964,94 @@ static const struct { const void *replacement; const void *original; } interpose
     }
 
     #[test]
+    fn content_stream_flag_emits_valid_json_lines() {
+        let f = Fixture::new();
+        let docs = f.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        f.run(&[
+            "index",
+            "--root",
+            docs.to_str().unwrap(),
+            "--content-root",
+            docs.to_str().unwrap(),
+        ]);
+
+        let empty = f
+            .cli()
+            .args(["content", "--stream", "--max", "2"])
+            .output()
+            .unwrap();
+        assert!(
+            empty.status.success(),
+            "{}",
+            String::from_utf8_lossy(&empty.stderr)
+        );
+        let empty_lines: Vec<Value> = String::from_utf8_lossy(&empty.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            empty_lines,
+            [serde_json::json!({"processed": 0, "indexed": 0, "pending": 0, "skipped": 0})]
+        );
+
+        for i in 0..5 {
+            fs::write(
+                docs.join(format!("note-{i}.md")),
+                format!("Stream extraction payload token-{i}"),
+            )
+            .unwrap();
+        }
+        f.run(&[
+            "index",
+            "--root",
+            docs.to_str().unwrap(),
+            "--content-root",
+            docs.to_str().unwrap(),
+        ]);
+
+        let streamed = f
+            .cli()
+            .args(["content", "--stream", "--max", "2"])
+            .output()
+            .unwrap();
+        assert!(
+            streamed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&streamed.stderr)
+        );
+        let lines: Vec<Value> = String::from_utf8_lossy(&streamed.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "expected 3 batches for 5 docs at --max 2: {lines:?}"
+        );
+        assert_eq!(
+            lines[0],
+            serde_json::json!({"processed": 2, "indexed": 2, "pending": 3, "skipped": 0})
+        );
+        assert_eq!(
+            lines[1],
+            serde_json::json!({"processed": 2, "indexed": 2, "pending": 1, "skipped": 0})
+        );
+        assert_eq!(
+            lines[2],
+            serde_json::json!({"processed": 1, "indexed": 1, "pending": 0, "skipped": 0})
+        );
+        assert_eq!(
+            f.run(&["query", "token-4", "--mode", "text"])[0]["name"],
+            "note-4.md"
+        );
+        assert_eq!(
+            f.run(&["query", "token-0", "--mode", "text"])[0]["name"],
+            "note-0.md"
+        );
+    }
+
+    #[test]
     fn explicit_hidden_content_root_indexes_deliverables_and_blocks_sensitive_siblings() {
         use std::os::unix::fs::symlink;
 

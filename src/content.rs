@@ -1,7 +1,7 @@
 use crate::index::{
     Coverage, DocumentKind, ImageOcrExtractor, can_open_document, check_document_access,
     document_version, document_version_matches, extract_document, remove_document,
-    resident_content_availability, restrict_scope, save_document,
+    resident_content_availability, restrict_scope, save_document_with_normalized,
 };
 use crate::{
     ContentCategory, ContentFilter, MAX_DOCUMENT, PdfHelperPolicy, Scope, absolute, open_read,
@@ -844,8 +844,8 @@ fn apply_update(
             unchanged,
             extracted,
         } => {
-            if let (Some(version), Some(extracted)) = (&version, extracted) {
-                save_document(tx, id, version, &extracted)?;
+            if let (Some(version), Some((extracted, normalized))) = (&version, extracted) {
+                save_document_with_normalized(tx, id, version, &extracted, &normalized)?;
                 batch.indexed += 1;
             } else if !unchanged {
                 remove_document(tx, id)?;
@@ -864,7 +864,7 @@ enum Update {
     Complete {
         version: Option<String>,
         unchanged: bool,
-        extracted: Option<Extracted>,
+        extracted: Option<(Extracted, String)>,
     },
 }
 
@@ -904,7 +904,12 @@ fn prepare_update(
             _ => extract_document(coverage, path, kind, meta),
         };
         match extracted {
-            Ok(extracted) => Some(extracted).filter(|item| !item.body.trim().is_empty()),
+            Ok(extracted) => Some(extracted)
+                .filter(|item| !item.body.trim().is_empty())
+                .map(|item| {
+                    let normalized = crate::norm(&item.body);
+                    (item, normalized)
+                }),
             Err(error) if has_io_error(&error, ErrorKind::PermissionDenied) => return Err(error),
             Err(error) if has_io_error(&error, ErrorKind::TimedOut) => return Ok(None),
             Err(_) => None,
@@ -1464,7 +1469,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pdf_timeout_extraction_remains_pending() {
-        retry_extractor(true);
+        crate::index::with_test_pdf_timeout(std::time::Duration::from_millis(200), || {
+            retry_extractor(true);
+        });
     }
 
     fn job_paths(database: &Path) -> Vec<String> {

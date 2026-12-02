@@ -54,3 +54,34 @@ jobs:
           printf 'CI packaging dry-run\n' > /tmp/lumen-ci-notes.txt
           LUMEN_ALLOW_UNSIGNED=1 scripts/package-release.sh /tmp/lumen-ci-dist /tmp/lumen-ci-notes.txt
           (cd /tmp/lumen-ci-dist && shasum -a 256 -c SHA256SUMS.txt)
+
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Check Rust formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run Rust tests
+        run: cargo test --locked

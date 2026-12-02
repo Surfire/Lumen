@@ -55,7 +55,9 @@ pub use semantic::{
     embed_local_openai, embed_local_openai_batch, embed_with_backend, gemma_coverage,
     local_openai_coverage, stream_local_openai,
 };
-pub use watch::{WatchEvent, watch, watch_with_launch_progress, watch_with_progress};
+pub use watch::{
+    WatchEvent, watch, watch_with_launch_progress, watch_with_progress, watch_with_stop,
+};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};

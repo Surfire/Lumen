@@ -39,6 +39,25 @@ pub const GEMMA_HF_MIRROR_MODEL_URL: &str = "https://hf-mirror.com/ggml-org/embe
 /// Official HF-Mirror direct download URL for `mmproj-embeddinggemma-2-Q8_0.gguf`.
 pub const GEMMA_HF_MIRROR_PROJECTOR_URL: &str = "https://hf-mirror.com/ggml-org/embeddinggemma-2-GGUF/resolve/6ea3e3a309d12a4779cfda98b8c19800d2d5da71/mmproj-embeddinggemma-2-Q8_0.gguf";
 
+/// Pinned `llama.cpp` Windows Vulkan runtime archive URL (`b11457`).
+pub const LLAMA_VULKAN_RUNTIME_URL: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b11457/llama-b11457-bin-win-vulkan-x64.zip";
+/// Pinned byte size of `llama-b11457-bin-win-vulkan-x64.zip`.
+pub const LLAMA_VULKAN_RUNTIME_SIZE: u64 = 33_377_746;
+/// Pinned SHA-256 hex digest of `llama-b11457-bin-win-vulkan-x64.zip`.
+pub const LLAMA_VULKAN_RUNTIME_SHA256: &str =
+    "d01301582c711a69b9747b5984710d6ca99e57d95f680d3d33753cec570b4cb6";
+
+/// Pinned `llama.cpp` Windows CPU AVX2 runtime archive URL (`b11457`).
+pub const LLAMA_CPU_RUNTIME_URL: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b11457/llama-b11457-bin-win-cpu-x64.zip";
+/// Pinned byte size of `llama-b11457-bin-win-cpu-x64.zip`.
+pub const LLAMA_CPU_RUNTIME_SIZE: u64 = 19_436_652;
+/// Pinned SHA-256 hex digest of `llama-b11457-bin-win-cpu-x64.zip`.
+pub const LLAMA_CPU_RUNTIME_SHA256: &str =
+    "ed20ed40e10c04d0853d8acf8700f0e6c1bb8212f0cc70c3a0da13dcbbc1b802";
+
+const MAX_RUNTIME_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_RUNTIME_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Maximum override manifest JSON payload size (`256 KiB`).
 pub const MAX_OVERRIDE_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_URL_BYTES: usize = 2048;
@@ -97,6 +116,23 @@ pub fn detect_hardware_capability() -> HardwareCapability {
             avx2_available: false,
             recommended_backend: compute_recommended_backend(false, false),
         }
+    }
+}
+
+/// Returns the pinned `(url, byte_size, sha256_hex)` for the Windows `llama.cpp` b11457 runtime archive.
+pub fn runtime_archive_spec(cap: &HardwareCapability) -> (&'static str, u64, &'static str) {
+    if cap.recommended_backend == "vulkan" {
+        (
+            LLAMA_VULKAN_RUNTIME_URL,
+            LLAMA_VULKAN_RUNTIME_SIZE,
+            LLAMA_VULKAN_RUNTIME_SHA256,
+        )
+    } else {
+        (
+            LLAMA_CPU_RUNTIME_URL,
+            LLAMA_CPU_RUNTIME_SIZE,
+            LLAMA_CPU_RUNTIME_SHA256,
+        )
     }
 }
 
@@ -1473,6 +1509,268 @@ pub(crate) fn winhttp_stream_download(
     bail!("WinHTTP downloads are only supported on Windows")
 }
 
+#[derive(Serialize)]
+struct RuntimeManifestFile {
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Serialize)]
+struct RuntimeManifest {
+    files: std::collections::BTreeMap<String, RuntimeManifestFile>,
+}
+
+struct StageDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl StageDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn is_allowed_runtime_payload(name: &str) -> bool {
+    name.eq_ignore_ascii_case("llama-server.exe")
+        || Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        || name == "LICENSE"
+        || name.starts_with("LICENSE-")
+}
+
+fn set_private_runtime_file_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed setting private permissions on {}", path.display()))?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        apply_current_user_only_file_dacl(path)
+    }
+}
+
+/// Verifies and extracts a downloaded `llama.cpp` Windows runtime ZIP into `runtime_dir`,
+/// writing `runtime-manifest.json` (`{"files": {...}}`) and atomically swapping the directory.
+pub fn install_verified_runtime_archive(archive_path: &Path, runtime_dir: &Path) -> Result<()> {
+    use crate::security::ensure_private_dir;
+    use std::collections::{BTreeMap, HashSet};
+    use std::io::{BufReader, BufWriter, Write};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    ensure!(
+        !runtime_dir.as_os_str().is_empty(),
+        "runtime directory path is empty"
+    );
+    ensure!(
+        !runtime_dir.components().any(|c| c == Component::ParentDir),
+        "runtime directory path must not contain '..'"
+    );
+    let dir_name = runtime_dir
+        .file_name()
+        .filter(|n| !n.is_empty())
+        .context("runtime directory must have a directory name")?;
+    let parent = runtime_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(parent)?;
+
+    if let Ok(meta) = fs::symlink_metadata(runtime_dir) {
+        ensure!(
+            meta.is_dir() && !meta.file_type().is_symlink() && !is_non_resident_or_reparse(&meta),
+            "existing runtime target {} is not a local directory",
+            runtime_dir.display()
+        );
+    }
+
+    let archive_meta = fs::symlink_metadata(archive_path)
+        .with_context(|| format!("missing runtime archive {}", archive_path.display()))?;
+    ensure!(
+        archive_meta.is_file()
+            && !archive_meta.file_type().is_symlink()
+            && !is_non_resident_or_reparse(&archive_meta),
+        "runtime archive {} must be a local regular file",
+        archive_path.display()
+    );
+    let archive_file = open_regular_no_follow(archive_path)?;
+    let mut archive = zip::ZipArchive::new(BufReader::new(archive_file))
+        .with_context(|| format!("open runtime archive {}", archive_path.display()))?;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let stage_dir = parent.join(format!(
+        ".{}.staging-{}-{nonce}",
+        dir_name.to_string_lossy(),
+        std::process::id()
+    ));
+    ensure_private_dir(&stage_dir)?;
+    let mut stage_guard = StageDirGuard::new(stage_dir.clone());
+
+    let mut manifest_files: BTreeMap<String, RuntimeManifestFile> = BTreeMap::new();
+    let mut seen_lower: HashSet<String> = HashSet::new();
+    let mut total_written: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx)?;
+        let raw_name = entry
+            .name()
+            .context("invalid UTF-8 filename in runtime archive")?
+            .into_owned();
+        ensure!(
+            !entry.is_symlink() && entry.unix_mode().is_none_or(|m| (m & 0o170000) != 0o120000),
+            "symlink entry is not allowed in runtime archive: {raw_name}"
+        );
+        ensure!(
+            !entry.is_dir() && !raw_name.ends_with('/') && !raw_name.ends_with('\\'),
+            "unexpected directory entry in runtime archive: {raw_name}"
+        );
+        ensure!(
+            !raw_name.is_empty()
+                && !raw_name.contains('\0')
+                && !raw_name.contains('/')
+                && !raw_name.contains('\\')
+                && !raw_name.contains(':'),
+            "unsafe or nested entry in runtime archive: {raw_name}"
+        );
+        let enclosed = entry
+            .enclosed_name()
+            .with_context(|| format!("unsafe runtime archive entry path: {raw_name}"))?;
+        ensure!(
+            matches!(
+                enclosed.components().collect::<Vec<_>>().as_slice(),
+                [Component::Normal(_)]
+            ) && raw_name != "."
+                && raw_name != "..",
+            "runtime archive entry must be a flat filename: {raw_name}"
+        );
+
+        if !is_allowed_runtime_payload(&raw_name) {
+            continue;
+        }
+        ensure!(
+            seen_lower.insert(raw_name.to_ascii_lowercase()),
+            "duplicate runtime archive entry: {raw_name}"
+        );
+
+        let dest_path = stage_dir.join(&raw_name);
+        let out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest_path)
+            .with_context(|| format!("create staged runtime file {}", dest_path.display()))?;
+        let mut writer = BufWriter::new(out);
+        let mut hasher = Sha256::new();
+        let mut file_size: u64 = 0;
+
+        loop {
+            let n = entry
+                .read(&mut buf)
+                .with_context(|| format!("read runtime archive entry {raw_name}"))?;
+            if n == 0 {
+                break;
+            }
+            file_size = file_size
+                .checked_add(n as u64)
+                .context("runtime file size overflow")?;
+            ensure!(
+                file_size <= MAX_RUNTIME_FILE_BYTES,
+                "runtime archive entry {raw_name} exceeds maximum file size"
+            );
+            total_written = total_written
+                .checked_add(n as u64)
+                .context("runtime archive total size overflow")?;
+            ensure!(
+                total_written <= MAX_RUNTIME_TOTAL_BYTES,
+                "runtime archive extracted size exceeds limit"
+            );
+            hasher.update(&buf[..n]);
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        set_private_runtime_file_permissions(&dest_path)?;
+
+        manifest_files.insert(
+            raw_name,
+            RuntimeManifestFile {
+                size: file_size,
+                sha256: hasher.finalize_hex(),
+            },
+        );
+    }
+
+    let has_server = manifest_files
+        .iter()
+        .any(|(name, entry)| name.eq_ignore_ascii_case("llama-server.exe") && entry.size > 0);
+    ensure!(
+        has_server,
+        "runtime archive does not contain a non-empty llama-server.exe"
+    );
+
+    let manifest_path = stage_dir.join("runtime-manifest.json");
+    let manifest_bytes = serde_json::to_vec_pretty(&RuntimeManifest {
+        files: manifest_files,
+    })?;
+    let mut manifest_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&manifest_path)?;
+    manifest_file.write_all(&manifest_bytes)?;
+    manifest_file.sync_all()?;
+    drop(manifest_file);
+    set_private_runtime_file_permissions(&manifest_path)?;
+
+    if fs::symlink_metadata(runtime_dir).is_ok() {
+        let backup_dir = parent.join(format!(
+            ".{}.old-{}-{nonce}",
+            dir_name.to_string_lossy(),
+            std::process::id()
+        ));
+        fs::rename(runtime_dir, &backup_dir).with_context(|| {
+            format!(
+                "move existing runtime directory {} aside",
+                runtime_dir.display()
+            )
+        })?;
+        if let Err(err) = fs::rename(&stage_dir, runtime_dir) {
+            let _ = fs::rename(&backup_dir, runtime_dir);
+            return Err(err).with_context(|| {
+                format!("install staged runtime directory {}", runtime_dir.display())
+            });
+        }
+        stage_guard.disarm();
+        let _ = fs::remove_dir_all(&backup_dir);
+    } else {
+        fs::rename(&stage_dir, runtime_dir).with_context(|| {
+            format!("install staged runtime directory {}", runtime_dir.display())
+        })?;
+        stage_guard.disarm();
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1805,6 +2103,169 @@ mod tests {
                 verify_file_size_and_sha256(&link, payload.len() as u64, &expected_sha).is_err()
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    enum SyntheticZipEntry<'a> {
+        File(&'a str, &'a [u8]),
+        Dir(&'a str),
+        Symlink(&'a str, &'a str),
+    }
+
+    fn write_synthetic_zip(path: &Path, entries: &[SyntheticZipEntry<'_>]) {
+        use std::io::Write;
+        let file = File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for entry in entries {
+            match entry {
+                SyntheticZipEntry::Dir(name) => {
+                    zip.add_directory(*name, opts).unwrap();
+                }
+                SyntheticZipEntry::File(name, bytes) => {
+                    zip.start_file(*name, opts).unwrap();
+                    zip.write_all(bytes).unwrap();
+                }
+                SyntheticZipEntry::Symlink(name, target) => {
+                    zip.add_symlink(*name, *target, opts).unwrap();
+                }
+            }
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn runtime_archive_spec_selects_pinned_vulkan_and_cpu_archives() {
+        let vulkan = HardwareCapability {
+            vulkan_available: true,
+            gpu_name: Some("Adapter".to_string()),
+            vram_mb: 8192,
+            avx2_available: true,
+            recommended_backend: "vulkan".to_string(),
+        };
+        assert_eq!(
+            runtime_archive_spec(&vulkan),
+            (
+                "https://github.com/ggml-org/llama.cpp/releases/download/b11457/llama-b11457-bin-win-vulkan-x64.zip",
+                33_377_746,
+                "d01301582c711a69b9747b5984710d6ca99e57d95f680d3d33753cec570b4cb6",
+            )
+        );
+
+        let cpu = HardwareCapability {
+            vulkan_available: false,
+            gpu_name: None,
+            vram_mb: 0,
+            avx2_available: true,
+            recommended_backend: "cpu_avx2".to_string(),
+        };
+        assert_eq!(
+            runtime_archive_spec(&cpu),
+            (
+                "https://github.com/ggml-org/llama.cpp/releases/download/b11457/llama-b11457-bin-win-cpu-x64.zip",
+                19_436_652,
+                "ed20ed40e10c04d0853d8acf8700f0e6c1bb8212f0cc70c3a0da13dcbbc1b802",
+            )
+        );
+    }
+
+    #[test]
+    fn install_verified_runtime_archive_extracts_manifest_and_rejects_unsafe_archives() {
+        let dir = unique_temp_dir("runtime-install");
+        fs::create_dir_all(&dir).unwrap();
+        let runtime_dir = dir.join("Gemma2").join("runtime");
+
+        // 1. Valid synthetic zip extracts llama-server.exe, *.dll, and LICENSE; skips unrelated extra binaries;
+        //    writes runtime-manifest.json matching src/gemma.rs::read_win_runtime_manifest.
+        let valid_zip = dir.join("valid-runtime.zip");
+        let exe_bytes = b"MZ-synthetic-llama-server";
+        let dll_bytes = b"MZ-synthetic-ggml-dll";
+        let license_bytes = b"MIT License";
+        write_synthetic_zip(
+            &valid_zip,
+            &[
+                SyntheticZipEntry::File("llama-server.exe", exe_bytes),
+                SyntheticZipEntry::File("ggml.dll", dll_bytes),
+                SyntheticZipEntry::File("LICENSE", license_bytes),
+                SyntheticZipEntry::File("llama-cli.exe", b"ignored-extra-tool"),
+            ],
+        );
+
+        install_verified_runtime_archive(&valid_zip, &runtime_dir)
+            .expect("valid runtime zip installs cleanly");
+
+        assert_eq!(
+            fs::read(runtime_dir.join("llama-server.exe")).unwrap(),
+            exe_bytes
+        );
+        assert_eq!(fs::read(runtime_dir.join("ggml.dll")).unwrap(), dll_bytes);
+        assert_eq!(
+            fs::read(runtime_dir.join("LICENSE")).unwrap(),
+            license_bytes
+        );
+        assert!(!runtime_dir.join("llama-cli.exe").exists());
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(runtime_dir.join("runtime-manifest.json")).unwrap())
+                .unwrap();
+        let files = manifest["files"]
+            .as_object()
+            .expect("manifest.files object");
+        assert_eq!(files.len(), 3);
+        assert_eq!(files["llama-server.exe"]["size"], exe_bytes.len() as u64);
+        assert_eq!(files["llama-server.exe"]["sha256"], sha256_hex(exe_bytes));
+        assert_eq!(files["ggml.dll"]["size"], dll_bytes.len() as u64);
+        assert_eq!(files["ggml.dll"]["sha256"], sha256_hex(dll_bytes));
+        assert_eq!(files["LICENSE"]["size"], license_bytes.len() as u64);
+        assert_eq!(files["LICENSE"]["sha256"], sha256_hex(license_bytes));
+
+        // 2. Reject traversal (`..`), nested dirs, symlinks, and missing llama-server.exe
+        //    without disturbing the previously installed valid runtime directory.
+        let traversal_zip = dir.join("traversal.zip");
+        write_synthetic_zip(
+            &traversal_zip,
+            &[
+                SyntheticZipEntry::File("llama-server.exe", exe_bytes),
+                SyntheticZipEntry::File("../escape.dll", b"bad"),
+            ],
+        );
+        assert!(install_verified_runtime_archive(&traversal_zip, &runtime_dir).is_err());
+
+        let nested_zip = dir.join("nested.zip");
+        write_synthetic_zip(
+            &nested_zip,
+            &[
+                SyntheticZipEntry::Dir("sub/"),
+                SyntheticZipEntry::File("sub/llama-server.exe", exe_bytes),
+            ],
+        );
+        assert!(install_verified_runtime_archive(&nested_zip, &runtime_dir).is_err());
+
+        let symlink_zip = dir.join("symlink.zip");
+        write_synthetic_zip(
+            &symlink_zip,
+            &[
+                SyntheticZipEntry::File("llama-server.exe", exe_bytes),
+                SyntheticZipEntry::Symlink("evil.dll", "/etc/passwd"),
+            ],
+        );
+        assert!(install_verified_runtime_archive(&symlink_zip, &runtime_dir).is_err());
+
+        let missing_exe_zip = dir.join("no-server.zip");
+        write_synthetic_zip(
+            &missing_exe_zip,
+            &[SyntheticZipEntry::File("ggml.dll", dll_bytes)],
+        );
+        assert!(install_verified_runtime_archive(&missing_exe_zip, &runtime_dir).is_err());
+
+        // Existing valid installation must still be intact.
+        assert_eq!(
+            fs::read(runtime_dir.join("llama-server.exe")).unwrap(),
+            exe_bytes
+        );
+        assert!(runtime_dir.join("runtime-manifest.json").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

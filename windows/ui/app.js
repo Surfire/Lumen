@@ -21,11 +21,43 @@
     headerPreviewLabel: document.getElementById("header-preview-label"),
     headerActionsBtn: document.getElementById("header-actions-btn"),
     headerActionsLabel: document.getElementById("header-actions-label"),
+    contextStrip: document.getElementById("context-strip"),
+    contextBadge: document.getElementById("context-badge"),
+    contextApp: document.getElementById("context-app"),
+    contextPreview: document.getElementById("context-preview"),
+    contextTrBtn: document.getElementById("context-tr-btn"),
+    contextQaBtn: document.getElementById("context-qa-btn"),
+    contextClearBtn: document.getElementById("context-clear-btn"),
+    pinnedSnippets: document.getElementById("pinned-snippets"),
+    pinnedSnippetsLabel: document.getElementById("pinned-snippets-label"),
+    pinnedSnippetsList: document.getElementById("pinned-snippets-list"),
     resultsPane: document.getElementById("results-pane"),
     resultsList: document.getElementById("results-list"),
     emptyState: document.getElementById("empty-state"),
     emptyStateTitle: document.getElementById("empty-state-title"),
     emptyStateHint: document.getElementById("empty-state-hint"),
+    aiStreamCard: document.getElementById("ai-stream-card"),
+    aiModeBadge: document.getElementById("ai-mode-badge"),
+    aiProviderBadge: document.getElementById("ai-provider-badge"),
+    aiStatusPill: document.getElementById("ai-status-pill"),
+    aiTargetLang: document.getElementById("ai-target-lang"),
+    aiCancelBtn: document.getElementById("ai-cancel-btn"),
+    aiRetryBtn: document.getElementById("ai-retry-btn"),
+    aiReplaceBtn: document.getElementById("ai-replace-btn"),
+    aiCopyBtn: document.getElementById("ai-copy-btn"),
+    aiCloseBtn: document.getElementById("ai-close-btn"),
+    aiSourceLine: document.getElementById("ai-source-line"),
+    aiErrorBanner: document.getElementById("ai-error-banner"),
+    aiOutputText: document.getElementById("ai-output-text"),
+    scriptOutputCard: document.getElementById("script-output-card"),
+    scriptTitle: document.getElementById("script-title"),
+    scriptExitBadge: document.getElementById("script-exit-badge"),
+    scriptTruncatedBadge: document.getElementById("script-truncated-badge"),
+    scriptCopyBtn: document.getElementById("script-copy-btn"),
+    scriptCloseBtn: document.getElementById("script-close-btn"),
+    scriptStdout: document.getElementById("script-stdout"),
+    scriptStderr: document.getElementById("script-stderr"),
+    scriptEmptyNote: document.getElementById("script-empty-note"),
     previewPane: document.getElementById("preview-pane"),
     previewFormatBadge: document.getElementById("preview-format-badge"),
     previewTitle: document.getElementById("preview-title"),
@@ -44,6 +76,15 @@
     previewPlaceholderProvider: document.getElementById("preview-placeholder-provider"),
     previewPlaceholderPath: document.getElementById("preview-placeholder-path"),
     previewPlaceholderNote: document.getElementById("preview-placeholder-note"),
+    previewHydrateBtn: document.getElementById("preview-hydrate-btn"),
+    previewPlaceholderHint: document.getElementById("preview-placeholder-hint"),
+    previewDownloading: document.getElementById("preview-downloading"),
+    previewDownloadingProvider: document.getElementById("preview-downloading-provider"),
+    previewDownloadingName: document.getElementById("preview-downloading-name"),
+    previewDownloadingProgress: document.getElementById("preview-downloading-progress"),
+    previewDownloadingPct: document.getElementById("preview-downloading-pct"),
+    previewDownloadingPath: document.getElementById("preview-downloading-path"),
+    previewCancelDownloadBtn: document.getElementById("preview-cancel-download-btn"),
     previewUnavailable: document.getElementById("preview-unavailable"),
     previewUnavailableTitle: document.getElementById("preview-unavailable-title"),
     previewUnavailableReason: document.getElementById("preview-unavailable-reason"),
@@ -54,6 +95,7 @@
     statusDot: document.getElementById("status-dot"),
     statusText: document.getElementById("status-text"),
     footerLegend: document.getElementById("footer-legend"),
+    openSettingsBtn: document.getElementById("open-settings-btn"),
   };
 
   const state = {
@@ -68,9 +110,15 @@
     hotkeyStatus: { active: true, shortcut: "Alt+Space", conflict: null },
     defaultFileAction: "open",
     darkMode: null,
+    themeMode: "system",
     locale: navigator.language || "zh-CN",
     indexStatus: { ready: true, indexing: false, total_items: 0, message: null },
+    capturedContext: null,
+    pinnedSnippets: [],
     inlinePreview: { type: "hidden" },
+    currentPlaceholderPath: "",
+    aiStream: null,
+    scriptOutput: null,
     contextMenuOpen: false,
     contextItems: [],
     contextSelectedIndex: 0,
@@ -83,6 +131,47 @@
   let toastTimer = null;
   let currentIframeUrl = "";
   let renderedRowLimit = INITIAL_RENDER_LIMIT;
+
+  const TARGET_LANG_ALIASES = {
+    "zh-cn": "simplified_chinese",
+    "zh-hans": "simplified_chinese",
+    zh: "simplified_chinese",
+    simplifiedchinese: "simplified_chinese",
+    simplified_chinese: "simplified_chinese",
+    "zh-tw": "traditional_chinese",
+    "zh-hant": "traditional_chinese",
+    traditionalchinese: "traditional_chinese",
+    traditional_chinese: "traditional_chinese",
+    en: "english",
+    "en-us": "english",
+    "en-gb": "english",
+    english: "english",
+    ja: "japanese",
+    jp: "japanese",
+    japanese: "japanese",
+    ko: "korean",
+    kr: "korean",
+    korean: "korean",
+    fr: "french",
+    french: "french",
+    de: "german",
+    german: "german",
+    es: "spanish",
+    spanish: "spanish",
+    it: "italian",
+    italian: "italian",
+    pt: "portuguese",
+    portuguese: "portuguese",
+    ru: "russian",
+    russian: "russian",
+    ar: "arabic",
+    arabic: "arabic",
+  };
+
+  function normalizeTargetLang(raw) {
+    const key = String(raw || "").trim().toLowerCase();
+    return TARGET_LANG_ALIASES[key] || "simplified_chinese";
+  }
 
   function hasWebViewBridge() {
     return Boolean(
@@ -118,6 +207,14 @@
     return Boolean(state.overlay && state.overlay.type === "inline_preview");
   }
 
+  function isAiStreamOpen() {
+    return Boolean(state.aiStream);
+  }
+
+  function isScriptOutputOpen() {
+    return Boolean(state.scriptOutput);
+  }
+
   function isLocalQuickSwitchMode() {
     return (
       Boolean(state.fileDialogBanner) &&
@@ -148,10 +245,20 @@
   }
 
   function applyTheme() {
-    if (state.darkMode === true) {
+    const mode = String(state.themeMode || "").toLowerCase();
+    let effectiveDark = null;
+    if (mode === "dark") {
+      effectiveDark = true;
+    } else if (mode === "light") {
+      effectiveDark = false;
+    } else if (typeof state.darkMode === "boolean") {
+      effectiveDark = state.darkMode;
+    }
+
+    if (effectiveDark === true) {
       dom.root.classList.add("dark");
       dom.root.classList.remove("theme-light");
-    } else if (state.darkMode === false) {
+    } else if (effectiveDark === false) {
       dom.root.classList.remove("dark");
       dom.root.classList.add("theme-light");
     } else {
@@ -302,7 +409,205 @@
       ]);
     }
 
-    if (kind === "system_action" || sym.includes("gear") || sym.includes("lock")) {
+    if (kind === "snippet") {
+      return createSvgElement("0 0 16 16", [
+        {
+          tag: "rect",
+          attrs: {
+            x: "2.2",
+            y: "2.5",
+            width: "11.6",
+            height: "11",
+            rx: "2",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.2",
+          },
+        },
+        {
+          attrs: {
+            d: "M4.8 6h6.4M4.8 8.5h4.8M4.8 11h3.2",
+            stroke: "currentColor",
+            "stroke-width": "1.2",
+            "stroke-linecap": "round",
+          },
+        },
+      ]);
+    }
+
+    if (kind === "clipboard_item") {
+      return createSvgElement("0 0 16 16", [
+        {
+          tag: "rect",
+          attrs: {
+            x: "3",
+            y: "3.2",
+            width: "10",
+            height: "11",
+            rx: "1.8",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.2",
+          },
+        },
+        {
+          tag: "rect",
+          attrs: {
+            x: "5.5",
+            y: "1.6",
+            width: "5",
+            height: "2.6",
+            rx: "1",
+            fill: "currentColor",
+            opacity: "0.75",
+          },
+        },
+        {
+          attrs: {
+            d: "M5.3 7.5h5.4M5.3 10.4h3.8",
+            stroke: "currentColor",
+            "stroke-width": "1.15",
+            "stroke-linecap": "round",
+          },
+        },
+      ]);
+    }
+
+    if (kind === "bookmark") {
+      return createSvgElement("0 0 16 16", [
+        {
+          attrs: {
+            d: "M4.2 2.4h7.6a1 1 0 0 1 1 1v10.2L8 10.6l-4.8 3V3.4a1 1 0 0 1 1-1Z",
+            fill: "currentColor",
+            opacity: "0.18",
+          },
+        },
+        {
+          attrs: {
+            d: "M4.2 2.4h7.6a1 1 0 0 1 1 1v10.2L8 10.6l-4.8 3V3.4a1 1 0 0 1 1-1Z",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.2",
+            "stroke-linejoin": "round",
+          },
+        },
+      ]);
+    }
+
+    if (kind === "window_action") {
+      return createSvgElement("0 0 16 16", [
+        {
+          tag: "rect",
+          attrs: {
+            x: "2",
+            y: "2.8",
+            width: "12",
+            height: "10.4",
+            rx: "1.8",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.2",
+          },
+        },
+        {
+          attrs: {
+            d: "M8 2.8v10.4M2 6h12",
+            stroke: "currentColor",
+            "stroke-width": "1.1",
+          },
+        },
+      ]);
+    }
+
+    if (kind === "script") {
+      return createSvgElement("0 0 16 16", [
+        {
+          tag: "rect",
+          attrs: {
+            x: "2",
+            y: "2.5",
+            width: "12",
+            height: "11",
+            rx: "2",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.2",
+          },
+        },
+        {
+          attrs: {
+            d: "M4.8 6l2.4 2-2.4 2M8.4 10h2.8",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.25",
+            "stroke-linecap": "round",
+            "stroke-linejoin": "round",
+          },
+        },
+      ]);
+    }
+
+    if (kind === "dictionary") {
+      return createSvgElement("0 0 16 16", [
+        {
+          attrs: {
+            d: "M2.5 3.2A1.2 1.2 0 0 1 3.7 2H7.5v11.5H3.7a1.2 1.2 0 0 0-1.2 1.2V3.2ZM13.5 3.2A1.2 1.2 0 0 0 12.3 2H8.5v11.5h3.8a1.2 1.2 0 0 1 1.2 1.2V3.2Z",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.15",
+            "stroke-linejoin": "round",
+          },
+        },
+      ]);
+    }
+
+    if (kind === "translation") {
+      return createSvgElement("0 0 16 16", [
+        {
+          attrs: {
+            d: "M2.8 4.5h6M5.8 2.8v1.7M4 4.5c.3 2 1.4 3.8 3 5M7.5 4.5c-.5 2-1.7 3.7-3.6 4.8",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.15",
+            "stroke-linecap": "round",
+            "stroke-linejoin": "round",
+          },
+        },
+        {
+          attrs: {
+            d: "M9.2 13.2l2.1-5.4 2.1 5.4m-3.6-1.6h3",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.15",
+            "stroke-linecap": "round",
+            "stroke-linejoin": "round",
+          },
+        },
+      ]);
+    }
+
+    if (kind === "quick_answer") {
+      return createSvgElement("0 0 16 16", [
+        {
+          attrs: {
+            d: "M8 2l1.2 3.3L12.5 6.5 9.2 7.7 8 11 6.8 7.7 3.5 6.5l3.3-1.2L8 2Z",
+            fill: "currentColor",
+            opacity: "0.22",
+          },
+        },
+        {
+          attrs: {
+            d: "M8 2l1.2 3.3L12.5 6.5 9.2 7.7 8 11 6.8 7.7 3.5 6.5l3.3-1.2L8 2ZM12.5 10.8l.5 1.4 1.4.5-1.4.5-.5 1.4-.5-1.4-1.4-.5 1.4-.5.5-1.4Z",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.15",
+            "stroke-linejoin": "round",
+          },
+        },
+      ]);
+    }
+
+    if (kind === "system_action" || kind === "settings" || sym.includes("gear") || sym.includes("lock")) {
       return createSvgElement("0 0 16 16", [
         {
           attrs: {
@@ -604,6 +909,102 @@
     dom.headerActionsLabel.textContent = t("动作", "Actions");
   }
 
+  function renderContextStrip() {
+    const ctx = state.capturedContext;
+    if (!ctx) {
+      dom.contextStrip.hidden = true;
+      return;
+    }
+    dom.contextStrip.hidden = false;
+
+    const kindLower = String(ctx.kind || "").toLowerCase();
+    const hasFiles = (Array.isArray(ctx.paths) && ctx.paths.length > 0) || kindLower.includes("file");
+    let badgeText = "";
+    if (hasFiles) {
+      const fileCount = (Array.isArray(ctx.paths) && ctx.paths.length) || ctx.char_count || 1;
+      badgeText = t(`已选 ${fileCount} 个文件`, `${fileCount} ${fileCount === 1 ? "file" : "files"}`);
+    } else if (kindLower.includes("clip")) {
+      const chars = ctx.char_count || (ctx.text ? ctx.text.length : String(ctx.preview || "").length);
+      badgeText = t(`剪贴板 ${chars} 字`, `Clipboard · ${chars} chars`);
+    } else {
+      const chars = ctx.char_count || (ctx.text ? ctx.text.length : String(ctx.preview || "").length);
+      badgeText = t(`已选 ${chars} 字`, `Selected · ${chars} chars`);
+    }
+    dom.contextBadge.textContent = badgeText;
+
+    if (ctx.app_name) {
+      dom.contextApp.hidden = false;
+      dom.contextApp.textContent = ctx.app_name;
+    } else {
+      dom.contextApp.hidden = true;
+      dom.contextApp.textContent = "";
+    }
+
+    const previewStr = String(ctx.preview || ctx.text || (Array.isArray(ctx.paths) ? ctx.paths.join(", ") : "") || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    dom.contextPreview.textContent = previewStr;
+    dom.contextPreview.title = previewStr;
+
+    const hasText = Boolean(ctx.text && String(ctx.text).trim().length > 0);
+    dom.contextTrBtn.hidden = !hasText;
+    dom.contextQaBtn.hidden = !hasText;
+    dom.contextTrBtn.textContent = t("翻译 tr", "Translate tr");
+    dom.contextQaBtn.textContent = t("问答 qa", "Ask qa");
+
+    const clearTitle = t("移除上下文 (Ctrl+Shift+Backspace)", "Strip Context (Ctrl+Shift+Backspace)");
+    dom.contextClearBtn.title = clearTitle;
+    dom.contextClearBtn.setAttribute("aria-label", clearTitle);
+  }
+
+  function renderPinnedSnippets() {
+    const emptyQuery = dom.searchInput.value.trim() === "" && state.scopeStack.length === 0;
+    const visible =
+      emptyQuery &&
+      !isLocalQuickSwitchMode() &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      Array.isArray(state.pinnedSnippets) &&
+      state.pinnedSnippets.length > 0;
+
+    dom.pinnedSnippets.hidden = !visible;
+    if (!visible) return;
+
+    dom.pinnedSnippetsLabel.textContent = t("常用短语", "Snippets");
+    dom.pinnedSnippetsList.textContent = "";
+
+    for (const snip of state.pinnedSnippets) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "snippet-chip";
+      btn.setAttribute("role", "listitem");
+      btn.title = snip.content || snip.title || snip.alias || "";
+
+      if (snip.alias) {
+        const aliasEl = document.createElement("span");
+        aliasEl.className = "snippet-chip-alias";
+        aliasEl.textContent = snip.alias;
+        btn.appendChild(aliasEl);
+      }
+
+      const titleEl = document.createElement("span");
+      titleEl.className = "snippet-chip-title";
+      const fallbackTitle = String(snip.content || "").split(/\r?\n/)[0] || snip.alias || "";
+      titleEl.textContent = snip.title || fallbackTitle;
+      btn.appendChild(titleEl);
+
+      btn.addEventListener("click", () => {
+        postToHost({
+          type: "run_context_action",
+          action_id: "activate_snippet",
+          path: snip.id,
+        });
+      });
+
+      dom.pinnedSnippetsList.appendChild(btn);
+    }
+  }
+
   function createResultRowNode(row, index, selected, isQuickSwitchSynth) {
     const el = document.createElement("div");
     el.className = "result-row" +
@@ -617,6 +1018,7 @@
     iconWrap.className = "row-icon";
     const iconUri = sanitizeIconUri(row.icon_data_uri);
     if (iconUri) {
+      iconWrap.classList.add("has-img");
       const img = document.createElement("img");
       img.className = "row-icon-img";
       img.src = iconUri;
@@ -731,6 +1133,11 @@
   }
 
   function renderResults() {
+    const cardActive = isAiStreamOpen() || isScriptOutputOpen();
+    dom.resultsPane.hidden = cardActive;
+    if (cardActive) {
+      return;
+    }
     dom.resultsPane.classList.toggle("is-split", isInlinePreviewOpen());
     dom.resultsList.textContent = "";
 
@@ -797,7 +1204,7 @@
   }
 
   function renderInlinePreview() {
-    const open = isInlinePreviewOpen();
+    const open = isInlinePreviewOpen() && !isAiStreamOpen() && !isScriptOutputOpen();
     dom.previewPane.hidden = !open;
     if (!open) {
       if (currentIframeUrl) {
@@ -815,6 +1222,7 @@
     dom.previewLoading.hidden = true;
     dom.previewFrame.hidden = true;
     dom.previewPlaceholder.hidden = true;
+    dom.previewDownloading.hidden = true;
     dom.previewUnavailable.hidden = true;
     dom.previewSheets.hidden = true;
     dom.previewMatchBadge.hidden = true;
@@ -873,16 +1281,40 @@
     }
 
     if (pState.type === "placeholder") {
+      state.currentPlaceholderPath = pState.path || "";
       dom.previewTitle.textContent = pState.name || t("云端占位文件", "Cloud Placeholder");
       dom.previewPlaceholder.hidden = false;
       dom.previewPlaceholderBadge.textContent = t("仅云端占位 · 零下载", "Cloud Only · Zero Download");
       dom.previewPlaceholderName.textContent = pState.name || "";
-      dom.previewPlaceholderProvider.textContent = pState.provider || "Cloud Drive";
+      dom.previewPlaceholderProvider.textContent = pState.provider || "OneDrive";
       dom.previewPlaceholderPath.textContent = pState.path || "";
       dom.previewPlaceholderNote.textContent = t(
         "该文件当前仅保存在云端。Lumen 不会自动触发下载，避免占用本地空间或流量。",
         "This file is stored online-only. Lumen will not hydrate or download it automatically."
       );
+      dom.previewHydrateBtn.textContent = t("同步并预览", "Download & Preview");
+      dom.previewPlaceholderHint.textContent = t(
+        "Ctrl+Y / 空格 将同步云端副本",
+        "Ctrl+Y / Space will sync a cloud copy"
+      );
+      return;
+    }
+
+    if (pState.type === "downloading") {
+      dom.previewTitle.textContent = pState.name || t("正在下载云端副本", "Downloading Cloud Copy");
+      dom.previewDownloading.hidden = false;
+      dom.previewDownloadingProvider.textContent = pState.provider || "OneDrive";
+      dom.previewDownloadingName.textContent = pState.name || "";
+      dom.previewDownloadingPath.textContent = pState.path || "";
+      if (typeof pState.progress === "number" && Number.isFinite(pState.progress)) {
+        const clamped = Math.max(0, Math.min(100, Math.round(pState.progress)));
+        dom.previewDownloadingProgress.value = clamped;
+        dom.previewDownloadingPct.textContent = `${clamped}%`;
+      } else {
+        dom.previewDownloadingProgress.removeAttribute("value");
+        dom.previewDownloadingPct.textContent = t("同步中…", "Syncing…");
+      }
+      dom.previewCancelDownloadBtn.textContent = t("取消", "Cancel");
       return;
     }
 
@@ -901,6 +1333,116 @@
     dom.previewLoading.hidden = false;
     dom.previewLoadingText.textContent = t("正在准备本地预览…", "Preparing local preview…");
     dom.previewLoadingPath.textContent = loadingPath;
+  }
+
+  function renderAiStreamCard() {
+    const ai = state.aiStream;
+    dom.aiStreamCard.hidden = !ai;
+    if (!ai) return;
+
+    const modeLower = String(ai.mode || "translate").toLowerCase();
+    const isTranslate = modeLower.startsWith("tr");
+    dom.aiModeBadge.textContent = isTranslate ? t("AI 翻译", "AI Translate") : t("AI 问答", "AI Q&A");
+
+    if (ai.provider_name || ai.model) {
+      dom.aiProviderBadge.hidden = false;
+      dom.aiProviderBadge.textContent = [ai.provider_name, ai.model].filter(Boolean).join(" · ");
+    } else {
+      dom.aiProviderBadge.hidden = true;
+      dom.aiProviderBadge.textContent = "";
+    }
+
+    const statusLower = String(ai.status || "").toLowerCase();
+    const isBusy = statusLower === "streaming" || statusLower === "loading";
+    const isCanceled = statusLower === "canceled" || statusLower === "cancelled";
+    const isErr = statusLower === "error" || Boolean(ai.error);
+    const isDone = statusLower === "done" || statusLower === "completed";
+
+    dom.aiStatusPill.className = "panel-status-pill";
+    if (isBusy) {
+      dom.aiStatusPill.classList.add("is-busy");
+      dom.aiStatusPill.textContent = t("生成中…", "Streaming…");
+    } else if (isErr) {
+      dom.aiStatusPill.classList.add("is-err");
+      dom.aiStatusPill.textContent = t("失败", "Error");
+    } else if (isCanceled) {
+      dom.aiStatusPill.textContent = t("已取消", "Canceled");
+    } else if (isDone || ai.output) {
+      dom.aiStatusPill.classList.add("is-ok");
+      dom.aiStatusPill.textContent = t("已完成", "Done");
+    } else {
+      dom.aiStatusPill.textContent = t("就绪", "Ready");
+    }
+
+    dom.aiTargetLang.hidden = !isTranslate;
+    if (isTranslate && ai.target_lang) {
+      dom.aiTargetLang.value = normalizeTargetLang(ai.target_lang);
+    }
+
+    const hasOutput = Boolean(ai.output && ai.output.length > 0);
+    const hasSource = Boolean(ai.source_text && ai.source_text.trim().length > 0);
+    dom.aiCancelBtn.hidden = !isBusy;
+    dom.aiCancelBtn.textContent = t("取消", "Cancel");
+
+    dom.aiRetryBtn.hidden = isBusy || !hasSource || (!isErr && !isCanceled);
+    dom.aiRetryBtn.textContent = t("重试", "Retry");
+
+    dom.aiReplaceBtn.hidden = isBusy || !hasOutput || !ai.can_replace;
+    dom.aiReplaceBtn.textContent = t("替换原文本", "Replace");
+
+    dom.aiCopyBtn.hidden = !hasOutput;
+    dom.aiCopyBtn.textContent = t("复制", "Copy");
+
+    if (hasSource) {
+      dom.aiSourceLine.hidden = false;
+      dom.aiSourceLine.textContent = `${t("输入：", "Source: ")}${String(ai.source_text).replace(/\s+/g, " ").trim()}`;
+    } else {
+      dom.aiSourceLine.hidden = true;
+      dom.aiSourceLine.textContent = "";
+    }
+
+    if (ai.error) {
+      dom.aiErrorBanner.hidden = false;
+      dom.aiErrorBanner.textContent = ai.error;
+    } else {
+      dom.aiErrorBanner.hidden = true;
+      dom.aiErrorBanner.textContent = "";
+    }
+
+    dom.aiOutputText.textContent = ai.output || (isBusy ? t("正在等待模型响应…", "Waiting for model response…") : "");
+    dom.aiCloseBtn.title = t("关闭 (Esc)", "Close (Esc)");
+  }
+
+  function renderScriptOutputCard() {
+    const script = state.scriptOutput;
+    dom.scriptOutputCard.hidden = !script;
+    if (!script) return;
+
+    dom.scriptTitle.textContent = script.title || script.script_id || t("脚本输出", "Script Output");
+    const exitOk = Number(script.exit_code) === 0;
+    dom.scriptExitBadge.className = "panel-status-pill " + (exitOk ? "is-ok" : "is-err");
+    dom.scriptExitBadge.textContent = `exit ${script.exit_code}`;
+
+    if (script.truncated) {
+      dom.scriptTruncatedBadge.hidden = false;
+      dom.scriptTruncatedBadge.textContent = t("输出已截断", "Truncated");
+    } else {
+      dom.scriptTruncatedBadge.hidden = true;
+      dom.scriptTruncatedBadge.textContent = "";
+    }
+
+    const stdoutText = String(script.stdout || "");
+    const stderrText = String(script.stderr || "");
+    dom.scriptStdout.hidden = stdoutText.length === 0;
+    dom.scriptStdout.textContent = stdoutText;
+    dom.scriptStderr.hidden = stderrText.length === 0;
+    dom.scriptStderr.textContent = stderrText;
+    dom.scriptEmptyNote.hidden = stdoutText.length > 0 || stderrText.length > 0;
+    dom.scriptEmptyNote.textContent = t("脚本执行完成，无输出内容。", "Script finished with no output.");
+
+    dom.scriptCopyBtn.textContent = t("复制输出", "Copy Output");
+    dom.scriptCopyBtn.hidden = stdoutText.length === 0 && stderrText.length === 0;
+    dom.scriptCloseBtn.title = t("关闭 (Esc)", "Close (Esc)");
   }
 
   function currentContextTargetPath() {
@@ -978,10 +1520,10 @@
     const pairs = isZh()
       ? [
           ["↑↓", "选择"],
-          ["↵", "默认打开/定位"],
+          ["↵", "打开/定位"],
           ["Tab", "进目录"],
-          ["Ctrl+Y", "内嵌预览"],
-          ["空格", "独立预览"],
+          ["Ctrl+Y", "预览"],
+          ["空格", "弹窗"],
           ["Ctrl+K", "动作"],
         ]
       : [
@@ -1011,6 +1553,10 @@
       item.appendChild(span);
       dom.footerLegend.appendChild(item);
     });
+
+    const settingsLabel = t("设置 (Ctrl+,)", "Settings (Ctrl+,)");
+    dom.openSettingsBtn.title = settingsLabel;
+    dom.openSettingsBtn.setAttribute("aria-label", settingsLabel);
   }
 
   function showToast(message, isError) {
@@ -1050,7 +1596,11 @@
     renderQuickSwitchBanner();
     renderScopeChips();
     renderHeaderControls();
+    renderContextStrip();
+    renderPinnedSnippets();
     renderResults();
+    renderAiStreamCard();
+    renderScriptOutputCard();
     renderInlinePreview();
     renderContextMenu();
     renderFooter();
@@ -1084,8 +1634,11 @@
         state.hotkeyStatus = msg.hotkey_status || state.hotkeyStatus;
         state.defaultFileAction = msg.default_file_action || "open";
         state.darkMode = typeof msg.dark_mode === "boolean" ? msg.dark_mode : null;
+        state.themeMode = msg.theme_mode || state.themeMode || "system";
         state.locale = msg.locale || state.locale;
         state.indexStatus = msg.index_status || state.indexStatus;
+        state.capturedContext = msg.captured_context || null;
+        state.pinnedSnippets = Array.isArray(msg.pinned_snippets) ? msg.pinned_snippets : [];
         if (state.overlay.type !== "context_menu") {
           state.contextMenuOpen = false;
         }
@@ -1099,6 +1652,32 @@
 
       case "inline_preview_update":
         state.inlinePreview = msg.state || { type: "hidden" };
+        renderInlinePreview();
+        break;
+
+      case "ai_stream_update": {
+        const statusLower = String(msg.status || "").toLowerCase();
+        if (statusLower === "idle" && !msg.output && !msg.error && !msg.source_text) {
+          state.aiStream = null;
+        } else {
+          state.aiStream = msg;
+          state.scriptOutput = null;
+        }
+        renderAiStreamCard();
+        renderScriptOutputCard();
+        renderPinnedSnippets();
+        renderResults();
+        renderInlinePreview();
+        break;
+      }
+
+      case "script_output":
+        state.scriptOutput = msg;
+        state.aiStream = null;
+        renderAiStreamCard();
+        renderScriptOutputCard();
+        renderPinnedSnippets();
+        renderResults();
         renderInlinePreview();
         break;
 
@@ -1123,6 +1702,7 @@
     const query = dom.searchInput.value;
     if (query === lastSentQuery) {
       renderHeaderControls();
+      renderPinnedSnippets();
       return;
     }
     lastSentQuery = query;
@@ -1131,6 +1711,7 @@
       pendingQueries.shift();
     }
     renderHeaderControls();
+    renderPinnedSnippets();
     postToHost({
       type: "query_changed",
       query,
@@ -1139,9 +1720,34 @@
     });
   }
 
+  function closeAiCard() {
+    const ai = state.aiStream;
+    const statusLower = String((ai && ai.status) || "").toLowerCase();
+    if (statusLower === "streaming" || statusLower === "loading") {
+      postToHost({ type: "cancel_ai_prompt" });
+    }
+    state.aiStream = null;
+    renderAiStreamCard();
+    renderPinnedSnippets();
+    renderResults();
+    renderInlinePreview();
+  }
+
   function handleEscape() {
     if (isContextMenuOpen()) {
       postToHost({ type: "toggle_context_menu" });
+      return;
+    }
+    if (isAiStreamOpen()) {
+      closeAiCard();
+      return;
+    }
+    if (isScriptOutputOpen()) {
+      state.scriptOutput = null;
+      renderScriptOutputCard();
+      renderPinnedSnippets();
+      renderResults();
+      renderInlinePreview();
       return;
     }
     if (isInlinePreviewOpen()) {
@@ -1153,6 +1759,13 @@
       return;
     }
     postToHost({ type: "close_panel" });
+  }
+
+  function isInteractiveFormControlFocused() {
+    const active = document.activeElement;
+    if (!active) return false;
+    const tag = active.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON";
   }
 
   // Bidirectional IME Composition Guard
@@ -1175,7 +1788,7 @@
     emitQueryChanged();
   });
 
-  // Header & preview button wiring
+  // Header, context, preview, AI, script, and footer button wiring
   dom.quickSwitchDismiss.addEventListener("click", () => {
     postToHost({ type: "quick_switch_dismiss" });
     dom.searchInput.focus();
@@ -1195,12 +1808,111 @@
     postToHost({ type: "toggle_context_menu" });
   });
 
+  dom.contextTrBtn.addEventListener("click", () => {
+    const text = state.capturedContext && state.capturedContext.text;
+    if (text) {
+      postToHost({ type: "run_ai_prompt", mode: "translate", text, target_lang: null });
+    }
+  });
+
+  dom.contextQaBtn.addEventListener("click", () => {
+    const text = state.capturedContext && state.capturedContext.text;
+    if (text) {
+      postToHost({ type: "run_ai_prompt", mode: "qa", text, target_lang: null });
+    }
+  });
+
+  dom.contextClearBtn.addEventListener("click", () => {
+    postToHost({ type: "strip_captured_context" });
+    dom.searchInput.focus();
+  });
+
   dom.previewPopoutBtn.addEventListener("click", () => {
     postToHost({ type: "open_floating_preview" });
   });
 
   dom.previewCloseBtn.addEventListener("click", () => {
     postToHost({ type: "toggle_inline_preview" });
+  });
+
+  dom.previewHydrateBtn.addEventListener("click", () => {
+    const path = state.currentPlaceholderPath || (state.inlinePreview && state.inlinePreview.path) || "";
+    if (path) {
+      postToHost({ type: "hydrate_and_preview", path, floating: false });
+    }
+  });
+
+  dom.previewCancelDownloadBtn.addEventListener("click", () => {
+    postToHost({ type: "cancel_preview_hydration" });
+  });
+
+  dom.aiTargetLang.addEventListener("change", () => {
+    const ai = state.aiStream;
+    if (ai && ai.source_text) {
+      postToHost({
+        type: "run_ai_prompt",
+        mode: ai.mode || "translate",
+        text: ai.source_text,
+        target_lang: dom.aiTargetLang.value,
+      });
+    }
+  });
+
+  dom.aiCancelBtn.addEventListener("click", () => {
+    postToHost({ type: "cancel_ai_prompt" });
+  });
+
+  dom.aiRetryBtn.addEventListener("click", () => {
+    const ai = state.aiStream;
+    if (ai && ai.source_text) {
+      postToHost({
+        type: "run_ai_prompt",
+        mode: ai.mode || "translate",
+        text: ai.source_text,
+        target_lang: dom.aiTargetLang.hidden ? null : dom.aiTargetLang.value,
+      });
+    }
+  });
+
+  dom.aiReplaceBtn.addEventListener("click", () => {
+    const text = state.aiStream && state.aiStream.output;
+    if (text) {
+      postToHost({ type: "apply_ai_result", action: "replace", text });
+    }
+  });
+
+  dom.aiCopyBtn.addEventListener("click", () => {
+    const text = state.aiStream && state.aiStream.output;
+    if (text) {
+      postToHost({ type: "apply_ai_result", action: "copy", text });
+    }
+  });
+
+  dom.aiCloseBtn.addEventListener("click", () => {
+    closeAiCard();
+    dom.searchInput.focus();
+  });
+
+  dom.scriptCopyBtn.addEventListener("click", () => {
+    const script = state.scriptOutput;
+    if (!script) return;
+    const text = [script.stdout, script.stderr].filter(Boolean).join("\n");
+    if (text) {
+      postToHost({ type: "apply_ai_result", action: "copy", text });
+    }
+  });
+
+  dom.scriptCloseBtn.addEventListener("click", () => {
+    state.scriptOutput = null;
+    renderScriptOutputCard();
+    renderPinnedSnippets();
+    renderResults();
+    renderInlinePreview();
+    dom.searchInput.focus();
+  });
+
+  dom.openSettingsBtn.addEventListener("click", () => {
+    postToHost({ type: "open_settings", tab: null });
   });
 
   dom.resultsPane.addEventListener("scroll", () => {
@@ -1220,6 +1932,22 @@
 
     const key = e.key;
     const lower = key.toLowerCase();
+
+    // Open Settings (Ctrl+,)
+    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (key === "," || e.code === "Comma")) {
+      e.preventDefault();
+      postToHost({ type: "open_settings", tab: null });
+      return;
+    }
+
+    // Strip captured context (Ctrl+Shift+Backspace)
+    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && key === "Backspace") {
+      if (state.capturedContext) {
+        e.preventDefault();
+        postToHost({ type: "strip_captured_context" });
+      }
+      return;
+    }
 
     // Context menu keyboard navigation
     if (isContextMenuOpen()) {
@@ -1282,13 +2010,13 @@
       return;
     }
 
-    // Open floating preview: Space when not editing search input, or F4 / Ctrl+Shift+Space anytime
+    // Open floating preview: Space when not interacting with form controls, or F4 / Ctrl+Shift+Space anytime
     const isSpaceKey = e.code === "Space" || key === " ";
     const inputFocused = document.activeElement === dom.searchInput;
     if (
       key === "F4" ||
       (e.ctrlKey && e.shiftKey && isSpaceKey) ||
-      (!inputFocused && isSpaceKey && !e.ctrlKey && !e.altKey && !e.metaKey)
+      (!isInteractiveFormControlFocused() && isSpaceKey && !e.ctrlKey && !e.altKey && !e.metaKey)
     ) {
       e.preventDefault();
       postToHost({ type: "open_floating_preview" });
@@ -1343,7 +2071,7 @@
     }
 
     // Activate selected row (Enter / Ctrl+Enter)
-    if (key === "Enter" && !e.altKey && !e.metaKey) {
+    if (key === "Enter" && !e.altKey && !e.metaKey && (!isInteractiveFormControlFocused() || inputFocused)) {
       e.preventDefault();
       if (state.results.length > 0) {
         postToHost({
@@ -1394,7 +2122,7 @@
 
     // If user starts typing printable text while results list has browse focus, hand focus back to searchInput
     if (
-      !inputFocused &&
+      !isInteractiveFormControlFocused() &&
       !isSpaceKey &&
       !e.ctrlKey &&
       !e.altKey &&

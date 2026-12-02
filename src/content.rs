@@ -2481,6 +2481,7 @@ mod tests {
         let hits = crate::search(&reader, "Quarterly Revenue", crate::Mode::Text, 5, None).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].pdf_page, Some(2));
+        drop(reader);
         fs::remove_dir_all(root).unwrap();
     }
 }

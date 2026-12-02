@@ -69,6 +69,7 @@ pub enum UiToHost {
     RemoveFolderAlias {
         alias: String,
     },
+    #[serde(rename = "set_hotkey")]
     SetHotKey {
         modifiers: u32,
         vk: u32,
@@ -1428,5 +1429,21 @@ mod tests {
                 shell + PanelGeometry::BANNER_HEIGHT + 8 * PanelGeometry::PREVIEW_ROW_HEIGHT
             )
         );
+    }
+
+    #[test]
+    fn set_hotkey_wire_name_matches_frontend_contract() {
+        let decoded: UiToHost =
+            serde_json::from_str(r#"{"type":"set_hotkey","modifiers":1,"vk":32}"#)
+                .expect("decode set_hotkey from frontend payload");
+        assert_eq!(
+            decoded,
+            UiToHost::SetHotKey {
+                modifiers: 1,
+                vk: 32
+            }
+        );
+        let encoded = serde_json::to_string(&decoded).expect("encode SetHotKey");
+        assert!(encoded.contains(r#""type":"set_hotkey""#), "{encoded}");
     }
 }

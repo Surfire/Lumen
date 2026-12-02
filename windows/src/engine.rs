@@ -735,6 +735,22 @@ impl EngineHandle {
         }
     }
 
+    /// Runs `img <query>` image search ONLY if `GemmaSearchSession` is already warm in memory.
+    /// Returns `None` without blocking when cold or warming so keystroke handlers never stall the UI thread.
+    pub fn try_search_images_cached(&self, query: &str, limit: usize) -> Option<Result<Vec<Hit>>> {
+        let trimmed = query.trim();
+        if !self.db_path.exists() || trimmed.is_empty() || !lumen::query_allows_semantic(trimmed) {
+            return Some(Ok(Vec::new()));
+        }
+        let mut guard = self.gemma_session.try_lock().ok()?;
+        let session = guard.as_mut()?;
+        let res = session.search_images(trimmed, limit);
+        if res.is_err() {
+            *guard = None;
+        }
+        Some(res)
+    }
+
     /// Lazily opens `GemmaSearchSession` when `img <query>` is invoked and queries indexed image vectors.
     pub fn search_images(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         let trimmed = query.trim();

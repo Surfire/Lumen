@@ -1299,7 +1299,11 @@ impl HostCore {
         if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
             effects.extend(self.refresh_inline_preview_for_selection());
         }
-        if self.settings.gemma_semantic_enabled && self.should_warm_semantic_for_query() {
+        if (self.settings.gemma_semantic_enabled && self.should_warm_semantic_for_query())
+            || (crate::search::is_image_search_command(&self.query)
+                && !self.engine.is_gemma_session_warm()
+                && self.engine.image_search_ready())
+        {
             effects.push(HostEffect::WarmGemmaSession);
         }
         effects.push(self.state_update_effect());
@@ -5789,7 +5793,7 @@ fn build_minimal_smoke_xlsx() -> Result<Vec<u8>> {
 
 fn build_minimal_png(width: u32, height: u32) -> Vec<u8> {
     let mut rgb = vec![0u8; (width as usize) * (height as usize) * 3];
-    for pixel in rgb.chunks_exact_mut(3) {
+    for pixel in rgb.as_chunks_mut::<3>().0 {
         pixel[0] = 0x9A;
         pixel[1] = 0x62;
         pixel[2] = 0x20;

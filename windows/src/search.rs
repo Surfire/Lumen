@@ -1025,6 +1025,11 @@ fn is_descriptive_semantic_query(query: &str) -> bool {
         || (trimmed.chars().count() >= 4 && contains_cjk(trimmed))
 }
 
+pub(crate) fn is_image_search_command(raw: &str) -> bool {
+    split_command_prefix(raw.trim(), &["img", "图"])
+        .is_some_and(|sub| !sub.is_empty() && lumen::query_allows_semantic(sub))
+}
+
 fn match_image_command(
     raw: &str,
     engine: &EngineHandle,
@@ -1036,8 +1041,8 @@ fn match_image_command(
         return Some(vec![image_settings_prompt_row(is_zh, false, None)]);
     }
 
-    match engine.search_images(subquery, MAX_RESULTS) {
-        Ok(hits) if !hits.is_empty() => {
+    match engine.try_search_images_cached(subquery, MAX_RESULTS) {
+        Some(Ok(hits)) if !hits.is_empty() => {
             let terms: Vec<String> = subquery.split_whitespace().map(str::to_string).collect();
             let rows = hits
                 .into_iter()
@@ -1051,18 +1056,47 @@ fn match_image_command(
                 .collect();
             Some(rows)
         }
-        Ok(_) => {
-            if !engine.image_search_ready() {
-                Some(vec![image_settings_prompt_row(is_zh, true, None)])
-            } else {
-                Some(Vec::new())
-            }
-        }
-        Err(err) => Some(vec![image_settings_prompt_row(
+        Some(Ok(_)) => Some(Vec::new()),
+        Some(Err(err)) => Some(vec![image_settings_prompt_row(
             is_zh,
             true,
             Some(&err.to_string()),
         )]),
+        None => {
+            if engine.image_search_ready() {
+                Some(vec![image_warming_prompt_row(is_zh, subquery)])
+            } else {
+                Some(vec![image_settings_prompt_row(is_zh, true, None)])
+            }
+        }
+    }
+}
+
+fn image_warming_prompt_row(is_zh: bool, query: &str) -> ResultRow {
+    let (title, subtitle) = if is_zh {
+        (
+            format!("正在后台唤醒本地以文搜图引擎 · \"{query}\""),
+            "EmbeddingGemma 2 就绪后将自动刷新结果 · 也可按 Enter 查看 AI 与模型设置".to_string(),
+        )
+    } else {
+        (
+            format!("Warming offline image search for \"{query}\"…"),
+            "Results will refresh automatically once EmbeddingGemma 2 is warm · Press Enter for AI settings".to_string(),
+        )
+    };
+    ResultRow {
+        id: "open-settings:ai".to_string(),
+        title,
+        subtitle,
+        path: Some("open-settings:ai".to_string()),
+        kind: ResultKind::Settings,
+        availability: None,
+        category_badge: Some("IMG".to_string()),
+        icon_data_uri: None,
+        symbol: Some("image".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
     }
 }
 

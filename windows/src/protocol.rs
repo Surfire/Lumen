@@ -226,6 +226,7 @@ pub enum UiToHost {
         local_openai_model: String,
         gemma_mirror: String,
     },
+    #[serde(rename = "test_local_openai_embedding")]
     TestLocalOpenAiEmbedding {
         url: String,
         model: String,

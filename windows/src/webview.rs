@@ -56,6 +56,17 @@ impl VirtualResponse {
             body,
         }
     }
+
+    fn ok_preview(mime: &str, body: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            headers: format!(
+                "Content-Type: {mime}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *"
+            ),
+            body,
+        }
+    }
 }
 
 /// Resolves a WebView2 request against `UI_ORIGIN` or `PREVIEW_ORIGIN`.
@@ -96,7 +107,7 @@ pub fn resolve_virtual_request(uri: &str, registry: &PreviewResourceRegistry) ->
                 .and_then(|token| registry.get(token))
         });
         return match found {
-            Some((mime, bytes)) => VirtualResponse::ok(mime, bytes.to_vec(), None),
+            Some((mime, bytes)) => VirtualResponse::ok_preview(mime, bytes.to_vec()),
             None => VirtualResponse::not_found(),
         };
     }
@@ -136,28 +147,9 @@ pub fn decode_ui_message(raw_json: &str) -> Result<UiToHost> {
     }
 }
 
-/// Returns the default WebView2 user-data directory (`%LOCALAPPDATA%\Lumen\WebView2`).
+/// Returns the default WebView2 user-data directory (portable or per-user).
 pub fn default_user_data_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return local_app_data.join("Lumen").join("WebView2");
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return profile
-                .join("AppData")
-                .join("Local")
-                .join("Lumen")
-                .join("WebView2");
-        }
-    }
-    std::env::temp_dir().join("Lumen").join("WebView2")
+    crate::paths::webview_user_data_dir()
 }
 
 /// Queries the installed Evergreen WebView2 runtime version string on Windows.
@@ -276,8 +268,10 @@ impl WebViewHost {
         use std::rc::Rc;
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, CreateCoreWebView2EnvironmentWithOptions,
-            ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2_22, ICoreWebView2Controller,
+            ICoreWebView2Environment, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3,
         };
         use webview2_com::{
             AcceleratorKeyPressedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
@@ -286,9 +280,10 @@ impl WebViewHost {
             WebResourceRequestedEventHandler, take_pwstr,
         };
         use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+        use windows::Win32::System::Com::STREAM_SEEK_SET;
         use windows::Win32::UI::Shell::SHCreateMemStream;
         use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_CLOSE};
-        use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+        use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 
         if !is_allowed_webview_url(&config.initial_url) {
             anyhow::bail!(
@@ -363,12 +358,30 @@ impl WebViewHost {
             settings.SetIsZoomControlEnabled(false)?;
             settings.SetAreHostObjectsAllowed(false)?;
             settings.SetIsBuiltInErrorPageEnabled(false)?;
+            if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+                let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+            }
         }
 
-        // Intercept ALL resource loads and deny anything outside UI_ORIGIN / PREVIEW_ORIGIN.
-        unsafe {
-            webview
-                .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+        // Intercept ALL resource loads (including sandboxed/OOPIF preview frames) and deny
+        // anything outside UI_ORIGIN / PREVIEW_ORIGIN.
+        let filter_applied = webview
+            .cast::<ICoreWebView2_22>()
+            .and_then(|wv22| unsafe {
+                wv22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    w!("*"),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                )
+            })
+            .is_ok();
+        if !filter_applied {
+            unsafe {
+                webview.AddWebResourceRequestedFilter(
+                    w!("*"),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                )?;
+            }
         }
 
         let registry = config.registry;
@@ -395,6 +408,11 @@ impl WebViewHost {
                     Some(response.body.as_slice())
                 };
                 let stream = unsafe { SHCreateMemStream(body_opt) };
+                if let Some(ref mem_stream) = stream {
+                    unsafe {
+                        let _ = mem_stream.Seek(0, STREAM_SEEK_SET, None);
+                    }
+                }
                 let reason = HSTRING::from(response.reason);
                 let headers = HSTRING::from(response.headers.as_str());
                 let web_resp = unsafe {
@@ -644,6 +662,7 @@ mod tests {
         assert_eq!(root_ui.status, 200);
         assert!(!root_ui.body.is_empty());
         assert!(root_ui.headers.contains("Content-Security-Policy:"));
+        assert!(!root_ui.headers.contains("Access-Control-Allow-Origin"));
 
         let slash_ui = resolve_virtual_request(&format!("{UI_ORIGIN}/?theme=dark#top"), &registry);
         assert_eq!(slash_ui.status, 200);
@@ -653,10 +672,21 @@ mod tests {
             resolve_virtual_request(&format!("{PREVIEW_ORIGIN}/doc/tok-1?sheet=0"), &registry);
         assert_eq!(doc_resp.status, 200);
         assert_eq!(doc_resp.body, b"<html><body>Preview</body></html>");
+        assert!(
+            doc_resp
+                .headers
+                .contains("Cross-Origin-Resource-Policy: cross-origin")
+        );
 
         let res_resp = resolve_virtual_request(&format!("{PREVIEW_ORIGIN}/res/img-1"), &registry);
         assert_eq!(res_resp.status, 200);
         assert_eq!(res_resp.body, vec![0x89, 0x50, 0x4E, 0x47]);
+        assert!(res_resp.headers.contains("Access-Control-Allow-Origin: *"));
+        assert!(
+            res_resp
+                .headers
+                .contains("Cross-Origin-Resource-Policy: cross-origin")
+        );
 
         let missing = resolve_virtual_request(&format!("{PREVIEW_ORIGIN}/doc/missing"), &registry);
         assert_eq!(missing.status, 404);

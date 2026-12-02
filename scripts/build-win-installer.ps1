@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "0.8.0-rc.1",
+    [string]$Version = "0.8.0-rc.2",
     [string]$BuildNumber = "",
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
@@ -18,6 +18,7 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $WindowsDir = Join-Path $RepoRoot "windows"
 $CargoToml = Join-Path $WindowsDir "Cargo.toml"
 $SourceExe = Join-Path $WindowsDir "target\release\lumen-win.exe"
+$GemmaAssetsManifest = Join-Path $RepoRoot "scripts\gemma-assets.json"
 $InstallerScript = Join-Path $WindowsDir "installer\lumen.iss"
 $DistDir = Join-Path $WindowsDir "dist"
 $WingetInstallerManifest = Join-Path $WindowsDir "installer\winget\manifests\l\Lumen\Lumen\$Version\Lumen.Lumen.installer.yaml"
@@ -150,8 +151,33 @@ if (Test-Path -LiteralPath $PortableZipPath -PathType Leaf) {
     Remove-Item -LiteralPath $PortableZipPath -Force
 }
 
+if (-not (Test-Path -LiteralPath $GemmaAssetsManifest -PathType Leaf)) {
+    throw "Required Gemma asset manifest not found at '$GemmaAssetsManifest'."
+}
+
 Write-Host "Creating portable archive '$PortableZipPath'..."
-Compress-Archive -LiteralPath $SourceExe -DestinationPath $PortableZipPath -Force
+$PortableStageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("lumen-portable-stage-" + [Guid]::NewGuid().ToString("N"))
+$null = New-Item -ItemType Directory -Force -Path $PortableStageDir
+try {
+    $StagedExePath = Join-Path $PortableStageDir "lumen-win.exe"
+    $StagedGemmaPath = Join-Path $PortableStageDir "gemma-assets.json"
+    $StagedPortableFlagPath = Join-Path $PortableStageDir "portable.flag"
+
+    Copy-Item -LiteralPath $SourceExe -Destination $StagedExePath -Force
+    Copy-Item -LiteralPath $GemmaAssetsManifest -Destination $StagedGemmaPath -Force
+    Write-Utf8NoBom -Path $StagedPortableFlagPath -Content ""
+
+    Compress-Archive -LiteralPath @(
+        $StagedExePath,
+        $StagedGemmaPath,
+        $StagedPortableFlagPath
+    ) -DestinationPath $PortableZipPath -Force
+}
+finally {
+    if (Test-Path -LiteralPath $PortableStageDir -PathType Container) {
+        Remove-Item -LiteralPath $PortableStageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 if (-not (Test-Path -LiteralPath $PortableZipPath -PathType Leaf)) {
     throw "Failed to create portable archive at '$PortableZipPath'."
 }

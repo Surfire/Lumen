@@ -1,5 +1,19 @@
+import AppKit
 import ApplicationServices
 import Foundation
+
+struct UnreachableOnScreenWindow: Equatable {
+    let pid: pid_t
+    let appName: String?
+    let frame: CGRect
+    let apiDisabled: Bool
+}
+
+struct OnScreenWindowSnapshot<Window: Hashable> {
+    let eligible: [(window: Window, attributes: WindowAttributes, frame: CGRect)]
+    let unreachable: [UnreachableOnScreenWindow]
+    let frontmostBoundsByPID: [pid_t: CGRect]
+}
 
 protocol WindowAccessAdapter: Sendable {
     associatedtype Window: Hashable
@@ -13,11 +27,19 @@ protocol WindowAccessAdapter: Sendable {
     func setSize(_ size: CGSize, of window: Window) -> Bool
     // Eligible, visible windows of other apps, front to back.
     func onScreenWindows(excludingPID: pid_t) -> [(window: Window, attributes: WindowAttributes, frame: CGRect)]
+    func onScreenSnapshot(excludingPID: pid_t) -> OnScreenWindowSnapshot<Window>
+    func appAccessibilityStatus(for pid: pid_t) -> (apiDisabled: Bool, appName: String?)
     func withFrameMutation<T>(on window: Window, _ body: () -> T) -> T
 }
 
 extension WindowAccessAdapter {
     func onScreenWindows(excludingPID: pid_t) -> [(window: Window, attributes: WindowAttributes, frame: CGRect)] { [] }
+    func onScreenSnapshot(excludingPID: pid_t) -> OnScreenWindowSnapshot<Window> {
+        OnScreenWindowSnapshot(eligible: onScreenWindows(excludingPID: excludingPID),
+                               unreachable: [],
+                               frontmostBoundsByPID: [:])
+    }
+    func appAccessibilityStatus(for pid: pid_t) -> (apiDisabled: Bool, appName: String?) { (false, nil) }
     func withFrameMutation<T>(on window: Window, _ body: () -> T) -> T { body() }
 }
 
@@ -65,7 +87,13 @@ final class AXWindowAccess<Adapter: WindowAccessAdapter>: @unchecked Sendable {
            target.map({ target in batchHistory.contains { $0.window == target.0 } || !history.contains { $0.window == target.0 } }) ?? true {
             return restoreBatch(planner: planner)
         }
-        guard let (window, original) = target else { return .noWindow }
+        guard let (window, original) = target else {
+            if let targetPID {
+                let status = adapter.appAccessibilityStatus(for: targetPID)
+                if status.apiDisabled { return .appAccessibilityUnavailable(status.appName) }
+            }
+            return .noWindow
+        }
         var previous: CGRect?
         if command == .restore {
             guard let index = history.firstIndex(where: { $0.window == window }) else { return .noPreviousFrame }
@@ -129,12 +157,26 @@ final class AXWindowAccess<Adapter: WindowAccessAdapter>: @unchecked Sendable {
     }
 
     private func autoTile(targetPID: pid_t?, planner: WindowLayoutPlanner, ratio: WindowSplitRatio?) -> WindowActionIssue? {
-        let candidates = adapter.onScreenWindows(excludingPID: ProcessInfo.processInfo.processIdentifier)
-            .filter { $0.attributes.isEligible }
-        guard let first = candidates.first else { return .noWindow }
+        let snapshot = adapter.onScreenSnapshot(excludingPID: ProcessInfo.processInfo.processIdentifier)
+        let candidates = snapshot.eligible.filter { $0.attributes.isEligible }
         let target = targetPID.flatMap { eligibleWindow(in: $0) }
-        let anchor = target?.1 ?? first.frame
+        guard let anchor = target?.1
+            ?? targetPID.flatMap({ snapshot.frontmostBoundsByPID[$0] })
+            ?? candidates.first?.frame
+            ?? snapshot.unreachable.first?.frame else {
+            if let targetPID {
+                let status = adapter.appAccessibilityStatus(for: targetPID)
+                if status.apiDisabled { return .appAccessibilityUnavailable(status.appName) }
+            }
+            return .noWindow
+        }
         guard let display = planner.displayIndex(for: planner.appKitFrame(anchor)) else { return .couldNotMove }
+        let disabledOnDisplay = snapshot.unreachable.filter {
+            $0.apiDisabled && planner.displayIndex(for: planner.appKitFrame($0.frame)) == display
+        }
+        if let blocked = disabledOnDisplay.first(where: { $0.pid == targetPID }) ?? disabledOnDisplay.first {
+            return .appAccessibilityUnavailable(blocked.appName)
+        }
         // Front-most windows win the available slots; active window takes Master in master+stack.
         let onDisplay = candidates.filter { planner.displayIndex(for: planner.appKitFrame($0.frame)) == display }
         guard let layout = planner.autoTileLayout(windowCount: onDisplay.count, on: display, ratio: ratio) else { return .noWindow }
@@ -293,36 +335,67 @@ struct NativeWindowAccessAdapter: WindowAccessAdapter {
     }
 
     func onScreenWindows(excludingPID: pid_t) -> [(window: AXUIElement, attributes: WindowAttributes, frame: CGRect)] {
+        onScreenSnapshot(excludingPID: excludingPID).eligible
+    }
+
+    func onScreenSnapshot(excludingPID: pid_t) -> OnScreenWindowSnapshot<AXUIElement> {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                as? [[String: Any]] else { return [] }
+                as? [[String: Any]] else {
+            return OnScreenWindowSnapshot(eligible: [], unreachable: [], frontmostBoundsByPID: [:])
+        }
         let selfPID = ProcessInfo.processInfo.processIdentifier
         // Layer 0 is the normal window layer; menu bar, Dock and overlays sit above it.
-        var ordered: [(pid: pid_t, bounds: CGRect)] = []
+        var ordered: [(pid: pid_t, ownerName: String?, bounds: CGRect)] = []
+        var frontmostBoundsByPID: [pid_t: CGRect] = [:]
         for info in list {
             guard (info[kCGWindowLayer as String] as? Int) == 0,
                   let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid != excludingPID, pid != selfPID,
                   (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
                   let dictionary = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: dictionary), !bounds.isEmpty else { continue }
-            ordered.append((pid, bounds))
+            let ownerName = info[kCGWindowOwnerName as String] as? String
+            ordered.append((pid, ownerName, bounds))
+            if let existing = frontmostBoundsByPID[pid] {
+                if (existing.width < 120 || existing.height < 120) && bounds.width >= 120 && bounds.height >= 120 {
+                    frontmostBoundsByPID[pid] = bounds
+                }
+            } else {
+                frontmostBoundsByPID[pid] = bounds
+            }
         }
         var eligible: [pid_t: [(window: AXUIElement, attributes: WindowAttributes)]] = [:]
+        var apiDisabledPIDs: [pid_t: String] = [:]
         var pids: [pid_t] = []
         for entry in ordered where !pids.contains(entry.pid) { pids.append(entry.pid) }
         for pid in pids {
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 1.0)
             var value: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
-                  let windows = value as? [AnyObject] else { continue }
+            let status = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value)
+            if status == .apiDisabled {
+                if let running = NSRunningApplication(processIdentifier: pid), running.activationPolicy == .regular {
+                    apiDisabledPIDs[pid] = running.localizedName ?? ""
+                }
+                continue
+            }
+            guard status == .success, let windows = value as? [AnyObject] else { continue }
             eligible[pid] = windows.compactMap { item in
                 guard let window = element(item), let attributes = inspect(window), attributes.isEligible else { return nil }
                 return (window, attributes)
             }
         }
         var result: [(window: AXUIElement, attributes: WindowAttributes, frame: CGRect)] = []
+        var unreachable: [UnreachableOnScreenWindow] = []
         var seen = Set<AXUIElement>()
         for entry in ordered {
+            if let localizedName = apiDisabledPIDs[entry.pid] {
+                if entry.bounds.width >= 120 && entry.bounds.height >= 120 {
+                    let appName = localizedName.isEmpty ? entry.ownerName : localizedName
+                    unreachable.append(UnreachableOnScreenWindow(pid: entry.pid, appName: appName,
+                                                                 frame: entry.bounds, apiDisabled: true))
+                }
+                continue
+            }
             let pool = eligible[entry.pid] ?? []
             // CGWindow bounds and AX frames share top-left global coordinates; allow minor chrome/IoU slack.
             let match = pool.first {
@@ -338,7 +411,16 @@ struct NativeWindowAccessAdapter: WindowAccessAdapter {
             seen.insert(match.window)
             result.append((match.window, match.attributes, match.attributes.frame))
         }
-        return result
+        return OnScreenWindowSnapshot(eligible: result, unreachable: unreachable, frontmostBoundsByPID: frontmostBoundsByPID)
+    }
+
+    func appAccessibilityStatus(for pid: pid_t) -> (apiDisabled: Bool, appName: String?) {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &value)
+        guard status == .apiDisabled else { return (false, nil) }
+        return (true, NSRunningApplication(processIdentifier: pid)?.localizedName)
     }
 
     private static func matches(_ lhs: CGRect, _ rhs: CGRect) -> Bool {

@@ -16,6 +16,8 @@ mod model;
 mod name_fast;
 #[cfg(windows)]
 mod ocr_windows;
+#[cfg(any(windows, test))]
+mod pdf_text;
 mod pinyin;
 mod platform;
 mod progress;
@@ -55,7 +57,9 @@ pub use semantic::{
     embed_local_openai, embed_local_openai_batch, embed_with_backend, gemma_coverage,
     local_openai_coverage, stream_local_openai,
 };
-pub use watch::{WatchEvent, watch, watch_with_launch_progress, watch_with_progress};
+pub use watch::{
+    WatchEvent, watch, watch_with_launch_progress, watch_with_progress, watch_with_stop,
+};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -71,6 +75,21 @@ pub const MAX_DOCUMENT: u64 = 2 * 1024 * 1024;
 const SCHEMA_VERSION: i64 = 5;
 const LEGACY_SCHEMA_VERSIONS: std::ops::RangeInclusive<i64> = 1..=4;
 const DATABASE_APPLICATION_ID: i64 = 0x4c554d4e; // LUMN
+
+/// Convert `text` into `(full, initials)` lowercase ASCII pinyin search keys.
+///
+/// On macOS this delegates to `platform::pinyin` (`CoreFoundation`); on other
+/// platforms it uses the offline pure-Rust Hanzi-to-Pinyin table.
+pub fn pinyin_keys(text: &str) -> (String, String) {
+    #[cfg(target_os = "macos")]
+    {
+        platform::pinyin(text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        pinyin::offline_pinyin(text)
+    }
+}
 
 pub fn available_ocr_languages() -> Vec<String> {
     #[cfg(windows)]

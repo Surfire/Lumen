@@ -1,10 +1,10 @@
 ; Lumen for Windows - Inno Setup 6 Installer Script
 ; Per-user, zero-UAC by default ({localappdata}\Programs\Lumen).
 ; Override defaults via ISCC /D flags, e.g.:
-;   ISCC.exe /DMyAppVersion=0.8.0-rc.1 /DMySourceExe=..\target\release\lumen-win.exe /DMyOutputDir=..\dist lumen.iss
+;   ISCC.exe /DMyAppVersion=0.8.0-rc.2 /DMySourceExe=..\target\release\lumen-win.exe /DMyOutputDir=..\dist lumen.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.8.0-rc.1"
+  #define MyAppVersion "0.8.0-rc.2"
 #endif
 
 #ifndef MySourceExe
@@ -39,8 +39,10 @@ OutputBaseFilename=Lumen-{#MyAppVersion}-win64-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+AppMutex=Local\LumenWinLauncher
 CloseApplications=yes
 CloseApplicationsFilter=lumen-win.exe
+RestartApplications=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -59,7 +61,7 @@ Name: "{group}\Uninstall Lumen"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\Lumen"; Filename: "{app}\lumen-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\lumen-win.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Lumen"; ValueData: """{app}\lumen-win.exe"""; Flags: uninsdeletevalue; Tasks: launchonlogin
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Lumen"; ValueData: """{app}\lumen-win.exe"" --background"; Flags: uninsdeletevalue createvalueifdoesntexist; Tasks: launchonlogin
 
 [Run]
 Filename: "{app}\lumen-win.exe"; Description: "{cm:LaunchProgram,Lumen}"; Flags: nowait postinstall skipifsilent
@@ -75,6 +77,14 @@ Type: dirifempty; Name: "{app}"
 const
   WebView2ClientGuid = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
 
+function IsValidWebView2Version(Version: String): Boolean;
+var
+  Trimmed: String;
+begin
+  Trimmed := Trim(Version);
+  Result := (Trimmed <> '') and (Trimmed <> '0.0.0.0');
+end;
+
 function IsWebView2Installed(): Boolean;
 var
   Version: String;
@@ -86,19 +96,19 @@ begin
   SubKeyWow64 := 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\' + WebView2ClientGuid;
   SubKeyClient := 'Software\Microsoft\EdgeUpdate\Clients\' + WebView2ClientGuid;
 
-  if RegQueryStringValue(HKLM, SubKeyWow64, 'pv', Version) and (Trim(Version) <> '') then
+  if RegQueryStringValue(HKLM, SubKeyWow64, 'pv', Version) and IsValidWebView2Version(Version) then
   begin
     Result := True;
     Exit;
   end;
 
-  if RegQueryStringValue(HKCU, SubKeyClient, 'pv', Version) and (Trim(Version) <> '') then
+  if RegQueryStringValue(HKCU, SubKeyClient, 'pv', Version) and IsValidWebView2Version(Version) then
   begin
     Result := True;
     Exit;
   end;
 
-  if RegQueryStringValue(HKLM32, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\' + WebView2ClientGuid, 'pv', Version) and (Trim(Version) <> '') then
+  if RegQueryStringValue(HKLM32, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\' + WebView2ClientGuid, 'pv', Version) and IsValidWebView2Version(Version) then
   begin
     Result := True;
     Exit;

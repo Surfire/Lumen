@@ -39,6 +39,34 @@ fn default_translation_target_lang() -> String {
     "zh-CN".to_string()
 }
 
+fn default_embedding_backend() -> String {
+    "gemma".to_string()
+}
+
+fn default_local_openai_url() -> String {
+    "http://127.0.0.1:11434/v1".to_string()
+}
+
+fn default_gemma_mirror() -> String {
+    "huggingface".to_string()
+}
+
+/// Normalizes an embedding backend identifier (`"local_openai"` or `"gemma"`).
+pub fn normalize_embedding_backend(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "local_openai" => "local_openai",
+        _ => "gemma",
+    }
+}
+
+/// Normalizes a Gemma download mirror identifier (`"hf_mirror"` or `"huggingface"`).
+pub fn normalize_gemma_mirror(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hf_mirror" => "hf_mirror",
+        _ => "huggingface",
+    }
+}
+
 /// Persisted user configuration for `lumen-win`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +102,14 @@ pub struct WinSettings {
     pub mft_acceleration_enabled: bool,
     #[serde(default)]
     pub gemma_semantic_enabled: bool,
+    #[serde(default = "default_embedding_backend")]
+    pub embedding_backend: String,
+    #[serde(default = "default_local_openai_url")]
+    pub local_openai_url: String,
+    #[serde(default)]
+    pub local_openai_model: String,
+    #[serde(default = "default_gemma_mirror")]
+    pub gemma_mirror: String,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
 }
@@ -99,46 +135,24 @@ impl Default for WinSettings {
             translation_target_lang: default_translation_target_lang(),
             mft_acceleration_enabled: false,
             gemma_semantic_enabled: false,
+            embedding_backend: default_embedding_backend(),
+            local_openai_url: default_local_openai_url(),
+            local_openai_model: String::new(),
+            gemma_mirror: default_gemma_mirror(),
             auto_check_updates: true,
         }
     }
 }
 
 impl WinSettings {
-    /// Returns the default per-user JSON configuration path.
+    /// Returns the default JSON configuration path (portable or per-user).
     pub fn default_path() -> PathBuf {
-        #[cfg(windows)]
-        {
-            if let Some(dir) = std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return dir.join("Lumen").join("windows-settings.json");
-            }
-            if let Some(profile) = std::env::var_os("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return profile
-                    .join("AppData")
-                    .join("Local")
-                    .join("Lumen")
-                    .join("windows-settings.json");
-            }
-        }
-        let base = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        base.join(".lumen").join("windows-settings.json")
+        crate::paths::lumen_data_dir().join("windows-settings.json")
     }
 
-    /// Returns the per-user Lumen data directory (parent of `default_path()`).
+    /// Returns the active Lumen data directory (parent of `default_path()`).
     pub fn data_dir() -> PathBuf {
-        Self::default_path()
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir)
+        crate::paths::lumen_data_dir()
     }
 
     /// Loads settings from `path`, returning defaults if the file does not exist yet.
@@ -178,6 +192,38 @@ impl WinSettings {
         {
             self.active_ai_provider_id = self.ai_providers.first().map(|p| p.id.clone());
         }
+        self.embedding_backend = normalize_embedding_backend(&self.embedding_backend).to_string();
+        let trimmed_url = self.local_openai_url.trim().trim_end_matches('/');
+        self.local_openai_url = if trimmed_url.is_empty() {
+            default_local_openai_url()
+        } else {
+            trimmed_url.to_string()
+        };
+        self.local_openai_model = self.local_openai_model.trim().to_string();
+        self.gemma_mirror = normalize_gemma_mirror(&self.gemma_mirror).to_string();
+    }
+
+    /// Normalizes an embedding backend identifier (`"local_openai"` or `"gemma"`).
+    pub fn normalize_embedding_backend(raw: &str) -> &'static str {
+        normalize_embedding_backend(raw)
+    }
+
+    /// Normalizes a Gemma download mirror identifier (`"hf_mirror"` or `"huggingface"`).
+    pub fn normalize_gemma_mirror(raw: &str) -> &'static str {
+        normalize_gemma_mirror(raw)
+    }
+
+    /// Updates semantic embedding backend, loopback Local OpenAI endpoint/model, and Gemma mirror.
+    pub fn set_embedding_config(&mut self, backend: &str, url: &str, model: &str, mirror: &str) {
+        self.embedding_backend = normalize_embedding_backend(backend).to_string();
+        let trimmed_url = url.trim().trim_end_matches('/');
+        self.local_openai_url = if trimmed_url.is_empty() {
+            default_local_openai_url()
+        } else {
+            trimmed_url.to_string()
+        };
+        self.local_openai_model = model.trim().to_string();
+        self.gemma_mirror = normalize_gemma_mirror(mirror).to_string();
     }
 
     /// Updates theme mode (`"system"`, `"light"`, or `"dark"`).
@@ -812,5 +858,62 @@ mod tests {
         ));
         assert_eq!(settings.quick_switch_folders.len(), 1);
         assert_eq!(settings.quick_switch_folders[0].name, "My Desktop");
+    }
+
+    #[test]
+    fn embedding_config_defaults_normalization_and_roundtrip() {
+        let dir = unique_temp_dir("embedding-config");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Legacy JSON missing all new embedding fields loads cleanly with defaults.
+        fs::write(&path, r#"{"theme_mode":"dark"}"#).unwrap();
+        let loaded = WinSettings::load(&path).expect("load legacy settings");
+        assert_eq!(loaded.embedding_backend, "gemma");
+        assert_eq!(loaded.local_openai_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(loaded.local_openai_model, "");
+        assert_eq!(loaded.gemma_mirror, "huggingface");
+
+        assert_eq!(normalize_embedding_backend("local_openai"), "local_openai");
+        assert_eq!(
+            WinSettings::normalize_embedding_backend(" LOCAL_OPENAI "),
+            "local_openai"
+        );
+        assert_eq!(normalize_embedding_backend("unknown"), "gemma");
+        assert_eq!(normalize_gemma_mirror("hf_mirror"), "hf_mirror");
+        assert_eq!(
+            WinSettings::normalize_gemma_mirror(" HF_MIRROR "),
+            "hf_mirror"
+        );
+        assert_eq!(normalize_gemma_mirror("other"), "huggingface");
+
+        let mut updated = loaded;
+        updated.set_embedding_config(
+            "LOCAL_OPENAI",
+            " http://127.0.0.1:11434/v1/ ",
+            " nomic-embed-text ",
+            "hf_mirror",
+        );
+        updated.save(&path).expect("save updated embedding config");
+
+        let reloaded = WinSettings::load(&path).expect("reload embedding config");
+        assert_eq!(reloaded.embedding_backend, "local_openai");
+        assert_eq!(reloaded.local_openai_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(reloaded.local_openai_model, "nomic-embed-text");
+        assert_eq!(reloaded.gemma_mirror, "hf_mirror");
+
+        // Invalid persisted values normalize safely on load.
+        fs::write(
+            &path,
+            r#"{"embedding_backend":"bogus","local_openai_url":"  ","local_openai_model":" bge-m3 ","gemma_mirror":"bogus"}"#,
+        )
+        .unwrap();
+        let normalized = WinSettings::load(&path).expect("load normalized embedding config");
+        assert_eq!(normalized.embedding_backend, "gemma");
+        assert_eq!(normalized.local_openai_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(normalized.local_openai_model, "bge-m3");
+        assert_eq!(normalized.gemma_mirror, "huggingface");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

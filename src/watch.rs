@@ -42,12 +42,23 @@ pub fn watch_with_progress(
     watch_with_launch_progress(database, scope, progress, false, emit)
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
 pub fn watch_with_launch_progress(
+    database: &Path,
+    scope: &Scope,
+    progress: Option<&ScanProgressReporter>,
+    guarded_cache: bool,
+    emit: impl FnMut(WatchEvent) -> Result<()>,
+) -> Result<()> {
+    watch_with_stop(database, scope, progress, guarded_cache, None, emit)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn watch_with_stop(
     _: &Path,
     _: &Scope,
     _: Option<&ScanProgressReporter>,
     _: bool,
+    _: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     _: impl FnMut(WatchEvent) -> Result<()>,
 ) -> Result<()> {
     anyhow::bail!(
@@ -338,13 +349,21 @@ mod engine {
         })
     }
 
-    pub fn watch_with_launch_progress(
+    pub fn watch_with_stop(
         database: &Path,
         scope: &Scope,
         progress: Option<&ScanProgressReporter>,
         guarded_cache: bool,
+        stop: Option<Arc<AtomicBool>>,
         mut emit: impl FnMut(WatchEvent) -> Result<()>,
     ) -> Result<()> {
+        let is_stopped = || {
+            stop.as_deref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        };
+        if is_stopped() {
+            return Ok(());
+        }
         crate::external::check_primary_scope(scope)?;
         #[cfg(target_os = "macos")]
         let _io = platform::NoMaterialization::enter()?;
@@ -353,6 +372,9 @@ mod engine {
             anyhow::bail!(
                 "no saved scope; pass --root or --allow to start an index (use --root / for the startup volume)"
             );
+        }
+        if is_stopped() {
+            return Ok(());
         }
         let (mut conn, _lease) = open_write(&file, true)
             .with_context(|| format!("open watch index {}", file.display()))?;
@@ -374,6 +396,9 @@ mod engine {
             )?;
         restrict_scope(&mut conn, &coverage)
             .context("apply watch scope before filesystem traversal")?;
+        if is_stopped() {
+            return Ok(());
+        }
         if unchanged {
             emit(WatchEvent::Cached).context("emit cached catalog event")?;
         }
@@ -392,7 +417,15 @@ mod engine {
             burst_max_hold: BURST_MAX_HOLD,
         };
         backend::install_invalidation(&conn)?;
-        maintain(&mut conn, coverage, policy, progress, start_stream, emit)
+        maintain_with_stop(
+            &mut conn,
+            coverage,
+            policy,
+            progress,
+            stop.as_deref(),
+            start_stream,
+            emit,
+        )
     }
 
     pub(super) struct Subscription<S> {
@@ -518,14 +551,32 @@ mod engine {
         }
     }
 
+    #[cfg(all(test, target_os = "macos"))]
     pub(super) fn maintain<S>(
+        conn: &mut Connection,
+        coverage: Arc<Coverage>,
+        policy: MaintenancePolicy,
+        progress: Option<&ScanProgressReporter>,
+        start: impl Fn(&Arc<Sink>, Option<(&backend::Journal, u64)>) -> Result<S>,
+        emit: impl FnMut(WatchEvent) -> Result<()>,
+    ) -> Result<()> {
+        maintain_with_stop(conn, coverage, policy, progress, None, start, emit)
+    }
+
+    pub(super) fn maintain_with_stop<S>(
         conn: &mut Connection,
         mut coverage: Arc<Coverage>,
         policy: MaintenancePolicy,
         progress: Option<&ScanProgressReporter>,
+        stop: Option<&AtomicBool>,
         start: impl Fn(&Arc<Sink>, Option<(&backend::Journal, u64)>) -> Result<S>,
         mut emit: impl FnMut(WatchEvent) -> Result<()>,
     ) -> Result<()> {
+        const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
+        let stopped = || stop.is_some_and(|flag| flag.load(Ordering::Acquire));
+        if stopped() {
+            return Ok(());
+        }
         let MaintenancePolicy {
             periodic,
             recovery_cooldown,
@@ -590,6 +641,9 @@ mod engine {
             }
         }
         if !resumed {
+            if stopped() {
+                return Ok(());
+            }
             if guarded_cache {
                 let reason = if attempt_resume {
                     "history incomplete or uncertain"
@@ -609,10 +663,19 @@ mod engine {
             if persistent && coverage.scope.documents {
                 backend::verify_access(conn, None)?;
             }
+            if stopped() {
+                return Ok(());
+            }
             reconcile_startup(conn, &coverage, &mut sub, progress)?;
+            if stopped() {
+                return Ok(());
+            }
         } else {
             // Existing catalogs can migrate without forcing a full walk.
             crate::name_fast::install_han_ending(conn);
+        }
+        if stopped() {
+            return Ok(());
         }
         emit(WatchEvent::Ready).context("emit watch ready event")?;
 
@@ -631,6 +694,9 @@ mod engine {
         let mut batch = Vec::new();
         let mut pending_cursor = sub.cursor;
         loop {
+            if stopped() {
+                return Ok(());
+            }
             let interval = if pending_recovery {
                 recovery_cooldown
             } else {
@@ -646,13 +712,22 @@ mod engine {
             if let Some(deadline) = coalescer.next_deadline() {
                 wait = wait.min(deadline.saturating_duration_since(now));
             }
+            if stop.is_some() {
+                wait = wait.min(STOP_POLL_INTERVAL);
+            }
             let first = match sub.receiver.recv_timeout(wait) {
                 Ok(event) => Some(event),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => {
+                    if stopped() {
+                        return Ok(());
+                    }
                     anyhow::bail!("filesystem notification queue closed")
                 }
             };
+            if stopped() {
+                return Ok(());
+            }
             let mut targets = BTreeMap::new();
             let mut rearm = false;
             batch.clear();
@@ -1179,6 +1254,69 @@ mod engine {
                 }
                 _ => panic!("expected change event"),
             }
+            let _ = fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn watch_with_stop_releases_lock_promptly_on_stop() {
+            let tmp = std::env::temp_dir().join(format!(
+                "lumen-watch-stop-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let _ = fs::remove_dir_all(&tmp);
+            let root = tmp.join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("alpha.txt"), "hello world").unwrap();
+            let db = absolute(&tmp.join("index.sqlite")).unwrap();
+            let scope = Scope {
+                roots: vec![root],
+                ..Scope::default()
+            };
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let db_bg = db.clone();
+            let (tx, rx) = mpsc::channel();
+            let join = std::thread::spawn(move || {
+                watch_with_stop(&db_bg, &scope, None, false, Some(stop_bg), move |event| {
+                    let _ = tx.send(event);
+                    Ok(())
+                })
+            });
+
+            let mut ready = false;
+            while let Ok(event) = rx.recv_timeout(Duration::from_secs(10)) {
+                if event == WatchEvent::Ready {
+                    ready = true;
+                    break;
+                }
+            }
+            assert!(ready, "watch_with_stop did not emit WatchEvent::Ready");
+
+            // While the watcher is running, the exclusive watch lock must be held.
+            assert!(
+                open_write(&db, true).is_err(),
+                "expected <db>-watch-lock to be held while watcher is running"
+            );
+
+            let stopped_at = Instant::now();
+            stop.store(true, Ordering::Release);
+            let res = join.join().expect("watcher thread did not panic");
+            assert!(res.is_ok(), "watch_with_stop exited with error: {res:?}");
+            assert!(
+                stopped_at.elapsed() < Duration::from_secs(3),
+                "watch_with_stop took too long to stop: {:?}",
+                stopped_at.elapsed()
+            );
+
+            // Immediately after join, <db>-watch-lock must be released.
+            let (_conn, _lease) = open_write(&db, true).expect(
+                "open_write(&db, true) must succeed immediately after watch_with_stop join",
+            );
+
             let _ = fs::remove_dir_all(&tmp);
         }
     }
@@ -2276,4 +2414,4 @@ mod macos {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-pub use engine::watch_with_launch_progress;
+pub use engine::watch_with_stop;

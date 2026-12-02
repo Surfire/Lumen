@@ -275,6 +275,19 @@ jobs:
               throw "Expected Windows artifact missing: $p"
             }
           }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $portableZip = Join-Path $distDir "Lumen-$version-win64-portable.zip"
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $portableZip).Path)
+          try {
+            $entries = @($zip.Entries | ForEach-Object { $_.FullName })
+          } finally {
+            $zip.Dispose()
+          }
+          foreach ($reqEntry in @('lumen-win.exe', 'gemma-assets.json', 'portable.flag')) {
+            if ($entries -notcontains $reqEntry) {
+              throw "Portable archive '$portableZip' is missing required entry '$reqEntry' (found: $($entries -join ', '))"
+            }
+          }
           $sumLines = Get-Content -LiteralPath (Join-Path $distDir 'SHA256SUMS.txt')
           foreach ($line in $sumLines) {
             if ($line -match '^([0-9a-f]{64})  (.+)$') {

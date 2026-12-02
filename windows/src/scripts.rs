@@ -196,32 +196,16 @@ pub struct ScriptCatalog {
 }
 
 impl ScriptCatalog {
-    /// Returns the default per-user scripts folder (`%LOCALAPPDATA%\Lumen\Scripts`).
+    /// Returns the default scripts folder (portable or per-user).
     pub fn default_folder() -> PathBuf {
         #[cfg(windows)]
         {
-            if let Some(dir) = std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return dir.join("Lumen").join("Scripts");
-            }
-            if let Some(profile) = std::env::var_os("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return profile
-                    .join("AppData")
-                    .join("Local")
-                    .join("Lumen")
-                    .join("Scripts");
-            }
+            crate::paths::lumen_data_dir().join("Scripts")
         }
-        let base = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        base.join(".lumen").join("scripts")
+        #[cfg(not(windows))]
+        {
+            crate::paths::lumen_data_dir().join("scripts")
+        }
     }
 
     /// Non-recursively scans `folder` (or default folder if `None`), rejecting symlinks & cloud placeholders.
@@ -373,6 +357,17 @@ pub fn execute_script(
     argument: Option<&str>,
     timeout: Duration,
 ) -> ScriptOutputView {
+    execute_script_with_selected_paths(entry, argument, &[], timeout)
+}
+
+/// Executes `entry` in a windowless child process, passing `\n`-separated Explorer
+/// selected paths via `LUMEN_SELECTED_PATHS` when non-empty.
+pub fn execute_script_with_selected_paths(
+    entry: &ScriptEntry,
+    argument: Option<&str>,
+    selected_paths: &[String],
+    timeout: Duration,
+) -> ScriptOutputView {
     if let Some(arg) = argument
         && arg.as_bytes().contains(&0)
     {
@@ -382,6 +377,17 @@ pub fn execute_script(
             exit_code: -1,
             stdout: String::new(),
             stderr: "Invalid NUL byte in script argument".to_string(),
+            truncated: false,
+        };
+    }
+
+    if selected_paths.iter().any(|p| p.as_bytes().contains(&0)) {
+        return ScriptOutputView {
+            script_id: entry.id.clone(),
+            title: entry.title.clone(),
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: "Invalid NUL byte in selected path".to_string(),
             truncated: false,
         };
     }
@@ -397,7 +403,7 @@ pub fn execute_script(
         };
     }
 
-    let Some(cmd) = build_script_command(&entry.path, argument) else {
+    let Some(mut cmd) = build_script_command(&entry.path, argument) else {
         return ScriptOutputView {
             script_id: entry.id.clone(),
             title: entry.title.clone(),
@@ -407,6 +413,17 @@ pub fn execute_script(
             truncated: false,
         };
     };
+
+    let clean_paths: Vec<&str> = selected_paths
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if clean_paths.is_empty() {
+        cmd.env_remove("LUMEN_SELECTED_PATHS");
+    } else {
+        cmd.env("LUMEN_SELECTED_PATHS", clean_paths.join("\n"));
+    }
 
     let effective_timeout = if timeout.is_zero() {
         HARD_TIMEOUT
@@ -705,6 +722,35 @@ mod tests {
         let slow_out = execute_script(&slow_entry, None, Duration::from_millis(150));
         assert_ne!(slow_out.exit_code, 0);
         assert!(slow_out.stderr.contains("timed out"));
+
+        let env_script = dir.join("selected.sh");
+        fs::write(
+            &env_script,
+            "#!/bin/sh\nprintf '%s' \"$LUMEN_SELECTED_PATHS\"\n",
+        )
+        .unwrap();
+        let env_entry = ScriptEntry {
+            id: "script:selected".to_string(),
+            title: "Selected Paths".to_string(),
+            alias: String::new(),
+            description: String::new(),
+            path: env_script,
+            mode: ScriptMode::Compact,
+            argument: None,
+        };
+        let sel_out = execute_script_with_selected_paths(
+            &env_entry,
+            None,
+            &[r"C:\Docs\a.txt".to_string(), r"C:\Docs\b.pdf".to_string()],
+            Duration::from_secs(5),
+        );
+        assert_eq!(sel_out.exit_code, 0);
+        assert_eq!(sel_out.stdout, "C:\\Docs\\a.txt\nC:\\Docs\\b.pdf");
+
+        let empty_out =
+            execute_script_with_selected_paths(&env_entry, None, &[], Duration::from_secs(5));
+        assert_eq!(empty_out.exit_code, 0);
+        assert!(empty_out.stdout.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

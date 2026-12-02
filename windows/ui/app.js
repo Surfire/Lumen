@@ -12,6 +12,7 @@
     quickSwitchKind: document.getElementById("quick-switch-kind"),
     quickSwitchPills: document.getElementById("quick-switch-pills"),
     quickSwitchDismiss: document.getElementById("quick-switch-dismiss"),
+    launcherShell: document.getElementById("launcher-shell"),
     scopeChips: document.getElementById("scope-chips"),
     searchInput: document.getElementById("search-input"),
     hotkeyConflictBadge: document.getElementById("hotkey-conflict-badge"),
@@ -66,6 +67,10 @@
     previewPopoutLabel: document.getElementById("preview-popout-label"),
     previewCloseBtn: document.getElementById("preview-close-btn"),
     previewSheets: document.getElementById("preview-sheets"),
+    previewPages: document.getElementById("preview-pages"),
+    previewPagePrev: document.getElementById("preview-page-prev"),
+    previewPageIndicator: document.getElementById("preview-page-indicator"),
+    previewPageNext: document.getElementById("preview-page-next"),
     previewLoading: document.getElementById("preview-loading"),
     previewLoadingText: document.getElementById("preview-loading-text"),
     previewLoadingPath: document.getElementById("preview-loading-path"),
@@ -123,6 +128,7 @@
     contextItems: [],
     contextSelectedIndex: 0,
     localQuickSwitchIndex: 0,
+    navigatedSelection: false,
   };
 
   let isComposing = false;
@@ -196,7 +202,10 @@
   }
 
   function isImeActive(e) {
-    return isComposing || Boolean(e && (e.isComposing || e.keyCode === 229 || e.which === 229));
+    return (
+      isComposing ||
+      Boolean(e && (e.isComposing || e.key === "Process" || e.keyCode === 229 || e.which === 229))
+    );
   }
 
   function isContextMenuOpen() {
@@ -213,6 +222,14 @@
 
   function isScriptOutputOpen() {
     return Boolean(state.scriptOutput);
+  }
+
+  function hasSelectedPreviewableRow() {
+    if (isAiStreamOpen() || isScriptOutputOpen() || isContextMenuOpen()) return false;
+    if (isInlinePreviewOpen()) return true;
+    if (state.results.length === 0) return false;
+    const selectedRow = state.results[state.selectedIndex];
+    return Boolean(selectedRow && (selectedRow.kind === "file" || selectedRow.has_preview));
   }
 
   function isLocalQuickSwitchMode() {
@@ -238,6 +255,24 @@
       return uri;
     }
     return null;
+  }
+
+  function isClipboardImageBadge(badge) {
+    const norm = String(badge || "").trim().toLowerCase();
+    return norm === "img" || norm === "image" || norm === "图片";
+  }
+
+  function isClipboardFilesBadge(badge) {
+    const norm = String(badge || "").trim().toLowerCase();
+    return norm === "files" || norm === "file" || norm === "文件";
+  }
+
+  function isClipboardImageRow(row, iconUri) {
+    return Boolean(row && row.kind === "clipboard_item" && iconUri);
+  }
+
+  function isClipboardFilesRow(row) {
+    return Boolean(row && row.kind === "clipboard_item" && isClipboardFilesBadge(row.category_badge));
   }
 
   function isAllowedPreviewUrl(url) {
@@ -436,6 +471,36 @@
     }
 
     if (kind === "clipboard_item") {
+      if (isClipboardFilesRow(row)) {
+        return createSvgElement("0 0 16 16", [
+          {
+            attrs: {
+              d: "M5 2.2h4.6L12.8 5.4v6.8a1.2 1.2 0 0 1-1.2 1.2H5a1.2 1.2 0 0 1-1.2-1.2V3.4A1.2 1.2 0 0 1 5 2.2Z",
+              fill: "currentColor",
+              opacity: "0.14",
+            },
+          },
+          {
+            attrs: {
+              d: "M5 2.2h4.6L12.8 5.4v6.8a1.2 1.2 0 0 1-1.2 1.2H5a1.2 1.2 0 0 1-1.2-1.2V3.4A1.2 1.2 0 0 1 5 2.2Z",
+              fill: "none",
+              stroke: "currentColor",
+              "stroke-width": "1.2",
+              "stroke-linejoin": "round",
+            },
+          },
+          {
+            attrs: {
+              d: "M9.4 2.2v3.2h3.4M2.4 5.4v7.2a1.4 1.4 0 0 0 1.4 1.4h6.4",
+              fill: "none",
+              stroke: "currentColor",
+              "stroke-width": "1.15",
+              "stroke-linecap": "round",
+              "stroke-linejoin": "round",
+            },
+          },
+        ]);
+      }
       return createSvgElement("0 0 16 16", [
         {
           tag: "rect",
@@ -1006,21 +1071,31 @@
   }
 
   function createResultRowNode(row, index, selected, isQuickSwitchSynth) {
+    const iconUri = sanitizeIconUri(row.icon_data_uri);
+    const isClipImg = isClipboardImageRow(row, iconUri);
+    const isClipFiles = isClipboardFilesRow(row);
+
     const el = document.createElement("div");
     el.className = "result-row" +
       (row.has_preview && row.snippet ? " is-preview-row" : "") +
+      (isClipImg ? " is-clipboard-image" : "") +
+      (isClipFiles ? " is-clipboard-files" : "") +
       (selected ? " is-selected" : "");
     el.setAttribute("role", "option");
     el.setAttribute("aria-selected", selected ? "true" : "false");
     el.dataset.index = String(index);
+    if (row.id !== undefined && row.id !== null) {
+      el.dataset.rowId = String(row.id);
+    }
 
     const iconWrap = document.createElement("div");
-    iconWrap.className = "row-icon" + (row.kind === "settings" ? " row-icon--settings" : "");
-    const iconUri = sanitizeIconUri(row.icon_data_uri);
+    iconWrap.className = "row-icon" +
+      (row.kind === "settings" ? " row-icon--settings" : "") +
+      (isClipImg ? " row-icon--thumb" : "");
     if (iconUri) {
       iconWrap.classList.add("has-img");
       const img = document.createElement("img");
-      img.className = "row-icon-img";
+      img.className = "row-icon-img" + (isClipImg ? " row-icon-img--thumb" : "");
       img.src = iconUri;
       img.alt = "";
       iconWrap.appendChild(img);
@@ -1070,10 +1145,10 @@
       badges.appendChild(cloudBadge);
     } else if (row.category_badge) {
       const catBadge = document.createElement("span");
-      const badgeNorm = String(row.category_badge).trim().toLowerCase();
       catBadge.className = "row-badge" +
         (row.kind === "settings" ? " row-badge--settings" : "") +
-        (badgeNorm === "img" || badgeNorm === "image" ? " row-badge--img" : "");
+        (isClipboardImageBadge(row.category_badge) ? " row-badge--img" : "") +
+        (isClipboardFilesBadge(row.category_badge) ? " row-badge--files" : "");
       catBadge.textContent = row.category_badge;
       badges.appendChild(catBadge);
     }
@@ -1087,9 +1162,12 @@
       popBtn.appendChild(createPopoutSvg());
       popBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
+        state.navigatedSelection = true;
         const delta = index - state.selectedIndex;
         if (delta !== 0) {
           state.selectedIndex = index;
+          updateSelectedRowHighlight();
+          renderHeaderControls();
           postToHost({ type: "move_selection", delta });
         }
         postToHost({ type: "open_floating_preview" });
@@ -1102,19 +1180,20 @@
     }
 
     el.addEventListener("click", () => {
+      state.navigatedSelection = true;
       if (isQuickSwitchSynth) {
         state.localQuickSwitchIndex = index;
+        updateSelectedRowHighlight();
         postToHost({ type: "quick_switch_select", path: row.path, is_dir: true });
         return;
       }
       const delta = index - state.selectedIndex;
       if (delta !== 0) {
         state.selectedIndex = index;
-        postToHost({ type: "move_selection", delta });
-        renderResults();
+        updateSelectedRowHighlight();
         renderHeaderControls();
+        postToHost({ type: "move_selection", delta });
       }
-      dom.resultsList.focus({ preventScroll: true });
     });
 
     el.addEventListener("dblclick", () => {
@@ -1135,10 +1214,36 @@
     }
   }
 
+  function updateSelectedRowHighlight() {
+    const localQuickSwitch = isLocalQuickSwitchMode();
+    const targetIndex = localQuickSwitch ? state.localQuickSwitchIndex : state.selectedIndex;
+
+    if (!localQuickSwitch && targetIndex >= renderedRowLimit && targetIndex < state.results.length) {
+      const prevEnd = dom.resultsList.children.length;
+      renderedRowLimit = Math.min(state.results.length, targetIndex + RENDER_CHUNK_SIZE);
+      for (let i = prevEnd; i < renderedRowLimit; i++) {
+        dom.resultsList.appendChild(
+          createResultRowNode(state.results[i], i, i === targetIndex, false)
+        );
+      }
+    }
+
+    const rows = dom.resultsList.querySelectorAll(".result-row");
+    rows.forEach((rowEl) => {
+      const idx = Number(rowEl.dataset.index);
+      const isSel = idx === targetIndex;
+      rowEl.classList.toggle("is-selected", isSel);
+      rowEl.setAttribute("aria-selected", isSel ? "true" : "false");
+    });
+    scrollSelectedRowIntoView();
+  }
+
   function renderResults() {
     const cardActive = isAiStreamOpen() || isScriptOutputOpen();
     dom.resultsPane.hidden = cardActive;
     if (cardActive) {
+      dom.resultsPane.classList.remove("is-empty");
+      if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
       return;
     }
     dom.resultsPane.classList.toggle("is-split", isInlinePreviewOpen());
@@ -1146,6 +1251,8 @@
 
     const localQuickSwitch = isLocalQuickSwitchMode();
     if (localQuickSwitch) {
+      dom.resultsPane.classList.remove("is-empty");
+      if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
       dom.emptyState.hidden = true;
       const maxIndex = state.quickSwitchFolders.length - 1;
       if (state.localQuickSwitchIndex > maxIndex) state.localQuickSwitchIndex = 0;
@@ -1174,6 +1281,8 @@
     }
 
     if (state.results.length === 0) {
+      dom.resultsPane.classList.add("is-empty");
+      if (dom.launcherShell) dom.launcherShell.classList.add("is-empty");
       const hasQuery = dom.searchInput.value.trim().length > 0 || state.scopeStack.length > 0;
       if (hasQuery) {
         dom.emptyState.hidden = false;
@@ -1188,6 +1297,8 @@
       return;
     }
 
+    dom.resultsPane.classList.remove("is-empty");
+    if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
     dom.emptyState.hidden = true;
 
     const total = state.results.length;
@@ -1204,6 +1315,67 @@
     }
 
     scrollSelectedRowIntoView();
+  }
+
+  function applyPatchedIcons(icons) {
+    if (!Array.isArray(icons) || icons.length === 0) return;
+
+    const patchMap = new Map();
+    for (const entry of icons) {
+      if (!Array.isArray(entry) || entry.length < 2) continue;
+      const id = entry[0] === undefined || entry[0] === null ? "" : String(entry[0]);
+      const uri = sanitizeIconUri(entry[1]);
+      if (id && uri) {
+        patchMap.set(id, uri);
+      }
+    }
+    if (patchMap.size === 0) return;
+
+    const rowsById = new Map();
+    for (let i = 0; i < state.results.length; i++) {
+      const row = state.results[i];
+      if (!row || row.id === undefined || row.id === null) continue;
+      const rowId = String(row.id);
+      const uri = patchMap.get(rowId);
+      if (uri) {
+        row.icon_data_uri = uri;
+        rowsById.set(rowId, row);
+      }
+    }
+
+    if (!dom.resultsList) return;
+    const children = dom.resultsList.children;
+    for (let i = 0; i < children.length; i++) {
+      const rowEl = children[i];
+      if (!rowEl || !rowEl.classList || !rowEl.classList.contains("result-row")) continue;
+      const rowId = rowEl.dataset ? rowEl.dataset.rowId : "";
+      if (!rowId || !patchMap.has(rowId)) continue;
+
+      const uri = patchMap.get(rowId);
+      const row = rowsById.get(rowId) || state.results[Number(rowEl.dataset.index)] || null;
+      const isClipImg = isClipboardImageRow(row, uri);
+      const iconWrap = rowEl.querySelector(".row-icon");
+      if (!iconWrap) continue;
+
+      iconWrap.classList.add("has-img");
+      iconWrap.classList.toggle("row-icon--thumb", isClipImg);
+      rowEl.classList.toggle("is-clipboard-image", isClipImg);
+
+      let img = iconWrap.querySelector("img.row-icon-img");
+      if (img) {
+        img.classList.toggle("row-icon-img--thumb", isClipImg);
+        if (img.src !== uri) {
+          img.src = uri;
+        }
+      } else {
+        iconWrap.textContent = "";
+        img = document.createElement("img");
+        img.className = "row-icon-img" + (isClipImg ? " row-icon-img--thumb" : "");
+        img.src = uri;
+        img.alt = "";
+        iconWrap.appendChild(img);
+      }
+    }
   }
 
   function renderInlinePreview() {
@@ -1228,6 +1400,9 @@
     dom.previewDownloading.hidden = true;
     dom.previewUnavailable.hidden = true;
     dom.previewSheets.hidden = true;
+    if (dom.previewPages) {
+      dom.previewPages.hidden = true;
+    }
     dom.previewMatchBadge.hidden = true;
     dom.previewFormatBadge.hidden = true;
 
@@ -1248,6 +1423,7 @@
       const sheets = Array.isArray(pState.sheet_names) ? pState.sheet_names : [];
       if (sheets.length > 1) {
         dom.previewSheets.hidden = false;
+        dom.previewSheets.setAttribute("aria-label", t("工作表", "Sheets"));
         dom.previewSheets.textContent = "";
         sheets.forEach((name, idx) => {
           const tab = document.createElement("button");
@@ -1261,6 +1437,33 @@
           });
           dom.previewSheets.appendChild(tab);
         });
+      }
+
+      const totalPages = Number(pState.total_pages) || 0;
+      const isPdf = String(pState.format || "").toLowerCase() === "pdf";
+      if (dom.previewPages && isPdf && totalPages > 0) {
+        const rawCur = Number(pState.current_page);
+        const currentPage = Number.isFinite(rawCur) && rawCur >= 1
+          ? Math.min(totalPages, Math.floor(rawCur))
+          : 1;
+        dom.previewPages.hidden = false;
+        dom.previewPages.setAttribute("aria-label", t("PDF 页码导航", "PDF page navigation"));
+        if (dom.previewPagePrev) {
+          dom.previewPagePrev.disabled = currentPage <= 1;
+          dom.previewPagePrev.title = t("上一页", "Previous page");
+          dom.previewPagePrev.setAttribute("aria-label", t("上一页", "Previous page"));
+        }
+        if (dom.previewPageNext) {
+          dom.previewPageNext.disabled = currentPage >= totalPages;
+          dom.previewPageNext.title = t("下一页", "Next page");
+          dom.previewPageNext.setAttribute("aria-label", t("下一页", "Next page"));
+        }
+        if (dom.previewPageIndicator) {
+          dom.previewPageIndicator.textContent = t(
+            `第 ${currentPage} / ${totalPages} 页`,
+            `Page ${currentPage} / ${totalPages}`
+          );
+        }
       }
 
       if (isAllowedPreviewUrl(pState.url)) {
@@ -1531,10 +1734,10 @@
         ]
       : [
           ["↑↓", "Select"],
-          ["↵", "Open/Reveal"],
+          ["↵", "Open"],
           ["Tab", "Scope"],
-          ["Ctrl+Y", "Inline"],
-          ["Space", "Pop-out"],
+          ["Ctrl+Y", "Preview"],
+          ["Space", "Float"],
           ["Ctrl+K", "Actions"],
         ];
 
@@ -1591,6 +1794,7 @@
     if (!isComposing && dom.searchInput.value !== q) {
       dom.searchInput.value = q;
       lastSentQuery = q;
+      state.navigatedSelection = false;
     }
   }
 
@@ -1623,11 +1827,19 @@
     switch (msg.type) {
       case "state_update": {
         const prevQuery = state.query;
+        const prevScopeLen = state.scopeStack.length;
         state.query = String(msg.query || "");
         state.scopeStack = Array.isArray(msg.scope_stack) ? msg.scope_stack : [];
         state.results = Array.isArray(msg.results) ? msg.results : [];
         if (state.query !== prevQuery || state.results.length <= INITIAL_RENDER_LIMIT) {
           renderedRowLimit = INITIAL_RENDER_LIMIT;
+        }
+        if (
+          state.query !== prevQuery ||
+          state.scopeStack.length !== prevScopeLen ||
+          state.results.length === 0
+        ) {
+          state.navigatedSelection = false;
         }
         state.selectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
         state.panelMode = msg.panel_mode || "search";
@@ -1652,6 +1864,17 @@
         renderAll();
         break;
       }
+
+      case "selection_update": {
+        state.selectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
+        updateSelectedRowHighlight();
+        renderHeaderControls();
+        break;
+      }
+
+      case "icons_patched":
+        applyPatchedIcons(msg.icons);
+        break;
 
       case "inline_preview_update":
         state.inlinePreview = msg.state || { type: "hidden" };
@@ -1703,6 +1926,7 @@
 
   function emitQueryChanged() {
     const query = dom.searchInput.value;
+    state.navigatedSelection = false;
     if (query === lastSentQuery) {
       renderHeaderControls();
       renderPinnedSnippets();
@@ -1734,6 +1958,16 @@
     renderPinnedSnippets();
     renderResults();
     renderInlinePreview();
+    postToHost({ type: "dismiss_card" });
+  }
+
+  function closeScriptCard() {
+    state.scriptOutput = null;
+    renderScriptOutputCard();
+    renderPinnedSnippets();
+    renderResults();
+    renderInlinePreview();
+    postToHost({ type: "dismiss_card" });
   }
 
   function handleEscape() {
@@ -1746,15 +1980,11 @@
       return;
     }
     if (isScriptOutputOpen()) {
-      state.scriptOutput = null;
-      renderScriptOutputCard();
-      renderPinnedSnippets();
-      renderResults();
-      renderInlinePreview();
+      closeScriptCard();
       return;
     }
     if (isInlinePreviewOpen()) {
-      postToHost({ type: "toggle_inline_preview" });
+      postToHost({ type: "close_inline_preview" });
       return;
     }
     if (state.scopeStack.length > 0) {
@@ -1784,11 +2014,19 @@
   });
 
   dom.searchInput.addEventListener("input", (e) => {
+    state.navigatedSelection = false;
     if (isImeActive(e)) {
       isComposing = true;
       return;
     }
     emitQueryChanged();
+  });
+
+  // Prevent row clicks from stealing focus from #search-input (keeps IME, Backspace, Ctrl+V & dblclick intact)
+  dom.resultsList.addEventListener("mousedown", (e) => {
+    if (e.target.closest(".result-row")) {
+      e.preventDefault();
+    }
   });
 
   // Header, context, preview, AI, script, and footer button wiring
@@ -1799,6 +2037,7 @@
 
   dom.clearQueryBtn.addEventListener("click", () => {
     dom.searchInput.value = "";
+    state.navigatedSelection = false;
     emitQueryChanged();
     dom.searchInput.focus();
   });
@@ -1835,7 +2074,8 @@
   });
 
   dom.previewCloseBtn.addEventListener("click", () => {
-    postToHost({ type: "toggle_inline_preview" });
+    postToHost({ type: "close_inline_preview" });
+    dom.searchInput.focus();
   });
 
   dom.previewHydrateBtn.addEventListener("click", () => {
@@ -1848,6 +2088,34 @@
   dom.previewCancelDownloadBtn.addEventListener("click", () => {
     postToHost({ type: "cancel_preview_hydration" });
   });
+
+  if (dom.previewPagePrev) {
+    dom.previewPagePrev.addEventListener("click", () => {
+      const p = state.inlinePreview;
+      if (!p || p.type !== "ready") return;
+      const total = Number(p.total_pages) || 0;
+      if (total <= 0) return;
+      const rawCur = Number(p.current_page);
+      const cur = Number.isFinite(rawCur) && rawCur >= 1 ? Math.min(total, Math.floor(rawCur)) : 1;
+      if (cur > 1) {
+        postToHost({ type: "preview_pdf_page", page: cur - 1 });
+      }
+    });
+  }
+
+  if (dom.previewPageNext) {
+    dom.previewPageNext.addEventListener("click", () => {
+      const p = state.inlinePreview;
+      if (!p || p.type !== "ready") return;
+      const total = Number(p.total_pages) || 0;
+      if (total <= 0) return;
+      const rawCur = Number(p.current_page);
+      const cur = Number.isFinite(rawCur) && rawCur >= 1 ? Math.min(total, Math.floor(rawCur)) : 1;
+      if (cur < total) {
+        postToHost({ type: "preview_pdf_page", page: cur + 1 });
+      }
+    });
+  }
 
   dom.aiTargetLang.addEventListener("change", () => {
     const ai = state.aiStream;
@@ -1863,6 +2131,10 @@
 
   dom.aiCancelBtn.addEventListener("click", () => {
     postToHost({ type: "cancel_ai_prompt" });
+    if (state.aiStream) {
+      state.aiStream = Object.assign({}, state.aiStream, { status: "cancelled" });
+      renderAiStreamCard();
+    }
   });
 
   dom.aiRetryBtn.addEventListener("click", () => {
@@ -1906,11 +2178,7 @@
   });
 
   dom.scriptCloseBtn.addEventListener("click", () => {
-    state.scriptOutput = null;
-    renderScriptOutputCard();
-    renderPinnedSnippets();
-    renderResults();
-    renderInlinePreview();
+    closeScriptCard();
     dom.searchInput.focus();
   });
 
@@ -2013,13 +2281,20 @@
       return;
     }
 
-    // Open floating preview: Space when not interacting with form controls, or F4 / Ctrl+Shift+Space anytime
+    // Open floating preview: Space when navigated onto a previewable row (or outside inputs),
+    // or F4 / Ctrl+Shift+Space anytime.
     const isSpaceKey = e.code === "Space" || key === " ";
     const inputFocused = document.activeElement === dom.searchInput;
+    const noModifiers = !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
+    const canSpacePreview =
+      noModifiers &&
+      isSpaceKey &&
+      hasSelectedPreviewableRow() &&
+      ((inputFocused && state.navigatedSelection) || !isInteractiveFormControlFocused());
     if (
       key === "F4" ||
       (e.ctrlKey && e.shiftKey && isSpaceKey) ||
-      (!isInteractiveFormControlFocused() && isSpaceKey && !e.ctrlKey && !e.altKey && !e.metaKey)
+      canSpacePreview
     ) {
       e.preventDefault();
       postToHost({ type: "open_floating_preview" });
@@ -2030,17 +2305,19 @@
     if (isLocalQuickSwitchMode()) {
       if (key === "ArrowDown") {
         e.preventDefault();
+        state.navigatedSelection = true;
         state.localQuickSwitchIndex =
           (state.localQuickSwitchIndex + 1) % state.quickSwitchFolders.length;
-        renderResults();
+        updateSelectedRowHighlight();
         return;
       }
       if (key === "ArrowUp") {
         e.preventDefault();
+        state.navigatedSelection = true;
         state.localQuickSwitchIndex =
           (state.localQuickSwitchIndex - 1 + state.quickSwitchFolders.length) %
           state.quickSwitchFolders.length;
-        renderResults();
+        updateSelectedRowHighlight();
         return;
       }
       if (key === "Enter") {
@@ -2064,11 +2341,13 @@
     // Selection navigation (ArrowUp / ArrowDown)
     if (key === "ArrowDown") {
       e.preventDefault();
+      state.navigatedSelection = true;
       postToHost({ type: "move_selection", delta: 1 });
       return;
     }
     if (key === "ArrowUp") {
       e.preventDefault();
+      state.navigatedSelection = true;
       postToHost({ type: "move_selection", delta: -1 });
       return;
     }

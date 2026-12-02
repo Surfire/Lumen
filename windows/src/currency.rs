@@ -247,32 +247,9 @@ pub struct CurrencyRateStore {
 }
 
 impl CurrencyRateStore {
-    /// Returns the default cache file path (`%LOCALAPPDATA%\Lumen\currency-rates.json` on Windows).
+    /// Returns the default cache file path (portable or per-user).
     pub fn default_cache_path() -> PathBuf {
-        #[cfg(windows)]
-        {
-            if let Some(dir) = std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return dir.join("Lumen").join("currency-rates.json");
-            }
-            if let Some(profile) = std::env::var_os("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return profile
-                    .join("AppData")
-                    .join("Local")
-                    .join("Lumen")
-                    .join("currency-rates.json");
-            }
-        }
-        let base = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        base.join(".lumen").join("currency-rates.json")
+        crate::paths::lumen_data_dir().join("currency-rates.json")
     }
 
     /// Loads cached exchange rates from the default path or falls back to built-in 31 rates.

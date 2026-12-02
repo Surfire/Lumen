@@ -201,6 +201,20 @@
 
         <div id="preview-sheets" class="preview-sheets" role="tablist" aria-label="工作表" hidden></div>
 
+        <div id="preview-pages" class="preview-pages" role="navigation" hidden>
+          <button id="preview-page-prev" class="preview-page-btn" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M10 3.5L5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <span id="preview-page-indicator" class="preview-page-indicator"></span>
+          <button id="preview-page-next" class="preview-page-btn" type="button">
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+
         <div id="preview-body" class="preview-body">
           <div id="preview-loading" class="preview-state-card" hidden>
             <div class="preview-spinner" aria-hidden="true"></div>
@@ -272,13 +286,13 @@
         <div id="footer-legend" class="footer-legend">
           <span class="legend-item"><kbd>↑↓</kbd><span>选择</span></span>
           <span class="legend-sep">·</span>
-          <span class="legend-item"><kbd>↵</kbd><span>默认打开/定位</span></span>
+          <span class="legend-item"><kbd>↵</kbd><span>打开/定位</span></span>
           <span class="legend-sep">·</span>
           <span class="legend-item"><kbd>Tab</kbd><span>进目录</span></span>
           <span class="legend-sep">·</span>
-          <span class="legend-item"><kbd>Ctrl+Y</kbd><span>内嵌预览</span></span>
+          <span class="legend-item"><kbd>Ctrl+Y</kbd><span>预览</span></span>
           <span class="legend-sep">·</span>
-          <span class="legend-item"><kbd>空格</kbd><span>独立预览</span></span>
+          <span class="legend-item"><kbd>空格</kbd><span>弹窗</span></span>
           <span class="legend-sep">·</span>
           <span class="legend-item"><kbd>Ctrl+K</kbd><span>动作</span></span>
         </div>

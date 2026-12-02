@@ -36,6 +36,7 @@ const APP_PDF_HELPER: &str = "LumenPdfExtractor";
 const APP_IMAGE_OCR_HELPER: &str = "LumenImageOcrExtractor";
 // Bump this only when PDF extraction changes the indexed text format. Binary
 // rebuilds, code signatures and app installs are compatible with this ID.
+#[cfg_attr(windows, allow(dead_code))]
 const APP_PDF_FORMAT: &str = "lumen-pdf:pdfkit-text-v2";
 
 fn is_app_pdf_helper(path: &Path) -> bool {
@@ -147,13 +148,27 @@ impl ImageOcrExtractor {
 }
 
 #[derive(PartialEq, Eq)]
+enum PdfBackend {
+    #[cfg_attr(windows, allow(dead_code))]
+    Bundled {
+        executable: PathBuf,
+        binary_stamp: String,
+    },
+    Manual {
+        executable: PathBuf,
+    },
+    #[cfg(any(windows, test))]
+    BuiltinWindows,
+}
+
+#[derive(PartialEq, Eq)]
 pub(super) struct PdfExtractor {
-    executable: PathBuf,
+    backend: PdfBackend,
     format: String,
-    bundled_binary: Option<String>,
 }
 
 impl PdfExtractor {
+    #[cfg_attr(windows, allow(dead_code))]
     fn bundled() -> Result<Self> {
         let engine = fs::canonicalize(std::env::current_exe()?)?;
         let executable = engine.with_file_name(APP_PDF_HELPER);
@@ -161,20 +176,31 @@ impl PdfExtractor {
             is_app_pdf_helper(&executable),
             "--bundled-pdf-helper must be run from the app's Contents/Resources"
         );
-        let bundled_binary = Self::bundled_binary_stamp(&executable)?;
+        let binary_stamp = Self::bundled_binary_stamp(&executable)?;
         Ok(Self {
-            executable,
+            backend: PdfBackend::Bundled {
+                executable,
+                binary_stamp,
+            },
             format: APP_PDF_FORMAT.into(),
-            bundled_binary: Some(bundled_binary),
         })
     }
 
     fn manual(path: &Path) -> Self {
         let metadata = fs::metadata(path).ok();
         Self {
-            executable: path.to_owned(),
+            backend: PdfBackend::Manual {
+                executable: path.to_owned(),
+            },
             format: format!("{path:?}:{:?}", metadata.as_ref().map(stamp)),
-            bundled_binary: None,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn builtin_windows() -> Self {
+        Self {
+            backend: PdfBackend::BuiltinWindows,
+            format: "lumen-pdf:builtin-v1".into(),
         }
     }
 
@@ -188,18 +214,22 @@ impl PdfExtractor {
         Ok(stamp(&metadata))
     }
 
-    fn executable(&self) -> Result<&Path> {
-        if let Some(binary) = &self.bundled_binary {
+    fn verify(&self) -> Result<()> {
+        if let PdfBackend::Bundled {
+            executable,
+            binary_stamp,
+        } = &self.backend
+        {
             ensure!(
-                *binary == Self::bundled_binary_stamp(&self.executable)?,
+                *binary_stamp == Self::bundled_binary_stamp(executable)?,
                 "bundled PDF extractor changed while running; restart from the current app"
             );
         }
-        Ok(&self.executable)
+        Ok(())
     }
 
     fn can_restamp_legacy(&self, previous: &str, document_stamp: &str) -> bool {
-        self.bundled_binary.is_some()
+        matches!(self.backend, PdfBackend::Bundled { .. })
             && split_document_version(previous).is_some_and(|(prev_stamp, ext)| {
                 stamp_matches(prev_stamp, document_stamp) && ext.starts_with('"')
             })
@@ -369,9 +399,27 @@ impl Coverage {
         let database = platform::filesystem_spelling(&database);
         let sidecars = INDEX_SIDECARS.map(|suffix| with_suffix(&database, suffix));
         let pdf = if managed {
-            Some(PdfExtractor::bundled()?)
+            #[cfg(windows)]
+            {
+                Some(PdfExtractor::builtin_windows())
+            }
+            #[cfg(not(windows))]
+            {
+                Some(PdfExtractor::bundled()?)
+            }
         } else {
-            scope.pdf_helper.as_deref().map(PdfExtractor::manual)
+            #[cfg(windows)]
+            {
+                scope
+                    .pdf_helper
+                    .as_deref()
+                    .map(PdfExtractor::manual)
+                    .or_else(|| scope.documents.then(PdfExtractor::builtin_windows))
+            }
+            #[cfg(not(windows))]
+            {
+                scope.pdf_helper.as_deref().map(PdfExtractor::manual)
+            }
         };
         Ok(Self {
             scope,
@@ -2444,7 +2492,7 @@ fn read_document_with_env(
         if kind == DocumentKind::Pdf
             && let Some(pdf) = &coverage.pdf
         {
-            pdf.executable()?;
+            pdf.verify()?;
         }
         let body = match extracted {
             Err(error)
@@ -2617,7 +2665,7 @@ pub(super) fn extract_document(
         .flatten();
     let result = kind.extract(path, meta, pdf);
     if let Some(pdf) = pdf {
-        pdf.executable()?;
+        pdf.verify()?;
     }
     result
 }
@@ -2927,9 +2975,17 @@ pub(crate) fn with_test_pdf_timeout<R>(timeout: std::time::Duration, f: impl FnO
     f()
 }
 
-fn extract_pdf(bytes: Vec<u8>, helper: &PdfExtractor) -> Result<crate::content::Extracted> {
-    let mut command = Command::new(helper.executable()?);
-    let pages = helper.bundled_binary.is_some();
+pub(super) fn extract_pdf(
+    bytes: Vec<u8>,
+    helper: &PdfExtractor,
+) -> Result<crate::content::Extracted> {
+    let (executable, pages) = match &helper.backend {
+        #[cfg(any(windows, test))]
+        PdfBackend::BuiltinWindows => return crate::pdf_text::extract(&bytes),
+        PdfBackend::Bundled { executable, .. } => (executable, true),
+        PdfBackend::Manual { executable } => (executable, false),
+    };
+    let mut command = Command::new(executable);
     if pages {
         command.arg("--pages-v1");
     }
@@ -2963,6 +3019,12 @@ fn run_extractor(
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -3866,7 +3928,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(touched_mtime, 1_700_000_000);
-        // Verify pinyin populated accurately on renamed Han file (empty stubs on non-macOS).
+        // Verify pinyin populated accurately on renamed Han file across all platforms.
         let (full, initials): (String, String) = conn
             .query_row(
                 "SELECT full,initials FROM item WHERE display='房颤入组-05-08.txt'",
@@ -3874,12 +3936,8 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        if cfg!(target_os = "macos") {
-            assert_eq!(full, "fangchanruzu0508txt");
-            assert_eq!(initials, "fcrz00t");
-        } else {
-            assert!(full.is_empty() && initials.is_empty());
-        }
+        assert_eq!(full, "fangchanruzu0508txt");
+        assert_eq!(initials, "fcrz00t");
 
         // Overlapping roots on non-cold rescan must preserve exact distinct item count.
         let overlap_scope = Scope {

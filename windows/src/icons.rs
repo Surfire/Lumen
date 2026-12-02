@@ -93,6 +93,41 @@ impl FileIconCache {
         guard.get(&normalized).and_then(|value| value.clone())
     }
 
+    /// Returns a cached PNG `data:image/png;base64,...` icon for `path` without touching Win32 Shell APIs.
+    pub fn cached_icon_for_path(
+        &self,
+        path: &str,
+        is_dir: bool,
+        is_placeholder: bool,
+    ) -> Option<String> {
+        let (key, _) = classify_icon_key(path, is_dir, is_placeholder);
+        let guard = self.entries.lock().ok()?;
+        guard.get(&key).and_then(|value| value.clone())
+    }
+
+    /// Returns `true` when `path`'s icon key is already present in cache (including negative misses).
+    pub fn is_cached_for_path(&self, path: &str, is_dir: bool, is_placeholder: bool) -> bool {
+        let (key, _) = classify_icon_key(path, is_dir, is_placeholder);
+        self.entries
+            .lock()
+            .is_ok_and(|guard| guard.contains_key(&key))
+    }
+
+    /// Returns deduplicated normalized cache keys not yet present in cache.
+    pub fn missing_icon_keys(&self, items: &[(&str, bool, bool)]) -> Vec<String> {
+        let Ok(guard) = self.entries.lock() else {
+            return Vec::new();
+        };
+        let mut missing = Vec::new();
+        for &(path, is_dir, is_placeholder) in items {
+            let (key, _) = classify_icon_key(path, is_dir, is_placeholder);
+            if !guard.contains_key(&key) && !missing.contains(&key) {
+                missing.push(key);
+            }
+        }
+        missing
+    }
+
     /// Returns a PNG `data:image/png;base64,...` icon for `path` without hydrating cloud-only files.
     pub fn icon_for_path(&self, path: &str, is_dir: bool, is_placeholder: bool) -> Option<String> {
         self.icon_for_path_with(path, is_dir, is_placeholder, |p, lookup| {
@@ -355,6 +390,22 @@ mod tests {
         assert_eq!(exe_a.as_deref(), Some("data:image/png;base64,ALPHA"));
         assert_eq!(exe_b.as_deref(), Some("data:image/png;base64,BETA"));
         assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            cache
+                .cached_icon_for_path(r"C:\Tools\ALPHA.EXE", false, false)
+                .as_deref(),
+            Some("data:image/png;base64,ALPHA")
+        );
+        assert!(cache.is_cached_for_path(r"C:\Tools\alpha.exe", false, false));
+        assert!(!cache.is_cached_for_path(r"C:\Docs\notes.md", false, false));
+        assert_eq!(
+            cache.missing_icon_keys(&[
+                (r"C:\Docs\a.pdf", false, false),
+                (r"C:\Docs\notes.md", false, false),
+                (r"D:\Other\readme.MD", false, false),
+            ]),
+            vec![".md".to_string()]
+        );
     }
 
     #[cfg(windows)]

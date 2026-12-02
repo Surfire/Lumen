@@ -372,18 +372,10 @@ mod native {
         id: FileIdUnion,
     }
 
+    use crate::platform::windows::{CloseHandle, CreateFileW, DeviceIoControl};
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CreateFileW(
-            lp_file_name: *const u16,
-            dw_desired_access: u32,
-            dw_share_mode: u32,
-            lp_security_attributes: *const c_void,
-            dw_creation_disposition: u32,
-            dw_flags_and_attributes: u32,
-            h_template_file: Handle,
-        ) -> Handle;
-        fn CloseHandle(h_object: Handle) -> i32;
         fn CreateEventW(
             lp_event_attributes: *const c_void,
             b_manual_reset: i32,
@@ -414,16 +406,6 @@ mod native {
             lp_bytes_returned: *mut u32,
             lp_overlapped: *mut Overlapped,
             lp_completion_routine: *const c_void,
-        ) -> i32;
-        fn DeviceIoControl(
-            h_device: Handle,
-            dw_io_control_code: u32,
-            lp_in_buffer: *const c_void,
-            n_in_buffer_size: u32,
-            lp_out_buffer: *mut c_void,
-            n_out_buffer_size: u32,
-            lp_bytes_returned: *mut u32,
-            lp_overlapped: *mut Overlapped,
         ) -> i32;
         fn OpenFileById(
             h_volume_hint: Handle,

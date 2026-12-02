@@ -292,10 +292,11 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "0.8.0-rc.1"
+version = "0.8.0-rc.2"
 dependencies = [
  "anyhow",
  "clap",
+ "flate2",
  "libc",
  "quick-xml",
  "rusqlite",
@@ -308,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-win"
-version = "0.8.0-rc.1"
+version = "0.8.0-rc.2"
 dependencies = [
  "anyhow",
  "lumen",

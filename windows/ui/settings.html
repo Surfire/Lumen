@@ -97,7 +97,7 @@
                 </div>
               </div>
               <div id="hotkey-conflict-banner" class="alert-banner alert-warn" hidden></div>
-              <p id="hotkey-help-note" class="note" data-i18n-zh="点击「录制…」后按下带 Ctrl / Alt / Shift / Win 的组合键，按 Esc 取消录制。" data-i18n-en="Click Record…, then press a key combination with Ctrl / Alt / Shift / Win. Press Esc to cancel.">点击「录制…」后按下带 Ctrl / Alt / Shift / Win 的组合键，按 Esc 取消录制。</p>
+              <p id="hotkey-help-note" class="note" data-i18n-zh="点击「录制…」后按下带 Ctrl / Alt / Shift / Win 的组合键，按 Esc 取消录制。在远程桌面或快捷键冲突时，可改用 Ctrl+Space 或 Alt+Q。" data-i18n-en="Click Record…, then press a key combination with Ctrl / Alt / Shift / Win (Esc cancels). In Remote Desktop or on conflict, try Ctrl+Space or Alt+Q.">点击「录制…」后按下带 Ctrl / Alt / Shift / Win 的组合键，按 Esc 取消录制。在远程桌面或快捷键冲突时，可改用 Ctrl+Space 或 Alt+Q。</p>
             </article>
 
             <article class="card">
@@ -338,20 +338,9 @@
 
             <article class="card">
               <details id="mft-disclosure" class="disclosure">
-                <summary data-i18n-zh="高级：NTFS MFT 快速索引服务（可选）" data-i18n-en="Advanced: NTFS MFT Acceleration (Opt-in)">高级：NTFS MFT 快速索引服务（可选）</summary>
+                <summary data-i18n-zh="诊断：NTFS 变更日志与卷访问状态" data-i18n-en="Diagnostics: NTFS Journal &amp; Volume Access">诊断：NTFS 变更日志与卷访问状态</summary>
                 <div class="disclosure-body">
-                  <div class="well">
-                    <div class="row-between">
-                      <div>
-                        <div class="row-label" data-i18n-zh="启用 NTFS MFT 快速枚举" data-i18n-en="Enable NTFS MFT Acceleration">启用 NTFS MFT 快速枚举</div>
-                        <div class="row-sub" data-i18n-zh="完全可选且绝不弹出 UAC 提权提示；若权限不足将自动回退至常规枚举（无需管理员）。" data-i18n-en="Opt-in with zero UAC prompts. Automatically falls back to standard user-mode enumeration if direct MFT access requires elevation.">完全可选且绝不弹出 UAC 提权提示；若权限不足将自动回退至常规枚举（无需管理员）。</div>
-                      </div>
-                      <label class="switch">
-                        <input id="mft-acceleration-toggle" type="checkbox" />
-                        <span class="switch-slider"></span>
-                      </label>
-                    </div>
-                  </div>
+                  <p class="note" data-i18n-zh="只读显示各固定 NTFS 驱动器的变更日志（USN Journal）与卷句柄访问能力；Lumen 默认以普通用户权限运行，绝不弹出 UAC 提权。" data-i18n-en="Read-only diagnostics for fixed NTFS drive USN journal and volume handle access. Lumen runs in standard user mode with zero UAC prompts.">只读显示各固定 NTFS 驱动器的变更日志（USN Journal）与卷句柄访问能力；Lumen 默认以普通用户权限运行，绝不弹出 UAC 提权。</p>
                   <div id="mft-volumes-list" class="well list-stack"></div>
                 </div>
               </details>
@@ -406,6 +395,17 @@
                   </div>
                 </div>
                 <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="gemma-mirror-select" class="row-label" data-i18n-zh="模型下载镜像源" data-i18n-en="Download Mirror">模型下载镜像源</label>
+                    <div class="row-sub" data-i18n-zh="下载受限时可切换至国内镜像，或导入离线模型文件。" data-i18n-en="Switch mirror if downloads are slow, or import local model files offline.">下载受限时可切换至国内镜像，或导入离线模型文件。</div>
+                  </div>
+                  <select id="gemma-mirror-select" class="field-select" aria-label="模型下载镜像源">
+                    <option value="huggingface">HuggingFace</option>
+                    <option value="hf_mirror" data-i18n-zh="HF-Mirror (国内镜像)" data-i18n-en="HF-Mirror (China Mirror)">HF-Mirror (国内镜像)</option>
+                  </select>
+                </div>
+                <div class="hairline"></div>
                 <div class="path-col">
                   <div class="well-kicker" data-i18n-zh="本地模型目录" data-i18n-en="LOCAL MODEL DIRECTORY">本地模型目录</div>
                   <div id="gemma-home-dir" class="mono-path">%LOCALAPPDATA%\Lumen\Gemma2</div>
@@ -421,9 +421,43 @@
               <div class="btn-row">
                 <button id="gemma-index-btn" class="btn btn-primary" type="button" data-i18n-zh="验证并建立索引" data-i18n-en="Verify &amp; Index">验证并建立索引</button>
                 <button id="gemma-download-btn" class="btn btn-secondary" type="button" data-i18n-zh="下载模型" data-i18n-en="Download Models">下载模型</button>
+                <button id="gemma-import-btn" class="btn btn-secondary" type="button" data-i18n-zh="导入本地文件 (.gguf / .zip)" data-i18n-en="Import Local File (.gguf / .zip)">导入本地文件 (.gguf / .zip)</button>
                 <button id="gemma-open-dir-btn" class="btn btn-secondary" type="button" data-i18n-zh="打开目录" data-i18n-en="Open Folder">打开目录</button>
                 <button id="gemma-refresh-btn" class="btn btn-secondary" type="button" data-i18n-zh="刷新" data-i18n-en="Refresh">刷新</button>
               </div>
+            </article>
+
+            <article class="card">
+              <details id="local-openai-disclosure" class="disclosure">
+                <summary data-i18n-zh="高级：本地 OpenAI 兼容文本向量后端（Ollama / oMLX）" data-i18n-en="Advanced: Local OpenAI Text Embedding (Ollama / oMLX)">高级：本地 OpenAI 兼容文本向量后端（Ollama / oMLX）</summary>
+                <div class="disclosure-body">
+                  <p class="note" data-i18n-zh="可使用本地 Ollama / oMLX 兼容的 /v1/embeddings 接口替代内置模型执行文本语义向量计算（图像向量仍由内置 EmbeddingGemma 2 负责）。" data-i18n-en="Use a local Ollama / oMLX OpenAI-compatible /v1/embeddings endpoint for text semantic vectors (image vectors remain powered by EmbeddingGemma 2).">可使用本地 Ollama / oMLX 兼容的 /v1/embeddings 接口替代内置模型执行文本语义向量计算（图像向量仍由内置 EmbeddingGemma 2 负责）。</p>
+                  <div class="well form-stack">
+                    <div class="row-between">
+                      <label for="embedding-backend-select" class="row-label" data-i18n-zh="文本向量后端" data-i18n-en="Embedding Backend">文本向量后端</label>
+                      <select id="embedding-backend-select" class="field-select" aria-label="文本向量后端">
+                        <option value="gemma" data-i18n-zh="内置 EmbeddingGemma 2（支持搜图）" data-i18n-en="Local EmbeddingGemma 2">内置 EmbeddingGemma 2（支持搜图）</option>
+                        <option value="local_openai" data-i18n-zh="本地 OpenAI 兼容服务" data-i18n-en="Local OpenAI-Compatible">本地 OpenAI 兼容服务</option>
+                      </select>
+                    </div>
+                    <div class="split-grid">
+                      <div class="field-group">
+                        <label for="local-openai-url-input" class="field-label" data-i18n-zh="本地服务基址 (Base URL)" data-i18n-en="Local Base URL">本地服务基址 (Base URL)</label>
+                        <input id="local-openai-url-input" class="field-input" type="url" placeholder="http://127.0.0.1:11434/v1" />
+                      </div>
+                      <div class="field-group">
+                        <label for="local-openai-model-input" class="field-label" data-i18n-zh="向量模型名称" data-i18n-en="Embedding Model">向量模型名称</label>
+                        <input id="local-openai-model-input" class="field-input" type="text" placeholder="nomic-embed-text" />
+                      </div>
+                    </div>
+                    <div id="local-openai-status" class="note" hidden></div>
+                    <div class="btn-row">
+                      <button id="local-openai-save-btn" class="btn btn-primary" type="button" data-i18n-zh="保存向量配置" data-i18n-en="Save Embedding Config">保存向量配置</button>
+                      <button id="local-openai-test-btn" class="btn btn-secondary" type="button" data-i18n-zh="测试连接" data-i18n-en="Test Connection">测试连接</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
             </article>
 
             <article class="card">
@@ -740,6 +774,17 @@
                   <span class="row-label" data-i18n-zh="当前版本" data-i18n-en="Current Version">当前版本</span>
                   <span id="update-current-version" class="mono-value">v1.0.0</span>
                 </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="auto-check-updates-toggle" class="row-label" data-i18n-zh="自动检查更新" data-i18n-en="Auto Check Updates">自动检查更新</label>
+                    <div class="row-sub" data-i18n-zh="启动时静默检查 GitHub Releases 新版本（下载与安装仍需手动确认并校验 SHA-256）。" data-i18n-en="Silently check GitHub Releases for new versions on startup (downloads and installs remain manual with SHA-256 verification).">启动时静默检查 GitHub Releases 新版本（下载与安装仍需手动确认并校验 SHA-256）。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="auto-check-updates-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
                 <div id="update-notes-wrap" hidden>
                   <div class="hairline"></div>
                   <div class="well-kicker" data-i18n-zh="更新说明" data-i18n-en="RELEASE NOTES">更新说明</div>
@@ -769,7 +814,10 @@
                 <div>
                   <div class="about-name">Lumen</div>
                   <div id="about-meta" class="about-meta">版本 1.0.0 · Windows 原生搜索启动器 · MIT 许可证</div>
-                  <div id="about-data-dir" class="mono-path"></div>
+                  <div class="about-data-dir-row">
+                    <div id="about-data-dir" class="mono-path"></div>
+                    <span id="about-portable-badge" class="badge">标准安装</span>
+                  </div>
                 </div>
               </div>
             </article>
@@ -789,6 +837,22 @@
                 <div class="ref-row"><kbd>Ctrl+Shift+⌫</kbd><span data-i18n-zh="清除当前捕获上下文" data-i18n-en="Strip captured context">清除当前捕获上下文</span></div>
               </div>
             </article>
+
+            <div class="about-colophon-wrap">
+              <div id="about-colophon" class="about-colophon" aria-label="用爱和 Gemini 打造">
+                <svg class="about-colophon-heart" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M8 13.7s-5.3-3.3-5.3-7.1A3.1 3.1 0 0 1 8 4.4a3.1 3.1 0 0 1 5.3 2.2c0 3.8-5.3 7.1-5.3 7.1Z" fill="currentColor" />
+                </svg>
+                <span class="about-colophon-text">
+                  <span data-i18n-zh="用爱和" data-i18n-en="Built with love and">用爱和</span>
+                  <span class="about-colophon-brand">Gemini</span>
+                  <span id="about-colophon-suffix" data-i18n-zh="打造" data-i18n-en="">打造</span>
+                </span>
+                <svg class="about-colophon-sparkles" viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M9.5 1.8l1 2.7 2.7 1-2.7 1-1 2.7-1-2.7-2.7-1 2.7-1 1-2.7ZM4 8.8l.65 1.65L6.3 11.1l-1.65.65L4 13.4l-.65-1.65-1.65-.65 1.65-.65L4 8.8Z" fill="currentColor" />
+                </svg>
+              </div>
+            </div>
           </section>
 
         </div>

@@ -2688,21 +2688,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if updateItem?.title != updateTitle { updateItem?.title = updateTitle }
         if let button = statusItem?.button {
             let silent = commands.visibleExecution == nil ? commands.execution : nil
-            let symbol = statusBarSymbol
-            if statusSymbol != symbol {
-                button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-                button.image?.isTemplate = true
-                statusSymbol = symbol
-            }
-            let title = statusBarTitle
-            if button.title != title { button.title = title }
             let summary = ["Lumen", silent?.status(chinese: model.zh) ?? activity, metrics].compactMap { $0 }.joined(separator: " · ")
-            if button.toolTip != summary {
-                button.toolTip = summary
-                button.setAccessibilityLabel(summary)
-            }
+            applyStatusBarButtonPresentation(button, symbol: statusBarSymbol, title: statusBarTitle, summary: summary)
         }
         if model.scopePending, imageSearch.building { imageSearch.stop() }
+    }
+
+    func applyStatusBarButtonPresentation(_ button: NSButton, symbol: String, title: String, summary: String) {
+        if statusSymbol != symbol {
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            button.image?.isTemplate = true
+            statusSymbol = symbol
+        }
+        if button.title != title { button.title = title }
+        // Never assign NSStatusBarButton.toolTip: AppKit's NSToolTipManager can orphan a
+        // floating tooltip pill on the desktop during background status updates, auto-hide
+        // menu bar transitions, or multi-display switches. Keep status in the menu & AX label.
+        if button.toolTip != nil { button.toolTip = nil }
+        if button.accessibilityLabel() != summary {
+            button.setAccessibilityLabel(summary)
+        }
     }
 
     private var bothSemanticQueuesPending: Bool {

@@ -1279,6 +1279,7 @@ final class LauncherSmoke {
         async let indexApplyStatusChecks: Void = verifyIndexApplyAndStatusRegressions()
         _ = try await (engineChecks, bgEmbedChecks, phase1Checks, indexApplyStatusChecks)
         try verifyWindowSplitRatioRegressions()
+        try verifyWindowUnreachableAndStatusTooltipRegressions(app)
         try await verifyPhase2Regressions(app)
         try await verifyPhase3Regressions(app)
         try await verifyBuild33Phase1Regressions(app)
@@ -6152,6 +6153,141 @@ final class LauncherSmoke {
         print("Window split ratio regressions passed (parse, weighted 1/2/3/4+ layouts, portrait, reflow, AX spatial order + restore, LaunchCatalog)")
     }
 
+    private func verifyWindowUnreachableAndStatusTooltipRegressions(_ app: AppDelegate) throws {
+        let planner = WindowLayoutPlanner(displays: [
+            .init(frame: CGRect(x: 0, y: 0, width: 1800, height: 1169),
+                  visibleFrame: CGRect(x: 0, y: 62, width: 1800, height: 1068)),
+            .init(frame: CGRect(x: 0, y: 1169, width: 3008, height: 1692),
+                  visibleFrame: CGRect(x: 0, y: 1169, width: 3008, height: 1692)),
+        ])
+        let agy1Orig = CGRect(x: 0, y: 39, width: 900, height: 1068)
+        let agy2Orig = CGRect(x: 900, y: 39, width: 900, height: 1068)
+        let orcaOrig = CGRect(x: 1504, y: -1662, width: 1504, height: 1662)
+        let edgeBounds = CGRect(x: 156, y: -1521, width: 1080, height: 1260)
+
+        let adapter = SmokeWindowAccess()
+        adapter.trusted = true
+        let access = AXWindowAccess(adapter: adapter)
+
+        func resetTwoDisplayFixture() {
+            adapter.states = [
+                1: .init(frame: agy1Orig),
+                2: .init(frame: agy2Orig),
+                3: .init(frame: orcaOrig),
+            ]
+            adapter.onScreen = [1, 2, 3]
+            adapter.windowsByPID = [
+                42_001: (focused: 1, main: 1),
+                49_045: (focused: 3, main: 3),
+                603: (focused: nil, main: nil),
+            ]
+            adapter.unreachableWindows = [
+                UnreachableOnScreenWindow(pid: 603, appName: "Microsoft Edge", frame: edgeBounds, apiDisabled: true),
+            ]
+            adapter.frontmostBoundsByPID = [
+                42_001: agy1Orig,
+                49_045: orcaOrig,
+                603: edgeBounds,
+            ]
+            adapter.apiDisabledApps = [603: "Microsoft Edge"]
+        }
+
+        // 1. Single-window command targeting an AX-disabled app reports appAccessibilityUnavailable + bilingual copy.
+        resetTwoDisplayFixture()
+        let writeCountBefore1 = adapter.writes.count
+        let singleEdgeIssue = access.perform(.leftHalf, targetPID: 603, planner: planner)
+        try check(singleEdgeIssue == .appAccessibilityUnavailable("Microsoft Edge") && adapter.writes.count == writeCountBefore1,
+                  "leftHalf targeting AX-disabled Edge returned \(String(describing: singleEdgeIssue))")
+        let savedLang = app.model.language
+        defer { app.model.language = savedLang }
+        app.model.language = "zh"
+        let zhTitle = WindowActionIssue.appAccessibilityUnavailable("Microsoft Edge").title(app.model)
+        app.model.language = "en"
+        let enTitle = WindowActionIssue.appAccessibilityUnavailable("Microsoft Edge").title(app.model)
+        app.model.language = savedLang
+        try check(zhTitle.contains("Microsoft Edge") && zhTitle.contains("重启") &&
+                  enTitle.contains("Microsoft Edge") && enTitle.lowercased().contains("relaunch"),
+                  "Unexpected localized appAccessibilityUnavailable copy: \(zhTitle) | \(enTitle)")
+
+        // 2. autoTile & autoTileRatio targeting AX-disabled Edge on Display 1 must NOT cross-fallback to Display 0 or move Orca.
+        resetTwoDisplayFixture()
+        let writeCountBefore2 = adapter.writes.count
+        let r21 = WindowSplitRatio.parse("21")!
+        let tileEdgeIssue = access.perform(.autoTile, targetPID: 603, planner: planner)
+        let ratioEdgeIssue = access.perform(.autoTileRatio(r21), targetPID: 603, planner: planner)
+        try check(tileEdgeIssue == .appAccessibilityUnavailable("Microsoft Edge") &&
+                  ratioEdgeIssue == .appAccessibilityUnavailable("Microsoft Edge") &&
+                  adapter.writes.count == writeCountBefore2 &&
+                  adapter.states[1]?.frame == agy1Orig &&
+                  adapter.states[2]?.frame == agy2Orig &&
+                  adapter.states[3]?.frame == orcaOrig,
+                  "autoTile targeting AX-disabled Edge mutated windows or leaked displays: \(String(describing: tileEdgeIssue)) / \(String(describing: ratioEdgeIssue))")
+
+        // 3. autoTile targeting healthy Orca on Display 1 alongside AX-disabled Edge must abort rather than blowing Orca up alone.
+        resetTwoDisplayFixture()
+        let writeCountBefore3 = adapter.writes.count
+        let tileOrcaIssue = access.perform(.autoTile, targetPID: 49_045, planner: planner)
+        try check(tileOrcaIssue == .appAccessibilityUnavailable("Microsoft Edge") &&
+                  adapter.writes.count == writeCountBefore3 &&
+                  adapter.states[3]?.frame == orcaOrig,
+                  "autoTile with Orca alongside AX-disabled Edge should fail cleanly: \(String(describing: tileOrcaIssue))")
+
+        // 4. Single-window command targeting healthy Orca on Display 1 continues working normally.
+        resetTwoDisplayFixture()
+        try check(access.perform(.leftHalf, targetPID: 49_045, planner: planner) == nil &&
+                  adapter.states[3]?.frame == CGRect(x: 0, y: -1692, width: 1504, height: 1692),
+                  "leftHalf on healthy Orca alongside AX-disabled Edge failed: \(String(describing: adapter.states[3]?.frame))")
+
+        // 5. autoTile targeting Display 0 (Antigravity) ignores AX-disabled Edge on Display 1 and tiles Display 0 cleanly.
+        resetTwoDisplayFixture()
+        adapter.states[1]?.frame = CGRect(x: 20, y: 50, width: 1000, height: 800)
+        adapter.states[2]?.frame = CGRect(x: 700, y: 100, width: 1000, height: 800)
+        try check(access.perform(.autoTile, targetPID: 42_001, planner: planner) == nil &&
+                  adapter.states[1]?.frame == agy1Orig &&
+                  adapter.states[2]?.frame == agy2Orig &&
+                  adapter.states[3]?.frame == orcaOrig,
+                  "autoTile on Display 0 did not stay isolated from Display 1 Edge")
+
+        // 6. Frontmost non-apiDisabled ineligible window (e.g. fullscreen pid=700 on Display 1) anchors Display 1 instead of touching Display 0.
+        resetTwoDisplayFixture()
+        adapter.states[1]?.frame = CGRect(x: 20, y: 50, width: 1000, height: 800)
+        adapter.onScreen = [1, 2]
+        adapter.unreachableWindows = []
+        adapter.apiDisabledApps = [:]
+        adapter.windowsByPID[700] = (focused: nil, main: nil)
+        adapter.frontmostBoundsByPID[700] = CGRect(x: 0, y: -1692, width: 3008, height: 1692)
+        let writeCountBefore6 = adapter.writes.count
+        let fullscreenTargetIssue = access.perform(.autoTile, targetPID: 700, planner: planner)
+        try check(fullscreenTargetIssue == .noWindow &&
+                  adapter.writes.count == writeCountBefore6 &&
+                  adapter.states[1]?.frame == CGRect(x: 20, y: 50, width: 1000, height: 800),
+                  "Ineligible targetPID on Display 1 leaked autoTile onto Display 0: \(String(describing: fullscreenTargetIssue))")
+
+        // 7. Single-display autoTile with zero eligible windows and one AX-disabled app reports appAccessibilityUnavailable instead of noWindow.
+        let singlePlanner = WindowLayoutPlanner(displays: [planner.displays[1]])
+        adapter.states = [:]
+        adapter.onScreen = []
+        adapter.unreachableWindows = [
+            UnreachableOnScreenWindow(pid: 603, appName: "Microsoft Edge", frame: edgeBounds, apiDisabled: true),
+        ]
+        adapter.frontmostBoundsByPID = [603: edgeBounds]
+        adapter.apiDisabledApps = [603: "Microsoft Edge"]
+        let soleEdgeIssue = access.perform(.autoTile, targetPID: 603, planner: singlePlanner)
+        try check(soleEdgeIssue == .appAccessibilityUnavailable("Microsoft Edge"),
+                  "Single-display AX-disabled Edge autoTile returned \(String(describing: soleEdgeIssue))")
+
+        // 8. Status bar button presentation clears stale/assigned tooltips and preserves accessibility summary & icon.
+        let probeButton = NSButton()
+        probeButton.toolTip = "Lumen · 正在监听文件变化"
+        app.applyStatusBarButtonPresentation(probeButton, symbol: "magnifyingglass", title: "", summary: "Lumen · 正在监听文件变化")
+        try check(probeButton.toolTip == nil &&
+                  probeButton.accessibilityLabel() == "Lumen · 正在监听文件变化" &&
+                  probeButton.image != nil,
+                  "Status bar button did not clear orphan tooltip or preserve accessibility summary: toolTip=\(String(describing: probeButton.toolTip)) label=\(String(describing: probeButton.accessibilityLabel()))")
+
+        print("Window AX-disabled & status-bar tooltip regressions passed")
+    }
+
     private func verifyPhase2Regressions(_ app: AppDelegate) async throws {
         // 1. Default hotkey for fresh installs is Option-Space.
         try check(HotKey.standard == HotKey(code: UInt32(kVK_Space), modifiers: UInt32(optionKey), key: "␣") &&
@@ -10191,8 +10327,12 @@ private final class SmokeWindowAccess: WindowAccessAdapter, @unchecked Sendable 
     private(set) var writes: [Write] = []
     var focused: Int? = 1
     var main: Int?
+    var windowsByPID: [pid_t: (focused: Int?, main: Int?)] = [:]
     var states: [Int: State] = [1: State()]
     var onScreen: [Int] = []
+    var unreachableWindows: [UnreachableOnScreenWindow] = []
+    var frontmostBoundsByPID: [pid_t: CGRect] = [:]
+    var apiDisabledApps: [pid_t: String] = [:]
 
     func isTrusted() -> Bool {
         trustLock.withLock {
@@ -10204,6 +10344,7 @@ private final class SmokeWindowAccess: WindowAccessAdapter, @unchecked Sendable 
     func windows(in pid: pid_t) -> (focused: Int?, main: Int?) {
         lookups.append(pid)
         lookedUpOnMainThread = lookedUpOnMainThread || Thread.isMainThread
+        if let mapped = windowsByPID[pid] { return mapped }
         return pid == 42_001 ? (focused, main) : (nil, nil)
     }
 
@@ -10215,6 +10356,19 @@ private final class SmokeWindowAccess: WindowAccessAdapter, @unchecked Sendable 
                                               sizeSettable: state.sizeSettable, frame: state.frame)
             return (id, attributes, state.frame)
         }
+    }
+
+    func onScreenSnapshot(excludingPID: pid_t) -> OnScreenWindowSnapshot<Int> {
+        OnScreenWindowSnapshot(eligible: onScreenWindows(excludingPID: excludingPID),
+                               unreachable: unreachableWindows,
+                               frontmostBoundsByPID: frontmostBoundsByPID)
+    }
+
+    func appAccessibilityStatus(for pid: pid_t) -> (apiDisabled: Bool, appName: String?) {
+        if let appName = apiDisabledApps[pid] {
+            return (true, appName.isEmpty ? nil : appName)
+        }
+        return (false, nil)
     }
 
     func withFrameMutation<T>(on window: Int, _ body: () -> T) -> T {

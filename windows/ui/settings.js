@@ -12,6 +12,19 @@
   const MOD_SHIFT = 0x0004;
   const MOD_WIN = 0x0008;
 
+  const MODIFIER_CODES = new Set([
+    "ControlLeft",
+    "ControlRight",
+    "ShiftLeft",
+    "ShiftRight",
+    "AltLeft",
+    "AltRight",
+    "MetaLeft",
+    "MetaRight",
+    "OSLeft",
+    "OSRight",
+  ]);
+
   const OEM_VK_MAP = {
     Semicolon: 0xba,
     Equal: 0xbb,
@@ -131,7 +144,6 @@
     scopeApplyBtn: document.getElementById("scope-apply-btn"),
     externalVolumesList: document.getElementById("external-volumes-list"),
     mftDisclosure: document.getElementById("mft-disclosure"),
-    mftAccelerationToggle: document.getElementById("mft-acceleration-toggle"),
     mftVolumesList: document.getElementById("mft-volumes-list"),
     gemmaBackendBadge: document.getElementById("gemma-backend-badge"),
     gemmaVramBadge: document.getElementById("gemma-vram-badge"),
@@ -142,14 +154,23 @@
     gemmaChunksCount: document.getElementById("gemma-chunks-count"),
     gemmaImagesCount: document.getElementById("gemma-images-count"),
     gemmaHomeDir: document.getElementById("gemma-home-dir"),
+    gemmaMirrorSelect: document.getElementById("gemma-mirror-select"),
     gemmaProgressWrap: document.getElementById("gemma-progress-wrap"),
     gemmaStatusMsg: document.getElementById("gemma-status-msg"),
     gemmaProgressPct: document.getElementById("gemma-progress-pct"),
     gemmaProgressBar: document.getElementById("gemma-progress-bar"),
     gemmaIndexBtn: document.getElementById("gemma-index-btn"),
     gemmaDownloadBtn: document.getElementById("gemma-download-btn"),
+    gemmaImportBtn: document.getElementById("gemma-import-btn"),
     gemmaOpenDirBtn: document.getElementById("gemma-open-dir-btn"),
     gemmaRefreshBtn: document.getElementById("gemma-refresh-btn"),
+    localOpenAiDisclosure: document.getElementById("local-openai-disclosure"),
+    embeddingBackendSelect: document.getElementById("embedding-backend-select"),
+    localOpenAiUrlInput: document.getElementById("local-openai-url-input"),
+    localOpenAiModelInput: document.getElementById("local-openai-model-input"),
+    localOpenAiStatus: document.getElementById("local-openai-status"),
+    localOpenAiSaveBtn: document.getElementById("local-openai-save-btn"),
+    localOpenAiTestBtn: document.getElementById("local-openai-test-btn"),
     aiDefaultTargetLang: document.getElementById("ai-default-target-lang"),
     aiNewProviderBtn: document.getElementById("ai-new-provider-btn"),
     aiProvidersList: document.getElementById("ai-providers-list"),
@@ -207,6 +228,7 @@
     diagnosisErrorBanner: document.getElementById("diagnosis-error-banner"),
     updateStatusBadge: document.getElementById("update-status-badge"),
     updateCurrentVersion: document.getElementById("update-current-version"),
+    autoCheckUpdatesToggle: document.getElementById("auto-check-updates-toggle"),
     updateNotesWrap: document.getElementById("update-notes-wrap"),
     updateNotesBody: document.getElementById("update-notes-body"),
     updateShaWrap: document.getElementById("update-sha-wrap"),
@@ -218,7 +240,10 @@
     updateReleasesBtn: document.getElementById("update-releases-btn"),
     openDataDirBtn: document.getElementById("open-data-dir-btn"),
     aboutMeta: document.getElementById("about-meta"),
+    aboutColophon: document.getElementById("about-colophon"),
+    aboutColophonSuffix: document.getElementById("about-colophon-suffix"),
     aboutDataDir: document.getElementById("about-data-dir"),
+    aboutPortableBadge: document.getElementById("about-portable-badge"),
     cheatGlobalHotkey: document.getElementById("cheat-global-hotkey"),
     toast: document.getElementById("settings-toast"),
   };
@@ -260,6 +285,7 @@
     mft_status: { enabled: false, volumes: [] },
     mft_acceleration_enabled: false,
     gemma_semantic_enabled: false,
+    auto_check_updates: true,
     gemma_status: {
       vulkan_available: false,
       gpu_name: null,
@@ -293,6 +319,12 @@
     scripts_folder: null,
     scripts: [],
     data_dir: "",
+    is_portable: false,
+    embedding_backend: "gemma",
+    local_openai_url: "",
+    local_openai_model: "",
+    gemma_mirror: "huggingface",
+    local_openai_test_result: null,
   };
 
   let scopeDraft = cloneScope(snapshot.index_scope);
@@ -302,6 +334,7 @@
   let confirmClearClipboard = false;
   let editingProviderId = null;
   let editingSnippetId = null;
+  let localOpenAiDisclosureTouched = false;
   let clipboardDebounceTimer = null;
   let toastTimer = null;
 
@@ -329,7 +362,10 @@
   }
 
   function isImeActive(e) {
-    return isComposing || Boolean(e && (e.isComposing || e.keyCode === 229 || e.which === 229));
+    return (
+      isComposing ||
+      Boolean(e && (e.isComposing || e.key === "Process" || e.keyCode === 229 || e.which === 229))
+    );
   }
 
   function cloneScope(scope) {
@@ -356,7 +392,14 @@
     return VALID_TABS.includes(mapped) ? mapped : "general";
   }
 
+  function stopHotkeyRecording() {
+    if (!recordingHotkey) return;
+    recordingHotkey = false;
+    renderHotkeySection();
+  }
+
   function setActiveTab(tabName, updateHash) {
+    stopHotkeyRecording();
     const tab = normalizeTab(tabName);
     activeTab = tab;
 
@@ -424,6 +467,13 @@
       );
     }
 
+    if (dom.aboutColophonSuffix) {
+      dom.aboutColophonSuffix.hidden = !isZh();
+    }
+    if (dom.aboutColophon) {
+      dom.aboutColophon.setAttribute("aria-label", t("用爱和 Gemini 打造", "Built with love and Gemini"));
+    }
+
     dom.aiApikeyInput.placeholder = t("留空则保留已保存的密钥", "Leave blank to keep saved key");
     dom.snippetTitleInput.placeholder = t("留空则取正文首行", "Optional; defaults to first line");
     dom.snippetContentInput.placeholder = t(
@@ -489,6 +539,7 @@
       return OEM_VK_MAP[code];
     }
     const key = String(e.key || "");
+    if (key === " ") return 0x20;
     if (key.length === 1 && /^[a-z0-9]$/i.test(key)) {
       return key.toUpperCase().charCodeAt(0);
     }
@@ -596,13 +647,56 @@
         const row = document.createElement("div");
         row.className = "list-item";
 
+        const kindLower = String(item.kind || "").toLowerCase();
+        const paths = Array.isArray(item.paths)
+          ? item.paths.map((p) => String(p || "").trim()).filter(Boolean)
+          : [];
+        const isFiles = kindLower === "files" || paths.length > 0;
+        const imageUri = typeof item.image_data_uri === "string" ? item.image_data_uri.trim() : "";
+        const hasImageThumb =
+          imageUri.startsWith("data:image/") || imageUri.startsWith("https://lumen-local.invalid/");
+
+        if (hasImageThumb) {
+          const thumb = document.createElement("img");
+          thumb.className = "clip-item-thumb";
+          thumb.src = imageUri;
+          thumb.alt = t("剪贴板图片预览", "Clipboard image thumbnail");
+          row.appendChild(thumb);
+        }
+
         const main = document.createElement("div");
         main.className = "list-item-main";
         const top = document.createElement("div");
         top.className = "list-item-top";
+
+        if (isFiles) {
+          const filesBadge = document.createElement("span");
+          filesBadge.className = "badge";
+          filesBadge.textContent = t("文件", "FILES");
+          top.appendChild(filesBadge);
+        } else if (hasImageThumb || kindLower === "image") {
+          const imgBadge = document.createElement("span");
+          imgBadge.className = "badge";
+          imgBadge.textContent = t("图片", "IMAGE");
+          top.appendChild(imgBadge);
+        }
+
         const title = document.createElement("span");
         title.className = "list-item-title";
-        title.textContent = item.preview || item.text || item.file_path || item.kind;
+        if (isFiles) {
+          const firstPath = paths[0] || String(item.file_path || "").trim();
+          const firstName = firstPath ? firstPath.split(/[\\/]/).filter(Boolean).pop() || firstPath : "";
+          if (paths.length > 1 && firstName) {
+            title.textContent = t(
+              `${firstName} 等 ${paths.length} 个文件`,
+              `${firstName} (+${paths.length - 1} files)`
+            );
+          } else {
+            title.textContent = item.preview || firstName || item.file_path || t("文件", "Files");
+          }
+        } else {
+          title.textContent = item.preview || item.text || item.file_path || item.kind;
+        }
         top.appendChild(title);
         if (item.pinned) {
           const pin = document.createElement("span");
@@ -611,10 +705,24 @@
           top.appendChild(pin);
         }
         main.appendChild(top);
+
+        const subParts = [];
+        if (isFiles) {
+          const summaryPaths = paths.length > 0 ? paths : (item.file_path ? [item.file_path] : []);
+          if (summaryPaths.length > 0) {
+            const shown = summaryPaths.slice(0, 2).join(" · ");
+            const suffix = summaryPaths.length > 2 ? ` (+${summaryPaths.length - 2})` : "";
+            subParts.push(shown + suffix);
+          }
+        }
         if (item.source_app) {
+          subParts.push(item.source_app);
+        }
+        if (subParts.length > 0) {
           const sub = document.createElement("div");
-          sub.className = "list-item-sub";
-          sub.textContent = item.source_app;
+          sub.className = isFiles ? "list-item-sub clip-files-path" : "list-item-sub";
+          sub.textContent = subParts.join(" · ");
+          sub.title = isFiles && paths.length > 0 ? paths.join("\n") : sub.textContent;
           main.appendChild(sub);
         }
         row.appendChild(main);
@@ -862,9 +970,8 @@
       }
     }
 
-    // Opt-in NTFS MFT Acceleration
+    // Read-only NTFS USN Journal & drive access diagnostics
     const mft = snapshot.mft_status || {};
-    dom.mftAccelerationToggle.checked = Boolean(snapshot.mft_acceleration_enabled || mft.enabled);
     const mftVols = Array.isArray(mft.volumes) ? mft.volumes : [];
     dom.mftVolumesList.textContent = "";
     if (mftVols.length === 0) {
@@ -898,8 +1005,8 @@
         const accessBadge = document.createElement("span");
         accessBadge.className = "badge " + (vol.mft_accessible ? "badge-ok" : "badge-warn");
         accessBadge.textContent = vol.mft_accessible
-          ? t("可用", "Available")
-          : t("常规枚举回退 (无需管理员)", "Standard Fallback (No UAC)");
+          ? t("变更日志可读", "Journal Readable")
+          : t("常规目录监听 (无需管理员)", "Standard Watcher (No UAC)");
         top.appendChild(accessBadge);
 
         main.appendChild(top);
@@ -973,6 +1080,41 @@
     dom.gemmaImagesCount.textContent = String(Number(g.image_vectors) || 0);
     dom.gemmaHomeDir.textContent = g.home_dir || "%LOCALAPPDATA%\\Lumen\\Gemma2";
 
+    const gemmaMirror = String(snapshot.gemma_mirror || "huggingface").toLowerCase() === "hf_mirror"
+      ? "hf_mirror"
+      : "huggingface";
+    if (dom.gemmaMirrorSelect && document.activeElement !== dom.gemmaMirrorSelect) {
+      dom.gemmaMirrorSelect.value = gemmaMirror;
+    }
+
+    const embeddingBackend = String(snapshot.embedding_backend || "gemma").toLowerCase() === "local_openai"
+      ? "local_openai"
+      : "gemma";
+    if (dom.embeddingBackendSelect && document.activeElement !== dom.embeddingBackendSelect) {
+      dom.embeddingBackendSelect.value = embeddingBackend;
+    }
+    if (dom.localOpenAiUrlInput && document.activeElement !== dom.localOpenAiUrlInput) {
+      dom.localOpenAiUrlInput.value = snapshot.local_openai_url || "";
+    }
+    if (dom.localOpenAiModelInput && document.activeElement !== dom.localOpenAiModelInput) {
+      dom.localOpenAiModelInput.value = snapshot.local_openai_model || "";
+    }
+    if (dom.localOpenAiDisclosure && !localOpenAiDisclosureTouched) {
+      dom.localOpenAiDisclosure.open = embeddingBackend === "local_openai";
+    }
+    if (dom.localOpenAiStatus) {
+      const testResult = typeof snapshot.local_openai_test_result === "string"
+        ? snapshot.local_openai_test_result.trim()
+        : "";
+      if (testResult) {
+        dom.localOpenAiStatus.hidden = false;
+        dom.localOpenAiStatus.textContent = testResult;
+      } else {
+        dom.localOpenAiStatus.hidden = true;
+        dom.localOpenAiStatus.textContent = "";
+      }
+    }
+
     const downloading = Boolean(g.downloading);
     const indexing = Boolean(g.indexing);
     const hasPct = typeof g.download_progress_pct === "number" && Number.isFinite(g.download_progress_pct);
@@ -1002,6 +1144,9 @@
 
     dom.gemmaIndexBtn.disabled = downloading || indexing;
     dom.gemmaDownloadBtn.disabled = indexing;
+    if (dom.gemmaImportBtn) {
+      dom.gemmaImportBtn.disabled = downloading || indexing;
+    }
     if (downloading) {
       dom.gemmaDownloadBtn.className = "btn btn-danger";
       dom.gemmaDownloadBtn.textContent = t("取消下载", "Cancel Download");
@@ -1433,6 +1578,9 @@
   function renderUpdatesSection() {
     const ver = normalizedAppVersion();
     dom.updateCurrentVersion.textContent = "v" + ver;
+    if (dom.autoCheckUpdatesToggle) {
+      dom.autoCheckUpdatesToggle.checked = Boolean(snapshot.auto_check_updates);
+    }
 
     const upd = snapshot.update_status || {};
     const st = String(upd.state || "idle").toLowerCase();
@@ -1507,6 +1655,13 @@
     renderIndexStatusUI();
     renderUpdatesSection();
     dom.aboutDataDir.textContent = snapshot.data_dir || "";
+    if (dom.aboutPortableBadge) {
+      const isPortable = Boolean(snapshot.is_portable);
+      dom.aboutPortableBadge.className = isPortable ? "badge badge-accent" : "badge";
+      dom.aboutPortableBadge.textContent = isPortable
+        ? t("便携模式", "Portable Mode")
+        : t("标准安装", "Standard");
+    }
 
     const diag = snapshot.file_diagnosis;
     if (!diag) {
@@ -1719,24 +1874,40 @@
     });
 
     dom.hotkeyResetBtn.addEventListener("click", () => {
-      recordingHotkey = false;
+      stopHotkeyRecording();
       postToHost({ type: "set_hotkey", modifiers: MOD_ALT, vk: 0x20 });
     });
 
-    document.addEventListener("keydown", (e) => {
-      if (!recordingHotkey || isImeActive(e)) return;
+    window.addEventListener("blur", stopHotkeyRecording);
+    document.addEventListener("visibilitychange", stopHotkeyRecording);
 
-      const key = e.key;
-      if (key === "Control" || key === "Shift" || key === "Alt" || key === "Meta" || key === "OS") {
+    document.addEventListener("keydown", (e) => {
+      if (!recordingHotkey) return;
+      if (e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+
+      const key = String(e.key || "");
+      const code = String(e.code || "");
+      if (
+        MODIFIER_CODES.has(code) ||
+        key === "Control" ||
+        key === "Shift" ||
+        key === "Alt" ||
+        key === "AltGraph" ||
+        key === "Meta" ||
+        key === "OS"
+      ) {
         return;
       }
 
       e.preventDefault();
       e.stopPropagation();
 
-      if (key === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-        recordingHotkey = false;
-        renderHotkeySection();
+      if (code === "Escape" || key === "Escape") {
+        stopHotkeyRecording();
         return;
       }
 
@@ -1760,7 +1931,7 @@
       recordingHotkey = false;
       renderHotkeySection();
       postToHost({ type: "set_hotkey", modifiers, vk });
-    });
+    }, true);
 
     dom.themeSegmented.addEventListener("click", (e) => {
       const btn = e.target.closest(".seg-btn");
@@ -1849,10 +2020,6 @@
       renderIndexTab();
     });
 
-    dom.mftAccelerationToggle.addEventListener("change", () => {
-      postToHost({ type: "set_mft_acceleration", enabled: dom.mftAccelerationToggle.checked });
-    });
-
     dom.addScopeContentBtn.addEventListener("click", () => {
       postToHost({ type: "pick_folder_for", target: "scope_content" });
     });
@@ -1899,6 +2066,87 @@
     dom.gemmaRefreshBtn.addEventListener("click", () => {
       postToHost({ type: "refresh_gemma_status" });
     });
+
+    if (dom.gemmaImportBtn) {
+      dom.gemmaImportBtn.addEventListener("click", () => {
+        postToHost({ type: "import_offline_gemma_file" });
+      });
+    }
+
+    if (dom.gemmaMirrorSelect) {
+      dom.gemmaMirrorSelect.addEventListener("change", () => {
+        const mirror = dom.gemmaMirrorSelect.value === "hf_mirror" ? "hf_mirror" : "huggingface";
+        const backend = String(snapshot.embedding_backend || "gemma").toLowerCase() === "local_openai"
+          ? "local_openai"
+          : "gemma";
+        postToHost({
+          type: "set_embedding_config",
+          backend,
+          local_openai_url: String(snapshot.local_openai_url || ""),
+          local_openai_model: String(snapshot.local_openai_model || ""),
+          gemma_mirror: mirror,
+        });
+      });
+    }
+
+    if (dom.localOpenAiDisclosure) {
+      const summary = dom.localOpenAiDisclosure.querySelector("summary");
+      if (summary) {
+        summary.addEventListener("click", () => {
+          localOpenAiDisclosureTouched = true;
+        });
+      }
+    }
+
+    if (dom.localOpenAiSaveBtn) {
+      dom.localOpenAiSaveBtn.addEventListener("click", () => {
+        const backend = dom.embeddingBackendSelect && dom.embeddingBackendSelect.value === "local_openai"
+          ? "local_openai"
+          : "gemma";
+        const url = dom.localOpenAiUrlInput ? dom.localOpenAiUrlInput.value.trim() : "";
+        const model = dom.localOpenAiModelInput ? dom.localOpenAiModelInput.value.trim() : "";
+        const mirror = dom.gemmaMirrorSelect && dom.gemmaMirrorSelect.value === "hf_mirror"
+          ? "hf_mirror"
+          : "huggingface";
+        if (backend === "local_openai" && (!url || !model)) {
+          showToast(
+            t("请填写本地服务基址和向量模型名称。", "Enter both Local Base URL and Embedding Model."),
+            true
+          );
+          return;
+        }
+        postToHost({
+          type: "set_embedding_config",
+          backend,
+          local_openai_url: url,
+          local_openai_model: model,
+          gemma_mirror: mirror,
+        });
+      });
+    }
+
+    if (dom.localOpenAiTestBtn) {
+      dom.localOpenAiTestBtn.addEventListener("click", () => {
+        const url = dom.localOpenAiUrlInput ? dom.localOpenAiUrlInput.value.trim() : "";
+        const model = dom.localOpenAiModelInput ? dom.localOpenAiModelInput.value.trim() : "";
+        if (!url || !model) {
+          showToast(
+            t("请先填写本地服务基址和向量模型名称。", "Enter Local Base URL and Embedding Model first."),
+            true
+          );
+          return;
+        }
+        if (dom.localOpenAiStatus) {
+          dom.localOpenAiStatus.hidden = false;
+          dom.localOpenAiStatus.textContent = t("正在测试本地向量连接…", "Testing local embedding connection…");
+        }
+        postToHost({
+          type: "test_local_openai_embedding",
+          url,
+          model,
+        });
+      });
+    }
 
     dom.aiDefaultTargetLang.addEventListener("change", () => {
       postToHost({ type: "set_translation_target_lang", lang: dom.aiDefaultTargetLang.value });
@@ -2044,6 +2292,13 @@
     });
 
     // Status & About
+    dom.autoCheckUpdatesToggle.addEventListener("change", () => {
+      postToHost({
+        type: "set_auto_check_updates",
+        enabled: dom.autoCheckUpdatesToggle.checked,
+      });
+    });
+
     dom.updateCheckBtn.addEventListener("click", () => {
       postToHost({ type: "check_for_updates" });
     });

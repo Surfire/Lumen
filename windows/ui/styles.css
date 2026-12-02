@@ -123,6 +123,7 @@ body {
   flex-direction: column;
   width: 100%;
   height: 100%;
+  overflow: hidden;
   background: var(--bg);
   color: var(--text);
   position: relative;
@@ -447,6 +448,10 @@ kbd {
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
+.results-pane.is-empty {
+  overflow: hidden;
+}
+
 .results-pane.is-split {
   flex: 0 0 430px;
   max-width: 430px;
@@ -494,6 +499,12 @@ kbd {
   max-height: 60px;
 }
 
+.result-row.is-clipboard-image {
+  height: 48px;
+  min-height: 48px;
+  max-height: 48px;
+}
+
 .result-row:hover {
   background: var(--row-hover);
 }
@@ -520,6 +531,14 @@ kbd {
   background: transparent;
 }
 
+.row-icon.row-icon--thumb {
+  width: 36px;
+  height: 36px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+}
+
 .row-icon--settings {
   background: var(--accent-soft);
   color: var(--accent);
@@ -535,6 +554,14 @@ kbd {
   height: 24px;
   border-radius: 5px;
   object-fit: contain;
+}
+
+.row-icon-img.row-icon-img--thumb {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  object-fit: cover;
+  display: block;
 }
 
 .row-icon svg {
@@ -583,6 +610,12 @@ kbd {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+}
+
+.result-row.is-clipboard-files .row-subtitle {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  opacity: 0.92;
 }
 
 .row-snippet {
@@ -634,6 +667,13 @@ kbd {
   letter-spacing: 0.25px;
 }
 
+.row-badge--files {
+  background: var(--cloud-bg);
+  color: var(--cloud);
+  border: 1px solid var(--border);
+  font-weight: 600;
+}
+
 .row-badge--cloud svg {
   width: 11px;
   height: 11px;
@@ -669,21 +709,33 @@ kbd {
 }
 
 .empty-state {
-  padding: 14px 16px;
+  height: 100%;
+  max-height: 56px;
+  padding: 8px 16px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  justify-content: center;
+  gap: 2px;
+  overflow: hidden;
 }
 
 .empty-state-title {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
+  line-height: 1.25;
   color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .empty-state-hint {
-  font-size: 11.5px;
+  font-size: 11px;
+  line-height: 1.25;
   color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Inline Preview Split Pane */
@@ -826,6 +878,58 @@ kbd {
   font-weight: 600;
 }
 
+.preview-pages {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.preview-page-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.preview-page-btn:hover:not(:disabled) {
+  background: var(--row-hover);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.preview-page-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.preview-page-btn svg {
+  width: 12px;
+  height: 12px;
+}
+
+.preview-page-indicator {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  min-width: 78px;
+  text-align: center;
+}
+
 .preview-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -836,6 +940,8 @@ kbd {
 }
 
 .preview-frame {
+  flex: 1 1 auto;
+  min-height: 0;
   width: 100%;
   height: 100%;
   border: none;
@@ -1070,21 +1176,22 @@ kbd {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 0 12px;
+  padding: 0 10px 0 12px;
   background: var(--footer-bg);
   border-top: 1px solid var(--border);
   color: var(--muted);
   font-size: 11px;
   font-weight: 500;
   min-width: 0;
+  overflow: hidden;
 }
 
 .footer-status {
   display: flex;
   align-items: center;
   gap: 5px;
-  flex: 0 1 auto;
-  min-width: 0;
+  flex: 1 1 auto;
+  min-width: 68px;
 }
 
 .status-dot {
@@ -1120,7 +1227,7 @@ kbd {
 .footer-legend {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   flex: 0 1 auto;
   min-width: 0;
   font-size: 10.5px;

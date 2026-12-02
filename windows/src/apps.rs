@@ -194,6 +194,13 @@ fn index_entry(entry: &AppEntry) -> IndexedApp {
     raw_aliases.push(entry.name.clone());
     raw_aliases.extend(entry.keywords.iter().cloned());
     raw_aliases.extend(initials_aliases(&entry.name));
+    let (full_pinyin, pinyin_initials) = lumen::pinyin_keys(&entry.name);
+    if !full_pinyin.is_empty() {
+        raw_aliases.push(full_pinyin);
+    }
+    if !pinyin_initials.is_empty() {
+        raw_aliases.push(pinyin_initials);
+    }
 
     let mut candidate_keys = vec![normalized_name.clone()];
     for kw in &entry.keywords {
@@ -1283,6 +1290,80 @@ mod tests {
         assert_eq!(
             strip_apps_folder_prefix(r"C:\Windows\System32\notepad.exe"),
             None
+        );
+    }
+
+    #[test]
+    fn chinese_app_names_match_full_pinyin_and_initials() {
+        let catalog = AppCatalog::new(vec![
+            AppEntry {
+                id: "app:wechat".to_string(),
+                name: "微信".to_string(),
+                launch_path: PathBuf::from(r"C:\Program Files\Tencent\WeChat\WeChat.exe"),
+                subtitle: "Start Menu".to_string(),
+                keywords: vec![],
+                icon_data_uri: None,
+                is_uwp: false,
+            },
+            AppEntry {
+                id: "app:dingtalk".to_string(),
+                name: "钉钉".to_string(),
+                launch_path: PathBuf::from(r"C:\Program Files\DingDing\DingtalkLauncher.exe"),
+                subtitle: "Start Menu".to_string(),
+                keywords: vec![],
+                icon_data_uri: None,
+                is_uwp: false,
+            },
+            AppEntry {
+                id: "app:wecom".to_string(),
+                name: "企业微信".to_string(),
+                launch_path: PathBuf::from(r"C:\Program Files\WXWork\WXWork.exe"),
+                subtitle: "Start Menu".to_string(),
+                keywords: vec![],
+                icon_data_uri: None,
+                is_uwp: false,
+            },
+            AppEntry {
+                id: "app:txhy".to_string(),
+                name: "腾讯会议".to_string(),
+                launch_path: PathBuf::from(r"C:\Program Files\Tencent\WeMeet\wemeetapp.exe"),
+                subtitle: "Start Menu".to_string(),
+                keywords: vec![],
+                icon_data_uri: None,
+                is_uwp: false,
+            },
+        ]);
+
+        assert_eq!(
+            catalog.search("wx", 5).first().map(|e| e.id.as_str()),
+            Some("app:wechat")
+        );
+        assert_eq!(
+            catalog.search("weixin", 5).first().map(|e| e.id.as_str()),
+            Some("app:wechat")
+        );
+        assert_eq!(
+            catalog.search("dd", 5).first().map(|e| e.id.as_str()),
+            Some("app:dingtalk")
+        );
+        assert_eq!(
+            catalog.search("dingding", 5).first().map(|e| e.id.as_str()),
+            Some("app:dingtalk")
+        );
+        assert_eq!(
+            catalog.search("qywx", 5).first().map(|e| e.id.as_str()),
+            Some("app:wecom")
+        );
+        assert_eq!(
+            catalog.search("txhy", 5).first().map(|e| e.id.as_str()),
+            Some("app:txhy")
+        );
+        assert_eq!(
+            catalog
+                .search("tengxunhuiyi", 5)
+                .first()
+                .map(|e| e.id.as_str()),
+            Some("app:txhy")
         );
     }
 

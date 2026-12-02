@@ -222,32 +222,9 @@ pub struct SecretStore {
 }
 
 impl SecretStore {
-    /// Returns the default per-user `secrets.json` path.
+    /// Returns the default `secrets.json` path (portable or per-user).
     pub fn default_path() -> PathBuf {
-        #[cfg(windows)]
-        {
-            if let Some(dir) = std::env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return dir.join("Lumen").join("secrets.json");
-            }
-            if let Some(profile) = std::env::var_os("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-            {
-                return profile
-                    .join("AppData")
-                    .join("Local")
-                    .join("Lumen")
-                    .join("secrets.json");
-            }
-        }
-        let base = std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        base.join(".lumen").join("secrets.json")
+        crate::paths::lumen_data_dir().join("secrets.json")
     }
 
     /// Loads secrets from `path`, returning an empty store if the file does not exist yet.

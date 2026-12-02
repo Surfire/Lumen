@@ -25,7 +25,14 @@ impl Model {
         ))
     }
     fn encode(&self, text: &str) -> Result<Vec<f32>> {
-        let mut p = Command::new(&self.executable)
+        let mut p = Command::new(&self.executable);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            p.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut p = p
             .arg(&self.language)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

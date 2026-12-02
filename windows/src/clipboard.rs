@@ -1,9 +1,11 @@
 //! Persistent clipboard history monitor, freshness tracker, and JSON history store.
 
+use crate::gemma_runtime::Sha256;
 use crate::protocol::ClipboardItemView;
 use crate::security::write_private_atomic;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +26,17 @@ pub const MAX_LIMIT: usize = 1000;
 
 /// Maximum UTF-8 byte length stored per clipboard history text item (64 KiB).
 pub const MAX_ITEM_TEXT_BYTES: usize = 64 * 1024;
+
+/// Maximum PNG byte size accepted and persisted for copied images (8 MiB).
+pub const MAX_IMAGE_PNG_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum thumbnail dimension (width or height) in pixels for clipboard image previews.
+pub const THUMBNAIL_MAX_SIDE: u32 = 128;
+
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const MAX_DIB_PIXELS: u64 = 32_000_000;
+const MAX_DIB_DIM: u32 = 16_384;
+const MAX_HDROP_FILES: usize = 1024;
 
 static ITEM_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -102,29 +115,9 @@ pub(crate) fn collapse_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
-/// Returns the per-user Lumen application data root (`%LOCALAPPDATA%\Lumen` on Windows,
-/// `$HOME/.lumen` on non-Windows).
+/// Returns the active Lumen application data root (portable or per-user default).
 pub(crate) fn default_lumen_data_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return dir.join("Lumen");
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-        {
-            return profile.join("AppData").join("Local").join("Lumen");
-        }
-    }
-    let base = std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(".lumen")
+    crate::paths::lumen_data_dir()
 }
 
 /// Returns the current Unix epoch timestamp in seconds.
@@ -247,6 +240,12 @@ pub struct ClipboardHistoryItem {
     #[serde(default)]
     pub file_path: Option<String>,
     #[serde(default)]
+    pub image_data_uri: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
     pub source_app: Option<String>,
     #[serde(default)]
     pub pinned: bool,
@@ -260,18 +259,51 @@ fn default_text_kind() -> String {
     "text".to_string()
 }
 
+fn display_file_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return path;
+    }
+    match trimmed.rsplit_once(['/', '\\']) {
+        Some((_, name)) if !name.is_empty() => name,
+        _ => trimmed,
+    }
+}
+
+fn format_files_preview(paths: &[String], fallback_file_path: Option<&str>) -> String {
+    let first = paths
+        .first()
+        .map(String::as_str)
+        .or(fallback_file_path)
+        .unwrap_or("");
+    if first.is_empty() {
+        return String::new();
+    }
+    let name = display_file_name(first);
+    let total = if paths.is_empty() { 1 } else { paths.len() };
+    if total <= 1 {
+        name.to_string()
+    } else {
+        let extra = total - 1;
+        if extra == 1 {
+            format!("{name} (+1 file)")
+        } else {
+            format!("{name} (+{extra} files)")
+        }
+    }
+}
+
 impl ClipboardHistoryItem {
     /// Converts this stored entry to its UI-facing view model.
     pub fn to_view(&self) -> ClipboardItemView {
         let preview = if let Some(text) = &self.text {
             collapse_preview(text, 120)
+        } else if self.kind == "files" {
+            format_files_preview(&self.paths, self.file_path.as_deref())
+        } else if self.kind == "image" {
+            "Image".to_string()
         } else if let Some(path) = &self.file_path {
-            Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(path)
-                .to_string()
+            display_file_name(path).to_string()
         } else {
             String::new()
         };
@@ -282,6 +314,8 @@ impl ClipboardHistoryItem {
             preview,
             text: self.text.clone(),
             file_path: self.file_path.clone(),
+            image_data_uri: self.image_data_uri.clone(),
+            paths: self.paths.clone(),
             source_app: self.source_app.clone(),
             pinned: self.pinned,
             alias: self.alias.clone(),
@@ -387,7 +421,7 @@ impl ClipboardHistoryStore {
         if let Some(existing_idx) = self
             .items
             .iter()
-            .position(|item| item.text.as_deref() == Some(bounded.as_str()))
+            .position(|item| item.kind == "text" && item.text.as_deref() == Some(bounded.as_str()))
         {
             let mut item = self.items.remove(existing_idx);
             item.captured_at_ms = now_ms;
@@ -410,6 +444,146 @@ impl ClipboardHistoryStore {
             kind: "text".to_string(),
             text: Some(bounded),
             file_path: None,
+            image_data_uri: None,
+            paths: Vec::new(),
+            sha256: None,
+            source_app,
+            pinned: false,
+            alias: None,
+            captured_at_ms: now_ms,
+        };
+        self.items.insert(0, item.clone());
+        self.prune_unpinned_to_limit();
+        Some(item)
+    }
+
+    /// Records a copied PNG image (`<= 8 MiB`), deduplicating identical images by SHA-256,
+    /// persisting the PNG under `<store_parent>/clipboard-media/<id>.png` with private ACLs,
+    /// and evicting oldest unpinned items (and their orphaned media) past `max_items`.
+    pub fn record_image(
+        &mut self,
+        png_bytes: &[u8],
+        thumbnail_data_uri: Option<String>,
+        source_app: Option<String>,
+        now_ms: u64,
+    ) -> Option<ClipboardHistoryItem> {
+        if png_bytes.is_empty()
+            || png_bytes.len() > MAX_IMAGE_PNG_BYTES
+            || !png_bytes.starts_with(PNG_MAGIC)
+        {
+            return None;
+        }
+        let thumbnail_data_uri = thumbnail_data_uri.filter(|s| !s.trim().is_empty());
+        let mut hasher = Sha256::new();
+        hasher.update(png_bytes);
+        let digest = hasher.finalize_hex();
+
+        if let Some(existing_idx) = self.items.iter().position(|item| {
+            item.kind == "image" && item.sha256.as_deref() == Some(digest.as_str())
+        }) {
+            let mut item = self.items.remove(existing_idx);
+            let media_path = item
+                .file_path
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.media_file_path(&item.id));
+            if !media_path.is_file() {
+                write_private_atomic(&media_path, png_bytes).ok()?;
+                item.file_path = Some(media_path.to_string_lossy().into_owned());
+            }
+            item.captured_at_ms = now_ms;
+            if source_app.is_some() {
+                item.source_app = source_app;
+            }
+            if item.image_data_uri.is_none() && thumbnail_data_uri.is_some() {
+                item.image_data_uri = thumbnail_data_uri;
+            }
+            self.items.insert(0, item.clone());
+            return Some(item);
+        }
+
+        let pinned_count = self.items.iter().filter(|item| item.pinned).count();
+        if pinned_count >= self.max_items {
+            return None;
+        }
+
+        let seq = ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = format!("clip-{now_ms}-{seq}");
+        let media_path = self.media_file_path(&id);
+        write_private_atomic(&media_path, png_bytes).ok()?;
+
+        let item = ClipboardHistoryItem {
+            id,
+            kind: "image".to_string(),
+            text: None,
+            file_path: Some(media_path.to_string_lossy().into_owned()),
+            image_data_uri: thumbnail_data_uri,
+            paths: Vec::new(),
+            sha256: Some(digest),
+            source_app,
+            pinned: false,
+            alias: None,
+            captured_at_ms: now_ms,
+        };
+        self.items.insert(0, item.clone());
+        self.prune_unpinned_to_limit();
+        Some(item)
+    }
+
+    /// Records a copied file path list without opening, stating, or hydrating any path.
+    pub fn record_files(
+        &mut self,
+        paths: Vec<String>,
+        source_app: Option<String>,
+        now_ms: u64,
+    ) -> Option<ClipboardHistoryItem> {
+        let mut seen = HashSet::new();
+        let mut sanitized = Vec::new();
+        for raw in paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') {
+                continue;
+            }
+            if seen.insert(trimmed.to_string()) {
+                sanitized.push(trimmed.to_string());
+                if sanitized.len() >= MAX_HDROP_FILES {
+                    break;
+                }
+            }
+        }
+        if sanitized.is_empty() {
+            return None;
+        }
+
+        if let Some(existing_idx) = self
+            .items
+            .iter()
+            .position(|item| item.kind == "files" && item.paths == sanitized)
+        {
+            let mut item = self.items.remove(existing_idx);
+            item.captured_at_ms = now_ms;
+            if source_app.is_some() {
+                item.source_app = source_app;
+            }
+            self.items.insert(0, item.clone());
+            return Some(item);
+        }
+
+        let pinned_count = self.items.iter().filter(|item| item.pinned).count();
+        if pinned_count >= self.max_items {
+            return None;
+        }
+
+        let seq = ITEM_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let first = sanitized.first().cloned();
+        let item = ClipboardHistoryItem {
+            id: format!("clip-{now_ms}-{seq}"),
+            kind: "files".to_string(),
+            text: None,
+            file_path: first,
+            image_data_uri: None,
+            paths: sanitized,
+            sha256: None,
             source_app,
             pinned: false,
             alias: None,
@@ -429,27 +603,50 @@ impl ClipboardHistoryStore {
 
     /// Deletes the entry matching `id`, returning `true` when an entry was removed.
     pub fn delete(&mut self, id: &str) -> bool {
-        let before = self.items.len();
-        self.items.retain(|item| item.id != id);
-        self.items.len() < before
+        let mut removed = Vec::new();
+        let mut idx = 0;
+        while idx < self.items.len() {
+            if self.items[idx].id == id {
+                removed.push(self.items.remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        if removed.is_empty() {
+            return false;
+        }
+        self.cleanup_media_for_removed(&removed);
+        true
     }
 
     /// Removes all unpinned entries while keeping pinned entries intact.
     pub fn clear_unpinned(&mut self) -> usize {
-        let before = self.items.len();
-        self.items.retain(|item| item.pinned);
-        before - self.items.len()
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            if item.pinned {
+                kept.push(item);
+            } else {
+                removed.push(item);
+            }
+        }
+        self.items = kept;
+        let count = removed.len();
+        self.cleanup_media_for_removed(&removed);
+        count
     }
 
     /// Removes all entries including pinned entries.
     pub fn clear_all(&mut self) -> usize {
-        let count = self.items.len();
-        self.items.clear();
+        let removed = std::mem::take(&mut self.items);
+        let count = removed.len();
+        self.cleanup_media_for_removed(&removed);
         count
     }
 
     /// Searches stored history items case-insensitively across text, alias, source app,
-    /// and file path, ranking substring hits before fuzzy matches while preserving recency.
+    /// file path, and copied file lists, ranking substring hits before fuzzy matches while
+    /// preserving recency.
     pub fn search(&self, query: &str, limit: usize) -> Vec<ClipboardItemView> {
         if limit == 0 {
             return Vec::new();
@@ -467,24 +664,51 @@ impl ClipboardHistoryStore {
         let mut substring_hits = Vec::new();
         let mut fuzzy_hits = Vec::new();
         for item in &self.items {
-            let fields = [
-                item.text.as_deref(),
-                item.alias.as_deref(),
-                item.source_app.as_deref(),
-                item.file_path.as_deref(),
-            ];
             let mut is_substring = false;
             let mut is_fuzzy = false;
-            for field in fields.into_iter().flatten() {
+            let mut match_field = |field: &str| {
                 let lower = field.to_lowercase();
                 if lower.contains(&needle) {
                     is_substring = true;
-                    break;
+                    return true;
                 }
                 if !is_fuzzy && is_subsequence(&needle, &lower) {
                     is_fuzzy = true;
                 }
+                false
+            };
+
+            let fields: [Option<&str>; 4] = if item.kind == "image" {
+                [
+                    item.alias.as_deref(),
+                    item.source_app.as_deref(),
+                    Some("image"),
+                    Some("png"),
+                ]
+            } else {
+                [
+                    item.text.as_deref(),
+                    item.alias.as_deref(),
+                    item.source_app.as_deref(),
+                    item.file_path.as_deref(),
+                ]
+            };
+
+            let mut matched = false;
+            for field in fields.into_iter().flatten() {
+                if match_field(field) {
+                    matched = true;
+                    break;
+                }
             }
+            if !matched {
+                for path in &item.paths {
+                    if match_field(path) {
+                        break;
+                    }
+                }
+            }
+
             if is_substring {
                 substring_hits.push(item.to_view());
                 if substring_hits.len() >= limit {
@@ -504,6 +728,11 @@ impl ClipboardHistoryStore {
         substring_hits
     }
 
+    /// Returns stored item for `id`, if present.
+    pub fn get_item(&self, id: &str) -> Option<&ClipboardHistoryItem> {
+        self.items.iter().find(|item| item.id == id)
+    }
+
     /// Returns stored text for `id`, if present.
     pub fn get_text(&self, id: &str) -> Option<&str> {
         self.items
@@ -512,13 +741,53 @@ impl ClipboardHistoryStore {
             .and_then(|item| item.text.as_deref())
     }
 
+    fn media_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("clipboard-media")
+    }
+
+    fn media_file_path(&self, id: &str) -> PathBuf {
+        self.media_dir().join(format!("{id}.png"))
+    }
+
+    fn cleanup_media_for_removed(&self, removed: &[ClipboardHistoryItem]) {
+        let media_dir = self.media_dir();
+        for item in removed {
+            if item.kind != "image" {
+                continue;
+            }
+            let default_media = self.media_file_path(&item.id);
+            if !self.items.iter().any(|other| other.id == item.id) {
+                let _ = fs::remove_file(&default_media);
+            }
+            if let Some(stored) = &item.file_path {
+                let stored_path = Path::new(stored);
+                if stored_path != default_media
+                    && stored_path.parent() == Some(media_dir.as_path())
+                    && !self.items.iter().any(|other| {
+                        other.kind == "image" && other.file_path.as_deref() == Some(stored.as_str())
+                    })
+                {
+                    let _ = fs::remove_file(stored_path);
+                }
+            }
+        }
+    }
+
     fn prune_unpinned_to_limit(&mut self) {
+        let mut removed = Vec::new();
         while self.items.len() > self.max_items {
             if let Some(oldest_unpinned) = self.items.iter().rposition(|item| !item.pinned) {
-                self.items.remove(oldest_unpinned);
+                removed.push(self.items.remove(oldest_unpinned));
             } else {
                 break;
             }
+        }
+        if !removed.is_empty() {
+            self.cleanup_media_for_removed(&removed);
         }
     }
 }
@@ -540,13 +809,596 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
     false
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extract_mask_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let shifted = (pixel & mask) >> shift;
+    let bits = (mask >> shift).count_ones();
+    if bits == 0 {
+        return 0;
+    }
+    if bits >= 8 {
+        (shifted >> (bits - 8)) as u8
+    } else {
+        let max_val = (1u32 << bits) - 1;
+        ((shifted * 255) / max_val) as u8
+    }
+}
+
+/// Decodes a Windows `CF_DIB` (`BITMAPINFOHEADER`) or `CF_DIBV5` (`BITMAPV5HEADER`)
+/// buffer (24bpp or 32bpp, top-down or bottom-up, `BI_RGB` or `BI_BITFIELDS`) into
+/// top-down RGBA8 `(width, height, rgba_bytes)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    const BI_RGB: u32 = 0;
+    const BI_BITFIELDS: u32 = 3;
+
+    if dib.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    if bi_size < 40 || bi_size > dib.len() {
+        return None;
+    }
+    let bi_width = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let bi_height = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    if bi_width <= 0 || bi_height == 0 {
+        return None;
+    }
+    let width = bi_width as u32;
+    let top_down = bi_height < 0;
+    let height = bi_height.unsigned_abs();
+    if width > MAX_DIB_DIM
+        || height > MAX_DIB_DIM
+        || u64::from(width) * u64::from(height) > MAX_DIB_PIXELS
+    {
+        return None;
+    }
+
+    let planes = u16::from_le_bytes(dib[12..14].try_into().ok()?);
+    let bpp = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
+    if planes != 1 || (bpp != 24 && bpp != 32) || clr_used > 256 {
+        return None;
+    }
+
+    let (masks, bitfields_extra) = if compression == BI_RGB {
+        (None, 0usize)
+    } else if compression == BI_BITFIELDS && bpp == 32 {
+        if bi_size == 40 {
+            if dib.len() < 52 {
+                return None;
+            }
+            let r = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+            let g = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+            let b = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+            (Some((r, g, b, 0u32)), 12usize)
+        } else if bi_size >= 56 {
+            let r = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+            let g = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+            let b = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+            let a = u32::from_le_bytes(dib[52..56].try_into().ok()?);
+            (Some((r, g, b, a)), 0usize)
+        } else if bi_size >= 52 {
+            let r = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+            let g = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+            let b = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+            (Some((r, g, b, 0u32)), 0usize)
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let palette_bytes = clr_used.checked_mul(4)?;
+    let pixel_offset = bi_size
+        .checked_add(bitfields_extra)?
+        .checked_add(palette_bytes)?;
+    let bytes_per_pixel = usize::from(bpp / 8);
+    let row_bytes = (width as usize).checked_mul(bytes_per_pixel)?;
+    let stride = row_bytes.checked_add(3)? & !3;
+    let total_pixel_bytes = stride.checked_mul(height as usize)?;
+    let end_offset = pixel_offset.checked_add(total_pixel_bytes)?;
+    if end_offset > dib.len() {
+        return None;
+    }
+
+    let out_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    let mut rgba = vec![0u8; out_len];
+    let mut any_nonzero_alpha = false;
+    let w_usize = width as usize;
+    let h_usize = height as usize;
+
+    for y in 0..h_usize {
+        let src_y = if top_down { y } else { h_usize - 1 - y };
+        let src_start = pixel_offset + src_y * stride;
+        let src_row = &dib[src_start..src_start + row_bytes];
+        let dst_row = &mut rgba[y * w_usize * 4..(y + 1) * w_usize * 4];
+
+        if bpp == 24 {
+            for (src, dst) in src_row
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+        } else if let Some((r_mask, g_mask, b_mask, a_mask)) = masks {
+            for (src, dst) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let px = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+                dst[0] = extract_mask_channel(px, r_mask);
+                dst[1] = extract_mask_channel(px, g_mask);
+                dst[2] = extract_mask_channel(px, b_mask);
+                dst[3] = if a_mask == 0 {
+                    255
+                } else {
+                    let a = extract_mask_channel(px, a_mask);
+                    if a != 0 {
+                        any_nonzero_alpha = true;
+                    }
+                    a
+                };
+            }
+        } else {
+            for (src, dst) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let a = src[3];
+                if a != 0 {
+                    any_nonzero_alpha = true;
+                }
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = a;
+            }
+        }
+    }
+
+    // Many Windows producers write 32bpp BI_RGB (BGRX) with alpha=0 for opaque images.
+    if bpp == 32 && masks.is_none() && !any_nonzero_alpha {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+
+    Some((width, height, rgba))
+}
+
+/// Converts top-down RGBA8 pixel bytes into a bottom-up 32bpp `CF_DIB` (`BITMAPINFOHEADER`) buffer.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn rgba_to_dib(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0
+        || height == 0
+        || width > MAX_DIB_DIM
+        || height > MAX_DIB_DIM
+        || u64::from(width) * u64::from(height) > MAX_DIB_PIXELS
+    {
+        return None;
+    }
+    let row_bytes = (width as usize).checked_mul(4)?;
+    let pixel_bytes = row_bytes.checked_mul(height as usize)?;
+    if rgba.len() != pixel_bytes {
+        return None;
+    }
+    let bi_size_image = u32::try_from(pixel_bytes).ok()?;
+    let mut dib = Vec::with_capacity(40 + pixel_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (>0 = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression (BI_RGB)
+    dib.extend_from_slice(&bi_size_image.to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    for y in (0..height as usize).rev() {
+        let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        for px in src_row.as_chunks::<4>().0 {
+            dib.push(px[2]);
+            dib.push(px[1]);
+            dib.push(px[0]);
+            dib.push(px[3]);
+        }
+    }
+    Some(dib)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn png_crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    crc
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn png_adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &byte in data {
+        s1 = (s1 + u32::from(byte)) % MOD_ADLER;
+        s2 = (s2 + s1) % MOD_ADLER;
+    }
+    (s2 << 16) | s1
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn push_png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&kind);
+    out.extend_from_slice(data);
+    let mut crc = png_crc32_update(0xFFFF_FFFF, &kind);
+    crc = png_crc32_update(crc, data);
+    out.extend_from_slice(&(crc ^ 0xFFFF_FFFF).to_be_bytes());
+}
+
+/// Encodes top-down RGBA8 pixel bytes into a valid PNG using stored (uncompressed) DEFLATE
+/// zlib blocks, automatically selecting 24-bit RGB8 when all pixels are opaque to save 25%.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0
+        || height == 0
+        || width > MAX_DIB_DIM
+        || height > MAX_DIB_DIM
+        || u64::from(width) * u64::from(height) > MAX_DIB_PIXELS
+    {
+        return None;
+    }
+    let rgba_row_bytes = (width as usize).checked_mul(4)?;
+    let expected = rgba_row_bytes.checked_mul(height as usize)?;
+    if rgba.len() != expected {
+        return None;
+    }
+
+    let opaque = rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+    let (color_type, channels) = if opaque { (2u8, 3usize) } else { (6u8, 4usize) };
+    let scanline_payload = (width as usize).checked_mul(channels)?;
+    let raw_len = (height as usize).checked_mul(1 + scanline_payload)?;
+    let mut scanlines = Vec::with_capacity(raw_len);
+
+    if opaque {
+        for row in rgba.chunks_exact(rgba_row_bytes) {
+            scanlines.push(0u8); // filter None
+            for px in row.as_chunks::<4>().0 {
+                scanlines.push(px[0]);
+                scanlines.push(px[1]);
+                scanlines.push(px[2]);
+            }
+        }
+    } else {
+        for row in rgba.chunks_exact(rgba_row_bytes) {
+            scanlines.push(0u8); // filter None
+            scanlines.extend_from_slice(row);
+        }
+    }
+
+    let num_blocks = scanlines.len().div_ceil(65_535).max(1);
+    let mut zlib = Vec::with_capacity(2 + scanlines.len() + num_blocks * 5 + 4);
+    zlib.push(0x78);
+    zlib.push(0x01);
+
+    let chunks: Vec<&[u8]> = if scanlines.is_empty() {
+        vec![&[]]
+    } else {
+        scanlines.chunks(65_535).collect()
+    };
+    for (idx, block) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        zlib.push(u8::from(is_last));
+        let len = block.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    zlib.extend_from_slice(&png_adler32(&scanlines).to_be_bytes());
+
+    let mut png = Vec::with_capacity(8 + 25 + 12 + zlib.len() + 12);
+    png.extend_from_slice(PNG_MAGIC);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = color_type;
+    push_png_chunk(&mut png, *b"IHDR", &ihdr);
+    push_png_chunk(&mut png, *b"IDAT", &zlib);
+    push_png_chunk(&mut png, *b"IEND", &[]);
+    Some(png)
+}
+
+/// Box-average downscales top-down RGBA8 pixels to `(dst_w, dst_h)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn downscale_rgba(
+    src_w: u32,
+    src_h: u32,
+    src: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)?
+        .checked_mul(4)?;
+    if src.len() != expected {
+        return None;
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Some(src.to_vec());
+    }
+
+    let out_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)?
+        .checked_mul(4)?;
+    let mut out = vec![0u8; out_len];
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    for dy in 0..dh {
+        let y0 = dy * sh / dh;
+        let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);
+        for dx in 0..dw {
+            let x0 = dx * sw / dw;
+            let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
+            let mut r_sum = 0u64;
+            let mut g_sum = 0u64;
+            let mut b_sum = 0u64;
+            let mut a_sum = 0u64;
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                let row = sy * sw * 4;
+                for sx in x0..x1 {
+                    let off = row + sx * 4;
+                    r_sum += u64::from(src[off]);
+                    g_sum += u64::from(src[off + 1]);
+                    b_sum += u64::from(src[off + 2]);
+                    a_sum += u64::from(src[off + 3]);
+                    count += 1;
+                }
+            }
+            let dst_off = (dy * dw + dx) * 4;
+            out[dst_off] = (r_sum / count) as u8;
+            out[dst_off + 1] = (g_sum / count) as u8;
+            out[dst_off + 2] = (b_sum / count) as u8;
+            out[dst_off + 3] = (a_sum / count) as u8;
+        }
+    }
+    Some(out)
+}
+
+/// Encodes RGBA8 pixels into a PNG guaranteed to fit within `max_bytes` (downscaling
+/// proportionally only when the stored-zlib PNG exceeds `max_bytes`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn encode_png_rgba_capped(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let png = encode_png_rgba(width, height, rgba)?;
+    if png.len() <= max_bytes {
+        return Some(png);
+    }
+    let ratio = (max_bytes.saturating_sub(4096) as f64 / png.len() as f64).sqrt();
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    let mut cur_w = ((f64::from(width) * ratio).floor() as u32).max(1);
+    let mut cur_h = ((f64::from(height) * ratio).floor() as u32).max(1);
+    for _ in 0..4 {
+        let scaled = downscale_rgba(width, height, rgba, cur_w, cur_h)?;
+        let candidate = encode_png_rgba(cur_w, cur_h, &scaled)?;
+        if candidate.len() <= max_bytes {
+            return Some(candidate);
+        }
+        cur_w = (cur_w * 9 / 10).max(1);
+        cur_h = (cur_h * 9 / 10).max(1);
+    }
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Downscales `rgba` proportionally to fit within `max_side x max_side` (default `128px`)
+/// and returns a `data:image/png;base64,...` thumbnail URI.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn make_png_thumbnail_data_uri(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_side: u32,
+) -> Option<String> {
+    if width == 0 || height == 0 || max_side == 0 {
+        return None;
+    }
+    let (tw, th) = if width <= max_side && height <= max_side {
+        (width, height)
+    } else if width >= height {
+        let th = ((u64::from(height) * u64::from(max_side)) / u64::from(width)).max(1) as u32;
+        (max_side, th)
+    } else {
+        let tw = ((u64::from(width) * u64::from(max_side)) / u64::from(height)).max(1) as u32;
+        (tw, max_side)
+    };
+    let thumb_rgba = downscale_rgba(width, height, rgba, tw, th)?;
+    let png = encode_png_rgba(tw, th, &thumb_rgba)?;
+    Some(format!("data:image/png;base64,{}", base64_encode(&png)))
+}
+
+/// Safely parses a `CF_HDROP` (`DROPFILES` + double-NUL UTF-16 or ANSI path list) buffer
+/// with strict bounds checks and without invoking Shell APIs that could hydrate cloud files.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_cf_hdrop_bytes(data: &[u8]) -> Option<Vec<String>> {
+    if data.len() < 20 {
+        return None;
+    }
+    let p_files = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
+    let f_wide = u32::from_le_bytes(data[16..20].try_into().ok()?) != 0;
+    if p_files < 20 || p_files >= data.len() {
+        return None;
+    }
+
+    let payload = &data[p_files..];
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+
+    if f_wide {
+        let mut current = Vec::new();
+        for pair in payload.as_chunks::<2>().0 {
+            let unit = u16::from_le_bytes([pair[0], pair[1]]);
+            if unit == 0 {
+                if current.is_empty() {
+                    break;
+                }
+                let decoded = String::from_utf16_lossy(&current);
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    paths.push(trimmed.to_string());
+                    if paths.len() >= MAX_HDROP_FILES {
+                        break;
+                    }
+                }
+                current.clear();
+            } else {
+                current.push(unit);
+            }
+        }
+    } else {
+        let mut start = 0usize;
+        for (idx, &byte) in payload.iter().enumerate() {
+            if byte == 0 {
+                if idx == start {
+                    break;
+                }
+                let decoded = String::from_utf8_lossy(&payload[start..idx]);
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    paths.push(trimmed.to_string());
+                    if paths.len() >= MAX_HDROP_FILES {
+                        break;
+                    }
+                }
+                start = idx + 1;
+            }
+        }
+    }
+
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// Builds a `CF_HDROP` (`DROPFILES` + double-NUL UTF-16 path list) payload from `paths`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn build_cf_hdrop_bytes(paths: &[String]) -> Option<Vec<u8>> {
+    let mut units = Vec::new();
+    let mut count = 0usize;
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            continue;
+        }
+        units.extend(trimmed.encode_utf16());
+        units.push(0);
+        count += 1;
+        if count >= MAX_HDROP_FILES {
+            break;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    units.push(0); // double-NUL terminator
+
+    let mut out = Vec::with_capacity(20 + units.len() * 2);
+    out.extend_from_slice(&20u32.to_le_bytes()); // pFiles
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    out.extend_from_slice(&0u32.to_le_bytes()); // fNC
+    out.extend_from_slice(&1u32.to_le_bytes()); // fWide = TRUE
+    for unit in units {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    Some(out)
+}
+
 #[cfg(windows)]
 mod win32 {
-    use super::record_internal_clipboard_seq;
+    use super::{
+        ClipboardHistoryItem, MAX_DIB_DIM, MAX_DIB_PIXELS, MAX_IMAGE_PNG_BYTES, PNG_MAGIC,
+        THUMBNAIL_MAX_SIDE, build_cf_hdrop_bytes, default_lumen_data_dir, dib_to_rgba,
+        encode_png_rgba_capped, make_png_thumbnail_data_uri, parse_cf_hdrop_bytes,
+        record_internal_clipboard_seq, rgba_to_dib,
+    };
     use anyhow::{Context, Result, bail};
     use std::ffi::OsStr;
+    use std::fs;
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use std::os::windows::fs::MetadataExt;
+    use std::path::PathBuf;
+    use windows::Win32::Foundation::{
+        GlobalFree, HANDLE, HGLOBAL, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    };
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
+        WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
         IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -554,10 +1406,28 @@ mod win32 {
     use windows::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
-    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows_core::PCWSTR;
 
     const MAX_READ_UTF16_UNITS: usize = 1024 * 1024;
+    const MAX_READ_DIB_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_READ_HDROP_BYTES: usize = 4 * 1024 * 1024;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+    /// Safe snapshot of supported clipboard formats captured from the Windows clipboard.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum CapturedClipboardPayload {
+        Text(String),
+        Image {
+            png_bytes: Vec<u8>,
+            thumbnail_data_uri: Option<String>,
+        },
+        Files(Vec<String>),
+    }
 
     struct ClipboardGuard;
 
@@ -575,6 +1445,18 @@ mod win32 {
         fn drop(&mut self) {
             unsafe {
                 let _ = GlobalUnlock(self.0);
+            }
+        }
+    }
+
+    struct ComGuard(bool);
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
             }
         }
     }
@@ -649,17 +1531,7 @@ mod win32 {
         is_sensitive_while_clipboard_open()
     }
 
-    /// Reads `CF_UNICODETEXT` from the Windows clipboard only if it carries no sensitive markers.
-    pub fn read_clipboard_text_if_safe() -> Option<String> {
-        let seq_before = unsafe { GetClipboardSequenceNumber() };
-        if unsafe { OpenClipboard(None) }.is_err() {
-            return None;
-        }
-        let _guard = ClipboardGuard;
-
-        if is_sensitive_while_clipboard_open() {
-            return None;
-        }
+    fn read_clipboard_text_while_open() -> Option<String> {
         let cf_unicode = u32::from(CF_UNICODETEXT.0);
         if unsafe { IsClipboardFormatAvailable(cf_unicode) }.is_err() {
             return None;
@@ -684,36 +1556,123 @@ mod win32 {
             }
             units.push(unit);
         }
-        drop(_lock_guard);
-        drop(_guard);
-
-        if unsafe { GetClipboardSequenceNumber() } != seq_before {
-            return None;
-        }
         let text = String::from_utf16_lossy(&units);
         (!text.is_empty()).then_some(text)
     }
 
-    /// Writes `text` as `CF_UNICODETEXT` to the Windows clipboard and returns the new
-    /// clipboard sequence number while marking it as an internal write.
-    pub fn write_clipboard_text_with_seq(text: &str) -> Result<u32> {
-        let wide = to_wide_null(text);
-        let byte_len = wide
-            .len()
-            .checked_mul(std::mem::size_of::<u16>())
-            .context("clipboard text too large")?;
+    fn read_clipboard_hglobal_bytes(fmt: u32, max_bytes: usize) -> Option<Vec<u8>> {
+        if unsafe { IsClipboardFormatAvailable(fmt) }.is_err() {
+            return None;
+        }
+        let handle = unsafe { GetClipboardData(fmt) }.ok()?;
+        let hmem = HGLOBAL(handle.0);
+        let size_bytes = unsafe { GlobalSize(hmem) };
+        if size_bytes == 0 || size_bytes > max_bytes {
+            return None;
+        }
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            return None;
+        }
+        let _lock_guard = GlobalLockGuard(hmem);
+        let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size_bytes) };
+        Some(slice.to_vec())
+    }
 
-        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }
-            .context("GlobalAlloc failed for clipboard text")?;
+    /// Reads `CF_UNICODETEXT` from the Windows clipboard only if it carries no sensitive markers.
+    pub fn read_clipboard_text_if_safe() -> Option<String> {
+        let seq_before = unsafe { GetClipboardSequenceNumber() };
+        if unsafe { OpenClipboard(None) }.is_err() {
+            return None;
+        }
+        let guard = ClipboardGuard;
+
+        if is_sensitive_while_clipboard_open() {
+            return None;
+        }
+        let text = read_clipboard_text_while_open();
+        drop(guard);
+
+        if unsafe { GetClipboardSequenceNumber() } != seq_before {
+            return None;
+        }
+        text
+    }
+
+    enum RawClipboardCapture {
+        Text(String),
+        Dib(Vec<u8>),
+        Hdrop(Vec<u8>),
+    }
+
+    /// Reads `CF_HDROP`, `CF_UNICODETEXT`, or `CF_DIBV5`/`CF_DIB` from the Windows clipboard
+    /// only after checking `is_sensitive_while_clipboard_open()` and verifying sequence stability.
+    pub fn capture_clipboard_payload_if_safe() -> Option<CapturedClipboardPayload> {
+        let seq_before = unsafe { GetClipboardSequenceNumber() };
+        if unsafe { OpenClipboard(None) }.is_err() {
+            return None;
+        }
+        let guard = ClipboardGuard;
+
+        if is_sensitive_while_clipboard_open() {
+            return None;
+        }
+
+        let raw = if let Some(hdrop) =
+            read_clipboard_hglobal_bytes(u32::from(CF_HDROP.0), MAX_READ_HDROP_BYTES)
+        {
+            Some(RawClipboardCapture::Hdrop(hdrop))
+        } else if let Some(text) = read_clipboard_text_while_open().filter(|s| !s.trim().is_empty())
+        {
+            Some(RawClipboardCapture::Text(text))
+        } else if let Some(dibv5) =
+            read_clipboard_hglobal_bytes(u32::from(CF_DIBV5.0), MAX_READ_DIB_BYTES)
+        {
+            Some(RawClipboardCapture::Dib(dibv5))
+        } else {
+            read_clipboard_hglobal_bytes(u32::from(CF_DIB.0), MAX_READ_DIB_BYTES)
+                .map(RawClipboardCapture::Dib)
+        };
+
+        drop(guard);
+
+        if unsafe { GetClipboardSequenceNumber() } != seq_before {
+            return None;
+        }
+
+        match raw? {
+            RawClipboardCapture::Text(text) => Some(CapturedClipboardPayload::Text(text)),
+            RawClipboardCapture::Hdrop(bytes) => {
+                parse_cf_hdrop_bytes(&bytes).map(CapturedClipboardPayload::Files)
+            }
+            RawClipboardCapture::Dib(dib) => {
+                let (width, height, rgba) = dib_to_rgba(&dib)?;
+                let png_bytes = encode_png_rgba_capped(width, height, &rgba, MAX_IMAGE_PNG_BYTES)?;
+                let thumbnail_data_uri =
+                    make_png_thumbnail_data_uri(width, height, &rgba, THUMBNAIL_MAX_SIDE);
+                Some(CapturedClipboardPayload::Image {
+                    png_bytes,
+                    thumbnail_data_uri,
+                })
+            }
+        }
+    }
+
+    fn write_clipboard_bytes_with_seq(format: u32, bytes: &[u8]) -> Result<u32> {
+        if bytes.is_empty() {
+            bail!("clipboard payload cannot be empty");
+        }
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+            .context("GlobalAlloc failed for clipboard payload")?;
         let ptr = unsafe { GlobalLock(hmem) };
         if ptr.is_null() {
             unsafe {
                 let _ = GlobalFree(Some(hmem));
             }
-            bail!("GlobalLock failed for clipboard text");
+            bail!("GlobalLock failed for clipboard payload");
         }
         unsafe {
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
             let _ = GlobalUnlock(hmem);
         }
 
@@ -732,9 +1691,7 @@ mod win32 {
             return Err(err).context("EmptyClipboard failed");
         }
 
-        if let Err(err) =
-            unsafe { SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(hmem.0))) }
-        {
+        if let Err(err) = unsafe { SetClipboardData(format, Some(HANDLE(hmem.0))) } {
             unsafe {
                 let _ = GlobalFree(Some(hmem));
             }
@@ -747,11 +1704,149 @@ mod win32 {
         record_internal_clipboard_seq(seq);
         Ok(seq)
     }
+
+    /// Writes `text` as `CF_UNICODETEXT` to the Windows clipboard and returns the new
+    /// clipboard sequence number while marking it as an internal write.
+    pub fn write_clipboard_text_with_seq(text: &str) -> Result<u32> {
+        let wide = to_wide_null(text);
+        let byte_len = wide
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .context("clipboard text too large")?;
+        let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), byte_len) };
+        write_clipboard_bytes_with_seq(u32::from(CF_UNICODETEXT.0), bytes)
+    }
+
+    fn decode_png_to_rgba_wic(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _com = if hr == S_OK || hr == S_FALSE {
+            ComGuard(true)
+        } else if hr == RPC_E_CHANGED_MODE {
+            ComGuard(false)
+        } else {
+            bail!("CoInitializeEx failed: {hr:?}");
+        };
+
+        let factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .context("CoCreateInstance(CLSID_WICImagingFactory) failed")?;
+        let stream = unsafe { SHCreateMemStream(Some(png_bytes)) }
+            .context("SHCreateMemStream failed for PNG payload")?;
+        let decoder = unsafe {
+            factory.CreateDecoderFromStream(
+                &stream,
+                core::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            )
+        }
+        .context("WIC CreateDecoderFromStream failed")?;
+        let frame = unsafe { decoder.GetFrame(0) }.context("WIC GetFrame(0) failed")?;
+        let converted = unsafe { WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame) }
+            .context("WICConvertBitmapSource failed")?;
+        let (mut width, mut height) = (0u32, 0u32);
+        unsafe { converted.GetSize(&mut width, &mut height) }.context("WIC GetSize failed")?;
+        if width == 0
+            || height == 0
+            || width > MAX_DIB_DIM
+            || height > MAX_DIB_DIM
+            || u64::from(width) * u64::from(height) > MAX_DIB_PIXELS
+        {
+            bail!("decoded PNG dimensions out of bounds: {width}x{height}");
+        }
+        let stride = width
+            .checked_mul(4)
+            .context("decoded PNG stride overflow")?;
+        let buf_len = (stride as usize)
+            .checked_mul(height as usize)
+            .context("decoded PNG buffer overflow")?;
+        let mut rgba = vec![0u8; buf_len];
+        unsafe { converted.CopyPixels(core::ptr::null(), stride, &mut rgba) }
+            .context("WIC CopyPixels failed")?;
+        Ok((width, height, rgba))
+    }
+
+    fn is_windows_cloud_placeholder_attrs(attrs: u32) -> bool {
+        (attrs
+            & (FILE_ATTRIBUTE_REPARSE_POINT
+                | FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+            != 0
+    }
+
+    /// Restores a [`ClipboardHistoryItem`] (`"text"`, `"image"`, or `"files"`) onto the
+    /// Windows clipboard and records the internal sequence number to prevent self-reingestion.
+    pub fn restore_clipboard_item_with_seq(item: &ClipboardHistoryItem) -> Result<u32> {
+        match item.kind.as_str() {
+            "text" => {
+                let text = item
+                    .text
+                    .as_deref()
+                    .context("clipboard text item is empty")?;
+                write_clipboard_text_with_seq(text)
+            }
+            "image" => {
+                let path = item
+                    .file_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        default_lumen_data_dir()
+                            .join("clipboard-media")
+                            .join(format!("{}.png", item.id))
+                    });
+                let meta = fs::symlink_metadata(&path)
+                    .with_context(|| format!("clipboard media missing at {}", path.display()))?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    bail!("clipboard media is not a regular file: {}", path.display());
+                }
+                if is_windows_cloud_placeholder_attrs(meta.file_attributes()) {
+                    bail!(
+                        "refusing to read cloud placeholder clipboard media: {}",
+                        path.display()
+                    );
+                }
+                if meta.len() == 0 || meta.len() > MAX_IMAGE_PNG_BYTES as u64 {
+                    bail!(
+                        "clipboard media size out of bounds ({} bytes): {}",
+                        meta.len(),
+                        path.display()
+                    );
+                }
+                let png_bytes = fs::read(&path).with_context(|| {
+                    format!("failed to read clipboard media at {}", path.display())
+                })?;
+                if png_bytes.len() > MAX_IMAGE_PNG_BYTES || !png_bytes.starts_with(PNG_MAGIC) {
+                    bail!("clipboard media is not a valid PNG: {}", path.display());
+                }
+                let (width, height, rgba) = decode_png_to_rgba_wic(&png_bytes)?;
+                let dib = rgba_to_dib(width, height, &rgba)
+                    .context("failed to convert PNG pixels to CF_DIB")?;
+                write_clipboard_bytes_with_seq(u32::from(CF_DIB.0), &dib)
+            }
+            "files" => {
+                let owned_fallback;
+                let paths: &[String] = if !item.paths.is_empty() {
+                    &item.paths
+                } else if let Some(single) = &item.file_path {
+                    owned_fallback = [single.clone()];
+                    &owned_fallback
+                } else {
+                    bail!("clipboard files item has no paths");
+                };
+                let hdrop = build_cf_hdrop_bytes(paths)
+                    .context("clipboard files item has no valid paths")?;
+                write_clipboard_bytes_with_seq(u32::from(CF_HDROP.0), &hdrop)
+            }
+            other => bail!("unsupported clipboard item kind: {other}"),
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use win32::{
-    is_current_clipboard_sensitive, read_clipboard_text_if_safe, write_clipboard_text_with_seq,
+    CapturedClipboardPayload, capture_clipboard_payload_if_safe, is_current_clipboard_sensitive,
+    read_clipboard_text_if_safe, restore_clipboard_item_with_seq, write_clipboard_text_with_seq,
 };
 
 #[cfg(test)]
@@ -1000,5 +2095,331 @@ mod tests {
             tracker.fresh_text(false, t0, || Some("ignored".into())),
             None
         );
+    }
+
+    fn make_dib_v3_24bpp(width: u32, height: i32, rows_bgr: &[Vec<[u8; 3]>]) -> Vec<u8> {
+        let abs_h = height.unsigned_abs() as usize;
+        assert_eq!(rows_bgr.len(), abs_h);
+        let row_bytes = width as usize * 3;
+        let stride = (row_bytes + 3) & !3;
+        let mut dib = Vec::with_capacity(40 + stride * abs_h);
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&(width as i32).to_le_bytes());
+        dib.extend_from_slice(&height.to_le_bytes());
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&24u16.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib.extend_from_slice(&((stride * abs_h) as u32).to_le_bytes());
+        dib.extend_from_slice(&[0u8; 16]);
+        for row in rows_bgr {
+            assert_eq!(row.len(), width as usize);
+            for px in row {
+                dib.extend_from_slice(px);
+            }
+            dib.resize(dib.len() + (stride - row_bytes), 0);
+        }
+        dib
+    }
+
+    fn make_dib_v5_bitfields(
+        width: u32,
+        height: i32,
+        masks: [u32; 4],
+        pixels_le: &[u32],
+    ) -> Vec<u8> {
+        let mut dib = vec![0u8; 124 + pixels_le.len() * 4];
+        dib[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&(width as i32).to_le_bytes());
+        dib[8..12].copy_from_slice(&height.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib[20..24].copy_from_slice(&((pixels_le.len() * 4) as u32).to_le_bytes());
+        dib[40..44].copy_from_slice(&masks[0].to_le_bytes());
+        dib[44..48].copy_from_slice(&masks[1].to_le_bytes());
+        dib[48..52].copy_from_slice(&masks[2].to_le_bytes());
+        dib[52..56].copy_from_slice(&masks[3].to_le_bytes());
+        let mut off = 124;
+        for px in pixels_le {
+            dib[off..off + 4].copy_from_slice(&px.to_le_bytes());
+            off += 4;
+        }
+        dib
+    }
+
+    fn parse_png_ihdr(png: &[u8]) -> Option<(u32, u32, u8, u8)> {
+        if !png.starts_with(PNG_MAGIC) || png.len() < 33 {
+            return None;
+        }
+        if &png[12..16] != b"IHDR" {
+            return None;
+        }
+        let w = u32::from_be_bytes(png[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(png[20..24].try_into().ok()?);
+        Some((w, h, png[24], png[25]))
+    }
+
+    #[test]
+    fn dib_to_rgba_handles_24bpp_bottom_up_and_top_down_with_stride_padding() {
+        // 3x2 image requires 9 bytes + 3 padding bytes = 12-byte stride.
+        // Bottom-up DIB stores bottom row first.
+        let top_row = vec![[10, 20, 30], [40, 50, 60], [70, 80, 90]]; // BGR
+        let bot_row = vec![[1, 2, 3], [4, 5, 6], [7, 8, 9]]; // BGR
+
+        let bottom_up = make_dib_v3_24bpp(3, 2, &[bot_row.clone(), top_row.clone()]);
+        let (w, h, rgba_bu) = dib_to_rgba(&bottom_up).expect("decode bottom-up 24bpp");
+        assert_eq!((w, h), (3, 2));
+        // Top-left pixel is BGR [10, 20, 30] -> RGBA [30, 20, 10, 255]
+        assert_eq!(&rgba_bu[0..4], &[30, 20, 10, 255]);
+        // Bottom-right pixel is BGR [7, 8, 9] -> RGBA [9, 8, 7, 255]
+        assert_eq!(&rgba_bu[20..24], &[9, 8, 7, 255]);
+
+        let top_down = make_dib_v3_24bpp(3, -2, &[top_row, bot_row]);
+        let (_, _, rgba_td) = dib_to_rgba(&top_down).expect("decode top-down 24bpp");
+        assert_eq!(rgba_bu, rgba_td);
+    }
+
+    #[test]
+    fn dib_to_rgba_handles_32bpp_bi_rgb_bgrx_and_dibv5_bitfields() {
+        // 32bpp BI_RGB with all-zero alpha (BGRX) must promote alpha to 255.
+        let mut bgrx = vec![0u8; 40 + 8];
+        bgrx[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bgrx[4..8].copy_from_slice(&2i32.to_le_bytes());
+        bgrx[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down 2x1
+        bgrx[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bgrx[14..16].copy_from_slice(&32u16.to_le_bytes());
+        bgrx[40..44].copy_from_slice(&[11, 22, 33, 0]);
+        bgrx[44..48].copy_from_slice(&[44, 55, 66, 0]);
+        let (w, h, rgba) = dib_to_rgba(&bgrx).expect("decode BGRX");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba, vec![33, 22, 11, 255, 66, 55, 44, 255]);
+
+        // DIBv5 BI_BITFIELDS top-down with custom masks & alpha channel.
+        let dibv5 = make_dib_v5_bitfields(
+            2,
+            -1,
+            [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000],
+            &[0x80_AA_BB_CC, 0xFF_11_22_33],
+        );
+        let (w5, h5, rgba5) = dib_to_rgba(&dibv5).expect("decode DIBv5");
+        assert_eq!((w5, h5), (2, 1));
+        assert_eq!(rgba5, vec![0xAA, 0xBB, 0xCC, 0x80, 0x11, 0x22, 0x33, 0xFF]);
+
+        // Round-trip RGBA -> CF_DIB -> RGBA preserves pixels and alpha.
+        let rt_dib = rgba_to_dib(2, 1, &rgba5).expect("encode CF_DIB");
+        let (rw, rh, rt_rgba) = dib_to_rgba(&rt_dib).expect("round-trip CF_DIB");
+        assert_eq!((rw, rh), (2, 1));
+        assert_eq!(rt_rgba, rgba5);
+
+        // Reject truncated / zero-dimension / unsupported DIB headers.
+        assert!(dib_to_rgba(&bgrx[..39]).is_none());
+        assert!(dib_to_rgba(&bgrx[..47]).is_none());
+    }
+
+    #[test]
+    fn png_encoder_and_thumbnail_downscaler_produce_valid_png_and_data_uri() {
+        let w = 400u32;
+        let h = 200u32;
+        let mut opaque_rgba = vec![0u8; (w * h * 4) as usize];
+        for px in opaque_rgba.as_chunks_mut::<4>().0 {
+            px[0] = 0x20;
+            px[1] = 0x80;
+            px[2] = 0xE0;
+            px[3] = 255;
+        }
+        let png = encode_png_rgba(w, h, &opaque_rgba).expect("encode opaque png");
+        assert_eq!(parse_png_ihdr(&png), Some((400, 200, 8, 2))); // color_type 2 = RGB8
+
+        let thumb_uri = make_png_thumbnail_data_uri(w, h, &opaque_rgba, THUMBNAIL_MAX_SIDE)
+            .expect("thumbnail uri");
+        assert!(thumb_uri.starts_with("data:image/png;base64,"));
+        let b64 = thumb_uri.trim_start_matches("data:image/png;base64,");
+        assert!(!b64.is_empty());
+
+        // Translucent pixel forces RGBA8 (color_type 6).
+        let mut alpha_rgba = vec![10, 20, 30, 255, 40, 50, 60, 128];
+        let alpha_png = encode_png_rgba(2, 1, &alpha_rgba).expect("encode alpha png");
+        assert_eq!(parse_png_ihdr(&alpha_png), Some((2, 1, 8, 6)));
+
+        // Capped PNG encoder enforces tight byte limits cleanly by downscaling.
+        alpha_rgba.resize(300 * 200 * 4, 200);
+        let capped = encode_png_rgba_capped(300, 200, &alpha_rgba, 32 * 1024).expect("capped png");
+        assert!(capped.len() <= 32 * 1024);
+        assert!(capped.starts_with(PNG_MAGIC));
+    }
+
+    #[test]
+    fn record_image_dedups_and_cleans_media_files_on_all_removal_paths() {
+        let path = unique_temp_path("image-media-lifecycle");
+        let parent = path.parent().unwrap().to_path_buf();
+        let mut store = ClipboardHistoryStore::load(&path, 20).expect("load");
+        let media_dir = parent.join("clipboard-media");
+
+        let png_a = encode_png_rgba(2, 2, &[255u8; 16]).unwrap();
+        let png_b = encode_png_rgba(2, 2, &[128u8; 16]).unwrap();
+        let png_c = encode_png_rgba(2, 2, &[64u8; 16]).unwrap();
+        let thumb_a = make_png_thumbnail_data_uri(2, 2, &[255u8; 16], THUMBNAIL_MAX_SIDE);
+
+        // Reject invalid magic, empty, and > 8 MiB payloads.
+        assert!(store.record_image(b"", None, None, 1).is_none());
+        assert!(store.record_image(b"not-a-png", None, None, 1).is_none());
+        let mut oversized = PNG_MAGIC.to_vec();
+        oversized.resize(MAX_IMAGE_PNG_BYTES + 1, 0);
+        assert!(store.record_image(&oversized, None, None, 1).is_none());
+
+        let item_a = store
+            .record_image(&png_a, thumb_a.clone(), Some("SnippingTool".into()), 100)
+            .expect("record image a");
+        let file_a = media_dir.join(format!("{}.png", item_a.id));
+        assert!(file_a.is_file());
+        assert_eq!(fs::read(&file_a).unwrap(), png_a);
+        assert_eq!(store.get_item(&item_a.id).unwrap().id, item_a.id);
+
+        let view_a = item_a.to_view();
+        assert_eq!(view_a.kind, "image");
+        assert_eq!(view_a.image_data_uri, thumb_a);
+
+        // Record B, then re-record identical A -> deduplicates by SHA-256 and moves A to front.
+        let item_b = store.record_image(&png_b, None, None, 200).unwrap();
+        let file_b = media_dir.join(format!("{}.png", item_b.id));
+        assert!(file_b.is_file());
+
+        let dedup_a = store.record_image(&png_a, None, None, 300).unwrap();
+        assert_eq!(dedup_a.id, item_a.id);
+        assert_eq!(store.items.len(), 2);
+        assert_eq!(store.items[0].id, item_a.id);
+        assert_eq!(dedup_a.captured_at_ms, 300);
+
+        // delete() removes orphaned media file for item_b.
+        assert!(store.delete(&item_b.id));
+        assert!(!file_b.exists(), "delete() must remove clipboard-media png");
+        assert!(file_a.is_file());
+
+        // Pin item_a, record item_c, clear_unpinned() deletes item_c's png but keeps item_a's png.
+        assert_eq!(store.toggle_pin(&item_a.id), Some(true));
+        let item_c = store.record_image(&png_c, None, None, 400).unwrap();
+        let file_c = media_dir.join(format!("{}.png", item_c.id));
+        assert!(file_c.is_file());
+        assert_eq!(store.clear_unpinned(), 1);
+        assert!(
+            !file_c.exists(),
+            "clear_unpinned() must remove unpinned png"
+        );
+        assert!(file_a.is_file(), "pinned image png must remain");
+
+        // Eviction via prune_unpinned_to_limit() removes oldest unpinned png.
+        assert_eq!(store.toggle_pin(&item_a.id), Some(false));
+        let mut evicted_media = Vec::new();
+        for idx in 0..MIN_LIMIT {
+            let mut px = vec![0u8; 16];
+            px[0] = (idx as u8).saturating_add(1);
+            px[3] = 255;
+            let p = encode_png_rgba(2, 2, &px).unwrap();
+            let it = store
+                .record_image(&p, None, None, 500 + idx as u64)
+                .unwrap();
+            evicted_media.push(media_dir.join(format!("{}.png", it.id)));
+        }
+        assert_eq!(store.items.len(), MIN_LIMIT);
+        assert!(
+            !file_a.exists(),
+            "prune_unpinned_to_limit() must delete evicted image png"
+        );
+
+        // clear_all() removes all remaining media files.
+        assert_eq!(store.clear_all(), MIN_LIMIT);
+        for f in evicted_media {
+            assert!(!f.exists(), "clear_all() must delete {}", f.display());
+        }
+
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn cf_hdrop_utf16_parser_and_record_files_preview_and_search() {
+        let paths = vec![
+            r"C:\Users\alice\文档\foo.txt".to_string(),
+            r"D:\Projects\lumen\bar.rs".to_string(),
+            r"\\fileserver\share\baz.pdf".to_string(),
+        ];
+        let hdrop = build_cf_hdrop_bytes(&paths).expect("build CF_HDROP");
+        let parsed = parse_cf_hdrop_bytes(&hdrop).expect("parse CF_HDROP");
+        assert_eq!(parsed, paths);
+
+        // Bounds checks reject truncated/malformed buffers.
+        assert!(parse_cf_hdrop_bytes(&hdrop[..19]).is_none());
+        let mut bad_offset = hdrop.clone();
+        bad_offset[0..4].copy_from_slice(&9999u32.to_le_bytes());
+        assert!(parse_cf_hdrop_bytes(&bad_offset).is_none());
+
+        // ANSI CF_HDROP (fWide = 0) parses cleanly too.
+        let mut ansi_hdrop = vec![0u8; 20];
+        ansi_hdrop[0..4].copy_from_slice(&20u32.to_le_bytes());
+        ansi_hdrop.extend_from_slice(b"C:\\temp\\one.txt\0C:\\temp\\two.txt\0\0");
+        assert_eq!(
+            parse_cf_hdrop_bytes(&ansi_hdrop),
+            Some(vec![
+                r"C:\temp\one.txt".to_string(),
+                r"C:\temp\two.txt".to_string()
+            ])
+        );
+
+        // record_files sanitizes, deduplicates, formats preview, and searches paths.
+        let store_path = unique_temp_path("files-store");
+        let mut store = ClipboardHistoryStore::load(&store_path, 50).unwrap();
+        assert!(
+            store
+                .record_files(vec!["".into(), "   ".into(), "bad\0path".into()], None, 1)
+                .is_none()
+        );
+
+        let single = store
+            .record_files(
+                vec![
+                    r" C:\Users\alice\foo.txt ".into(),
+                    r"C:\Users\alice\foo.txt".into(),
+                ],
+                Some("Explorer".into()),
+                10,
+            )
+            .expect("single file");
+        assert_eq!(single.kind, "files");
+        assert_eq!(single.paths, vec![r"C:\Users\alice\foo.txt".to_string()]);
+        assert_eq!(single.file_path.as_deref(), Some(r"C:\Users\alice\foo.txt"));
+        assert_eq!(single.to_view().preview, "foo.txt");
+
+        let multi = store
+            .record_files(
+                vec![
+                    r"C:\docs\report.pdf".into(),
+                    r"C:\docs\notes.md".into(),
+                    r"C:\docs\budget.xlsx".into(),
+                ],
+                None,
+                20,
+            )
+            .expect("multi files");
+        let multi_view = multi.to_view();
+        assert_eq!(multi_view.preview, "report.pdf (+2 files)");
+        assert_eq!(multi_view.paths.len(), 3);
+
+        // Search matches secondary path inside `paths` as well as first path.
+        let hits = store.search("budget.xlsx", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, multi.id);
+
+        // Legacy JSON without new fields deserializes cleanly.
+        let legacy_json =
+            r#"{"items":[{"id":"legacy-1","kind":"text","text":"hi","captured_at":42}]}"#;
+        let legacy: ClipboardHistoryFile = serde_json::from_str(legacy_json).unwrap();
+        let ClipboardHistoryFile::Envelope { items } = legacy else {
+            panic!("expected envelope");
+        };
+        assert_eq!(items[0].id, "legacy-1");
+        assert!(items[0].paths.is_empty());
+        assert!(items[0].image_data_uri.is_none());
+        assert!(items[0].sha256.is_none());
+
+        let _ = fs::remove_dir_all(store_path.parent().unwrap());
     }
 }

@@ -1557,7 +1557,11 @@ impl GemmaWorker {
             #[cfg(any(windows, test))]
             WorkerTransport::Tcp { addr, pool } => http_pool::send_request(
                 pool,
-                |dl| TcpStream::connect_timeout(addr, remaining(dl)?).map_err(Into::into),
+                |dl| {
+                    let stream = TcpStream::connect_timeout(addr, remaining(dl)?)?;
+                    let _ = stream.set_nodelay(true);
+                    Ok(stream)
+                },
                 &request,
                 deadline,
                 &RESPONSE_LIMITS,

@@ -33,6 +33,38 @@ pub enum ActionOutcome {
         target_lang: Option<String>,
     },
     OpenUrl(String),
+    EmptyRecycleBin,
+}
+
+/// Outcome of calling the Windows Recycle Bin shell API off the UI thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecycleBinOutcome {
+    Emptied,
+    AlreadyEmpty,
+    Cancelled,
+}
+
+/// Classifies Win32 `SHEmptyRecycleBinW` HRESULT codes, treating `E_UNEXPECTED` (`0x8000FFFF`)
+/// as an already-empty Recycle Bin rather than an error.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn classify_empty_recycle_bin_hresult(
+    hr: i32,
+) -> std::result::Result<RecycleBinOutcome, i32> {
+    const HRESULT_S_OK: i32 = 0;
+    const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+    const HRESULT_E_UNEXPECTED: i32 = 0x8000_FFFF_u32 as i32;
+
+    match hr {
+        HRESULT_S_OK => Ok(RecycleBinOutcome::Emptied),
+        HRESULT_ERROR_CANCELLED => Ok(RecycleBinOutcome::Cancelled),
+        HRESULT_E_UNEXPECTED => Ok(RecycleBinOutcome::AlreadyEmpty),
+        other => Err(other),
+    }
+}
+
+/// Empties the Windows Recycle Bin; MUST be called off the UI thread (not inside `HostCore` borrow).
+pub fn empty_recycle_bin() -> Result<RecycleBinOutcome> {
+    windows_impl::empty_recycle_bin()
 }
 
 fn is_folder_row(row: &ResultRow) -> bool {
@@ -51,12 +83,22 @@ pub fn build_context_actions(
     row: &ResultRow,
     default_file_action: DefaultFileAction,
 ) -> Vec<ContextActionItem> {
+    build_context_actions_localized(row, default_file_action, false)
+}
+
+/// Builds localized context menu actions available for `row` (`Ctrl+K` / `Alt+Enter`).
+pub fn build_context_actions_localized(
+    row: &ResultRow,
+    default_file_action: DefaultFileAction,
+    is_zh: bool,
+) -> Vec<ContextActionItem> {
+    let t = |zh: &str, en: &str| if is_zh { zh } else { en }.to_string();
     match row.kind {
         ResultKind::File => {
             let mut items = Vec::new();
             let open_item = ContextActionItem {
                 id: "open".to_string(),
-                label: "Open".to_string(),
+                label: t("打开", "Open"),
                 shortcut: Some(if default_file_action == DefaultFileAction::Open {
                     "Enter".to_string()
                 } else {
@@ -66,7 +108,7 @@ pub fn build_context_actions(
             };
             let reveal_item = ContextActionItem {
                 id: "reveal".to_string(),
-                label: "Reveal in Explorer".to_string(),
+                label: t("在资源管理器中显示", "Reveal in Explorer"),
                 shortcut: Some(if default_file_action == DefaultFileAction::Reveal {
                     "Enter".to_string()
                 } else {
@@ -86,25 +128,25 @@ pub fn build_context_actions(
             if is_folder_row(row) {
                 items.push(ContextActionItem {
                     id: "scope_into".to_string(),
-                    label: "Browse Folder".to_string(),
+                    label: t("浏览文件夹", "Browse Folder"),
                     shortcut: Some("Tab".to_string()),
                     destructive: false,
                 });
                 items.push(ContextActionItem {
                     id: "open_terminal_here".to_string(),
-                    label: "Open Terminal Here".to_string(),
+                    label: t("在此处打开终端", "Open Terminal Here"),
                     shortcut: None,
                     destructive: false,
                 });
             } else {
                 let preview_label = if row.availability.as_deref() == Some("placeholder") {
-                    "Sync & Preview"
+                    t("同步并预览", "Sync & Preview")
                 } else {
-                    "Preview"
+                    t("内嵌预览", "Preview")
                 };
                 items.push(ContextActionItem {
                     id: "preview".to_string(),
-                    label: preview_label.to_string(),
+                    label: preview_label,
                     shortcut: Some("Ctrl+Y".to_string()),
                     destructive: false,
                 });
@@ -112,13 +154,13 @@ pub fn build_context_actions(
 
             items.push(ContextActionItem {
                 id: "copy_path".to_string(),
-                label: "Copy Path".to_string(),
+                label: t("复制路径", "Copy Path"),
                 shortcut: None,
                 destructive: false,
             });
             items.push(ContextActionItem {
                 id: "copy_name".to_string(),
-                label: "Copy Name".to_string(),
+                label: t("复制名称", "Copy Name"),
                 shortcut: None,
                 destructive: false,
             });
@@ -127,27 +169,27 @@ pub fn build_context_actions(
         ResultKind::App => {
             let mut items = vec![ContextActionItem {
                 id: "launch_app".to_string(),
-                label: "Launch App".to_string(),
+                label: t("启动应用", "Launch App"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             }];
             if row.path.as_deref().is_some_and(|p| !is_uwp_target(p)) {
                 items.push(ContextActionItem {
                     id: "open_location".to_string(),
-                    label: "Open File Location".to_string(),
+                    label: t("打开文件位置", "Open File Location"),
                     shortcut: Some("Ctrl+Enter".to_string()),
                     destructive: false,
                 });
             }
             items.push(ContextActionItem {
                 id: "copy_name".to_string(),
-                label: "Copy Name".to_string(),
+                label: t("复制名称", "Copy Name"),
                 shortcut: None,
                 destructive: false,
             });
             items.push(ContextActionItem {
                 id: "copy_path".to_string(),
-                label: "Copy Target".to_string(),
+                label: t("复制目标路径", "Copy Target"),
                 shortcut: None,
                 destructive: false,
             });
@@ -155,20 +197,20 @@ pub fn build_context_actions(
         }
         ResultKind::Calculation => vec![ContextActionItem {
             id: "copy_value".to_string(),
-            label: "Copy Result".to_string(),
+            label: t("复制结果", "Copy Result"),
             shortcut: Some("Enter".to_string()),
             destructive: false,
         }],
         ResultKind::WebQuicklink => vec![
             ContextActionItem {
                 id: "open_url".to_string(),
-                label: "Open in Browser".to_string(),
+                label: t("在浏览器中打开", "Open in Browser"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_value".to_string(),
-                label: "Copy URL".to_string(),
+                label: t("复制链接", "Copy URL"),
                 shortcut: None,
                 destructive: false,
             },
@@ -182,65 +224,65 @@ pub fn build_context_actions(
         ResultKind::QuickSwitchFolder => vec![
             ContextActionItem {
                 id: "open".to_string(),
-                label: "Open Folder".to_string(),
+                label: t("打开文件夹", "Open Folder"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "reveal".to_string(),
-                label: "Reveal in Explorer".to_string(),
+                label: t("在资源管理器中显示", "Reveal in Explorer"),
                 shortcut: Some("Ctrl+Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "scope_into".to_string(),
-                label: "Browse Folder".to_string(),
+                label: t("浏览文件夹", "Browse Folder"),
                 shortcut: Some("Tab".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_path".to_string(),
-                label: "Copy Path".to_string(),
+                label: t("复制路径", "Copy Path"),
                 shortcut: None,
                 destructive: false,
             },
         ],
         ResultKind::Snippet => vec![ContextActionItem {
             id: "activate_snippet".to_string(),
-            label: "Use Snippet".to_string(),
+            label: t("使用短语", "Use Snippet"),
             shortcut: Some("Enter".to_string()),
             destructive: false,
         }],
         ResultKind::ClipboardItem => vec![
             ContextActionItem {
                 id: "paste_clipboard".to_string(),
-                label: "Paste".to_string(),
+                label: t("粘贴", "Paste"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_value".to_string(),
-                label: "Copy".to_string(),
+                label: t("复制", "Copy"),
                 shortcut: None,
                 destructive: false,
             },
         ],
         ResultKind::Dictionary => vec![ContextActionItem {
             id: "copy_value".to_string(),
-            label: "Copy".to_string(),
+            label: t("复制", "Copy"),
             shortcut: Some("Enter".to_string()),
             destructive: false,
         }],
         ResultKind::Translation => vec![
             ContextActionItem {
                 id: "run_ai_translate".to_string(),
-                label: "Translate".to_string(),
+                label: t("翻译", "Translate"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_value".to_string(),
-                label: "Copy Text".to_string(),
+                label: t("复制文本", "Copy Text"),
                 shortcut: None,
                 destructive: false,
             },
@@ -248,13 +290,13 @@ pub fn build_context_actions(
         ResultKind::QuickAnswer => vec![
             ContextActionItem {
                 id: "run_ai_qa".to_string(),
-                label: "Ask AI".to_string(),
+                label: t("询问 AI", "Ask AI"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_value".to_string(),
-                label: "Copy Question".to_string(),
+                label: t("复制问题", "Copy Question"),
                 shortcut: None,
                 destructive: false,
             },
@@ -262,13 +304,13 @@ pub fn build_context_actions(
         ResultKind::Bookmark => vec![
             ContextActionItem {
                 id: "open_url".to_string(),
-                label: "Open in Browser".to_string(),
+                label: t("在浏览器中打开", "Open in Browser"),
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             },
             ContextActionItem {
                 id: "copy_value".to_string(),
-                label: "Copy URL".to_string(),
+                label: t("复制链接", "Copy URL"),
                 shortcut: None,
                 destructive: false,
             },
@@ -287,7 +329,7 @@ pub fn build_context_actions(
             } else {
                 "open_settings".to_string()
             },
-            label: "Open Settings".to_string(),
+            label: t("打开偏好设置", "Open Settings"),
             shortcut: Some("Enter".to_string()),
             destructive: false,
         }],
@@ -490,12 +532,7 @@ pub fn execute_action(action_id: &str, path: &str) -> Result<ActionOutcome> {
             Ok(ActionOutcome::DismissPanel)
         }
         "system:empty_trash" | "system:empty-trash" | "empty_trash" => {
-            let emptied = windows_impl::empty_recycle_bin()?;
-            if emptied {
-                Ok(ActionOutcome::DismissPanel)
-            } else {
-                Ok(ActionOutcome::NoOp)
-            }
+            Ok(ActionOutcome::EmptyRecycleBin)
         }
         "system:mute" | "mute" => {
             windows_impl::set_system_mute(true)?;
@@ -623,7 +660,7 @@ mod windows_impl {
         bail!("System sleep is only supported on Windows")
     }
 
-    pub fn empty_recycle_bin() -> Result<bool> {
+    pub fn empty_recycle_bin() -> Result<super::RecycleBinOutcome> {
         bail!("Empty Recycle Bin is only supported on Windows")
     }
 
@@ -653,9 +690,7 @@ mod windows_impl {
         SHEmptyRecycleBinW, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW,
     };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    use windows_core::{BOOL, HRESULT, IUnknown, PCWSTR};
-
-    const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+    use windows_core::{BOOL, IUnknown, PCWSTR};
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -794,12 +829,15 @@ mod windows_impl {
         Ok(())
     }
 
-    pub fn empty_recycle_bin() -> Result<bool> {
+    pub fn empty_recycle_bin() -> Result<super::RecycleBinOutcome> {
+        let _co = CoInitGuard::apartment();
         let res = unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), 0) };
         match res {
-            Ok(()) => Ok(true),
-            Err(err) if err.code() == HRESULT(HRESULT_ERROR_CANCELLED) => Ok(false),
-            Err(err) => Err(err).context("SHEmptyRecycleBinW failed"),
+            Ok(()) => Ok(super::RecycleBinOutcome::Emptied),
+            Err(err) => match super::classify_empty_recycle_bin_hresult(err.code().0) {
+                Ok(outcome) => Ok(outcome),
+                Err(_) => Err(err).context("SHEmptyRecycleBinW failed"),
+            },
         }
     }
 
@@ -1193,5 +1231,108 @@ mod tests {
         );
         let settings_ai_ctx = build_context_actions(&settings_ai, DefaultFileAction::Open);
         assert_eq!(settings_ai_ctx[0].id, "open-settings:ai");
+    }
+
+    #[test]
+    fn context_actions_localize_labels_when_chinese() {
+        let file = row(
+            ResultKind::File,
+            "f1",
+            "report.pdf",
+            Some(r"C:\Users\alice\report.pdf"),
+            Some("PDF"),
+        );
+        let file_zh = build_context_actions_localized(&file, DefaultFileAction::Open, true);
+        assert_eq!(
+            file_zh.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            vec![
+                "打开",
+                "在资源管理器中显示",
+                "内嵌预览",
+                "复制路径",
+                "复制名称"
+            ]
+        );
+
+        let mut placeholder = file.clone();
+        placeholder.availability = Some("placeholder".to_string());
+        let ph_zh = build_context_actions_localized(&placeholder, DefaultFileAction::Open, true);
+        assert_eq!(
+            ph_zh.iter().find(|i| i.id == "preview").unwrap().label,
+            "同步并预览"
+        );
+
+        let folder = row(
+            ResultKind::File,
+            "d1",
+            "Docs",
+            Some(r"C:\Users\alice\Docs"),
+            Some("Folder"),
+        );
+        let folder_zh = build_context_actions_localized(&folder, DefaultFileAction::Open, true);
+        assert!(folder_zh.iter().any(|i| i.label == "浏览文件夹"));
+        assert!(folder_zh.iter().any(|i| i.label == "在此处打开终端"));
+
+        let desktop_app = row(
+            ResultKind::App,
+            "a1",
+            "Code",
+            Some(r"C:\Apps\Code.lnk"),
+            Some("App"),
+        );
+        let app_zh = build_context_actions_localized(&desktop_app, DefaultFileAction::Open, true);
+        assert_eq!(
+            app_zh.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+            vec!["启动应用", "打开文件位置", "复制名称", "复制目标路径"]
+        );
+
+        for (kind, id, expected_first) in [
+            (ResultKind::Calculation, "calc", "复制结果"),
+            (ResultKind::WebQuicklink, "web", "在浏览器中打开"),
+            (ResultKind::QuickSwitchFolder, "qs", "打开文件夹"),
+            (ResultKind::Snippet, "snip", "使用短语"),
+            (ResultKind::ClipboardItem, "clip", "粘贴"),
+            (ResultKind::Dictionary, "dict", "复制"),
+            (ResultKind::Translation, "tr", "翻译"),
+            (ResultKind::QuickAnswer, "qa", "询问 AI"),
+            (ResultKind::Bookmark, "bm", "在浏览器中打开"),
+            (ResultKind::Settings, "system:settings", "打开偏好设置"),
+        ] {
+            let sample = row(kind, id, "Title", Some("val"), None);
+            let zh = build_context_actions_localized(&sample, DefaultFileAction::Open, true);
+            assert_eq!(zh[0].label, expected_first, "kind={kind:?}");
+        }
+    }
+
+    #[test]
+    fn empty_trash_returns_off_borrow_effect_and_treats_e_unexpected_as_already_empty() {
+        let trash_row = row(
+            ResultKind::SystemAction,
+            "system:empty_trash",
+            "Empty Recycle Bin",
+            Some("system:empty_trash"),
+            Some("System"),
+        );
+        assert_eq!(
+            activate_result(&trash_row, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::EmptyRecycleBin
+        );
+        assert_eq!(
+            execute_action("system:empty_trash", "system:empty_trash").unwrap(),
+            ActionOutcome::EmptyRecycleBin
+        );
+        assert_eq!(
+            classify_empty_recycle_bin_hresult(0),
+            Ok(RecycleBinOutcome::Emptied)
+        );
+        assert_eq!(
+            classify_empty_recycle_bin_hresult(0x8000_FFFF_u32 as i32),
+            Ok(RecycleBinOutcome::AlreadyEmpty)
+        );
+        assert_eq!(
+            classify_empty_recycle_bin_hresult(0x8007_04C7_u32 as i32),
+            Ok(RecycleBinOutcome::Cancelled)
+        );
+        assert!(classify_empty_recycle_bin_hresult(0x8007_0005_u32 as i32).is_err());
     }
 }

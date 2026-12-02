@@ -564,6 +564,7 @@ enum WindowCommand: Equatable, Hashable, Sendable {
 
 enum WindowActionIssue: Error, Equatable {
     case permissionRequired, noWindow, noPreviousFrame, noOtherDisplay, couldNotMove
+    case appAccessibilityUnavailable(String?)
 
     @MainActor func title(_ model: Launcher) -> String {
         switch self {
@@ -572,6 +573,14 @@ enum WindowActionIssue: Error, Equatable {
         case .noPreviousFrame: return model.t("此窗口没有可恢复的位置和大小", "No previous frame for this window")
         case .noOtherDisplay: return model.t("没有其他显示器", "No other display")
         case .couldNotMove: return model.t("此窗口无法应用所选布局", "This window could not apply the requested layout")
+        case .appAccessibilityUnavailable(let appName):
+            let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let name, !name.isEmpty {
+                return model.t("\(name) 暂无法响应窗口控制（若刚自动更新请重启该应用）",
+                               "\(name) is not responding to window controls (relaunch it if recently updated)")
+            }
+            return model.t("当前应用暂无法响应窗口控制（若刚自动更新请重启该应用）",
+                           "App is not responding to window controls (relaunch it if recently updated)")
         }
     }
 }

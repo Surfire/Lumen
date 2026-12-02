@@ -2396,4 +2396,92 @@ mod tests {
         assert_eq!(body, "stable indexed text");
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn builtin_windows_pdf_indexes_pages_and_matches_text_search() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-content-builtin-pdf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let pdf_path = docs.join("report.pdf");
+
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let objs: [(u32, &[u8]); 6] = [
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"),
+            (3, b"<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>"),
+            (4, b"<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>"),
+            (
+                5,
+                b"<< /Length 31 >>\nstream\nBT /F1 12 Tf (Intro alpha) Tj ET\nendstream",
+            ),
+            (
+                6,
+                b"<< /Length 44 >>\nstream\nBT /F1 12 Tf (Quarterly Revenue Report) Tj ET\nendstream",
+            ),
+        ];
+        let mut offsets = [0usize; 7];
+        for (id, body) in objs {
+            offsets[id as usize] = pdf.len();
+            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n")
+                .as_bytes(),
+        );
+        fs::write(&pdf_path, &pdf).unwrap();
+
+        let database = root.join("index.db");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![docs.clone()],
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        apply_content_scope(&database, vec![docs.clone()], false).unwrap();
+
+        let (conn, _lease) = open_write(&database, false).unwrap();
+        let (_, scope) = saved_scope(&conn).unwrap();
+        let mut coverage = Coverage::new(database.clone(), &scope).unwrap();
+        coverage.pdf = Some(crate::index::PdfExtractor::builtin_windows());
+        assert!(eligible_kind(&coverage, &pdf_path) == Some(DocumentKind::Pdf));
+
+        let extracted = crate::index::extract_pdf(pdf, coverage.pdf.as_ref().unwrap()).unwrap();
+        assert_eq!(extracted.pages.len(), 2);
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM item WHERE path=?1",
+                [pdf_path.to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let normalized = crate::norm(&extracted.body);
+        save_document_with_normalized(
+            &conn,
+            id,
+            "0:0:1:2:3:lumen-pdf:builtin-v1",
+            &extracted,
+            &normalized,
+        )
+        .unwrap();
+        drop((conn, _lease));
+
+        let reader = open_read(&database).unwrap();
+        let hits = crate::search(&reader, "Quarterly Revenue", crate::Mode::Text, 5, None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].pdf_page, Some(2));
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

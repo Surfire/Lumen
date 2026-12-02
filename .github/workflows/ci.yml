@@ -74,14 +74,24 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+            windows/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'windows/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
       - name: Check Rust formatting
         run: cargo fmt --check
 
+      - name: Check Windows launcher formatting
+        run: cargo fmt --manifest-path windows/Cargo.toml --check
+
       - name: Run Clippy lints
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Run Windows launcher Clippy lints
+        run: cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
+
       - name: Run Rust tests
         run: cargo test --locked
+
+      - name: Run Windows launcher tests
+        run: cargo test --manifest-path windows/Cargo.toml --locked

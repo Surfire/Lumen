@@ -1,0 +1,2627 @@
+//! Unified search query orchestration across calculator, FX, apps, commands, and files.
+
+use crate::apps::{AppCatalog, normalize_text, score_candidate};
+use crate::bookmarks::{BookmarkLibrary, IndexedBookmark};
+use crate::calc;
+use crate::clipboard::ClipboardHistoryStore;
+use crate::currency::CurrencyRateSnapshot;
+use crate::dictionary::{self, DictionaryEntry};
+use crate::engine::EngineHandle;
+use crate::icons::FileIconCache;
+use crate::protocol::{
+    ClipboardItemView, ResultKind, ResultRow, ScopeBreadcrumb, ScriptEntryView, SnippetItemView,
+};
+use crate::scripts::ScriptCatalog;
+use crate::selection::CapturedContext;
+use crate::settings::WinSettings;
+use crate::snippets::SnippetLibrary;
+use crate::translation;
+use crate::window_mgmt;
+use lumen::{Hit, Mode};
+use std::collections::HashSet;
+
+const MAX_RESULTS: usize = 24;
+
+/// Current query text, folder scope breadcrumbs, and optional explicit search mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryState {
+    pub query: String,
+    pub scope_stack: Vec<ScopeBreadcrumb>,
+    pub mode: Option<String>,
+}
+
+/// Borrowed runtime services evaluated during unified launcher search.
+pub struct SearchServices<'a> {
+    pub engine: &'a EngineHandle,
+    pub apps: &'a AppCatalog,
+    pub file_icons: &'a FileIconCache,
+    pub settings: &'a WinSettings,
+    pub currency_rates: &'a CurrencyRateSnapshot,
+    pub snippets: &'a SnippetLibrary,
+    pub clipboard: &'a ClipboardHistoryStore,
+    pub bookmarks: &'a BookmarkLibrary,
+    pub scripts: &'a ScriptCatalog,
+    pub captured_context: Option<&'a CapturedContext>,
+    pub resolved_locale: Option<&'a str>,
+}
+
+struct SearchServicesOpt<'a> {
+    engine: &'a EngineHandle,
+    apps: &'a AppCatalog,
+    file_icons: &'a FileIconCache,
+    settings: &'a WinSettings,
+    currency_rates: &'a CurrencyRateSnapshot,
+    snippets: Option<&'a SnippetLibrary>,
+    clipboard: Option<&'a ClipboardHistoryStore>,
+    bookmarks: Option<&'a BookmarkLibrary>,
+    scripts: Option<&'a ScriptCatalog>,
+    captured_context: Option<&'a CapturedContext>,
+    resolved_locale: Option<&'a str>,
+}
+
+/// Evaluates `state` against the engine, app catalog, and settings to produce ranked `ResultRow`s.
+pub fn evaluate_search(
+    state: &QueryState,
+    engine: &EngineHandle,
+    apps: &AppCatalog,
+    settings: &WinSettings,
+) -> Vec<ResultRow> {
+    let file_icons = FileIconCache::new();
+    let currency_rates = CurrencyRateSnapshot::fallback();
+    let services = SearchServicesOpt {
+        engine,
+        apps,
+        file_icons: &file_icons,
+        settings,
+        currency_rates: &currency_rates,
+        snippets: None,
+        clipboard: None,
+        bookmarks: None,
+        scripts: None,
+        captured_context: None,
+        resolved_locale: settings.locale.as_deref(),
+    };
+    evaluate_search_core(state, &services)
+}
+
+/// Evaluates `state` against all Phase 3 launcher services (`file_icons`, FX, snippets,
+/// clipboard, bookmarks, scripts, window commands, dictionary, AI triggers, and files).
+pub fn evaluate_search_with_services(
+    state: &QueryState,
+    services: &SearchServices<'_>,
+) -> Vec<ResultRow> {
+    let opt = SearchServicesOpt {
+        engine: services.engine,
+        apps: services.apps,
+        file_icons: services.file_icons,
+        settings: services.settings,
+        currency_rates: services.currency_rates,
+        snippets: Some(services.snippets),
+        clipboard: Some(services.clipboard),
+        bookmarks: Some(services.bookmarks),
+        scripts: Some(services.scripts),
+        captured_context: services.captured_context,
+        resolved_locale: services.resolved_locale,
+    };
+    evaluate_search_core(state, &opt)
+}
+
+fn evaluate_search_core(state: &QueryState, services: &SearchServicesOpt<'_>) -> Vec<ResultRow> {
+    let raw_trimmed = state.query.trim();
+    let is_zh = services
+        .resolved_locale
+        .or(services.settings.locale.as_deref())
+        .is_some_and(|loc| loc.to_ascii_lowercase().starts_with("zh"));
+
+    let active_scope = state.scope_stack.last().map(|c| c.path.as_str());
+
+    if raw_trimmed.is_empty() && active_scope.is_none() {
+        return Vec::new();
+    }
+
+    // 1. Explicit unscoped command prefixes (unless starting with `@` folder alias syntax).
+    if active_scope.is_none() && !raw_trimmed.starts_with('@') {
+        if let Some(quicklink) = match_web_quicklink(raw_trimmed, is_zh) {
+            return vec![quicklink];
+        }
+        if let Some(rows) = match_clipboard_command(raw_trimmed, services.clipboard, is_zh) {
+            return rows;
+        }
+        if let Some(rows) = match_snippet_command(raw_trimmed, services.snippets) {
+            return rows;
+        }
+        if let Some(rows) = match_window_command(raw_trimmed, is_zh) {
+            return rows;
+        }
+        if let Some(row) = match_translation_command(
+            raw_trimmed,
+            services.settings,
+            services.captured_context,
+            is_zh,
+        ) {
+            return vec![row];
+        }
+        if let Some(row) = match_qa_command(
+            raw_trimmed,
+            services.settings,
+            services.captured_context,
+            is_zh,
+        ) {
+            return vec![row];
+        }
+        if let Some(rows) = match_dictionary_command(raw_trimmed) {
+            return rows;
+        }
+        if let Some(rows) = match_bookmark_command(
+            raw_trimmed,
+            services.bookmarks,
+            services.settings.bookmarks_enabled,
+        ) {
+            return rows;
+        }
+        if let Some(rows) =
+            match_image_command(raw_trimmed, services.engine, services.file_icons, is_zh)
+        {
+            return rows;
+        }
+    }
+
+    // 2. Folder alias expansion (`@alias` or exact `<alias>` when unscoped).
+    let mut alias_folder_row: Option<ResultRow> = None;
+    let (effective_raw, effective_scope) = if let Some(scope) = active_scope {
+        (raw_trimmed.to_string(), Some(scope.to_string()))
+    } else if let Some((folder_path, remainder)) =
+        resolve_folder_alias(raw_trimmed, services.settings)
+    {
+        if remainder.is_empty() {
+            alias_folder_row = Some(build_alias_folder_row(&folder_path, services.file_icons));
+        }
+        (remainder, Some(folder_path))
+    } else {
+        (raw_trimmed.to_string(), None)
+    };
+
+    let scoped_mode = effective_scope.is_some();
+
+    // 3. Inline calculator, unit conversions, and 31-currency FX conversions (0ms).
+    let calc_row = if !raw_trimmed.is_empty() {
+        calc::evaluate_with_rates(raw_trimmed, services.currency_rates).map(|res| ResultRow {
+            id: "calculation".to_string(),
+            title: res.display.clone(),
+            subtitle: res
+                .detail
+                .unwrap_or_else(|| format!("{raw_trimmed} = {}", res.copy_value)),
+            path: Some(res.copy_value),
+            kind: ResultKind::Calculation,
+            availability: None,
+            category_badge: Some("Calc".to_string()),
+            icon_data_uri: None,
+            symbol: Some("calculator".to_string()),
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        })
+    } else {
+        None
+    };
+
+    // 4. Normalize path/kind/ext qualifiers before invoking the lexical engine.
+    let file_query = ParsedFileQuery::parse(&effective_raw, effective_scope.as_deref());
+    let engine_query = file_query.engine_query();
+    let mode = parse_mode(state.mode.as_deref());
+    let hits = if engine_query.is_empty() {
+        Vec::new()
+    } else {
+        services
+            .engine
+            .search(&engine_query, mode, MAX_RESULTS)
+            .unwrap_or_default()
+    };
+
+    // Inside a directory scope or alias folder, keep focus on files/folders in that subtree
+    // (plus optional top calculation when user types math).
+    if scoped_mode {
+        let mut rows = Vec::new();
+        if let Some(calc) = calc_row {
+            rows.push(calc);
+        }
+        if let Some(folder_row) = alias_folder_row {
+            let folder_key = normalize_cmp_path(folder_row.path.as_deref().unwrap_or(""));
+            if !hits
+                .iter()
+                .any(|h| normalize_cmp_path(&h.path) == folder_key)
+            {
+                rows.push(folder_row);
+            }
+        }
+        let highlight_terms = file_query.highlight_terms();
+        for hit in hits {
+            if rows.len() >= MAX_RESULTS {
+                break;
+            }
+            rows.push(hit_to_row(hit, &highlight_terms, services.file_icons));
+        }
+        return rows;
+    }
+
+    // 5. Unscoped unified ranking across System Actions, Snippets, Scripts, Apps, Bookmarks, and Files.
+    let mut ranked: Vec<(i32, usize, ResultRow)> = Vec::new();
+    let mut seq = 0usize;
+
+    let app_filter_only = file_query.single_kind() == Some("app");
+    let allow_apps_and_actions = !file_query.is_filtered() || app_filter_only;
+    let highlight_terms = file_query.highlight_terms();
+
+    let mut matched_app_paths = HashSet::new();
+    if allow_apps_and_actions {
+        if !file_query.is_filtered() {
+            for (action_row, score) in match_system_actions(raw_trimmed, is_zh) {
+                ranked.push((score, seq, action_row));
+                seq += 1;
+            }
+
+            if let Some(snippets) = services.snippets {
+                for (row, score) in blend_snippet_matches(raw_trimmed, snippets) {
+                    ranked.push((score, seq, row));
+                    seq += 1;
+                }
+            }
+
+            if services.settings.scripts_enabled
+                && let Some(scripts) = services.scripts
+            {
+                for (row, score) in blend_script_matches(raw_trimmed, scripts) {
+                    ranked.push((score, seq, row));
+                    seq += 1;
+                }
+            }
+
+            if services.settings.bookmarks_enabled
+                && let Some(bookmarks) = services.bookmarks
+            {
+                for (row, score) in blend_bookmark_matches(raw_trimmed, bookmarks) {
+                    ranked.push((score, seq, row));
+                    seq += 1;
+                }
+            }
+        }
+
+        let app_query = if app_filter_only {
+            file_query.words.as_str()
+        } else {
+            raw_trimmed
+        };
+        if app_filter_only && app_query.is_empty() {
+            for entry in services.apps.entries().iter().take(8) {
+                matched_app_paths.insert(normalize_cmp_path(&entry.launch_path.to_string_lossy()));
+                ranked.push((90, seq, app_to_row(entry, services.apps, &highlight_terms)));
+                seq += 1;
+            }
+        } else {
+            for (entry, score) in services.apps.search_scored(app_query, 8) {
+                matched_app_paths.insert(normalize_cmp_path(&entry.launch_path.to_string_lossy()));
+                ranked.push((
+                    score,
+                    seq,
+                    app_to_row(entry, services.apps, &highlight_terms),
+                ));
+                seq += 1;
+            }
+        }
+    }
+
+    let mut seen_file_paths = HashSet::with_capacity(hits.len());
+    let lexical_hit_count = hits.len();
+    for hit in hits {
+        let cmp = normalize_cmp_path(&hit.path);
+        seen_file_paths.insert(cmp.clone());
+        if matched_app_paths.contains(&cmp) {
+            continue;
+        }
+        let score = if hit.matched_by == "path" { 62 } else { 79 };
+        ranked.push((
+            score,
+            seq,
+            hit_to_row(hit, &highlight_terms, services.file_icons),
+        ));
+        seq += 1;
+    }
+
+    if services.settings.gemma_semantic_enabled
+        && !file_query.is_filtered()
+        && lexical_hit_count < 5
+        && is_descriptive_semantic_query(&engine_query)
+        && lumen::query_allows_semantic(&engine_query)
+        && let Some(sem_hits) = services
+            .engine
+            .try_search_semantic_cached(&engine_query, MAX_RESULTS)
+    {
+        for hit in sem_hits {
+            let cmp = normalize_cmp_path(&hit.path);
+            if matched_app_paths.contains(&cmp) || !seen_file_paths.insert(cmp) {
+                continue;
+            }
+            ranked.push((
+                68,
+                seq,
+                hit_to_row(hit, &highlight_terms, services.file_icons),
+            ));
+            seq += 1;
+        }
+    }
+
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut out = Vec::with_capacity(MAX_RESULTS);
+    if let Some(calc) = calc_row {
+        out.push(calc);
+    }
+    for (_, _, row) in ranked {
+        if out.len() >= MAX_RESULTS {
+            break;
+        }
+        out.push(row);
+    }
+    out
+}
+
+fn parse_mode(mode: Option<&str>) -> Mode {
+    match mode.map(str::trim) {
+        Some("name") => Mode::Name,
+        Some("text") => Mode::Text,
+        Some("semantic") | Some("all") | None => Mode::All,
+        Some(_) => Mode::All,
+    }
+}
+
+/// Normalizes a directory scope breadcrumb for `lumen`'s `path_prefix` filter.
+pub fn normalize_directory_scope(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    if is_windows_style_path(trimmed) {
+        let mut normalized = strip_windows_verbatim_prefix(&trimmed.replace('/', "\\"));
+        while normalized.len() > 3 && normalized.ends_with('\\') {
+            normalized.pop();
+        }
+        let bytes = normalized.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            normalized.push('\\');
+            return normalized;
+        }
+        if normalized == r"\" || normalized == r"\\" {
+            return r"\".to_string();
+        }
+        if !normalized.ends_with('\\') {
+            normalized.push('\\');
+        }
+        normalized
+    } else {
+        let mut normalized = trimmed.to_string();
+        while normalized.len() > 1 && normalized.ends_with('/') {
+            normalized.pop();
+        }
+        if normalized == "/" {
+            normalized
+        } else {
+            format!("{normalized}/")
+        }
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest
+            .strip_prefix(r"UNC\")
+            .or_else(|| rest.strip_prefix(r"unc\"))
+        {
+            return format!(r"\\{unc}");
+        }
+        return rest.to_string();
+    }
+    path.to_string()
+}
+
+fn is_windows_style_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || path.starts_with(r"\\")
+        || path.contains('\\')
+}
+
+fn resolve_folder_alias(raw: &str, settings: &WinSettings) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || settings.folder_aliases.is_empty() {
+        return None;
+    }
+
+    let split_idx = trimmed.find(char::is_whitespace);
+    let (head, tail) = match split_idx {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+
+    let (lookup_key, explicit_at) = match head.strip_prefix('@') {
+        Some(rest) => (rest, true),
+        None => (head, false),
+    };
+    if lookup_key.is_empty() {
+        return None;
+    }
+
+    if let Some(target) = settings.resolve_folder_alias(lookup_key) {
+        return Some((
+            strip_windows_verbatim_prefix(&target.to_string_lossy()),
+            tail.to_string(),
+        ));
+    }
+
+    // Prefix match only when the user explicitly initiated `@alias` with no extra query words.
+    if explicit_at && tail.is_empty() {
+        let needle = lookup_key.to_lowercase();
+        let mut matches: Vec<_> = settings
+            .folder_aliases
+            .iter()
+            .filter(|(k, _)| k.to_lowercase().starts_with(&needle))
+            .collect();
+        matches.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
+        if let Some((_, target)) = matches.first() {
+            return Some((
+                strip_windows_verbatim_prefix(&target.to_string_lossy()),
+                String::new(),
+            ));
+        }
+    }
+
+    None
+}
+
+fn build_alias_folder_row(folder_path: &str, file_icons: &FileIconCache) -> ResultRow {
+    let name = folder_path
+        .trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(folder_path)
+        .to_string();
+    let icon_data_uri = file_icons.icon_for_path(folder_path, true, false);
+    ResultRow {
+        id: folder_path.to_string(),
+        title: name,
+        subtitle: folder_path.to_string(),
+        path: Some(folder_path.to_string()),
+        kind: ResultKind::File,
+        availability: Some("local".to_string()),
+        category_badge: Some("Folder".to_string()),
+        icon_data_uri,
+        symbol: Some("folder".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    }
+}
+
+fn match_web_quicklink(query: &str, is_zh: bool) -> Option<ResultRow> {
+    let split = query.find([' ', '\t'])?;
+    let keyword = &query[..split];
+    if keyword.is_empty() || keyword.len() > 8 || !keyword.is_ascii() {
+        return None;
+    }
+    let payload = query[split + 1..].trim();
+    if payload.is_empty()
+        || payload.len() > 2048
+        || payload.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+    {
+        return None;
+    }
+
+    let encoded = percent_encode_query(payload);
+    let lower_kw = keyword.to_ascii_lowercase();
+    let (id, label, url) = match lower_kw.as_str() {
+        "g" => (
+            "quicklink:google",
+            if is_zh {
+                "Google 搜索"
+            } else {
+                "Search Google"
+            },
+            format!("https://www.google.com/search?q={encoded}"),
+        ),
+        "gh" => (
+            "quicklink:github",
+            if is_zh {
+                "GitHub 搜索"
+            } else {
+                "Search GitHub"
+            },
+            format!("https://github.com/search?q={encoded}"),
+        ),
+        "wiki" => {
+            let host = if is_zh || contains_cjk(payload) {
+                "zh.wikipedia.org"
+            } else {
+                "en.wikipedia.org"
+            };
+            (
+                "quicklink:wikipedia",
+                if is_zh {
+                    "维基百科搜索"
+                } else {
+                    "Search Wikipedia"
+                },
+                format!("https://{host}/w/index.php?search={encoded}"),
+            )
+        }
+        "map" => (
+            "quicklink:maps",
+            if is_zh { "地图搜索" } else { "Search Maps" },
+            format!("https://www.google.com/maps/search/?api=1&query={encoded}"),
+        ),
+        "bd" => (
+            "quicklink:baidu",
+            if is_zh {
+                "百度搜索"
+            } else {
+                "Search Baidu"
+            },
+            format!("https://www.baidu.com/s?wd={encoded}"),
+        ),
+        _ => return None,
+    };
+
+    let title = format!("{label}: {payload}");
+    let prefix_utf16 = format!("{label}: ").encode_utf16().count();
+    let payload_utf16 = payload.encode_utf16().count();
+
+    Some(ResultRow {
+        id: id.to_string(),
+        title,
+        subtitle: url.clone(),
+        path: Some(url),
+        kind: ResultKind::WebQuicklink,
+        availability: None,
+        category_badge: Some("Web".to_string()),
+        icon_data_uri: None,
+        symbol: Some("globe".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: vec![(prefix_utf16, prefix_utf16 + payload_utf16)],
+    })
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| ('\u{3400}'..='\u{9FFF}').contains(&c))
+}
+
+fn percent_encode_query(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+struct SystemActionSpec {
+    id: &'static str,
+    kind: ResultKind,
+    badge: &'static str,
+    english: &'static str,
+    chinese: &'static str,
+    symbol: &'static str,
+    aliases: &'static [&'static str],
+}
+
+const SYSTEM_ACTIONS: &[SystemActionSpec] = &[
+    SystemActionSpec {
+        id: "system:lock",
+        kind: ResultKind::SystemAction,
+        badge: "System",
+        english: "Lock Screen",
+        chinese: "锁定屏幕",
+        symbol: "lock",
+        aliases: &["lock", "lock screen", "锁屏", "锁定屏幕", "suoping"],
+    },
+    SystemActionSpec {
+        id: "system:sleep",
+        kind: ResultKind::SystemAction,
+        badge: "System",
+        english: "Sleep",
+        chinese: "睡眠",
+        symbol: "moon",
+        aliases: &["sleep", "休眠", "睡眠", "xiumian", "shuimian"],
+    },
+    SystemActionSpec {
+        id: "system:empty_trash",
+        kind: ResultKind::SystemAction,
+        badge: "System",
+        english: "Empty Recycle Bin",
+        chinese: "清空回收站",
+        symbol: "trash",
+        aliases: &[
+            "empty trash",
+            "empty recycle bin",
+            "recycle bin",
+            "清空回收站",
+            "清倒废纸篓",
+            "qingkonghuishouzhan",
+        ],
+    },
+    SystemActionSpec {
+        id: "system:mute",
+        kind: ResultKind::SystemAction,
+        badge: "System",
+        english: "Mute Audio",
+        chinese: "静音",
+        symbol: "volume-x",
+        aliases: &["mute", "mute audio", "静音", "jingyin"],
+    },
+    SystemActionSpec {
+        id: "system:unmute",
+        kind: ResultKind::SystemAction,
+        badge: "System",
+        english: "Unmute Audio",
+        chinese: "取消静音",
+        symbol: "volume-2",
+        aliases: &["unmute", "unmute audio", "取消静音", "quxiaojingyin"],
+    },
+    SystemActionSpec {
+        id: "system:settings",
+        kind: ResultKind::Settings,
+        badge: "Settings",
+        english: "Settings",
+        chinese: "设置",
+        symbol: "settings",
+        aliases: &[
+            "settings",
+            "preferences",
+            "prefs",
+            "config",
+            "设置",
+            "偏好设置",
+            "shezhi",
+            "pianhaoshezhi",
+        ],
+    },
+];
+
+fn match_system_actions(query: &str, is_zh: bool) -> Vec<(ResultRow, i32)> {
+    if query.is_empty() || query.len() > 128 || query.contains('/') || query.contains('\\') {
+        return Vec::new();
+    }
+    let term = normalize_text(query);
+    if term.is_empty() {
+        return Vec::new();
+    }
+    let term_chars = term.chars().count();
+    let query_terms = vec![query.to_string()];
+
+    let mut out = Vec::new();
+    for spec in SYSTEM_ACTIONS {
+        let en_norm = normalize_text(spec.english);
+        let zh_norm = normalize_text(spec.chinese);
+
+        let mut best = 0;
+        if en_norm == term || zh_norm == term {
+            best = 110;
+        } else if term_chars == 1 && (en_norm.starts_with(&term) || zh_norm.starts_with(&term)) {
+            best = 62;
+        } else {
+            for (idx, candidate) in [en_norm, zh_norm]
+                .into_iter()
+                .chain(spec.aliases.iter().map(|a| normalize_text(a)))
+                .enumerate()
+            {
+                if candidate.is_empty() {
+                    continue;
+                }
+                let score = score_candidate(&term, term_chars, &candidate, idx < 2);
+                if score > best {
+                    best = score;
+                }
+            }
+        }
+
+        if best > 0 {
+            let (title, subtitle) = if is_zh {
+                (
+                    spec.chinese.to_string(),
+                    if spec.kind == ResultKind::Settings {
+                        format!("偏好设置 · {}", spec.english)
+                    } else {
+                        format!("系统操作 · {}", spec.english)
+                    },
+                )
+            } else {
+                (
+                    spec.english.to_string(),
+                    if spec.kind == ResultKind::Settings {
+                        format!("Preferences · {}", spec.chinese)
+                    } else {
+                        format!("System Action · {}", spec.chinese)
+                    },
+                )
+            };
+            let highlight_ranges = compute_highlight_ranges(&title, &query_terms);
+            out.push((
+                ResultRow {
+                    id: spec.id.to_string(),
+                    title,
+                    subtitle,
+                    path: Some(spec.id.to_string()),
+                    kind: spec.kind,
+                    availability: None,
+                    category_badge: Some(spec.badge.to_string()),
+                    icon_data_uri: None,
+                    symbol: Some(spec.symbol.to_string()),
+                    snippet: None,
+                    has_preview: false,
+                    highlight_ranges,
+                },
+                best,
+            ));
+        }
+    }
+    out
+}
+
+fn split_command_prefix<'a>(raw: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    for &prefix in prefixes {
+        let rest = if prefix.is_ascii() {
+            raw.get(..prefix.len())
+                .filter(|head| head.eq_ignore_ascii_case(prefix))
+                .map(|_| &raw[prefix.len()..])
+        } else {
+            raw.strip_prefix(prefix)
+        };
+        let Some(after) = rest else {
+            continue;
+        };
+        if after.is_empty() {
+            return Some("");
+        }
+        if let Some(after_colon) = after.strip_prefix(':').or_else(|| after.strip_prefix('：')) {
+            return Some(after_colon.trim());
+        }
+        if after.starts_with(char::is_whitespace) {
+            return Some(after.trim());
+        }
+    }
+    None
+}
+
+fn collapse_single_line(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            if count + 1 > max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            count += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+fn match_clipboard_command(
+    raw: &str,
+    clipboard: Option<&ClipboardHistoryStore>,
+    is_zh: bool,
+) -> Option<Vec<ResultRow>> {
+    let rest = split_command_prefix(raw, &["cb", "clip", "剪贴板"])?;
+    let Some(store) = clipboard else {
+        return Some(Vec::new());
+    };
+    let terms: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+    let rows = store
+        .search(rest, 16)
+        .into_iter()
+        .map(|item| clipboard_item_to_row(item, &terms, is_zh))
+        .collect();
+    Some(rows)
+}
+
+fn clipboard_item_to_row(item: ClipboardItemView, terms: &[String], is_zh: bool) -> ResultRow {
+    let target = item
+        .text
+        .clone()
+        .or_else(|| item.file_path.clone())
+        .unwrap_or_else(|| item.preview.clone());
+    let title = if !item.preview.is_empty() {
+        item.preview
+    } else {
+        collapse_single_line(&target, 120)
+    };
+    let mut sub_parts = Vec::new();
+    if let Some(alias) = item.alias.as_deref().filter(|s| !s.is_empty()) {
+        sub_parts.push(alias.to_string());
+    }
+    if let Some(app) = item.source_app.as_deref().filter(|s| !s.is_empty()) {
+        sub_parts.push(app.to_string());
+    }
+    sub_parts.push(if item.pinned {
+        if is_zh {
+            "已置顶".to_string()
+        } else {
+            "Pinned".to_string()
+        }
+    } else if is_zh {
+        "剪贴板".to_string()
+    } else {
+        "Clipboard".to_string()
+    });
+    let highlight_ranges = compute_highlight_ranges(&title, terms);
+    ResultRow {
+        id: item.id,
+        title,
+        subtitle: sub_parts.join(" · "),
+        path: Some(target),
+        kind: ResultKind::ClipboardItem,
+        availability: None,
+        category_badge: Some(if item.pinned {
+            "Pinned".to_string()
+        } else {
+            "Clipboard".to_string()
+        }),
+        icon_data_uri: None,
+        symbol: Some("clipboard".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges,
+    }
+}
+
+fn match_snippet_command(raw: &str, snippets: Option<&SnippetLibrary>) -> Option<Vec<ResultRow>> {
+    let rest = split_command_prefix(raw, &["sn", "短语"])?;
+    let Some(lib) = snippets else {
+        return Some(Vec::new());
+    };
+    let items = if rest.is_empty() {
+        lib.all_views()
+            .into_iter()
+            .take(MAX_RESULTS)
+            .collect::<Vec<_>>()
+    } else {
+        lib.search(rest, MAX_RESULTS)
+    };
+    let terms: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+    Some(
+        items
+            .into_iter()
+            .map(|snip| snippet_to_row(snip, &terms))
+            .collect(),
+    )
+}
+
+fn blend_snippet_matches(raw: &str, snippets: &SnippetLibrary) -> Vec<(ResultRow, i32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Vec::new();
+    }
+    let lower = trimmed.to_lowercase();
+    let lower_chars = lower.chars().count();
+    let clean = lower.trim_start_matches(['@', '!']);
+    let terms = vec![trimmed.to_string()];
+
+    let mut out = Vec::new();
+    for snip in snippets.search(trimmed, 4) {
+        let alias_lower = snip.alias.to_lowercase();
+        let alias_clean = alias_lower.trim_start_matches(['@', '!']);
+        let score = if alias_lower == lower || (!clean.is_empty() && alias_clean == clean) {
+            108
+        } else if lower_chars >= 2
+            && (alias_lower.starts_with(&lower)
+                || (!clean.is_empty() && alias_clean.starts_with(clean)))
+        {
+            86
+        } else {
+            continue;
+        };
+        out.push((snippet_to_row(snip, &terms), score));
+    }
+    out
+}
+
+fn snippet_to_row(snip: SnippetItemView, terms: &[String]) -> ResultRow {
+    let title = if !snip.title.trim().is_empty() {
+        snip.title.trim().to_string()
+    } else {
+        snip.content
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| collapse_single_line(l, 80))
+            .unwrap_or_else(|| snip.alias.clone())
+    };
+    let alias_tag = if snip.alias.starts_with('@') {
+        snip.alias.clone()
+    } else {
+        format!("@{}", snip.alias)
+    };
+    let body_preview = collapse_single_line(&snip.content, 80);
+    let subtitle = if body_preview.is_empty() {
+        alias_tag
+    } else {
+        format!("{alias_tag} · {body_preview}")
+    };
+    let highlight_ranges = compute_highlight_ranges(&title, terms);
+    ResultRow {
+        id: snip.id.clone(),
+        title,
+        subtitle,
+        path: Some(snip.id),
+        kind: ResultKind::Snippet,
+        availability: None,
+        category_badge: Some(if snip.pinned_to_home {
+            "Pinned".to_string()
+        } else {
+            "Snippet".to_string()
+        }),
+        icon_data_uri: None,
+        symbol: Some("snippet".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges,
+    }
+}
+
+fn match_window_command(raw: &str, is_zh: bool) -> Option<Vec<ResultRow>> {
+    let rest = split_command_prefix(raw, &["win", "分屏", "窗口"])?;
+    let terms: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+    let matches = window_mgmt::parse_window_query(raw, is_zh);
+    let rows = matches
+        .into_iter()
+        .map(|m| {
+            let cmd_id = m.command.id();
+            let highlight_ranges = compute_highlight_ranges(&m.title, &terms);
+            ResultRow {
+                id: cmd_id.clone(),
+                title: m.title,
+                subtitle: m.subtitle,
+                path: Some(cmd_id),
+                kind: ResultKind::WindowAction,
+                availability: None,
+                category_badge: Some("Window".to_string()),
+                icon_data_uri: None,
+                symbol: Some("window".to_string()),
+                snippet: None,
+                has_preview: false,
+                highlight_ranges,
+            }
+        })
+        .collect();
+    Some(rows)
+}
+
+fn is_descriptive_semantic_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split_whitespace().count() >= 2
+        || (trimmed.chars().count() >= 4 && contains_cjk(trimmed))
+}
+
+pub(crate) fn is_image_search_command(raw: &str) -> bool {
+    split_command_prefix(raw.trim(), &["img", "图"])
+        .is_some_and(|sub| !sub.is_empty() && lumen::query_allows_semantic(sub))
+}
+
+fn match_image_command(
+    raw: &str,
+    engine: &EngineHandle,
+    file_icons: &FileIconCache,
+    is_zh: bool,
+) -> Option<Vec<ResultRow>> {
+    let subquery = split_command_prefix(raw, &["img", "图"])?;
+    if subquery.is_empty() {
+        return Some(vec![image_settings_prompt_row(is_zh, false, None)]);
+    }
+
+    match engine.try_search_images_cached(subquery, MAX_RESULTS) {
+        Some(Ok(hits)) if !hits.is_empty() => {
+            let terms: Vec<String> = subquery.split_whitespace().map(str::to_string).collect();
+            let rows = hits
+                .into_iter()
+                .map(|hit| {
+                    let mut row = hit_to_row(hit, &terms, file_icons);
+                    row.category_badge = Some("IMG".to_string());
+                    row.has_preview = row.availability.as_deref() != Some("placeholder");
+                    row.symbol = Some("image".to_string());
+                    row
+                })
+                .collect();
+            Some(rows)
+        }
+        Some(Ok(_)) => Some(Vec::new()),
+        Some(Err(err)) => Some(vec![image_settings_prompt_row(
+            is_zh,
+            true,
+            Some(&err.to_string()),
+        )]),
+        None => {
+            if engine.image_search_ready() {
+                Some(vec![image_warming_prompt_row(is_zh, subquery)])
+            } else {
+                Some(vec![image_settings_prompt_row(is_zh, true, None)])
+            }
+        }
+    }
+}
+
+fn image_warming_prompt_row(is_zh: bool, query: &str) -> ResultRow {
+    let (title, subtitle) = if is_zh {
+        (
+            format!("正在后台唤醒本地以文搜图引擎 · \"{query}\""),
+            "EmbeddingGemma 2 就绪后将自动刷新结果 · 也可按 Enter 查看 AI 与模型设置".to_string(),
+        )
+    } else {
+        (
+            format!("Warming offline image search for \"{query}\"…"),
+            "Results will refresh automatically once EmbeddingGemma 2 is warm · Press Enter for AI settings".to_string(),
+        )
+    };
+    ResultRow {
+        id: "open-settings:ai".to_string(),
+        title,
+        subtitle,
+        path: Some("open-settings:ai".to_string()),
+        kind: ResultKind::Settings,
+        availability: None,
+        category_badge: Some("IMG".to_string()),
+        icon_data_uri: None,
+        symbol: Some("image".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    }
+}
+
+fn image_settings_prompt_row(
+    is_zh: bool,
+    with_query: bool,
+    error_detail: Option<&str>,
+) -> ResultRow {
+    let (title, subtitle) = if with_query {
+        let title = if is_zh {
+            "本地以文搜图尚未就绪 — 前往 AI 与模型设置".to_string()
+        } else {
+            "Offline Image Search Not Ready — Open AI & Models Settings".to_string()
+        };
+        let subtitle = if let Some(err) = error_detail {
+            if is_zh {
+                format!("EmbeddingGemma 2 图像检索暂不可用（{err}）· 按 Enter 配置")
+            } else {
+                format!("EmbeddingGemma 2 unavailable ({err}) · Press Enter to configure")
+            }
+        } else if is_zh {
+            "需在「AI 与模型」下载 EmbeddingGemma 2 与图像投影权重并建立图片向量索引".to_string()
+        } else {
+            "Download EmbeddingGemma 2 + Image Projector and index local images in AI & Models"
+                .to_string()
+        };
+        (title, subtitle)
+    } else if is_zh {
+        (
+            "以文搜图：输入 `img <关键词>` 或 `图 <关键词>`".to_string(),
+            "基于本地 EmbeddingGemma 2 离线搜索图片 · 按 Enter 打开 AI 与模型设置".to_string(),
+        )
+    } else {
+        (
+            "Search Images Offline: `img <keywords>` or `图 <keywords>`".to_string(),
+            "Powered by local EmbeddingGemma 2 · Press Enter to open AI & Models settings"
+                .to_string(),
+        )
+    };
+
+    ResultRow {
+        id: "open-settings:ai".to_string(),
+        title,
+        subtitle,
+        path: Some("open-settings:ai".to_string()),
+        kind: ResultKind::Settings,
+        availability: None,
+        category_badge: Some("IMG".to_string()),
+        icon_data_uri: None,
+        symbol: Some("image".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    }
+}
+
+fn is_tr_command(raw: &str) -> bool {
+    if split_command_prefix(raw, &["tr", "translate", "翻译", "译"]).is_some() {
+        return true;
+    }
+    let first = raw.split_whitespace().next().unwrap_or("");
+    if let Some(after) = first.strip_prefix("译")
+        && after
+            .chars()
+            .next()
+            .is_some_and(|c| ('\u{3400}'..='\u{9FFF}').contains(&c))
+    {
+        return true;
+    }
+    if let Some(after) = first
+        .get(..2)
+        .filter(|p| p.eq_ignore_ascii_case("tr"))
+        .map(|_| &first[2..])
+        && after
+            .chars()
+            .next()
+            .is_some_and(|c| ('\u{3400}'..='\u{9FFF}').contains(&c))
+    {
+        return true;
+    }
+    false
+}
+
+fn match_translation_command(
+    raw: &str,
+    settings: &WinSettings,
+    captured_context: Option<&CapturedContext>,
+    is_zh: bool,
+) -> Option<ResultRow> {
+    if !is_tr_command(raw) {
+        return None;
+    }
+    let (parsed_text, target_lang) =
+        translation::parse_ai_query(raw, true, &settings.translation_target_lang);
+    let mut from_context = false;
+    let text = if !parsed_text.is_empty() {
+        parsed_text
+    } else if let Some(ctx_text) = captured_context.and_then(|c| c.text_payload()) {
+        from_context = true;
+        ctx_text.trim().to_string()
+    } else {
+        String::new()
+    };
+
+    let lang_label = format_target_lang_label(&target_lang, is_zh);
+    let (title, subtitle) = if !text.is_empty() {
+        let preview = collapse_single_line(&text, 72);
+        let title = if is_zh {
+            format!("AI 翻译 ({lang_label})：{preview}")
+        } else {
+            format!("Translate to {lang_label}: {preview}")
+        };
+        let subtitle = if from_context {
+            if is_zh {
+                format!("使用当前捕获文本 · 目标语言：{lang_label}")
+            } else {
+                format!("From captured context · Target: {lang_label}")
+            }
+        } else if is_zh {
+            format!("按 Enter 流式翻译为 {lang_label}")
+        } else {
+            format!("Press Enter to translate into {lang_label}")
+        };
+        (title, subtitle)
+    } else {
+        let title = if is_zh {
+            format!("AI 翻译 ({lang_label})…")
+        } else {
+            format!("Translate to {lang_label}…")
+        };
+        let subtitle = if is_zh {
+            "输入要翻译的文本（或先选中/复制文本后按快捷键）".to_string()
+        } else {
+            "Type text to translate (or select/copy text first)".to_string()
+        };
+        (title, subtitle)
+    };
+
+    Some(ResultRow {
+        id: "ai:translate".to_string(),
+        title,
+        subtitle,
+        path: Some(text),
+        kind: ResultKind::Translation,
+        availability: None,
+        category_badge: Some("AI · tr".to_string()),
+        icon_data_uri: None,
+        symbol: Some("translation".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    })
+}
+
+fn is_qa_command(raw: &str) -> bool {
+    split_command_prefix(raw, &["qa", "ask", "问"]).is_some()
+        || raw.starts_with('?')
+        || raw.starts_with('？')
+}
+
+fn match_qa_command(
+    raw: &str,
+    settings: &WinSettings,
+    captured_context: Option<&CapturedContext>,
+    is_zh: bool,
+) -> Option<ResultRow> {
+    if !is_qa_command(raw) {
+        return None;
+    }
+    let (parsed_text, _) =
+        translation::parse_ai_query(raw, false, &settings.translation_target_lang);
+    let mut from_context = false;
+    let text = if !parsed_text.is_empty() {
+        parsed_text
+    } else if let Some(ctx_text) = captured_context.and_then(|c| c.text_payload()) {
+        from_context = true;
+        ctx_text.trim().to_string()
+    } else {
+        String::new()
+    };
+
+    let (title, subtitle) = if !text.is_empty() {
+        let preview = collapse_single_line(&text, 72);
+        let title = if is_zh {
+            format!("AI 问答：{preview}")
+        } else {
+            format!("Ask AI: {preview}")
+        };
+        let subtitle = if from_context {
+            if is_zh {
+                "使用当前捕获文本提问 · 按 Enter 生成回答".to_string()
+            } else {
+                "Using captured context · Press Enter for quick answer".to_string()
+            }
+        } else if is_zh {
+            "按 Enter 获取 AI 回答".to_string()
+        } else {
+            "Press Enter for AI quick answer".to_string()
+        };
+        (title, subtitle)
+    } else {
+        let title = if is_zh {
+            "AI 问答…".to_string()
+        } else {
+            "Ask AI…".to_string()
+        };
+        let subtitle = if is_zh {
+            "输入问题（或先选中/复制文本后按快捷键）".to_string()
+        } else {
+            "Type a question (or select/copy text first)".to_string()
+        };
+        (title, subtitle)
+    };
+
+    Some(ResultRow {
+        id: "ai:qa".to_string(),
+        title,
+        subtitle,
+        path: Some(text),
+        kind: ResultKind::QuickAnswer,
+        availability: None,
+        category_badge: Some("AI · qa".to_string()),
+        icon_data_uri: None,
+        symbol: Some("quick_answer".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    })
+}
+
+fn format_target_lang_label(code: &str, is_zh: bool) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "simplified_chinese" | "zh-cn" | "zh" => {
+            if is_zh {
+                "简体中文"
+            } else {
+                "Simplified Chinese"
+            }
+        }
+        "traditional_chinese" | "zh-tw" => {
+            if is_zh {
+                "繁体中文"
+            } else {
+                "Traditional Chinese"
+            }
+        }
+        "english" | "en" | "en-us" => {
+            if is_zh {
+                "英文"
+            } else {
+                "English"
+            }
+        }
+        "japanese" | "ja" => {
+            if is_zh {
+                "日语"
+            } else {
+                "Japanese"
+            }
+        }
+        "korean" | "ko" => {
+            if is_zh {
+                "韩语"
+            } else {
+                "Korean"
+            }
+        }
+        "french" | "fr" => {
+            if is_zh {
+                "法语"
+            } else {
+                "French"
+            }
+        }
+        "german" | "de" => {
+            if is_zh {
+                "德语"
+            } else {
+                "German"
+            }
+        }
+        "spanish" | "es" => {
+            if is_zh {
+                "西班牙语"
+            } else {
+                "Spanish"
+            }
+        }
+        "portuguese" | "pt" => {
+            if is_zh {
+                "葡萄牙语"
+            } else {
+                "Portuguese"
+            }
+        }
+        "italian" | "it" => {
+            if is_zh {
+                "意大利语"
+            } else {
+                "Italian"
+            }
+        }
+        "russian" | "ru" => {
+            if is_zh {
+                "俄语"
+            } else {
+                "Russian"
+            }
+        }
+        "arabic" | "ar" => {
+            if is_zh {
+                "阿拉伯语"
+            } else {
+                "Arabic"
+            }
+        }
+        _ => {
+            if is_zh {
+                "简体中文"
+            } else {
+                "Target Language"
+            }
+        }
+    }
+}
+
+fn match_dictionary_command(raw: &str) -> Option<Vec<ResultRow>> {
+    let term = dictionary::parse_dictionary_query(raw)?;
+    let entries = dictionary::lookup(term);
+    let terms = vec![term.to_string()];
+    Some(
+        entries
+            .into_iter()
+            .map(|entry| dictionary_entry_to_row(entry, &terms))
+            .collect(),
+    )
+}
+
+fn dictionary_entry_to_row(entry: DictionaryEntry, terms: &[String]) -> ResultRow {
+    let mut title_parts = vec![entry.word.to_string()];
+    if !entry.phonetic.is_empty() {
+        title_parts.push(entry.phonetic.to_string());
+    }
+    if !entry.part_of_speech.is_empty() {
+        title_parts.push(entry.part_of_speech.to_string());
+    }
+    let title = title_parts.join("  ");
+    let copy_val = format!("{} — {}", entry.word, entry.definition);
+    let highlight_ranges = compute_highlight_ranges(&title, terms);
+    ResultRow {
+        id: format!("dict:{}", entry.word),
+        title,
+        subtitle: entry.definition.to_string(),
+        path: Some(copy_val),
+        kind: ResultKind::Dictionary,
+        availability: None,
+        category_badge: Some("Dict".to_string()),
+        icon_data_uri: None,
+        symbol: Some("dictionary".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges,
+    }
+}
+
+fn match_bookmark_command(
+    raw: &str,
+    bookmarks: Option<&BookmarkLibrary>,
+    enabled: bool,
+) -> Option<Vec<ResultRow>> {
+    let rest = split_command_prefix(raw, &["bm", "书签"])?;
+    if !enabled {
+        return Some(Vec::new());
+    }
+    let Some(lib) = bookmarks else {
+        return Some(Vec::new());
+    };
+    let terms: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+    let rows = lib
+        .search(rest, 16)
+        .into_iter()
+        .map(|b| bookmark_to_row(b, &terms))
+        .collect();
+    Some(rows)
+}
+
+fn blend_bookmark_matches(raw: &str, bookmarks: &BookmarkLibrary) -> Vec<(ResultRow, i32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let lower = trimmed.to_lowercase();
+    let terms: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    bookmarks
+        .search(trimmed, 6)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, b)| {
+            let t_l = b.title.to_lowercase();
+            let d_l = b.domain.to_lowercase();
+            let score = if t_l == lower || d_l == lower {
+                76
+            } else if t_l.starts_with(&lower) || d_l.starts_with(&lower) {
+                68
+            } else {
+                58 - idx as i32
+            };
+            (bookmark_to_row(b, &terms), score)
+        })
+        .collect()
+}
+
+fn bookmark_to_row(b: IndexedBookmark, terms: &[String]) -> ResultRow {
+    let title = if b.title.trim().is_empty() {
+        b.domain.clone()
+    } else {
+        b.title
+    };
+    let subtitle = format!("{} · {}", b.browser, b.url);
+    let highlight_ranges = compute_highlight_ranges(&title, terms);
+    ResultRow {
+        id: b.id,
+        title,
+        subtitle,
+        path: Some(b.url),
+        kind: ResultKind::Bookmark,
+        availability: None,
+        category_badge: Some("Bookmark".to_string()),
+        icon_data_uri: None,
+        symbol: Some("bookmark".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges,
+    }
+}
+
+fn blend_script_matches(raw: &str, scripts: &ScriptCatalog) -> Vec<(ResultRow, i32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let lower = trimmed.to_lowercase();
+    let terms: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    scripts
+        .search(trimmed, 5)
+        .into_iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let alias_l = s.alias.to_lowercase();
+            let title_l = s.title.to_lowercase();
+            let score = if (!alias_l.is_empty() && alias_l == lower) || title_l == lower {
+                94
+            } else if (!alias_l.is_empty() && alias_l.starts_with(&lower))
+                || title_l.starts_with(&lower)
+            {
+                82
+            } else {
+                66 - idx as i32
+            };
+            (script_to_row(s, &terms), score)
+        })
+        .collect()
+}
+
+fn script_to_row(s: ScriptEntryView, terms: &[String]) -> ResultRow {
+    let subtitle = match (s.alias.trim().is_empty(), s.description.trim().is_empty()) {
+        (false, false) => format!("{} · {}", s.alias, s.description),
+        (true, false) => s.description,
+        (false, true) => s.alias,
+        (true, true) => s.path,
+    };
+    let highlight_ranges = compute_highlight_ranges(&s.title, terms);
+    ResultRow {
+        id: s.id.clone(),
+        title: s.title,
+        subtitle,
+        path: Some(s.id),
+        kind: ResultKind::Script,
+        availability: None,
+        category_badge: Some("Script".to_string()),
+        icon_data_uri: None,
+        symbol: Some("script".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges,
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParsedFileQuery {
+    words: String,
+    kinds: Vec<String>,
+    paths: Vec<String>,
+    extensions: Vec<String>,
+}
+
+impl ParsedFileQuery {
+    fn parse(raw: &str, scoped_directory: Option<&str>) -> Self {
+        let mut parsed = Self::default();
+        if let Some(scope) = scoped_directory {
+            let normalized = normalize_directory_scope(scope);
+            if !normalized.is_empty() {
+                parsed.paths.push(normalized);
+            }
+        }
+
+        let tokens = tokenize_query(raw);
+        let mut words = Vec::new();
+        for token in tokens {
+            let lower = token.to_ascii_lowercase();
+            if let Some(kind_val) = lower.strip_prefix("kind:") {
+                let normalized_kind = match kind_val {
+                    "folder" | "directory" => Some("folder"),
+                    "doc" => Some("doc"),
+                    "image" => Some("image"),
+                    "video" => Some("video"),
+                    "audio" => Some("audio"),
+                    "code" => Some("code"),
+                    "archive" => Some("archive"),
+                    "app" => Some("app"),
+                    _ => None,
+                };
+                if let Some(kind) = normalized_kind {
+                    parsed.kinds.push(kind.to_string());
+                } else {
+                    words.push(token);
+                }
+            } else if lower.starts_with("path:") {
+                if let Some(prefix) = parse_path_prefix(&token[5..]) {
+                    parsed.paths.push(prefix);
+                } else {
+                    words.push(token);
+                }
+            } else if let Some(prefix) = parse_path_prefix(&token) {
+                parsed.paths.push(prefix);
+            } else if let Some(ext_raw) = lower.strip_prefix("ext:") {
+                let ext = ext_raw.strip_prefix('.').unwrap_or(ext_raw);
+                if !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    parsed.extensions.push(format!("ext:{ext}"));
+                } else {
+                    words.push(token);
+                }
+            } else {
+                words.push(token);
+            }
+        }
+        parsed.words = words.join(" ");
+        parsed
+    }
+
+    fn is_filtered(&self) -> bool {
+        !self.kinds.is_empty() || !self.paths.is_empty() || !self.extensions.is_empty()
+    }
+
+    fn single_kind(&self) -> Option<&str> {
+        let first = self.kinds.first()?;
+        if self.kinds.iter().all(|k| k == first) {
+            Some(first.as_str())
+        } else {
+            None
+        }
+    }
+
+    fn engine_query(&self) -> String {
+        let mut tokens: Vec<String> = self.paths.iter().map(|p| format_engine_path(p)).collect();
+        tokens.extend(self.kinds.iter().map(|k| format!("kind:{k}")));
+        tokens.extend(self.extensions.iter().cloned());
+        if !self.words.is_empty() {
+            tokens.push(self.words.clone());
+        }
+        tokens.join(" ")
+    }
+
+    fn highlight_terms(&self) -> Vec<String> {
+        let mut terms = Vec::new();
+        for part in tokenize_query(&self.words) {
+            let stripped = part.trim_matches(|c| matches!(c, '"' | '“' | '”'));
+            for piece in stripped.split_whitespace() {
+                if !piece.is_empty()
+                    && !terms.iter().any(|t: &String| t.eq_ignore_ascii_case(piece))
+                {
+                    terms.push(piece.to_string());
+                }
+            }
+        }
+        terms
+    }
+}
+
+fn format_engine_path(path: &str) -> String {
+    if path.chars().any(char::is_whitespace) {
+        // Escape `\` and quote chars so `src/query.rs` never treats trailing `\"` as an escaped quote.
+        let mut escaped = String::with_capacity(path.len() + 4);
+        for ch in path.chars() {
+            if matches!(ch, '\\' | '"' | '“' | '”') {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+        format!("\"{escaped}\"")
+    } else {
+        path.to_string()
+    }
+}
+
+fn parse_path_prefix(token: &str) -> Option<String> {
+    let unquoted = token.trim_matches(|c| matches!(c, '"' | '“' | '”'));
+    if unquoted.starts_with('/') || unquoted.starts_with("~/") || unquoted.starts_with(r"~\") {
+        return Some(unquoted.to_string());
+    }
+    let clean = strip_windows_verbatim_prefix(&unquoted.replace('/', "\\"));
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return Some(clean);
+    }
+    if clean.starts_with(r"\\") && clean.len() > 2 {
+        return Some(clean);
+    }
+    None
+}
+
+fn tokenize_query(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quote = false;
+
+    for ch in raw.chars() {
+        if matches!(ch, '"' | '“' | '”') {
+            current.push(ch);
+            in_quote = !in_quote;
+        } else if ch.is_whitespace() && !in_quote {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn app_to_row(
+    entry: &crate::apps::AppEntry,
+    apps: &AppCatalog,
+    highlight_terms: &[String],
+) -> ResultRow {
+    let icon_data_uri = entry.icon_data_uri.clone().or_else(|| apps.icon_for(entry));
+    let highlight_ranges = compute_highlight_ranges(&entry.name, highlight_terms);
+    ResultRow {
+        id: entry.id.clone(),
+        title: entry.name.clone(),
+        subtitle: entry.subtitle.clone(),
+        path: Some(entry.launch_path.to_string_lossy().into_owned()),
+        kind: ResultKind::App,
+        availability: Some("local".to_string()),
+        category_badge: Some("App".to_string()),
+        icon_data_uri,
+        symbol: Some("app".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges,
+    }
+}
+
+fn hit_to_row(hit: Hit, highlight_terms: &[String], file_icons: &FileIconCache) -> ResultRow {
+    let is_dir = hit.kind == "directory";
+    let is_placeholder = hit.availability == "placeholder";
+    let category_badge = if is_dir {
+        Some("Folder".to_string())
+    } else if let Some(ext) = extension_of(&hit.name).or_else(|| extension_of(&hit.path)) {
+        Some(ext.to_ascii_uppercase())
+    } else {
+        Some("File".to_string())
+    };
+    let symbol = symbol_for_hit(&hit.name, &hit.path, is_dir).to_string();
+    let has_preview =
+        hit.availability != "placeholder" && hit.snippet.as_ref().is_some_and(|s| !s.is_empty());
+    let subtitle = parent_display(&hit.path);
+    let highlight_ranges = compute_highlight_ranges(&hit.name, highlight_terms);
+    let icon_data_uri = file_icons.icon_for_path(&hit.path, is_dir, is_placeholder);
+
+    ResultRow {
+        id: hit.path.clone(),
+        title: hit.name,
+        subtitle,
+        path: Some(hit.path),
+        kind: ResultKind::File,
+        availability: Some(hit.availability),
+        category_badge,
+        icon_data_uri,
+        symbol: Some(symbol),
+        snippet: hit.snippet,
+        has_preview,
+        highlight_ranges,
+    }
+}
+
+fn extension_of(path: &str) -> Option<&str> {
+    let file_name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let (_, ext) = file_name.rsplit_once('.')?;
+    (!ext.is_empty() && ext.len() <= 12).then_some(ext)
+}
+
+fn parent_display(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    match trimmed.rfind(['\\', '/']) {
+        Some(idx) if idx > 0 => {
+            let parent = &trimmed[..idx];
+            if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+                format!("{parent}\\")
+            } else {
+                parent.to_string()
+            }
+        }
+        Some(0) => "/".to_string(),
+        _ => path.to_string(),
+    }
+}
+
+fn symbol_for_hit(name: &str, path: &str, is_dir: bool) -> &'static str {
+    if is_dir {
+        return "folder";
+    }
+    let ext = extension_of(name)
+        .or_else(|| extension_of(path))
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("xlsx" | "xls" | "csv" | "tsv" | "ods") => "table",
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "heic") => "image",
+        Some("mp4" | "mov" | "mkv" | "avi" | "webm") => "video",
+        Some("mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg") => "audio",
+        Some("zip" | "rar" | "7z" | "gz" | "tar") => "archive",
+        Some(
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" | "h" | "hpp" | "java"
+            | "json" | "yaml" | "yml" | "toml" | "xml" | "html" | "htm" | "css" | "sql" | "sh",
+        ) => "code",
+        Some("pdf" | "doc" | "docx" | "ppt" | "pptx" | "txt" | "md" | "markdown" | "rtf") => "doc",
+        _ => "file",
+    }
+}
+
+/// Computes merged UTF-16 code unit `(start, end)` highlight spans for `terms` inside `text`.
+fn compute_highlight_ranges(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    if text.is_empty() || terms.is_empty() {
+        return Vec::new();
+    }
+
+    let mut char_positions: Vec<(usize, char)> = Vec::new();
+    let mut utf16_offsets: Vec<usize> = Vec::new();
+    let mut acc_utf16 = 0usize;
+    for ch in text.chars() {
+        utf16_offsets.push(acc_utf16);
+        char_positions.push((acc_utf16, ch));
+        acc_utf16 += ch.len_utf16();
+    }
+    utf16_offsets.push(acc_utf16);
+
+    let lower_chars: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+    // Map lowercase char back only cleanly when char counts match 1:1 (fallback byte-safe for ASCII/BMP).
+    if lower_chars.len() != char_positions.len() {
+        let lower_ascii = text.to_ascii_lowercase();
+        let mut ranges = Vec::new();
+        for term in terms.iter().take(16) {
+            let needle = term.to_ascii_lowercase();
+            if needle.is_empty() {
+                continue;
+            }
+            let mut from = 0;
+            while let Some(pos) = lower_ascii[from..].find(&needle) {
+                let byte_start = from + pos;
+                let byte_end = byte_start + needle.len();
+                let u16_start = text[..byte_start].encode_utf16().count();
+                let u16_end = u16_start + text[byte_start..byte_end].encode_utf16().count();
+                ranges.push((u16_start, u16_end));
+                from = byte_end;
+            }
+        }
+        return merge_ranges(ranges);
+    }
+
+    let mut ranges = Vec::new();
+    for term in terms.iter().take(16) {
+        let needle: Vec<char> = term.chars().flat_map(|c| c.to_lowercase()).collect();
+        if needle.is_empty() || needle.len() > lower_chars.len() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + needle.len() <= lower_chars.len() {
+            if lower_chars[i..i + needle.len()] == needle[..] {
+                ranges.push((utf16_offsets[i], utf16_offsets[i + needle.len()]));
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    merge_ranges(ranges)
+}
+
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+        if merged.len() >= 64 {
+            break;
+        }
+    }
+    merged
+}
+
+fn normalize_cmp_path(path: &str) -> String {
+    strip_windows_verbatim_prefix(&path.trim().replace('/', "\\"))
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apps::AppEntry;
+    use lumen::{Scope, scan};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "lumen-win-search-{name}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn setup_engine_fixture(name: &str) -> (PathBuf, PathBuf, EngineHandle) {
+        let root = unique_temp_dir(name);
+        let docs = root.join("Documents");
+        let space_dir = root.join("My Projects");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&space_dir).unwrap();
+        fs::write(docs.join("Budget 2026.xlsx"), b"placeholder-bytes").unwrap();
+        fs::write(
+            docs.join("Quarterly Notes.md"),
+            b"Quarterly revenue forecast for Q3",
+        )
+        .unwrap();
+        fs::write(docs.join("Design.pdf"), b"%PDF-1.4").unwrap();
+        fs::write(
+            space_dir.join("Roadmap Draft.txt"),
+            b"Lumen Windows roadmap milestone",
+        )
+        .unwrap();
+
+        let db = root.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![root.clone()],
+            documents: true,
+            ..Scope::default()
+        };
+        scan(&db, &scope).unwrap();
+
+        let engine = EngineHandle::open(&db).unwrap();
+        (root, docs, engine)
+    }
+
+    fn sample_apps() -> AppCatalog {
+        AppCatalog::new(vec![
+            AppEntry {
+                id: "app:calc".to_string(),
+                name: "Calculator".to_string(),
+                launch_path: PathBuf::from(
+                    r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+                ),
+                subtitle: "Windows App".to_string(),
+                keywords: vec![],
+                icon_data_uri: Some("data:image/png;base64,AA==".to_string()),
+                is_uwp: true,
+            },
+            AppEntry {
+                id: "app:budget".to_string(),
+                name: "Budget Planner".to_string(),
+                launch_path: PathBuf::from(r"C:\Apps\Budget Planner.lnk"),
+                subtitle: "Start Menu".to_string(),
+                keywords: vec![],
+                icon_data_uri: None,
+                is_uwp: false,
+            },
+        ])
+    }
+
+    #[test]
+    fn empty_unscoped_query_returns_no_rows() {
+        let (root, _, engine) = setup_engine_fixture("empty");
+        let rows = evaluate_search(
+            &QueryState::default(),
+            &engine,
+            &sample_apps(),
+            &WinSettings::default(),
+        );
+        assert!(rows.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn web_quicklinks_and_calc_and_system_actions_rank_properly() {
+        let (root, _, engine) = setup_engine_fixture("quicklinks");
+        let apps = sample_apps();
+        let settings = WinSettings {
+            locale: Some("zh-CN".to_string()),
+            ..Default::default()
+        };
+
+        // Web quicklinks
+        let gh = evaluate_search(
+            &QueryState {
+                query: "gh lumen windows".to_string(),
+                ..Default::default()
+            },
+            &engine,
+            &apps,
+            &settings,
+        );
+        assert_eq!(gh.len(), 1);
+        assert_eq!(gh[0].kind, ResultKind::WebQuicklink);
+        assert_eq!(
+            gh[0].path.as_deref(),
+            Some("https://github.com/search?q=lumen%20windows")
+        );
+
+        let wiki_zh = evaluate_search(
+            &QueryState {
+                query: "wiki rust".to_string(),
+                ..Default::default()
+            },
+            &engine,
+            &apps,
+            &settings,
+        );
+        assert!(
+            wiki_zh[0]
+                .path
+                .as_deref()
+                .unwrap()
+                .starts_with("https://zh.wikipedia.org/w/index.php?search=rust")
+        );
+
+        let bd = evaluate_search(
+            &QueryState {
+                query: "bd rust".to_string(),
+                ..Default::default()
+            },
+            &engine,
+            &apps,
+            &settings,
+        );
+        assert_eq!(
+            bd[0].path.as_deref(),
+            Some("https://www.baidu.com/s?wd=rust")
+        );
+
+        // Calculation row at index 0
+        let calc = evaluate_search(
+            &QueryState {
+                query: "12 * 10".to_string(),
+                ..Default::default()
+            },
+            &engine,
+            &apps,
+            &settings,
+        );
+        assert_eq!(calc[0].kind, ResultKind::Calculation);
+        assert_eq!(calc[0].title, "120");
+        assert_eq!(calc[0].path.as_deref(), Some("120"));
+
+        // Bilingual system action
+        let lock = evaluate_search(
+            &QueryState {
+                query: "锁屏".to_string(),
+                ..Default::default()
+            },
+            &engine,
+            &apps,
+            &settings,
+        );
+        assert!(
+            lock.iter()
+                .any(|r| r.kind == ResultKind::SystemAction && r.id == "system:lock")
+        );
+
+        // App boost ("calc" -> Calculator ranks above files)
+        let app_hit = evaluate_search(
+            &QueryState {
+                query: "calc".to_string(),
+                ..Default::default()
+            },
+            &engine,
+            &apps,
+            &settings,
+        );
+        assert_eq!(app_hit[0].kind, ResultKind::App);
+        assert_eq!(app_hit[0].id, "app:calc");
+        assert_eq!(
+            app_hit[0].icon_data_uri.as_deref(),
+            Some("data:image/png;base64,AA==")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_scope_breadcrumbs_aliases_and_qualifiers_filter_files() {
+        let (root, docs, engine) = setup_engine_fixture("scope");
+        let space_dir = root.join("My Projects");
+        let apps = sample_apps();
+        let mut settings = WinSettings::default();
+        assert!(settings.set_folder_alias("proj", space_dir.clone()));
+
+        // Scope breadcrumb restricts results to `Documents`
+        let canonical_docs = fs::canonicalize(&docs).unwrap_or(docs.clone());
+        let scoped = evaluate_search(
+            &QueryState {
+                query: "revenue".to_string(),
+                scope_stack: vec![ScopeBreadcrumb {
+                    path: canonical_docs.to_string_lossy().into_owned(),
+                    name: "Documents".to_string(),
+                }],
+                mode: None,
+            },
+            &engine,
+            &apps,
+            &settings,
+        );
+        assert!(
+            scoped
+                .iter()
+                .any(|r| r.kind == ResultKind::File && r.title == "Quarterly Notes.md"),
+            "expected Quarterly Notes.md in scoped results: {scoped:?}"
+        );
+        let note_row = scoped
+            .iter()
+            .find(|r| r.title == "Quarterly Notes.md")
+            .unwrap();
+        assert!(note_row.has_preview);
+        assert!(note_row.snippet.is_some());
+        assert_eq!(note_row.category_badge.as_deref(), Some("MD"));
+        assert_eq!(note_row.availability.as_deref(), Some("local"));
+
+        // Folder alias expansion (`@proj` and `proj roadmap`) with space in folder name!
+        let canonical_space = fs::canonicalize(&space_dir).unwrap_or(space_dir.clone());
+        settings.set_folder_alias("proj", canonical_space);
+        let alias_hits = evaluate_search(
+            &QueryState {
+                query: "@proj roadmap".to_string(),
+                ..Default::default()
+            },
+            &engine,
+            &apps,
+            &settings,
+        );
+        assert!(
+            alias_hits
+                .iter()
+                .any(|r| r.kind == ResultKind::File && r.title == "Roadmap Draft.txt"),
+            "expected Roadmap Draft.txt from @proj alias: {alias_hits:?}"
+        );
+
+        // `ext:pdf` and `kind:doc` qualifiers
+        let pdf_hits = evaluate_search(
+            &QueryState {
+                query: "ext:pdf design".to_string(),
+                ..Default::default()
+            },
+            &engine,
+            &apps,
+            &settings,
+        );
+        assert!(pdf_hits.iter().any(|r| r.title == "Design.pdf"));
+        assert!(!pdf_hits.iter().any(|r| r.kind == ResultKind::App));
+
+        // Windows directory normalization preserves backslash, strips `\\?\` verbatim prefixes,
+        // and escapes spaces safely
+        assert_eq!(
+            normalize_directory_scope(r"C:/Users/alice/Documents/"),
+            r"C:\Users\alice\Documents\"
+        );
+        assert_eq!(
+            normalize_directory_scope(r"\\?\C:\Users\alice\Documents"),
+            r"C:\Users\alice\Documents\"
+        );
+        assert_eq!(
+            normalize_directory_scope(r"\\?\UNC\fileserver\share\docs"),
+            r"\\fileserver\share\docs\"
+        );
+        assert_eq!(normalize_directory_scope(r"\\?\C:\"), r"C:\");
+        assert_eq!(normalize_directory_scope("C:"), r"C:\");
+        assert_eq!(
+            format_engine_path(r"C:\Users\Alice Smith\My Docs\"),
+            r#""C:\\Users\\Alice Smith\\My Docs\\""#
+        );
+
+        // Empty query inside active folder scope lists files within that scope.
+        let scoped_empty = evaluate_search(
+            &QueryState {
+                query: String::new(),
+                scope_stack: vec![ScopeBreadcrumb {
+                    path: canonical_docs.to_string_lossy().into_owned(),
+                    name: "Documents".to_string(),
+                }],
+                mode: None,
+            },
+            &engine,
+            &apps,
+            &settings,
+        );
+        assert!(
+            scoped_empty
+                .iter()
+                .any(|r| r.kind == ResultKind::File && r.title == "Design.pdf"),
+            "expected Design.pdf when browsing scoped Documents: {scoped_empty:?}"
+        );
+        assert!(
+            !scoped_empty.iter().any(|r| r.title == "Roadmap Draft.txt"),
+            "scoped query must not leak sibling folder hits: {scoped_empty:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn highlight_ranges_use_utf16_offsets() {
+        let ranges = compute_highlight_ranges("预算 Budget 2026.xlsx", &["budget".to_string()]);
+        assert_eq!(ranges, vec![(3, 9)]);
+
+        let zh_ranges = compute_highlight_ranges("预算报告.xlsx", &["预算".to_string()]);
+        assert_eq!(zh_ranges, vec![(0, 2)]);
+    }
+
+    #[test]
+    fn phase3_services_route_commands_fx_icons_and_settings() {
+        use crate::bookmarks::{BookmarkSource, BookmarkSourceKind};
+
+        let (root, _, engine) = setup_engine_fixture("phase3");
+        let apps = sample_apps();
+        let file_icons = FileIconCache::new();
+        let settings = WinSettings {
+            scripts_enabled: true,
+            bookmarks_enabled: true,
+            ..Default::default()
+        };
+
+        // Currency snapshot (custom rate check + 31-currency FX evaluation)
+        let mut rates = CurrencyRateSnapshot::fallback();
+        assert_eq!(rates.rates.len(), 31);
+        rates.rates.insert("CNY".to_string(), 8.0);
+        rates.is_fallback = false;
+
+        // Snippets
+        let mut snippets =
+            SnippetLibrary::load(root.join("Snippets").join("snippets.json")).unwrap();
+        let standup = snippets
+            .upsert(
+                None,
+                "Daily Standup",
+                "!standup",
+                "Yesterday: shipped\nToday: tests",
+                true,
+            )
+            .unwrap();
+
+        // Clipboard history
+        let mut clipboard = ClipboardHistoryStore::load(root.join("clipboard.json"), 50).unwrap();
+        let clip_item = clipboard
+            .record_text_with_source(
+                "hello clipboard payload",
+                1_700_000_000,
+                Some("Code".into()),
+            )
+            .unwrap();
+        clipboard.toggle_pin(&clip_item.id);
+
+        // Bookmarks
+        let bm_path = root.join("Bookmarks");
+        fs::write(
+            &bm_path,
+            r#"{
+              "roots": {
+                "bookmark_bar": {
+                  "type": "folder",
+                  "name": "Bar",
+                  "children": [
+                    { "type": "url", "name": "Rust Reference", "url": "https://doc.rust-lang.org/reference/" }
+                  ]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let mut bookmarks = BookmarkLibrary::with_sources(
+            true,
+            vec![BookmarkSource {
+                browser: "Chrome".to_string(),
+                kind: BookmarkSourceKind::ChromiumJson,
+                path: bm_path,
+            }],
+        );
+        bookmarks.refresh_if_needed();
+
+        // Scripts
+        let scripts_dir = root.join("scripts");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        fs::write(
+            scripts_dir.join("cleanup.ps1"),
+            "# @lumen.title Clean Cache\n# @lumen.alias cc\n# @lumen.description Flush temp files\nWrite-Output 'ok'\n",
+        )
+        .unwrap();
+        let scripts = ScriptCatalog::scan(Some(&scripts_dir));
+
+        let ctx = CapturedContext::SelectedText {
+            text: "Selected paragraph".to_string(),
+            app_name: Some("Notepad".to_string()),
+            can_replace: true,
+        };
+
+        let services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: Some(&ctx),
+            resolved_locale: settings.locale.as_deref(),
+        };
+
+        // File icons cache wiring (no real disk access needed)
+        let fake_placeholder_hit = Hit {
+            path: r"C:\NonExistent\CloudDoc.pdf".to_string(),
+            name: "CloudDoc.pdf".to_string(),
+            kind: "file".to_string(),
+            availability: "placeholder".to_string(),
+            snippet: None,
+            matched_by: "name".to_string(),
+            document_stamp: None,
+            pdf_page: None,
+            score: Some(1.0),
+        };
+        let placeholder_row = hit_to_row(fake_placeholder_hit, &[], &file_icons);
+        let alias_row = build_alias_folder_row(r"C:\NonExistent\CloudFolder", &file_icons);
+        if cfg!(windows) {
+            assert!(
+                placeholder_row
+                    .icon_data_uri
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+            );
+            assert!(
+                alias_row
+                    .icon_data_uri
+                    .as_deref()
+                    .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+            );
+            assert!(file_icons.cached_icon(".pdf").is_some());
+            assert!(file_icons.cached_icon("__dir__").is_some());
+        } else {
+            assert_eq!(placeholder_row.icon_data_uri, None);
+            assert_eq!(alias_row.icon_data_uri, None);
+        }
+
+        // Custom FX snapshot rate (100 * 8.0 = 800)
+        let fx_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "$100 to cny".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert_eq!(fx_rows[0].kind, ResultKind::Calculation);
+        assert_eq!(fx_rows[0].path.as_deref(), Some("800.00"));
+
+        // `cb` / `clip` / `剪贴板`
+        for q in ["cb", "clip hello", "剪贴板"] {
+            let cb_rows = evaluate_search_with_services(
+                &QueryState {
+                    query: q.to_string(),
+                    ..Default::default()
+                },
+                &services,
+            );
+            assert_eq!(cb_rows.len(), 1, "query `{q}` should hit clipboard item");
+            assert_eq!(cb_rows[0].kind, ResultKind::ClipboardItem);
+            assert_eq!(cb_rows[0].id, clip_item.id);
+            assert_eq!(cb_rows[0].path.as_deref(), Some("hello clipboard payload"));
+            assert_eq!(cb_rows[0].category_badge.as_deref(), Some("Pinned"));
+        }
+
+        // `sn` / `短语` and unscoped snippet blending
+        for q in ["sn", "短语 standup", "!standup"] {
+            let sn_rows = evaluate_search_with_services(
+                &QueryState {
+                    query: q.to_string(),
+                    ..Default::default()
+                },
+                &services,
+            );
+            assert!(
+                sn_rows
+                    .iter()
+                    .any(|r| r.kind == ResultKind::Snippet && r.id == standup.id),
+                "query `{q}` should surface snippet: {sn_rows:?}"
+            );
+            let hit = sn_rows.iter().find(|r| r.id == standup.id).unwrap();
+            assert_eq!(hit.path.as_deref(), Some(standup.id.as_str()));
+            assert!(hit.subtitle.starts_with("@!standup · "));
+        }
+
+        // `win` / `win 21` / `分屏`
+        let win_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "win 21".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert_eq!(win_rows[0].kind, ResultKind::WindowAction);
+        assert_eq!(win_rows[0].id, "window:auto-tile-2-1");
+        let win_zh = evaluate_search_with_services(
+            &QueryState {
+                query: "分屏".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert!(!win_zh.is_empty());
+        assert!(win_zh.iter().all(|r| r.kind == ResultKind::WindowAction));
+
+        // `tr` / `翻译` with captured context fallback & explicit text
+        let tr_ctx = evaluate_search_with_services(
+            &QueryState {
+                query: "tr".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert_eq!(tr_ctx.len(), 1);
+        assert_eq!(tr_ctx[0].kind, ResultKind::Translation);
+        assert_eq!(tr_ctx[0].path.as_deref(), Some("Selected paragraph"));
+
+        let tr_explicit = evaluate_search_with_services(
+            &QueryState {
+                query: "翻译 Good morning".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert_eq!(tr_explicit[0].kind, ResultKind::Translation);
+        assert_eq!(tr_explicit[0].path.as_deref(), Some("Good morning"));
+
+        // `qa` / `问` with captured context fallback & explicit text
+        let qa_ctx = evaluate_search_with_services(
+            &QueryState {
+                query: "qa".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert_eq!(qa_ctx[0].kind, ResultKind::QuickAnswer);
+        assert_eq!(qa_ctx[0].path.as_deref(), Some("Selected paragraph"));
+
+        let qa_explicit = evaluate_search_with_services(
+            &QueryState {
+                query: "问 什么是异步".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert_eq!(qa_explicit[0].kind, ResultKind::QuickAnswer);
+        assert_eq!(qa_explicit[0].path.as_deref(), Some("什么是异步"));
+
+        // `dict ` / `define ` / `词典 `
+        for q in ["dict cache", "define: cache", "词典 缓存"] {
+            let dict_rows = evaluate_search_with_services(
+                &QueryState {
+                    query: q.to_string(),
+                    ..Default::default()
+                },
+                &services,
+            );
+            assert!(
+                !dict_rows.is_empty() && dict_rows.iter().all(|r| r.kind == ResultKind::Dictionary),
+                "expected dictionary results for `{q}`"
+            );
+        }
+
+        // `bm ` prefix and unscoped bookmark blending
+        for q in ["bm rust", "rust reference"] {
+            let bm_rows = evaluate_search_with_services(
+                &QueryState {
+                    query: q.to_string(),
+                    ..Default::default()
+                },
+                &services,
+            );
+            let bm = bm_rows
+                .iter()
+                .find(|r| r.kind == ResultKind::Bookmark)
+                .expect("expected bookmark match");
+            assert_eq!(
+                bm.path.as_deref(),
+                Some("https://doc.rust-lang.org/reference/")
+            );
+            assert_eq!(bm.subtitle, "Chrome · https://doc.rust-lang.org/reference/");
+        }
+
+        // Blended script search
+        let script_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "clean cache".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert!(
+            script_rows
+                .iter()
+                .any(|r| r.kind == ResultKind::Script && r.title == "Clean Cache")
+        );
+
+        // Settings system action
+        for q in ["settings", "设置", "偏好设置"] {
+            let settings_rows = evaluate_search_with_services(
+                &QueryState {
+                    query: q.to_string(),
+                    ..Default::default()
+                },
+                &services,
+            );
+            assert!(
+                settings_rows
+                    .iter()
+                    .any(|r| r.kind == ResultKind::Settings && r.id == "system:settings"),
+                "expected Settings row for `{q}`"
+            );
+        }
+
+        // Phase 4: `img` / `图` prefix prompts and non-hijacking of normal filenames.
+        for q in ["img", "图", "img sunset beach", "图 日落海滩"] {
+            let img_rows = evaluate_search_with_services(
+                &QueryState {
+                    query: q.to_string(),
+                    ..Default::default()
+                },
+                &services,
+            );
+            assert_eq!(img_rows.len(), 1, "query `{q}`: {img_rows:?}");
+            assert_eq!(img_rows[0].kind, ResultKind::Settings);
+            assert_eq!(img_rows[0].id, "open-settings:ai");
+            assert_eq!(img_rows[0].category_badge.as_deref(), Some("IMG"));
+        }
+
+        let normal_img_name = root.join("image-notes.txt");
+        fs::write(&normal_img_name, "normal file").unwrap();
+        engine.index_directory(&root, false).unwrap();
+        let non_command_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "image-notes".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert!(
+            non_command_rows
+                .iter()
+                .any(|r| r.kind == ResultKind::File && r.title == "image-notes.txt"),
+            "normal filename `image-notes` must not be hijacked by img command: {non_command_rows:?}"
+        );
+
+        let zh_system_services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("zh-CN"),
+        };
+        let zh_img_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "img sunset".to_string(),
+                ..Default::default()
+            },
+            &zh_system_services,
+        );
+        assert!(
+            zh_img_rows[0].title.contains("前往 AI 与模型设置"),
+            "system locale zh-CN with settings.locale=None must localize prompt rows: {zh_img_rows:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

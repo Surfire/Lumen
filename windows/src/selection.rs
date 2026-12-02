@@ -1,0 +1,1013 @@
+//! Frontmost selection, Explorer shell selection, and UI Automation context capture bridge.
+
+use crate::clipboard::{bounded_non_empty_text, collapse_preview, truncate_utf8_boundary};
+use crate::protocol::CapturedContextView;
+use anyhow::Result;
+use std::collections::HashSet;
+use std::path::Path;
+
+/// Maximum UTF-8 byte length captured for selected text or clipboard fallback (16 KiB).
+pub const MAX_SELECTION_TEXT_BYTES: usize = 16 * 1024;
+
+/// Maximum number of Explorer files captured in a single selection snapshot.
+pub const MAX_SELECTED_FILES: usize = 50;
+
+/// On-demand context captured from the foreground window or clipboard when opening Lumen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CapturedContext {
+    SelectedText {
+        text: String,
+        app_name: Option<String>,
+        can_replace: bool,
+    },
+    SelectedFiles {
+        paths: Vec<String>,
+        app_name: Option<String>,
+    },
+    ClipboardText {
+        text: String,
+    },
+}
+
+impl CapturedContext {
+    /// Returns a localized short badge label describing the captured context.
+    pub fn badge_title(&self, is_zh: bool) -> String {
+        match self {
+            Self::SelectedText { text, .. } => {
+                let count = text.chars().count();
+                if is_zh {
+                    format!("已选 {count} 字")
+                } else {
+                    format!(
+                        "Selected {count} {}",
+                        if count == 1 { "char" } else { "chars" }
+                    )
+                }
+            }
+            Self::SelectedFiles { paths, .. } => {
+                let count = paths.len();
+                if is_zh {
+                    format!("已选 {count} 个文件")
+                } else {
+                    format!(
+                        "{count} {} selected",
+                        if count == 1 { "file" } else { "files" }
+                    )
+                }
+            }
+            Self::ClipboardText { text } => {
+                let count = text.chars().count();
+                if is_zh {
+                    format!("剪贴板 {count} 字")
+                } else {
+                    format!(
+                        "Clipboard {count} {}",
+                        if count == 1 { "char" } else { "chars" }
+                    )
+                }
+            }
+        }
+    }
+
+    /// Returns a compact single-line preview suitable for launcher UI chips/banners.
+    pub fn preview_text(&self) -> String {
+        match self {
+            Self::SelectedText { text, .. } | Self::ClipboardText { text } => {
+                collapse_preview(text, 120)
+            }
+            Self::SelectedFiles { paths, .. } => {
+                if paths.is_empty() {
+                    return String::new();
+                }
+                let shown: Vec<String> = paths
+                    .iter()
+                    .take(3)
+                    .map(|p| {
+                        Path::new(p)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(p)
+                            .to_string()
+                    })
+                    .collect();
+                let mut joined = shown.join(", ");
+                if paths.len() > 3 {
+                    joined.push_str(&format!(" (+{})", paths.len() - 3));
+                }
+                joined
+            }
+        }
+    }
+
+    /// Returns the captured text payload for text or clipboard context.
+    pub fn text_payload(&self) -> Option<&str> {
+        match self {
+            Self::SelectedText { text, .. } | Self::ClipboardText { text } => Some(text.as_str()),
+            Self::SelectedFiles { .. } => None,
+        }
+    }
+
+    /// Returns the captured file paths for Explorer selection context.
+    pub fn file_paths(&self) -> &[String] {
+        match self {
+            Self::SelectedFiles { paths, .. } => paths.as_slice(),
+            Self::SelectedText { .. } | Self::ClipboardText { .. } => &[],
+        }
+    }
+
+    /// Returns `true` when replacing the foreground selection in place is supported.
+    pub fn can_replace_in_place(&self) -> bool {
+        match self {
+            Self::SelectedText { can_replace, .. } => *can_replace,
+            Self::SelectedFiles { .. } | Self::ClipboardText { .. } => false,
+        }
+    }
+
+    /// Converts this captured context into the protocol view serialized to the UI.
+    pub fn to_view(&self, is_zh: bool) -> CapturedContextView {
+        match self {
+            Self::SelectedText {
+                text,
+                app_name,
+                can_replace,
+            } => CapturedContextView {
+                kind: "selected_text".to_string(),
+                preview: self.preview_text(),
+                text: Some(text.clone()),
+                paths: Vec::new(),
+                app_name: app_name.clone(),
+                can_replace: *can_replace,
+                char_count: text.chars().count(),
+            },
+            Self::SelectedFiles { paths, app_name } => {
+                let summary = self.badge_title(is_zh);
+                let files = self.preview_text();
+                let preview = if files.is_empty() {
+                    summary
+                } else {
+                    format!("{summary} · {files}")
+                };
+                CapturedContextView {
+                    kind: "selected_files".to_string(),
+                    preview,
+                    text: None,
+                    paths: paths.clone(),
+                    app_name: app_name.clone(),
+                    can_replace: false,
+                    char_count: 0,
+                }
+            }
+            Self::ClipboardText { text } => CapturedContextView {
+                kind: "clipboard_text".to_string(),
+                preview: self.preview_text(),
+                text: Some(text.clone()),
+                paths: Vec::new(),
+                app_name: None,
+                can_replace: false,
+                char_count: text.chars().count(),
+            },
+        }
+    }
+}
+
+/// Outcome of a single foreground selection probe, distinguishing empty focus from
+/// password-protected fields that must abort without clipboard fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectionProbe {
+    Captured(CapturedContext),
+    PasswordBlocked,
+    Empty,
+}
+
+/// Mockable foreground selection / replacement adapter over OS accessibility and Shell APIs.
+pub trait SelectionAdapter {
+    fn capture_foreground_context(&self, target_hwnd: isize) -> Option<CapturedContext>;
+    fn replace_foreground_selection(&self, target_hwnd: isize, replacement: &str) -> Result<bool>;
+
+    /// Single-shot probe distinguishing `PasswordBlocked` from `Empty` without re-querying.
+    fn probe_foreground_context(&self, target_hwnd: isize) -> SelectionProbe {
+        match self.capture_foreground_context(target_hwnd) {
+            Some(ctx) => SelectionProbe::Captured(ctx),
+            None => SelectionProbe::Empty,
+        }
+    }
+}
+
+/// Captures active context with strict priority order:
+/// `SelectedText` -> `SelectedFiles` -> `ClipboardText`, bounding text cleanly at
+/// the 16 KiB UTF-8 character boundary and hard-blocking password fields.
+pub fn capture_context_with_fallback(
+    adapter: &dyn SelectionAdapter,
+    target_hwnd: isize,
+    clipboard: Option<&str>,
+    selection_enabled: bool,
+) -> Option<CapturedContext> {
+    if selection_enabled && target_hwnd != 0 {
+        match adapter.probe_foreground_context(target_hwnd) {
+            SelectionProbe::PasswordBlocked => return None,
+            SelectionProbe::Captured(ctx) => {
+                if let Some(normalized) = normalize_captured_context(ctx) {
+                    return Some(normalized);
+                }
+            }
+            SelectionProbe::Empty => {}
+        }
+    }
+
+    clipboard
+        .and_then(|raw| bounded_non_empty_text(raw, MAX_SELECTION_TEXT_BYTES))
+        .map(|text| CapturedContext::ClipboardText { text })
+}
+
+fn normalize_captured_context(ctx: CapturedContext) -> Option<CapturedContext> {
+    match ctx {
+        CapturedContext::SelectedText {
+            text,
+            app_name,
+            can_replace,
+        } => {
+            let bounded = bounded_non_empty_text(&text, MAX_SELECTION_TEXT_BYTES)?;
+            Some(CapturedContext::SelectedText {
+                text: bounded,
+                app_name,
+                can_replace,
+            })
+        }
+        CapturedContext::SelectedFiles { paths, app_name } => {
+            let mut seen = HashSet::new();
+            let mut deduped = Vec::new();
+            for raw in paths {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let key = trimmed.to_ascii_lowercase();
+                if seen.insert(key) {
+                    deduped.push(trimmed.to_string());
+                    if deduped.len() >= MAX_SELECTED_FILES {
+                        break;
+                    }
+                }
+            }
+            if deduped.is_empty() {
+                None
+            } else {
+                Some(CapturedContext::SelectedFiles {
+                    paths: deduped,
+                    app_name,
+                })
+            }
+        }
+        CapturedContext::ClipboardText { text } => {
+            let bounded = bounded_non_empty_text(&text, MAX_SELECTION_TEXT_BYTES)?;
+            Some(CapturedContext::ClipboardText { text: bounded })
+        }
+    }
+}
+
+/// Narrow UIA element probe checked in strict security order (`is_password` before any
+/// pattern/text read). Used directly by `Win32SelectionAdapter` and unit regression tests.
+#[cfg(any(windows, test))]
+trait UiaElementProbe {
+    fn is_password(&self) -> Result<bool>;
+    fn is_enabled(&self) -> bool;
+    fn read_selected_text(&self) -> Option<String>;
+    fn can_replace(&self, is_enabled: bool) -> bool;
+}
+
+#[cfg(any(windows, test))]
+fn probe_uia_element(probe: &dyn UiaElementProbe, app_name: Option<String>) -> SelectionProbe {
+    // HARD SECURITY BOUNDARY: Check `CurrentIsPassword()` BEFORE touching `TextPattern`
+    // or `ValuePattern` so password-box contents can never be queried or leaked.
+    let Ok(is_password) = probe.is_password() else {
+        return SelectionProbe::Empty;
+    };
+    if is_password {
+        return SelectionProbe::PasswordBlocked;
+    }
+
+    let Some(raw_text) = probe.read_selected_text() else {
+        return SelectionProbe::Empty;
+    };
+    let Some(text) = bounded_non_empty_text(&raw_text, MAX_SELECTION_TEXT_BYTES) else {
+        return SelectionProbe::Empty;
+    };
+    let enabled = probe.is_enabled();
+    let can_replace = probe.can_replace(enabled);
+    SelectionProbe::Captured(CapturedContext::SelectedText {
+        text,
+        app_name,
+        can_replace,
+    })
+}
+
+/// Truncates `text` safely at a UTF-8 character boundary within `MAX_SELECTION_TEXT_BYTES`.
+pub fn truncate_selection_text(text: &str) -> &str {
+    truncate_utf8_boundary(text, MAX_SELECTION_TEXT_BYTES)
+}
+
+#[cfg(windows)]
+mod win32 {
+    use super::*;
+    use crate::clipboard::{ClipboardTracker, write_clipboard_text_with_seq};
+    use std::sync::{Arc, Mutex};
+    use windows::Win32::Foundation::{
+        CloseHandle, HANDLE, HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize, IServiceProvider,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextEditPattern,
+        IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_TextEditPatternId,
+        UIA_TextPatternId, UIA_ValuePatternId,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        VIRTUAL_KEY, VK_CONTROL, VK_V,
+    };
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellItemArray, IShellWindows, IWebBrowserApp, SID_STopLevelBrowser,
+        SIGDN_FILESYSPATH, SVGIO_SELECTION, ShellWindows,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+        OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, WM_GETOBJECT,
+    };
+    use windows_core::{BSTR, Interface, PWSTR};
+
+    const MAX_UIA_GET_TEXT_CHARS: i32 = 16_384;
+
+    struct ComInitGuard {
+        should_uninit: bool,
+    }
+
+    impl ComInitGuard {
+        fn enter() -> Option<Self> {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if hr == S_OK || hr == S_FALSE {
+                Some(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Some(Self {
+                    should_uninit: false,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct CoTaskPwstrGuard(PWSTR);
+
+    impl Drop for CoTaskPwstrGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(Some(self.0.0.cast())) };
+            }
+        }
+    }
+
+    struct LiveUiaElement<'a> {
+        elem: &'a IUIAutomationElement,
+    }
+
+    impl UiaElementProbe for LiveUiaElement<'_> {
+        fn is_password(&self) -> Result<bool> {
+            let is_pw = unsafe { self.elem.CurrentIsPassword() }?;
+            Ok(is_pw.as_bool())
+        }
+
+        fn is_enabled(&self) -> bool {
+            unsafe { self.elem.CurrentIsEnabled() }.is_ok_and(|b| b.as_bool())
+        }
+
+        fn read_selected_text(&self) -> Option<String> {
+            let text_pattern: IUIAutomationTextPattern =
+                unsafe { self.elem.GetCurrentPatternAs(UIA_TextPatternId) }.ok()?;
+            let ranges = unsafe { text_pattern.GetSelection() }.ok()?;
+            let count = unsafe { ranges.Length() }.ok()?;
+            if count <= 0 {
+                return None;
+            }
+            let mut combined = String::new();
+            for idx in 0..count {
+                let Ok(range) = (unsafe { ranges.GetElement(idx) }) else {
+                    continue;
+                };
+                let Ok(bstr) = (unsafe { range.GetText(MAX_UIA_GET_TEXT_CHARS) }) else {
+                    continue;
+                };
+                let piece = String::from_utf16_lossy(&bstr);
+                if !piece.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&piece);
+                    if combined.len() >= MAX_SELECTION_TEXT_BYTES {
+                        break;
+                    }
+                }
+            }
+            (!combined.is_empty()).then_some(combined)
+        }
+
+        fn can_replace(&self, is_enabled: bool) -> bool {
+            if !is_enabled {
+                return false;
+            }
+            if let Ok(value_pattern) = unsafe {
+                self.elem
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            } {
+                return !unsafe { value_pattern.CurrentIsReadOnly() }.is_ok_and(|b| b.as_bool());
+            }
+            unsafe {
+                self.elem
+                    .GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+            }
+            .is_ok()
+        }
+    }
+
+    /// Native Windows foreground selection and replacement adapter backed by Shell COM and UIA.
+    #[derive(Clone, Default)]
+    pub struct Win32SelectionAdapter {
+        clipboard_tracker: Option<Arc<Mutex<ClipboardTracker>>>,
+    }
+
+    impl Win32SelectionAdapter {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Attaches a shared [`ClipboardTracker`] so fallback `Ctrl+V` paste writes are
+        /// immediately excluded from freshness tracking.
+        pub fn with_clipboard_tracker(tracker: Arc<Mutex<ClipboardTracker>>) -> Self {
+            Self {
+                clipboard_tracker: Some(tracker),
+            }
+        }
+    }
+
+    impl SelectionAdapter for Win32SelectionAdapter {
+        fn capture_foreground_context(&self, target_hwnd: isize) -> Option<CapturedContext> {
+            match self.probe_foreground_context(target_hwnd) {
+                SelectionProbe::Captured(ctx) => Some(ctx),
+                SelectionProbe::PasswordBlocked | SelectionProbe::Empty => None,
+            }
+        }
+
+        fn probe_foreground_context(&self, target_hwnd: isize) -> SelectionProbe {
+            let Some((hwnd, pid)) = validate_target_window(target_hwnd) else {
+                return SelectionProbe::Empty;
+            };
+            let class_name = window_class_name(hwnd);
+            let app_name = resolve_app_name(hwnd, pid);
+
+            let Some(_com) = ComInitGuard::enter() else {
+                return SelectionProbe::Empty;
+            };
+
+            if class_name == "CabinetWClass" || class_name == "ExploreWClass" {
+                let paths = query_explorer_selected_paths(target_hwnd);
+                if !paths.is_empty() {
+                    return SelectionProbe::Captured(CapturedContext::SelectedFiles {
+                        paths,
+                        app_name,
+                    });
+                }
+            }
+
+            let Ok(automation) =
+                (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL) })
+            else {
+                return SelectionProbe::Empty;
+            };
+
+            let focused = focused_non_self_element(&automation);
+            if let Some(ref elem) = focused {
+                let probe = LiveUiaElement { elem };
+                match probe_uia_element(&probe, app_name.clone()) {
+                    SelectionProbe::PasswordBlocked => return SelectionProbe::PasswordBlocked,
+                    SelectionProbe::Captured(ctx) => return SelectionProbe::Captured(ctx),
+                    SelectionProbe::Empty => {}
+                }
+
+                // If focused element already had TextPattern (just empty selection) and is not
+                // Chromium, avoid extra WM_GETOBJECT wakeups.
+                let has_text_pattern = unsafe {
+                    elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                }
+                .is_ok();
+                if has_text_pattern || class_name != "Chrome_WidgetWin_1" {
+                    return SelectionProbe::Empty;
+                }
+            } else if class_name != "Chrome_WidgetWin_1" {
+                return SelectionProbe::Empty;
+            }
+
+            // Wake Chromium/Electron lazy accessibility tree gently and retry once.
+            unsafe {
+                let _ = SendMessageTimeoutW(
+                    hwnd,
+                    WM_GETOBJECT,
+                    WPARAM(0),
+                    LPARAM(OBJID_CLIENT.0 as isize),
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    None,
+                );
+            }
+            let Some(retried) = focused_non_self_element(&automation) else {
+                return SelectionProbe::Empty;
+            };
+            let retry_probe = LiveUiaElement { elem: &retried };
+            probe_uia_element(&retry_probe, app_name)
+        }
+
+        fn replace_foreground_selection(
+            &self,
+            target_hwnd: isize,
+            replacement: &str,
+        ) -> Result<bool> {
+            if replacement.is_empty() {
+                return Ok(false);
+            }
+            let Some((hwnd, _pid)) = validate_target_window(target_hwnd) else {
+                return Ok(false);
+            };
+            if !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+                return Ok(false);
+            }
+
+            if let Some(_com) = ComInitGuard::enter()
+                && let Ok(automation) = unsafe {
+                    CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL)
+                }
+                && let Some(focused) = focused_non_self_element(&automation)
+            {
+                let is_pw = unsafe { focused.CurrentIsPassword() }.is_ok_and(|b| b.as_bool());
+                if is_pw {
+                    return Ok(false);
+                }
+
+                if try_value_pattern_replace(&focused, replacement) {
+                    return Ok(true);
+                }
+            }
+
+            // Fallback: write replacement safely to clipboard, suppress tracker re-capture,
+            // and synthesize Ctrl+V so only the active selection is replaced.
+            let seq = write_clipboard_text_with_seq(replacement)?;
+            if let Some(tracker_lock) = &self.clipboard_tracker
+                && let Ok(mut tracker) = tracker_lock.lock()
+            {
+                tracker.mark_self_write(seq);
+            }
+
+            let inputs = [
+                keyboard_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+                keyboard_input(VK_V, KEYBD_EVENT_FLAGS(0)),
+                keyboard_input(VK_V, KEYEVENTF_KEYUP),
+                keyboard_input(VK_CONTROL, KEYEVENTF_KEYUP),
+            ];
+            let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+            Ok(sent == inputs.len() as u32)
+        }
+    }
+
+    fn try_value_pattern_replace(focused: &IUIAutomationElement, replacement: &str) -> bool {
+        let Ok(enabled) = (unsafe { focused.CurrentIsEnabled() }) else {
+            return false;
+        };
+        if !enabled.as_bool() {
+            return false;
+        }
+        let Ok(vp) = (unsafe {
+            focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+        }) else {
+            return false;
+        };
+        if unsafe { vp.CurrentIsReadOnly() }.is_ok_and(|b| b.as_bool()) {
+            return false;
+        }
+
+        // Only replace via `ValuePattern::SetValue` when no partial TextPattern sub-selection
+        // exists, so multi-line/partial selections aren't overwritten whole.
+        if let Some(selected) = (LiveUiaElement { elem: focused }).read_selected_text()
+            && let Ok(current_bstr) = (unsafe { vp.CurrentValue() })
+        {
+            let current_val = String::from_utf16_lossy(&current_bstr);
+            if selected != current_val {
+                return false;
+            }
+        }
+
+        let bstr = BSTR::from(replacement);
+        unsafe { vp.SetValue(&bstr) }.is_ok()
+    }
+
+    fn keyboard_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    fn validate_target_window(target_hwnd: isize) -> Option<(HWND, u32)> {
+        if target_hwnd == 0 {
+            return None;
+        }
+        let hwnd = HWND(target_hwnd as *mut core::ffi::c_void);
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        Some((hwnd, pid))
+    }
+
+    fn focused_non_self_element(automation: &IUIAutomation) -> Option<IUIAutomationElement> {
+        let elem = unsafe { automation.GetFocusedElement() }.ok()?;
+        let elem_pid = unsafe { elem.CurrentProcessId() }.ok()?;
+        if elem_pid <= 0 || (elem_pid as u32) == std::process::id() {
+            return None;
+        }
+        Some(elem)
+    }
+
+    fn query_explorer_selected_paths(target_hwnd: isize) -> Vec<String> {
+        let shell_windows: IShellWindows =
+            match unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) } {
+                Ok(sw) => sw,
+                Err(_) => return Vec::new(),
+            };
+        let Ok(count) = (unsafe { shell_windows.Count() }) else {
+            return Vec::new();
+        };
+
+        for idx in 0..count {
+            let var = VARIANT {
+                Anonymous: VARIANT_0 {
+                    Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                        vt: VT_I4,
+                        wReserved1: 0,
+                        wReserved2: 0,
+                        wReserved3: 0,
+                        Anonymous: VARIANT_0_0_0 { lVal: idx },
+                    }),
+                },
+            };
+            let Ok(disp) = (unsafe { shell_windows.Item(&var) }) else {
+                continue;
+            };
+            let Ok(browser) = disp.cast::<IWebBrowserApp>() else {
+                continue;
+            };
+            let Ok(bw_hwnd) = (unsafe { browser.HWND() }) else {
+                continue;
+            };
+            if bw_hwnd.0 != target_hwnd {
+                continue;
+            }
+            let Ok(sp) = browser.cast::<IServiceProvider>() else {
+                return Vec::new();
+            };
+            let Ok(shell_browser) =
+                (unsafe { sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) })
+            else {
+                return Vec::new();
+            };
+            let Ok(shell_view) = (unsafe { shell_browser.QueryActiveShellView() }) else {
+                return Vec::new();
+            };
+            let Ok(items) =
+                (unsafe { shell_view.GetItemObject::<IShellItemArray>(SVGIO_SELECTION) })
+            else {
+                return Vec::new();
+            };
+            let Ok(item_count) = (unsafe { items.GetCount() }) else {
+                return Vec::new();
+            };
+
+            let mut seen = HashSet::new();
+            let mut paths = Vec::new();
+            for i in 0..item_count {
+                if paths.len() >= MAX_SELECTED_FILES {
+                    break;
+                }
+                let Ok(item) = (unsafe { items.GetItemAt(i) }) else {
+                    continue;
+                };
+                // SIGDN_FILESYSPATH reads shell item path metadata only — zero cloud hydration.
+                let Ok(pwstr) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
+                    continue;
+                };
+                let _guard = CoTaskPwstrGuard(pwstr);
+                if let Ok(path_str) = unsafe { pwstr.to_string() } {
+                    let trimmed = path_str.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                        paths.push(trimmed.to_string());
+                    }
+                }
+            }
+            return paths;
+        }
+        Vec::new()
+    }
+
+    fn window_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn window_title(hwnd: HWND) -> Option<String> {
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if copied <= 0 {
+            return None;
+        }
+        let text = String::from_utf16_lossy(&buf[..copied as usize]);
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    fn resolve_app_name(hwnd: HWND, pid: u32) -> Option<String> {
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            let _guard = HandleGuard(handle);
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as u32;
+            if unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                )
+            }
+            .is_ok()
+            {
+                let exe_path = String::from_utf16_lossy(&buf[..size as usize]);
+                if let Some(stem) = Path::new(&exe_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(stem.to_string());
+                }
+            }
+        }
+        window_title(hwnd)
+    }
+}
+
+#[cfg(windows)]
+pub use win32::Win32SelectionAdapter;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct MockSelectionAdapter {
+        probe: SelectionProbe,
+    }
+
+    impl SelectionAdapter for MockSelectionAdapter {
+        fn capture_foreground_context(&self, _target_hwnd: isize) -> Option<CapturedContext> {
+            match &self.probe {
+                SelectionProbe::Captured(ctx) => Some(ctx.clone()),
+                SelectionProbe::PasswordBlocked | SelectionProbe::Empty => None,
+            }
+        }
+
+        fn replace_foreground_selection(
+            &self,
+            _target_hwnd: isize,
+            _replacement: &str,
+        ) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn probe_foreground_context(&self, _target_hwnd: isize) -> SelectionProbe {
+            self.probe.clone()
+        }
+    }
+
+    struct MockUiaProbe {
+        is_password: bool,
+        is_enabled: bool,
+        can_replace: bool,
+        secret_text: &'static str,
+        pattern_accessed: Cell<bool>,
+    }
+
+    impl UiaElementProbe for MockUiaProbe {
+        fn is_password(&self) -> Result<bool> {
+            Ok(self.is_password)
+        }
+
+        fn is_enabled(&self) -> bool {
+            self.is_enabled
+        }
+
+        fn read_selected_text(&self) -> Option<String> {
+            self.pattern_accessed.set(true);
+            Some(self.secret_text.to_string())
+        }
+
+        fn can_replace(&self, is_enabled: bool) -> bool {
+            self.pattern_accessed.set(true);
+            is_enabled && self.can_replace
+        }
+    }
+
+    #[test]
+    fn is_password_hard_blocks_before_pattern_access_and_blocks_clipboard_fallback() {
+        let uia_probe = MockUiaProbe {
+            is_password: true,
+            is_enabled: true,
+            can_replace: true,
+            secret_text: "super-secret-password",
+            pattern_accessed: Cell::new(false),
+        };
+        let outcome = probe_uia_element(&uia_probe, Some("Browser".to_string()));
+        assert_eq!(outcome, SelectionProbe::PasswordBlocked);
+        assert!(
+            !uia_probe.pattern_accessed.get(),
+            "TextPattern/ValuePattern MUST NOT be touched when CurrentIsPassword() is true"
+        );
+
+        let adapter = MockSelectionAdapter {
+            probe: SelectionProbe::PasswordBlocked,
+        };
+        let captured = capture_context_with_fallback(&adapter, 100, Some("fresh clipboard"), true);
+        assert_eq!(
+            captured, None,
+            "password field must abort cleanly without clipboard fallback"
+        );
+    }
+
+    #[test]
+    fn explorer_multi_file_badges_zh_and_en() {
+        let ctx_one = CapturedContext::SelectedFiles {
+            paths: vec![r"C:\Users\alice\Report.pdf".to_string()],
+            app_name: Some("explorer".to_string()),
+        };
+        assert_eq!(ctx_one.badge_title(true), "已选 1 个文件");
+        assert_eq!(ctx_one.badge_title(false), "1 file selected");
+
+        let ctx_many = CapturedContext::SelectedFiles {
+            paths: vec![
+                r"C:\Users\alice\Report.pdf".to_string(),
+                r"C:\Users\alice\Budget.xlsx".to_string(),
+                r"C:\Users\alice\Notes.md".to_string(),
+            ],
+            app_name: Some("explorer".to_string()),
+        };
+        assert_eq!(ctx_many.badge_title(true), "已选 3 个文件");
+        assert_eq!(ctx_many.badge_title(false), "3 files selected");
+        assert_eq!(ctx_many.file_paths().len(), 3);
+        assert!(!ctx_many.can_replace_in_place());
+
+        let view_zh = ctx_many.to_view(true);
+        assert_eq!(view_zh.kind, "selected_files");
+        assert!(view_zh.preview.contains("已选 3 个文件"));
+        assert!(view_zh.preview.contains("Report.pdf"));
+        assert_eq!(view_zh.paths.len(), 3);
+
+        let view_en = ctx_many.to_view(false);
+        assert!(view_en.preview.contains("3 files selected"));
+    }
+
+    #[test]
+    fn priority_order_prefers_selected_text_then_files_then_clipboard() {
+        let text_adapter = MockSelectionAdapter {
+            probe: SelectionProbe::Captured(CapturedContext::SelectedText {
+                text: "selected phrase".to_string(),
+                app_name: Some("Code".to_string()),
+                can_replace: true,
+            }),
+        };
+        let hit1 = capture_context_with_fallback(&text_adapter, 1, Some("clipboard text"), true);
+        assert_eq!(
+            hit1,
+            Some(CapturedContext::SelectedText {
+                text: "selected phrase".to_string(),
+                app_name: Some("Code".to_string()),
+                can_replace: true,
+            })
+        );
+
+        let files_adapter = MockSelectionAdapter {
+            probe: SelectionProbe::Captured(CapturedContext::SelectedFiles {
+                paths: vec![r"D:\Docs\a.txt".to_string()],
+                app_name: Some("explorer".to_string()),
+            }),
+        };
+        let hit2 = capture_context_with_fallback(&files_adapter, 2, Some("clipboard text"), true);
+        assert_eq!(
+            hit2,
+            Some(CapturedContext::SelectedFiles {
+                paths: vec![r"D:\Docs\a.txt".to_string()],
+                app_name: Some("explorer".to_string()),
+            })
+        );
+
+        let empty_adapter = MockSelectionAdapter {
+            probe: SelectionProbe::Empty,
+        };
+        let hit3 = capture_context_with_fallback(&empty_adapter, 3, Some("clipboard text"), true);
+        assert_eq!(
+            hit3,
+            Some(CapturedContext::ClipboardText {
+                text: "clipboard text".to_string(),
+            })
+        );
+
+        // When selection capture is disabled, skip foreground adapter and fall back to clipboard.
+        let hit4 = capture_context_with_fallback(&text_adapter, 1, Some("clipboard only"), false);
+        assert_eq!(
+            hit4,
+            Some(CapturedContext::ClipboardText {
+                text: "clipboard only".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn utf8_safe_truncation_caps_at_16kib_char_boundary() {
+        let cjk = "汉".repeat(6000); // 18,000 bytes (> 16 KiB)
+        let adapter = MockSelectionAdapter {
+            probe: SelectionProbe::Captured(CapturedContext::SelectedText {
+                text: cjk,
+                app_name: Some("Notepad".to_string()),
+                can_replace: true,
+            }),
+        };
+        let ctx = capture_context_with_fallback(&adapter, 42, None, true).unwrap();
+        let payload = ctx.text_payload().unwrap();
+        assert!(payload.len() <= MAX_SELECTION_TEXT_BYTES);
+        assert_eq!(payload.len() % 3, 0);
+        assert_eq!(payload.len(), (MAX_SELECTION_TEXT_BYTES / 3) * 3);
+
+        // Also test clipboard fallback UTF-8 truncation.
+        let empty_adapter = MockSelectionAdapter {
+            probe: SelectionProbe::Empty,
+        };
+        let emoji = "😀".repeat(5000); // 4-byte scalars, 20,000 bytes
+        let clip_ctx =
+            capture_context_with_fallback(&empty_adapter, 0, Some(&emoji), true).unwrap();
+        let clip_payload = clip_ctx.text_payload().unwrap();
+        assert!(clip_payload.len() <= MAX_SELECTION_TEXT_BYTES);
+        assert_eq!(clip_payload.len() % 4, 0);
+    }
+}

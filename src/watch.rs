@@ -6,8 +6,11 @@ use std::path::Path;
 mod fsevents;
 #[cfg(target_os = "macos")]
 mod resume;
-#[cfg(target_os = "macos")]
-pub(crate) use macos::checkpoint_before_scan;
+#[cfg(any(windows, test))]
+mod windows;
+
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) use engine::checkpoint_before_scan;
 #[cfg(target_os = "macos")]
 pub(crate) use resume::{can_enumerate, can_read_document};
 
@@ -39,7 +42,7 @@ pub fn watch_with_progress(
     watch_with_launch_progress(database, scope, progress, false, emit)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn watch_with_launch_progress(
     _: &Path,
     _: &Scope,
@@ -47,12 +50,18 @@ pub fn watch_with_launch_progress(
     _: bool,
     _: impl FnMut(WatchEvent) -> Result<()>,
 ) -> Result<()> {
-    anyhow::bail!("live indexing currently requires macOS FSEvents");
+    anyhow::bail!(
+        "live indexing currently requires macOS FSEvents or Windows ReadDirectoryChangesW"
+    );
 }
 
-#[cfg(target_os = "macos")]
-mod macos {
-    use super::{Path, Result, ScanProgressReporter, Scope, WatchEvent, fsevents, resume};
+#[cfg(any(target_os = "macos", windows))]
+mod engine {
+    #[cfg(windows)]
+    use super::windows as backend;
+    use super::{Path, Result, ScanProgressReporter, Scope, WatchEvent};
+    #[cfg(target_os = "macos")]
+    use super::{fsevents, resume as backend};
     use crate::index::{Coverage, apply_changes, reconcile, restrict_scope, startup_scope};
     use crate::{ScanPhase, ScanStats, absolute, open_write, platform};
     use anyhow::Context;
@@ -69,36 +78,36 @@ mod macos {
         time::{Duration, Instant},
     };
 
-    struct MaintenancePolicy {
-        periodic: Duration,
-        recovery_cooldown: Duration,
-        persistent: bool,
-        guarded_cache: bool,
+    pub(super) struct MaintenancePolicy {
+        pub(super) periodic: Duration,
+        pub(super) recovery_cooldown: Duration,
+        pub(super) persistent: bool,
+        pub(super) guarded_cache: bool,
         #[cfg(test)]
-        min_update_interval: Duration,
+        pub(super) min_update_interval: Duration,
         #[cfg(test)]
-        burst_quiet: Duration,
+        pub(super) burst_quiet: Duration,
         #[cfg(test)]
-        burst_max_hold: Duration,
+        pub(super) burst_max_hold: Duration,
     }
 
-    const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(300);
-    const QUEUE_CAPACITY: usize = 8192;
+    pub(super) const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(300);
+    pub(super) const QUEUE_CAPACITY: usize = 8192;
     const BATCH_SIZE: usize = 512;
-    const REPLAY_LIMIT: Duration = Duration::from_secs(4);
+    pub(super) const REPLAY_LIMIT: Duration = Duration::from_secs(4);
     const MAX_PERSISTED_RECONCILIATION_AGE: Duration = Duration::from_secs(24 * 60 * 60);
     const BURST_WINDOW: Duration = Duration::from_secs(1);
-    const BURST_THRESHOLD: usize = 64;
-    const BURST_QUIET: Duration = Duration::from_secs(3);
-    const BURST_MAX_HOLD: Duration = Duration::from_secs(10);
-    const MAX_BURST_PARENTS: usize = 256;
-    const MAX_BURST_PENDING_PER_PARENT: usize = 1024;
+    pub(super) const BURST_THRESHOLD: usize = 64;
+    pub(super) const BURST_QUIET: Duration = Duration::from_secs(3);
+    pub(super) const BURST_MAX_HOLD: Duration = Duration::from_secs(10);
+    pub(super) const MAX_BURST_PARENTS: usize = 256;
+    pub(super) const MAX_BURST_PENDING_PER_PARENT: usize = 1024;
 
-    struct BurstWindow {
+    pub(super) struct BurstWindow {
         started: Instant,
         last_event: Instant,
-        pending: BTreeMap<PathBuf, bool>,
-        collapsed: bool,
+        pub(super) pending: BTreeMap<PathBuf, bool>,
+        pub(super) collapsed: bool,
     }
 
     impl BurstWindow {
@@ -107,17 +116,17 @@ mod macos {
         }
     }
 
-    struct ParentBurstState {
+    pub(super) struct ParentBurstState {
         recent: VecDeque<Instant>,
         last_seen_seq: u64,
-        burst: Option<BurstWindow>,
+        pub(super) burst: Option<BurstWindow>,
     }
 
     /// Coalesces FSEvents write storms per parent directory while leaving
     /// non-bursting directories and `rearm` events completely unbuffered.
-    struct BurstCoalescer {
-        parents: HashMap<PathBuf, ParentBurstState>,
-        seq: u64,
+    pub(super) struct BurstCoalescer {
+        pub(super) parents: HashMap<PathBuf, ParentBurstState>,
+        pub(super) seq: u64,
         #[cfg(test)]
         quiet: Duration,
         #[cfg(test)]
@@ -125,7 +134,7 @@ mod macos {
     }
 
     impl BurstCoalescer {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 parents: HashMap::new(),
                 seq: 0,
@@ -137,7 +146,7 @@ mod macos {
         }
 
         #[cfg(test)]
-        fn with_bounds(quiet: Duration, max_hold: Duration) -> Self {
+        pub(super) fn with_bounds(quiet: Duration, max_hold: Duration) -> Self {
             Self {
                 parents: HashMap::new(),
                 seq: 0,
@@ -168,17 +177,17 @@ mod macos {
             }
         }
 
-        fn clear(&mut self) {
+        pub(super) fn clear(&mut self) {
             self.parents.clear();
         }
 
-        fn has_pending(&self) -> bool {
+        pub(super) fn has_pending(&self) -> bool {
             self.parents
                 .values()
                 .any(|state| state.burst.as_ref().is_some_and(|b| !b.pending.is_empty()))
         }
 
-        fn next_deadline(&self) -> Option<Instant> {
+        pub(super) fn next_deadline(&self) -> Option<Instant> {
             let (quiet, max_hold) = (self.quiet(), self.max_hold());
             self.parents
                 .values()
@@ -191,7 +200,7 @@ mod macos {
                 .min()
         }
 
-        fn flush_due(&mut self, now: Instant, targets: &mut BTreeMap<PathBuf, bool>) {
+        pub(super) fn flush_due(&mut self, now: Instant, targets: &mut BTreeMap<PathBuf, bool>) {
             let (quiet, max_hold) = (self.quiet(), self.max_hold());
             for state in self.parents.values_mut() {
                 if state
@@ -207,7 +216,7 @@ mod macos {
             }
         }
 
-        fn ingest_batch(
+        pub(super) fn ingest_batch(
             &mut self,
             batch: &mut Vec<Change>,
             now: Instant,
@@ -314,9 +323,9 @@ mod macos {
         conn: &Connection,
         coverage: &'a Coverage,
     ) -> Result<impl FnOnce(&Connection) -> Result<()> + use<'a>> {
-        resume::install_invalidation(conn)?;
+        backend::install_invalidation(conn)?;
         let roots = configured_watches(coverage);
-        let fence = resume::Journal::open(coverage, &roots)
+        let fence = backend::Journal::open(coverage, &roots)
             .and_then(|journal| Some((journal.current_id()?, journal)));
         Ok(move |conn: &Connection| {
             if let Some((cursor, journal)) = fence
@@ -336,6 +345,7 @@ mod macos {
         mut emit: impl FnMut(WatchEvent) -> Result<()>,
     ) -> Result<()> {
         crate::external::check_primary_scope(scope)?;
+        #[cfg(target_os = "macos")]
         let _io = platform::NoMaterialization::enter()?;
         let file = absolute(database)?;
         if scope.unspecified() && !file.try_exists()? {
@@ -380,16 +390,16 @@ mod macos {
             #[cfg(test)]
             burst_max_hold: BURST_MAX_HOLD,
         };
-        resume::install_invalidation(&conn)?;
+        backend::install_invalidation(&conn)?;
         maintain(&mut conn, coverage, policy, progress, start_stream, emit)
     }
 
-    struct Subscription<S> {
+    pub(super) struct Subscription<S> {
         sink: Arc<Sink>,
         receiver: Receiver<Event>,
         _stream: S,
-        journal: Option<resume::Journal>,
-        cursor: u64,
+        pub(super) journal: Option<backend::Journal>,
+        pub(super) cursor: u64,
     }
 
     struct History {
@@ -399,16 +409,16 @@ mod macos {
     }
 
     impl<S> Subscription<S> {
-        fn start(
+        pub(super) fn start(
             conn: &mut Connection,
             coverage: &Arc<Coverage>,
             persistent: bool,
             allow_resume: bool,
-            start: &impl Fn(&Arc<Sink>, Option<(&resume::Journal, u64)>) -> Result<S>,
+            start: &impl Fn(&Arc<Sink>, Option<(&backend::Journal, u64)>) -> Result<S>,
         ) -> Result<(Self, bool)> {
             let roots = configured_watches(coverage);
             let journal = persistent
-                .then(|| resume::Journal::open(coverage, &roots))
+                .then(|| backend::Journal::open(coverage, &roots))
                 .flatten();
             if let Some(journal) = journal {
                 let previous = if allow_resume {
@@ -418,7 +428,11 @@ mod macos {
                 };
                 if let Some(cursor) = previous.or_else(|| journal.current_id()) {
                     let (sink, receiver) = Sink::new(coverage, roots.clone(), true);
-                    match start(&sink, Some((&journal, cursor))) {
+                    #[cfg(target_os = "macos")]
+                    let start_replay = Some((&journal, cursor));
+                    #[cfg(windows)]
+                    let start_replay = previous.map(|saved| (&journal, saved));
+                    match start(&sink, start_replay) {
                         Ok(stream) => {
                             return Ok((
                                 Self {
@@ -443,8 +457,8 @@ mod macos {
                 Ok(stream) => stream,
                 Err(error) => {
                     if persistent {
-                        resume::invalidate(conn)?;
-                        resume::verify_access(conn, Some(&sink.roots))?;
+                        backend::invalidate(conn)?;
+                        backend::verify_access(conn, Some(&sink.roots))?;
                     }
                     return Err(error);
                 }
@@ -484,7 +498,7 @@ mod macos {
                             return Some(History {
                                 targets,
                                 cursor,
-                                overlap: resume::replay_overlap(cursor, &events),
+                                overlap: backend::replay_overlap(cursor, &events),
                             });
                         }
                     }
@@ -503,12 +517,12 @@ mod macos {
         }
     }
 
-    fn maintain<S>(
+    pub(super) fn maintain<S>(
         conn: &mut Connection,
         mut coverage: Arc<Coverage>,
         policy: MaintenancePolicy,
         progress: Option<&ScanProgressReporter>,
-        start: impl Fn(&Arc<Sink>, Option<(&resume::Journal, u64)>) -> Result<S>,
+        start: impl Fn(&Arc<Sink>, Option<(&backend::Journal, u64)>) -> Result<S>,
         mut emit: impl FnMut(WatchEvent) -> Result<()>,
     ) -> Result<()> {
         let MaintenancePolicy {
@@ -541,7 +555,7 @@ mod macos {
             let repeated = cursor == sub.cursor
                 && overlap
                     .as_deref()
-                    .map(|overlap| resume::already_replayed(conn, overlap))
+                    .map(|overlap| backend::already_replayed(conn, overlap))
                     .transpose()?
                     .unwrap_or(false);
             if !targets.is_empty() && !repeated {
@@ -551,7 +565,7 @@ mod macos {
                 had_access_errors = stats.entries_unreadable != 0;
                 visited = stats.entries_visited;
             }
-            if resume::verify_access(conn, Some(&sub.sink.roots))?
+            if backend::verify_access(conn, Some(&sub.sink.roots))?
                 && !had_access_errors
                 && sub
                     .journal
@@ -560,7 +574,7 @@ mod macos {
                 && !sub.sink.lost.load(Ordering::Acquire)
             {
                 sub.save(conn, cursor)?;
-                resume::remember_replay(conn, overlap)?;
+                backend::remember_replay(conn, overlap)?;
                 if guarded_cache && progress.is_some() {
                     eprintln!(
                         "lumen watch: recovered {target_count} history targets, visited {visited} entries"
@@ -584,7 +598,7 @@ mod macos {
                 eprintln!("lumen watch: {reason}; reconciling the configured scope");
             }
             if persistent {
-                resume::invalidate(conn)?;
+                backend::invalidate(conn)?;
                 if attempt_resume {
                     coverage = Arc::new(coverage.refreshed()?);
                     restrict_scope(conn, &coverage).context("apply refreshed watch scope")?;
@@ -592,7 +606,7 @@ mod macos {
                 }
             }
             if persistent && coverage.scope.documents {
-                resume::verify_access(conn, None)?;
+                backend::verify_access(conn, None)?;
             }
             reconcile_startup(conn, &coverage, &mut sub, progress)?;
         } else {
@@ -665,7 +679,7 @@ mod macos {
             }
             if sub.sink.lost.swap(false, Ordering::AcqRel) {
                 if persistent {
-                    resume::invalidate(conn)?;
+                    backend::invalidate(conn)?;
                 }
                 if !pending_recovery {
                     eprintln!(
@@ -680,7 +694,7 @@ mod macos {
             if full {
                 coalescer.clear();
                 if persistent {
-                    resume::invalidate(conn)?;
+                    backend::invalidate(conn)?;
                 }
                 // Subscribe with a fresh queue before scanning. No cursor from
                 // the stream that lost events can advance the new checkpoint.
@@ -720,7 +734,7 @@ mod macos {
         merge_target(targets, change.path, change.subtree);
     }
 
-    fn reconcile_startup<S>(
+    pub(super) fn reconcile_startup<S>(
         conn: &mut Connection,
         coverage: &Coverage,
         sub: &mut Subscription<S>,
@@ -754,10 +768,16 @@ mod macos {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    type StreamHandle = Option<fsevents::Stream>;
+    #[cfg(windows)]
+    type StreamHandle = Option<super::windows::Stream>;
+
+    #[cfg(target_os = "macos")]
     fn start_stream(
         sink: &Arc<Sink>,
-        replay: Option<(&resume::Journal, u64)>,
-    ) -> Result<Option<fsevents::Stream>> {
+        replay: Option<(&backend::Journal, u64)>,
+    ) -> Result<StreamHandle> {
         if let Some((journal, cursor)) = replay {
             return fsevents::Stream::start(&journal.paths(), sink, Some((journal.device, cursor)))
                 .map(Some);
@@ -774,7 +794,30 @@ mod macos {
         fsevents::Stream::start(&paths, sink, None).map(Some)
     }
 
-    fn configured_watches(coverage: &Coverage) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    fn start_stream(
+        sink: &Arc<Sink>,
+        replay: Option<(&backend::Journal, u64)>,
+    ) -> Result<StreamHandle> {
+        if let Some((journal, cursor)) = replay {
+            let mut stream = super::windows::Stream::start(&journal.paths(), sink)?;
+            let stop = stream.stop_flag();
+            stream.attach_replay(journal.spawn_replay(cursor, sink, stop));
+            return Ok(Some(stream));
+        }
+        let roots = sink
+            .roots
+            .iter()
+            .map(|root| existing_directory(root))
+            .collect();
+        let paths = outermost(roots);
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        super::windows::Stream::start(&paths, sink).map(Some)
+    }
+
+    pub(super) fn configured_watches(coverage: &Coverage) -> Vec<PathBuf> {
         let scope = &coverage.scope;
         let mut paths = BTreeSet::new();
         for root in &scope.roots {
@@ -785,9 +828,9 @@ mod macos {
                 continue;
             }
             for allow in &scope.allow {
-                let path = if allow.starts_with(root) {
+                let path = if path_starts_with(allow, root) {
                     allow
-                } else if root.starts_with(allow) {
+                } else if path_starts_with(root, allow) {
                     root
                 } else {
                     continue;
@@ -801,41 +844,130 @@ mod macos {
     }
 
     fn outermost(paths: BTreeSet<PathBuf>) -> Vec<PathBuf> {
-        paths
-            .iter()
-            .filter(|path| {
-                !path
-                    .ancestors()
-                    .skip(1)
-                    .any(|parent| paths.contains(parent))
-            })
-            .cloned()
-            .collect()
+        #[cfg(not(windows))]
+        {
+            paths
+                .iter()
+                .filter(|path| {
+                    !path
+                        .ancestors()
+                        .skip(1)
+                        .any(|parent| paths.contains(parent))
+                })
+                .cloned()
+                .collect()
+        }
+        #[cfg(windows)]
+        {
+            let mut kept: Vec<PathBuf> = Vec::new();
+            for path in paths {
+                if !kept.iter().any(|parent| path_starts_with(&path, parent)) {
+                    kept.push(path);
+                }
+            }
+            kept
+        }
+    }
+
+    #[cfg(windows)]
+    fn fallback_volume_root(root: &Path) -> PathBuf {
+        if let Some(top) = root.ancestors().last()
+            && top.is_absolute()
+            && top != Path::new("/")
+        {
+            return top.to_path_buf();
+        }
+        crate::default_volume_root()
     }
 
     fn existing_directory(root: &Path) -> PathBuf {
         let mut parents: Vec<_> = root.ancestors().collect();
-        let mut usable = Path::new("/");
+        #[cfg(windows)]
+        let mut usable = fallback_volume_root(root);
+        #[cfg(not(windows))]
+        let mut usable = PathBuf::from("/");
         while let Some(path) = parents.pop() {
             if !fs::symlink_metadata(path).is_ok_and(|meta| {
                 meta.is_dir() && platform::availability(path, &meta) != "placeholder"
             }) {
                 break;
             }
-            usable = path;
+            usable = path.to_path_buf();
         }
-        usable.to_path_buf()
+        usable
     }
 
-    struct Change {
-        id: u64,
-        path: PathBuf,
-        subtree: bool,
-        rearm: bool,
-        uncertain: bool,
+    #[cfg(not(windows))]
+    fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+        path.starts_with(prefix)
     }
 
-    enum Event {
+    #[cfg(windows)]
+    pub(super) fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+        if path.starts_with(prefix) {
+            return true;
+        }
+        let mut actual = path.components();
+        prefix.components().all(|expected| {
+            actual
+                .next()
+                .is_some_and(|part| component_eq_ci(part, expected))
+        })
+    }
+
+    #[cfg(windows)]
+    fn component_eq_ci(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+        use std::path::{Component, Prefix};
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            (Component::Prefix(pa), Component::Prefix(pb)) => match (pa.kind(), pb.kind()) {
+                (
+                    Prefix::Disk(da) | Prefix::VerbatimDisk(da),
+                    Prefix::Disk(db) | Prefix::VerbatimDisk(db),
+                ) => da.eq_ignore_ascii_case(&db),
+                (
+                    Prefix::UNC(sa, sha) | Prefix::VerbatimUNC(sa, sha),
+                    Prefix::UNC(sb, shb) | Prefix::VerbatimUNC(sb, shb),
+                ) => os_eq_ci(sa, sb) && os_eq_ci(sha, shb),
+                (Prefix::DeviceNS(da), Prefix::DeviceNS(db)) => os_eq_ci(da, db),
+                (Prefix::Verbatim(va), Prefix::Verbatim(vb)) => os_eq_ci(va, vb),
+                _ => false,
+            },
+            (Component::Normal(sa), Component::Normal(sb)) => os_eq_ci(sa, sb),
+            _ => false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn os_eq_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+        a == b
+            || a.to_str().zip(b.to_str()).is_some_and(|(sa, sb)| {
+                sa.eq_ignore_ascii_case(sb)
+                    || ((!sa.is_ascii() || !sb.is_ascii())
+                        && sa.to_lowercase() == sb.to_lowercase())
+            })
+    }
+
+    #[cfg(windows)]
+    fn rebase_path(path: &Path, root: &Path) -> PathBuf {
+        let mut rebased = root.to_path_buf();
+        for comp in path.components().skip(root.components().count()) {
+            rebased.push(comp.as_os_str());
+        }
+        rebased
+    }
+
+    pub(super) struct Change {
+        pub(super) id: u64,
+        pub(super) path: PathBuf,
+        pub(super) subtree: bool,
+        pub(super) rearm: bool,
+        pub(super) uncertain: bool,
+    }
+
+    pub(super) enum Event {
         Change(Change),
         Checkpoint { id: u64, history_done: bool },
         Lost,
@@ -845,15 +977,15 @@ mod macos {
         sender: SyncSender<Event>,
         lost: AtomicBool,
         coverage: Arc<Coverage>,
-        roots: Vec<PathBuf>,
-        volume_relative: bool,
+        pub(super) roots: Vec<PathBuf>,
+        checkpointing: bool,
     }
 
     impl Sink {
         fn new(
             coverage: &Arc<Coverage>,
             roots: Vec<PathBuf>,
-            volume_relative: bool,
+            checkpointing: bool,
         ) -> (Arc<Self>, Receiver<Event>) {
             let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
             (
@@ -862,7 +994,7 @@ mod macos {
                     lost: AtomicBool::new(false),
                     coverage: coverage.clone(),
                     roots,
-                    volume_relative,
+                    checkpointing,
                 }),
                 receiver,
             )
@@ -875,8 +1007,13 @@ mod macos {
             let _ = self.sender.try_send(Event::Lost);
         }
 
+        #[cfg(windows)]
+        pub(super) fn is_lost(&self) -> bool {
+            self.lost.load(Ordering::Acquire)
+        }
+
         pub(super) fn checkpoint(&self, id: u64, history_done: bool) {
-            if self.volume_relative {
+            if self.checkpointing {
                 self.send(Event::Checkpoint { id, history_done });
             }
         }
@@ -891,11 +1028,13 @@ mod macos {
         ) -> bool {
             // Device callbacks provide paths relative to the Data volume;
             // host callbacks can instead use its physical mount prefix.
+            #[cfg(target_os = "macos")]
             let logical;
+            #[cfg(target_os = "macos")]
             let path = if let Ok(rest) = path.strip_prefix("/System/Volumes/Data") {
                 logical = Path::new("/").join(rest);
                 &logical
-            } else if self.volume_relative && !path.is_absolute() {
+            } else if self.checkpointing && !path.is_absolute() {
                 logical = Path::new("/").join(path);
                 &logical
             } else {
@@ -906,15 +1045,32 @@ mod macos {
                 return false;
             }
             let structural = subtree || rearm;
-            let below_watch = self.roots.iter().any(|root| path.starts_with(root));
-            let above_watch = structural && self.roots.iter().any(|root| root.starts_with(path));
+            let below_watch = self.roots.iter().any(|root| path_starts_with(path, root));
+            let above_watch =
+                structural && self.roots.iter().any(|root| path_starts_with(root, path));
             if !below_watch && !above_watch {
                 return false;
             }
             let scan_roots = &self.coverage.scope.roots;
-            if scan_roots.iter().any(|root| path.starts_with(root)) && self.coverage.allows(path) {
+            let matched_scan_root = scan_roots.iter().find(|root| path_starts_with(path, root));
+            #[cfg(windows)]
+            let rebased;
+            #[cfg(windows)]
+            let effective_path = if let Some(root) = matched_scan_root {
+                if path.starts_with(root) {
+                    path
+                } else {
+                    rebased = rebase_path(path, root);
+                    &rebased
+                }
+            } else {
+                path
+            };
+            #[cfg(not(windows))]
+            let effective_path = path;
+            if matched_scan_root.is_some() && self.coverage.allows(effective_path) {
                 self.change(
-                    path,
+                    effective_path,
                     id,
                     subtree,
                     rearm || above_watch && !below_watch,
@@ -924,7 +1080,7 @@ mod macos {
             } else if above_watch {
                 let mut sent = false;
                 for root in scan_roots {
-                    if root.starts_with(path) && self.coverage.allows(root) {
+                    if path_starts_with(root, path) && self.coverage.allows(root) {
                         self.change(root, id, true, true, uncertain);
                         sent = true;
                     }
@@ -935,7 +1091,14 @@ mod macos {
             }
         }
 
-        fn change(&self, path: &Path, id: u64, subtree: bool, rearm: bool, uncertain: bool) {
+        pub(super) fn change(
+            &self,
+            path: &Path,
+            id: u64,
+            subtree: bool,
+            rearm: bool,
+            uncertain: bool,
+        ) {
             self.send(Event::Change(Change {
                 id,
                 path: path.into(),
@@ -945,19 +1108,101 @@ mod macos {
             }));
         }
 
-        fn send(&self, event: Event) {
+        pub(super) fn send(&self, event: Event) {
             if let Err(TrySendError::Full(_)) = self.sender.try_send(event) {
                 self.lost.store(true, Ordering::Release);
             }
         }
     }
+
+    #[cfg(test)]
+    mod engine_tests {
+        use super::*;
+
+        #[test]
+        fn existing_directory_falls_back_to_volume_root() {
+            #[cfg(windows)]
+            {
+                assert_eq!(
+                    fallback_volume_root(Path::new(r"D:\definitely\missing\dir")),
+                    PathBuf::from(r"D:\")
+                );
+                assert_eq!(
+                    existing_directory(Path::new(r"C:\definitely_missing_lumen_root\sub")),
+                    PathBuf::from(r"C:\")
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                assert_eq!(
+                    existing_directory(Path::new("/definitely_missing_lumen_root/sub")),
+                    PathBuf::from("/")
+                );
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_sink_matches_case_insensitive_drive_and_root() {
+            let tmp =
+                std::env::temp_dir().join(format!("lumen-win-sink-ci-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp);
+            fs::create_dir_all(&tmp).unwrap();
+            let db = absolute(&tmp.join("index.sqlite")).unwrap();
+            let root = PathBuf::from(r"c:\LumenCaseTest\Docs");
+            let coverage = Arc::new(
+                Coverage::new(
+                    db,
+                    &Scope {
+                        roots: vec![root.clone()],
+                        ..Scope::default()
+                    },
+                )
+                .unwrap(),
+            );
+            let (sink, receiver) = Sink::new(&coverage, vec![root], true);
+            assert!(sink.native_change(
+                Path::new(r"C:\lumencasetest\docs\Sub\File.txt"),
+                42,
+                true,
+                false,
+                false,
+            ));
+            let ev = receiver.try_recv().unwrap();
+            match ev {
+                Event::Change(change) => {
+                    assert!(change.path.starts_with(&coverage.scope.roots[0]));
+                    assert_eq!(change.id, 42);
+                    assert!(change.subtree);
+                    assert!(!change.rearm);
+                }
+                _ => panic!("expected change event"),
+            }
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    pub(super) use super::engine::Sink;
+
     #[cfg(test)]
     mod tests {
-        use super::*;
+        use super::super::engine::*;
+        use super::super::resume;
+        use crate::index::Coverage;
+        use crate::{Scope, WatchEvent, absolute, open_write};
+        use rusqlite::Connection;
         use std::{
             cell::RefCell,
+            collections::{BTreeMap, HashMap},
             ffi::{CStr, OsStr},
+            fs,
             os::unix::ffi::OsStrExt,
+            path::{Path, PathBuf},
+            sync::Arc,
+            time::{Duration, Instant},
         };
 
         struct TestDirectory(PathBuf);
@@ -2029,5 +2274,5 @@ mod macos {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub use macos::watch_with_launch_progress;
+#[cfg(any(target_os = "macos", windows))]
+pub use engine::watch_with_launch_progress;

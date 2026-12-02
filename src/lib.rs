@@ -14,6 +14,8 @@ mod legacy_office;
 pub mod local_openai;
 mod model;
 mod name_fast;
+#[cfg(windows)]
+mod ocr_windows;
 mod pinyin;
 mod platform;
 mod progress;
@@ -33,7 +35,7 @@ pub use diagnose::{
     validate_hit,
 };
 pub use external::{VolumeStatus, forget_volume, index_volume, volumes};
-pub use gemma::{GemmaModel, ID as GEMMA_MODEL_ID};
+pub use gemma::{GemmaBackend, GemmaInstallStatus, GemmaModel, ID as GEMMA_MODEL_ID};
 pub use image_search::{
     ImageSearchSession, MODEL_ID as IMAGE_MODEL_ID, image_batch, image_scope, image_status,
 };
@@ -69,6 +71,29 @@ pub const MAX_DOCUMENT: u64 = 2 * 1024 * 1024;
 const SCHEMA_VERSION: i64 = 5;
 const LEGACY_SCHEMA_VERSIONS: std::ops::RangeInclusive<i64> = 1..=4;
 const DATABASE_APPLICATION_ID: i64 = 0x4c554d4e; // LUMN
+
+pub fn available_ocr_languages() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        ocr_windows::available_languages()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn ocr_image_bytes(bytes: &[u8]) -> Result<String> {
+    #[cfg(windows)]
+    {
+        ocr_windows::extract_text_from_bytes(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        bail!("Windows OCR requires Windows")
+    }
+}
 
 pub fn standard_database() -> PathBuf {
     #[cfg(windows)]
@@ -373,7 +398,8 @@ pub enum PdfHelperPolicy {
 }
 
 impl Scope {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
+    #[cfg_attr(windows, allow(dead_code))]
     fn unspecified(&self) -> bool {
         self.roots.is_empty()
             && self.allow.is_empty()
@@ -404,17 +430,31 @@ impl Scope {
     }
 
     fn excludes(&self, path: &Path) -> bool {
+        let external_excluded = {
+            #[cfg(windows)]
+            {
+                external::is_external(path)
+                    && !self
+                        .roots
+                        .iter()
+                        .any(|root| external::is_external(root) && path.starts_with(root))
+            }
+            #[cfg(not(windows))]
+            {
+                path.starts_with("/Volumes")
+                    && !self
+                        .roots
+                        .iter()
+                        .any(|root| root.starts_with("/Volumes") && path.starts_with(root))
+            }
+        };
         self.deny.iter().any(|p| platform::denied_by(path, p))
             || self.is_sensitive_excluded(path)
             || transient_noise_file(path)
             || development_noise(path, &self.roots)
             || self.is_system_excluded(path)
             || is_sensitive_credential_file(path)
-            || (path.starts_with("/Volumes")
-                && !self
-                    .roots
-                    .iter()
-                    .any(|root| root.starts_with("/Volumes") && path.starts_with(root)))
+            || external_excluded
     }
 
     fn explicit_anchors(&self) -> impl Iterator<Item = &PathBuf> {
@@ -450,16 +490,14 @@ impl Scope {
     }
 
     fn within_explicit_system_anchor(&self, path: &Path) -> bool {
-        let in_home_library =
-            scope_paths::home_library_tail(path).is_some() || scope_ancestor(path);
+        let in_home_library = scope_paths::is_scoped_system_container(path);
         let in_system = path == Path::new("/System") || path.starts_with("/System/");
         self.explicit_system_anchors().any(|anchor| {
             path.starts_with(anchor)
                 && (!in_system || anchor.starts_with("/System"))
                 && (in_system
                     || !in_home_library
-                    || scope_paths::home_library_tail(anchor).is_some()
-                    || scope_ancestor(anchor))
+                    || scope_paths::is_scoped_system_container(anchor))
         })
     }
 
@@ -552,7 +590,7 @@ impl Scope {
             return Vec::new();
         }
         scope_paths::collect_default_seed_paths(
-            |path| self.allows(path),
+            |path| self.allows(path) && self.roots.iter().any(|root| path.starts_with(root)),
             |path| self.is_traversal_ancestor(path),
         )
     }
@@ -2733,5 +2771,120 @@ mod scope_tests {
         // Bounded non-matching 2 MiB document scan returns None cleanly.
         let huge_miss = "α".repeat((MAX_DOCUMENT as usize) / 2);
         assert_eq!(find_excerpt_anchor(&huge_miss, "nonexistent_needle"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scope_exclusions_appdata_start_menu_and_im_folders() {
+        let default_scope = Scope::default();
+        assert!(default_scope.unspecified());
+
+        for blocked in [
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Recovery\WindowsRE\winre.wim",
+            r"C:\PerfLogs\Admin\trace.etl",
+            r"C:\$Recycle.Bin\S-1-5-21\item",
+            r"C:\System Volume Information\IndexerVolumeGuid",
+            r"C:\ProgramData\Package Cache\foo.msi",
+            r"C:\Users\alice\AppData\Local\Temp\tmp.bin",
+            r"C:\Users\alice\AppData\Local\CrashDumps\app.dmp",
+            r"C:\Users\alice\AppData\Local\Microsoft\Windows\INetCache\a.dat",
+            r"C:\Users\alice\AppData\Local\Microsoft\Windows\WebCache\WebCacheV01.dat",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Protect\S-1-5-21\key",
+            r"C:\Users\alice\AppData\Local\Microsoft\Credentials\cred",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Credentials\cred",
+            r"C:\Users\alice\AppData\Local\Microsoft\Vault\vault.vcrd",
+            r"C:\Users\alice\AppData\Local\CustomApp\cache.db",
+            r"C:\Users\alice\Documents\WeChat Files\All Users\cfg",
+            r"C:\Users\alice\Documents\WeChat Files\wxid_1\Msg\MSG0.db",
+            r"C:\Users\alice\Documents\xwechat_files\wxid_1\db_storage\msg.db",
+            r"C:\Users\alice\Documents\WXWork\16888\Cache\Image\thumb.jpg",
+            r"C:\Users\alice\Documents\Tencent Files\10001\Msg3.0.db",
+            r"\\server\share\secret.txt",
+        ] {
+            assert!(
+                !default_scope.allows(Path::new(blocked)),
+                "expected blocked: {blocked}"
+            );
+        }
+
+        for ancestor in [
+            r"C:\ProgramData",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu",
+            r"C:\Users\alice\AppData",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu",
+            r"C:\Users\alice\Documents\WeChat Files\wxid_1\FileStorage",
+            r"C:\Users\alice\Documents\xwechat_files\wxid_1\msg",
+            r"C:\Users\alice\Documents\WXWork\16888\Cache",
+            r"C:\Users\alice\Documents\Tencent Files\10001",
+        ] {
+            let p = Path::new(ancestor);
+            assert!(default_scope.allows(p), "expected traversable: {ancestor}");
+            assert!(
+                default_scope.is_traversal_ancestor(p),
+                "expected traversal ancestor: {ancestor}"
+            );
+        }
+
+        for allowed in [
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Chrome.lnk",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Code.lnk",
+            r"C:\Users\alice\Documents\WeChat Files\wxid_1\FileStorage\File\2026-12\contract.pdf",
+            r"C:\Users\alice\Documents\xwechat_files\wxid_1\msg\file\spec.docx",
+            r"C:\Users\alice\Documents\xwechat_files\wxid_1\msg\attach\a.png",
+            r"C:\Users\alice\Documents\WXWork\16888\Cache\File\deck.pptx",
+            r"C:\Users\alice\Documents\Tencent Files\10001\FileRecv\notes.txt",
+            r"C:\Users\alice\Documents\MyReport.docx",
+        ] {
+            let p = Path::new(allowed);
+            assert!(default_scope.allows(p), "expected allowed: {allowed}");
+            assert!(
+                !default_scope.is_traversal_ancestor(p),
+                "unexpected traversal ancestor: {allowed}"
+            );
+        }
+
+        // Credential stores remain hard-blocked even if explicitly anchored, while
+        // explicit Temp test roots remain overridable like /private/var on macOS.
+        for hard_blocked in [
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Protect",
+            r"C:\Users\alice\AppData\Local\Microsoft\Credentials",
+            r"C:\Users\alice\AppData\Roaming\Microsoft\Credentials",
+            r"C:\Users\alice\AppData\Local\Microsoft\Vault",
+        ] {
+            let explicit = Scope {
+                roots: vec![PathBuf::from(hard_blocked)],
+                allow: vec![PathBuf::from(hard_blocked)],
+                content_roots: Some(vec![PathBuf::from(hard_blocked)]),
+                ..Scope::default()
+            };
+            assert!(
+                !explicit.allows(Path::new(hard_blocked)),
+                "hard-blocked Windows store was allowed: {hard_blocked}"
+            );
+            assert!(
+                !explicit.allows(&Path::new(hard_blocked).join("item.dat")),
+                "hard-blocked Windows store child was allowed: {hard_blocked}"
+            );
+        }
+        let temp_scope = Scope {
+            roots: vec![PathBuf::from(
+                r"C:\Users\alice\AppData\Local\Temp\lumen-test",
+            )],
+            ..Scope::default()
+        };
+        assert!(temp_scope.allows(Path::new(
+            r"C:\Users\alice\AppData\Local\Temp\lumen-test\doc.txt"
+        )));
+        assert!(temp_scope.allows(Path::new(
+            r"C:\Users\alice\AppData\Local\Temp\lumen-test\dev\app\auth.json"
+        )));
+
+        // Explicit UNC root permits scanning that share while default roots exclude it.
+        let unc_scope = Scope {
+            roots: vec![PathBuf::from(r"\\server\share")],
+            ..Scope::default()
+        };
+        assert!(unc_scope.allows(Path::new(r"\\server\share\team\plan.docx")));
     }
 }

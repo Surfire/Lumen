@@ -1,0 +1,1811 @@
+//! Windows EmbeddingGemma 2 hardware probing, pinned asset verification, and WinHTTP downloader.
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Pinned GGUF model filename matching `scripts/gemma-assets.json`.
+pub const GEMMA_MODEL_FILENAME: &str = "embeddinggemma-2-Q8_0.gguf";
+/// Pinned HuggingFace commit revision for the GGUF model.
+pub const GEMMA_MODEL_REVISION: &str = "6ea3e3a309d12a4779cfda98b8c19800d2d5da71";
+/// Pinned byte size of `embeddinggemma-2-Q8_0.gguf`.
+pub const GEMMA_MODEL_SIZE: u64 = 309_855_456;
+/// Pinned SHA-256 hex digest of `embeddinggemma-2-Q8_0.gguf`.
+pub const GEMMA_MODEL_SHA256: &str =
+    "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135";
+
+/// Pinned multimodal projector filename matching `scripts/gemma-assets.json`.
+pub const GEMMA_PROJECTOR_FILENAME: &str = "mmproj-embeddinggemma-2-Q8_0.gguf";
+/// Pinned HuggingFace commit revision for the multimodal projector.
+pub const GEMMA_PROJECTOR_REVISION: &str = "6ea3e3a309d12a4779cfda98b8c19800d2d5da71";
+/// Pinned byte size of `mmproj-embeddinggemma-2-Q8_0.gguf`.
+pub const GEMMA_PROJECTOR_SIZE: u64 = 554_821_056;
+/// Pinned SHA-256 hex digest of `mmproj-embeddinggemma-2-Q8_0.gguf`.
+pub const GEMMA_PROJECTOR_SHA256: &str =
+    "0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8";
+
+/// Official HuggingFace repository hosting EmbeddingGemma 2 GGUF assets.
+pub const GEMMA_HF_REPO: &str = "ggml-org/embeddinggemma-2-GGUF";
+/// Official HuggingFace direct download URL for `embeddinggemma-2-Q8_0.gguf`.
+pub const GEMMA_HF_MODEL_URL: &str = "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/6ea3e3a309d12a4779cfda98b8c19800d2d5da71/embeddinggemma-2-Q8_0.gguf";
+/// Official HuggingFace direct download URL for `mmproj-embeddinggemma-2-Q8_0.gguf`.
+pub const GEMMA_HF_PROJECTOR_URL: &str = "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/6ea3e3a309d12a4779cfda98b8c19800d2d5da71/mmproj-embeddinggemma-2-Q8_0.gguf";
+/// Official HF-Mirror direct download URL for `embeddinggemma-2-Q8_0.gguf`.
+pub const GEMMA_HF_MIRROR_MODEL_URL: &str = "https://hf-mirror.com/ggml-org/embeddinggemma-2-GGUF/resolve/6ea3e3a309d12a4779cfda98b8c19800d2d5da71/embeddinggemma-2-Q8_0.gguf";
+/// Official HF-Mirror direct download URL for `mmproj-embeddinggemma-2-Q8_0.gguf`.
+pub const GEMMA_HF_MIRROR_PROJECTOR_URL: &str = "https://hf-mirror.com/ggml-org/embeddinggemma-2-GGUF/resolve/6ea3e3a309d12a4779cfda98b8c19800d2d5da71/mmproj-embeddinggemma-2-Q8_0.gguf";
+
+/// Maximum override manifest JSON payload size (`256 KiB`).
+pub const MAX_OVERRIDE_MANIFEST_BYTES: usize = 256 * 1024;
+const MAX_URL_BYTES: usize = 2048;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+/// Detected GPU/AVX2 compute capabilities for Windows `llama-server.exe`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareCapability {
+    pub vulkan_available: bool,
+    pub gpu_name: Option<String>,
+    pub vram_mb: u64,
+    pub avx2_available: bool,
+    pub recommended_backend: String,
+}
+
+/// Computes the recommended backend label (`"vulkan"` or `"cpu_avx2"`) from capability flags.
+pub fn compute_recommended_backend(vulkan_available: bool, has_gpu: bool) -> String {
+    if vulkan_available && has_gpu {
+        "vulkan".to_string()
+    } else {
+        "cpu_avx2".to_string()
+    }
+}
+
+/// Probes local Windows GPU/Vulkan/AVX2 capabilities (returns deterministic stub on non-Windows).
+pub fn detect_hardware_capability() -> HardwareCapability {
+    #[cfg(windows)]
+    {
+        let vulkan_available = probe_vulkan_runtime();
+        let (gpu_name, vram_mb) = probe_best_dxgi_adapter();
+        let avx2_available = probe_avx2_support();
+        let recommended_backend = compute_recommended_backend(vulkan_available, gpu_name.is_some());
+        HardwareCapability {
+            vulkan_available,
+            gpu_name,
+            vram_mb,
+            avx2_available,
+            recommended_backend,
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        HardwareCapability {
+            vulkan_available: false,
+            gpu_name: None,
+            vram_mb: 0,
+            avx2_available: false,
+            recommended_backend: compute_recommended_backend(false, false),
+        }
+    }
+}
+
+/// Supported HuggingFace download mirrors for pinned EmbeddingGemma 2 weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GemmaMirror {
+    HuggingFace,
+    HfMirror,
+}
+
+/// Returns the pinned HTTPS model URL for `mirror`.
+pub fn model_download_url(mirror: GemmaMirror) -> &'static str {
+    match mirror {
+        GemmaMirror::HuggingFace => GEMMA_HF_MODEL_URL,
+        GemmaMirror::HfMirror => GEMMA_HF_MIRROR_MODEL_URL,
+    }
+}
+
+/// Returns the pinned HTTPS multimodal projector URL for `mirror`.
+pub fn projector_download_url(mirror: GemmaMirror) -> &'static str {
+    match mirror {
+        GemmaMirror::HuggingFace => GEMMA_HF_PROJECTOR_URL,
+        GemmaMirror::HfMirror => GEMMA_HF_MIRROR_PROJECTOR_URL,
+    }
+}
+
+/// One asset entry inside a configurable Gemma override manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GemmaOverrideAsset {
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// Optional configurable override manifest for Gemma 2 weights and Windows `llama.cpp` runtime.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GemmaOverrideManifest {
+    pub model: Option<GemmaOverrideAsset>,
+    pub projector: Option<GemmaOverrideAsset>,
+    pub runtime_archive: Option<GemmaOverrideAsset>,
+}
+
+/// Read-only inspection snapshot of a Gemma resource directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GemmaHomeStatus {
+    pub home: PathBuf,
+    pub has_model: bool,
+    pub model_size_bytes: Option<u64>,
+    pub has_projector: bool,
+    pub projector_size_bytes: Option<u64>,
+    pub has_runtime: bool,
+    pub expected_model_size: u64,
+    pub expected_model_sha256: String,
+    pub expected_projector_size: u64,
+    pub expected_projector_sha256: String,
+}
+
+/// Returns the default per-user Gemma 2 asset directory (`%LOCALAPPDATA%\Lumen\Gemma2` on Windows).
+pub fn default_gemma_home() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            return dir.join("Lumen").join("Gemma2");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            return profile
+                .join("AppData")
+                .join("Local")
+                .join("Lumen")
+                .join("Gemma2");
+        }
+    }
+    let base = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(".lumen").join("Gemma2")
+}
+
+/// Inspects `home` for present Gemma 2 assets and `runtime/llama-server.exe` without mutating disk.
+pub fn inspect_gemma_home(home: &Path) -> GemmaHomeStatus {
+    let model_path = home.join(GEMMA_MODEL_FILENAME);
+    let projector_path = home.join(GEMMA_PROJECTOR_FILENAME);
+    let runtime_exe = home.join("runtime").join("llama-server.exe");
+
+    let model_size_bytes = regular_resident_file_size(&model_path);
+    let projector_size_bytes = regular_resident_file_size(&projector_path);
+    let has_runtime = regular_resident_file_size(&runtime_exe).is_some_and(|sz| sz > 0);
+
+    GemmaHomeStatus {
+        home: home.to_path_buf(),
+        has_model: model_size_bytes == Some(GEMMA_MODEL_SIZE),
+        model_size_bytes,
+        has_projector: projector_size_bytes == Some(GEMMA_PROJECTOR_SIZE),
+        projector_size_bytes,
+        has_runtime,
+        expected_model_size: GEMMA_MODEL_SIZE,
+        expected_model_sha256: GEMMA_MODEL_SHA256.to_string(),
+        expected_projector_size: GEMMA_PROJECTOR_SIZE,
+        expected_projector_sha256: GEMMA_PROJECTOR_SHA256.to_string(),
+    }
+}
+
+/// Parsed and security-validated download URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedDownloadUrl {
+    pub is_https: bool,
+    pub host: String,
+    pub port: u16,
+    pub path_and_query: String,
+    pub original: String,
+}
+
+/// Validates that `raw` is a safe `https://` URL (or loopback `http://127.0.0.1` / `http://[::1]`
+/// strictly when `allow_loopback_http` is `true`).
+pub fn validate_download_url(raw: &str, allow_loopback_http: bool) -> Result<ValidatedDownloadUrl> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "download URL must not be empty");
+    ensure!(
+        trimmed.len() <= MAX_URL_BYTES,
+        "download URL exceeds {MAX_URL_BYTES} bytes"
+    );
+    ensure!(
+        !trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\'),
+        "download URL contains disallowed characters"
+    );
+    ensure!(
+        !trimmed.contains('#'),
+        "download URL must not contain fragment components"
+    );
+
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .context("download URL must include an explicit scheme")?;
+    let is_https = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        ensure!(
+            allow_loopback_http,
+            "insecure http:// URLs are rejected; https:// is required"
+        );
+        false
+    } else {
+        bail!("unsupported URL scheme '{scheme}://'; https:// is required");
+    };
+
+    let (authority, raw_tail) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    ensure!(!authority.is_empty(), "download URL is missing a host");
+    ensure!(
+        !authority.contains('@'),
+        "download URL must not contain userinfo"
+    );
+    ensure!(
+        !raw_tail.is_empty() && raw_tail != "/",
+        "download URL must include a non-root resource path"
+    );
+
+    let default_port = if is_https { 443 } else { 80 };
+    let (host, port) = parse_authority(authority, default_port)?;
+    if !is_https {
+        ensure!(
+            host == "127.0.0.1" || host == "[::1]",
+            "loopback http:// override only allows 127.0.0.1 or [::1], got '{host}'"
+        );
+    }
+
+    let (path_only, _query) = match raw_tail.find('?') {
+        Some(q) => (&raw_tail[..q], Some(&raw_tail[q + 1..])),
+        None => (raw_tail, None),
+    };
+    validate_url_path(path_only)?;
+
+    Ok(ValidatedDownloadUrl {
+        is_https,
+        host,
+        port,
+        path_and_query: raw_tail.to_string(),
+        original: trimmed.to_string(),
+    })
+}
+
+fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16)> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .context("unterminated IPv6 bracket in download URL")?;
+        let inner = &after_open[..close];
+        ensure!(!inner.is_empty(), "empty IPv6 host in download URL");
+        let tail = &after_open[close + 1..];
+        let port = parse_port_tail(tail, default_port)?;
+        Ok((format!("[{inner}]"), port))
+    } else {
+        ensure!(
+            !authority.contains('[') && !authority.contains(']'),
+            "malformed brackets in download URL host"
+        );
+        let (host, tail) = match authority.find(':') {
+            Some(colon) => (&authority[..colon], &authority[colon..]),
+            None => (authority, ""),
+        };
+        ensure!(!host.is_empty(), "empty host in download URL");
+        let port = parse_port_tail(tail, default_port)?;
+        Ok((host.to_ascii_lowercase(), port))
+    }
+}
+
+fn parse_port_tail(tail: &str, default_port: u16) -> Result<u16> {
+    if tail.is_empty() {
+        return Ok(default_port);
+    }
+    let port_str = tail
+        .strip_prefix(':')
+        .context("unexpected trailing characters in download URL authority")?;
+    ensure!(
+        !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit()),
+        "invalid port '{port_str}' in download URL"
+    );
+    let port: u16 = port_str.parse().context("download URL port out of range")?;
+    ensure!(port != 0, "download URL port must not be 0");
+    Ok(port)
+}
+
+fn validate_url_path(path_only: &str) -> Result<()> {
+    ensure!(
+        path_only.starts_with('/') && path_only.len() > 1,
+        "download URL path is invalid"
+    );
+    let lower = path_only.to_ascii_lowercase();
+    for forbidden in ["%2e", "%2f", "%5c", "%00"] {
+        ensure!(
+            !lower.contains(forbidden),
+            "download URL path contains unsafe percent-encoded sequence '{forbidden}'"
+        );
+    }
+    for segment in path_only.split('/') {
+        ensure!(
+            segment != "." && segment != "..",
+            "download URL path must not contain '.' or '..' traversal segments"
+        );
+    }
+    Ok(())
+}
+
+/// Parses and validates an override manifest JSON payload.
+pub fn parse_override_manifest(
+    bytes: &[u8],
+    allow_loopback_http: bool,
+) -> Result<GemmaOverrideManifest> {
+    ensure!(
+        bytes.len() <= MAX_OVERRIDE_MANIFEST_BYTES,
+        "Gemma override manifest exceeded {MAX_OVERRIDE_MANIFEST_BYTES} bytes"
+    );
+    let mut manifest: GemmaOverrideManifest =
+        serde_json::from_slice(bytes).context("invalid Gemma override manifest JSON")?;
+    for (label, slot) in [
+        ("model", &mut manifest.model),
+        ("projector", &mut manifest.projector),
+        ("runtime_archive", &mut manifest.runtime_archive),
+    ] {
+        if let Some(asset) = slot {
+            validate_download_url(&asset.url, allow_loopback_http)
+                .with_context(|| format!("invalid URL for override asset '{label}'"))?;
+            asset.sha256 = normalize_sha256_hex(&asset.sha256)
+                .with_context(|| format!("invalid sha256 for override asset '{label}'"))?;
+            ensure!(
+                asset.size > 0,
+                "override asset '{label}' size must be greater than zero"
+            );
+        }
+    }
+    Ok(manifest)
+}
+
+/// Fetches and validates a configurable Gemma override manifest over HTTPS (or loopback in tests).
+pub fn fetch_override_manifest(
+    manifest_url: &str,
+    allow_loopback_http: bool,
+) -> Result<GemmaOverrideManifest> {
+    let parsed = validate_download_url(manifest_url, allow_loopback_http)?;
+    let cancel = AtomicBool::new(false);
+    let bytes = winhttp_download_bytes(
+        &parsed,
+        MAX_OVERRIDE_MANIFEST_BYTES,
+        &cancel,
+        allow_loopback_http,
+    )?;
+    parse_override_manifest(&bytes, allow_loopback_http)
+}
+
+/// Pure-Rust streaming SHA-256 implementation.
+#[derive(Clone, Debug)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buffer: [u8; 64],
+    buffered: usize,
+    len_bytes: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    const INIT: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    #[rustfmt::skip]
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5,
+        0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+        0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
+        0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+        0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc,
+        0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
+        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+        0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
+        0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+        0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3,
+        0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5,
+        0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
+        0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+    ];
+
+    /// Initializes a fresh SHA-256 streaming hasher.
+    pub fn new() -> Self {
+        Self {
+            state: Self::INIT,
+            buffer: [0; 64],
+            buffered: 0,
+            len_bytes: 0,
+        }
+    }
+
+    /// Feeds `input` bytes into the streaming digest.
+    pub fn update(&mut self, mut input: &[u8]) {
+        self.len_bytes = self.len_bytes.wrapping_add(input.len() as u64);
+        if self.buffered > 0 {
+            let take = (64 - self.buffered).min(input.len());
+            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&input[..take]);
+            self.buffered += take;
+            input = &input[take..];
+            if self.buffered == 64 {
+                Self::compress(&mut self.state, &self.buffer);
+                self.buffered = 0;
+            }
+        }
+        let (blocks, rest) = input.as_chunks::<64>();
+        for block in blocks {
+            Self::compress(&mut self.state, block);
+        }
+        if !rest.is_empty() {
+            self.buffer[..rest.len()].copy_from_slice(rest);
+            self.buffered = rest.len();
+        }
+    }
+
+    /// Finalizes and returns the 32-byte SHA-256 digest.
+    pub fn finalize_bytes(mut self) -> [u8; 32] {
+        let bit_len = (u128::from(self.len_bytes) << 3) as u64;
+        self.buffer[self.buffered] = 0x80;
+        self.buffered += 1;
+        if self.buffered > 56 {
+            self.buffer[self.buffered..64].fill(0);
+            Self::compress(&mut self.state, &self.buffer);
+            self.buffered = 0;
+        }
+        self.buffer[self.buffered..56].fill(0);
+        self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.state, &self.buffer);
+
+        let mut out = [0u8; 32];
+        for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *slot = word.to_be_bytes();
+        }
+        out
+    }
+
+    /// Finalizes and returns the lowercase 64-character hexadecimal SHA-256 digest.
+    pub fn finalize_hex(self) -> String {
+        let bytes = self.finalize_bytes();
+        let mut hex = String::with_capacity(64);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0_u32; 64];
+        for (word, chunk) in w[..16].iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (&word, &k) in w.iter().zip(&Self::K) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+}
+
+pub(crate) fn normalize_sha256_hex(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()),
+        "SHA-256 digest must be 64 hexadecimal characters"
+    );
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Streams `path` once (refusing symlinks and cloud placeholders) and returns `(byte_len, sha256_hex)`.
+pub(crate) fn sha256_file_stream(path: &Path) -> Result<(u64, String)> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect file {}", path.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "refusing non-regular or symlinked file {}",
+        path.display()
+    );
+    ensure!(
+        !is_non_resident_or_reparse(&meta),
+        "refusing cloud placeholder or reparse point {}",
+        path.display()
+    );
+
+    let mut file = open_regular_no_follow(path)?;
+    let opened_meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat opened file {}", path.display()))?;
+    ensure!(
+        opened_meta.is_file() && !is_non_resident_or_reparse(&opened_meta),
+        "refusing non-resident or non-regular file {}",
+        path.display()
+    );
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total = total.saturating_add(n as u64);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed reading {}", path.display()));
+            }
+        }
+    }
+    Ok((total, hasher.finalize_hex()))
+}
+
+/// Verifies `path` is a resident regular file whose exact byte size and SHA-256 match expectations.
+pub fn verify_file_size_and_sha256(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<()> {
+    let expected_hex = normalize_sha256_hex(expected_sha256)?;
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("missing file {}", path.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "expected regular file at {}",
+        path.display()
+    );
+    ensure!(
+        !is_non_resident_or_reparse(&meta),
+        "refusing cloud placeholder or reparse point at {}",
+        path.display()
+    );
+    ensure!(
+        meta.len() == expected_size,
+        "file size mismatch for {}: expected {expected_size} bytes, found {} bytes",
+        path.display(),
+        meta.len()
+    );
+
+    let (read_bytes, digest) = sha256_file_stream(path)?;
+    ensure!(
+        read_bytes == expected_size,
+        "file size changed during SHA-256 verification for {}",
+        path.display()
+    );
+    ensure!(
+        digest == expected_hex,
+        "SHA-256 mismatch for {}: expected {expected_hex}, got {digest}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Downloads `url` to `<dest>.part` via WinHTTP (`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`), verifying
+/// exact size and SHA-256 before applying a current-user-only DACL and atomically renaming to `dest`.
+pub fn download_verified_file<F>(
+    url: &str,
+    dest: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+    cancel: &AtomicBool,
+    allow_loopback_http: bool,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(u64, u64),
+{
+    let parsed = validate_download_url(url, allow_loopback_http)?;
+    let expected_hex = normalize_sha256_hex(expected_sha256)?;
+    ensure!(expected_size > 0, "expected asset size must be non-zero");
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "asset download cancelled before start"
+    );
+
+    let spec = StreamWriteSpec {
+        dest,
+        expected_size: Some(expected_size),
+        max_bytes: expected_size,
+        expected_sha256: &expected_hex,
+        total_hint: Some(expected_size),
+    };
+    winhttp_stream_download(&parsed, spec, cancel, allow_loopback_http, &mut on_progress)
+}
+
+pub(crate) struct StreamWriteSpec<'a> {
+    pub dest: &'a Path,
+    pub expected_size: Option<u64>,
+    pub max_bytes: u64,
+    pub expected_sha256: &'a str,
+    pub total_hint: Option<u64>,
+}
+
+#[cfg(any(windows, test))]
+struct PartFileGuard {
+    path: Option<PathBuf>,
+}
+
+#[cfg(any(windows, test))]
+impl PartFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) fn validate_dest_path(dest: &Path) -> Result<(PathBuf, OsString)> {
+    ensure!(!dest.as_os_str().is_empty(), "destination path is empty");
+    ensure!(
+        !dest
+            .components()
+            .any(|component| component == Component::ParentDir),
+        "destination path must not contain '..'"
+    );
+    let file_name = dest
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .context("destination path must have a file name")?
+        .to_os_string();
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        ensure!(
+            !meta.is_dir() && !meta.file_type().is_symlink(),
+            "destination path {} is a directory or symlink",
+            dest.display()
+        );
+    }
+
+    Ok((parent, file_name))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn stream_verified_to_file(
+    spec: StreamWriteSpec<'_>,
+    cancel: &AtomicBool,
+    read_chunk: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    use crate::security::ensure_private_dir;
+    use std::io::{BufWriter, Write};
+
+    let expected_hex = normalize_sha256_hex(spec.expected_sha256)?;
+    let (parent, file_name) = validate_dest_path(spec.dest)?;
+    ensure_private_dir(&parent)?;
+
+    let mut part_name = file_name;
+    part_name.push(".part");
+    let part_path = parent.join(&part_name);
+    if part_path.exists() {
+        let _ = fs::remove_file(&part_path);
+    }
+
+    let part_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .with_context(|| format!("failed to create staging file {}", part_path.display()))?;
+    let mut part_guard = PartFileGuard::new(part_path.clone());
+    let mut writer = BufWriter::with_capacity(64 * 1024, part_file);
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let total_hint = spec.total_hint.or(spec.expected_size).unwrap_or(0);
+    let mut buf = [0_u8; 64 * 1024];
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("download cancelled");
+        }
+        let read = read_chunk(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let next_total = downloaded
+            .checked_add(read as u64)
+            .context("download size overflow")?;
+        ensure!(
+            next_total <= spec.max_bytes,
+            "download exceeded maximum allowed size ({} bytes)",
+            spec.max_bytes
+        );
+        if let Some(expected_size) = spec.expected_size {
+            ensure!(
+                next_total <= expected_size,
+                "downloaded payload exceeded expected size ({expected_size} bytes)"
+            );
+        }
+        writer
+            .write_all(&buf[..read])
+            .with_context(|| format!("failed writing {}", part_path.display()))?;
+        hasher.update(&buf[..read]);
+        downloaded = next_total;
+        on_progress(downloaded, total_hint.max(downloaded));
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        bail!("download cancelled");
+    }
+
+    if let Some(expected_size) = spec.expected_size {
+        ensure!(
+            downloaded == expected_size,
+            "downloaded size mismatch: expected {expected_size} bytes, got {downloaded} bytes"
+        );
+    } else {
+        ensure!(downloaded > 0, "downloaded file is empty");
+    }
+
+    let inner_file = writer
+        .into_inner()
+        .map_err(|e| anyhow::anyhow!("failed flushing {}: {}", part_path.display(), e.error()))?;
+    inner_file
+        .sync_all()
+        .with_context(|| format!("failed syncing {}", part_path.display()))?;
+    let staged_len = inner_file
+        .metadata()
+        .with_context(|| format!("failed stating {}", part_path.display()))?
+        .len();
+    drop(inner_file);
+
+    ensure!(
+        staged_len == downloaded,
+        "staged file length mismatch on disk: expected {downloaded}, found {staged_len}"
+    );
+
+    let actual_hex = hasher.finalize_hex();
+    ensure!(
+        actual_hex == expected_hex,
+        "SHA-256 verification failed: expected {expected_hex}, got {actual_hex}"
+    );
+
+    apply_private_permissions_and_rename(&part_path, spec.dest)?;
+    part_guard.disarm();
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn apply_private_permissions_and_rename(part_path: &Path, dest: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(part_path, fs::Permissions::from_mode(0o600)).with_context(|| {
+            format!(
+                "failed setting private 0600 permissions on {}",
+                part_path.display()
+            )
+        })?;
+        fs::rename(part_path, dest).with_context(|| {
+            format!(
+                "failed to atomically replace {} with {}",
+                dest.display(),
+                part_path.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        apply_current_user_only_file_dacl(part_path)?;
+        replace_file_windows(part_path, dest)?;
+        Ok(())
+    }
+}
+
+fn regular_resident_file_size(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || is_non_resident_or_reparse(&meta) {
+        return None;
+    }
+    Some(meta.len())
+}
+
+#[cfg(windows)]
+pub(crate) fn is_non_resident_or_reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let attrs = meta.file_attributes();
+    (attrs
+        & (FILE_ATTRIBUTE_REPARSE_POINT
+            | FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+        != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_non_resident_or_reparse(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn open_regular_no_follow(path: &Path) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
+        opts.custom_flags(O_NOFOLLOW_NONBLOCK);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW_NONBLOCK: i32 = 0o400_000 | 0o4_000;
+        opts.custom_flags(O_NOFOLLOW_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_OPEN_NO_RECALL: u32 = 0x0010_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL);
+    }
+    opts.open(path)
+        .with_context(|| format!("failed to open file {}", path.display()))
+}
+
+#[cfg(windows)]
+fn probe_vulkan_runtime() -> bool {
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows_core::w;
+
+    struct ModuleGuard(HMODULE);
+    impl Drop for ModuleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    match unsafe { LoadLibraryExW(w!("vulkan-1.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) } {
+        Ok(module) => {
+            let _guard = ModuleGuard(module);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn probe_best_dxgi_adapter() -> (Option<String>, u64) {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return (None, 0);
+    };
+
+    let mut best: Option<(u64, String)> = None;
+    let mut idx: u32 = 0;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+        idx = idx.saturating_add(1);
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+            continue;
+        }
+        let name_len = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..name_len])
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let vram_bytes = u64::try_from(desc.DedicatedVideoMemory).unwrap_or(u64::MAX);
+        if best
+            .as_ref()
+            .is_none_or(|(best_bytes, _)| vram_bytes > *best_bytes)
+        {
+            best = Some((vram_bytes, name));
+        }
+    }
+
+    match best {
+        Some((vram_bytes, name)) => (Some(name), vram_bytes / (1024 * 1024)),
+        None => (None, 0),
+    }
+}
+
+#[cfg(windows)]
+fn probe_avx2_support() -> bool {
+    use windows::Win32::System::Threading::{
+        IsProcessorFeaturePresent, PF_AVX2_INSTRUCTIONS_AVAILABLE,
+    };
+    unsafe { IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) }.as_bool()
+}
+
+#[cfg(windows)]
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn apply_current_user_only_file_dacl(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_core::{BOOL, Error, HRESULT, PCWSTR, PWSTR};
+
+    struct LocalAllocGuard(HLOCAL);
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = windows::Win32::Foundation::LocalFree(Some(self.0));
+                }
+            }
+        }
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .context("OpenProcessToken failed")?;
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    let first = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if let Err(err) = first
+        && err.code() != HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)
+    {
+        return Err(err).context("GetTokenInformation(TokenUser) size query failed");
+    }
+    ensure!(
+        (needed as usize) >= std::mem::size_of::<TOKEN_USER>(),
+        "unexpected TokenUser size: {needed}"
+    );
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    }
+    .context("GetTokenInformation(TokenUser) failed")?;
+
+    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    ensure!(
+        !token_user.User.Sid.is_invalid(),
+        "current process token returned invalid user SID"
+    );
+
+    let mut sid_pwstr = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr) }
+        .context("ConvertSidToStringSidW failed")?;
+    let _sid_guard = LocalAllocGuard(HLOCAL(sid_pwstr.0.cast()));
+    let sid = unsafe { sid_pwstr.to_string() }
+        .context("ConvertSidToStringSidW returned invalid UTF-16")?;
+
+    let sddl = format!("D:P(A;;FA;;;{sid})");
+    let sddl_w = to_wide_null(&sddl);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR::from_raw(sddl_w.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .context("ConvertStringSecurityDescriptorToSecurityDescriptorW failed")?;
+    let _sd_guard = LocalAllocGuard(HLOCAL(sd.0));
+
+    let mut dacl_present = BOOL(0);
+    let mut dacl_defaulted = BOOL(0);
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) }
+        .context("GetSecurityDescriptorDacl failed")?;
+    ensure!(
+        dacl_present.as_bool() && !dacl.is_null(),
+        "security descriptor did not contain a valid DACL"
+    );
+
+    let path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            PCWSTR::from_raw(path_w.as_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl.cast_const()),
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(Error::from_hresult(HRESULT::from_win32(status.0)))
+            .with_context(|| format!("SetNamedSecurityInfoW failed for {}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file_windows(tmp_path: &Path, dest_path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows_core::PCWSTR;
+
+    let src_w: Vec<u16> = tmp_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dest_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR::from_raw(src_w.as_ptr()),
+            PCWSTR::from_raw(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .with_context(|| {
+        format!(
+            "failed to atomically replace {} with {}",
+            dest_path.display(),
+            tmp_path.display()
+        )
+    })
+}
+
+#[cfg(windows)]
+struct WinHttpRequestSession {
+    _session: WinHttpHandle,
+    _conn: WinHttpHandle,
+    req: WinHttpHandle,
+    content_length: Option<u64>,
+}
+
+#[cfg(windows)]
+struct WinHttpHandle(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::Networking::WinHttp::WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn winhttp_open_request(
+    parsed: &ValidatedDownloadUrl,
+    allow_loopback_http: bool,
+) -> Result<WinHttpRequestSession> {
+    use windows::Win32::Networking::WinHttp::{
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_URL, WINHTTP_QUERY_CONTENT_LENGTH,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE,
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpQueryOption,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    };
+    use windows_core::PCWSTR;
+
+    let agent_w = to_wide_null("Lumen/1.0");
+    let session_raw = unsafe {
+        WinHttpOpen(
+            PCWSTR::from_raw(agent_w.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    ensure!(!session_raw.is_null(), "WinHttpOpen failed");
+    let session = WinHttpHandle(session_raw);
+    unsafe { WinHttpSetTimeouts(session.0, 5_000, 10_000, 15_000, 60_000) }
+        .context("WinHttpSetTimeouts failed")?;
+
+    let host_clean = parsed.host.trim_start_matches('[').trim_end_matches(']');
+    let host_w = to_wide_null(host_clean);
+    let conn_raw =
+        unsafe { WinHttpConnect(session.0, PCWSTR::from_raw(host_w.as_ptr()), parsed.port, 0) };
+    ensure!(!conn_raw.is_null(), "WinHttpConnect failed");
+    let conn = WinHttpHandle(conn_raw);
+
+    let verb_w = to_wide_null("GET");
+    let path_w = to_wide_null(&parsed.path_and_query);
+    let flags = if parsed.is_https {
+        WINHTTP_FLAG_SECURE
+    } else {
+        WINHTTP_OPEN_REQUEST_FLAGS(0)
+    };
+    let req_raw = unsafe {
+        WinHttpOpenRequest(
+            conn.0,
+            PCWSTR::from_raw(verb_w.as_ptr()),
+            PCWSTR::from_raw(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        )
+    };
+    ensure!(!req_raw.is_null(), "WinHttpOpenRequest failed");
+    let req = WinHttpHandle(req_raw);
+
+    let redirect_policy = if parsed.is_https {
+        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_le_bytes()
+    } else {
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes()
+    };
+    unsafe {
+        WinHttpSetOption(
+            Some(req.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&redirect_policy),
+        )
+    }
+    .context("WinHttpSetOption(WINHTTP_OPTION_REDIRECT_POLICY) failed")?;
+
+    unsafe { WinHttpSendRequest(req.0, None, None, 0, 0, 0) }
+        .context("WinHttpSendRequest failed")?;
+    unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }
+        .context("WinHttpReceiveResponse failed")?;
+
+    // Verify final post-redirect URL respects HTTPS / loopback boundary.
+    let mut url_bytes: u32 = 0;
+    let _ = unsafe { WinHttpQueryOption(req.0, WINHTTP_OPTION_URL, None, &mut url_bytes) };
+    if url_bytes > 0 {
+        let words = (url_bytes as usize).div_ceil(2);
+        let mut wide = vec![0u16; words];
+        let mut actual_bytes = (words * 2) as u32;
+        if unsafe {
+            WinHttpQueryOption(
+                req.0,
+                WINHTTP_OPTION_URL,
+                Some(wide.as_mut_ptr().cast()),
+                &mut actual_bytes,
+            )
+        }
+        .is_ok()
+        {
+            let used = ((actual_bytes as usize) / 2).min(wide.len());
+            let end = wide[..used].iter().position(|&c| c == 0).unwrap_or(used);
+            let final_url = String::from_utf16_lossy(&wide[..end]);
+            let final_parsed = validate_download_url(&final_url, allow_loopback_http)
+                .with_context(|| format!("redirected to disallowed URL '{final_url}'"))?;
+            if parsed.is_https {
+                ensure!(
+                    final_parsed.is_https,
+                    "refusing HTTPS-to-HTTP downgrade redirect to '{final_url}'"
+                );
+            }
+        }
+    }
+
+    let mut status: u32 = 0;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    let mut index: u32 = 0;
+    unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&raw mut status).cast()),
+            &mut status_len,
+            &mut index,
+        )
+    }
+    .context("WinHttpQueryHeaders(STATUS_CODE) failed")?;
+    ensure!(
+        (200..300).contains(&status),
+        "download server returned HTTP {status}"
+    );
+
+    let mut content_len: u64 = 0;
+    let mut content_len_size = std::mem::size_of::<u64>() as u32;
+    let mut cl_index: u32 = 0;
+    let content_length = if unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
+            PCWSTR::null(),
+            Some((&raw mut content_len).cast()),
+            &mut content_len_size,
+            &mut cl_index,
+        )
+    }
+    .is_ok()
+    {
+        Some(content_len)
+    } else {
+        None
+    };
+
+    Ok(WinHttpRequestSession {
+        _session: session,
+        _conn: conn,
+        req,
+        content_length,
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn winhttp_download_bytes(
+    parsed: &ValidatedDownloadUrl,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+    allow_loopback_http: bool,
+) -> Result<Vec<u8>> {
+    use windows::Win32::Networking::WinHttp::{WinHttpQueryDataAvailable, WinHttpReadData};
+
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "download cancelled before request"
+    );
+    let session = winhttp_open_request(parsed, allow_loopback_http)?;
+    if let Some(cl) = session.content_length {
+        ensure!(
+            cl <= max_bytes as u64,
+            "response Content-Length ({cl}) exceeds {max_bytes} bytes limit"
+        );
+    }
+
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("download cancelled");
+        }
+        let mut avail: u32 = 0;
+        unsafe { WinHttpQueryDataAvailable(session.req.0, &mut avail) }
+            .context("WinHttpQueryDataAvailable failed")?;
+        if avail == 0 {
+            break;
+        }
+        let to_read = (avail as usize).min(buf.len()) as u32;
+        let mut read: u32 = 0;
+        unsafe { WinHttpReadData(session.req.0, buf.as_mut_ptr().cast(), to_read, &mut read) }
+            .context("WinHttpReadData failed")?;
+        if read == 0 {
+            break;
+        }
+        ensure!(
+            out.len() + read as usize <= max_bytes,
+            "response exceeded {max_bytes} bytes limit"
+        );
+        out.extend_from_slice(&buf[..read as usize]);
+    }
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn winhttp_download_bytes(
+    _parsed: &ValidatedDownloadUrl,
+    _max_bytes: usize,
+    cancel: &AtomicBool,
+    _allow_loopback_http: bool,
+) -> Result<Vec<u8>> {
+    ensure!(!cancel.load(Ordering::Relaxed), "download cancelled");
+    bail!("WinHTTP downloads are only supported on Windows")
+}
+
+#[cfg(windows)]
+pub(crate) fn winhttp_stream_download(
+    parsed: &ValidatedDownloadUrl,
+    mut spec: StreamWriteSpec<'_>,
+    cancel: &AtomicBool,
+    allow_loopback_http: bool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    use windows::Win32::Networking::WinHttp::{WinHttpQueryDataAvailable, WinHttpReadData};
+
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "download cancelled before request"
+    );
+    let session = winhttp_open_request(parsed, allow_loopback_http)?;
+    if let Some(cl) = session.content_length {
+        ensure!(
+            cl <= spec.max_bytes,
+            "download Content-Length ({cl}) exceeds maximum allowed {} bytes",
+            spec.max_bytes
+        );
+        if let Some(expected_size) = spec.expected_size {
+            ensure!(
+                cl == expected_size,
+                "download Content-Length ({cl}) does not match expected size ({expected_size})"
+            );
+        }
+        if spec.total_hint.is_none() {
+            spec.total_hint = Some(cl);
+        }
+    }
+
+    let mut read_chunk = |buf: &mut [u8]| -> Result<usize> {
+        let mut avail: u32 = 0;
+        unsafe { WinHttpQueryDataAvailable(session.req.0, &mut avail) }
+            .context("WinHttpQueryDataAvailable failed")?;
+        if avail == 0 {
+            return Ok(0);
+        }
+        let to_read = (avail as usize).min(buf.len()) as u32;
+        let mut read: u32 = 0;
+        unsafe { WinHttpReadData(session.req.0, buf.as_mut_ptr().cast(), to_read, &mut read) }
+            .context("WinHttpReadData failed")?;
+        Ok(read as usize)
+    };
+
+    stream_verified_to_file(spec, cancel, &mut read_chunk, on_progress)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn winhttp_stream_download(
+    _parsed: &ValidatedDownloadUrl,
+    spec: StreamWriteSpec<'_>,
+    cancel: &AtomicBool,
+    _allow_loopback_http: bool,
+    _on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "download cancelled");
+    let _ = validate_dest_path(spec.dest)?;
+    let _ = normalize_sha256_hex(spec.expected_sha256)?;
+    ensure!(spec.max_bytes > 0, "max_bytes must be non-zero");
+    if let Some(expected) = spec.expected_size {
+        ensure!(expected <= spec.max_bytes, "expected size exceeds limit");
+    }
+    let _ = spec.total_hint;
+    bail!("WinHTTP downloads are only supported on Windows")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "lumen-win-gemma-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        h.finalize_hex()
+    }
+
+    #[test]
+    fn pinned_constants_match_gemma_assets_json_and_mirror_urls() {
+        let raw = include_str!("../../scripts/gemma-assets.json");
+        let parsed: serde_json::Value = serde_json::from_str(raw).expect("valid gemma-assets.json");
+        assert_eq!(parsed["model"]["name"], GEMMA_MODEL_FILENAME);
+        assert_eq!(parsed["model"]["revision"], GEMMA_MODEL_REVISION);
+        assert_eq!(parsed["model"]["size"], GEMMA_MODEL_SIZE);
+        assert_eq!(parsed["model"]["sha256"], GEMMA_MODEL_SHA256);
+
+        assert_eq!(parsed["image_projector"]["name"], GEMMA_PROJECTOR_FILENAME);
+        assert_eq!(
+            parsed["image_projector"]["revision"],
+            GEMMA_PROJECTOR_REVISION
+        );
+        assert_eq!(parsed["image_projector"]["size"], GEMMA_PROJECTOR_SIZE);
+        assert_eq!(parsed["image_projector"]["sha256"], GEMMA_PROJECTOR_SHA256);
+
+        assert!(
+            model_download_url(GemmaMirror::HuggingFace)
+                .starts_with("https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/")
+        );
+        assert!(
+            model_download_url(GemmaMirror::HfMirror)
+                .starts_with("https://hf-mirror.com/ggml-org/embeddinggemma-2-GGUF/")
+        );
+        assert!(
+            projector_download_url(GemmaMirror::HuggingFace).ends_with(GEMMA_PROJECTOR_FILENAME)
+        );
+        assert!(projector_download_url(GemmaMirror::HfMirror).ends_with(GEMMA_PROJECTOR_FILENAME));
+    }
+
+    #[test]
+    fn hardware_capability_struct_and_backend_selection_invariants() {
+        assert_eq!(compute_recommended_backend(true, true), "vulkan");
+        assert_eq!(compute_recommended_backend(true, false), "cpu_avx2");
+        assert_eq!(compute_recommended_backend(false, true), "cpu_avx2");
+        assert_eq!(compute_recommended_backend(false, false), "cpu_avx2");
+
+        let cap = detect_hardware_capability();
+        assert!(
+            cap.recommended_backend == "vulkan" || cap.recommended_backend == "cpu_avx2",
+            "unexpected backend: {}",
+            cap.recommended_backend
+        );
+        if cap.recommended_backend == "vulkan" {
+            assert!(cap.vulkan_available && cap.gpu_name.is_some());
+        }
+    }
+
+    #[test]
+    fn pure_rust_sha256_matches_nist_vectors_and_streaming() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let big = vec![0x5A_u8; 200_000];
+        let mut h = Sha256::new();
+        for chunk in big.chunks(777) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finalize_hex(), sha256_hex(&big));
+    }
+
+    #[test]
+    fn verify_file_size_and_sha256_accepts_valid_and_rejects_tampered() {
+        let dir = unique_temp_dir("verify");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("asset.gguf");
+        let bytes = b"lumen-gemma-test-payload-0123456789";
+        fs::write(&file, bytes).unwrap();
+        let expected_sha = sha256_hex(bytes);
+
+        verify_file_size_and_sha256(&file, bytes.len() as u64, &expected_sha)
+            .expect("exact match passes");
+        verify_file_size_and_sha256(
+            &file,
+            bytes.len() as u64,
+            &expected_sha.to_ascii_uppercase(),
+        )
+        .expect("uppercase SHA-256 passes");
+
+        // Wrong size fails before/during verification.
+        assert!(verify_file_size_and_sha256(&file, bytes.len() as u64 + 1, &expected_sha).is_err());
+
+        // Tampered content with same size fails SHA-256 check.
+        let mut tampered = bytes.to_vec();
+        tampered[0] ^= 0xFF;
+        fs::write(&file, &tampered).unwrap();
+        let err = verify_file_size_and_sha256(&file, bytes.len() as u64, &expected_sha)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_gemma_home_is_read_only_and_detects_present_assets() {
+        let root = unique_temp_dir("inspect");
+        let missing_home = root.join("never-created");
+        let empty_status = inspect_gemma_home(&missing_home);
+        assert!(!missing_home.exists(), "inspect must never create dirs");
+        assert!(!empty_status.has_model);
+        assert!(!empty_status.has_projector);
+        assert!(!empty_status.has_runtime);
+        assert_eq!(empty_status.expected_model_size, GEMMA_MODEL_SIZE);
+        assert_eq!(empty_status.expected_projector_size, GEMMA_PROJECTOR_SIZE);
+
+        fs::create_dir_all(missing_home.join("runtime")).unwrap();
+        fs::write(missing_home.join("runtime").join("llama-server.exe"), b"MZ").unwrap();
+        // Wrong size model should not mark has_model true, though model_size_bytes is reported.
+        fs::write(missing_home.join(GEMMA_MODEL_FILENAME), b"partial").unwrap();
+
+        let partial = inspect_gemma_home(&missing_home);
+        assert!(!partial.has_model);
+        assert_eq!(partial.model_size_bytes, Some(7));
+        assert!(!partial.has_projector);
+        assert!(partial.has_runtime);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn url_validation_enforces_https_and_loopback_override() {
+        let valid = validate_download_url(GEMMA_HF_MODEL_URL, false).expect("HF https allowed");
+        assert!(valid.is_https);
+        assert_eq!(valid.host, "huggingface.co");
+        assert_eq!(valid.port, 443);
+
+        // Plain HTTP rejected by default, even on loopback.
+        assert!(validate_download_url("http://127.0.0.1:8080/model.gguf", false).is_err());
+        assert!(validate_download_url("http://[::1]:8080/model.gguf", false).is_err());
+        assert!(validate_download_url("http://example.com/model.gguf", false).is_err());
+        assert!(validate_download_url("http://example.com/model.gguf", true).is_err());
+        assert!(validate_download_url("http://localhost:8080/model.gguf", true).is_err());
+        assert!(validate_download_url("file:///C:/evil.gguf", true).is_err());
+
+        // Loopback HTTP allowed ONLY when explicit flag is true.
+        let lb4 = validate_download_url("http://127.0.0.1:8080/model.gguf", true).unwrap();
+        assert!(!lb4.is_https);
+        assert_eq!(lb4.host, "127.0.0.1");
+        assert_eq!(lb4.port, 8080);
+
+        let lb6 = validate_download_url("http://[::1]:9000/model.gguf", true).unwrap();
+        assert!(!lb6.is_https);
+        assert_eq!(lb6.host, "[::1]");
+        assert_eq!(lb6.port, 9000);
+
+        // Reject traversal, userinfo, whitespace, and backslashes.
+        assert!(validate_download_url("https://huggingface.co/../evil.gguf", false).is_err());
+        assert!(validate_download_url("https://huggingface.co/%2e%2e/evil.gguf", false).is_err());
+        assert!(validate_download_url("https://user@huggingface.co/model.gguf", false).is_err());
+        assert!(validate_download_url("https://huggingface.co/a\\b.gguf", false).is_err());
+        assert!(validate_download_url("https://huggingface.co/model.gguf#frag", false).is_err());
+    }
+
+    #[test]
+    fn override_manifest_validation_respects_https_and_size_rules() {
+        let sha = "a".repeat(64);
+        let good = format!(
+            r#"{{
+                "model": {{ "url": "https://mirror.example.com/model.gguf", "sha256": "{sha}", "size": 1234 }}
+            }}"#
+        );
+        let parsed = parse_override_manifest(good.as_bytes(), false).expect("valid manifest");
+        assert_eq!(parsed.model.unwrap().size, 1234);
+
+        let bad_http = format!(
+            r#"{{
+                "model": {{ "url": "http://127.0.0.1:8080/model.gguf", "sha256": "{sha}", "size": 1234 }}
+            }}"#
+        );
+        assert!(parse_override_manifest(bad_http.as_bytes(), false).is_err());
+        assert!(parse_override_manifest(bad_http.as_bytes(), true).is_ok());
+
+        let zero_size = format!(
+            r#"{{
+                "model": {{ "url": "https://mirror.example.com/model.gguf", "sha256": "{sha}", "size": 0 }}
+            }}"#
+        );
+        assert!(parse_override_manifest(zero_size.as_bytes(), false).is_err());
+    }
+
+    #[test]
+    fn streaming_download_verifies_hash_cancels_cleanly_and_never_leaves_part_files() {
+        let dir = unique_temp_dir("stream");
+        let dest = dir.join("Gemma2").join("test-model.gguf");
+        let payload = vec![0x42_u8; 150_000];
+        let expected_sha = sha256_hex(&payload);
+        let cancel = AtomicBool::new(false);
+
+        let mut cursor = Cursor::new(payload.clone());
+        let mut progress_events = Vec::new();
+        stream_verified_to_file(
+            StreamWriteSpec {
+                dest: &dest,
+                expected_size: Some(payload.len() as u64),
+                max_bytes: payload.len() as u64,
+                expected_sha256: &expected_sha,
+                total_hint: Some(payload.len() as u64),
+            },
+            &cancel,
+            &mut |buf| {
+                let take = buf.len().min(32_768);
+                Ok(cursor.read(&mut buf[..take])?)
+            },
+            &mut |done, total| progress_events.push((done, total)),
+        )
+        .expect("verified stream succeeds");
+
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert!(!dest.with_file_name("test-model.gguf.part").exists());
+        assert!(progress_events.last().is_some_and(
+            |&(done, total)| done == payload.len() as u64 && total == payload.len() as u64
+        ));
+
+        // Tampered payload fails SHA-256 BEFORE replacing existing valid destination.
+        let mut tampered = payload.clone();
+        tampered[100] ^= 0x01;
+        let mut bad_cursor = Cursor::new(tampered);
+        let err = stream_verified_to_file(
+            StreamWriteSpec {
+                dest: &dest,
+                expected_size: Some(payload.len() as u64),
+                max_bytes: payload.len() as u64,
+                expected_sha256: &expected_sha,
+                total_hint: Some(payload.len() as u64),
+            },
+            &cancel,
+            &mut |buf| Ok(bad_cursor.read(buf)?),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("SHA-256 verification failed"));
+        assert_eq!(fs::read(&dest).unwrap(), payload);
+        assert!(!dest.with_file_name("test-model.gguf.part").exists());
+
+        // Mid-stream cancellation cleans up .part file and preserves dest.
+        let cancel_mid = AtomicBool::new(false);
+        let mut cancel_cursor = Cursor::new(payload.clone());
+        let mut chunks_read = 0usize;
+        let cancel_err = stream_verified_to_file(
+            StreamWriteSpec {
+                dest: &dest,
+                expected_size: Some(payload.len() as u64),
+                max_bytes: payload.len() as u64,
+                expected_sha256: &expected_sha,
+                total_hint: Some(payload.len() as u64),
+            },
+            &cancel_mid,
+            &mut |buf| {
+                chunks_read += 1;
+                if chunks_read == 2 {
+                    cancel_mid.store(true, Ordering::Relaxed);
+                }
+                let take = buf.len().min(32_768);
+                Ok(cancel_cursor.read(&mut buf[..take])?)
+            },
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(cancel_err.to_string().contains("cancelled"));
+        assert!(!dest.with_file_name("test-model.gguf.part").exists());
+
+        // Cancelled before start fails immediately even via download_verified_file.
+        let pre_cancel = AtomicBool::new(true);
+        let pre_err = download_verified_file(
+            GEMMA_HF_MODEL_URL,
+            &dest,
+            GEMMA_MODEL_SIZE,
+            GEMMA_MODEL_SHA256,
+            &pre_cancel,
+            false,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(pre_err.to_string().contains("cancelled"));
+
+        // Plain HTTP URL is rejected before download starts.
+        assert!(
+            download_verified_file(
+                "http://127.0.0.1:8080/model.gguf",
+                &dest,
+                16,
+                &"a".repeat(64),
+                &cancel,
+                false,
+                |_, _| {},
+            )
+            .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("symlink-asset.gguf");
+            std::os::unix::fs::symlink(&dest, &link).unwrap();
+            assert!(
+                verify_file_size_and_sha256(&link, payload.len() as u64, &expected_sha).is_err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

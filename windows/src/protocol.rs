@@ -1,0 +1,1449 @@
+//! Typed JSON message contract and panel sizing geometry shared between the
+//! Win32 host and the WebView2 frontend.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Primary Enter behavior when activating a file search result.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultFileAction {
+    #[default]
+    Open,
+    Reveal,
+}
+
+/// Active directory scope crumb shown above or inside the search bar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeBreadcrumb {
+    pub path: String,
+    pub name: String,
+}
+
+/// Messages sent from the WebView2 UI to the native Rust host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiToHost {
+    Ready,
+    QueryChanged {
+        query: String,
+        #[serde(default)]
+        scope_stack: Vec<ScopeBreadcrumb>,
+        #[serde(default)]
+        mode: Option<String>,
+    },
+    MoveSelection {
+        delta: i32,
+    },
+    Activate {
+        index: usize,
+        #[serde(default)]
+        alternate: bool,
+    },
+    ToggleContextMenu,
+    RunContextAction {
+        action_id: String,
+        path: String,
+    },
+    PushFolderScope {
+        path: String,
+        name: String,
+    },
+    PopFolderScope,
+    ToggleInlinePreview,
+    OpenFloatingPreview,
+    CloseFloatingPreview,
+    ClosePanel,
+    QuickSwitchSelect {
+        path: String,
+        is_dir: bool,
+    },
+    QuickSwitchDismiss,
+    SetDefaultFileAction {
+        action: DefaultFileAction,
+    },
+    SetFolderAlias {
+        alias: String,
+        path: String,
+    },
+    RemoveFolderAlias {
+        alias: String,
+    },
+    #[serde(rename = "set_hotkey")]
+    SetHotKey {
+        modifiers: u32,
+        vk: u32,
+    },
+    ImeComposition {
+        active: bool,
+    },
+    PreviewSheetSelect {
+        index: usize,
+    },
+    HydrateAndPreview {
+        path: String,
+        #[serde(default)]
+        floating: bool,
+    },
+    CancelPreviewHydration,
+    OpenSettings {
+        #[serde(default)]
+        tab: Option<String>,
+    },
+    RequestSettingsSnapshot,
+    StripCapturedContext,
+    SetThemeMode {
+        mode: String,
+    },
+    SetLocale {
+        #[serde(default)]
+        locale: Option<String>,
+    },
+    SetLaunchAtLogin {
+        enabled: bool,
+    },
+    SetClipboardConfig {
+        enabled: bool,
+        limit: usize,
+    },
+    ClipboardAction {
+        action: String,
+        #[serde(default)]
+        id: Option<String>,
+    },
+    SetSelectionEnabled {
+        enabled: bool,
+    },
+    SetBookmarksEnabled {
+        enabled: bool,
+    },
+    SetCurrencyAutoRefresh {
+        enabled: bool,
+    },
+    RefreshCurrencyRates,
+    SaveSnippet {
+        #[serde(default)]
+        id: Option<String>,
+        title: String,
+        alias: String,
+        content: String,
+        #[serde(default)]
+        pinned_to_home: bool,
+    },
+    DeleteSnippet {
+        id: String,
+    },
+    ToggleSnippetPin {
+        id: String,
+    },
+    PickFolderFor {
+        target: String,
+    },
+    PickFileForDiagnosis,
+    ApplyIndexScope {
+        scope: IndexScopeView,
+    },
+    TriggerReindex,
+    VolumeAction {
+        action: String,
+        path: String,
+    },
+    RemoveQuickSwitchPin {
+        path: String,
+    },
+    AddQuickSwitchPin {
+        path: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    SaveAiProvider {
+        #[serde(default)]
+        id: Option<String>,
+        name: String,
+        base_url: String,
+        model: String,
+        #[serde(default)]
+        api_key: Option<String>,
+        #[serde(default)]
+        clear_api_key: bool,
+        #[serde(default)]
+        set_active: bool,
+    },
+    DeleteAiProvider {
+        id: String,
+    },
+    SetTranslationTargetLang {
+        lang: String,
+    },
+    TestAiProvider {
+        id: String,
+    },
+    FetchAiModels {
+        base_url: String,
+        #[serde(default)]
+        api_key: Option<String>,
+    },
+    RunAiPrompt {
+        mode: String,
+        text: String,
+        #[serde(default)]
+        target_lang: Option<String>,
+    },
+    CancelAiPrompt,
+    ApplyAiResult {
+        action: String,
+        text: String,
+    },
+    SetScriptsConfig {
+        enabled: bool,
+        #[serde(default)]
+        folder: Option<String>,
+    },
+    RefreshScripts,
+    OpenDataDir,
+    SetMftAcceleration {
+        enabled: bool,
+    },
+    SetGemmaSemanticEnabled {
+        enabled: bool,
+    },
+    RefreshGemmaStatus,
+    DownloadGemmaAssets {
+        #[serde(default = "default_true_flag")]
+        include_projector: bool,
+    },
+    CancelGemmaDownload,
+    TriggerGemmaIndex,
+    OpenGemmaDir,
+    CheckForUpdates,
+    DownloadVerifiedUpdate,
+    OpenReleasesPage,
+    LaunchVerifiedUpdate,
+}
+
+/// Messages pushed from the native Rust host to the WebView2 UI.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostToUi {
+    StateUpdate {
+        query: String,
+        scope_stack: Vec<ScopeBreadcrumb>,
+        results: Vec<ResultRow>,
+        selected_index: usize,
+        panel_mode: String,
+        overlay: OverlayState,
+        file_dialog_banner: Option<FileDialogBanner>,
+        quick_switch_folders: Vec<QuickSwitchFolder>,
+        hotkey_status: HotKeyStatusView,
+        default_file_action: DefaultFileAction,
+        dark_mode: bool,
+        locale: String,
+        index_status: IndexStatusView,
+        #[serde(default)]
+        captured_context: Option<CapturedContextView>,
+        #[serde(default)]
+        pinned_snippets: Vec<SnippetItemView>,
+        #[serde(default)]
+        theme_mode: String,
+    },
+    InlinePreviewUpdate {
+        state: PreviewUiState,
+    },
+    ContextMenuUpdate {
+        open: bool,
+        items: Vec<ContextActionItem>,
+    },
+    Toast {
+        message: String,
+        is_error: bool,
+    },
+    SettingsSnapshot(Box<SettingsSnapshot>),
+    AiModelsResult {
+        models: Vec<String>,
+        error: Option<String>,
+    },
+    AiStreamUpdate(TranslationStateView),
+    ScriptOutput(ScriptOutputView),
+    PickedFolder {
+        target: String,
+        path: String,
+    },
+}
+
+/// Discriminator for a row displayed in the launcher result list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultKind {
+    File,
+    App,
+    Calculation,
+    WebQuicklink,
+    SystemAction,
+    QuickSwitchFolder,
+    Snippet,
+    ClipboardItem,
+    Bookmark,
+    WindowAction,
+    Script,
+    Dictionary,
+    Translation,
+    QuickAnswer,
+    Settings,
+}
+
+/// Unified result row serialized from the Rust search pipeline to the UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultRow {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub path: Option<String>,
+    pub kind: ResultKind,
+    pub availability: Option<String>,
+    pub category_badge: Option<String>,
+    pub icon_data_uri: Option<String>,
+    pub symbol: Option<String>,
+    pub snippet: Option<String>,
+    pub has_preview: bool,
+    #[serde(default)]
+    pub highlight_ranges: Vec<(usize, usize)>,
+}
+
+/// Active secondary overlay rendered over or alongside the results list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OverlayState {
+    #[default]
+    None,
+    ContextMenu {
+        count: usize,
+    },
+    InlinePreview {
+        path: String,
+    },
+}
+
+/// Banner indicating an active native Open/Save dialog ready for Quick Switch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDialogBanner {
+    pub app_name: String,
+    /// `"open"` or `"save"`.
+    pub kind: String,
+}
+
+/// Candidate folder surfaced in Quick Switch mode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickSwitchFolder {
+    pub path: String,
+    pub name: String,
+    pub pinned: bool,
+}
+
+/// Display status of the global launcher shortcut registration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotKeyStatusView {
+    pub active: bool,
+    pub shortcut: String,
+    pub conflict: Option<String>,
+}
+
+/// Summary of local catalog readiness and indexing state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexStatusView {
+    pub ready: bool,
+    pub indexing: bool,
+    pub total_items: u64,
+    pub message: Option<String>,
+}
+
+/// Lifecycle state for the inline or floating local document preview pane.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PreviewUiState {
+    #[default]
+    Hidden,
+    Loading {
+        path: String,
+    },
+    Ready(PreviewPayload),
+    Placeholder {
+        name: String,
+        path: String,
+        provider: String,
+    },
+    Downloading {
+        name: String,
+        path: String,
+        provider: String,
+        progress: Option<u8>,
+    },
+    Unavailable {
+        path: String,
+        reason: String,
+    },
+}
+
+/// Frontmost selection or clipboard context captured when opening the launcher.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedContextView {
+    pub kind: String,
+    pub preview: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub can_replace: bool,
+    #[serde(default)]
+    pub char_count: usize,
+}
+
+/// User-defined reusable text snippet view serialized to the UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetItemView {
+    pub id: String,
+    pub title: String,
+    pub alias: String,
+    pub content: String,
+    #[serde(default)]
+    pub pinned_to_home: bool,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Clipboard history entry serialized to the UI and settings window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardItemView {
+    pub id: String,
+    pub kind: String,
+    pub preview: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub source_app: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub captured_at: u64,
+}
+
+/// Removable or network volume exposed in index settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalVolumeView {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    #[serde(default)]
+    pub protocol_badge: Option<String>,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub indexed: bool,
+    #[serde(default)]
+    pub needs_refresh: bool,
+}
+
+/// Configured OpenAI-compatible AI/translation provider metadata (never exposes secret keys).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranslationProviderView {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Live translation or quick-answer streaming state pushed to the UI.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslationStateView {
+    pub mode: String,
+    pub status: String,
+    pub source_text: String,
+    pub target_lang: String,
+    pub output: String,
+    pub error: Option<String>,
+    pub provider_name: Option<String>,
+    pub model: Option<String>,
+    pub can_replace: bool,
+}
+
+/// Discovered user script entry exposed to launcher search and settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptEntryView {
+    pub id: String,
+    pub title: String,
+    pub alias: String,
+    pub description: String,
+    pub path: String,
+    pub mode: String,
+    #[serde(default)]
+    pub argument: Option<String>,
+}
+
+/// Captured stdout/stderr output from executing a custom user script.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptOutputView {
+    pub script_id: String,
+    pub title: String,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Per-file indexing diagnosis returned by `PickFileForDiagnosis`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiagnosisView {
+    pub path: String,
+    pub name: String,
+    pub text: String,
+    pub semantic: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+/// Configurable file-name and content indexing scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexScopeView {
+    pub roots: Vec<String>,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub documents: bool,
+    pub content_roots: Vec<String>,
+    #[serde(default)]
+    pub image_ocr: bool,
+    #[serde(default = "default_true_flag")]
+    pub enable_images: bool,
+}
+
+impl Default for IndexScopeView {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            allow: Vec::new(),
+            deny: Vec::new(),
+            documents: false,
+            content_roots: Vec::new(),
+            image_ocr: false,
+            enable_images: true,
+        }
+    }
+}
+
+/// Hardware acceleration, asset presence, and vector coverage for local EmbeddingGemma 2.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalGemmaStatusView {
+    pub vulkan_available: bool,
+    pub gpu_name: Option<String>,
+    pub vram_mb: u64,
+    pub avx2_available: bool,
+    pub recommended_backend: String,
+    pub home_dir: String,
+    pub has_model: bool,
+    pub has_projector: bool,
+    pub has_runtime: bool,
+    pub semantic_chunks: u64,
+    pub image_vectors: u64,
+    pub downloading: bool,
+    pub indexing: bool,
+    pub download_progress_pct: Option<u8>,
+    pub status_message: Option<String>,
+}
+
+/// Offline `Windows.Media.Ocr` availability and installed recognizer languages.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageOcrStatusView {
+    pub available: bool,
+    pub languages: Vec<String>,
+}
+
+/// Non-elevated NTFS MFT access state for one fixed Windows drive.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MftVolumeView {
+    pub drive_letter: String,
+    pub root_path: String,
+    pub volume_label: String,
+    pub filesystem: String,
+    pub mft_accessible: bool,
+    pub access_state: String,
+    pub fallback_reason: Option<String>,
+}
+
+/// Opt-in NTFS MFT fast indexing status and per-drive diagnostics.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MftStatusView {
+    pub enabled: bool,
+    pub volumes: Vec<MftVolumeView>,
+}
+
+/// Windows release update check, SHA-256 verification, and installer readiness state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateStatusView {
+    pub state: String,
+    pub latest_version: Option<String>,
+    pub notes: Option<String>,
+    pub download_url: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub installer_path: Option<String>,
+    pub sha256_verified: bool,
+    pub error: Option<String>,
+}
+
+/// Complete settings state snapshot pushed to the native Settings WebView2 window.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SettingsSnapshot {
+    pub app_version: String,
+    pub theme_mode: String,
+    pub dark_mode: bool,
+    pub locale: Option<String>,
+    pub launch_at_login: bool,
+    pub default_file_action: DefaultFileAction,
+    pub hotkey_status: Option<HotKeyStatusView>,
+    pub hotkey_modifiers: u32,
+    pub hotkey_vk: u32,
+    pub folder_aliases: BTreeMap<String, String>,
+    pub quick_switch_folders: Vec<QuickSwitchFolder>,
+    pub clipboard_enabled: bool,
+    pub clipboard_limit: usize,
+    pub clipboard_items: Vec<ClipboardItemView>,
+    pub selection_enabled: bool,
+    pub bookmarks_enabled: bool,
+    pub currency_auto_refresh: bool,
+    pub currency_updated_at: Option<u64>,
+    pub snippets: Vec<SnippetItemView>,
+    pub index_scope: IndexScopeView,
+    pub index_status: Option<IndexStatusView>,
+    pub file_diagnosis: Option<FileDiagnosisView>,
+    pub external_volumes: Vec<ExternalVolumeView>,
+    pub ai_providers: Vec<TranslationProviderView>,
+    pub translation_target_lang: String,
+    pub scripts_enabled: bool,
+    pub scripts_folder: Option<String>,
+    pub scripts: Vec<ScriptEntryView>,
+    pub data_dir: String,
+    pub gemma_status: LocalGemmaStatusView,
+    pub ocr_status: ImageOcrStatusView,
+    pub mft_status: MftStatusView,
+    pub mft_acceleration_enabled: bool,
+    pub gemma_semantic_enabled: bool,
+    pub auto_check_updates: bool,
+    pub update_status: UpdateStatusView,
+}
+
+/// Rendered preview package metadata served over the isolated virtual origin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewPayload {
+    pub path: String,
+    pub title: String,
+    pub format: String,
+    pub token: String,
+    pub url: String,
+    pub csp_nonce: String,
+    pub viewport_height: i32,
+    pub match_count: usize,
+    #[serde(default)]
+    pub sheet_names: Vec<String>,
+    #[serde(default)]
+    pub active_sheet: usize,
+}
+
+/// Entry shown in the keyboard-accessible context action menu (`Ctrl+K` / `Alt+Enter`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextActionItem {
+    pub id: String,
+    pub label: String,
+    pub shortcut: Option<String>,
+    pub destructive: bool,
+}
+
+/// Fixed DPI-independent pixel geometry constants matching Lumen's launcher layout.
+pub struct PanelGeometry;
+
+impl PanelGeometry {
+    pub const DEFAULT_WIDTH: i32 = 680;
+    pub const PREVIEW_WIDTH: i32 = 860;
+    pub const HEADER_HEIGHT: i32 = 56;
+    pub const FOOTER_HEIGHT: i32 = 28;
+    pub const MAX_VISIBLE_ROWS: usize = 8;
+    pub const ROW_HEIGHT: i32 = 44;
+    pub const PREVIEW_ROW_HEIGHT: i32 = 60;
+    pub const EMPTY_HEIGHT: i32 = 56;
+    pub const INLINE_PREVIEW_MIN_HEIGHT: i32 = 420;
+    pub const BANNER_HEIGHT: i32 = 34;
+
+    /// Returns the expected logical height for a single result row.
+    pub fn row_height(row: &ResultRow) -> i32 {
+        if row.has_preview {
+            Self::PREVIEW_ROW_HEIGHT
+        } else {
+            Self::ROW_HEIGHT
+        }
+    }
+
+    /// Computes logical `(width, height)` for the launcher window from the visible rows and overlay.
+    pub fn compute_size(
+        visible_rows: &[ResultRow],
+        overlay: &OverlayState,
+        has_banner: bool,
+        empty_query: bool,
+    ) -> (i32, i32) {
+        let width = match overlay {
+            OverlayState::InlinePreview { .. } => Self::PREVIEW_WIDTH,
+            OverlayState::None | OverlayState::ContextMenu { .. } => Self::DEFAULT_WIDTH,
+        };
+
+        let shell = Self::HEADER_HEIGHT
+            + Self::FOOTER_HEIGHT
+            + if has_banner { Self::BANNER_HEIGHT } else { 0 };
+
+        let body = match overlay {
+            OverlayState::ContextMenu { count } => {
+                ((*count).min(Self::MAX_VISIBLE_ROWS) as i32) * Self::ROW_HEIGHT
+            }
+            OverlayState::InlinePreview { .. } => {
+                let rows_height: i32 = visible_rows
+                    .iter()
+                    .take(Self::MAX_VISIBLE_ROWS)
+                    .map(Self::row_height)
+                    .sum();
+                rows_height.max(Self::INLINE_PREVIEW_MIN_HEIGHT)
+            }
+            OverlayState::None => {
+                if visible_rows.is_empty() {
+                    if empty_query { 0 } else { Self::EMPTY_HEIGHT }
+                } else {
+                    visible_rows
+                        .iter()
+                        .take(Self::MAX_VISIBLE_ROWS)
+                        .map(Self::row_height)
+                        .sum()
+                }
+            }
+        };
+
+        (width, shell + body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_row(id: &str, kind: ResultKind, has_preview: bool) -> ResultRow {
+        ResultRow {
+            id: id.to_string(),
+            title: "Budget 2026.xlsx".to_string(),
+            subtitle: r"C:\Users\alice\Documents".to_string(),
+            path: Some(r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string()),
+            kind,
+            availability: Some("local".to_string()),
+            category_badge: Some("XLSX".to_string()),
+            icon_data_uri: None,
+            symbol: Some("table".to_string()),
+            snippet: has_preview.then(|| "Quarterly revenue".to_string()),
+            has_preview,
+            highlight_ranges: vec![(0, 6)],
+        }
+    }
+
+    #[test]
+    fn ui_to_host_roundtrips_all_variants() {
+        let messages = vec![
+            UiToHost::Ready,
+            UiToHost::QueryChanged {
+                query: "budget".to_string(),
+                scope_stack: vec![ScopeBreadcrumb {
+                    path: r"C:\Users\alice\Documents".to_string(),
+                    name: "Documents".to_string(),
+                }],
+                mode: Some("text".to_string()),
+            },
+            UiToHost::MoveSelection { delta: -1 },
+            UiToHost::Activate {
+                index: 2,
+                alternate: true,
+            },
+            UiToHost::ToggleContextMenu,
+            UiToHost::RunContextAction {
+                action_id: "reveal".to_string(),
+                path: r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string(),
+            },
+            UiToHost::PushFolderScope {
+                path: r"C:\Users\alice\Documents".to_string(),
+                name: "Documents".to_string(),
+            },
+            UiToHost::PopFolderScope,
+            UiToHost::ToggleInlinePreview,
+            UiToHost::OpenFloatingPreview,
+            UiToHost::CloseFloatingPreview,
+            UiToHost::ClosePanel,
+            UiToHost::QuickSwitchSelect {
+                path: r"C:\Users\alice\Downloads".to_string(),
+                is_dir: true,
+            },
+            UiToHost::QuickSwitchDismiss,
+            UiToHost::SetDefaultFileAction {
+                action: DefaultFileAction::Reveal,
+            },
+            UiToHost::SetFolderAlias {
+                alias: "docs".to_string(),
+                path: r"C:\Users\alice\Documents".to_string(),
+            },
+            UiToHost::RemoveFolderAlias {
+                alias: "docs".to_string(),
+            },
+            UiToHost::SetHotKey {
+                modifiers: 0x0001,
+                vk: 0x20,
+            },
+            UiToHost::ImeComposition { active: true },
+            UiToHost::PreviewSheetSelect { index: 1 },
+            UiToHost::HydrateAndPreview {
+                path: r"C:\Users\alice\OneDrive\Cloud.docx".to_string(),
+                floating: true,
+            },
+            UiToHost::CancelPreviewHydration,
+            UiToHost::OpenSettings {
+                tab: Some("ai".to_string()),
+            },
+            UiToHost::RequestSettingsSnapshot,
+            UiToHost::StripCapturedContext,
+            UiToHost::SetThemeMode {
+                mode: "dark".to_string(),
+            },
+            UiToHost::SetLocale {
+                locale: Some("zh-CN".to_string()),
+            },
+            UiToHost::SetLaunchAtLogin { enabled: true },
+            UiToHost::SetClipboardConfig {
+                enabled: true,
+                limit: 200,
+            },
+            UiToHost::ClipboardAction {
+                action: "pin".to_string(),
+                id: Some("clip-1".to_string()),
+            },
+            UiToHost::SetSelectionEnabled { enabled: true },
+            UiToHost::SetBookmarksEnabled { enabled: false },
+            UiToHost::SetCurrencyAutoRefresh { enabled: true },
+            UiToHost::RefreshCurrencyRates,
+            UiToHost::SaveSnippet {
+                id: Some("snip-1".to_string()),
+                title: "Standup".to_string(),
+                alias: "!standup".to_string(),
+                content: "Yesterday / Today / Blockers".to_string(),
+                pinned_to_home: true,
+            },
+            UiToHost::DeleteSnippet {
+                id: "snip-1".to_string(),
+            },
+            UiToHost::ToggleSnippetPin {
+                id: "snip-1".to_string(),
+            },
+            UiToHost::PickFolderFor {
+                target: "scripts".to_string(),
+            },
+            UiToHost::PickFileForDiagnosis,
+            UiToHost::ApplyIndexScope {
+                scope: IndexScopeView {
+                    roots: vec![r"C:\Users\alice\Documents".to_string()],
+                    allow: vec![r"C:\Users\alice\Projects".to_string()],
+                    deny: vec![r"C:\Users\alice\Documents\Private".to_string()],
+                    documents: true,
+                    content_roots: vec![r"C:\Users\alice\Documents".to_string()],
+                    image_ocr: true,
+                    enable_images: false,
+                },
+            },
+            UiToHost::TriggerReindex,
+            UiToHost::VolumeAction {
+                action: "index".to_string(),
+                path: r"E:\".to_string(),
+            },
+            UiToHost::RemoveQuickSwitchPin {
+                path: r"C:\Users\alice\Downloads".to_string(),
+            },
+            UiToHost::AddQuickSwitchPin {
+                path: r"D:\Work".to_string(),
+                name: Some("Work".to_string()),
+            },
+            UiToHost::SaveAiProvider {
+                id: Some("prov-1".to_string()),
+                name: "Local oMLX".to_string(),
+                base_url: "http://127.0.0.1:8000/v1".to_string(),
+                model: "qwen3".to_string(),
+                api_key: Some("sk-secret".to_string()),
+                clear_api_key: false,
+                set_active: true,
+            },
+            UiToHost::DeleteAiProvider {
+                id: "prov-1".to_string(),
+            },
+            UiToHost::SetTranslationTargetLang {
+                lang: "simplified_chinese".to_string(),
+            },
+            UiToHost::TestAiProvider {
+                id: "prov-1".to_string(),
+            },
+            UiToHost::FetchAiModels {
+                base_url: "https://api.example.com/v1".to_string(),
+                api_key: None,
+            },
+            UiToHost::RunAiPrompt {
+                mode: "translate".to_string(),
+                text: "Hello world".to_string(),
+                target_lang: Some("japanese".to_string()),
+            },
+            UiToHost::CancelAiPrompt,
+            UiToHost::ApplyAiResult {
+                action: "replace".to_string(),
+                text: "こんにちは世界".to_string(),
+            },
+            UiToHost::SetScriptsConfig {
+                enabled: true,
+                folder: Some(r"C:\Users\alice\.lumen\scripts".to_string()),
+            },
+            UiToHost::RefreshScripts,
+            UiToHost::OpenDataDir,
+            UiToHost::SetMftAcceleration { enabled: true },
+            UiToHost::SetGemmaSemanticEnabled { enabled: true },
+            UiToHost::RefreshGemmaStatus,
+            UiToHost::DownloadGemmaAssets {
+                include_projector: true,
+            },
+            UiToHost::DownloadGemmaAssets {
+                include_projector: false,
+            },
+            UiToHost::CancelGemmaDownload,
+            UiToHost::TriggerGemmaIndex,
+            UiToHost::OpenGemmaDir,
+            UiToHost::CheckForUpdates,
+            UiToHost::DownloadVerifiedUpdate,
+            UiToHost::OpenReleasesPage,
+            UiToHost::LaunchVerifiedUpdate,
+        ];
+
+        for msg in messages {
+            let json = serde_json::to_string(&msg).expect("serialize UiToHost");
+            let decoded: UiToHost = serde_json::from_str(&json).expect("deserialize UiToHost");
+            assert_eq!(decoded, msg);
+        }
+
+        let tagged: UiToHost =
+            serde_json::from_str(r#"{"type":"query_changed","query":"abc"}"#).unwrap();
+        assert_eq!(
+            tagged,
+            UiToHost::QueryChanged {
+                query: "abc".to_string(),
+                scope_stack: Vec::new(),
+                mode: None,
+            }
+        );
+
+        let open_settings: UiToHost = serde_json::from_str(r#"{"type":"open_settings"}"#).unwrap();
+        assert_eq!(open_settings, UiToHost::OpenSettings { tab: None });
+
+        let dl_default: UiToHost =
+            serde_json::from_str(r#"{"type":"download_gemma_assets"}"#).unwrap();
+        assert_eq!(
+            dl_default,
+            UiToHost::DownloadGemmaAssets {
+                include_projector: true
+            }
+        );
+
+        let default_scope = IndexScopeView::default();
+        assert!(!default_scope.image_ocr);
+        assert!(default_scope.enable_images);
+        let legacy_scope: IndexScopeView = serde_json::from_str(
+            r#"{"roots":["C:\\Users\\alice"],"allow":[],"deny":[],"documents":true,"content_roots":[]}"#,
+        )
+        .unwrap();
+        assert!(!legacy_scope.image_ocr);
+        assert!(legacy_scope.enable_images);
+
+        let legacy_snapshot: SettingsSnapshot = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_snapshot.app_version, "");
+        assert!(!legacy_snapshot.mft_acceleration_enabled);
+        assert!(!legacy_snapshot.gemma_semantic_enabled);
+        assert!(!legacy_snapshot.auto_check_updates);
+        assert!(legacy_snapshot.index_scope.enable_images);
+        assert!(!legacy_snapshot.index_scope.image_ocr);
+        assert_eq!(
+            legacy_snapshot.gemma_status,
+            LocalGemmaStatusView::default()
+        );
+        assert_eq!(legacy_snapshot.ocr_status, ImageOcrStatusView::default());
+        assert_eq!(legacy_snapshot.mft_status, MftStatusView::default());
+        assert_eq!(legacy_snapshot.update_status, UpdateStatusView::default());
+    }
+
+    #[test]
+    fn host_to_ui_and_preview_states_roundtrip() {
+        let rows = vec![
+            sample_row("1", ResultKind::File, true),
+            sample_row("2", ResultKind::App, false),
+            sample_row("3", ResultKind::Calculation, false),
+            sample_row("4", ResultKind::WebQuicklink, false),
+            sample_row("5", ResultKind::SystemAction, false),
+            sample_row("6", ResultKind::QuickSwitchFolder, false),
+            sample_row("7", ResultKind::Snippet, false),
+            sample_row("8", ResultKind::ClipboardItem, false),
+            sample_row("9", ResultKind::Bookmark, false),
+            sample_row("10", ResultKind::WindowAction, false),
+            sample_row("11", ResultKind::Script, false),
+            sample_row("12", ResultKind::Dictionary, false),
+            sample_row("13", ResultKind::Translation, false),
+            sample_row("14", ResultKind::QuickAnswer, false),
+            sample_row("15", ResultKind::Settings, false),
+        ];
+
+        let snippet = SnippetItemView {
+            id: "snip-1".to_string(),
+            title: "Greeting".to_string(),
+            alias: "!hi".to_string(),
+            content: "Hello {{clipboard}}".to_string(),
+            pinned_to_home: true,
+            updated_at: 1_760_000_000,
+        };
+
+        let captured_context = CapturedContextView {
+            kind: "selected_text".to_string(),
+            preview: "Quarterly metrics".to_string(),
+            text: Some("Quarterly metrics".to_string()),
+            paths: Vec::new(),
+            app_name: Some("Notepad".to_string()),
+            can_replace: true,
+            char_count: 17,
+        };
+
+        let state_update = HostToUi::StateUpdate {
+            query: "budget".to_string(),
+            scope_stack: vec![ScopeBreadcrumb {
+                path: r"C:\Users\alice".to_string(),
+                name: "alice".to_string(),
+            }],
+            results: rows,
+            selected_index: 0,
+            panel_mode: "search".to_string(),
+            overlay: OverlayState::InlinePreview {
+                path: r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string(),
+            },
+            file_dialog_banner: Some(FileDialogBanner {
+                app_name: "Notepad".to_string(),
+                kind: "save".to_string(),
+            }),
+            quick_switch_folders: vec![QuickSwitchFolder {
+                path: r"C:\Users\alice\Desktop".to_string(),
+                name: "Desktop".to_string(),
+                pinned: true,
+            }],
+            hotkey_status: HotKeyStatusView {
+                active: true,
+                shortcut: "Alt+Space".to_string(),
+                conflict: None,
+            },
+            default_file_action: DefaultFileAction::Open,
+            dark_mode: true,
+            locale: "zh-CN".to_string(),
+            index_status: IndexStatusView {
+                ready: true,
+                indexing: false,
+                total_items: 4200,
+                message: None,
+            },
+            captured_context: Some(captured_context),
+            pinned_snippets: vec![snippet.clone()],
+            theme_mode: "dark".to_string(),
+        };
+
+        let preview_states = vec![
+            PreviewUiState::Hidden,
+            PreviewUiState::Loading {
+                path: r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string(),
+            },
+            PreviewUiState::Ready(PreviewPayload {
+                path: r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string(),
+                title: "Budget 2026.xlsx".to_string(),
+                format: "xlsx".to_string(),
+                token: "tok-1".to_string(),
+                url: "https://lumen-local.invalid/preview/tok-1".to_string(),
+                csp_nonce: "nonce-xyz".to_string(),
+                viewport_height: 460,
+                match_count: 3,
+                sheet_names: vec!["Overview".to_string(), "Q1".to_string()],
+                active_sheet: 1,
+            }),
+            PreviewUiState::Placeholder {
+                name: "Cloud.docx".to_string(),
+                path: r"C:\Users\alice\OneDrive\Cloud.docx".to_string(),
+                provider: "OneDrive".to_string(),
+            },
+            PreviewUiState::Downloading {
+                name: "Cloud.docx".to_string(),
+                path: r"C:\Users\alice\OneDrive\Cloud.docx".to_string(),
+                provider: "OneDrive".to_string(),
+                progress: Some(42),
+            },
+            PreviewUiState::Downloading {
+                name: "Archive.zip".to_string(),
+                path: r"C:\Users\alice\OneDrive\Archive.zip".to_string(),
+                provider: "OneDrive".to_string(),
+                progress: None,
+            },
+            PreviewUiState::Unavailable {
+                path: r"C:\Users\alice\missing.pdf".to_string(),
+                reason: "File not found".to_string(),
+            },
+        ];
+
+        let snapshot = SettingsSnapshot {
+            app_version: "1.0.0".to_string(),
+            theme_mode: "system".to_string(),
+            dark_mode: false,
+            locale: Some("en-US".to_string()),
+            launch_at_login: true,
+            default_file_action: DefaultFileAction::Reveal,
+            hotkey_status: Some(HotKeyStatusView {
+                active: true,
+                shortcut: "Alt+Space".to_string(),
+                conflict: None,
+            }),
+            hotkey_modifiers: 0x0001,
+            hotkey_vk: 0x20,
+            folder_aliases: BTreeMap::from([(
+                "docs".to_string(),
+                r"C:\Users\alice\Documents".to_string(),
+            )]),
+            quick_switch_folders: vec![QuickSwitchFolder {
+                path: r"C:\Users\alice\Downloads".to_string(),
+                name: "Downloads".to_string(),
+                pinned: false,
+            }],
+            clipboard_enabled: true,
+            clipboard_limit: 250,
+            clipboard_items: vec![ClipboardItemView {
+                id: "clip-1".to_string(),
+                kind: "text".to_string(),
+                preview: "Hello".to_string(),
+                text: Some("Hello".to_string()),
+                file_path: None,
+                source_app: Some("Code".to_string()),
+                pinned: true,
+                alias: Some("hello".to_string()),
+                captured_at: 1_760_000_123,
+            }],
+            selection_enabled: true,
+            bookmarks_enabled: true,
+            currency_auto_refresh: false,
+            currency_updated_at: Some(1_760_000_200),
+            snippets: vec![snippet],
+            index_scope: IndexScopeView {
+                roots: vec![r"C:\Users\alice".to_string()],
+                allow: Vec::new(),
+                deny: vec![r"C:\Users\alice\AppData".to_string()],
+                documents: true,
+                content_roots: vec![r"C:\Users\alice\Documents".to_string()],
+                image_ocr: true,
+                enable_images: true,
+            },
+            index_status: Some(IndexStatusView {
+                ready: true,
+                indexing: false,
+                total_items: 100,
+                message: None,
+            }),
+            file_diagnosis: Some(FileDiagnosisView {
+                path: r"C:\Users\alice\notes.md".to_string(),
+                name: "indexed".to_string(),
+                text: "indexed".to_string(),
+                semantic: "skipped".to_string(),
+                error: None,
+            }),
+            external_volumes: vec![ExternalVolumeView {
+                id: "vol-e".to_string(),
+                name: "Data".to_string(),
+                path: r"E:\".to_string(),
+                kind: "network".to_string(),
+                protocol_badge: Some("SMB".to_string()),
+                available: true,
+                indexed: false,
+                needs_refresh: true,
+            }],
+            ai_providers: vec![TranslationProviderView {
+                id: "prov-1".to_string(),
+                name: "oMLX".to_string(),
+                base_url: "http://127.0.0.1:8000/v1".to_string(),
+                model: "qwen3".to_string(),
+                has_api_key: true,
+                active: true,
+            }],
+            translation_target_lang: "simplified_chinese".to_string(),
+            scripts_enabled: true,
+            scripts_folder: Some(r"C:\Users\alice\.lumen\scripts".to_string()),
+            scripts: vec![ScriptEntryView {
+                id: "script:clean.ps1".to_string(),
+                title: "Clean Temp".to_string(),
+                alias: "clean".to_string(),
+                description: "Cleans temp cache".to_string(),
+                path: r"C:\Users\alice\.lumen\scripts\clean.ps1".to_string(),
+                mode: "compact".to_string(),
+                argument: Some("target".to_string()),
+            }],
+            data_dir: r"C:\Users\alice\AppData\Local\Lumen".to_string(),
+            gemma_status: LocalGemmaStatusView {
+                vulkan_available: true,
+                gpu_name: Some("NVIDIA GeForce RTX 4070".to_string()),
+                vram_mb: 12288,
+                avx2_available: true,
+                recommended_backend: "vulkan".to_string(),
+                home_dir: r"C:\Users\alice\AppData\Local\Lumen\Gemma2".to_string(),
+                has_model: true,
+                has_projector: true,
+                has_runtime: true,
+                semantic_chunks: 42,
+                image_vectors: 15,
+                downloading: false,
+                indexing: false,
+                download_progress_pct: None,
+                status_message: None,
+            },
+            ocr_status: ImageOcrStatusView {
+                available: true,
+                languages: vec!["en-US".to_string(), "zh-Hans-CN".to_string()],
+            },
+            mft_status: MftStatusView {
+                enabled: true,
+                volumes: vec![MftVolumeView {
+                    drive_letter: "C:".to_string(),
+                    root_path: r"C:\".to_string(),
+                    volume_label: "Windows".to_string(),
+                    filesystem: "NTFS".to_string(),
+                    mft_accessible: false,
+                    access_state: "requires_elevation".to_string(),
+                    fallback_reason: Some("MFT access requires elevation".to_string()),
+                }],
+            },
+            mft_acceleration_enabled: true,
+            gemma_semantic_enabled: true,
+            auto_check_updates: true,
+            update_status: UpdateStatusView {
+                state: "available".to_string(),
+                latest_version: Some("1.0.1".to_string()),
+                notes: Some("Bug fixes".to_string()),
+                download_url: Some("https://github.com/Surfire/Lumen/releases/download/v1.0.1/Lumen-Setup-1.0.1.exe".to_string()),
+                expected_sha256: Some("a".repeat(64)),
+                installer_path: None,
+                sha256_verified: false,
+                error: None,
+            },
+        };
+
+        let mut messages = vec![
+            state_update,
+            HostToUi::ContextMenuUpdate {
+                open: true,
+                items: vec![ContextActionItem {
+                    id: "open".to_string(),
+                    label: "Open".to_string(),
+                    shortcut: Some("Enter".to_string()),
+                    destructive: false,
+                }],
+            },
+            HostToUi::Toast {
+                message: "Copied path".to_string(),
+                is_error: false,
+            },
+            HostToUi::SettingsSnapshot(Box::new(snapshot)),
+            HostToUi::AiModelsResult {
+                models: vec!["gpt-4o-mini".to_string(), "qwen3".to_string()],
+                error: None,
+            },
+            HostToUi::AiStreamUpdate(TranslationStateView {
+                mode: "translate".to_string(),
+                status: "streaming".to_string(),
+                source_text: "Hello".to_string(),
+                target_lang: "simplified_chinese".to_string(),
+                output: "你好".to_string(),
+                error: None,
+                provider_name: Some("oMLX".to_string()),
+                model: Some("qwen3".to_string()),
+                can_replace: true,
+            }),
+            HostToUi::ScriptOutput(ScriptOutputView {
+                script_id: "script:clean.ps1".to_string(),
+                title: "Clean Temp".to_string(),
+                exit_code: 0,
+                stdout: "Cleaned 12 MB".to_string(),
+                stderr: String::new(),
+                truncated: false,
+            }),
+            HostToUi::PickedFolder {
+                target: "scripts".to_string(),
+                path: r"D:\Scripts".to_string(),
+            },
+        ];
+        for state in preview_states {
+            messages.push(HostToUi::InlinePreviewUpdate { state });
+        }
+
+        for msg in messages {
+            let json = serde_json::to_string(&msg).expect("serialize HostToUi");
+            let decoded: HostToUi = serde_json::from_str(&json).expect("deserialize HostToUi");
+            assert_eq!(decoded, msg);
+        }
+
+        let legacy_state: HostToUi = serde_json::from_str(
+            r#"{
+                "type": "state_update",
+                "query": "",
+                "scope_stack": [],
+                "results": [],
+                "selected_index": 0,
+                "panel_mode": "search",
+                "overlay": { "type": "none" },
+                "file_dialog_banner": null,
+                "quick_switch_folders": [],
+                "hotkey_status": { "active": true, "shortcut": "Alt+Space", "conflict": null },
+                "default_file_action": "open",
+                "dark_mode": false,
+                "locale": "en-US",
+                "index_status": { "ready": true, "indexing": false, "total_items": 0, "message": null }
+            }"#,
+        )
+        .expect("legacy state_update deserializes with Phase 3 defaults");
+        assert!(matches!(
+            legacy_state,
+            HostToUi::StateUpdate {
+                captured_context: None,
+                pinned_snippets,
+                theme_mode,
+                ..
+            } if pinned_snippets.is_empty() && theme_mode.is_empty()
+        ));
+    }
+
+    #[test]
+    fn panel_geometry_compute_size_matches_layout_rules() {
+        let shell = PanelGeometry::HEADER_HEIGHT + PanelGeometry::FOOTER_HEIGHT;
+
+        // Compact idle bar: empty query + no rows -> header + footer only.
+        assert_eq!(
+            PanelGeometry::compute_size(&[], &OverlayState::None, false, true),
+            (PanelGeometry::DEFAULT_WIDTH, shell)
+        );
+
+        // Non-empty query with zero results + banner -> empty results row + banner.
+        assert_eq!(
+            PanelGeometry::compute_size(&[], &OverlayState::None, true, false),
+            (
+                PanelGeometry::DEFAULT_WIDTH,
+                shell + PanelGeometry::BANNER_HEIGHT + PanelGeometry::EMPTY_HEIGHT
+            )
+        );
+
+        // Mixed standard & preview rows, clamped to MAX_VISIBLE_ROWS (8).
+        let mut rows = vec![
+            sample_row("p1", ResultKind::File, true),
+            sample_row("s1", ResultKind::App, false),
+        ];
+        for i in 2..10 {
+            rows.push(sample_row(&format!("r{i}"), ResultKind::File, false));
+        }
+        // First 8 rows: 1 preview row (60) + 7 standard rows (7 * 44 = 308) = 368.
+        assert_eq!(
+            PanelGeometry::compute_size(&rows, &OverlayState::None, false, false),
+            (PanelGeometry::DEFAULT_WIDTH, shell + 368)
+        );
+
+        // Context menu clamps to MAX_VISIBLE_ROWS.
+        assert_eq!(
+            PanelGeometry::compute_size(
+                &rows,
+                &OverlayState::ContextMenu { count: 12 },
+                false,
+                false
+            ),
+            (
+                PanelGeometry::DEFAULT_WIDTH,
+                shell + (PanelGeometry::MAX_VISIBLE_ROWS as i32) * PanelGeometry::ROW_HEIGHT
+            )
+        );
+
+        // Inline preview widens to PREVIEW_WIDTH and enforces minimum body height.
+        let one_row = vec![sample_row("s1", ResultKind::File, false)];
+        assert_eq!(
+            PanelGeometry::compute_size(
+                &one_row,
+                &OverlayState::InlinePreview {
+                    path: r"C:\a.md".to_string()
+                },
+                false,
+                false
+            ),
+            (
+                PanelGeometry::PREVIEW_WIDTH,
+                shell + PanelGeometry::INLINE_PREVIEW_MIN_HEIGHT
+            )
+        );
+
+        // Inline preview expands beyond minimum when 8 preview rows exceed 420px (8 * 60 = 480).
+        let eight_preview_rows: Vec<_> = (0..8)
+            .map(|i| sample_row(&format!("p{i}"), ResultKind::File, true))
+            .collect();
+        assert_eq!(
+            PanelGeometry::compute_size(
+                &eight_preview_rows,
+                &OverlayState::InlinePreview {
+                    path: r"C:\a.md".to_string()
+                },
+                true,
+                false
+            ),
+            (
+                PanelGeometry::PREVIEW_WIDTH,
+                shell + PanelGeometry::BANNER_HEIGHT + 8 * PanelGeometry::PREVIEW_ROW_HEIGHT
+            )
+        );
+    }
+
+    #[test]
+    fn set_hotkey_wire_name_matches_frontend_contract() {
+        let decoded: UiToHost =
+            serde_json::from_str(r#"{"type":"set_hotkey","modifiers":1,"vk":32}"#)
+                .expect("decode set_hotkey from frontend payload");
+        assert_eq!(
+            decoded,
+            UiToHost::SetHotKey {
+                modifiers: 1,
+                vk: 32
+            }
+        );
+        let encoded = serde_json::to_string(&decoded).expect("encode SetHotKey");
+        assert!(encoded.contains(r#""type":"set_hotkey""#), "{encoded}");
+    }
+}

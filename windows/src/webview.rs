@@ -1,0 +1,705 @@
+//! WebView2 host embedding, virtual origin mapping, and navigation lockdown.
+
+use crate::preview::{PreviewResourceRegistry, is_allowed_webview_url};
+use crate::protocol::UiToHost;
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+/// Virtual HTTPS origin serving the embedded launcher UI bundle.
+pub const UI_ORIGIN: &str = "https://lumen-ui.invalid";
+
+/// Virtual HTTPS origin serving sanitized local document previews.
+pub const PREVIEW_ORIGIN: &str = "https://lumen-local.invalid";
+
+/// Result of resolving a virtual WebView2 resource request locally without network access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualResponse {
+    pub status: u16,
+    pub reason: &'static str,
+    pub headers: String,
+    pub body: Vec<u8>,
+}
+
+impl VirtualResponse {
+    fn forbidden() -> Self {
+        Self {
+            status: 403,
+            reason: "Forbidden",
+            headers: "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store"
+                .to_string(),
+            body: Vec::new(),
+        }
+    }
+
+    fn not_found() -> Self {
+        Self {
+            status: 404,
+            reason: "Not Found",
+            headers: "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store"
+                .to_string(),
+            body: Vec::new(),
+        }
+    }
+
+    fn ok(mime: &str, body: Vec<u8>, csp: Option<&str>) -> Self {
+        let mut headers = format!(
+            "Content-Type: {mime}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store"
+        );
+        if let Some(policy) = csp {
+            headers.push_str("\r\nContent-Security-Policy: ");
+            headers.push_str(policy);
+        }
+        Self {
+            status: 200,
+            reason: "OK",
+            headers,
+            body,
+        }
+    }
+}
+
+/// Resolves a WebView2 request against `UI_ORIGIN` or `PREVIEW_ORIGIN`.
+/// Any other origin (`https://example.com`, `http://`, `ws://`, `file://`, etc.)
+/// is rejected with HTTP 403 and an empty response body.
+pub fn resolve_virtual_request(uri: &str, registry: &PreviewResourceRegistry) -> VirtualResponse {
+    if !is_allowed_webview_url(uri) {
+        return VirtualResponse::forbidden();
+    }
+
+    if let Some(subpath) = extract_origin_subpath(uri, UI_ORIGIN) {
+        if has_invalid_subpath(subpath) {
+            return VirtualResponse::forbidden();
+        }
+        let asset_path = if subpath.is_empty() {
+            "index.html"
+        } else {
+            subpath
+        };
+        return match crate::ui::serve_ui_asset(asset_path) {
+            Some((mime, bytes)) => {
+                let csp = mime
+                    .starts_with("text/html")
+                    .then_some(crate::ui::ui_csp_header());
+                VirtualResponse::ok(mime, bytes.to_vec(), csp)
+            }
+            None => VirtualResponse::not_found(),
+        };
+    }
+
+    if let Some(subpath) = extract_origin_subpath(uri, PREVIEW_ORIGIN) {
+        if subpath.is_empty() || has_invalid_subpath(subpath) {
+            return VirtualResponse::not_found();
+        }
+        let found = registry.get(subpath).or_else(|| {
+            subpath
+                .strip_prefix("preview/")
+                .and_then(|token| registry.get(token))
+        });
+        return match found {
+            Some((mime, bytes)) => VirtualResponse::ok(mime, bytes.to_vec(), None),
+            None => VirtualResponse::not_found(),
+        };
+    }
+
+    VirtualResponse::forbidden()
+}
+
+fn extract_origin_subpath<'a>(uri: &'a str, origin: &str) -> Option<&'a str> {
+    let rest = uri.strip_prefix(origin)?;
+    if !(rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'))
+    {
+        return None;
+    }
+    let path_only = rest.split(['?', '#']).next().unwrap_or("");
+    Some(path_only.trim_start_matches('/'))
+}
+
+fn has_invalid_subpath(subpath: &str) -> bool {
+    subpath.contains('\\')
+        || subpath
+            .split('/')
+            .any(|segment| segment == ".." || segment == ".")
+}
+
+/// Decodes an incoming `WebMessageAsJson` payload from WebView2 into `UiToHost`.
+pub fn decode_ui_message(raw_json: &str) -> Result<UiToHost> {
+    match serde_json::from_str::<UiToHost>(raw_json) {
+        Ok(msg) => Ok(msg),
+        Err(first_err) => {
+            if let Ok(inner) = serde_json::from_str::<String>(raw_json)
+                && let Ok(msg) = serde_json::from_str::<UiToHost>(&inner)
+            {
+                return Ok(msg);
+            }
+            Err(first_err.into())
+        }
+    }
+}
+
+/// Returns the default WebView2 user-data directory (`%LOCALAPPDATA%\Lumen\WebView2`).
+pub fn default_user_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            return local_app_data.join("Lumen").join("WebView2");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            return profile
+                .join("AppData")
+                .join("Local")
+                .join("Lumen")
+                .join("WebView2");
+        }
+    }
+    std::env::temp_dir().join("Lumen").join("WebView2")
+}
+
+/// Queries the installed Evergreen WebView2 runtime version string on Windows.
+pub fn available_runtime_version() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString;
+        use webview2_com::take_pwstr;
+        use windows::core::{PCWSTR, PWSTR};
+
+        let mut version = PWSTR::null();
+        let hr =
+            unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) };
+        if hr.is_err() || version.is_null() {
+            return None;
+        }
+        let text = take_pwstr(version);
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Verifies WebView2 runtime availability and environment creation without opening UI.
+pub fn probe_environment(user_data_dir: &Path) -> Result<String> {
+    #[cfg(windows)]
+    {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use webview2_com::CreateCoreWebView2EnvironmentCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Environment,
+            ICoreWebView2EnvironmentOptions,
+        };
+        use windows::core::{HSTRING, PCWSTR};
+
+        let version = available_runtime_version()
+            .ok_or_else(|| anyhow::anyhow!("Microsoft Edge WebView2 runtime not found"))?;
+        std::fs::create_dir_all(user_data_dir)?;
+
+        let user_data_wide = HSTRING::from(user_data_dir.as_os_str());
+        let env_slot: Rc<RefCell<Option<ICoreWebView2Environment>>> = Rc::new(RefCell::new(None));
+        let env_slot_cb = Rc::clone(&env_slot);
+
+        CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe {
+                CreateCoreWebView2EnvironmentWithOptions(
+                    PCWSTR::null(),
+                    &user_data_wide,
+                    None::<&ICoreWebView2EnvironmentOptions>,
+                    &handler,
+                )
+                .map_err(webview2_com::Error::WindowsError)
+            }),
+            Box::new(move |result, environment| {
+                result?;
+                *env_slot_cb.borrow_mut() = environment;
+                Ok(())
+            }),
+        )
+        .map_err(|err| anyhow::anyhow!("CreateCoreWebView2EnvironmentWithOptions failed: {err}"))?;
+
+        if env_slot.borrow().is_none() {
+            anyhow::bail!("WebView2 environment callback returned null environment");
+        }
+        Ok(version)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = user_data_dir;
+        anyhow::bail!("WebView2 runtime probe is only available on Windows")
+    }
+}
+
+/// Configuration for creating a locked-down `WebViewHost` instance.
+#[cfg(windows)]
+pub struct WebViewConfig {
+    pub parent_hwnd: windows::Win32::Foundation::HWND,
+    pub user_data_dir: PathBuf,
+    pub initial_url: String,
+    pub enable_web_messages: bool,
+    pub registry: std::sync::Arc<std::sync::Mutex<PreviewResourceRegistry>>,
+    pub inbound_tx: std::sync::mpsc::Sender<UiToHost>,
+    pub notify_msg: u32,
+}
+
+/// Embedded WebView2 controller locked strictly to `UI_ORIGIN` and `PREVIEW_ORIGIN`.
+#[cfg(windows)]
+pub struct WebViewHost {
+    controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    webview: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    tokens: EventTokens,
+    closed: bool,
+}
+
+#[cfg(windows)]
+struct EventTokens {
+    web_resource: i64,
+    navigation_starting: i64,
+    new_window: i64,
+    web_message: Option<i64>,
+    accelerator_key: Option<i64>,
+}
+
+#[cfg(windows)]
+impl WebViewHost {
+    /// Creates an embedded WebView2 environment and controller inside `config.parent_hwnd`.
+    pub fn create(config: WebViewConfig) -> Result<Self> {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, CreateCoreWebView2EnvironmentWithOptions,
+            ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
+        };
+        use webview2_com::{
+            AcceleratorKeyPressedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
+            CreateCoreWebView2EnvironmentCompletedHandler, NavigationStartingEventHandler,
+            NewWindowRequestedEventHandler, WebMessageReceivedEventHandler,
+            WebResourceRequestedEventHandler, take_pwstr,
+        };
+        use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+        use windows::Win32::UI::Shell::SHCreateMemStream;
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_CLOSE};
+        use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+
+        if !is_allowed_webview_url(&config.initial_url) {
+            anyhow::bail!(
+                "refused disallowed initial WebView2 URL: {}",
+                config.initial_url
+            );
+        }
+        std::fs::create_dir_all(&config.user_data_dir)?;
+
+        let user_data_wide = HSTRING::from(config.user_data_dir.as_os_str());
+        let env_slot: Rc<RefCell<Option<ICoreWebView2Environment>>> = Rc::new(RefCell::new(None));
+        let env_slot_cb = Rc::clone(&env_slot);
+
+        CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe {
+                CreateCoreWebView2EnvironmentWithOptions(
+                    PCWSTR::null(),
+                    &user_data_wide,
+                    None::<&ICoreWebView2EnvironmentOptions>,
+                    &handler,
+                )
+                .map_err(webview2_com::Error::WindowsError)
+            }),
+            Box::new(move |result, environment| {
+                result?;
+                *env_slot_cb.borrow_mut() = environment;
+                Ok(())
+            }),
+        )
+        .map_err(|err| anyhow::anyhow!("WebView2 environment creation failed: {err}"))?;
+
+        let environment = env_slot
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("WebView2 environment unavailable"))?;
+
+        let parent_hwnd = config.parent_hwnd;
+        let controller_slot: Rc<RefCell<Option<ICoreWebView2Controller>>> =
+            Rc::new(RefCell::new(None));
+        let controller_slot_cb = Rc::clone(&controller_slot);
+        let env_for_controller = environment.clone();
+
+        CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe {
+                env_for_controller
+                    .CreateCoreWebView2Controller(parent_hwnd, &handler)
+                    .map_err(webview2_com::Error::WindowsError)
+            }),
+            Box::new(move |result, controller| {
+                result?;
+                *controller_slot_cb.borrow_mut() = controller;
+                Ok(())
+            }),
+        )
+        .map_err(|err| anyhow::anyhow!("WebView2 controller creation failed: {err}"))?;
+
+        let controller = controller_slot
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("WebView2 controller unavailable"))?;
+        let webview = unsafe { controller.CoreWebView2() }?;
+
+        // Lock down browser chrome and host-object capabilities.
+        let settings = unsafe { webview.Settings() }?;
+        unsafe {
+            settings.SetIsScriptEnabled(true)?;
+            settings.SetIsWebMessageEnabled(config.enable_web_messages)?;
+            settings.SetAreDefaultContextMenusEnabled(false)?;
+            settings.SetAreDevToolsEnabled(false)?;
+            settings.SetIsStatusBarEnabled(false)?;
+            settings.SetAreDefaultScriptDialogsEnabled(false)?;
+            settings.SetIsZoomControlEnabled(false)?;
+            settings.SetAreHostObjectsAllowed(false)?;
+            settings.SetIsBuiltInErrorPageEnabled(false)?;
+        }
+
+        // Intercept ALL resource loads and deny anything outside UI_ORIGIN / PREVIEW_ORIGIN.
+        unsafe {
+            webview
+                .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+        }
+
+        let registry = config.registry;
+        let env_for_resources = environment.clone();
+        let mut web_resource_token = 0i64;
+        let resource_handler =
+            WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let request = unsafe { args.Request()? };
+                let mut uri_pwstr = PWSTR::null();
+                unsafe { request.Uri(&mut uri_pwstr)? };
+                let uri = take_pwstr(uri_pwstr);
+
+                let response = match registry.lock() {
+                    Ok(guard) => resolve_virtual_request(&uri, &guard),
+                    Err(_) => VirtualResponse::forbidden(),
+                };
+
+                let body_opt = if response.body.is_empty() {
+                    None
+                } else {
+                    Some(response.body.as_slice())
+                };
+                let stream = unsafe { SHCreateMemStream(body_opt) };
+                let reason = HSTRING::from(response.reason);
+                let headers = HSTRING::from(response.headers.as_str());
+                let web_resp = unsafe {
+                    env_for_resources.CreateWebResourceResponse(
+                        stream.as_ref(),
+                        response.status as i32,
+                        &reason,
+                        &headers,
+                    )?
+                };
+                unsafe { args.SetResponse(&web_resp)? };
+                Ok(())
+            }));
+        unsafe {
+            webview.add_WebResourceRequested(&resource_handler, &mut web_resource_token)?;
+        }
+
+        // Block any top-level or subframe navigation outside UI_ORIGIN / PREVIEW_ORIGIN.
+        let mut nav_token = 0i64;
+        let nav_handler = NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut uri_pwstr = PWSTR::null();
+            unsafe { args.Uri(&mut uri_pwstr)? };
+            let uri = take_pwstr(uri_pwstr);
+            if !is_allowed_webview_url(&uri) {
+                unsafe { args.SetCancel(true)? };
+            }
+            Ok(())
+        }));
+        unsafe {
+            webview.add_NavigationStarting(&nav_handler, &mut nav_token)?;
+        }
+
+        // Prevent target="_blank" / window.open() from launching external windows.
+        let mut new_win_token = 0i64;
+        let new_win_handler =
+            NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
+                if let Some(args) = args {
+                    unsafe { args.SetHandled(true)? };
+                }
+                Ok(())
+            }));
+        unsafe {
+            webview.add_NewWindowRequested(&new_win_handler, &mut new_win_token)?;
+        }
+
+        let web_message_token = if config.enable_web_messages {
+            let mut token = 0i64;
+            let tx = config.inbound_tx;
+            let notify_raw = parent_hwnd.0 as isize;
+            let notify_msg = config.notify_msg;
+            let msg_handler =
+                WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut json_pwstr = PWSTR::null();
+                    unsafe { args.WebMessageAsJson(&mut json_pwstr)? };
+                    let json = take_pwstr(json_pwstr);
+                    if let Ok(decoded) = decode_ui_message(&json) {
+                        let _ = tx.send(decoded);
+                        let hwnd =
+                            windows::Win32::Foundation::HWND(notify_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), notify_msg, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    Ok(())
+                }));
+            unsafe {
+                webview.add_WebMessageReceived(&msg_handler, &mut token)?;
+            }
+            Some(token)
+        } else {
+            None
+        };
+
+        let accelerator_key_token = if !config.enable_web_messages {
+            let mut token = 0i64;
+            let parent_raw = parent_hwnd.0 as isize;
+            let accel_handler =
+                AcceleratorKeyPressedEventHandler::create(Box::new(move |_sender, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    let mut vk = 0u32;
+                    unsafe {
+                        args.KeyEventKind(&mut kind)?;
+                        args.VirtualKey(&mut vk)?;
+                    }
+                    if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && (vk == 0x1B || vk == 0x20) {
+                        unsafe {
+                            args.SetHandled(true)?;
+                            let hwnd = windows::Win32::Foundation::HWND(
+                                parent_raw as *mut core::ffi::c_void,
+                            );
+                            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    Ok(())
+                }));
+            unsafe {
+                controller.add_AcceleratorKeyPressed(&accel_handler, &mut token)?;
+            }
+            Some(token)
+        } else {
+            None
+        };
+
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(parent_hwnd, &mut rect);
+            controller.SetBounds(RECT {
+                left: 0,
+                top: 0,
+                right: rect.right.max(1),
+                bottom: rect.bottom.max(1),
+            })?;
+            controller.SetIsVisible(true)?;
+            webview.Navigate(&HSTRING::from(config.initial_url.as_str()))?;
+        }
+
+        Ok(Self {
+            controller,
+            webview,
+            tokens: EventTokens {
+                web_resource: web_resource_token,
+                navigation_starting: nav_token,
+                new_window: new_win_token,
+                web_message: web_message_token,
+                accelerator_key: accelerator_key_token,
+            },
+            closed: false,
+        })
+    }
+
+    /// Sends a serialized `HostToUi` message to the frontend JavaScript bridge.
+    pub fn post_message(&self, message: &crate::protocol::HostToUi) -> Result<()> {
+        let json = serde_json::to_string(message)?;
+        let wide = windows::core::HSTRING::from(json.as_str());
+        unsafe {
+            self.webview.PostWebMessageAsJson(&wide)?;
+        }
+        Ok(())
+    }
+
+    /// Navigates strictly within `UI_ORIGIN` or `PREVIEW_ORIGIN`.
+    pub fn navigate(&self, url: &str) -> Result<()> {
+        if !is_allowed_webview_url(url) {
+            anyhow::bail!("blocked navigation to disallowed origin: {url}");
+        }
+        let wide = windows::core::HSTRING::from(url);
+        unsafe {
+            self.webview.Navigate(&wide)?;
+        }
+        Ok(())
+    }
+
+    /// Updates controller bounds to match the parent client area in physical pixels.
+    pub fn resize(&self, width: i32, height: i32) -> Result<()> {
+        use windows::Win32::Foundation::RECT;
+        unsafe {
+            self.controller.SetBounds(RECT {
+                left: 0,
+                top: 0,
+                right: width.max(1),
+                bottom: height.max(1),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Shows or hides the WebView2 surface.
+    pub fn set_visible(&self, visible: bool) -> Result<()> {
+        unsafe {
+            self.controller.SetIsVisible(visible)?;
+        }
+        Ok(())
+    }
+
+    /// Moves keyboard focus into the embedded WebView2 document.
+    pub fn focus(&self) -> Result<()> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+        unsafe {
+            self.controller
+                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)?;
+        }
+        Ok(())
+    }
+
+    /// Explicitly detaches event handlers and closes the WebView2 controller.
+    pub fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        unsafe {
+            let _ = self
+                .webview
+                .remove_WebResourceRequested(self.tokens.web_resource);
+            let _ = self
+                .webview
+                .remove_NavigationStarting(self.tokens.navigation_starting);
+            let _ = self
+                .webview
+                .remove_NewWindowRequested(self.tokens.new_window);
+            if let Some(token) = self.tokens.web_message {
+                let _ = self.webview.remove_WebMessageReceived(token);
+            }
+            if let Some(token) = self.tokens.accelerator_key {
+                let _ = self.controller.remove_AcceleratorKeyPressed(token);
+            }
+            let _ = self.controller.Close();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WebViewHost {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_gateway_serves_ui_and_preview_and_forbids_external_origins() {
+        let mut registry = PreviewResourceRegistry::new();
+        registry.insert(
+            "doc/tok-1".to_string(),
+            "text/html; charset=utf-8".to_string(),
+            b"<html><body>Preview</body></html>".to_vec(),
+        );
+        registry.insert(
+            "res/img-1".to_string(),
+            "image/png".to_string(),
+            vec![0x89, 0x50, 0x4E, 0x47],
+        );
+
+        let root_ui = resolve_virtual_request(UI_ORIGIN, &registry);
+        assert_eq!(root_ui.status, 200);
+        assert!(!root_ui.body.is_empty());
+        assert!(root_ui.headers.contains("Content-Security-Policy:"));
+
+        let slash_ui = resolve_virtual_request(&format!("{UI_ORIGIN}/?theme=dark#top"), &registry);
+        assert_eq!(slash_ui.status, 200);
+        assert_eq!(slash_ui.body, root_ui.body);
+
+        let doc_resp =
+            resolve_virtual_request(&format!("{PREVIEW_ORIGIN}/doc/tok-1?sheet=0"), &registry);
+        assert_eq!(doc_resp.status, 200);
+        assert_eq!(doc_resp.body, b"<html><body>Preview</body></html>");
+
+        let res_resp = resolve_virtual_request(&format!("{PREVIEW_ORIGIN}/res/img-1"), &registry);
+        assert_eq!(res_resp.status, 200);
+        assert_eq!(res_resp.body, vec![0x89, 0x50, 0x4E, 0x47]);
+
+        let missing = resolve_virtual_request(&format!("{PREVIEW_ORIGIN}/doc/missing"), &registry);
+        assert_eq!(missing.status, 404);
+        assert!(missing.body.is_empty());
+
+        let traversal = resolve_virtual_request(&format!("{UI_ORIGIN}/../secret"), &registry);
+        assert_eq!(traversal.status, 403);
+        assert!(traversal.body.is_empty());
+
+        for blocked in [
+            "https://example.com/script.js",
+            "http://127.0.0.1:8080/api",
+            "ws://localhost:9000",
+            "file:///C:/Windows/win.ini",
+            "https://lumen-ui.invalid.evil.com/index.html",
+            "javascript:alert(1)",
+        ] {
+            let resp = resolve_virtual_request(blocked, &registry);
+            assert_eq!(resp.status, 403, "expected 403 for {blocked}");
+            assert!(resp.body.is_empty(), "expected empty body for {blocked}");
+        }
+    }
+
+    #[test]
+    fn decode_ui_message_supports_object_and_stringified_json() {
+        let obj = r#"{"type":"query_changed","query":"budget"}"#;
+        assert_eq!(
+            decode_ui_message(obj).unwrap(),
+            UiToHost::QueryChanged {
+                query: "budget".to_string(),
+                scope_stack: Vec::new(),
+                mode: None,
+            }
+        );
+
+        let stringified = serde_json::to_string(obj).unwrap();
+        assert_eq!(
+            decode_ui_message(&stringified).unwrap(),
+            UiToHost::QueryChanged {
+                query: "budget".to_string(),
+                scope_stack: Vec::new(),
+                mode: None,
+            }
+        );
+    }
+}

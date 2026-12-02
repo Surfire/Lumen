@@ -1,55 +1,54 @@
-//! Owns a pinned llama.cpp child over a private Unix socket.
+//! Owns a pinned llama.cpp child over a private Unix socket or loopback TCP port.
 use crate::{
     model::{Role, Unencodable},
     semantic::http_pool,
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
-#[cfg(unix)]
-use serde::Serialize;
-#[cfg(unix)]
+use serde::{Deserialize, Serialize};
+#[cfg(any(windows, test))]
+use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(any(unix, windows))]
+use std::process::{Child, Command, Stdio};
 use std::{
     collections::BTreeMap,
-    fs::{DirBuilder, OpenOptions},
-    io::Write,
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        net::UnixStream,
-        process::CommandExt,
-    },
-    process::{Child, Command, Stdio},
-};
-use std::{
-    ffi::OsStr,
-    fs,
+    ffi::{OsStr, OsString},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
-#[cfg(any(unix, test))]
+#[cfg(windows)]
 use std::{
-    ffi::OsString,
-    fs::File,
-    io::{self, Read},
+    ffi::c_void,
+    os::windows::{
+        ffi::OsStrExt, fs::MetadataExt as WinMetadataExt, io::AsRawHandle,
+        process::CommandExt as WinCommandExt,
+    },
+};
+#[cfg(unix)]
+use std::{
+    fs::DirBuilder,
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::UnixStream,
+        process::CommandExt,
+    },
 };
 
 pub const DIMENSIONS: usize = 768;
 pub const ID: &str = "gemma2/text/q8_0/b11457/retrieval-v1/768/l2/2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135";
-#[cfg(unix)]
 const MODEL_FILE: &str = "embeddinggemma-2-Q8_0.gguf";
 const PROJECTOR_FILE: &str = "mmproj-embeddinggemma-2-Q8_0.gguf";
-#[cfg(unix)]
 const VERIFICATION_CACHE: &str = ".verified-assets-v1.json";
-#[cfg(unix)]
 const MAX_CACHE_BYTES: u64 = 64 * 1024;
 // Sixteen 768-dimensional JSON vectors stay well below this reply limit.
-#[cfg(unix)]
 const MAX_FRAME: usize = 2 * 1024 * 1024;
-#[cfg(unix)]
+#[cfg(any(unix, windows, test))]
 const RESPONSE_LIMITS: http_pool::ResponseLimits = http_pool::ResponseLimits {
     label: "Gemma",
     max_headers: 64 * 1024,
@@ -58,7 +57,6 @@ const RESPONSE_LIMITS: http_pool::ResponseLimits = http_pool::ResponseLimits {
     max_trailers: 16 * 1024,
     reject_redirects: true,
 };
-#[cfg(unix)]
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PASSAGE_BYTES: usize = 8192;
@@ -66,25 +64,50 @@ const MAX_PASSAGE_BYTES: usize = 8192;
 pub(crate) const PASSAGE_BATCH: usize = 16;
 const PASSAGE_BATCH_BYTES: usize = 24_000;
 pub(crate) const PARALLEL_SLOTS: usize = 2;
-#[cfg(any(unix, test))]
 const SLOT_CONTEXT: usize = 2048;
 pub(crate) const IMAGE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(12);
 const IMAGE_CONCURRENCY: usize = 2;
 
-#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum GemmaBackend {
+    Metal,
+    Vulkan,
+    CpuAvx2,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GemmaInstallStatus {
+    pub home: PathBuf,
+    pub has_model: bool,
+    pub has_projector: bool,
+    pub has_runtime: bool,
+    pub expected_model_bytes: u64,
+    pub expected_model_sha256: &'static str,
+    pub expected_projector_bytes: u64,
+    pub expected_projector_sha256: &'static str,
+}
+
 #[derive(Deserialize)]
 struct Asset {
     size: u64,
     sha256: String,
 }
 
-#[cfg(unix)]
 #[derive(Deserialize)]
 struct Manifest {
     model: Asset,
     image_projector: Asset,
+    #[cfg_attr(not(unix), allow(dead_code))]
     runtime: BTreeMap<String, Asset>,
+}
+
+fn embedded_manifest() -> &'static Manifest {
+    static MANIFEST: OnceLock<Manifest> = OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        serde_json::from_str(include_str!("../scripts/gemma-assets.json"))
+            .expect("embedded scripts/gemma-assets.json must be valid")
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -131,6 +154,33 @@ impl GemmaModel {
         Ok(Self { home })
     }
 
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn install_status(&self) -> GemmaInstallStatus {
+        let manifest = embedded_manifest();
+        let model_path = self.home.join(MODEL_FILE);
+        let projector_path = self.home.join(PROJECTOR_FILE);
+        #[cfg(windows)]
+        let runtime_path = self.home.join("runtime").join("llama-server.exe");
+        #[cfg(not(windows))]
+        let runtime_path = self.home.join("runtime").join("llama-server");
+        GemmaInstallStatus {
+            home: self.home.clone(),
+            has_model: resident_asset_matches(&model_path, Some(manifest.model.size)),
+            has_projector: resident_asset_matches(
+                &projector_path,
+                Some(manifest.image_projector.size),
+            ),
+            has_runtime: resident_runtime_present(&runtime_path),
+            expected_model_bytes: manifest.model.size,
+            expected_model_sha256: manifest.model.sha256.as_str(),
+            expected_projector_bytes: manifest.image_projector.size,
+            expected_projector_sha256: manifest.image_projector.sha256.as_str(),
+        }
+    }
+
     pub fn inspect(&self, verify: bool) -> Result<()> {
         if verify {
             let mut worker = self.start()?;
@@ -140,21 +190,24 @@ impl GemmaModel {
     }
 
     fn assets(&self, verify: bool, projector: Option<&Path>) -> Result<()> {
-        ensure!(
-            cfg!(all(target_os = "macos", target_arch = "aarch64")),
-            "Gemma requires Apple Silicon macOS"
-        );
-        #[cfg(unix)]
+        #[cfg(windows)]
         {
-            let manifest: Manifest =
-                serde_json::from_str(include_str!("../scripts/gemma-assets.json"))?;
-            self.check_assets(&manifest, verify, projector)?;
+            self.check_assets_windows(embedded_manifest(), verify, projector)?;
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(unix)]
+        {
+            ensure!(
+                cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "Gemma requires Apple Silicon macOS"
+            );
+            self.check_assets(embedded_manifest(), verify, projector)?;
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (verify, projector);
-            unreachable!("Gemma requires Apple Silicon macOS")
+            bail!("Gemma requires Apple Silicon macOS")
         }
     }
 
@@ -201,7 +254,14 @@ impl GemmaModel {
 
     /// Whether the optional image projector sits beside the text model.
     pub(crate) fn has_image_projector(&self) -> bool {
-        fs::symlink_metadata(self.home.join(PROJECTOR_FILE)).is_ok_and(|meta| meta.is_file())
+        #[cfg(windows)]
+        {
+            resident_asset_matches(&self.home.join(PROJECTOR_FILE), None)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::symlink_metadata(self.home.join(PROJECTOR_FILE)).is_ok_and(|meta| meta.is_file())
+        }
     }
 
     pub(crate) fn start(&self) -> Result<GemmaWorker> {
@@ -230,10 +290,13 @@ impl GemmaModel {
         let socket = private.join("worker.sock");
         let mut worker = GemmaWorker {
             owner: None,
-            private,
-            socket,
+            private: Some(private.clone()),
+            transport: WorkerTransport::Unix {
+                socket: socket.clone(),
+                pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+            },
+            backend: GemmaBackend::Metal,
             key,
-            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
         };
         // The shell monitors the write end owned solely by Lumen. It reaps the
         // runtime after EOF, including when the launcher cancels Lumen by signal.
@@ -248,18 +311,18 @@ IFS= read -r owner || :
 "#;
         let cpus = thread::available_parallelism().map_or(4, |n| n.get());
         let model = self.home.join(MODEL_FILE);
-        let args = server_args(&model, projector.as_deref(), &worker.socket, cpus);
+        let args = server_args(&model, projector.as_deref(), &socket, cpus);
         let mut command = Command::new("/bin/sh");
         let child = command
             .arg("-c")
             .arg(supervise)
             .arg("lumen-gemma-owner")
-            .arg(&worker.private)
+            .arg(&private)
             .arg(self.home.join("runtime/llama-server"))
             .args(args)
             // Give the supervisor and runtime a group entirely owned by this worker.
             .process_group(0)
-            .current_dir(&worker.private)
+            .current_dir(&private)
             .env_clear()
             .env("LLAMA_API_KEY", &worker.key)
             .stdin(Stdio::piped())
@@ -279,17 +342,138 @@ IFS= read -r owner || :
         bail!("verified Gemma runtime did not become healthy before the startup deadline")
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn start_profile(&self, projector: Option<PathBuf>) -> Result<GemmaWorker> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        self.assets(true, projector.as_deref())?;
+        let mut key_bytes = [0_u8; 32];
+        win_random_bytes(&mut key_bytes)?;
+        let key: String = key_bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let cpus = thread::available_parallelism().map_or(4, |n| n.get());
+        let model = self.home.join(MODEL_FILE);
+        let runtime = self.home.join("runtime");
+        let exe = runtime.join("llama-server.exe");
+        let backends: &[GemmaBackend] = if probe_vulkan_dll() {
+            &[GemmaBackend::Vulkan, GemmaBackend::CpuAvx2]
+        } else {
+            &[GemmaBackend::CpuAvx2]
+        };
+
+        for &backend in backends {
+            let gpu_layers = match backend {
+                GemmaBackend::Vulkan => 99,
+                GemmaBackend::CpuAvx2 | GemmaBackend::Metal => 0,
+            };
+            for _attempt in 0..3 {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .context("reserve loopback port for Gemma runtime")?;
+                let addr = listener.local_addr()?;
+                drop(listener);
+                let args = windows_server_args(
+                    &model,
+                    projector.as_deref(),
+                    addr.port(),
+                    gpu_layers,
+                    cpus,
+                );
+                let mut command = Command::new(&exe);
+                command
+                    .args(args)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .current_dir(&runtime)
+                    .env_clear()
+                    .env("LLAMA_API_KEY", &key)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                apply_windows_runtime_env(&mut command, &runtime);
+                let mut child = command.spawn().context("launch verified Gemma runtime")?;
+                let job = match JobHandle::assign_child(&child) {
+                    Ok(job) => job,
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(error);
+                    }
+                };
+                let mut worker = GemmaWorker {
+                    child: Some(child),
+                    job: Some(job),
+                    transport: WorkerTransport::Tcp {
+                        addr,
+                        pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+                    },
+                    backend,
+                    key: key.clone(),
+                };
+                let deadline = Instant::now() + START_TIMEOUT;
+                let mut exited_early = false;
+                while Instant::now() < deadline {
+                    if let Some(child) = worker.child.as_mut()
+                        && child.try_wait()?.is_some()
+                    {
+                        exited_early = true;
+                        break;
+                    }
+                    let health_deadline = deadline.min(Instant::now() + Duration::from_millis(200));
+                    if let Ok((200, _)) = worker.request("GET /health", &[], health_deadline) {
+                        return Ok(worker);
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                if !exited_early {
+                    bail!(
+                        "verified Gemma runtime did not become healthy before the startup deadline"
+                    );
+                }
+            }
+        }
+        bail!("verified Gemma runtime exited before becoming healthy")
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn start_profile(&self, _projector: Option<PathBuf>) -> Result<GemmaWorker> {
         bail!("Gemma requires Apple Silicon macOS")
     }
 }
 
-#[cfg(any(unix, test))]
-fn server_args(
+fn resident_regular_file(path: &Path) -> Option<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(windows)]
+    if crate::platform::is_windows_reparse_point(meta.file_attributes())
+        || crate::platform::availability(path, &meta) == "placeholder"
+    {
+        return None;
+    }
+    Some(meta)
+}
+
+fn resident_asset_matches(path: &Path, expected_size: Option<u64>) -> bool {
+    resident_regular_file(path)
+        .is_some_and(|meta| expected_size.is_none_or(|size| meta.len() == size))
+}
+
+fn resident_runtime_present(path: &Path) -> bool {
+    resident_regular_file(path).is_some_and(|meta| {
+        #[cfg(unix)]
+        {
+            meta.mode() & 0o111 != 0 && meta.len() > 0
+        }
+        #[cfg(not(unix))]
+        {
+            meta.len() > 0
+        }
+    })
+}
+
+fn build_server_args(
     model: &Path,
     projector: Option<&Path>,
-    socket: &Path,
+    host_args: &[OsString],
+    gpu_layers: usize,
     cpus: usize,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--model".into(), model.as_os_str().to_owned()];
@@ -297,9 +481,8 @@ fn server_args(
         args.push("--mmproj".into());
         args.push(projector.as_os_str().to_owned());
     }
+    args.extend(host_args.iter().cloned());
     args.extend([
-        "--host".into(),
-        socket.as_os_str().to_owned(),
         "--offline".into(),
         "--embedding".into(),
         "--embd-normalize".into(),
@@ -316,8 +499,8 @@ fn server_args(
         "--ubatch-size".into(),
         SLOT_CONTEXT.to_string().into(),
         "--gpu-layers".into(),
-        "99".into(),
-        // llama-server splits the context across slots; 2 slots x 2048 keeps Metal scratch buffers lean.
+        gpu_layers.to_string().into(),
+        // llama-server splits the context across slots; 2 slots x 2048 keeps scratch buffers lean.
         "--parallel".into(),
         PARALLEL_SLOTS.to_string().into(),
         "--ctx-size".into(),
@@ -328,6 +511,44 @@ fn server_args(
         (cpus / 2).clamp(2, 6).to_string().into(),
     ]);
     args
+}
+
+#[cfg(any(unix, test))]
+fn server_args(
+    model: &Path,
+    projector: Option<&Path>,
+    socket: &Path,
+    cpus: usize,
+) -> Vec<OsString> {
+    build_server_args(
+        model,
+        projector,
+        &["--host".into(), socket.as_os_str().to_owned()],
+        99,
+        cpus,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn windows_server_args(
+    model: &Path,
+    projector: Option<&Path>,
+    port: u16,
+    gpu_layers: usize,
+    cpus: usize,
+) -> Vec<OsString> {
+    build_server_args(
+        model,
+        projector,
+        &[
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string().into(),
+        ],
+        gpu_layers,
+        cpus,
+    )
 }
 
 #[cfg(unix)]
@@ -473,7 +694,474 @@ fn asset(path: &Path, expected: &Asset, verify: bool, cache: &mut Verifications)
     Ok(true)
 }
 
-#[cfg(any(unix, test))]
+#[cfg(windows)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct WinAssetMetadata {
+    size: u64,
+    modified: (i64, u32),
+    attributes: u32,
+}
+
+#[cfg(windows)]
+impl WinAssetMetadata {
+    fn from_metadata(meta: &fs::Metadata) -> Result<Self> {
+        let modified = meta.modified().context("read Gemma asset modified time")?;
+        let stamp = match modified.duration_since(std::time::UNIX_EPOCH) {
+            Ok(delta) => (
+                i64::try_from(delta.as_secs()).unwrap_or(i64::MAX),
+                delta.subsec_nanos(),
+            ),
+            Err(err) => {
+                let delta = err.duration();
+                (
+                    -(i64::try_from(delta.as_secs()).unwrap_or(i64::MAX)),
+                    delta.subsec_nanos(),
+                )
+            }
+        };
+        Ok(Self {
+            size: meta.len(),
+            modified: stamp,
+            attributes: meta.file_attributes(),
+        })
+    }
+}
+
+#[cfg(windows)]
+#[derive(Deserialize, Serialize)]
+struct WinVerification {
+    metadata: WinAssetMetadata,
+    sha256: String,
+}
+
+#[cfg(windows)]
+type WinVerifications = BTreeMap<String, WinVerification>;
+
+#[cfg(windows)]
+impl GemmaModel {
+    fn check_assets_windows(
+        &self,
+        manifest: &Manifest,
+        verify: bool,
+        projector: Option<&Path>,
+    ) -> Result<usize> {
+        let home_meta = fs::metadata(&self.home).context("Gemma resource directory is missing")?;
+        ensure!(
+            home_meta.is_dir()
+                && crate::platform::availability(&self.home, &home_meta) != "placeholder",
+            "Gemma resource directory is invalid or non-local"
+        );
+        let runtime = self.home.join("runtime");
+        let runtime_meta =
+            fs::symlink_metadata(&runtime).context("Gemma runtime directory is missing")?;
+        ensure!(
+            runtime_meta.is_dir()
+                && !runtime_meta.file_type().is_symlink()
+                && !crate::platform::is_windows_reparse_point(runtime_meta.file_attributes())
+                && crate::platform::availability(&runtime, &runtime_meta) != "placeholder",
+            "Gemma runtime directory must be a local non-reparse directory"
+        );
+        let cache_path = self.home.join(VERIFICATION_CACHE);
+        let mut cache = if verify {
+            read_win_verifications(&cache_path).unwrap_or_default()
+        } else {
+            WinVerifications::new()
+        };
+        let mut hashed = usize::from(win_asset(
+            &self.home.join(MODEL_FILE),
+            &manifest.model,
+            verify,
+            &mut cache,
+        )?);
+        let exe_path = runtime.join("llama-server.exe");
+        let exe_meta = check_win_regular_file(&exe_path)?;
+        ensure!(exe_meta.len() > 0, "empty Gemma runtime binary");
+        let runtime_manifest_path = runtime.join("runtime-manifest.json");
+        if fs::symlink_metadata(&runtime_manifest_path).is_ok() {
+            let entries = read_win_runtime_manifest(&runtime_manifest_path)?;
+            for (name, expected) in &entries {
+                ensure!(
+                    is_safe_runtime_filename(name),
+                    "unsafe runtime manifest entry: {name}"
+                );
+                hashed += usize::from(win_asset(
+                    &runtime.join(name),
+                    expected,
+                    verify,
+                    &mut cache,
+                )?);
+            }
+        }
+        if let Some(projector) = projector {
+            hashed += usize::from(win_asset(
+                projector,
+                &manifest.image_projector,
+                verify,
+                &mut cache,
+            )?);
+        }
+        if hashed != 0 {
+            let _ = write_win_verifications(&self.home, &cache_path, &cache);
+        }
+        Ok(hashed)
+    }
+}
+
+#[cfg(windows)]
+fn is_safe_runtime_filename(name: &str) -> bool {
+    let path = Path::new(name);
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && matches!(
+            path.components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(_)]
+        )
+}
+
+#[cfg(windows)]
+fn read_win_runtime_manifest(path: &Path) -> Result<BTreeMap<String, Asset>> {
+    let meta = check_win_regular_file(path)?;
+    ensure!(
+        meta.len() <= MAX_CACHE_BYTES,
+        "oversized Gemma runtime manifest"
+    );
+    let file = crate::platform::open_no_recall(path)?;
+    ensure_win_opened_file_safe(&file, &meta)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_CACHE_BYTES,
+        "oversized Gemma runtime manifest"
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).context("parse Gemma runtime-manifest.json")?;
+    if let Some(section) = value.get("runtime").or_else(|| value.get("files")) {
+        Ok(serde_json::from_value(section.clone())?)
+    } else {
+        Ok(serde_json::from_value(value)?)
+    }
+}
+
+#[cfg(windows)]
+fn check_win_regular_file(path: &Path) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "missing or unsafe Gemma asset {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )
+    })?;
+    ensure!(
+        meta.is_file()
+            && !meta.file_type().is_symlink()
+            && !crate::platform::is_windows_reparse_point(meta.file_attributes())
+            && crate::platform::availability(path, &meta) != "placeholder",
+        "invalid or non-local Gemma asset: {}",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    );
+    Ok(meta)
+}
+
+#[cfg(windows)]
+fn ensure_win_opened_file_safe(file: &File, expected_meta: &fs::Metadata) -> Result<()> {
+    let id = crate::platform::windows_handle_identity(file)?;
+    ensure!(
+        !id.is_directory()
+            && !crate::platform::is_windows_reparse_point(id.file_attributes)
+            && !crate::platform::dataless_win_attributes(id.file_attributes),
+        "unsafe Gemma asset handle"
+    );
+    let opened = file.metadata()?;
+    ensure!(
+        WinAssetMetadata::from_metadata(&opened)?
+            == WinAssetMetadata::from_metadata(expected_meta)?,
+        "Gemma asset changed while opening"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_win_verifications(path: &Path) -> Result<WinVerifications> {
+    let meta = check_win_regular_file(path)?;
+    ensure!(
+        meta.len() <= MAX_CACHE_BYTES,
+        "oversized Gemma verification cache"
+    );
+    let file = crate::platform::open_no_recall(path)?;
+    ensure_win_opened_file_safe(&file, &meta)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_CACHE_BYTES,
+        "oversized Gemma verification cache"
+    );
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(windows)]
+fn write_win_verifications(home: &Path, path: &Path, cache: &WinVerifications) -> Result<()> {
+    if let Ok(existing) = fs::symlink_metadata(path) {
+        ensure!(
+            existing.is_file()
+                && !existing.file_type().is_symlink()
+                && !crate::platform::is_windows_reparse_point(existing.file_attributes()),
+            "unsafe Gemma verification cache target"
+        );
+    }
+    let mut nonce = [0_u8; 8];
+    win_random_bytes(&mut nonce)?;
+    let temporary = home.join(format!(
+        "{VERIFICATION_CACHE}.{:016x}.tmp",
+        u64::from_ne_bytes(nonce)
+    ));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let result = (|| -> Result<()> {
+        serde_json::to_writer(file, cache)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn win_asset(
+    path: &Path,
+    expected: &Asset,
+    verify: bool,
+    cache: &mut WinVerifications,
+) -> Result<bool> {
+    let meta = check_win_regular_file(path)?;
+    ensure!(
+        meta.len() == expected.size,
+        "invalid Gemma asset size: {}",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    );
+    if !verify {
+        return Ok(false);
+    }
+    let metadata = WinAssetMetadata::from_metadata(&meta)?;
+    let canonical = fs::canonicalize(path)?;
+    if canonical
+        .to_str()
+        .and_then(|key| cache.get(key))
+        .is_some_and(|cached| cached.metadata == metadata && cached.sha256 == expected.sha256)
+    {
+        return Ok(false);
+    }
+    let mut file = crate::platform::open_no_recall(path)?;
+    ensure_win_opened_file_safe(&file, &meta)?;
+    let digest = sha256_file(&mut file)?;
+    ensure!(
+        digest == expected.sha256,
+        "Gemma asset failed SHA-256 verification: {}",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    );
+    ensure!(
+        metadata == WinAssetMetadata::from_metadata(&file.metadata()?)?,
+        "Gemma asset changed during SHA-256 verification"
+    );
+    if let Some(key) = canonical.to_str() {
+        cache.insert(
+            key.into(),
+            WinVerification {
+                metadata,
+                sha256: expected.sha256.clone(),
+            },
+        );
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn win_random_bytes(buffer: &mut [u8]) -> Result<()> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let len = u32::try_from(buffer.len()).context("random buffer size overflow")?;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr(),
+            len,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    ensure!(status == 0, "BCryptGenRandom failed ({status:#x})");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn probe_vulkan_dll() -> bool {
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+    let wide: Vec<u16> = OsStr::new("vulkan-1.dll")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let module = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if module.is_null() {
+        false
+    } else {
+        unsafe { FreeLibrary(module) };
+        true
+    }
+}
+
+#[cfg(windows)]
+fn apply_windows_runtime_env(command: &mut Command, runtime: &Path) {
+    for name in [
+        "SystemRoot",
+        "SystemDrive",
+        "WINDIR",
+        "ComSpec",
+        "ProgramData",
+        "TEMP",
+        "TMP",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "VK_ICD_FILENAMES",
+        "VK_DRIVER_FILES",
+        "VK_LAYER_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let mut path_entries = vec![runtime.to_path_buf()];
+    if let Some(sys_root) = std::env::var_os("SystemRoot") {
+        let root = PathBuf::from(sys_root);
+        path_entries.push(root.join("System32"));
+        path_entries.push(root);
+    }
+    if let Ok(joined) = std::env::join_paths(path_entries) {
+        command.env("PATH", joined);
+    }
+}
+
+#[cfg(windows)]
+struct JobHandle(isize);
+
+#[cfg(windows)]
+impl JobHandle {
+    fn assign_child(child: &Child) -> Result<Self> {
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(
+                lp_job_attributes: *const c_void,
+                lp_name: *const u16,
+            ) -> *mut c_void;
+            fn SetInformationJobObject(
+                h_job: *mut c_void,
+                job_object_information_class: i32,
+                lp_job_object_information: *const c_void,
+                cb_job_object_information_length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        }
+
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        ensure!(!handle.is_null(), "CreateJobObjectW failed");
+        let job = Self(handle as isize);
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set_ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        ensure!(set_ok != 0, "SetInformationJobObject failed");
+        let assign_ok = unsafe { AssignProcessToJobObject(handle, child.as_raw_handle().cast()) };
+        ensure!(assign_ok != 0, "AssignProcessToJobObject failed");
+        Ok(job)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+        if self.0 != 0 {
+            unsafe { CloseHandle(std::ptr::without_provenance_mut(self.0 as usize)) };
+        }
+    }
+}
+
+#[cfg(any(unix, windows, test))]
 fn sha256_file(reader: &mut impl Read) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -488,7 +1176,7 @@ fn sha256_file(reader: &mut impl Read) -> Result<String> {
     Ok(hasher.finalize_hex())
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 struct Sha256 {
     state: [u32; 8],
     buffer: [u8; 64],
@@ -496,7 +1184,7 @@ struct Sha256 {
     len_bytes: u64,
 }
 
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 impl Sha256 {
     const INIT: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
@@ -607,20 +1295,47 @@ impl Sha256 {
     }
 }
 
+enum WorkerTransport {
+    #[cfg(unix)]
+    Unix {
+        socket: PathBuf,
+        pool: http_pool::HttpPool<UnixStream>,
+    },
+    #[cfg(any(windows, test))]
+    Tcp {
+        addr: SocketAddr,
+        pool: http_pool::HttpPool<TcpStream>,
+    },
+}
+
 pub(crate) struct GemmaWorker {
     #[cfg(unix)]
     owner: Option<Child>,
     #[cfg(unix)]
-    private: PathBuf,
-    #[cfg(unix)]
-    socket: PathBuf,
-    #[cfg(unix)]
+    private: Option<PathBuf>,
+    #[cfg(windows)]
+    child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<JobHandle>,
+    transport: WorkerTransport,
+    backend: GemmaBackend,
     key: String,
-    #[cfg(unix)]
-    pool: http_pool::HttpPool<UnixStream>,
 }
 
 impl GemmaWorker {
+    #[allow(dead_code)]
+    pub(crate) fn backend(&self) -> GemmaBackend {
+        self.backend
+    }
+    #[cfg(test)]
+    fn pool_idle_len(&self) -> usize {
+        match &self.transport {
+            #[cfg(unix)]
+            WorkerTransport::Unix { pool, .. } => pool.idle_len(),
+            #[cfg(any(windows, test))]
+            WorkerTransport::Tcp { pool, .. } => pool.idle_len(),
+        }
+    }
     pub(crate) fn encode(&mut self, role: Role, text: &str) -> Result<Vec<f32>> {
         if !encodable(text) {
             return Err(Unencodable.into());
@@ -820,7 +1535,7 @@ impl GemmaWorker {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows, test))]
     fn request(&self, route: &str, payload: &[u8], deadline: Instant) -> Result<(u16, Vec<u8>)> {
         let mut request = Vec::with_capacity(256 + payload.len());
         write!(
@@ -830,18 +1545,29 @@ impl GemmaWorker {
             payload.len()
         )?;
         request.extend_from_slice(payload);
-        http_pool::send_request(
-            &self.pool,
-            |_dl| UnixStream::connect(&self.socket).map_err(Into::into),
-            &request,
-            deadline,
-            &RESPONSE_LIMITS,
-        )
+        match &self.transport {
+            #[cfg(unix)]
+            WorkerTransport::Unix { socket, pool } => http_pool::send_request(
+                pool,
+                |_dl| UnixStream::connect(socket).map_err(Into::into),
+                &request,
+                deadline,
+                &RESPONSE_LIMITS,
+            ),
+            #[cfg(any(windows, test))]
+            WorkerTransport::Tcp { addr, pool } => http_pool::send_request(
+                pool,
+                |dl| TcpStream::connect_timeout(addr, remaining(dl)?).map_err(Into::into),
+                &request,
+                deadline,
+                &RESPONSE_LIMITS,
+            ),
+        }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows, test)))]
     fn request(&self, _route: &str, _payload: &[u8], _deadline: Instant) -> Result<(u16, Vec<u8>)> {
-        bail!("Gemma requires Apple Silicon macOS")
+        bail!("Gemma requires Apple Silicon macOS or Windows")
     }
 }
 
@@ -853,6 +1579,25 @@ impl http_pool::HttpStream for UnixStream {
 
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         UnixStream::set_write_timeout(self, timeout)
+    }
+
+    fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read(buf)
+    }
+
+    fn write_raw(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write(buf)
+    }
+}
+
+#[cfg(any(windows, test))]
+impl http_pool::HttpStream for TcpStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_write_timeout(self, timeout)
     }
 
     fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -891,26 +1636,63 @@ fn image_base64(bytes: &[u8]) -> String {
     encoded
 }
 
-#[cfg(unix)]
+#[cfg(any(windows, test))]
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let time = deadline.saturating_duration_since(Instant::now());
+    if time.is_zero() {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Gemma inference deadline elapsed",
+        ))
+    } else {
+        Ok(time)
+    }
+}
+
+#[cfg(any(unix, windows))]
 impl Drop for GemmaWorker {
     fn drop(&mut self) {
-        self.pool.clear();
-        if let Some(mut owner) = self.owner.take() {
-            drop(owner.stdin.take());
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while matches!(owner.try_wait(), Ok(None)) {
-                if Instant::now() >= deadline {
-                    // The group leader is still our unreaped child. Killing the
-                    // group also covers a stalled supervisor before its EXIT trap.
-                    unsafe { libc::kill(-(owner.id() as libc::pid_t), libc::SIGKILL) };
-                    let _ = owner.wait();
-                    break;
+        match &self.transport {
+            #[cfg(unix)]
+            WorkerTransport::Unix { pool, .. } => pool.clear(),
+            #[cfg(any(windows, test))]
+            WorkerTransport::Tcp { pool, .. } => pool.clear(),
+        }
+        #[cfg(unix)]
+        {
+            if let Some(mut owner) = self.owner.take() {
+                drop(owner.stdin.take());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while matches!(owner.try_wait(), Ok(None)) {
+                    if Instant::now() >= deadline {
+                        // The group leader is still our unreaped child. Killing the
+                        // group also covers a stalled supervisor before its EXIT trap.
+                        unsafe { libc::kill(-(owner.id() as libc::pid_t), libc::SIGKILL) };
+                        let _ = owner.wait();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
                 }
-                thread::sleep(Duration::from_millis(10));
+            }
+            match &self.transport {
+                WorkerTransport::Unix { socket, .. } => {
+                    let _ = fs::remove_file(socket);
+                }
+                #[cfg(any(windows, test))]
+                WorkerTransport::Tcp { .. } => {}
+            }
+            if let Some(private) = &self.private {
+                let _ = fs::remove_dir(private);
             }
         }
-        let _ = fs::remove_file(&self.socket);
-        let _ = fs::remove_dir(&self.private);
+        #[cfg(windows)]
+        {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            drop(self.job.take());
+        }
     }
 }
 
@@ -1091,34 +1873,54 @@ mod tests {
     #[cfg(unix)]
     type Reply = fn(&[String]) -> (u16, String);
 
-    #[cfg(unix)]
-    fn read_http_input(stream: &mut UnixStream) -> Vec<serde_json::Value> {
+    struct CapturedRequest {
+        request_line: String,
+        authorization: Option<String>,
+        inputs: Vec<serde_json::Value>,
+    }
+
+    fn read_http_request<S: Read>(stream: &mut S) -> CapturedRequest {
         let mut request = Vec::new();
         let mut buffer = [0; 8192];
-        let body = loop {
+        let (headers, body) = loop {
             let count = stream.read(&mut buffer).unwrap();
+            assert!(count > 0, "unexpected EOF before complete HTTP request");
             request.extend_from_slice(&buffer[..count]);
             let Some(end) = request.windows(4).position(|b| b == b"\r\n\r\n") else {
                 continue;
             };
-            let headers = std::str::from_utf8(&request[..end]).unwrap();
+            let headers = std::str::from_utf8(&request[..end]).unwrap().to_owned();
             let length: usize = headers
                 .lines()
-                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("Content-Length")
+                        .then_some(value.trim())
+                })
                 .unwrap()
-                .trim()
                 .parse()
                 .unwrap();
             if request.len() >= end + 4 + length {
-                break request[end + 4..end + 4 + length].to_vec();
+                break (headers, request[end + 4..end + 4 + length].to_vec());
             }
         };
+        let mut lines = headers.split("\r\n");
+        let request_line = lines.next().unwrap_or_default().to_owned();
+        let authorization = lines.find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("Authorization")
+                .then(|| value.trim().to_owned())
+        });
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        serde_json::from_value(json["input"].clone()).unwrap()
+        let inputs = serde_json::from_value(json["input"].clone()).unwrap();
+        CapturedRequest {
+            request_line,
+            authorization,
+            inputs,
+        }
     }
 
-    #[cfg(unix)]
-    fn write_http_reply(stream: &mut UnixStream, status: u16, reply: &str) {
+    fn write_http_reply<S: Write>(stream: &mut S, status: u16, reply: &str) {
         let _ = write!(
             stream,
             "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{reply}",
@@ -1143,8 +1945,9 @@ mod tests {
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
-                let values = read_http_input(&mut stream);
-                let inputs: Vec<String> = values
+                let captured = read_http_request(&mut stream);
+                let inputs: Vec<String> = captured
+                    .inputs
                     .into_iter()
                     .map(|value| serde_json::from_value(value).unwrap())
                     .collect();
@@ -1155,10 +1958,13 @@ mod tests {
         });
         let worker = GemmaWorker {
             owner: None,
-            private,
-            socket,
+            private: Some(private),
+            transport: WorkerTransport::Unix {
+                socket,
+                pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+            },
+            backend: GemmaBackend::Metal,
             key: "test".into(),
-            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
         };
         (worker, received)
     }
@@ -1183,23 +1989,61 @@ mod tests {
                 let Ok(mut stream) = stream else { return };
                 let reply = reply.clone();
                 thread::spawn(move || {
-                    let inputs = read_http_input(&mut stream);
-                    let (status, body) = reply(&inputs);
+                    let captured = read_http_request(&mut stream);
+                    let (status, body) = reply(&captured.inputs);
                     write_http_reply(&mut stream, status, &body);
                 });
             }
         });
         GemmaWorker {
             owner: None,
-            private,
-            socket,
+            private: Some(private),
+            transport: WorkerTransport::Unix {
+                socket,
+                pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+            },
+            backend: GemmaBackend::Metal,
             key: "test".into(),
-            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+        }
+    }
+
+    fn stub_tcp_worker<F>(key: &str, reply: F) -> GemmaWorker
+    where
+        F: Fn(&CapturedRequest) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reply = std::sync::Arc::new(reply);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let reply = reply.clone();
+                thread::spawn(move || {
+                    let captured = read_http_request(&mut stream);
+                    let (status, body) = reply(&captured);
+                    write_http_reply(&mut stream, status, &body);
+                });
+            }
+        });
+        GemmaWorker {
+            #[cfg(unix)]
+            owner: None,
+            #[cfg(unix)]
+            private: None,
+            #[cfg(windows)]
+            child: None,
+            #[cfg(windows)]
+            job: None,
+            transport: WorkerTransport::Tcp {
+                addr,
+                pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+            },
+            backend: GemmaBackend::CpuAvx2,
+            key: key.into(),
         }
     }
 
     // Input `t<k> ...` embeds as the unit vector on axis k.
-    #[cfg(unix)]
     fn one_hot(input: &str) -> Vec<f32> {
         let text = input.strip_prefix("title: none | text: t").unwrap();
         let axis: usize = text.split(' ').next().unwrap().parse().unwrap();
@@ -1208,7 +2052,6 @@ mod tests {
         vector
     }
 
-    #[cfg(unix)]
     fn rows(inputs: &[String], index: impl Fn(usize) -> usize) -> String {
         let data: Vec<_> = inputs
             .iter()
@@ -1326,7 +2169,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     fn axis_reply(axis: usize) -> String {
         let mut vector = vec![0.0_f32; DIMENSIONS];
         vector[axis] = 1.0;
@@ -1544,8 +2386,7 @@ mod tests {
         assert_eq!(macos_default_home_from(None), None);
     }
 
-    #[cfg(unix)]
-    fn try_read_http_input(stream: &mut UnixStream) -> Option<Vec<serde_json::Value>> {
+    fn try_read_http_input<S: Read>(stream: &mut S) -> Option<Vec<serde_json::Value>> {
         use std::io::{BufRead, BufReader};
         let mut reader = BufReader::new(stream);
         let mut req_line = String::new();
@@ -1612,10 +2453,13 @@ mod tests {
 
         let mut worker = GemmaWorker {
             owner: None,
-            private: private.clone(),
-            socket: socket.clone(),
+            private: Some(private),
+            transport: WorkerTransport::Unix {
+                socket,
+                pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+            },
+            backend: GemmaBackend::Metal,
             key: "test".into(),
-            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
         };
         assert_eq!(worker.encode(Role::Passage, "t1").unwrap()[1], 1.0);
         assert_eq!(
@@ -1627,7 +2471,7 @@ mod tests {
         assert_eq!(worker.encode(Role::Passage, "t4").unwrap()[4], 1.0);
         assert_eq!(accepts.load(Ordering::Acquire), 1);
         assert_eq!(requests.load(Ordering::Acquire), 3);
-        assert_eq!(worker.pool.idle_len(), 1);
+        assert_eq!(worker.pool_idle_len(), 1);
         drop(worker);
         server.join().unwrap();
 
@@ -1673,17 +2517,20 @@ mod tests {
 
         let mut worker2 = GemmaWorker {
             owner: None,
-            private: private2,
-            socket: socket2,
+            private: Some(private2),
+            transport: WorkerTransport::Unix {
+                socket: socket2,
+                pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+            },
+            backend: GemmaBackend::Metal,
             key: "test".into(),
-            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
         };
         assert_eq!(worker2.encode(Role::Passage, "t1").unwrap()[1], 1.0);
-        assert_eq!(worker2.pool.idle_len(), 1);
+        assert_eq!(worker2.pool_idle_len(), 1);
         dropped_rx.recv().unwrap();
         // Retries stale pooled stream once and respects Connection: close on reply 2.
         assert_eq!(worker2.encode(Role::Passage, "t2").unwrap()[2], 1.0);
-        assert_eq!(worker2.pool.idle_len(), 0);
+        assert_eq!(worker2.pool_idle_len(), 0);
         assert_eq!(worker2.encode(Role::Passage, "t3").unwrap()[3], 1.0);
         assert_eq!(stale_accepts.load(Ordering::Acquire), 3);
         drop(worker2);
@@ -1780,10 +2627,13 @@ mod tests {
 
         let mut worker = GemmaWorker {
             owner: None,
-            private,
-            socket,
+            private: Some(private),
+            transport: WorkerTransport::Unix {
+                socket,
+                pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+            },
+            backend: GemmaBackend::Metal,
             key: "test".into(),
-            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
         };
         let texts: Vec<String> = (0..32)
             .map(|k| match k {
@@ -1801,7 +2651,7 @@ mod tests {
             "expected dual-slot concurrent execution"
         );
         assert_eq!(accepts.load(Ordering::Acquire), 2);
-        assert_eq!(worker.pool.idle_len(), 2);
+        assert_eq!(worker.pool_idle_len(), 2);
         assert_eq!(vectors.len(), 32);
         for (k, vec_opt) in vectors.iter().enumerate() {
             if [4, 9, 21].contains(&k) {
@@ -1813,6 +2663,283 @@ mod tests {
 
         drop(worker);
         stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn tcp_worker_sends_bearer_auth_embeddings_and_bisects_unencodable_batches() {
+        let seen = std::sync::Arc::new(Mutex::new(Vec::<(String, Option<String>, usize)>::new()));
+        let seen_server = seen.clone();
+        let mut worker = stub_tcp_worker("secret-win-key", move |req| {
+            assert_eq!(req.request_line, "POST /v1/embeddings HTTP/1.1");
+            assert_eq!(req.authorization.as_deref(), Some("Bearer secret-win-key"));
+            let inputs: Vec<String> = req
+                .inputs
+                .iter()
+                .map(|value| serde_json::from_value(value.clone()).unwrap())
+                .collect();
+            seen_server.lock().unwrap().push((
+                req.request_line.clone(),
+                req.authorization.clone(),
+                inputs.len(),
+            ));
+            if inputs.iter().any(|input| input.ends_with("BAD")) {
+                return (
+                    400,
+                    r#"{"error":{"message":"input exceeds the context size"}}"#.into(),
+                );
+            }
+            (200, rows(&inputs, |i| i))
+        });
+        assert_eq!(worker.backend(), GemmaBackend::CpuAvx2);
+        let vectors = worker.encode_passages(&["t0", "t1 BAD", "t2"]).unwrap();
+        assert_eq!(vectors.len(), 3);
+        assert_eq!(vectors[0].as_ref().unwrap()[0], 1.0);
+        assert!(vectors[1].is_none());
+        assert_eq!(vectors[2].as_ref().unwrap()[2], 1.0);
+        let counts: Vec<usize> = seen.lock().unwrap().iter().map(|entry| entry.2).collect();
+        assert_eq!(counts, [3, 1, 2, 1, 1]);
+    }
+
+    #[test]
+    fn tcp_worker_encodes_image_base64_payloads() {
+        let seen_urls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen_server = seen_urls.clone();
+        let mut worker = stub_tcp_worker("img-key", move |req| {
+            assert_eq!(req.request_line, "POST /v1/embeddings HTTP/1.1");
+            assert_eq!(req.authorization.as_deref(), Some("Bearer img-key"));
+            let url = req.inputs[0]["content"][0]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            seen_server.lock().unwrap().push(url);
+            (200, axis_reply(4))
+        });
+        let jpeg = b"\xff\xd8\xff\xe0win-jpeg";
+        let png = b"\x89PNG\r\n\x1a\nwin-png";
+        assert_eq!(worker.encode_image(jpeg).unwrap()[4], 1.0);
+        assert_eq!(worker.encode_image(png).unwrap()[4], 1.0);
+        let urls = seen_urls.lock().unwrap();
+        assert_eq!(
+            urls[0],
+            format!("data:image/jpeg;base64,{}", image_base64(jpeg))
+        );
+        assert_eq!(
+            urls[1],
+            format!("data:image/png;base64,{}", image_base64(png))
+        );
+    }
+
+    #[test]
+    fn windows_server_args_sets_loopback_tcp_and_gpu_layers_flags() {
+        let flag = |args: &[OsString], name: &str| -> String {
+            let pos = args.iter().position(|a| a == name).unwrap();
+            args[pos + 1].to_string_lossy().into_owned()
+        };
+        let vulkan = windows_server_args(
+            Path::new("C:\\Gemma\\model.gguf"),
+            Some(Path::new("C:\\Gemma\\mmproj.gguf")),
+            48123,
+            99,
+            16,
+        );
+        assert_eq!(flag(&vulkan, "--host"), "127.0.0.1");
+        assert_eq!(flag(&vulkan, "--port"), "48123");
+        assert_eq!(flag(&vulkan, "--gpu-layers"), "99");
+        assert_eq!(flag(&vulkan, "--mmproj"), "C:\\Gemma\\mmproj.gguf");
+        assert_eq!(flag(&vulkan, "--threads"), "4");
+        assert_eq!(flag(&vulkan, "--threads-batch"), "6");
+
+        let cpu = windows_server_args(Path::new("C:\\Gemma\\model.gguf"), None, 50001, 0, 4);
+        assert!(!cpu.iter().any(|a| a == "--mmproj"));
+        assert_eq!(flag(&cpu, "--port"), "50001");
+        assert_eq!(flag(&cpu, "--gpu-layers"), "0");
+    }
+
+    #[test]
+    fn install_status_reports_manifest_constants_and_file_presence() {
+        let home = std::env::temp_dir().join(format!("lumen-gemma-status-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("runtime")).unwrap();
+        let model = GemmaModel::installed(Some(&home)).unwrap();
+        assert_eq!(model.home(), crate::absolute(&home).unwrap());
+        let empty = model.install_status();
+        assert!(!empty.has_model);
+        assert!(!empty.has_projector);
+        assert!(!empty.has_runtime);
+        assert_eq!(empty.expected_model_bytes, 309_855_456);
+        assert_eq!(
+            empty.expected_model_sha256,
+            "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135"
+        );
+        assert_eq!(empty.expected_projector_bytes, 554_821_056);
+        assert_eq!(
+            empty.expected_projector_sha256,
+            "0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8"
+        );
+
+        #[cfg(windows)]
+        let runtime_bin = home.join("runtime").join("llama-server.exe");
+        #[cfg(not(windows))]
+        let runtime_bin = home.join("runtime").join("llama-server");
+        fs::write(&runtime_bin, b"stub").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let with_runtime = model.install_status();
+        assert!(with_runtime.has_runtime);
+        assert!(!with_runtime.has_model);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_verification_cache_and_runtime_manifest_checks() {
+        let home =
+            std::env::temp_dir().join(format!("lumen-gemma-win-verify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let runtime = home.join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        let model_path = home.join(MODEL_FILE);
+        let projector_path = home.join("projector.gguf");
+        let exe_path = runtime.join("llama-server.exe");
+        fs::write(&model_path, b"abc").unwrap();
+        fs::write(&projector_path, b"abc").unwrap();
+        fs::write(&exe_path, b"exe").unwrap();
+        let sha_abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let manifest = Manifest {
+            model: Asset {
+                size: 3,
+                sha256: sha_abc.into(),
+            },
+            image_projector: Asset {
+                size: 3,
+                sha256: sha_abc.into(),
+            },
+            runtime: BTreeMap::new(),
+        };
+        let model = GemmaModel::installed(Some(&home)).unwrap();
+        assert_eq!(
+            model.check_assets_windows(&manifest, false, None).unwrap(),
+            0
+        );
+        assert_eq!(
+            model.check_assets_windows(&manifest, true, None).unwrap(),
+            1
+        );
+        assert_eq!(
+            model.check_assets_windows(&manifest, true, None).unwrap(),
+            0
+        );
+        assert_eq!(
+            model
+                .check_assets_windows(&manifest, true, Some(&projector_path))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            model
+                .check_assets_windows(&manifest, true, Some(&projector_path))
+                .unwrap(),
+            0
+        );
+
+        let exe_sha = {
+            let mut h = Sha256::new();
+            h.update(b"exe");
+            h.finalize_hex()
+        };
+        let rt_manifest = runtime.join("runtime-manifest.json");
+        fs::write(
+            &rt_manifest,
+            serde_json::json!({
+                "llama-server.exe": { "size": 3, "sha256": exe_sha }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            model.check_assets_windows(&manifest, true, None).unwrap(),
+            1
+        );
+        assert_eq!(
+            model.check_assets_windows(&manifest, true, None).unwrap(),
+            0
+        );
+
+        fs::write(
+            &rt_manifest,
+            serde_json::json!({
+                "../escape.dll": { "size": 3, "sha256": exe_sha }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(model.check_assets_windows(&manifest, true, None).is_err());
+
+        fs::remove_file(&rt_manifest).unwrap();
+        let symlink_target = home.join("symlink-target.gguf");
+        fs::write(&symlink_target, b"abc").unwrap();
+        let symlink_model = home.join("symlink-model.gguf");
+        if std::os::windows::fs::symlink_file(&symlink_target, &symlink_model).is_ok() {
+            let mut cache = WinVerifications::new();
+            assert!(win_asset(&symlink_model, &manifest.model, true, &mut cache).is_err());
+        }
+        fs::write(&model_path, b"bad").unwrap();
+        assert!(model.check_assets_windows(&manifest, true, None).is_err());
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn tcp_worker_keep_alive_reuses_persistent_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let requests_srv = requests.clone();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::AcqRel);
+            while let Some(values) = try_read_http_input(&mut stream) {
+                requests_srv.fetch_add(1, Ordering::AcqRel);
+                let inputs: Vec<String> = values
+                    .into_iter()
+                    .map(|v| serde_json::from_value(v).unwrap())
+                    .collect();
+                let reply = rows(&inputs, |i| i);
+                write_http_reply(&mut stream, 200, &reply);
+            }
+        });
+
+        let mut worker = GemmaWorker {
+            #[cfg(unix)]
+            owner: None,
+            #[cfg(unix)]
+            private: None,
+            #[cfg(windows)]
+            child: None,
+            #[cfg(windows)]
+            job: None,
+            transport: WorkerTransport::Tcp {
+                addr,
+                pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+            },
+            backend: GemmaBackend::CpuAvx2,
+            key: "tcp-ka-key".into(),
+        };
+        assert_eq!(worker.encode(Role::Passage, "t1").unwrap()[1], 1.0);
+        assert_eq!(
+            worker.encode_passages(&["t2", "t3"]).unwrap()[1]
+                .as_ref()
+                .unwrap()[3],
+            1.0
+        );
+        assert_eq!(worker.encode(Role::Passage, "t4").unwrap()[4], 1.0);
+        assert_eq!(accepts.load(Ordering::Acquire), 1);
+        assert_eq!(requests.load(Ordering::Acquire), 3);
+        assert_eq!(worker.pool_idle_len(), 1);
+        drop(worker);
         server.join().unwrap();
     }
 }

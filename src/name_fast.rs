@@ -517,8 +517,11 @@ impl NameFast {
 
 impl Drop for NameFast {
     fn drop(&mut self) {
-        if let Some(build) = &self.build {
+        if let Some(build) = self.build.take() {
             build.cancel.store(true, Ordering::Relaxed);
+            if !std::thread::panicking() {
+                let _ = build.worker.join();
+            }
         }
     }
 }

@@ -936,7 +936,7 @@ fn contains_path(parent: &str, name: &str, word: &str) -> bool {
                 return true;
             }
             return word.match_indices(['/', '\\']).any(|(i, _)| {
-                pbytes.len() >= i + 1
+                pbytes.len() > i
                     && path_bytes_eq(&pbytes[pbytes.len() - (i + 1)..], &wbytes[..=i])
                     && name.starts_with(&word[i + 1..])
             });

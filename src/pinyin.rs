@@ -2,6 +2,7 @@ use serde::Serialize;
 
 struct Reading {
     phrase: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     syllables: &'static str,
     full: &'static str,
     old_full: &'static str,

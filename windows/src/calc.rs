@@ -1,4 +1,8 @@
-//! Inline calculator and unit-conversion evaluator.
+//! Inline calculator, unit conversion, and 31-currency exchange evaluator.
+
+use crate::currency::CurrencyRateSnapshot;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Evaluated calculation or unit conversion result.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -8,9 +12,14 @@ pub struct CalcResult {
     pub detail: Option<String>,
 }
 
-/// Evaluates an arithmetic expression or unit conversion query when applicable.
+/// Evaluates an arithmetic expression, unit conversion, or currency conversion using built-in rates.
 pub fn evaluate(query: &str) -> Option<CalcResult> {
-    let expression = normalize_input(query);
+    evaluate_with_rates(query, &CurrencyRateSnapshot::fallback())
+}
+
+/// Evaluates an arithmetic expression, unit conversion, or currency conversion against `snapshot`.
+pub fn evaluate_with_rates(input: &str, snapshot: &CurrencyRateSnapshot) -> Option<CalcResult> {
+    let expression = normalize_input(input);
     let trimmed = expression.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
         return None;
@@ -18,6 +27,10 @@ pub fn evaluate(query: &str) -> Option<CalcResult> {
 
     if let Some(conversion) = convert_unit(trimmed) {
         return Some(conversion);
+    }
+
+    if let Some(currency) = convert_currency(trimmed, snapshot) {
+        return Some(currency);
     }
 
     let (explicit, body) = match trimmed.strip_prefix('=') {
@@ -223,10 +236,9 @@ fn split_unit_conversion(rest: &str) -> Option<(&str, &str)> {
     let bytes = rest.as_bytes();
     for (idx, _) in rest.char_indices() {
         for conn in ["to", "in"] {
-            if rest[idx..].len() < conn.len() {
+            let Some(slice) = rest.get(idx..idx + conn.len()) else {
                 continue;
-            }
-            let slice = &rest[idx..idx + conn.len()];
+            };
             if !slice.eq_ignore_ascii_case(conn) {
                 continue;
             }
@@ -255,6 +267,359 @@ fn split_unit_conversion(rest: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+const AMBIGUOUS_YEN_TOKEN: &str = "¥";
+
+struct CurrencyTables {
+    aliases: HashMap<String, &'static str>,
+    sorted_aliases: Vec<String>,
+}
+
+fn currency_tables() -> &'static CurrencyTables {
+    static TABLES: OnceLock<CurrencyTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let definitions: [(&'static str, &[&'static str]); 32] = [
+            (
+                "USD",
+                &[
+                    "usd",
+                    "us$",
+                    "$",
+                    "dollar",
+                    "dollars",
+                    "us dollar",
+                    "us dollars",
+                    "美元",
+                    "美金",
+                    "美刀",
+                ],
+            ),
+            (
+                "CNY",
+                &[
+                    "cny",
+                    "rmb",
+                    "cnh",
+                    "cn¥",
+                    "rmb¥",
+                    "人民币",
+                    "人民币元",
+                    "元",
+                    "块",
+                    "圆",
+                ],
+            ),
+            ("HKD", &["hkd", "hk$", "港币", "港元", "港纸"]),
+            ("TWD", &["twd", "ntd", "nt$", "新台币", "台币"]),
+            ("MOP", &["mop", "mop$", "澳门元", "澳门币", "葡币"]),
+            ("JPY", &["jpy", "jp¥", "yen", "日元", "日币", "円"]),
+            ("EUR", &["eur", "€", "euro", "euros", "欧元"]),
+            ("GBP", &["gbp", "£", "pound", "pounds", "sterling", "英镑"]),
+            ("KRW", &["krw", "₩", "won", "韩元", "韩币"]),
+            ("SGD", &["sgd", "s$", "sg$", "新币", "新加坡元", "新加坡币"]),
+            ("AUD", &["aud", "a$", "au$", "澳元", "澳币", "澳大利亚元"]),
+            ("CAD", &["cad", "c$", "ca$", "加元", "加币", "加拿大元"]),
+            ("CHF", &["chf", "瑞郎", "瑞士法郎"]),
+            ("NZD", &["nzd", "nz$", "纽币", "纽元", "新西兰元"]),
+            ("INR", &["inr", "₹", "rupee", "rupees", "卢比", "印度卢比"]),
+            ("THB", &["thb", "฿", "baht", "泰铢", "泰币"]),
+            (
+                "MYR",
+                &["myr", "rm", "ringgit", "马币", "林吉特", "马来西亚林吉特"],
+            ),
+            ("VND", &["vnd", "₫", "dong", "越南盾"]),
+            ("PHP", &["php", "₱", "菲律宾比索", "菲币"]),
+            ("IDR", &["idr", "rp", "印尼盾", "印尼卢比"]),
+            (
+                "RUB",
+                &["rub", "₽", "ruble", "rubles", "卢布", "俄罗斯卢布"],
+            ),
+            ("BRL", &["brl", "r$", "雷亚尔", "巴西雷亚尔"]),
+            ("MXN", &["mxn", "mex$", "墨西哥比索"]),
+            ("SEK", &["sek", "瑞典克朗"]),
+            ("NOK", &["nok", "挪威克朗"]),
+            ("DKK", &["dkk", "丹麦克朗"]),
+            ("PLN", &["pln", "zł", "兹罗提", "波兰兹罗提"]),
+            ("TRY", &["try", "₺", "lira", "里拉", "土耳其里拉"]),
+            ("ZAR", &["zar", "南非兰特", "兰特"]),
+            ("AED", &["aed", "迪拉姆", "阿联酋迪拉姆"]),
+            ("SAR", &["sar", "里亚尔", "沙特里亚尔"]),
+            (AMBIGUOUS_YEN_TOKEN, &["¥", "￥"]),
+        ];
+
+        let mut aliases = HashMap::new();
+        for (code, names) in definitions {
+            for name in names {
+                aliases.insert(name.to_lowercase(), code);
+            }
+        }
+        let mut sorted_aliases: Vec<String> = aliases.keys().cloned().collect();
+        sorted_aliases.sort_by(|lhs, rhs| rhs.len().cmp(&lhs.len()).then_with(|| lhs.cmp(rhs)));
+        CurrencyTables {
+            aliases,
+            sorted_aliases,
+        }
+    })
+}
+
+const PREFIX_CURRENCY_SYMBOLS: &[&str] = &[
+    "mop$", "mex$", "rmb¥", "us$", "hk$", "nt$", "sg$", "au$", "ca$", "nz$", "cn¥", "jp¥", "s$",
+    "a$", "c$", "r$", "$", "€", "£", "¥", "￥", "₩", "฿", "₹", "₫", "₱", "₽", "₺",
+];
+
+const CURRENCY_CONNECTORS: &[&str] = &[
+    "等于多少",
+    "是多少",
+    "合多少",
+    "兑换为",
+    "兑换成",
+    "换算成",
+    "转换为",
+    "等于",
+    "兑换",
+    "换成",
+    "换算",
+    "转成",
+    "转换",
+    "转为",
+    "折合",
+    "into",
+    "to",
+    "in",
+    "as",
+    "->",
+    "=>",
+    "→",
+    "=",
+    "换",
+    "转",
+    "兑",
+    "到",
+    "成",
+];
+
+fn starts_with_prefix_boundary(text: &str, lower: &str, token: &str) -> Option<(usize, bool)> {
+    if !lower.starts_with(token) {
+        return None;
+    }
+    let end_idx = if token.is_ascii() {
+        token.len()
+    } else {
+        let char_count = token.chars().count();
+        text.char_indices()
+            .nth(char_count)
+            .map_or(text.len(), |(idx, _)| idx)
+    };
+    let tail = text.get(end_idx..)?;
+    if let Some(last) = token.chars().next_back()
+        && last.is_ascii_alphanumeric()
+        && tail
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    let had_space = tail.chars().next().is_some_and(char::is_whitespace);
+    Some((end_idx, had_space))
+}
+
+fn match_leading_currency_alias(text: &str) -> Option<(&'static str, &str, bool)> {
+    let tables = currency_tables();
+    let lower = text.to_lowercase();
+    for alias in &tables.sorted_aliases {
+        if let Some((end_idx, had_space)) = starts_with_prefix_boundary(text, &lower, alias) {
+            let rest = text[end_idx..].trim_start();
+            let code = *tables.aliases.get(alias.as_str())?;
+            return Some((code, rest, had_space));
+        }
+    }
+    None
+}
+
+fn strip_currency_connector(text: &str) -> (bool, &str) {
+    let trimmed = text.trim();
+    let lower = trimmed.to_lowercase();
+    for &connector in CURRENCY_CONNECTORS {
+        if let Some((end_idx, _)) = starts_with_prefix_boundary(trimmed, &lower, connector) {
+            let mut rest = trimmed[end_idx..].trim_start();
+            for suffix in ["是多少", "多少", "?"] {
+                if let Some(stripped) = rest.strip_prefix(suffix) {
+                    rest = stripped.trim_start();
+                }
+            }
+            return (true, rest);
+        }
+    }
+    (false, trimmed)
+}
+
+fn resolve_yen_codes(from_raw: &str, to_raw: &str, full_query: &str) -> (String, String) {
+    let lower = full_query.to_lowercase();
+    let has_jp_clue = lower.contains("日元")
+        || lower.contains("日币")
+        || lower.contains("円")
+        || lower.contains("jpy")
+        || lower.contains("yen")
+        || lower.contains("jp¥");
+
+    let mut from = from_raw.to_string();
+    let mut to = to_raw.to_string();
+    if from == AMBIGUOUS_YEN_TOKEN && to == AMBIGUOUS_YEN_TOKEN {
+        from = "JPY".to_string();
+        to = "CNY".to_string();
+    } else if from == AMBIGUOUS_YEN_TOKEN {
+        from = if to == "CNY" || has_jp_clue {
+            "JPY".to_string()
+        } else {
+            "CNY".to_string()
+        };
+    } else if to == AMBIGUOUS_YEN_TOKEN {
+        to = if from == "CNY" || has_jp_clue {
+            "JPY".to_string()
+        } else {
+            "CNY".to_string()
+        };
+    }
+    (from, to)
+}
+
+fn parse_currency_amount(text: &str) -> Option<(f64, &str)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut parser = Parser::new(&chars);
+    if chars.first() == Some(&'+') {
+        parser.offset = 1;
+    }
+    let val = parser.parse_number()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let byte_offset: usize = chars[..parser.offset].iter().map(|c| c.len_utf8()).sum();
+    Some((val, &text[byte_offset..]))
+}
+
+fn convert_currency(expression: &str, rates: &CurrencyRateSnapshot) -> Option<CalcResult> {
+    let working_owned = expression.trim().trim_end_matches(['?', '？']).trim();
+    if working_owned.is_empty() {
+        return None;
+    }
+
+    let lower_working = working_owned.to_lowercase();
+    let mut working = working_owned;
+    let mut prefix_currency: Option<&'static str> = None;
+    let tables = currency_tables();
+    for &symbol in PREFIX_CURRENCY_SYMBOLS {
+        if let Some((end_idx, _)) = starts_with_prefix_boundary(working, &lower_working, symbol) {
+            prefix_currency = tables.aliases.get(symbol).copied();
+            working = working[end_idx..].trim_start();
+            break;
+        }
+    }
+
+    let (amount, after_number) = parse_currency_amount(working)?;
+    let trimmed_after_number = after_number.trim_start();
+
+    let (mut source_code, mut after_source, separated_by_space) =
+        if let Some(prefix) = prefix_currency {
+            let mut src = prefix;
+            let mut rest = trimmed_after_number;
+            if let Some((clarified_code, clarified_rest, _)) = match_leading_currency_alias(rest)
+                && !clarified_rest.is_empty()
+            {
+                let (had_conn, _) = strip_currency_connector(clarified_rest);
+                if had_conn && (src == AMBIGUOUS_YEN_TOKEN || clarified_code == src) {
+                    src = clarified_code;
+                    rest = clarified_rest;
+                }
+            }
+            (src, rest, false)
+        } else {
+            if trimmed_after_number.is_empty() {
+                return None;
+            }
+            let (src, rest, had_space) = match_leading_currency_alias(trimmed_after_number)?;
+            (src, rest, had_space)
+        };
+
+    let (from_code, to_code) = if after_source.is_empty() {
+        // Bare single-currency shortcut (`100 usd`, `$100`, `100 cny` / `500 rmb`).
+        if source_code == AMBIGUOUS_YEN_TOKEN {
+            ("JPY".to_string(), "CNY".to_string())
+        } else {
+            let default_to = if source_code == "CNY" { "USD" } else { "CNY" };
+            (source_code.to_string(), default_to.to_string())
+        }
+    } else {
+        let (had_connector, target_text) = strip_currency_connector(after_source);
+        if !(had_connector || prefix_currency.is_some() || separated_by_space) {
+            return None;
+        }
+        if target_text.is_empty() {
+            return None;
+        }
+        let target_raw = *tables.aliases.get(&target_text.to_lowercase())?;
+        resolve_yen_codes(source_code, target_raw, expression)
+    };
+    let _ = (&mut source_code, &mut after_source);
+
+    let converted = rates.convert(amount, &from_code, &to_code)?;
+    let unit_rate = rates.convert(1.0, &from_code, &to_code)?;
+    let (display_amt, copy_amt) = format_currency_value(converted);
+    let formatted_rate = format_unit_rate(unit_rate);
+    let source_tag = if rates.is_fallback {
+        "Built-in"
+    } else {
+        rates.updated_date.as_str()
+    };
+    let detail = format!("1 {from_code} = {formatted_rate} {to_code} · {source_tag}");
+
+    Some(CalcResult {
+        display: format!("{display_amt} {to_code}"),
+        copy_value: copy_amt,
+        detail: Some(detail),
+    })
+}
+
+fn format_currency_value(value: f64) -> (String, String) {
+    let clean = if value == 0.0 { 0.0 } else { value };
+    let abs_val = clean.abs();
+    let plain = if abs_val == 0.0 || abs_val >= 0.01 {
+        format!("{clean:.2}")
+    } else {
+        let lead = (-abs_val.log10()).ceil().max(2.0) as usize;
+        let decimals = (lead + 3).min(8);
+        let mut raw = format!("{clean:.decimals$}");
+        while raw.ends_with('0') && raw.split_once('.').is_some_and(|(_, frac)| frac.len() > 2) {
+            raw.pop();
+        }
+        raw
+    };
+    (group_thousands(&plain), plain)
+}
+
+fn format_unit_rate(rate: f64) -> String {
+    let abs_rate = rate.abs();
+    let mut raw = if abs_rate >= 100.0 {
+        format!("{rate:.2}")
+    } else if abs_rate >= 0.01 {
+        format!("{rate:.4}")
+    } else if abs_rate > 0.0 {
+        let lead = (-abs_rate.log10()).ceil().max(2.0) as usize;
+        let decimals = (lead + 3).min(8);
+        format!("{rate:.decimals$}")
+    } else {
+        return "0".to_string();
+    };
+    if raw.contains('.') {
+        while raw.ends_with('0') {
+            raw.pop();
+        }
+        if raw.ends_with('.') {
+            raw.pop();
+        }
+    }
+    group_thousands(&raw)
 }
 
 fn format_number(value: f64) -> Option<(String, String)> {
@@ -616,5 +981,59 @@ mod tests {
         assert!(evaluate("10 km to kg").is_none());
         assert!(evaluate("100 C to min").is_none());
         assert!(evaluate("10 unknown to m").is_none());
+    }
+
+    #[test]
+    fn converts_currencies_with_symbols_chinese_aliases_and_defaults() {
+        let usd_cny = evaluate("$100 to cny").expect("$100 to cny");
+        assert_eq!(usd_cny.display, "724.00 CNY");
+        assert_eq!(usd_cny.copy_value, "724.00");
+        assert!(
+            usd_cny
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("1 USD = 7.24 CNY")
+        );
+
+        let usd_in_cny = evaluate("100 usd in cny").expect("100 usd in cny");
+        assert_eq!(usd_in_cny.display, "724.00 CNY");
+
+        let rmb_usd = evaluate("500 rmb to usd").expect("500 rmb to usd");
+        assert_eq!(rmb_usd.display, "69.06 USD");
+        assert_eq!(rmb_usd.copy_value, "69.06");
+
+        let jpy_cny = evaluate("1000日元 转 人民币").expect("1000日元 转 人民币");
+        assert_eq!(jpy_cny.display, "46.86 CNY");
+
+        let bare_usd = evaluate("100 usd").expect("100 usd defaults to CNY");
+        assert_eq!(bare_usd.display, "724.00 CNY");
+
+        let bare_cny = evaluate("724 cny").expect("724 cny defaults to USD");
+        assert_eq!(bare_cny.display, "100.00 USD");
+
+        let eur_arrow = evaluate("€50 -> cny").expect("€50 -> cny");
+        assert_eq!(eur_arrow.display, "381.05 CNY");
+
+        // All 31 currencies resolve cleanly with custom live snapshots.
+        let mut custom = CurrencyRateSnapshot::fallback();
+        custom.is_fallback = false;
+        custom.updated_date = "2026-12-02".to_string();
+        custom.rates.insert("CNY".to_string(), 7.0);
+        let live = evaluate_with_rates("100 usd to cny", &custom).expect("live rate");
+        assert_eq!(live.display, "700.00 CNY");
+        assert!(live.detail.as_deref().unwrap().ends_with("2026-12-02"));
+
+        for code in custom.rates.keys() {
+            let target = if code == "CNY" { "USD" } else { "CNY" };
+            let query = format!("100 {code} to {target}");
+            assert!(
+                evaluate_with_rates(&query, &custom).is_some(),
+                "currency query failed for {code}"
+            );
+        }
+
+        assert!(evaluate("100 usd to").is_none());
+        assert!(evaluate("100 foo to usd").is_none());
     }
 }

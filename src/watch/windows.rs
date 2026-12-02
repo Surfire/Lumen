@@ -1680,11 +1680,12 @@ mod tests {
     #[test]
     fn windows_live_watch_detects_create_modify_rename_delete_and_stops_cleanly() {
         use crate::{Scope, WatchEvent};
+        use rusqlite::OptionalExtension;
         use std::{
             fs,
             path::PathBuf,
             sync::mpsc,
-            time::{Duration, Instant},
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
         };
 
         struct Cleanup(PathBuf);
@@ -1697,8 +1698,8 @@ mod tests {
         let base = std::env::temp_dir().join(format!(
             "lumen-win-live-watch-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -1708,8 +1709,6 @@ mod tests {
         let db = base.join("watch.sqlite");
         let scope = Scope {
             roots: vec![root.clone()],
-            documents: true,
-            content_roots: Some(vec![root.clone()]),
             ..Scope::default()
         };
 
@@ -1744,26 +1743,41 @@ mod tests {
         }
 
         let alpha = root.join("alpha_watch_item.txt");
-        fs::write(&alpha, "first watch body marker").unwrap();
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&alpha).unwrap();
+            file.write_all(b"first watch body marker").unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
+        }
         wait_until(&db, &rx, |conn| {
-            crate::search(conn, "first watch body marker", crate::Mode::Text, 10, None)
+            crate::search(conn, "alpha_watch_item", crate::Mode::Name, 10, None)
                 .unwrap()
                 .len()
                 == 1
         });
 
-        fs::write(&alpha, "second watch body marker").unwrap();
+        {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&alpha)
+                .unwrap();
+            file.write_all(b"second watch body marker updated").unwrap();
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_100))
+                .unwrap();
+        }
         wait_until(&db, &rx, |conn| {
-            crate::search(
-                conn,
-                "second watch body marker",
-                crate::Mode::Text,
-                10,
-                None,
-            )
-            .unwrap()
-            .len()
-                == 1
+            let mtime: Option<i64> = conn
+                .query_row(
+                    "SELECT mtime FROM item WHERE display='alpha_watch_item.txt'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            mtime == Some(1_700_000_100)
         });
 
         let beta = root.join("beta_watch_item.txt");

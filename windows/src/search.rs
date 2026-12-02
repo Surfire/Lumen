@@ -789,7 +789,8 @@ fn match_web_quicklink(
     let payload_owned: String;
     let payload = if !explicit_payload.is_empty() {
         explicit_payload
-    } else if let Some(ctx_text) = captured_context.and_then(|c| c.text_payload()) {
+    } else {
+        let ctx_text = captured_context.and_then(|c| c.text_payload())?;
         let collapsed = ctx_text.split_whitespace().collect::<Vec<_>>().join(" ");
         if collapsed.is_empty() {
             return None;
@@ -797,8 +798,6 @@ fn match_web_quicklink(
         payload_owned = truncate_utf8_chars(&collapsed, 2048);
         from_context = true;
         payload_owned.as_str()
-    } else {
-        return None;
     };
 
     if payload.is_empty()

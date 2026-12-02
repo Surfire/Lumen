@@ -3478,14 +3478,13 @@ mod win_native {
                 };
 
             let (has_alpha, bgra_source) = source_has_alpha(&factory, &source, out_w, out_h)?;
-            if !has_alpha {
-                if let Some(jpeg) = encode_wic_source(
+            if !has_alpha
+                && let Some(jpeg) = encode_wic_source(
                     &factory, &source, None, out_w, out_h, true, 0.86,
                 )
                 .or_else(|| encode_wic_source(&factory, &source, None, out_w, out_h, true, 0.70))
-                {
-                    return Some((orig_w, orig_h, "image/jpeg", jpeg));
-                }
+            {
+                return Some((orig_w, orig_h, "image/jpeg", jpeg));
             }
 
             if let Some(png) = encode_wic_source(

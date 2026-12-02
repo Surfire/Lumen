@@ -12,6 +12,8 @@ mod legacy_office;
 pub mod local_openai;
 mod model;
 mod name_fast;
+#[cfg(windows)]
+mod ocr_windows;
 mod pinyin;
 mod platform;
 mod progress;
@@ -31,7 +33,7 @@ pub use diagnose::{
     validate_hit,
 };
 pub use external::{VolumeStatus, forget_volume, index_volume, volumes};
-pub use gemma::{GemmaModel, ID as GEMMA_MODEL_ID};
+pub use gemma::{GemmaBackend, GemmaInstallStatus, GemmaModel, ID as GEMMA_MODEL_ID};
 pub use image_search::{
     ImageSearchSession, MODEL_ID as IMAGE_MODEL_ID, image_batch, image_scope, image_status,
 };
@@ -67,6 +69,29 @@ pub const MAX_DOCUMENT: u64 = 2 * 1024 * 1024;
 const SCHEMA_VERSION: i64 = 5;
 const LEGACY_SCHEMA_VERSIONS: std::ops::RangeInclusive<i64> = 1..=4;
 const DATABASE_APPLICATION_ID: i64 = 0x4c554d4e; // LUMN
+
+pub fn available_ocr_languages() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        ocr_windows::available_languages()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn ocr_image_bytes(bytes: &[u8]) -> Result<String> {
+    #[cfg(windows)]
+    {
+        ocr_windows::extract_text_from_bytes(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        bail!("Windows OCR requires Windows")
+    }
+}
 
 pub fn standard_database() -> PathBuf {
     #[cfg(windows)]

@@ -27,6 +27,7 @@ fn is_executable_file(metadata: &fs::Metadata) -> bool {
 }
 
 const APP_PDF_HELPER: &str = "LumenPdfExtractor";
+#[cfg(not(windows))]
 const APP_IMAGE_OCR_HELPER: &str = "LumenImageOcrExtractor";
 // Bump this only when PDF extraction changes the indexed text format. Binary
 // rebuilds, code signatures and app installs are compatible with this ID.
@@ -57,11 +58,13 @@ fn is_app_resource_helper(path: &Path, helper: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
 }
 
+#[cfg(not(windows))]
 pub(super) struct ImageOcrExtractor {
     executable: PathBuf,
     binary_stamp: String,
 }
 
+#[cfg(not(windows))]
 impl ImageOcrExtractor {
     pub(super) fn bundled() -> Result<Self> {
         let engine = fs::canonicalize(std::env::current_exe()?)?;
@@ -106,6 +109,33 @@ impl ImageOcrExtractor {
         )?;
         Ok(crate::content::Extracted {
             body: String::from_utf8(text)?,
+            pages: Vec::new(),
+        })
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct ImageOcrExtractor;
+
+#[cfg(windows)]
+impl ImageOcrExtractor {
+    pub(super) fn bundled() -> Result<Self> {
+        ensure!(
+            !crate::ocr_windows::available_languages().is_empty(),
+            "image OCR requires a Windows OCR language pack"
+        );
+        Ok(Self)
+    }
+
+    pub(super) fn extract(
+        &self,
+        path: &Path,
+        meta: &fs::Metadata,
+    ) -> Result<crate::content::Extracted> {
+        let bytes = read_resident_document(path, meta, crate::image_decode::MAX_FILE_BYTES)?;
+        let body = crate::ocr_windows::extract_text_from_bytes(&bytes)?;
+        Ok(crate::content::Extracted {
+            body,
             pages: Vec::new(),
         })
     }

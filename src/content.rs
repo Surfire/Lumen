@@ -1239,17 +1239,31 @@ mod tests {
                 [helper.to_str().unwrap()],
             )
             .unwrap();
-        let error = index_content(&database, 1)
-            .err()
-            .expect("a standalone engine cannot run OCR");
-        assert!(
-            error
-                .to_string()
-                .contains("requires the bundled LumenImageOcrExtractor")
-        );
-        let report =
-            apply_content_scope_with_image_ocr(&database, vec![docs], false, true).unwrap();
-        assert_eq!(report["content"]["pending"], 1);
+        #[cfg(not(windows))]
+        {
+            let error = index_content(&database, 1)
+                .err()
+                .expect("a standalone engine cannot run OCR");
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires the bundled LumenImageOcrExtractor")
+            );
+            let report =
+                apply_content_scope_with_image_ocr(&database, vec![docs], false, true).unwrap();
+            assert_eq!(report["content"]["pending"], 1);
+        }
+        #[cfg(windows)]
+        {
+            let indexed_ok = index_content(&database, 1).is_ok();
+            let count: i64 = writer
+                .query_row("SELECT count(*) FROM document", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+            let report =
+                apply_content_scope_with_image_ocr(&database, vec![docs], false, true).unwrap();
+            assert_eq!(report["content"]["pending"], if indexed_ok { 0 } else { 1 });
+        }
         let (raw, _) = saved_scope(&writer).unwrap();
         assert!(!raw.contains("image_ocr_helper"));
         drop(writer);

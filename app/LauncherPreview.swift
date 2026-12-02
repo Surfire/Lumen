@@ -269,6 +269,9 @@ final class LocalPreviewPanel: NSPanel {
             let scale = max(backingScale, 1)
             return fit(width: pxW / scale, height: pxH / scale, scaleHint: 1, maxUpscale: 1.5)
         }
+        if MacPreviewRenderer.isHTMLExtension(ext) {
+            return NSSize(width: min(920, maxW), height: min(680, maxH))
+        }
         if Self.spreadsheetOrDeckExtensions.contains(ext) {
             return NSSize(width: min(920, maxW), height: min(620, maxH))
         }

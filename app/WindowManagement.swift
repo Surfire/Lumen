@@ -77,8 +77,8 @@ struct WindowLayoutPlanner {
             default: band = (visible.minY, split2)
             }
             frame = CGRect(x: visible.minX, y: band.0, width: visible.width, height: band.1 - band.0)
-        case .autoTile:
-            // Multi-window layout: see autoTilePlan(windowCount:on:).
+        case .autoTile, .autoTileRatio:
+            // Multi-window layout: see autoTilePlan(windowCount:on:ratio:).
             return nil
         case .maximize: frame = visible
         case .center: frame = centered(size: fit(current.size, in: visible), in: visible)
@@ -121,17 +121,21 @@ struct WindowLayoutPlanner {
 
     // Cells for `windowCount` windows on one display, in AX coordinates, ordered top-to-bottom then
     // left-to-right (and master-first for 3-window master+stack).
-    func autoTilePlan(windowCount: Int, on displayIndex: Int) -> [CGRect] {
-        autoTileLayout(windowCount: windowCount, on: displayIndex)?.cells ?? []
+    func autoTilePlan(windowCount: Int, on displayIndex: Int, ratio: WindowSplitRatio? = nil) -> [CGRect] {
+        autoTileLayout(windowCount: windowCount, on: displayIndex, ratio: ratio)?.cells ?? []
     }
 
-    func autoTileLayout(windowCount: Int, on displayIndex: Int) -> AutoTileLayout? {
+    func autoTileLayout(windowCount: Int, on displayIndex: Int, ratio: WindowSplitRatio? = nil) -> AutoTileLayout? {
         guard windowCount > 0, displays.indices.contains(displayIndex) else { return nil }
         let visible = displays[displayIndex].visibleFrame
         let bounds = axFrame(visible)
         let isPortrait = visible.height > visible.width
         let clamp: ([CGRect]) -> [CGRect] = { rects in
             rects.map { Placement.clamp(self.axFrame($0), to: bounds) }
+        }
+        if let ratio {
+            return weightedAutoTileLayout(windowCount: windowCount, on: displayIndex, visible: visible,
+                                          bounds: bounds, isPortrait: isPortrait, clamp: clamp, ratio: ratio)
         }
         switch windowCount {
         case 1:
@@ -166,6 +170,61 @@ struct WindowLayoutPlanner {
             guard visible.width >= 2000 && !isPortrait else { return autoTileLayout(windowCount: 4, on: displayIndex) }
             let cells = Array(Self.grid(columns: 3, rows: 2, in: visible).prefix(windowCount))
             return .grid(columns: 3, rows: 2, cells: clamp(cells))
+        }
+    }
+
+    private func weightedAutoTileLayout(windowCount: Int, on displayIndex: Int, visible: CGRect, bounds: CGRect,
+                                        isPortrait: Bool, clamp: ([CGRect]) -> [CGRect],
+                                        ratio: WindowSplitRatio) -> AutoTileLayout? {
+        switch windowCount {
+        case 1:
+            let rect: CGRect
+            if isPortrait {
+                let height = floor(visible.height * CGFloat(ratio.weights[0]) / CGFloat(ratio.total))
+                rect = CGRect(x: visible.minX, y: visible.maxY - height, width: visible.width, height: height)
+            } else {
+                let width = floor(visible.width * CGFloat(ratio.weights[0]) / CGFloat(ratio.total))
+                rect = CGRect(x: visible.minX, y: visible.minY, width: width, height: visible.height)
+            }
+            return .single(Placement.clamp(axFrame(rect), to: bounds))
+        case 2:
+            let w = Array(ratio.weights.prefix(2))
+            if isPortrait {
+                return .rows(clamp(Self.weightedRows(w, in: visible)))
+            }
+            return .columns(clamp(Self.weightedColumns(w, in: visible)))
+        case 3:
+            if ratio.weights.count >= 3 {
+                let w = Array(ratio.weights.prefix(3))
+                if isPortrait {
+                    return .rows(clamp(Self.weightedRows(w, in: visible)))
+                }
+                return .columns(clamp(Self.weightedColumns(w, in: visible)))
+            }
+            if isPortrait {
+                return .rows(clamp(Self.weightedRows([ratio.weights[0] * 2, ratio.weights[1], ratio.weights[1]], in: visible)))
+            }
+            let split = visible.minX + floor(visible.width * CGFloat(ratio.weights[0]) / CGFloat(ratio.total))
+            let left = CGRect(x: visible.minX, y: visible.minY, width: split - visible.minX, height: visible.height)
+            let right = CGRect(x: split, y: visible.minY, width: visible.maxX - split, height: visible.height)
+            return .masterStack(master: Placement.clamp(axFrame(left), to: bounds),
+                                stack: clamp(Self.rows(2, in: right)))
+        default:
+            if ratio.weights.count == 2 {
+                let w0 = ratio.weights[0]
+                let w1 = ratio.weights[1]
+                if isPortrait && visible.width < 1000 {
+                    return .rows(clamp(Self.weightedRows([w0, w0, w1, w1], in: visible)))
+                }
+                let cells = Self.weightedGrid(columnWeights: [w0, w1], rows: 2, in: visible)
+                return .grid(columns: 2, rows: 2, cells: clamp(cells))
+            }
+            if ratio.weights.count == 3 && windowCount >= 5 && visible.width >= 2000 && !isPortrait {
+                let colWeights = Array(ratio.weights.prefix(3))
+                let cells = Array(Self.weightedGrid(columnWeights: colWeights, rows: 2, in: visible).prefix(windowCount))
+                return .grid(columns: 3, rows: 2, cells: clamp(cells))
+            }
+            return autoTileLayout(windowCount: windowCount, on: displayIndex, ratio: nil)
         }
     }
 
@@ -295,25 +354,47 @@ struct WindowLayoutPlanner {
     }
 
     // AppKit-coordinate slices of `rect`; the last slice absorbs the rounding remainder.
-    private static func columns(_ count: Int, in rect: CGRect) -> [CGRect] {
-        (0..<count).map { index in
-            let minX = rect.minX + floor(rect.width * CGFloat(index) / CGFloat(count))
-            let maxX = index == count - 1 ? rect.maxX : rect.minX + floor(rect.width * CGFloat(index + 1) / CGFloat(count))
+    static func weightedColumns(_ weights: [Int], in rect: CGRect) -> [CGRect] {
+        let total = weights.reduce(0, +)
+        guard !weights.isEmpty, total > 0 else { return [] }
+        var prefixSum = 0
+        return weights.enumerated().map { index, weight in
+            let prev = prefixSum
+            prefixSum += weight
+            let minX = index == 0 ? rect.minX : rect.minX + floor(rect.width * CGFloat(prev) / CGFloat(total))
+            let maxX = index == weights.count - 1 ? rect.maxX : rect.minX + floor(rect.width * CGFloat(prefixSum) / CGFloat(total))
             return CGRect(x: minX, y: rect.minY, width: maxX - minX, height: rect.height)
         }
     }
 
     // Top to bottom (AppKit's Y grows upward).
-    private static func rows(_ count: Int, in rect: CGRect) -> [CGRect] {
-        (0..<count).map { index in
-            let maxY = index == 0 ? rect.maxY : rect.maxY - floor(rect.height * CGFloat(index) / CGFloat(count))
-            let minY = index == count - 1 ? rect.minY : rect.maxY - floor(rect.height * CGFloat(index + 1) / CGFloat(count))
+    static func weightedRows(_ weights: [Int], in rect: CGRect) -> [CGRect] {
+        let total = weights.reduce(0, +)
+        guard !weights.isEmpty, total > 0 else { return [] }
+        var prefixSum = 0
+        return weights.enumerated().map { index, weight in
+            let prev = prefixSum
+            prefixSum += weight
+            let maxY = index == 0 ? rect.maxY : rect.maxY - floor(rect.height * CGFloat(prev) / CGFloat(total))
+            let minY = index == weights.count - 1 ? rect.minY : rect.maxY - floor(rect.height * CGFloat(prefixSum) / CGFloat(total))
             return CGRect(x: rect.minX, y: minY, width: rect.width, height: maxY - minY)
         }
     }
 
+    private static func columns(_ count: Int, in rect: CGRect) -> [CGRect] {
+        weightedColumns(Array(repeating: 1, count: count), in: rect)
+    }
+
+    private static func rows(_ count: Int, in rect: CGRect) -> [CGRect] {
+        weightedRows(Array(repeating: 1, count: count), in: rect)
+    }
+
     private static func grid(columns: Int, rows: Int, in rect: CGRect) -> [CGRect] {
-        Self.rows(rows, in: rect).flatMap { Self.columns(columns, in: $0) }
+        weightedGrid(columnWeights: Array(repeating: 1, count: columns), rows: rows, in: rect)
+    }
+
+    private static func weightedGrid(columnWeights: [Int], rows: Int, in rect: CGRect) -> [CGRect] {
+        Self.rows(rows, in: rect).flatMap { Self.weightedColumns(columnWeights, in: $0) }
     }
 
     private func isCoveredByVisibleFrames(_ frame: CGRect) -> Bool {
@@ -363,13 +444,108 @@ struct WindowLayoutPlanner {
     }
 }
 
-enum WindowCommand: String {
-    case leftHalf = "left-half", rightHalf = "right-half", topHalf = "top-half", bottomHalf = "bottom-half"
-    case maximize, center, almostMaximize = "almost-maximize", reasonableSize = "reasonable-size"
-    case nextDisplay = "next-display", previousDisplay = "previous-display", restore
-    case autoTile = "auto-tile"
-    case topThird = "top-third", middleThird = "middle-third", bottomThird = "bottom-third"
-    case topTwoThirds = "top-two-thirds", bottomTwoThirds = "bottom-two-thirds"
+struct WindowSplitRatio: Equatable, Hashable, Sendable {
+    let weights: [Int]
+
+    init?(weights: [Int]) {
+        guard (2...4).contains(weights.count),
+              weights.allSatisfy({ (1...99).contains($0) }) else { return nil }
+        let sum = weights.reduce(0, +)
+        guard let minWeight = weights.min(), minWeight * 10 >= sum else { return nil }
+        self.weights = weights
+    }
+
+    private init(validated weights: [Int]) {
+        self.weights = weights
+    }
+
+    var total: Int { weights.reduce(0, +) }
+
+    var label: String { weights.map(String.init).joined(separator: ":") }
+
+    var reversed: WindowSplitRatio {
+        WindowSplitRatio(validated: Array(weights.reversed()))
+    }
+
+    var percentages: [Int] {
+        let sum = total
+        var result = weights.map { ($0 * 100) / sum }
+        let deficit = 100 - result.reduce(0, +)
+        if deficit > 0 {
+            let order = weights.indices.sorted { lhs, rhs in
+                let remL = (weights[lhs] * 100) % sum
+                let remR = (weights[rhs] * 100) % sum
+                return remL != remR ? remL > remR : lhs < rhs
+            }
+            for index in order.prefix(deficit) {
+                result[index] += 1
+            }
+        }
+        return result
+    }
+
+    static func parse(_ raw: String) -> WindowSplitRatio? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/") else { return nil }
+
+        let scalars = trimmed.unicodeScalars
+        if (2...4).contains(scalars.count), scalars.allSatisfy({ (49...57).contains($0.value) }) {
+            return WindowSplitRatio(weights: scalars.map { Int($0.value - 48) })
+        }
+
+        if trimmed.contains(":") || trimmed.contains("：") {
+            let colonParts = trimmed.split(omittingEmptySubsequences: false) { $0 == ":" || $0 == "：" }
+            if colonParts.contains(where: { $0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+                return nil
+            }
+        }
+
+        let parts = trimmed.split(omittingEmptySubsequences: true) {
+            $0 == ":" || $0 == "：" || $0.isWhitespace
+        }
+        guard (2...4).contains(parts.count) else { return nil }
+        var parsed: [Int] = []
+        parsed.reserveCapacity(parts.count)
+        for part in parts {
+            guard part.unicodeScalars.allSatisfy({ (48...57).contains($0.value) }),
+                  let value = Int(part) else { return nil }
+            parsed.append(value)
+        }
+        return WindowSplitRatio(weights: parsed)
+    }
+}
+
+enum WindowCommand: Equatable, Hashable, Sendable {
+    case leftHalf, rightHalf, topHalf, bottomHalf
+    case maximize, center, almostMaximize, reasonableSize
+    case nextDisplay, previousDisplay, restore
+    case autoTile
+    case autoTileRatio(WindowSplitRatio)
+    case topThird, middleThird, bottomThird
+    case topTwoThirds, bottomTwoThirds
+
+    var rawValue: String {
+        switch self {
+        case .leftHalf: return "left-half"
+        case .rightHalf: return "right-half"
+        case .topHalf: return "top-half"
+        case .bottomHalf: return "bottom-half"
+        case .maximize: return "maximize"
+        case .center: return "center"
+        case .almostMaximize: return "almost-maximize"
+        case .reasonableSize: return "reasonable-size"
+        case .nextDisplay: return "next-display"
+        case .previousDisplay: return "previous-display"
+        case .restore: return "restore"
+        case .autoTile: return "auto-tile"
+        case .autoTileRatio(let ratio): return "auto-tile-\(ratio.weights.map(String.init).joined(separator: "-"))"
+        case .topThird: return "top-third"
+        case .middleThird: return "middle-third"
+        case .bottomThird: return "bottom-third"
+        case .topTwoThirds: return "top-two-thirds"
+        case .bottomTwoThirds: return "bottom-two-thirds"
+        }
+    }
 }
 
 enum WindowActionIssue: Error, Equatable {

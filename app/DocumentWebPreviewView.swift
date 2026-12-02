@@ -26,6 +26,8 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
 
 private final class LocalPreviewSchemeHandler: NSObject, WKURLSchemeHandler {
     private static let maxLocalImageBytes = 16 * 1024 * 1024
+    private static let maxLocalCSSBytes = 2 * 1024 * 1024
+    private static let maxLocalFontBytes = 8 * 1024 * 1024
     private let lock = NSLock()
     private var localResources: [String: URL] = [:]
     private var memoryResources: [String: Data] = [:]
@@ -129,7 +131,7 @@ private final class LocalPreviewSchemeHandler: NSObject, WKURLSchemeHandler {
 
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 guard let self, self.isActive(taskID) else { return }
-                let result = Self.loadResidentImage(at: targetURL)
+                let result = Self.loadResidentResource(at: targetURL)
                 DispatchQueue.main.async {
                     guard self.takeActive(taskID) else { return }
                     switch result {
@@ -165,12 +167,29 @@ private final class LocalPreviewSchemeHandler: NSObject, WKURLSchemeHandler {
         let mimeType: String
     }
 
-    private static func loadResidentImage(at url: URL) -> Result<ImagePayload, Error> {
+    private static func loadResidentResource(at url: URL) -> Result<ImagePayload, Error> {
         let ext = url.pathExtension.lowercased()
-        guard let utType = UTType(filenameExtension: ext), utType.conforms(to: .image) else {
+        let utType = UTType(filenameExtension: ext)
+        let mime: String
+        let maxBytes: Int
+        if let utType, utType.conforms(to: .image) {
+            mime = utType.preferredMIMEType ?? "application/octet-stream"
+            maxBytes = maxLocalImageBytes
+        } else if ext == "css" {
+            mime = "text/css"
+            maxBytes = maxLocalCSSBytes
+        } else if ["woff2", "woff", "ttf", "otf"].contains(ext) || (utType?.conforms(to: .font) == true) {
+            switch ext {
+            case "woff2": mime = "font/woff2"
+            case "woff": mime = "font/woff"
+            case "ttf": mime = "font/ttf"
+            case "otf": mime = "font/otf"
+            default: mime = utType?.preferredMIMEType ?? "application/octet-stream"
+            }
+            maxBytes = maxLocalFontBytes
+        } else {
             return .failure(URLError(.cannotDecodeContentData))
         }
-        let mime = utType.preferredMIMEType ?? "application/octet-stream"
         do {
             let data: Data = try LocalFile.withResidentFile(
                 url,
@@ -181,9 +200,9 @@ private final class LocalPreviewSchemeHandler: NSObject, WKURLSchemeHandler {
                     throw URLError(.fileDoesNotExist)
                 }
                 defer { try? handle.close() }
-                guard let bytes = try? handle.read(upToCount: maxLocalImageBytes + 1),
+                guard let bytes = try? handle.read(upToCount: maxBytes + 1),
                       !bytes.isEmpty,
-                      bytes.count <= maxLocalImageBytes else {
+                      bytes.count <= maxBytes else {
                     throw URLError(.dataLengthExceedsMaximum)
                 }
                 return bytes
@@ -210,6 +229,8 @@ final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDeleg
     private var matchCount = 0
     private var activeIndex = -1
     private var tornDown = false
+    private var currentContent: RichPreviewContent?
+    private var lastLayoutWidth: CGFloat = 0
 
     init(chinese: Bool = true) {
         self.chinese = chinese
@@ -328,8 +349,11 @@ final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDeleg
 
     func load(_ content: RichPreviewContent, interactiveFocus: Bool) {
         guard !tornDown else { return }
+        currentContent = content
+        lastLayoutWidth = bounds.width
         syncWebAppearance()
         webView.allowsFirstResponder = interactiveFocus
+        webView.configuration.defaultWebpagePreferences.allowsContentJavaScript = (content.format != .html)
         matchCount = 0
         activeIndex = -1
         updateMatchBar()
@@ -341,9 +365,25 @@ final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDeleg
         webView.loadHTMLString(content.html, baseURL: nil)
     }
 
+    override func layout() {
+        super.layout()
+        guard !tornDown, currentContent?.format == .html else { return }
+        let width = bounds.width
+        if width > 0, abs(width - lastLayoutWidth) > 1 {
+            lastLayoutWidth = width
+            webView.evaluateJavaScript(
+                "window.__lumenHtmlFit && window.__lumenHtmlFit()",
+                in: nil,
+                in: .defaultClient,
+                completionHandler: nil
+            )
+        }
+    }
+
     func teardown() {
         guard !tornDown else { return }
         tornDown = true
+        currentContent = nil
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
@@ -355,6 +395,22 @@ final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDeleg
     func evaluateVerificationJS(_ script: String) async -> Any? {
         guard !tornDown else { return nil }
         return try? await webView.evaluateJavaScript(script)
+    }
+
+    private func callClientJS(_ functionBody: String, arguments: [String: Any] = [:]) async -> Any? {
+        guard !tornDown else { return nil }
+        return await withCheckedContinuation { continuation in
+            webView.callAsyncJavaScript(functionBody, arguments: arguments, in: nil, in: .defaultClient) { result in
+                switch result {
+                case .success(let value): continuation.resume(returning: value)
+                case .failure: continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    func evaluateClientVerificationJS(_ script: String) async -> Any? {
+        await callClientJS("return (\(script));")
     }
 
     func captureSnapshot() async -> NSImage? {
@@ -399,12 +455,42 @@ final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDeleg
 
     @objc private func jumpPrevious() {
         guard !tornDown else { return }
-        webView.evaluateJavaScript("window.__lumenPreview && window.__lumenPreview.jump(-1)")
+        if currentContent?.format == .html {
+            jumpHTMLHit(delta: -1)
+        } else {
+            webView.evaluateJavaScript("window.__lumenPreview && window.__lumenPreview.jump(-1)")
+        }
     }
 
     @objc private func jumpNext() {
         guard !tornDown else { return }
-        webView.evaluateJavaScript("window.__lumenPreview && window.__lumenPreview.jump(1)")
+        if currentContent?.format == .html {
+            jumpHTMLHit(delta: 1)
+        } else {
+            webView.evaluateJavaScript("window.__lumenPreview && window.__lumenPreview.jump(1)")
+        }
+    }
+
+    private func jumpHTMLHit(delta: Int) {
+        webView.evaluateJavaScript(
+            "window.__lumenHtmlJump && window.__lumenHtmlJump(\(delta))",
+            in: nil,
+            in: .defaultClient
+        ) { [weak self] result in
+            MainActor.assumeIsolated {
+                guard let self, !self.tornDown, case .success(let value) = result else { return }
+                self.applyHTMLHitState(value)
+            }
+        }
+    }
+
+    private func applyHTMLHitState(_ value: Any?) {
+        guard let dict = value as? [String: Any] else { return }
+        let count = (dict["matchCount"] as? NSNumber)?.intValue ?? 0
+        let index = (dict["activeIndex"] as? NSNumber)?.intValue ?? -1
+        matchCount = max(0, count)
+        activeIndex = index
+        updateMatchBar()
     }
 
     fileprivate func handleScriptMessage(_ message: WKScriptMessage) {
@@ -436,37 +522,178 @@ final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDeleg
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
-        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        preferences: WKWebpagePreferences,
+        decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
+        preferences.allowsContentJavaScript = (currentContent?.format != .html)
         guard let url = navigationAction.request.url else {
-            decisionHandler(.cancel)
+            decisionHandler(.cancel, preferences)
             return
         }
         if navigationAction.navigationType == .other {
             if url.absoluteString == "about:blank" || url.scheme?.lowercased() == "about" {
-                decisionHandler(.allow)
+                decisionHandler(.allow, preferences)
             } else {
-                decisionHandler(.cancel)
+                decisionHandler(.cancel, preferences)
             }
             return
         }
         if navigationAction.navigationType == .linkActivated {
             if let fragment = url.fragment, !fragment.isEmpty,
                (url.scheme?.lowercased() == "about" || url.absoluteString.hasPrefix("about:blank#")) {
-                if let encoded = try? JSONSerialization.data(withJSONObject: [fragment]),
-                   let json = String(data: encoded, encoding: .utf8) {
+                if currentContent?.format == .html {
+                    Task { @MainActor [weak self] in
+                        _ = await self?.callClientJS(
+                            "return !!(window.__lumenHtmlScrollHash && window.__lumenHtmlScrollHash(hash));",
+                            arguments: ["hash": fragment]
+                        )
+                    }
+                } else if let encoded = try? JSONSerialization.data(withJSONObject: [fragment]),
+                          let json = String(data: encoded, encoding: .utf8) {
                     webView.evaluateJavaScript("window.__lumenPreview && window.__lumenPreview.scrollToHash((\(json))[0])")
                 }
-                decisionHandler(.cancel)
+                decisionHandler(.cancel, preferences)
                 return
             }
             if let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
                 NSWorkspace.shared.open(url)
             }
-            decisionHandler(.cancel)
+            decisionHandler(.cancel, preferences)
             return
         }
-        decisionHandler(.cancel)
+        decisionHandler(.cancel, preferences)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !tornDown, let content = currentContent, content.format == .html else { return }
+        lastLayoutWidth = bounds.width
+        let expectedContent = content
+        let functionBody = """
+        window.__lumenHtmlFit = function() {
+          const docEl = document.documentElement;
+          if (!docEl) return;
+          docEl.style.zoom = '';
+          const vw = window.innerWidth;
+          const sw = Math.max(docEl.scrollWidth, document.body ? document.body.scrollWidth : 0);
+          if (vw > 0 && sw > vw + 16) {
+            docEl.style.zoom = String(Math.max(0.25, Math.min(1, vw / sw)));
+          }
+        };
+        window.__lumenHtmlFit();
+
+        document.querySelectorAll('img').forEach(function(img) {
+          img.addEventListener('error', function() { img.style.display = 'none'; }, { once: true });
+          if (img.complete && img.naturalWidth === 0) img.style.display = 'none';
+        });
+
+        window.__lumenHtmlScrollHash = function(rawHash) {
+          const clean = String(rawHash || '').replace(/^#/, '');
+          if (!clean) return false;
+          let decoded = clean;
+          try { decoded = decodeURIComponent(clean); } catch (_) {}
+          const target = document.getElementById(decoded) || document.getElementById(clean);
+          if (target && typeof target.scrollIntoView === 'function') {
+            target.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'smooth' });
+            return true;
+          }
+          return false;
+        };
+
+        const existingMarks = Array.from(document.querySelectorAll('mark[data-lumen-html-hit]'));
+        if (existingMarks.length === 0 && (primary.length > 0 || secondary.length > 0) && document.body) {
+          const ordered = [];
+          const seen = new Set();
+          for (const term of primary.concat(secondary)) {
+            const trimmed = String(term || '').trim();
+            if (trimmed.length >= 2 && !seen.has(trimmed.toLowerCase())) {
+              seen.add(trimmed.toLowerCase());
+              ordered.push(trimmed);
+            }
+          }
+          ordered.sort((a, b) => b.length - a.length);
+          if (ordered.length > 0) {
+            const esc = (s) => s.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
+            const regex = new RegExp('(' + ordered.map(esc).join('|') + ')', 'gi');
+            const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'MARK', 'SVG']);
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+              acceptNode: function(node) {
+                if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+                let el = node.parentElement;
+                while (el) {
+                  if (skipTags.has(el.tagName ? el.tagName.toUpperCase() : '')) return NodeFilter.FILTER_REJECT;
+                  el = el.parentElement;
+                }
+                return NodeFilter.FILTER_ACCEPT;
+              }
+            });
+            const textNodes = [];
+            while (walker.nextNode()) textNodes.push(walker.currentNode);
+            let totalMarks = 0;
+            for (const textNode of textNodes) {
+              if (totalMarks >= 120) break;
+              const val = textNode.nodeValue;
+              regex.lastIndex = 0;
+              if (!regex.test(val)) continue;
+              regex.lastIndex = 0;
+              const frag = document.createDocumentFragment();
+              let last = 0;
+              let m;
+              while ((m = regex.exec(val)) !== null && totalMarks < 120) {
+                if (m.index > last) frag.appendChild(document.createTextNode(val.slice(last, m.index)));
+                const mark = document.createElement('mark');
+                mark.setAttribute('data-lumen-html-hit', '1');
+                mark.style.background = 'rgba(255, 208, 56, 0.5)';
+                mark.style.color = '#111827';
+                mark.style.borderRadius = '3px';
+                mark.style.padding = '0 2px';
+                mark.textContent = m[0];
+                frag.appendChild(mark);
+                last = m.index + m[0].length;
+                totalMarks += 1;
+              }
+              if (last < val.length) frag.appendChild(document.createTextNode(val.slice(last)));
+              if (textNode.parentNode) textNode.parentNode.replaceChild(frag, textNode);
+            }
+          }
+        }
+
+        const hits = Array.from(document.querySelectorAll('mark[data-lumen-html-hit]'));
+        let activeIndex = -1;
+        function focusHit(nextIdx, smooth) {
+          if (hits.length === 0) return { matchCount: 0, activeIndex: -1 };
+          if (activeIndex >= 0 && activeIndex < hits.length) {
+            hits[activeIndex].style.background = 'rgba(255, 208, 56, 0.5)';
+            hits[activeIndex].style.outline = 'none';
+          }
+          activeIndex = ((nextIdx % hits.length) + hits.length) % hits.length;
+          const target = hits[activeIndex];
+          target.style.background = '#fbbf24';
+          target.style.outline = '1.5px solid #d97706';
+          if (typeof target.scrollIntoView === 'function') {
+            target.scrollIntoView({ block: 'center', inline: 'nearest', behavior: smooth ? 'smooth' : 'instant' });
+          }
+          return { matchCount: hits.length, activeIndex: activeIndex };
+        }
+        window.__lumenHtmlJump = function(delta) {
+          return focusHit(activeIndex + Number(delta || 0), true);
+        };
+        if (hits.length > 0) {
+          return focusHit(0, false);
+        }
+        return { matchCount: 0, activeIndex: -1 };
+        """
+        Task { @MainActor [weak self] in
+            guard let self, !self.tornDown, self.currentContent == expectedContent else { return }
+            let result = await self.callClientJS(
+                functionBody,
+                arguments: [
+                    "primary": expectedContent.primaryHighlights,
+                    "secondary": expectedContent.secondaryHighlights,
+                ]
+            )
+            guard !self.tornDown, self.currentContent == expectedContent else { return }
+            self.applyHTMLHitState(result)
+        }
     }
 
     func webView(

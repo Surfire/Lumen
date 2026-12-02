@@ -193,11 +193,6 @@ pub(super) fn is_index_path(path: &Path, database: &Path, sidecars: &[PathBuf]) 
     path == database || sidecars.iter().any(|sidecar| path.starts_with(sidecar))
 }
 
-// Traversal may pass through these paths without publishing rows for them.
-fn visible_entry_path(path: &Path) -> bool {
-    path != Path::new("/") && !super::scope_ancestor(path)
-}
-
 pub(super) fn in_explicit_content_root(scope: &Scope, path: &Path) -> bool {
     scope.content_roots.as_ref().is_some_and(|roots| {
         roots
@@ -337,8 +332,13 @@ impl Coverage {
         Ok(refreshed)
     }
 
+    // Traversal may pass through these paths without publishing rows for them.
+    pub(super) fn visible_entry_path(&self, path: &Path) -> bool {
+        path != Path::new("/") && !self.scope.is_traversal_ancestor(path)
+    }
+
     pub(super) fn contains(&self, path: &Path) -> bool {
-        visible_entry_path(path)
+        self.visible_entry_path(path)
             && self.scope.roots.iter().any(|root| path.starts_with(root))
             && self.allows(path)
     }
@@ -498,6 +498,20 @@ pub(super) fn startup_scope(conn: &Connection, requested: &Scope) -> Result<Scop
     Ok(requested.clone())
 }
 
+fn special_content_roots_changed(prior: &Scope, current: &Scope) -> bool {
+    prior.content_roots != current.content_roots
+        && prior
+            .content_roots
+            .iter()
+            .flatten()
+            .chain(current.content_roots.iter().flatten())
+            .any(|path| {
+                super::has_dot_component(path)
+                    || super::system_path(path)
+                    || super::scope_ancestor(path)
+            })
+}
+
 /// Apply a newly narrowed scope before reading the filesystem. Clients which
 /// already hold displayed hits can drop them when they submit the new scope.
 pub(super) fn restrict_scope(conn: &mut Connection, coverage: &Coverage) -> Result<()> {
@@ -508,7 +522,7 @@ pub(super) fn restrict_scope(conn: &mut Connection, coverage: &Coverage) -> Resu
         .optional()?;
     // Seed newly eligible resident provider rows even when reopening an
     // unchanged scope saved by an older engine.
-    const NAME_POLICY: &str = "scope_policy_v5";
+    const NAME_POLICY: &str = "scope_policy_v6";
     const CONTENT_POLICY: &str = "cloud_content_policy_v1";
     let (names_reconciled, content_reconciled) = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM info WHERE key=?1), EXISTS(SELECT 1 FROM info WHERE key=?2)",
@@ -518,6 +532,7 @@ pub(super) fn restrict_scope(conn: &mut Connection, coverage: &Coverage) -> Resu
     if names_reconciled && content_reconciled && prior.as_deref() == Some(&requested) {
         return Ok(());
     }
+    let has_items: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM item)", [], |r| r.get(0))?;
     let prior = prior
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Scope>(raw).ok());
@@ -526,6 +541,7 @@ pub(super) fn restrict_scope(conn: &mut Connection, coverage: &Coverage) -> Resu
             scope.roots == coverage.scope.roots
                 && scope.allow == coverage.scope.allow
                 && scope.deny == coverage.scope.deny
+                && !special_content_roots_changed(scope, &coverage.scope)
         });
     if !same_names {
         let mut items = tx.prepare("SELECT id,path FROM item")?;
@@ -563,6 +579,31 @@ pub(super) fn restrict_scope(conn: &mut Connection, coverage: &Coverage) -> Resu
             && should_auto_vacuum(total_bytes, free_bytes)
         {
             let _ = conn.execute_batch("VACUUM;");
+        }
+    }
+    if !names_reconciled && has_items && coverage.external.is_none() {
+        #[cfg(target_os = "macos")]
+        let _io = platform::NoMaterialization::enter()?;
+        let mut seed_roots = coverage.scope.default_seed_paths();
+        seed_roots.extend(
+            coverage
+                .scope
+                .content_roots
+                .iter()
+                .flatten()
+                .filter(|root| {
+                    (super::system_path(root)
+                        || super::scope_ancestor(root)
+                        || super::has_dot_component(root))
+                        && coverage.contains(root)
+                        && fs::symlink_metadata(root).is_ok()
+                })
+                .cloned(),
+        );
+        seed_roots.sort();
+        seed_roots.dedup();
+        if !seed_roots.is_empty() {
+            scan_added_roots(conn, coverage, &seed_roots)?;
         }
     }
     Ok(())
@@ -740,6 +781,52 @@ pub(super) fn reconcile(
         progress.phase(ScanPhase::Done, entries, Some(entries));
     }
     Ok(stats)
+}
+
+/// Incrementally index newly reachable content roots without re-walking the
+/// whole scope or purging existing items outside those roots.
+pub(crate) fn scan_added_roots(
+    conn: &mut Connection,
+    coverage: &Coverage,
+    added: &[PathBuf],
+) -> Result<()> {
+    if added.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    let _io = platform::NoMaterialization::enter()?;
+    begin(conn)?.commit()?;
+    let mut walk = Walk::new(conn, coverage);
+    for root in added {
+        if added.iter().any(|other| {
+            other != root
+                && root.starts_with(other)
+                && !root
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|parent| parent.starts_with(other))
+                    .any(|parent| opaque_package(parent) || !coverage.allows(parent))
+        }) {
+            continue;
+        }
+        if let Err(error) = walk.visit(root, true, true) {
+            let ignorable = error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                )
+            });
+            if !ignorable {
+                return Err(error);
+            }
+        }
+    }
+    walk.flush()?;
+    if let Err(error) = conn.execute_batch(crate::name_fast::CREATE_NAME_ORDER) {
+        eprintln!("lumen: could not build name ordering index: {error}");
+    }
+    crate::name_fast::install_han_ending(conn);
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -940,9 +1027,9 @@ impl<'a> Walk<'a> {
                 }
             }
         }
-        let mut stack = vec![(target.to_path_buf(), root, None)];
+        let mut stack = vec![(target.to_path_buf(), root, recursive, None)];
         let mut subtree = recursive;
-        while let Some((path, is_root, cached)) = stack.pop() {
+        while let Some((path, is_root, recurse, cached)) = stack.pop() {
             if let Some(progress) = self.progress
                 && (self.entries <= 16 || self.entries.is_multiple_of(64))
             {
@@ -966,7 +1053,14 @@ impl<'a> Walk<'a> {
                                 Some(resolved)
                                     if !self.coverage.scope.deny.iter().any(|rule| {
                                         platform::denied_by(&resolved.target, rule)
-                                    }) && !crate::sensitive_path(&resolved.target) =>
+                                    }) && !self
+                                        .coverage
+                                        .scope
+                                        .is_sensitive_excluded(&resolved.target)
+                                        && !self
+                                            .coverage
+                                            .scope
+                                            .is_traversal_ancestor(&resolved.target) =>
                                 {
                                     symlink_entry = Some((m, resolved));
                                     None
@@ -1035,8 +1129,14 @@ impl<'a> Walk<'a> {
                         && availability != "placeholder"
                         && crate::is_python_venv_dir(&path)));
             let mut descend =
-                recursive && directory && !is_symlink && availability != "placeholder" && !opaque;
-            if !recursive && directory && !is_symlink && availability != "placeholder" && !opaque {
+                recurse && directory && !is_symlink && availability != "placeholder" && !opaque;
+            if !recurse
+                && directory
+                && !is_symlink
+                && availability != "placeholder"
+                && !opaque
+                && self.coverage.visible_entry_path(&path)
+            {
                 let prior: Option<(String, String)> = self
                     .conn
                     .prepare_cached("SELECT kind,availability FROM item WHERE path=?")?
@@ -1048,7 +1148,7 @@ impl<'a> Walk<'a> {
                     .as_ref()
                     .is_none_or(|(kind, old)| kind != "directory" || old != availability);
             }
-            if visible_entry_path(&path) {
+            if self.coverage.visible_entry_path(&path) {
                 let mut legacy = None;
                 let mut content = None;
                 let explicit = self.coverage.scope.content_roots.is_some();
@@ -1142,7 +1242,7 @@ impl<'a> Walk<'a> {
                 stack.extend(
                     children
                         .into_iter()
-                        .map(|(name, info)| (path.join(name), false, info)),
+                        .map(|(name, info)| (path.join(name), false, true, info)),
                 );
             } else {
                 self.stats.fallback_directories += 1;
@@ -1158,7 +1258,7 @@ impl<'a> Walk<'a> {
                         stack.extend(
                             children
                                 .into_iter()
-                                .map(|name| (path.join(name), false, None)),
+                                .map(|name| (path.join(name), false, true, None)),
                         );
                     }
                     Err(_) => self.gap(&path)?,
@@ -2101,5 +2201,140 @@ mod tests {
         let (total_after, free_after) = database_page_bytes(&conn).unwrap();
         assert_eq!(total_after, total_before);
         assert!(free_after >= 128 * 4096);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn non_recursive_apply_changes_on_invisible_ancestor_preserves_indexed_subtree() {
+        let fixture = Fixture::new("non-recursive-ancestor");
+        let database = fixture.0.join("index.db");
+        let scope = Scope {
+            roots: vec![PathBuf::from("/")],
+            ..Scope::default()
+        };
+        let coverage = Coverage::new(database.clone(), &scope).unwrap();
+        let (mut conn, _lease) = open_write(&database, true).unwrap();
+        restrict_scope(&mut conn, &coverage).unwrap();
+        let seeded = [
+            (10_i64, "/Users", "Users", "directory"),
+            (11, "/Users/lumen-test/docs", "docs", "directory"),
+            (12, "/Users/lumen-test/docs/note.txt", "note.txt", "file"),
+            (13, "/System/Applications", "Applications", "directory"),
+            (14, "/System/Applications/Fake.app", "Fake.app", "directory"),
+        ];
+        for (id, path, display, kind) in seeded {
+            let lowered = display.to_ascii_lowercase();
+            let path_norm = path.to_ascii_lowercase();
+            conn.execute(
+                "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                 VALUES(?1,?2,?3,?4,'local',?5,'','',?6,100)",
+                params![id, path, display, kind, lowered, path_norm],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+                 VALUES(?1,?2,'','',?3)",
+                params![id, lowered, path_norm],
+            )
+            .unwrap();
+        }
+        let targets = std::collections::BTreeMap::from([
+            (PathBuf::from("/"), false),
+            (PathBuf::from("/System"), false),
+        ]);
+        apply_changes(&mut conn, &coverage, targets).unwrap();
+        let indexed = paths(&conn);
+        for (_, path, _, _) in seeded {
+            assert!(
+                indexed.contains(&path.to_owned()),
+                "non-recursive change on invisible ancestor wiped {path}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn non_recursive_apply_changes_on_replaced_directory_preserves_nested_children() {
+        let fixture = Fixture::new("non-recursive-replace");
+        let root = fixture.0.join("files");
+        let nested = root.join("dir").join("sub");
+        fs::create_dir_all(&nested).unwrap();
+        let keep = nested.join("keep.txt");
+        fs::write(&keep, "keep me").unwrap();
+        let database = fixture.0.join("index.db");
+        let scope = Scope {
+            roots: vec![root.clone()],
+            ..Scope::default()
+        };
+        scan(&database, &scope).unwrap();
+        let coverage = Coverage::new(database.clone(), &scope).unwrap();
+        let (mut conn, _lease) = open_write(&database, true).unwrap();
+        let dir_path = root.join("dir");
+        conn.execute(
+            "UPDATE item SET availability='placeholder' WHERE path=?1",
+            [dir_path.to_str().unwrap()],
+        )
+        .unwrap();
+        let targets = std::collections::BTreeMap::from([(dir_path.clone(), false)]);
+        apply_changes(&mut conn, &coverage, targets).unwrap();
+        assert!(paths(&conn).contains(&keep.to_str().unwrap().to_owned()));
+        let availability: String = conn
+            .query_row(
+                "SELECT availability FROM item WHERE path=?1",
+                [dir_path.to_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(availability, "local");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn one_level_symlinks_allow_cask_style_system_targets_while_blocking_credentials_and_ancestors()
+    {
+        use std::os::unix::fs::symlink;
+
+        let scope = Scope::default();
+        assert!(
+            !scope
+                .is_sensitive_excluded(Path::new("/opt/homebrew/Caskroom/iterm2/3.5.0/iTerm.app"))
+                && !scope.is_traversal_ancestor(Path::new(
+                    "/opt/homebrew/Caskroom/iterm2/3.5.0/iTerm.app"
+                ))
+        );
+        assert!(scope.is_sensitive_excluded(Path::new("/Users/example/.ssh/id_rsa")));
+        assert!(scope.is_sensitive_excluded(Path::new("/Users/example/.codex/auth.json")));
+        assert!(scope.is_traversal_ancestor(Path::new("/Users/example/.codex")));
+        assert!(scope.is_traversal_ancestor(Path::new("/Users/example/Library")));
+
+        let fixture = Fixture::new("symlink-targets");
+        let root = fixture.0.join("apps");
+        let codex = fixture.0.join(".codex");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(codex.join("skills")).unwrap();
+        fs::write(codex.join("auth.json"), "{}").unwrap();
+        let system_bin = Path::new("/usr/bin/true");
+        let system_link = root.join("true-tool");
+        if system_bin.exists() {
+            symlink(system_bin, &system_link).unwrap();
+        }
+        let auth_link = root.join("auth-link.json");
+        symlink(codex.join("auth.json"), &auth_link).unwrap();
+        let ancestor_link = root.join("codex-dir");
+        symlink(&codex, &ancestor_link).unwrap();
+
+        let database = fixture.0.join("index.db");
+        let walk_scope = Scope {
+            roots: vec![root.clone(), codex.join("skills")],
+            ..Scope::default()
+        };
+        scan(&database, &walk_scope).unwrap();
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        let indexed = paths(&conn);
+        if system_bin.exists() {
+            assert!(indexed.contains(&system_link.to_str().unwrap().to_owned()));
+        }
+        assert!(!indexed.contains(&auth_link.to_str().unwrap().to_owned()));
+        assert!(!indexed.contains(&ancestor_link.to_str().unwrap().to_owned()));
     }
 }

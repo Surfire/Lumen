@@ -468,6 +468,7 @@ impl<'a> CatalogValidator<'a> {
         let path = absolute(path)?;
         if !scope.roots.iter().any(|root| path.starts_with(root))
             || !scope.allows(&path)
+            || scope.is_traversal_ancestor(&path)
             || is_index_path(&path, database, sidecars)
         {
             return Ok(false);
@@ -498,7 +499,8 @@ impl<'a> CatalogValidator<'a> {
                 .deny
                 .iter()
                 .any(|rule| crate::platform::denied_by(target, rule))
-                || crate::sensitive_path(target)
+                || scope.is_sensitive_excluded(target)
+                || scope.is_traversal_ancestor(target)
         }) {
             return Ok(false);
         }
@@ -577,7 +579,8 @@ fn inspect_with_target(
             .deny
             .iter()
             .any(|rule| crate::platform::denied_by(target, rule))
-            || crate::sensitive_path(target)
+            || scope.is_sensitive_excluded(target)
+            || scope.is_traversal_ancestor(target)
     }) {
         return Diagnosis::blocked(Reason::Excluded);
     }
@@ -1124,5 +1127,44 @@ mod tests {
             assert_eq!(diagnosis.name, Reason::Indexed, "{ext}");
             assert_eq!(diagnosis.text, Reason::NotIndexed, "{ext}");
         }
+    }
+
+    #[test]
+    fn catalog_validator_rejects_hidden_and_system_traversal_ancestors() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-validator-ancestor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let codex = root.join(".codex");
+        let skills = codex.join("skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        let skill = skills.join("SKILL.md");
+        std::fs::write(&skill, "skill").unwrap();
+
+        let database = root.join("index.db");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![root.clone()],
+                content_roots: Some(vec![skills.clone()]),
+                documents: true,
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        let conn = Connection::open(&database).unwrap();
+        // Force-insert a stale traversal ancestor row to prove CatalogValidator fails closed.
+        conn.execute(
+            "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
+             VALUES(?1,'.codex','directory','local','.codex','','',?1)",
+            [codex.to_str().unwrap()],
+        )
+        .unwrap();
+        let validator = CatalogValidator::new(&conn, &database).unwrap();
+        let mut batch = MetadataBatch::default();
+        assert!(!validator.check(&mut batch, &codex, "directory", "local", None, None));
+        assert!(validator.check(&mut batch, &skill, "file", "local", None, None));
+        drop(conn);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

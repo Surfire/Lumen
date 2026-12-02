@@ -1276,7 +1276,9 @@ final class LauncherSmoke {
         async let engineChecks: Void = verifyEngineRegressions()
         async let bgEmbedChecks: Void = verifyBackgroundEmbeddingInterleavesContent()
         async let phase1Checks: Void = verifyPhase1Regressions()
-        _ = try await (engineChecks, bgEmbedChecks, phase1Checks)
+        async let indexApplyStatusChecks: Void = verifyIndexApplyAndStatusRegressions()
+        _ = try await (engineChecks, bgEmbedChecks, phase1Checks, indexApplyStatusChecks)
+        try verifyWindowSplitRatioRegressions()
         try await verifyPhase2Regressions(app)
         try await verifyPhase3Regressions(app)
         try await verifyBuild33Phase1Regressions(app)
@@ -3541,6 +3543,134 @@ final class LauncherSmoke {
         try check(hugeSize.width <= cap.width && hugeSize.height <= cap.height && abs((hugeSize.width / hugeSize.height) - 1.5) < 0.05,
                   "oversized image did not fit within max bounds while preserving 3:2 ratio: \(hugeSize)")
         try check(docSize.height > 600 && docSize.width == 760, "markdown preview did not adopt document reading proportions: \(docSize)")
+
+        let paneSize = CGSize(width: 386, height: 372)
+        let portraitFit = MacInlinePreviewView.fittedVisualSize(imageSize: CGSize(width: 680, height: 960), in: paneSize)
+        try check(portraitFit.height == 372 && portraitFit.width == 263,
+                  "portrait fittedVisualSize should fill 372pt height instead of capping early: \(portraitFit)")
+        let wideFit = MacInlinePreviewView.fittedVisualSize(imageSize: CGSize(width: 960, height: 540), in: paneSize)
+        try check(wideFit.width == 386 && wideFit.height == 217,
+                  "wide landscape fittedVisualSize did not fill 386pt width: \(wideFit)")
+        let fourThreeFit = MacInlinePreviewView.fittedVisualSize(imageSize: CGSize(width: 960, height: 720), in: paneSize)
+        try check(fourThreeFit.width == 386 && fourThreeFit.height == 289,
+                  "4:3 fittedVisualSize did not exceed old 224pt cap: \(fourThreeFit)")
+        let squareFit = MacInlinePreviewView.fittedVisualSize(imageSize: CGSize(width: 960, height: 960), in: paneSize)
+        try check(squareFit == CGSize(width: 372, height: 372),
+                  "square fittedVisualSize did not fill 372pt square: \(squareFit)")
+        let zeroFit = MacInlinePreviewView.fittedVisualSize(imageSize: .zero, in: paneSize)
+        try check(zeroFit == .zero, "zero image size should produce zero fitted size: \(zeroFit)")
+        let pdfVisualBudget = MacInlinePreviewView.visualHeightWithSupplement(availableHeight: paneSize.height, hasCaption: true)
+        try check(pdfVisualBudget == 237 && paneSize.height - 22 - 17 - pdfVisualBudget >= 96,
+                  "visualHeightWithSupplement unexpected budget: \(pdfVisualBudget)")
+
+        func writeSolidCrimsonPNG(name: String, width: Int, height: Int) throws -> URL {
+            let fileURL = sizeDir.appendingPathComponent(name)
+            guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                throw Failure("could not allocate CGContext for \(name)")
+            }
+            ctx.setFillColor(CGColor(red: 0.88, green: 0.11, blue: 0.28, alpha: 1.0))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            guard let cgImage = ctx.makeImage(),
+                  let dest = CGImageDestinationCreateWithURL(fileURL as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+                throw Failure("could not encode PNG fixture \(name)")
+            }
+            CGImageDestinationAddImage(dest, cgImage, nil)
+            guard CGImageDestinationFinalize(dest) else {
+                throw Failure("could not finalize PNG fixture \(name)")
+            }
+            return fileURL
+        }
+
+        let inlinePortraitURL = try writeSolidCrimsonPNG(name: "inline-portrait.png", width: 680, height: 960)
+        let inlinePortraitData = try Data(contentsOf: inlinePortraitURL)
+        guard let inlinePortraitImage = NSImage(data: inlinePortraitData) else {
+            throw Failure("could not decode inline portrait PNG fixture")
+        }
+        try check(MacInlinePreviewView.pixelOrPointAspectSize(of: inlinePortraitImage) == CGSize(width: 680, height: 960),
+                  "pixelOrPointAspectSize did not read representation pixel dimensions")
+
+        func hostedInlineInkBounds(document: PreviewDocument, image: NSImage, selection: PreviewSelection) throws -> (inkRect: CGRect, rep: NSBitmapImageRep) {
+            let hosting = NSHostingView(
+                rootView: MacInlinePreviewView(
+                    state: .ready(selection, document),
+                    image: image,
+                    language: .simplifiedChinese
+                )
+                .frame(width: paneSize.width, height: paneSize.height)
+                .background(Color.white)
+            )
+            let win = NSWindow(
+                contentRect: NSRect(origin: NSPoint(x: 40, y: 40), size: paneSize),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            defer { win.orderOut(nil) }
+            win.contentView = hosting
+            hosting.frame = NSRect(origin: .zero, size: paneSize)
+            hosting.layoutSubtreeIfNeeded()
+            let rep = try render(.aqua, window: win)
+            var minX = rep.pixelsWide
+            var maxX = -1
+            var minY = rep.pixelsHigh
+            var maxY = -1
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    if c.redComponent - c.greenComponent > 0.45 && c.redComponent - c.blueComponent > 0.30 {
+                        if x < minX { minX = x }
+                        if x > maxX { maxX = x }
+                        if y < minY { minY = y }
+                        if y > maxY { maxY = y }
+                    }
+                }
+            }
+            guard maxX >= minX, maxY >= minY else {
+                throw Failure("rendered MacInlinePreviewView had no visual ink pixels")
+            }
+            let ptPerPxX = paneSize.width / CGFloat(max(rep.pixelsWide, 1))
+            let ptPerPxY = paneSize.height / CGFloat(max(rep.pixelsHigh, 1))
+            let rect = CGRect(
+                x: CGFloat(minX) * ptPerPxX,
+                y: CGFloat(minY) * ptPerPxY,
+                width: CGFloat(maxX - minX + 1) * ptPerPxX,
+                height: CGFloat(maxY - minY + 1) * ptPerPxY
+            )
+            return (rect, rep)
+        }
+
+        let (imageRect, imageRep) = try hostedInlineInkBounds(
+            document: PreviewDocument(visual: .image(inlinePortraitData)),
+            image: inlinePortraitImage,
+            selection: PreviewSelection(id: inlinePortraitURL.path, revision: "r1", url: inlinePortraitURL, kind: .image)
+        )
+        try check(imageRect.height >= 360,
+                  "portrait image inline preview stayed capped below pane height: \(imageRect)")
+        try check(imageRect.width < imageRect.height && abs((imageRect.width / imageRect.height) - (680.0 / 960.0)) < 0.05,
+                  "portrait image inline preview lost 680:960 aspect ratio: \(imageRect)")
+        // Ensure zero wide-frame border wing pixels exist far outside the fitted portrait image.
+        let wingSampleX = Int(8.0 * CGFloat(imageRep.pixelsWide) / paneSize.width)
+        let topEdgeY = Int(2.0 * CGFloat(imageRep.pixelsHigh) / paneSize.height)
+        if let wingColor = imageRep.colorAt(x: wingSampleX, y: topEdgeY)?.usingColorSpace(.sRGB) {
+            try check(wingColor.redComponent > 0.96 && wingColor.greenComponent > 0.96 && wingColor.blueComponent > 0.96,
+                      "unexpected horizontal border wing rendered outside portrait image at x=8: \(wingColor)")
+        }
+
+        let (pdfDocRect, _) = try hostedInlineInkBounds(
+            document: PreviewDocument(
+                visual: .pdf(inlinePortraitData, displayedPage: 1, isMatchPage: true),
+                evidence: PreviewEvidence(text: "sample matched excerpt", match: .literal, page: 1, highlight: "sample")
+            ),
+            image: inlinePortraitImage,
+            selection: PreviewSelection(id: pdfPath, revision: "r2", url: pdfURL, kind: .pdf(matchPage: 1))
+        )
+        try check(pdfDocRect.height >= 230,
+                  "portrait PDF inline preview with evidence stayed capped at <= 192pt: \(pdfDocRect)")
+        try check(pdfDocRect.width < pdfDocRect.height && abs((pdfDocRect.width / pdfDocRect.height) - (680.0 / 960.0)) < 0.05,
+                  "portrait PDF inline preview lost 680:960 aspect ratio: \(pdfDocRect)")
+
         guard let pdfImage = app.inlinePreview.image else { throw Failure("PDF bitmap was not decoded for the view") }
         app.panel.contentView?.layoutSubtreeIfNeeded()
         try check(app.inlinePreview.image === pdfImage, "layout discarded the cached PDF bitmap")
@@ -4120,6 +4250,56 @@ final class LauncherSmoke {
         let pptxURL = richDir.appendingPathComponent("rich-deck.pptx")
         try Self.makePPTXFixture(slides: ["LumenPptxDeckNeedle Roadmap Slide 1"]).write(to: pptxURL)
 
+        let htmlLocalPicURL = richDir.appendingPathComponent("html-local-pic.png")
+        let htmlCloudPicURL = richDir.appendingPathComponent("html-cloud-pic.png")
+        let htmlThemeURL = richDir.appendingPathComponent("theme.css")
+        let htmlURL = richDir.appendingPathComponent("rich-report.html")
+        try writeSolidPNG(to: htmlLocalPicURL, width: 160, height: 72, r: 0.14, g: 0.62, b: 0.84)
+        try Data().write(to: htmlCloudPicURL)
+        try Data(".badge { color: rgb(225, 29, 72); font-weight: 700; display: inline-block; padding: 4px 10px; border: 1px solid rgb(225, 29, 72); border-radius: 999px; }\n".utf8).write(to: htmlThemeURL)
+        let htmlFixture = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta charset="utf-8">
+          <title>HTML Report Fixture</title>
+          <link rel="stylesheet" href="theme.css">
+          <style>
+            body { width: 1120px; margin: 0; padding: 24px; background: #0f172a; color: #f8fafc; font-family: -apple-system, sans-serif; }
+            .card { padding: 18px; border-radius: 12px; background: #1e293b; border: 1px solid #334155; }
+          </style>
+        </head>
+        <body>
+          <div class="card">
+            <span class="badge">离线网页预览</span>
+            <svg width="24" height="24" viewBox="0 0 24 24" onload="document.body.setAttribute('data-onload-pwned', '1')"><circle cx="12" cy="12" r="10" fill="#38bdf8"/></svg>
+            <h1>LumenHtmlSentinel Architecture Report</h1>
+            <p>Interactive webpage rendering with local CSS, inline SVG, and offline asset isolation.</p>
+            <img id="local-pic" src="html-local-pic.png" width="160" height="72" alt="Local">
+            <img id="cloud-pic" src="html-cloud-pic.png" alt="Cloud">
+            <img id="remote-pic" src="https://example.invalid/pixel.png" alt="Remote">
+            <a id="badlink" href="javascript:window.__htmlExploit=true">bad</a>
+          </div>
+          <script>window.__htmlExploit = true; document.body.setAttribute('data-pwned', '1');</script>
+        </body>
+        </html>
+        """
+        try Data(htmlFixture.utf8).write(to: htmlURL)
+
+        let gbkURL = richDir.appendingPathComponent("gbk-report.htm")
+        let gbkHTML = "<html><head><meta charset=\"gb2312\"></head><body><h1>中文报告预览</h1></body></html>"
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        guard let gbkData = gbkHTML.data(using: gb18030) else { throw Failure("could not encode GB18030 fixture") }
+        try gbkData.write(to: gbkURL)
+
+        let utf16URL = richDir.appendingPathComponent("utf16-report.html")
+        guard let utf16Payload = "<h1>UTF16中文</h1>".data(using: .utf16LittleEndian) else {
+            throw Failure("could not encode UTF16LE fixture")
+        }
+        var utf16BOM = Data([0xFF, 0xFE])
+        utf16BOM.append(utf16Payload)
+        try utf16BOM.write(to: utf16URL)
+
         model.rebuildSavedIndex()
         try await until("rich preview fixtures were indexed") {
             !model.scopePending && model.canSearch && model.watchState == .running &&
@@ -4437,7 +4617,152 @@ final class LauncherSmoke {
         }
         try escape()
         try check(app.localPreview == nil && !app.inlinePreview.isOpen, "Escape left PPTX preview open")
-        print("Rich preview experience passed (Markdown + README.md, DOCX, 2-sheet XLSX tab jump, PPTX inline Quick Look & Space)")
+
+        // 6. .html / .htm offline visual rendering, charset decoding, JS isolation, cloud/remote block, auto-fit & highlights.
+        guard let renderedHTML = DocumentPreviewRenderer.render(
+            url: htmlURL,
+            format: .html,
+            evidence: nil,
+            isPending: { $0.standardizedFileURL == htmlCloudPicURL.standardizedFileURL }
+        ) else {
+            throw Failure("DocumentPreviewRenderer returned nil for HTML fixture")
+        }
+        try check(renderedHTML.format == .html &&
+                  !renderedHTML.html.lowercased().contains("<script") &&
+                  renderedHTML.html.contains("script-src 'none'") &&
+                  renderedHTML.localResources.values.contains(where: { $0.standardizedFileURL == htmlLocalPicURL.standardizedFileURL }) &&
+                  renderedHTML.localResources.values.contains(where: { $0.standardizedFileURL == htmlThemeURL.standardizedFileURL }) &&
+                  !renderedHTML.localResources.values.contains(where: { $0.standardizedFileURL == htmlCloudPicURL.standardizedFileURL }) &&
+                  !renderedHTML.html.contains("example.invalid"),
+                  "DocumentPreviewRenderer HTML sanitization or asset rewrite failed")
+
+        guard let renderedGBK = DocumentPreviewRenderer.render(url: gbkURL, format: .html, evidence: nil, isPending: { _ in false }),
+              renderedGBK.html.contains("中文报告预览") else {
+            throw Failure("GB18030 HTML preview failed to decode Chinese content")
+        }
+        guard let renderedUTF16 = DocumentPreviewRenderer.render(url: utf16URL, format: .html, evidence: nil, isPending: { _ in false }),
+              renderedUTF16.html.contains("UTF16中文") else {
+            throw Failure("UTF-16LE BOM HTML preview failed to decode Chinese content")
+        }
+
+        try type("rich-report.html", into: app)
+        try await until("HTML filename hit was not selectable") { model.selectedHit?.path == IndexScope.folderPath(htmlURL) }
+        try cmdY()
+        try await until("HTML Cmd+Y did not open inline rich preview") {
+            if case .ready(let sel, let doc) = app.inlinePreview.state {
+                return sel.kind == .richDocument(.html) && doc.richHTML?.format == .html &&
+                    app.inlinePreview.activeWebContainer != nil && app.localPreview == nil
+            }
+            return false
+        }
+        guard let htmlInlineContainer = app.inlinePreview.activeWebContainer else {
+            throw Failure("missing WebKit container for inline HTML preview")
+        }
+
+        let htmlMetrics: [String: Any] = try await waitJS(htmlInlineContainer, label: "inline HTML render") {
+            let result = await htmlInlineContainer.evaluateClientVerificationJS("""
+            (() => {
+              const pic = document.getElementById('local-pic');
+              const badge = document.querySelector('.badge');
+              const svg = document.querySelectorAll('svg').length;
+              const zoom = parseFloat(document.documentElement.style.zoom || '1');
+              if (!pic || !pic.complete || pic.naturalWidth === 0 || !badge) return null;
+              return {
+                pwned: document.body.getAttribute('data-pwned') !== null,
+                onloadPwned: document.body.getAttribute('data-onload-pwned') !== null,
+                scripts: document.querySelectorAll('script').length,
+                svgCount: svg,
+                picWidth: pic.naturalWidth,
+                badgeColor: getComputedStyle(badge).color,
+                remoteSrc: document.getElementById('remote-pic')?.getAttribute('src') || '',
+                remoteHidden: getComputedStyle(document.getElementById('remote-pic')).display === 'none',
+                zoom: zoom
+              };
+            })()
+            """) as? [String: Any]
+            return result
+        }
+        let exploitGlobal = await htmlInlineContainer.evaluateVerificationJS("window.__htmlExploit === true") as? Bool
+        let evalBlocked = await htmlInlineContainer.evaluateVerificationJS(
+            "(() => { try { eval('1+1'); return 'ran'; } catch (_) { return 'blocked'; } })()"
+        ) as? String
+        try check((htmlMetrics["pwned"] as? Bool) == false &&
+                  (htmlMetrics["onloadPwned"] as? Bool) == false &&
+                  exploitGlobal != true &&
+                  evalBlocked == "blocked" &&
+                  (htmlMetrics["scripts"] as? Int) == 0 &&
+                  (htmlMetrics["svgCount"] as? Int) == 1 &&
+                  (htmlMetrics["picWidth"] as? Int) == 160 &&
+                  (htmlMetrics["badgeColor"] as? String) == "rgb(225, 29, 72)" &&
+                  !(htmlMetrics["remoteSrc"] as? String ?? "").contains("http") &&
+                  (htmlMetrics["remoteHidden"] as? Bool) == true &&
+                  ((htmlMetrics["zoom"] as? Double ?? 1.0) < 0.6),
+                  "inline HTML preview failed verification metrics: \(htmlMetrics), evalBlocked=\(String(describing: evalBlocked))")
+        try check(previewDownloadsStarted == downloadsBefore, "inline HTML preview triggered a cloud download")
+
+        if exists("capture-preview") {
+            app.panel.contentView?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+            if let snapshot = await htmlInlineContainer.captureSnapshot(),
+               let tiff = snapshot.tiffRepresentation,
+               let rep = NSBitmapImageRep(data: tiff),
+               let png = rep.representation(using: .png, properties: [:]) {
+                try png.write(to: directory.appendingPathComponent("preview-inline-html.png"))
+            }
+        }
+        try escape()
+        try check(!app.inlinePreview.isOpen, "Escape did not close inline HTML preview")
+
+        try space()
+        try await until("HTML Space did not open LocalPreviewPanel with WebKit") {
+            app.localPreview?.previewURL?.path == IndexScope.folderPath(htmlURL) &&
+                app.localPreview?.webPreviewContainer != nil
+        }
+        guard let htmlWindow = app.localPreview, let htmlWindowContainer = htmlWindow.webPreviewContainer else {
+            throw Failure("missing LocalPreviewPanel WebKit container for HTML")
+        }
+        try check(htmlWindow.frame.width >= 800, "floating HTML preview did not adopt wide layout: \(htmlWindow.frame)")
+        let winHTMLOK: Bool = try await waitJS(htmlWindowContainer, label: "window HTML render") {
+            let ok = await htmlWindowContainer.evaluateClientVerificationJS("""
+            (() => {
+              const pic = document.getElementById('local-pic');
+              const badge = document.querySelector('.badge');
+              if (!pic || !pic.complete || pic.naturalWidth !== 160 || !badge) return null;
+              return document.body.getAttribute('data-pwned') === null &&
+                     getComputedStyle(badge).color === 'rgb(225, 29, 72)';
+            })()
+            """) as? Bool
+            return ok == true ? true : nil
+        }
+        try check(winHTMLOK, "floating HTML preview failed CSS/image/JS-isolation check")
+        try escape()
+        try check(app.localPreview == nil, "Escape did not close HTML LocalPreviewPanel")
+
+        let hitEvidence = PreviewEvidence(
+            text: "Interactive webpage rendering with local CSS",
+            match: .literal,
+            highlight: "Interactive webpage"
+        )
+        guard let htmlWithHits = DocumentPreviewRenderer.render(
+            url: htmlURL,
+            format: .html,
+            evidence: hitEvidence,
+            isPending: { _ in false }
+        ), !htmlWithHits.primaryHighlights.isEmpty else {
+            throw Failure("DocumentPreviewRenderer HTML did not preserve primaryHighlights")
+        }
+        let hitHost = DocumentWebPreviewContainer(chinese: true)
+        hitHost.frame = NSRect(x: 0, y: 0, width: 680, height: 480)
+        hitHost.load(htmlWithHits, interactiveFocus: false)
+        defer { hitHost.teardown() }
+        let htmlHitCount: Int = try await waitJS(hitHost, label: "HTML hit highlight marks") {
+            let count = await hitHost.evaluateClientVerificationJS(
+                "(() => { const n = document.querySelectorAll('mark[data-lumen-html-hit]').length; return n > 0 ? n : null; })()"
+            ) as? Int
+            return count
+        }
+        try check(htmlHitCount >= 1, "HTML preview did not highlight matched search terms via defaultClient")
+        print("Rich preview experience passed (Markdown + README.md, DOCX, 2-sheet XLSX tab jump, PPTX inline Quick Look & Space, offline HTML)")
     }
 
     private nonisolated static func xmlEscaped(_ text: String) -> String {
@@ -5382,6 +5707,449 @@ final class LauncherSmoke {
         try check(mixedDuringSearch.contains(where: { if case .file(let h) = $0 { return h.name == "doc.txt" }; return false }),
                   "visibleResults blanked prior file rows while commands matched and search was pending")
         print("Phase 1 regressions passed (cloud parity, 5-field stamps, symlinks, zero idle status, silent refresh)")
+    }
+
+    private func verifyIndexApplyAndStatusRegressions() async throws {
+        let root = URL(fileURLWithPath: IndexScope.folderPath(directory), isDirectory: true)
+            .appendingPathComponent("index-apply-status-regressions", isDirectory: true)
+        let contentDir = root.appendingPathComponent("docs", isDirectory: true)
+        let excludedDir = contentDir.appendingPathComponent("archive", isDirectory: true)
+        try FileManager.default.createDirectory(at: excludedDir, withIntermediateDirectories: true)
+        let executable = root.appendingPathComponent("engine")
+        let database = root.appendingPathComponent("index.sqlite")
+        let scopeFile = root.appendingPathComponent("scope.json")
+        let initialScope = #"""
+        {"roots":["/"],"allow":[],"deny":[],"documents":true,"content_roots":["__CONTENT_DIR__"],"content_filter":{"enable_pdf":true,"enable_docx":true,"enable_text":true,"enable_images":true,"enable_code":false,"allow_extensions":[],"deny_extensions":[],"deny_folders":[]}}
+        """#.replacingOccurrences(of: "__CONTENT_DIR__", with: contentDir.path)
+        try Data(initialScope.utf8).write(to: scopeFile)
+
+        let source = #"""
+        #!/usr/bin/python3
+        import json, sys, time
+        from pathlib import Path
+
+        root = Path(__file__).parent
+        scope_file = root / 'scope.json'
+        commands_log = root / 'commands.log'
+        command, *args = sys.argv[3:]
+
+        def record(name):
+            with commands_log.open('a') as f:
+                print(name, file=f)
+
+        def read_scope():
+            return json.loads(scope_file.read_text())
+
+        def emit_status():
+            pending = 0 if (root / 'content-done').exists() else 5
+            print(json.dumps(dict(
+                items=10,
+                documents=2,
+                scope=read_scope(),
+                content=dict(pending=pending, checked=7 - pending, total=7),
+                gemma=dict(documents_enabled=True, embedded_chunks=10, skipped_chunks=0, pending=False, limited=False, chunk_limit=100)
+            )), flush=True)
+
+        if command == 'status':
+            emit_status()
+        elif command == 'content':
+            record('content')
+            (root / 'content-started').touch()
+            while not (root / 'release-content').exists():
+                time.sleep(0.02)
+            (root / 'content-done').touch()
+            print(json.dumps(dict(processed=5, indexed=5, pending=0)), flush=True)
+        elif command == 'content-scope':
+            record('content-scope')
+            roots = []
+            flt = read_scope().get('content_filter')
+            i = 0
+            while i < len(args):
+                if args[i] == '--content-root' and i + 1 < len(args):
+                    roots.append(args[i + 1])
+                    i += 2
+                elif args[i] == '--content-filter-json' and i + 1 < len(args):
+                    flt = json.loads(args[i + 1])
+                    i += 2
+                else:
+                    i += 1
+            scope = dict(roots=['/'], allow=[], deny=[], documents=bool(roots), content_roots=roots, content_filter=flt)
+            scope_file.write_text(json.dumps(scope))
+            (root / 'content-done').touch()
+            emit_status()
+        elif command == 'index':
+            record('index')
+            emit_status()
+        elif command == 'watch':
+            if '--help' in args:
+                print('--progress --cached-start', flush=True)
+            else:
+                print('{"event":"ready"}', flush=True)
+                while True:
+                    time.sleep(0.05)
+        elif command == 'model-status':
+            print(json.dumps(dict(available=True, verified=True)), flush=True)
+        elif command == 'serve':
+            for line in sys.stdin:
+                req = json.loads(line)
+                print(json.dumps(dict(id=req['id'], hits=[])), flush=True)
+        else:
+            sys.exit(1)
+        """#
+        try Data(source.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        try Data().write(to: database)
+
+        let suite = "lumen-index-apply-status-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw Failure("missing isolated defaults for apply/status regressions")
+        }
+        defaults.set(false, forKey: "gemmaIndexingEnabled")
+        let model = makeIsolatedLauncher(engine: LauncherEngine(executable: executable, database: database), defaults: defaults, locale: "zh")
+        defer {
+            model.close()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        model.start(automaticallyIndex: false)
+        try await until("content batch entered running state while watch settled") {
+            model.canSearch && model.contentRunning && model.watchState == .running &&
+                FileManager.default.fileExists(atPath: root.appendingPathComponent("content-started").path)
+        }
+
+        // 1. Background content running must not disable or strobe-flash Settings Apply.
+        let session = SettingsSession(model: model, indexStatus: model.indexStatus, manageLoginItem: false) { _, _ in }
+        try check(model.canApplyScope && !session.canApply, "canApplyScope stayed disabled during background content or empty draft was editable")
+        session.updateContentFilter { $0.deny_folders = [excludedDir.path] }
+        try check(session.hasChanges && session.canApply && model.contentRunning,
+                  "Apply button became disabled while background content extraction was running")
+
+        // 2. Editing content_filter takes the fast content-scope path instead of full index scan.
+        session.apply()
+        try await until("content-scope finished applying updated content_filter") {
+            !model.scopePending && model.indexWork == nil && model.watchState == .running &&
+                model.savedScope?.content_filter?.deny_folders == [excludedDir.path]
+        }
+        let commandsAfterFilterEdit = try String(contentsOf: root.appendingPathComponent("commands.log"), encoding: .utf8)
+            .split(separator: "\n").map(String.init)
+        try check(commandsAfterFilterEdit.contains("content-scope") && !commandsAfterFilterEdit.contains("index") && !model.contentFailed,
+                  "content_filter change took full index or failed cancelled contentWriter: \(commandsAfterFilterEdit)")
+
+        // 3. Explicit rebuildSavedIndex still uses the full index command.
+        model.rebuildSavedIndex()
+        try await until("rebuildSavedIndex finished full index pass") {
+            !model.scopePending && model.indexWork == nil && model.watchState == .running
+        }
+        let commandsAfterRebuild = try String(contentsOf: root.appendingPathComponent("commands.log"), encoding: .utf8)
+            .split(separator: "\n").map(String.init)
+        try check(commandsAfterRebuild.last == "index",
+                  "rebuildSavedIndex did not run full index: \(commandsAfterRebuild)")
+
+        // 4. Index Health badge/summary never reports Paused during an active scan or sync.
+        let savedWork = model.indexStatus.indexWork
+        let savedWatchState = model.indexStatus.watchState
+        let savedWatchProgress = model.indexStatus.watchProgress
+        defer {
+            model.indexStatus.set(\.indexWork, to: savedWork)
+            model.indexStatus.set(\.watchState, to: savedWatchState)
+            model.indexStatus.set(\.watchProgress, to: savedWatchProgress)
+        }
+        model.indexStatus.set(\.indexWork, to: .names)
+        model.indexStatus.set(\.watchState, to: .paused)
+        let scanningHealth = LauncherSettings.indexHealthStatus(model: model, indexStatus: model.indexStatus)
+        try check(scanningHealth.badge == "索引中",
+                  "Index Health showed \(scanningHealth.badge) instead of 索引中 while scanning")
+
+        model.indexStatus.set(\.indexWork, to: nil)
+        model.indexStatus.set(\.watchState, to: .starting)
+        model.indexStatus.set(\.watchProgress, to: IndexProgress(event: "progress", phase: "scanning", entries: 3, elapsed_ms: 100, estimated_total: 10, eta_seconds: 1))
+        let syncingHealth = LauncherSettings.indexHealthStatus(model: model, indexStatus: model.indexStatus)
+        try check(syncingHealth.badge == "同步中",
+                  "Index Health showed \(syncingHealth.badge) instead of 同步中 while watchProgress was active")
+
+        model.indexStatus.set(\.watchProgress, to: nil)
+        model.indexStatus.set(\.watchState, to: .paused)
+        let pausedHealth = LauncherSettings.indexHealthStatus(model: model, indexStatus: model.indexStatus)
+        try check(pausedHealth.badge == "已暂停",
+                  "Index Health did not show 已暂停 when paused without active scan: \(pausedHealth.badge)")
+
+        // 5. Resuming embeddings clears .paused state synchronously so semantic status updates immediately.
+        model.indexStatus.set(\.embeddingState, to: .paused)
+        model.setEmbeddingIndexingPaused(true)
+        try check(model.isEmbeddingIndexingPaused && model.indexStatus.embeddingPaused,
+                  "setEmbeddingIndexingPaused(true) did not sync IndexStatusState.embeddingPaused")
+        model.setEmbeddingIndexingPaused(false)
+        try check(!model.isEmbeddingIndexingPaused && !model.indexStatus.embeddingPaused && model.embeddingState == .idle,
+                  "setEmbeddingIndexingPaused(false) left embeddingState as \(model.embeddingState)")
+
+        // 6. About Lumen warm colophon copy.
+        try check(LauncherSettings.aboutColophonText(chinese: true) == "用爱和 Gemini 打造" &&
+                  LauncherSettings.aboutColophonText(chinese: false) == "Built with love and Gemini",
+                  "About Lumen colophon strings mismatched")
+        print("Index apply, status sync, and About colophon regressions passed")
+    }
+
+    private func verifyWindowSplitRatioRegressions() throws {
+        // 1. WindowSplitRatio.parse: compact, delimited, normalization, percentages, reversal, and rejections.
+        guard let r21 = WindowSplitRatio.parse("21"),
+              let r12 = WindowSplitRatio.parse("12"),
+              let r31 = WindowSplitRatio.parse("31"),
+              let r73 = WindowSplitRatio.parse("73"),
+              let r121 = WindowSplitRatio.parse("121"),
+              let r211 = WindowSplitRatio.parse("211"),
+              let r11 = WindowSplitRatio.parse("11"),
+              let r111 = WindowSplitRatio.parse("111"),
+              let r1111 = WindowSplitRatio.parse("1111"),
+              let r7030 = WindowSplitRatio.parse("70:30") else {
+            throw Failure("WindowSplitRatio.parse rejected valid split ratios")
+        }
+        try check(r21.weights == [2, 1] && r21.total == 3 && r21.label == "2:1" &&
+                  r21.percentages == [67, 33] && r21.reversed == r12 && r12.percentages == [33, 67],
+                  "21 split ratio metadata mismatch: \(r21)")
+        try check(r31.weights == [3, 1] && r31.percentages == [75, 25], "31 mismatch")
+        try check(r73.weights == [7, 3] && r73.percentages == [70, 30], "73 mismatch")
+        try check(r7030.weights == [70, 30] && r7030.label == "70:30" && r7030.percentages == [70, 30],
+                  "70:30 delimited ratio mismatch")
+        try check(r121.weights == [1, 2, 1] && r121.percentages == [25, 50, 25] && r121.reversed == r121,
+                  "121 mismatch")
+        try check(r211.weights == [2, 1, 1] && r211.percentages == [50, 25, 25] &&
+                  r211.reversed.weights == [1, 1, 2], "211 mismatch")
+        try check(r111.percentages.reduce(0, +) == 100 && r1111.weights == [1, 1, 1, 1] &&
+                  r1111.percentages == [25, 25, 25, 25], "equal 3/4-part percentages did not sum to 100")
+
+        for equivalent in ["2:1", " 2：1 ", "2 : 1", "2 1", "2\t1"] {
+            try check(WindowSplitRatio.parse(equivalent) == r21,
+                      "delimited form '\(equivalent)' did not equal 21")
+        }
+        try check(WindowSplitRatio.parse("1:2:1") == r121 &&
+                  WindowSplitRatio.parse("90:10")?.weights == [90, 10] &&
+                  WindowSplitRatio.parse("1 2 1 1")?.weights == [1, 2, 1, 1],
+                  "multi-part or boundary 90:10 delimited ratio failed to parse")
+        for rejected in ["", "   ", "2/3", "top 2/3", "left", "1", "01", "20", "12345",
+                         "0:1", "100:50", "1 2 3 4 5", "2::1", "2:", ":1", "2 : : 1",
+                         "-2:1", "99:1", "911", "21:1"] {
+            try check(WindowSplitRatio.parse(rejected) == nil,
+                      "WindowSplitRatio.parse unexpectedly accepted '\(rejected)'")
+        }
+
+        // WindowCommand rawValue preservation + placement returns nil for multi-window ratio commands.
+        try check(WindowCommand.autoTile.rawValue == "auto-tile" &&
+                  WindowCommand.autoTileRatio(r21).rawValue == "auto-tile-2-1" &&
+                  WindowCommand.leftHalf.rawValue == "left-half" &&
+                  WindowCommand.maximize.rawValue == "maximize" &&
+                  WindowCommand.topTwoThirds.rawValue == "top-two-thirds",
+                  "WindowCommand.rawValue did not preserve expected identifiers")
+
+        // 2. weightedColumns / weightedRows remainder absorption & autoTileLayout for 1/2/3/4+ windows.
+        let cols1000 = WindowLayoutPlanner.weightedColumns([2, 1], in: CGRect(x: 0, y: 0, width: 1000, height: 500))
+        try check(cols1000 == [CGRect(x: 0, y: 0, width: 666, height: 500),
+                               CGRect(x: 666, y: 0, width: 334, height: 500)],
+                  "weightedColumns did not absorb rounding remainder into last slice: \(cols1000)")
+        let rows1000 = WindowLayoutPlanner.weightedRows([2, 1], in: CGRect(x: 0, y: 40, width: 1080, height: 1000))
+        try check(rows1000 == [CGRect(x: 0, y: 374, width: 1080, height: 666),
+                               CGRect(x: 0, y: 40, width: 1080, height: 334)],
+                  "weightedRows did not slice top-to-bottom with last-row remainder: \(rows1000)")
+
+        let landscapePlanner = WindowLayoutPlanner(displays: [Self.windowPlanner.displays[0]])
+        try check(landscapePlanner.placement(for: .autoTileRatio(r21), currentAX: CGRect(x: 0, y: 38, width: 500, height: 400)) == nil,
+                  "placement(for: .autoTileRatio) must return nil for multi-window dispatch")
+
+        // Landscape 1440x822 (AX y=38)
+        try check(landscapePlanner.autoTileLayout(windowCount: 1, on: 0, ratio: r21) ==
+                  .single(CGRect(x: 0, y: 38, width: 960, height: 822)),
+                  "landscape 1-window win 21 did not take left 67%")
+        try check(landscapePlanner.autoTileLayout(windowCount: 1, on: 0, ratio: r73) ==
+                  .single(CGRect(x: 0, y: 38, width: 1008, height: 822)),
+                  "landscape 1-window win 73 did not compute exact 70% width")
+        try check(landscapePlanner.autoTileLayout(windowCount: 2, on: 0, ratio: r21) ==
+                  .columns([CGRect(x: 0, y: 38, width: 960, height: 822),
+                            CGRect(x: 960, y: 38, width: 480, height: 822)]),
+                  "landscape 2-window win 21 did not split 2:1 columns")
+        try check(landscapePlanner.autoTileLayout(windowCount: 3, on: 0, ratio: r21) ==
+                  .masterStack(master: CGRect(x: 0, y: 38, width: 960, height: 822),
+                               stack: [CGRect(x: 960, y: 38, width: 480, height: 411),
+                                       CGRect(x: 960, y: 449, width: 480, height: 411)]),
+                  "landscape 3-window win 21 did not build weighted master+stack")
+        try check(landscapePlanner.autoTileLayout(windowCount: 3, on: 0, ratio: r121) ==
+                  .columns([CGRect(x: 0, y: 38, width: 360, height: 822),
+                            CGRect(x: 360, y: 38, width: 720, height: 822),
+                            CGRect(x: 1080, y: 38, width: 360, height: 822)]),
+                  "landscape 3-window win 121 did not build 3 weighted columns")
+        try check(landscapePlanner.autoTileLayout(windowCount: 4, on: 0, ratio: r21) ==
+                  .grid(columns: 2, rows: 2, cells: [
+                    CGRect(x: 0, y: 38, width: 960, height: 411),
+                    CGRect(x: 960, y: 38, width: 480, height: 411),
+                    CGRect(x: 0, y: 449, width: 960, height: 411),
+                    CGRect(x: 960, y: 449, width: 480, height: 411),
+                  ]),
+                  "landscape 4-window win 21 did not build weighted 2x2 grid")
+        try check(landscapePlanner.autoTileLayout(windowCount: 4, on: 0, ratio: r121) ==
+                  landscapePlanner.autoTileLayout(windowCount: 4, on: 0, ratio: nil),
+                  "landscape 4-window 3-part ratio did not fall back to default 4-window layout")
+
+        // Ultrawide 3008x1662 (AX y=30) with 5 windows & 3-weight ratio 1:2:1
+        let ultrawidePlanner = WindowLayoutPlanner(displays: [
+            .init(frame: CGRect(x: 0, y: 0, width: 3008, height: 1692),
+                  visibleFrame: CGRect(x: 0, y: 0, width: 3008, height: 1662)),
+        ])
+        try check(ultrawidePlanner.autoTileLayout(windowCount: 5, on: 0, ratio: r121) ==
+                  .grid(columns: 3, rows: 2, cells: [
+                    CGRect(x: 0, y: 30, width: 752, height: 831),
+                    CGRect(x: 752, y: 30, width: 1504, height: 831),
+                    CGRect(x: 2256, y: 30, width: 752, height: 831),
+                    CGRect(x: 0, y: 861, width: 752, height: 831),
+                    CGRect(x: 752, y: 861, width: 1504, height: 831),
+                  ]),
+                  "ultrawide 5-window win 121 did not build 3-col x 2-row weighted grid")
+
+        // Portrait 1080x1842 (AX y=38)
+        let portraitPlanner = WindowLayoutPlanner(displays: [
+            .init(frame: CGRect(x: 0, y: 0, width: 1080, height: 1920),
+                  visibleFrame: CGRect(x: 0, y: 40, width: 1080, height: 1842)),
+        ])
+        try check(portraitPlanner.autoTileLayout(windowCount: 1, on: 0, ratio: r21) ==
+                  .single(CGRect(x: 0, y: 38, width: 1080, height: 1228)),
+                  "portrait 1-window win 21 did not take top 67%")
+        try check(portraitPlanner.autoTileLayout(windowCount: 2, on: 0, ratio: r21) ==
+                  .rows([CGRect(x: 0, y: 38, width: 1080, height: 1228),
+                         CGRect(x: 0, y: 1266, width: 1080, height: 614)]),
+                  "portrait 2-window win 21 did not split top/bottom 2:1")
+        try check(portraitPlanner.autoTileLayout(windowCount: 3, on: 0, ratio: r21) ==
+                  .rows([CGRect(x: 0, y: 38, width: 1080, height: 1228),
+                         CGRect(x: 0, y: 1266, width: 1080, height: 307),
+                         CGRect(x: 0, y: 1573, width: 1080, height: 307)]),
+                  "portrait 3-window win 21 did not split [4, 1, 1] rows")
+        try check(portraitPlanner.autoTileLayout(windowCount: 3, on: 0, ratio: r121) ==
+                  .rows([CGRect(x: 0, y: 38, width: 1080, height: 460),
+                         CGRect(x: 0, y: 498, width: 1080, height: 921),
+                         CGRect(x: 0, y: 1419, width: 1080, height: 461)]),
+                  "portrait 3-window win 121 did not split [1, 2, 1] rows")
+
+        // Narrow portrait (<1000pt width) 4-window 2:1 -> [2, 2, 1, 1] rows
+        let narrowPortrait = WindowLayoutPlanner(displays: [
+            .init(frame: CGRect(x: 0, y: 0, width: 900, height: 1640),
+                  visibleFrame: CGRect(x: 0, y: 40, width: 900, height: 1600)),
+        ])
+        try check(narrowPortrait.autoTileLayout(windowCount: 4, on: 0, ratio: r21) ==
+                  .rows([CGRect(x: 0, y: 0, width: 900, height: 533),
+                         CGRect(x: 0, y: 533, width: 900, height: 533),
+                         CGRect(x: 0, y: 1066, width: 900, height: 267),
+                         CGRect(x: 0, y: 1333, width: 900, height: 267)]),
+                  "narrow portrait 4-window win 21 did not stack [2, 2, 1, 1] rows")
+
+        // Pass-2 reflow on weighted layouts
+        let lBounds = landscapePlanner.axFrame(landscapePlanner.displays[0].visibleFrame)
+        if let colLayout = landscapePlanner.autoTileLayout(windowCount: 2, on: 0, ratio: r21),
+           let reflowedCols = landscapePlanner.reflow(colLayout,
+                                                      actualSizes: [CGSize(width: 960, height: 822), CGSize(width: 600, height: 822)],
+                                                      bounds: lBounds) {
+            try check(reflowedCols == [CGRect(x: 0, y: 38, width: 840, height: 822),
+                                       CGRect(x: 840, y: 38, width: 600, height: 822)],
+                      "2:1 weighted column reflow mismatch: \(reflowedCols)")
+        } else {
+            throw Failure("expected reflow on constrained 2:1 columns")
+        }
+        let wide1600 = WindowLayoutPlanner(displays: [
+            .init(frame: CGRect(x: 0, y: 0, width: 1600, height: 900),
+                  visibleFrame: CGRect(x: 0, y: 0, width: 1600, height: 900)),
+        ])
+        if let triLayout = wide1600.autoTileLayout(windowCount: 3, on: 0, ratio: r121),
+           let reflowedTri = wide1600.reflow(triLayout,
+                                             actualSizes: [CGSize(width: 600, height: 900),
+                                                           CGSize(width: 800, height: 900),
+                                                           CGSize(width: 400, height: 900)],
+                                             bounds: CGRect(x: 0, y: 0, width: 1600, height: 900)) {
+            try check(reflowedTri == [CGRect(x: 0, y: 0, width: 600, height: 900),
+                                      CGRect(x: 600, y: 0, width: 666, height: 900),
+                                      CGRect(x: 1266, y: 0, width: 334, height: 900)],
+                      "1:2:1 reflow did not preserve 2:1 ratio on flexible columns: \(reflowedTri)")
+        } else {
+            throw Failure("expected reflow on constrained 1:2:1 columns")
+        }
+
+        // 3. AXWindowAccess 2-window win 21 fixed spatial order (independent of z-order/focus), reflow, and batch restore.
+        let adapter = SmokeWindowAccess()
+        adapter.trusted = true
+        adapter.focused = 1
+        let rightOrig = CGRect(x: 700, y: 80, width: 500, height: 400)
+        let leftOrig = CGRect(x: 50, y: 120, width: 500, height: 400)
+        adapter.states = [
+            1: .init(frame: rightOrig, edgeClampBounds: lBounds),
+            2: .init(frame: leftOrig, edgeClampBounds: lBounds),
+        ]
+        adapter.onScreen = [1, 2] // Frontmost window 1 is on the RIGHT; window 2 is on the LEFT.
+        let access = AXWindowAccess(adapter: adapter)
+        try check(access.perform(.autoTileRatio(r21), targetPID: 42_001, planner: landscapePlanner) == nil,
+                  "AXWindowAccess autoTileRatio(21) failed")
+        try check(adapter.states[2]?.frame == CGRect(x: 0, y: 38, width: 960, height: 822) &&
+                  adapter.states[1]?.frame == CGRect(x: 960, y: 38, width: 480, height: 822),
+                  "2-window win 21 did not keep spatial left->2/3, right->1/3 order: \(adapter.states)")
+        try check(access.perform(.restore, targetPID: 42_001, planner: landscapePlanner) == nil &&
+                  adapter.states[1]?.frame == rightOrig &&
+                  adapter.states[2]?.frame == leftOrig,
+                  "batch restore after win 21 did not return both windows to original frames")
+
+        // Pass-2 reflow through AXWindowAccess when right window enforces 600pt minWidth + batch restore.
+        let reflowRightOrig = CGRect(x: 700, y: 80, width: 650, height: 400)
+        adapter.states = [
+            1: .init(frame: reflowRightOrig, minimumWidth: 600, edgeClampBounds: lBounds),
+            2: .init(frame: leftOrig, edgeClampBounds: lBounds),
+        ]
+        adapter.onScreen = [1, 2]
+        try check(access.perform(.autoTileRatio(r21), targetPID: 42_001, planner: landscapePlanner) == nil &&
+                  adapter.states[2]?.frame == CGRect(x: 0, y: 38, width: 840, height: 822) &&
+                  adapter.states[1]?.frame == CGRect(x: 840, y: 38, width: 600, height: 822),
+                  "AXWindowAccess win 21 did not reflow around minimumWidth: \(adapter.states)")
+        try check(access.perform(.restore, targetPID: 42_001, planner: landscapePlanner) == nil &&
+                  adapter.states[1]?.frame == reflowRightOrig &&
+                  adapter.states[2]?.frame == leftOrig,
+                  "batch restore after reflowed win 21 failed")
+
+        // 4. LaunchCatalog.windowActions & LumenCommandCatalog for split ratio queries and non-ratio fallthrough.
+        let catalog = LumenCommandCatalog()
+        try check(catalog.resolve("win 21") == .window("21"),
+                  "LumenCommandCatalog did not resolve 'win 21'")
+        let landscape21 = LaunchCatalog.windowActions(isPortrait: false, query: "21")
+        try check(landscape21.count == 2 &&
+                  landscape21[0].destination == .window(.autoTileRatio(r21)) &&
+                  landscape21[0].english == "Auto-Tile 2:1 (Left 67% · Right 33%)" &&
+                  landscape21[0].chinese == "智能分屏 2:1（左 67% · 右 33%）" &&
+                  landscape21[0].symbol == "rectangle.split.2x1" &&
+                  landscape21[1].destination == .window(.autoTileRatio(r12)) &&
+                  landscape21[1].english == "Reverse Tile 1:2 (Left 33% · Right 67%)" &&
+                  landscape21[1].chinese == "反转分屏 1:2（左 33% · 右 67%）" &&
+                  landscape21[1].symbol == "rectangle.split.2x1",
+                  "LaunchCatalog.windowActions landscape '21' mismatch: \(landscape21)")
+        let portrait21 = LaunchCatalog.windowActions(isPortrait: true, query: "21")
+        try check(portrait21.count == 2 &&
+                  portrait21[0].english == "Auto-Tile 2:1 (Top 67% · Bottom 33%)" &&
+                  portrait21[0].chinese == "智能分屏 2:1（上 67% · 下 33%）" &&
+                  portrait21[0].symbol == "rectangle.split.1x2" &&
+                  portrait21[1].english == "Reverse Tile 1:2 (Top 33% · Bottom 67%)" &&
+                  portrait21[1].chinese == "反转分屏 1:2（上 33% · 下 67%）" &&
+                  portrait21[1].symbol == "rectangle.split.1x2",
+                  "LaunchCatalog.windowActions portrait '21' mismatch: \(portrait21)")
+        let symmetric11 = LaunchCatalog.windowActions(isPortrait: false, query: "11")
+        try check(symmetric11.count == 1 &&
+                  symmetric11[0].destination == .window(.autoTileRatio(r11)) &&
+                  symmetric11[0].english == "Auto-Tile 1:1 (Left 50% · Right 50%)" &&
+                  symmetric11[0].symbol == "rectangle.split.2x1",
+                  "LaunchCatalog.windowActions symmetric '11' should not include Reverse row: \(symmetric11)")
+        let tri121 = LaunchCatalog.windowActions(isPortrait: false, query: "121")
+        try check(tri121.count == 1 &&
+                  tri121[0].destination == .window(.autoTileRatio(r121)) &&
+                  tri121[0].english == "Auto-Tile 1:2:1 (25% · 50% · 25%)" &&
+                  tri121[0].chinese == "智能分屏 1:2:1（25% · 50% · 25%）" &&
+                  tri121[0].symbol == "rectangle.split.3x1",
+                  "LaunchCatalog.windowActions '121' mismatch: \(tri121)")
+        let slash23 = LaunchCatalog.windowActions(isPortrait: false, query: "2/3")
+        try check(slash23.isEmpty,
+                  "LaunchCatalog.windowActions '2/3' should fall through to matches and stay empty: \(slash23)")
+        let leftActions = LaunchCatalog.windowActions(isPortrait: false, query: "left")
+        try check(leftActions.first?.destination == .window(.leftHalf),
+                  "LaunchCatalog.windowActions 'left' did not fall through to matches")
+
+        print("Window split ratio regressions passed (parse, weighted 1/2/3/4+ layouts, portrait, reflow, AX spatial order + restore, LaunchCatalog)")
     }
 
     private func verifyPhase2Regressions(_ app: AppDelegate) async throws {

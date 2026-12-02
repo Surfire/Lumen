@@ -97,9 +97,24 @@ pub(crate) fn update_scope(
     let (mut conn, _lease) = open_write(&database, true)?;
     conn.execute_batch(crate::image_search::SCHEMA)?;
     let (_, mut scope) = saved_scope(&conn)?;
+    let prior_scope = scope.clone();
     change(&mut scope)?;
     let coverage = Coverage::new(database, &scope)?;
+    let added: Vec<PathBuf> = coverage
+        .scope
+        .content_roots
+        .iter()
+        .flatten()
+        .filter(|root| {
+            (!prior_scope.allows(root) || prior_scope.is_traversal_ancestor(root))
+                && coverage.contains(root)
+        })
+        .cloned()
+        .collect();
     restrict_scope(&mut conn, &coverage)?;
+    if !added.is_empty() {
+        crate::index::scan_added_roots(&mut conn, &coverage, &added)?;
+    }
     let mut report = crate::status(&conn)?;
     report["scope"] = serde_json::json!({
         "roots": coverage.scope.roots, "allow": coverage.scope.allow, "deny": coverage.scope.deny,

@@ -300,6 +300,14 @@ enum LaunchCatalog {
         let all = windowActions()
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if !term.isEmpty {
+            if let ratio = WindowSplitRatio.parse(term) {
+                var actions = [splitRatioAction(ratio, isPortrait: isPortrait, reversed: false)]
+                let reversed = ratio.reversed
+                if reversed != ratio {
+                    actions.append(splitRatioAction(reversed, isPortrait: isPortrait, reversed: true))
+                }
+                return actions
+            }
             return matches(term, actions: all, includeDictionary: false).map(\.action)
         }
         let portrait: [WindowCommand] = [.autoTile, .topHalf, .bottomHalf, .topThird, .middleThird, .bottomThird,
@@ -308,6 +316,26 @@ enum LaunchCatalog {
         let order = (isPortrait ? portrait : landscape).map { "window:" + $0.rawValue }
         func rank(_ action: LaunchAction) -> Int { order.firstIndex(of: action.id) ?? order.count }
         return all.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
+    }
+
+    private static func splitRatioAction(_ ratio: WindowSplitRatio, isPortrait: Bool, reversed: Bool) -> LaunchAction {
+        let pcts = ratio.percentages
+        let summaryZH: String
+        let summaryEN: String
+        if pcts.count == 2 {
+            summaryZH = isPortrait ? "上 \(pcts[0])% · 下 \(pcts[1])%" : "左 \(pcts[0])% · 右 \(pcts[1])%"
+            summaryEN = isPortrait ? "Top \(pcts[0])% · Bottom \(pcts[1])%" : "Left \(pcts[0])% · Right \(pcts[1])%"
+        } else {
+            let joined = pcts.map { "\($0)%" }.joined(separator: " · ")
+            summaryZH = joined
+            summaryEN = joined
+        }
+        let chinese = reversed ? "反转分屏 \(ratio.label)（\(summaryZH)）" : "智能分屏 \(ratio.label)（\(summaryZH)）"
+        let english = reversed ? "Reverse Tile \(ratio.label) (\(summaryEN))" : "Auto-Tile \(ratio.label) (\(summaryEN))"
+        let symbol = isPortrait ? "rectangle.split.1x2" : (ratio.weights.count >= 3 ? "rectangle.split.3x1" : "rectangle.split.2x1")
+        let command = WindowCommand.autoTileRatio(ratio)
+        return LaunchAction(id: "window:" + command.rawValue, english: english, chinese: chinese, symbol: symbol,
+                            destination: .window(command), aliases: [])
     }
 
     static func dictionaryAction(_ query: String) -> LaunchAction? {

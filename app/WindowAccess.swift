@@ -55,7 +55,11 @@ final class AXWindowAccess<Adapter: WindowAccessAdapter>: @unchecked Sendable {
 
     func perform(_ command: WindowCommand, targetPID: pid_t?, planner: WindowLayoutPlanner) -> WindowActionIssue? {
         guard adapter.isTrusted() else { return .permissionRequired }
-        if command == .autoTile { return autoTile(targetPID: targetPID, planner: planner) }
+        switch command {
+        case .autoTile: return autoTile(targetPID: targetPID, planner: planner, ratio: nil)
+        case .autoTileRatio(let ratio): return autoTile(targetPID: targetPID, planner: planner, ratio: ratio)
+        default: break
+        }
         let target = targetPID.flatMap { eligibleWindow(in: $0) }
         if command == .restore, !batchHistory.isEmpty,
            target.map({ target in batchHistory.contains { $0.window == target.0 } || !history.contains { $0.window == target.0 } }) ?? true {
@@ -124,7 +128,7 @@ final class AXWindowAccess<Adapter: WindowAccessAdapter>: @unchecked Sendable {
         }
     }
 
-    private func autoTile(targetPID: pid_t?, planner: WindowLayoutPlanner) -> WindowActionIssue? {
+    private func autoTile(targetPID: pid_t?, planner: WindowLayoutPlanner, ratio: WindowSplitRatio?) -> WindowActionIssue? {
         let candidates = adapter.onScreenWindows(excludingPID: ProcessInfo.processInfo.processIdentifier)
             .filter { $0.attributes.isEligible }
         guard let first = candidates.first else { return .noWindow }
@@ -133,7 +137,7 @@ final class AXWindowAccess<Adapter: WindowAccessAdapter>: @unchecked Sendable {
         guard let display = planner.displayIndex(for: planner.appKitFrame(anchor)) else { return .couldNotMove }
         // Front-most windows win the available slots; active window takes Master in master+stack.
         let onDisplay = candidates.filter { planner.displayIndex(for: planner.appKitFrame($0.frame)) == display }
-        guard let layout = planner.autoTileLayout(windowCount: onDisplay.count, on: display) else { return .noWindow }
+        guard let layout = planner.autoTileLayout(windowCount: onDisplay.count, on: display, ratio: ratio) else { return .noWindow }
         let initialCells = layout.cells
         let displayCandidates = Array(onDisplay.prefix(initialCells.count))
         guard !displayCandidates.isEmpty else { return .noWindow }

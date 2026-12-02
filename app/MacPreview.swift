@@ -315,6 +315,7 @@ public struct MacPreviewRenderer: Sendable {
     private static let wordExtensions: Set<String> = ["docx", "rtf"]
     private static let spreadsheetExtensions: Set<String> = ["xlsx"]
     private static let delimitedExtensions: Set<String> = ["csv", "tsv"]
+    private static let htmlExtensions: Set<String> = ["html", "htm"]
     private static let proseExtensions: Set<String> = ["txt", "md", "markdown", "log", "csv", "tsv"]
     private static let codeExtensions: Set<String> = [
         "json", "yaml", "yml", "xml", "html", "htm", "toml", "ini", "rs", "swift", "py", "js", "ts",
@@ -330,12 +331,14 @@ public struct MacPreviewRenderer: Sendable {
     static func isWordExtension(_ ext: String) -> Bool { wordExtensions.contains(ext.lowercased()) }
     static func isSpreadsheetExtension(_ ext: String) -> Bool { spreadsheetExtensions.contains(ext.lowercased()) }
     static func isDelimitedExtension(_ ext: String) -> Bool { delimitedExtensions.contains(ext.lowercased()) }
+    static func isHTMLExtension(_ ext: String) -> Bool { htmlExtensions.contains(ext.lowercased()) }
     static func richFormat(forExtension ext: String) -> RichPreviewFormat? {
         let lower = ext.lowercased()
         if markdownExtensions.contains(lower) { return .markdown }
         if wordExtensions.contains(lower) { return .word }
         if spreadsheetExtensions.contains(lower) { return .spreadsheet }
         if delimitedExtensions.contains(lower) { return .delimited }
+        if htmlExtensions.contains(lower) { return .html }
         return nil
     }
     static func isPlainTextExtension(_ ext: String) -> Bool { plainTextExtensions.contains(ext.lowercased()) }

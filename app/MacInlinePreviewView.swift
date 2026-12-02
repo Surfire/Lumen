@@ -34,6 +34,38 @@ public struct MacInlinePreviewView: View {
         }
     }
 
+    static func pixelOrPointAspectSize(of image: NSImage) -> CGSize {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return CGSize(width: rep.pixelsWide, height: rep.pixelsHigh)
+        }
+        return image.size
+    }
+
+    static func fittedVisualSize(imageSize: CGSize, in containerSize: CGSize) -> CGSize {
+        guard imageSize.width.isFinite, imageSize.height.isFinite,
+              containerSize.width.isFinite, containerSize.height.isFinite,
+              imageSize.width > 0, imageSize.height > 0,
+              containerSize.width > 0, containerSize.height > 0 else {
+            return .zero
+        }
+        let scale = min(containerSize.width / imageSize.width, containerSize.height / imageSize.height)
+        return CGSize(
+            width: max(1, floor(imageSize.width * scale)),
+            height: max(1, floor(imageSize.height * scale))
+        )
+    }
+
+    static func visualHeightWithSupplement(availableHeight: CGFloat, hasCaption: Bool) -> CGFloat {
+        let captionHeight: CGFloat = hasCaption ? 22 : 0
+        let dividerHeight: CGFloat = 17
+        let remaining = max(0, availableHeight - captionHeight - dividerHeight)
+        let minSupplement: CGFloat = 96
+        if remaining <= minSupplement {
+            return floor(remaining * 0.60)
+        }
+        return max(0, min(remaining - minSupplement, floor(remaining * 0.72)))
+    }
+
     public var body: some View {
         Group {
             switch state {
@@ -45,6 +77,7 @@ public struct MacInlinePreviewView: View {
                     Text(label("正在加载本地预览", "Loading local preview"))
                 }
                 .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             case .downloading(_, let fraction):
                 HStack(spacing: 8) {
                     if let fraction {
@@ -65,9 +98,11 @@ public struct MacInlinePreviewView: View {
                     }
                 }
                 .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             case .unavailable(_, let error):
                 Label(reason(error), systemImage: "doc.questionmark")
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             case .ready(_, let content):
                 if let richHTML = content.richHTML {
                     DocumentWebPreviewRepresentable(
@@ -85,53 +120,70 @@ public struct MacInlinePreviewView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
-                            if let visual = content.visual {
-                                switch visual {
-                                case .image:
-                                    bitmap(caption: label("图片预览", "Image preview"), hasEvidence: content.evidence != nil)
-                                case .pdf(_, let displayedPage, let isMatchPage):
-                                    bitmap(caption: isMatchPage
-                                        ? label("命中第 \(displayedPage) 页", "Match on page \(displayedPage)")
-                                        : label("预览第 \(displayedPage) 页（未定位命中页）", "Page \(displayedPage) preview (match page unknown)"),
-                                           hasEvidence: content.evidence != nil)
-                                }
-                            }
-                            if let text = content.text {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(content.isCode ? label("代码预览", "Code preview") : label("文本预览", "Text preview"))
+                } else if let visual = content.visual {
+                    let captions = visualCaptions(for: visual)
+                    let hasSupplement = content.text != nil || content.evidence != nil
+                    if hasSupplement {
+                        GeometryReader { proxy in
+                            let visualBudget = Self.visualHeightWithSupplement(
+                                availableHeight: proxy.size.height,
+                                hasCaption: captions.visible != nil
+                            )
+                            VStack(alignment: .leading, spacing: 8) {
+                                if let visibleCaption = captions.visible {
+                                    Text(visibleCaption)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
-                                    Text(verbatim: text)
-                                        .font(content.isCode ? .system(size: 11.5, design: .monospaced) : .callout)
-                                        .textSelection(.enabled)
+                                }
+                                if let image {
+                                    let fitted = Self.fittedVisualSize(
+                                        imageSize: Self.pixelOrPointAspectSize(of: image),
+                                        in: CGSize(width: proxy.size.width, height: visualBudget)
+                                    )
+                                    fittedBitmap(image: image, size: fitted, accessibilityCaption: captions.accessibility)
+                                        .frame(width: proxy.size.width, height: fitted.height, alignment: .center)
+                                } else {
+                                    Text(label("预览无法解码", "Preview could not be decoded"))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Divider()
+                                ScrollView {
+                                    supplementBlocks(content: content)
                                         .frame(maxWidth: .infinity, alignment: .leading)
-                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                                .accessibilityIdentifier("lumen-inline-preview-text")
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                             }
-                            if let evidence = content.evidence {
-                                let body = evidence.context ?? evidence.text
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(evidence.context != nil
-                                        ? (evidence.match == .related
-                                            ? label("相关段落上下文", "Related excerpt context")
-                                            : label("文字匹配上下文", "Text match context"))
-                                        : (evidence.match == .related
-                                            ? label("相关片段", "Related excerpt")
-                                            : label("文字匹配片段", "Text match excerpt")))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text(highlighted(body, evidence: evidence))
-                                        .font(.callout)
-                                        .lineSpacing(3)
-                                        .textSelection(.enabled)
+                            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let visibleCaption = captions.visible {
+                                Text(visibleCaption)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let image {
+                                GeometryReader { proxy in
+                                    let fitted = Self.fittedVisualSize(
+                                        imageSize: Self.pixelOrPointAspectSize(of: image),
+                                        in: proxy.size
+                                    )
+                                    fittedBitmap(image: image, size: fitted, accessibilityCaption: captions.accessibility)
+                                        .frame(width: proxy.size.width, height: proxy.size.height, alignment: .center)
                                 }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                Text(label("预览无法解码", "Preview could not be decoded"))
+                                    .foregroundStyle(.secondary)
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    }
+                } else {
+                    ScrollView {
+                        supplementBlocks(content: content)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
@@ -140,18 +192,66 @@ public struct MacInlinePreviewView: View {
         .accessibilityIdentifier("lumen-inline-preview")
     }
 
-    @ViewBuilder private func bitmap(caption: String, hasEvidence: Bool) -> some View {
-        if let image {
-            Text(caption).font(.caption).foregroundStyle(.secondary)
-            Image(nsImage: image)
-                .resizable()
-                .scaledToFit()
-                .frame(maxHeight: hasEvidence ? 192 : 224)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
-                .accessibilityLabel(Text(caption))
-        } else {
-            Text(label("预览无法解码", "Preview could not be decoded")).foregroundStyle(.secondary)
+    private func visualCaptions(for visual: PreviewDocument.Visual) -> (visible: String?, accessibility: String) {
+        switch visual {
+        case .image:
+            return (nil, label("图片预览", "Image preview"))
+        case .pdf(_, let displayedPage, let isMatchPage):
+            let text = isMatchPage
+                ? label("命中第 \(displayedPage) 页", "Match on page \(displayedPage)")
+                : label("预览第 \(displayedPage) 页（未定位命中页）", "Page \(displayedPage) preview (match page unknown)")
+            return (text, text)
+        }
+    }
+
+    @ViewBuilder private func fittedBitmap(image: NSImage, size: CGSize, accessibilityCaption: String) -> some View {
+        Image(nsImage: image)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: size.width, height: size.height)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(accessibilityCaption))
+            .accessibilityIdentifier("lumen-inline-preview-visual")
+    }
+
+    @ViewBuilder private func supplementBlocks(content: PreviewDocument) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let text = content.text {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(content.isCode ? label("代码预览", "Code preview") : label("文本预览", "Text preview"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: text)
+                        .font(content.isCode ? .system(size: 11.5, design: .monospaced) : .callout)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityIdentifier("lumen-inline-preview-text")
+            }
+            if let evidence = content.evidence {
+                let body = evidence.context ?? evidence.text
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(evidence.context != nil
+                        ? (evidence.match == .related
+                            ? label("相关段落上下文", "Related excerpt context")
+                            : label("文字匹配上下文", "Text match context"))
+                        : (evidence.match == .related
+                            ? label("相关片段", "Related excerpt")
+                            : label("文字匹配片段", "Text match excerpt")))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(highlighted(body, evidence: evidence))
+                        .font(.callout)
+                        .lineSpacing(3)
+                        .textSelection(.enabled)
+                }
+            }
         }
     }
 

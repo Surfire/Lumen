@@ -10,6 +10,7 @@ enum DocumentPreviewRenderer {
     private static let maxWordBytes = 12 * 1024 * 1024
     private static let maxSpreadsheetBytes = 16 * 1024 * 1024
     private static let maxDelimitedBytes = 2 * 1024 * 1024
+    private static let maxHTMLBytes = 4 * 1024 * 1024
     private static let maxPlainTextBytes = 512 * 1024
     private static let maxDelimitedRows = 1500
     private static let maxDelimitedCols = 64
@@ -34,6 +35,8 @@ enum DocumentPreviewRenderer {
             return renderSpreadsheet(url: url, evidence: evidence)
         case .delimited:
             return renderDelimited(url: url, evidence: evidence)
+        case .html:
+            return renderHTML(url: url, evidence: evidence, isPending: isPending)
         case .plainText:
             guard let text = readBoundedUTF8(at: url, maxBytes: maxPlainTextBytes) else { return nil }
             let isCode = MacPreviewRenderer.isCodeExtension(url.pathExtension)
@@ -479,6 +482,341 @@ enum DocumentPreviewRenderer {
             prefersPaperCanvas: false,
             bodyClass: "lumen-mode-spreadsheet"
         )
+    }
+
+    // MARK: - Standalone Offline HTML Renderer
+
+    private static func renderHTML(
+        url: URL,
+        evidence: PreviewEvidence?,
+        isPending: (URL) -> Bool
+    ) -> RichPreviewContent? {
+        guard let data = readExactBoundedData(at: url, maxBytes: maxHTMLBytes),
+              var html = decodeHTMLText(from: data) else {
+            return nil
+        }
+
+        let activeStripPatterns = [
+            "<script\\b[^>]*>[\\s\\S]*?</script\\s*>",
+            "<script\\b[^>]*>[\\s\\S]*$",
+            "<iframe\\b[^>]*>[\\s\\S]*?</iframe\\s*>",
+            "<iframe\\b[^>]*/?>",
+            "<object\\b[^>]*>[\\s\\S]*?</object\\s*>",
+            "<embed\\b[^>]*/?>",
+            "<applet\\b[^>]*>[\\s\\S]*?</applet\\s*>",
+            "<base\\b[^>]*>",
+            "<meta\\b[^>]*http-equiv\\s*=\\s*(?:\"(?:content-security-policy|refresh)\"|'(?:content-security-policy|refresh)'|(?:content-security-policy|refresh))[^>]*>",
+        ]
+        for pattern in activeStripPatterns {
+            html = replacingRegex(pattern, in: html, template: "")
+        }
+
+        let baseDirectory = url.deletingLastPathComponent().standardizedFileURL
+        var localResources: [String: URL] = [:]
+        var urlToToken: [URL: String] = [:]
+
+        func resolveLocalAsset(_ raw: String) -> String? {
+            let decodedEntity = decodeHTMLEntities(raw)
+            var trimmed = decodedEntity.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("<") && trimmed.hasSuffix(">") && trimmed.count >= 2 {
+                trimmed = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return nil }
+            let lower = trimmed.lowercased()
+            if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("//") ||
+               lower.hasPrefix("javascript:") || lower.hasPrefix("vbscript:") ||
+               lower.hasPrefix("blob:") || lower.hasPrefix("file:") || lower.hasPrefix("lumen-local:") {
+                return nil
+            }
+            let pathOnly: String
+            if let qIdx = trimmed.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+                pathOnly = String(trimmed[..<qIdx])
+            } else {
+                pathOnly = trimmed
+            }
+            let decoded = pathOnly.removingPercentEncoding ?? pathOnly
+            guard !decoded.isEmpty, !decoded.contains("\0") else { return nil }
+            let resolved: URL
+            if decoded.hasPrefix("/") {
+                resolved = URL(fileURLWithPath: decoded).standardizedFileURL
+            } else {
+                resolved = URL(fileURLWithPath: decoded, relativeTo: baseDirectory).standardizedFileURL
+            }
+            // Never materialize cloud files; check pending status with materialization disabled.
+            let pending = (try? LocalFile.withMaterializationDisabled { isPending(resolved) }) ?? false
+            guard !pending else { return nil }
+            if let existing = urlToToken[resolved] {
+                return "lumen-local://res/\(existing)"
+            }
+            let token = "r\(urlToToken.count)"
+            urlToToken[resolved] = token
+            localResources[token] = resolved
+            return "lumen-local://res/\(token)"
+        }
+
+        func rewriteAssetReference(_ raw: String, allowFragment: Bool = false) -> String? {
+            let trimmed = decodeHTMLEntities(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            if lower.hasPrefix("data:") || lower.hasPrefix("lumen-local:") || (allowFragment && trimmed.hasPrefix("#")) {
+                return trimmed
+            }
+            return resolveLocalAsset(trimmed)
+        }
+
+        func rewriteCSSURLs(_ css: String) -> String {
+            replaceMatches("url\\(\\s*(?:\"([^\"]*)\"|'([^']*)'|([^)\"']+?))\\s*\\)", in: css) { match, full in
+                let raw = captureValue(in: match, groups: [1, 2, 3], text: full) ?? ""
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.lowercased().hasPrefix("data:") || trimmed.hasPrefix("#") || trimmed.lowercased().hasPrefix("lumen-local:") {
+                    return nil
+                }
+                if let safeURL = resolveLocalAsset(trimmed) {
+                    return "url(\"\(escapeHTML(safeURL))\")"
+                }
+                return "url(\"\")"
+            }
+        }
+
+        html = replaceMatches("<link\\b[^>]*>", in: html) { match, full in
+            let tag = substring(of: full, nsRange: match.range) ?? ""
+            let rel = attributeValue("rel", in: tag)?.lowercased() ?? ""
+            let isStylesheet = rel.split(whereSeparator: \.isWhitespace).contains("stylesheet")
+            if isStylesheet {
+                guard let href = attributeValue("href", in: tag),
+                      let safeHref = rewriteAssetReference(href) else {
+                    return ""
+                }
+                return replacingAttribute("href", in: tag, with: safeHref)
+            }
+            if let href = attributeValue("href", in: tag) {
+                let lower = href.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("//") {
+                    return ""
+                }
+            }
+            return nil
+        }
+
+        html = replaceMatches("<(?:img|source)\\b[^>]*>", in: html) { match, full in
+            var tag = substring(of: full, nsRange: match.range) ?? ""
+            var changed = false
+            if let src = attributeValue("src", in: tag) {
+                if let safeSrc = rewriteAssetReference(src) {
+                    tag = replacingAttribute("src", in: tag, with: safeSrc)
+                } else {
+                    let pattern = "\\bsrc\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'=<>`]+))"
+                    tag = replaceMatches(pattern, in: tag) { _, _ in
+                        "src=\"\" data-lumen-blocked=\"1\""
+                    }
+                }
+                changed = true
+            }
+            if let srcset = attributeValue("srcset", in: tag) {
+                let safeEntries: [String] = srcset.split(separator: ",").compactMap { entry in
+                    let parts = entry.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isWhitespace)
+                    guard let first = parts.first,
+                          let safeURL = rewriteAssetReference(String(first)) else {
+                        return nil
+                    }
+                    if parts.count >= 2 {
+                        return "\(safeURL) \(parts.dropFirst().joined(separator: " "))"
+                    }
+                    return safeURL
+                }
+                tag = replacingAttribute("srcset", in: tag, with: safeEntries.joined(separator: ", "))
+                changed = true
+            }
+            return changed ? tag : nil
+        }
+
+        html = replaceMatches("(<style\\b[^>]*>)([\\s\\S]*?)(</style\\s*>)", in: html) { match, full in
+            guard let open = captureValue(in: match, groups: [1], text: full),
+                  let body = captureValue(in: match, groups: [2], text: full),
+                  let close = captureValue(in: match, groups: [3], text: full) else {
+                return nil
+            }
+            let rewritten = rewriteCSSURLs(body)
+            return rewritten == body ? nil : (open + rewritten + close)
+        }
+
+        html = replaceMatches("\\bstyle\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", in: html) { match, full in
+            guard let css = captureValue(in: match, groups: [1, 2], text: full) else { return nil }
+            let rewritten = rewriteCSSURLs(css)
+            return rewritten == css ? nil : "style=\"\(escapeHTML(rewritten))\""
+        }
+
+        let csp = "default-src 'none'; img-src lumen-local: data:; style-src 'unsafe-inline' lumen-local:; font-src lumen-local: data:; media-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+        let headSnippet = """
+        <meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="\(csp)"><style>:where(body){background-color:#ffffff;color:#1d1d1f;}img[data-lumen-blocked]{display:none!important;}</style>
+        """
+
+        let finalHTML: String
+        if let headRegex = try? NSRegularExpression(pattern: "<head\\b[^>]*>", options: [.caseInsensitive]),
+           let match = headRegex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
+           let range = Range(match.range, in: html) {
+            var mutable = html
+            mutable.insert(contentsOf: headSnippet, at: range.upperBound)
+            finalHTML = mutable
+        } else if let htmlRegex = try? NSRegularExpression(pattern: "<html\\b[^>]*>", options: [.caseInsensitive]),
+                  let match = htmlRegex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
+                  let range = Range(match.range, in: html) {
+            var mutable = html
+            mutable.insert(contentsOf: "<head>\(headSnippet)</head>", at: range.upperBound)
+            finalHTML = mutable
+        } else {
+            finalHTML = "<!DOCTYPE html><html><head>\(headSnippet)</head><body>\(html)</body></html>"
+        }
+
+        let needles = highlightNeedles(from: evidence)
+        let hasHighlights = !needles.primary.isEmpty || !needles.secondary.isEmpty
+        return RichPreviewContent(
+            format: .html,
+            html: finalHTML,
+            localResources: localResources,
+            memoryResources: [:],
+            memoryMimeTypes: [:],
+            hasHighlights: hasHighlights,
+            prefersPaperCanvas: false,
+            primaryHighlights: needles.primary,
+            secondaryHighlights: needles.secondary
+        )
+    }
+
+    private static func decodeHTMLText(from data: Data) -> String? {
+        let bytes = [UInt8](data)
+        var rawString: String?
+        if bytes.starts(with: [0xFF, 0xFE]) {
+            rawString = String(data: data.dropFirst(2), encoding: .utf16LittleEndian)
+        } else if bytes.starts(with: [0xFE, 0xFF]) {
+            rawString = String(data: data.dropFirst(2), encoding: .utf16BigEndian)
+        } else if bytes.starts(with: [0xEF, 0xBB, 0xBF]) {
+            rawString = String(data: data.dropFirst(3), encoding: .utf8)
+        }
+
+        if rawString == nil, let utf8 = String(data: data, encoding: .utf8) {
+            rawString = utf8
+        }
+
+        if rawString == nil {
+            let head = String(decoding: data.prefix(4096), as: UTF8.self)
+            if let regex = try? NSRegularExpression(pattern: "charset\\s*=\\s*[\"']?\\s*([A-Za-z0-9._-]+)", options: [.caseInsensitive]),
+               let match = regex.firstMatch(in: head, range: NSRange(head.startIndex..<head.endIndex, in: head)),
+               let name = captureValue(in: match, groups: [1], text: head) {
+                let lowerName = name.lowercased()
+                let cfEnc = CFStringConvertIANACharSetNameToEncoding(name as CFString)
+                if cfEnc != kCFStringEncodingInvalidId {
+                    let nsEnc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEnc))
+                    rawString = String(data: data, encoding: nsEnc)
+                }
+                if rawString == nil && (lowerName == "gb2312" || lowerName == "gbk" || lowerName == "gb_2312-80" || lowerName == "x-gbk") {
+                    let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+                    rawString = String(data: data, encoding: gb18030)
+                }
+            }
+        }
+
+        if rawString == nil {
+            let cfEncodings: [CFStringEncodings] = [.GB_18030_2000, .big5, .shiftJIS]
+            var suggested: [NSNumber] = [NSNumber(value: String.Encoding.utf8.rawValue)]
+            suggested += cfEncodings.map {
+                NSNumber(value: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding($0.rawValue)))
+            }
+            suggested.append(NSNumber(value: String.Encoding.windowsCP1252.rawValue))
+            var converted: NSString?
+            if NSString.stringEncoding(
+                for: data,
+                encodingOptions: [.suggestedEncodingsKey: suggested],
+                convertedString: &converted,
+                usedLossyConversion: nil
+            ) != 0 {
+                rawString = converted as String?
+            }
+        }
+
+        guard let decoded = rawString else { return nil }
+        let clean = decoded.replacingOccurrences(of: "\0", with: "")
+        guard !clean.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return clean
+    }
+
+    private static func replacingRegex(
+        _ pattern: String,
+        in input: String,
+        options: NSRegularExpression.Options = [.caseInsensitive, .dotMatchesLineSeparators],
+        template: String
+    ) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return input }
+        return regex.stringByReplacingMatches(
+            in: input,
+            range: NSRange(input.startIndex..<input.endIndex, in: input),
+            withTemplate: template
+        )
+    }
+
+    private static func replaceMatches(
+        _ pattern: String,
+        in input: String,
+        options: NSRegularExpression.Options = [.caseInsensitive],
+        transform: (NSTextCheckingResult, String) -> String?
+    ) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return input }
+        let matches = regex.matches(in: input, range: NSRange(input.startIndex..<input.endIndex, in: input))
+        guard !matches.isEmpty else { return input }
+        var out = String()
+        out.reserveCapacity(input.count)
+        var cursor = input.startIndex
+        for match in matches {
+            guard let range = Range(match.range, in: input), range.lowerBound >= cursor else { continue }
+            out += input[cursor..<range.lowerBound]
+            if let replacement = transform(match, input) {
+                out += replacement
+            } else {
+                out += input[range]
+            }
+            cursor = range.upperBound
+        }
+        out += input[cursor...]
+        return out
+    }
+
+    private static func substring(of text: String, nsRange: NSRange) -> String? {
+        guard nsRange.location != NSNotFound, let range = Range(nsRange, in: text) else { return nil }
+        return String(text[range])
+    }
+
+    private static func captureValue(in match: NSTextCheckingResult, groups: [Int], text: String) -> String? {
+        for idx in groups where idx < match.numberOfRanges {
+            if let value = substring(of: text, nsRange: match.range(at: idx)) {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func attributeValue(_ name: String, in tag: String) -> String? {
+        let pattern = "\\b\(NSRegularExpression.escapedPattern(for: name))\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'=<>`]+))"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..<tag.endIndex, in: tag)) else {
+            return nil
+        }
+        return captureValue(in: match, groups: [1, 2, 3], text: tag)
+    }
+
+    private static func replacingAttribute(_ name: String, in tag: String, with value: String) -> String {
+        let pattern = "\\b\(NSRegularExpression.escapedPattern(for: name))\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'=<>`]+))"
+        return replaceMatches(pattern, in: tag) { _, _ in
+            "\(name)=\"\(escapeHTML(value))\""
+        }
+    }
+
+    private static func decodeHTMLEntities(_ value: String) -> String {
+        guard value.contains("&") else { return value }
+        return value
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
     }
 
     private static func parseDelimited(

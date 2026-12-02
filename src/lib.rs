@@ -16,6 +16,7 @@ mod pinyin;
 mod platform;
 mod progress;
 mod query;
+mod scope_paths;
 mod semantic;
 mod vector;
 mod watch;
@@ -42,6 +43,9 @@ pub use model::{Model, ModelBackend};
 pub(crate) use name_fast::bucket_generation;
 pub use progress::{ScanPhase, ScanProgress, ScanProgressReporter};
 pub use query::allows_semantic as query_allows_semantic;
+pub(crate) use scope_paths::{
+    has_dot_component, is_sensitive_credential_file, scope_ancestor, sensitive_path, system_path,
+};
 pub use semantic::{
     EmbedBatch, GemmaCoverage, GemmaSearchSession, SemanticSearchSession, embed, embed_batch,
     embed_local_openai, embed_local_openai_batch, embed_with_backend, gemma_coverage,
@@ -327,69 +331,157 @@ impl Scope {
 
     fn excludes(&self, path: &Path) -> bool {
         self.deny.iter().any(|p| platform::denied_by(path, p))
-            || sensitive_path(path)
+            || self.is_sensitive_excluded(path)
             || transient_noise_file(path)
             || development_noise(path, &self.roots)
-            || (system_path(path)
-                && !self.roots.iter().any(|root| {
-                    path.starts_with(root) && (system_path(root) || scope_ancestor(root))
-                }))
+            || self.is_system_excluded(path)
+            || is_sensitive_credential_file(path)
             || (path.starts_with("/Volumes")
                 && !self
                     .roots
                     .iter()
                     .any(|root| root.starts_with("/Volumes") && path.starts_with(root)))
     }
-}
 
-fn home_library_tail(path: &Path) -> Option<&Path> {
-    static HOME_LIBRARY: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    let library = HOME_LIBRARY.get_or_init(|| {
-        let home = absolute(Path::new(&std::env::var_os("HOME")?)).ok()?;
-        Some(home.join("Library"))
-    });
-    if let Some(library) = library
-        && let Ok(tail) = path.strip_prefix(library)
-    {
-        return Some(tail);
+    fn explicit_anchors(&self) -> impl Iterator<Item = &PathBuf> {
+        self.roots
+            .iter()
+            .chain(&self.allow)
+            .chain(self.content_roots.iter().flatten())
     }
-    let mut parts = path.strip_prefix("/Users").ok()?.components();
-    parts.next()?;
-    (parts.next()?.as_os_str() == "Library").then_some(parts.as_path())
-}
 
-// These directories must be traversable to reach the allowed subtrees, but
-// the traversal ancestors themselves are not searchable scope entries.
-fn scope_ancestor(path: &Path) -> bool {
-    path == Path::new("/System")
-        || home_library_tail(path).is_some_and(|p| p.as_os_str().is_empty())
-}
-
-fn system_path(path: &Path) -> bool {
-    (path.starts_with("/System")
-        && path != Path::new("/System")
-        && !path.starts_with("/System/Applications"))
-        || home_library_tail(path).is_some_and(|tail| {
-            !tail.as_os_str().is_empty()
-                && !tail.starts_with("Mobile Documents")
-                && !tail.starts_with("CloudStorage")
+    fn explicit_hidden_anchors(&self) -> impl Iterator<Item = &PathBuf> {
+        self.explicit_anchors().filter(|path| {
+            has_dot_component(path)
+                && !scope_paths::has_hard_sensitive_dot_segment(path)
+                && !scope_paths::has_library_sensitive_tail(path)
+                && !scope_paths::has_im_internal_segment(path)
         })
-        || [
-            "/Library",
-            "/usr",
-            "/bin",
-            "/sbin",
-            "/opt",
-            "/dev",
-            "/private/var",
-            "/private/etc",
-            "/private/tmp",
-            "/cores",
-            "/Network",
-            "/Users/Deleted Users",
-        ]
-        .iter()
-        .any(|p| path.starts_with(p))
+    }
+
+    fn explicit_system_anchors(&self) -> impl Iterator<Item = &PathBuf> {
+        self.explicit_anchors().filter(|path| {
+            (system_path(path) || scope_ancestor(path))
+                && !scope_paths::has_library_sensitive_tail(path)
+                && !scope_paths::has_hard_sensitive_dot_segment(path)
+                && !scope_paths::has_im_internal_segment(path)
+        })
+    }
+
+    fn within_explicit_hidden_anchor(&self, path: &Path) -> bool {
+        self.explicit_hidden_anchors().any(|anchor| {
+            path.strip_prefix(anchor)
+                .is_ok_and(|tail| !has_dot_component(tail))
+        })
+    }
+
+    fn within_explicit_system_anchor(&self, path: &Path) -> bool {
+        let in_home_library =
+            scope_paths::home_library_tail(path).is_some() || scope_ancestor(path);
+        let in_system = path == Path::new("/System") || path.starts_with("/System/");
+        self.explicit_system_anchors().any(|anchor| {
+            path.starts_with(anchor)
+                && (!in_system || anchor.starts_with("/System"))
+                && (in_system
+                    || !in_home_library
+                    || scope_paths::home_library_tail(anchor).is_some()
+                    || scope_ancestor(anchor))
+        })
+    }
+
+    pub(crate) fn is_hidden_traversal_ancestor(&self, path: &Path) -> bool {
+        if !has_dot_component(path)
+            || scope_paths::has_hard_sensitive_dot_segment(path)
+            || scope_paths::has_im_internal_segment(path)
+            || (scope_paths::has_library_sensitive_tail(path)
+                && !scope_paths::is_wework_caches_traversal_ancestor(path))
+            || self.within_explicit_hidden_anchor(path)
+        {
+            return false;
+        }
+        self.explicit_hidden_anchors()
+            .any(|anchor| anchor != path && anchor.starts_with(path))
+            || scope_paths::curated_harness_match(path)
+                == Some(scope_paths::CuratedMatch::TraversalAncestor)
+    }
+
+    fn is_system_traversal_ancestor(&self, path: &Path) -> bool {
+        if scope_paths::has_hard_sensitive_dot_segment(path)
+            || scope_paths::has_im_internal_segment(path)
+        {
+            return false;
+        }
+        if scope_ancestor(path) {
+            return true;
+        }
+        if self.within_explicit_system_anchor(path) {
+            return false;
+        }
+        if scope_paths::has_library_sensitive_tail(path)
+            && !scope_paths::is_wework_caches_traversal_ancestor(path)
+        {
+            return false;
+        }
+        if system_path(path)
+            && self
+                .explicit_system_anchors()
+                .any(|anchor| anchor != path && anchor.starts_with(path))
+        {
+            return true;
+        }
+        scope_paths::curated_app_match(path) == Some(scope_paths::CuratedMatch::TraversalAncestor)
+    }
+
+    pub(crate) fn is_traversal_ancestor(&self, path: &Path) -> bool {
+        self.is_hidden_traversal_ancestor(path) || self.is_system_traversal_ancestor(path)
+    }
+
+    pub(crate) fn is_sensitive_excluded(&self, path: &Path) -> bool {
+        if scope_paths::has_hard_sensitive_dot_segment(path)
+            || scope_paths::has_im_internal_segment(path)
+            || is_sensitive_credential_file(path)
+            || (scope_paths::has_library_sensitive_tail(path)
+                && !scope_paths::is_wework_caches_traversal_ancestor(path))
+        {
+            return true;
+        }
+        if !has_dot_component(path) {
+            return false;
+        }
+        if self.within_explicit_hidden_anchor(path)
+            || self.is_hidden_traversal_ancestor(path)
+            || scope_paths::curated_harness_match(path).is_some()
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn is_system_excluded(&self, path: &Path) -> bool {
+        if !system_path(path) {
+            return false;
+        }
+        if scope_paths::has_im_internal_segment(path)
+            || (scope_paths::has_library_sensitive_tail(path)
+                && !scope_paths::is_wework_caches_traversal_ancestor(path))
+        {
+            return true;
+        }
+        if self.within_explicit_system_anchor(path) || self.is_system_traversal_ancestor(path) {
+            return false;
+        }
+        scope_paths::curated_app_match(path).is_none()
+    }
+
+    pub(crate) fn default_seed_paths(&self) -> Vec<PathBuf> {
+        if !self.roots.iter().any(|root| root == Path::new("/")) || !self.allow.is_empty() {
+            return Vec::new();
+        }
+        scope_paths::collect_default_seed_paths(
+            |path| self.allows(path),
+            |path| self.is_traversal_ancestor(path),
+        )
+    }
 }
 
 fn is_build_target_dir(parent: &Path, target_dir: &Path) -> bool {
@@ -497,40 +589,6 @@ fn development_noise(path: &Path, roots: &[PathBuf]) -> bool {
         }
     }
     false
-}
-
-fn library_sensitive_tail(path: &Path) -> Option<&Path> {
-    if let Some(tail) = home_library_tail(path) {
-        if !tail.as_os_str().is_empty()
-            && !tail.starts_with("Mobile Documents")
-            && !tail.starts_with("CloudStorage")
-        {
-            return Some(tail);
-        }
-        return None;
-    }
-    path.strip_prefix("/Library")
-        .or_else(|_| path.strip_prefix("/System/Library"))
-        .ok()
-}
-
-pub(crate) fn sensitive_path(path: &Path) -> bool {
-    if path.components().any(|part| {
-        part.as_os_str()
-            .to_str()
-            .is_some_and(|p| p.starts_with('.'))
-    }) {
-        return true;
-    }
-    library_sensitive_tail(path).is_some_and(|tail| {
-        tail.components().any(|part| {
-            part.as_os_str().to_str().is_some_and(|p| {
-                ["keychains", "cookies", "caches"]
-                    .iter()
-                    .any(|name| p.eq_ignore_ascii_case(name))
-            })
-        })
-    })
 }
 
 fn norm(text: &str) -> String {
@@ -1617,5 +1675,566 @@ mod scope_tests {
         assert_eq!(hits[0].name, "季度合同.txt");
         drop(reader);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_hidden_anchors_allow_non_credential_trees_and_hard_block_sensitive_dotfiles() {
+        let default_scope = Scope::default();
+        assert!(!default_scope.allows(Path::new("/Users/example/.custom-tool")));
+        assert!(!default_scope.allows(Path::new("/Users/example/.custom-tool/bots")));
+        assert!(!default_scope.allows(Path::new(
+            "/Users/example/.custom-tool/bots/deliverables/file.pdf"
+        )));
+        assert!(
+            !default_scope.is_hidden_traversal_ancestor(Path::new("/Users/example/.custom-tool"))
+        );
+
+        let content_scope = Scope {
+            roots: vec![PathBuf::from("/")],
+            content_roots: Some(vec![PathBuf::from("/Users/example/.custom-tool/bots")]),
+            ..Scope::default()
+        };
+        assert!(
+            content_scope.is_hidden_traversal_ancestor(Path::new("/Users/example/.custom-tool"))
+        );
+        assert!(content_scope.is_traversal_ancestor(Path::new("/Users/example/.custom-tool")));
+        assert!(!content_scope.is_hidden_traversal_ancestor(Path::new("/Users/example")));
+        assert!(
+            !content_scope
+                .is_hidden_traversal_ancestor(Path::new("/Users/example/.custom-tool/bots"))
+        );
+        assert!(content_scope.allows(Path::new("/Users/example/.custom-tool")));
+        assert!(content_scope.allows(Path::new("/Users/example/.custom-tool/bots")));
+        assert!(content_scope.allows(Path::new(
+            "/Users/example/.custom-tool/bots/deliverables/file.pdf"
+        )));
+        assert!(!content_scope.allows(Path::new("/Users/example/.custom-tool/other.db")));
+        assert!(!content_scope.allows(Path::new("/Users/example/.custom-tool/bots/.git/HEAD")));
+        assert!(!content_scope.allows(Path::new("/Users/example/.custom-tool/bots/.env")));
+        assert!(!content_scope.allows(Path::new(
+            "/Users/example/.custom-tool/bots/.env.production"
+        )));
+        assert!(!content_scope.allows(Path::new("/Users/example/.custom-tool/bots/.DS_Store")));
+        assert!(!content_scope.allows(Path::new(
+            "/Users/example/.custom-tool/bots/.private/hidden.md"
+        )));
+
+        // Explicit roots or allow entries also unlock non-credential hidden subtrees.
+        let root_scope = Scope {
+            roots: vec![PathBuf::from("/Users/example/.custom-tool/bots")],
+            ..Scope::default()
+        };
+        assert!(root_scope.allows(Path::new(
+            "/Users/example/.custom-tool/bots/deliverables/file.pdf"
+        )));
+        assert!(!root_scope.allows(Path::new("/Users/example/.custom-tool/bots/.git/HEAD")));
+        assert!(!root_scope.allows(Path::new("/Users/example/.custom-tool/bots/.env")));
+
+        let allow_scope = Scope {
+            roots: vec![PathBuf::from("/")],
+            allow: vec![PathBuf::from("/Users/example/.custom-tool/bots")],
+            ..Scope::default()
+        };
+        assert!(allow_scope.is_hidden_traversal_ancestor(Path::new("/Users/example/.custom-tool")));
+        assert!(allow_scope.allows(Path::new(
+            "/Users/example/.custom-tool/bots/deliverables/file.pdf"
+        )));
+        assert!(!allow_scope.allows(Path::new("/Users/example/.custom-tool/other.db")));
+
+        // Adding a hidden content_root must not bypass Scope::allow restrictions.
+        let restricted_allow_scope = Scope {
+            roots: vec![PathBuf::from("/")],
+            allow: vec![PathBuf::from("/Users/example/Documents")],
+            content_roots: Some(vec![PathBuf::from("/Users/example/.custom-tool/bots")]),
+            ..Scope::default()
+        };
+        assert!(!restricted_allow_scope.allows(Path::new("/Users/example/.custom-tool")));
+        assert!(!restricted_allow_scope.allows(Path::new(
+            "/Users/example/.custom-tool/bots/deliverables/file.pdf"
+        )));
+
+        // Credential, secret, VCS, and cache dotfiles remain hard-blocked even if explicitly named.
+        for blocked in [
+            "/Users/example/.ssh",
+            "/Users/example/.SSH",
+            "/Users/example/.aws",
+            "/Users/example/.gnupg",
+            "/Users/example/.kube",
+            "/Users/example/.env",
+            "/Users/example/.env.local",
+            "/Users/example/project/.git",
+            "/Users/example/.cargo",
+            "/Users/example/.cache",
+            "/Users/example/.Trash",
+            "/Users/example/Library/Caches/.orca/bots",
+            "/Users/example/Library/Keychains/.orca",
+        ] {
+            let explicit = Scope {
+                roots: vec![PathBuf::from(blocked)],
+                allow: vec![PathBuf::from(blocked)],
+                content_roots: Some(vec![PathBuf::from(blocked)]),
+                ..Scope::default()
+            };
+            assert!(
+                !explicit.allows(Path::new(blocked)),
+                "hard-blocked path was allowed: {blocked}"
+            );
+            assert!(
+                !explicit.allows(&Path::new(blocked).join("secret.txt")),
+                "hard-blocked child was allowed: {blocked}"
+            );
+            assert!(
+                !explicit.is_hidden_traversal_ancestor(Path::new(blocked)),
+                "hard-blocked path marked as traversal ancestor: {blocked}"
+            );
+            assert!(
+                !explicit.is_traversal_ancestor(Path::new(blocked)),
+                "hard-blocked path marked as traversal ancestor: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn curated_coding_harnesses_allow_artifacts_and_exclude_internals() {
+        assert_eq!(
+            scope_paths::home_relative_tail(Path::new("/Users/example/.codex/skills")),
+            Some(Path::new(".codex/skills"))
+        );
+        assert_eq!(
+            scope_paths::home_relative_tail(Path::new("/private/var/folders/ab/c/.codex/skills")),
+            None
+        );
+        assert_eq!(
+            scope_paths::home_relative_tail(Path::new("/Users/Shared/.codex/skills")),
+            None
+        );
+        assert_eq!(
+            scope_paths::home_relative_tail(Path::new("/Users/Deleted Users/old/.codex/skills")),
+            None
+        );
+
+        let scope = Scope::default();
+        let allowed = [
+            "/Users/example/.codex/skills/my-skill/SKILL.md",
+            "/Users/example/.codex/worktrees/wt-1/src/main.rs",
+            "/Users/example/.codex/attachments/img.png",
+            "/Users/example/.codex/generated_images/out.png",
+            "/Users/example/.codex/handoffs/note.md",
+            "/Users/example/.codex/memories/mem.md",
+            "/Users/example/.codex/memories_v2/mem.md",
+            "/Users/example/.codex/private-notes/p.md",
+            "/Users/example/.codex/visualizations/chart.html",
+            "/Users/example/.codex/AGENTS.md",
+            "/Users/example/.gemini/skills/s/SKILL.md",
+            "/Users/example/.gemini/GEMINI.md",
+            "/Users/example/.gemini/config/skills/s/SKILL.md",
+            "/Users/example/.gemini/antigravity/brain/conv-1/plan.md",
+            "/Users/example/.gemini/antigravity/knowledge/topic/overview.md",
+            "/Users/example/.gemini/antigravity/scratch/draft.py",
+            "/Users/example/.gemini/antigravity/skills/s/SKILL.md",
+            "/Users/example/.gemini/antigravity/worktrees/w/a.rs",
+            "/Users/example/.claude/projects/repo/session.jsonl",
+            "/Users/example/.claude/skills/s/SKILL.md",
+            "/Users/example/.claude/plans/plan.md",
+            "/Users/example/.claude/commands/cmd.md",
+            "/Users/example/.claude/agents/ag.md",
+            "/Users/example/.claude/CLAUDE.md",
+            "/Users/example/.orca/bots/deliverables/deck.pdf",
+            "/Users/example/.dsh/profiles/a.yml",
+            "/Users/example/.dsh/sessions/s.json",
+            "/Users/example/.dsh/storages/d.txt",
+            "/Users/example/.agents/skills/s/SKILL.md",
+            "/Users/example/.cursor/rules/r.mdc",
+            "/Users/example/.cursor/skills/s/SKILL.md",
+            "/Users/example/.cursor/plans/p.md",
+            "/Users/example/.codeium/windsurf/memories/m.md",
+            "/Users/example/.codeium/windsurf/skills/s/SKILL.md",
+            "/Users/example/.codeium/windsurf/rules/r.md",
+            "/Users/example/.codeium/windsurf/plans/p.md",
+            "/Users/example/.windsurf/memories/m.md",
+            "/Users/example/.windsurf/skills/s/SKILL.md",
+            "/Users/example/.windsurf/rules/r.md",
+            "/Users/example/.windsurf/plans/p.md",
+            "/Users/example/.continue/rules/r.md",
+            "/Users/example/.continue/prompts/p.prompt",
+            "/Users/example/.roo/rules/r.md",
+            "/Users/example/.roo/modes/m.yaml",
+            "/Users/example/.kiro/steering/s.md",
+            "/Users/example/.kiro/specs/feature/req.md",
+            "/Users/example/.config/opencode/agents/a.md",
+            "/Users/example/.config/opencode/commands/c.md",
+            "/Users/example/.config/opencode/skills/s/SKILL.md",
+            "/Users/example/.config/opencode/plugins/p.ts",
+            "/Users/example/.openclaw/skills/s/SKILL.md",
+            "/Users/example/.Codex/SKILLS/case.md",
+        ];
+        for path in allowed {
+            let p = Path::new(path);
+            assert!(scope.allows(p), "expected allowed: {path}");
+            assert!(
+                !scope.is_traversal_ancestor(p),
+                "unexpected ancestor: {path}"
+            );
+            assert!(
+                !scope.is_sensitive_excluded(p),
+                "unexpected sensitive: {path}"
+            );
+        }
+
+        let ancestors = [
+            "/Users/example/.codex",
+            "/Users/example/.gemini",
+            "/Users/example/.gemini/config",
+            "/Users/example/.gemini/antigravity",
+            "/Users/example/.claude",
+            "/Users/example/.orca",
+            "/Users/example/.dsh",
+            "/Users/example/.agents",
+            "/Users/example/.cursor",
+            "/Users/example/.codeium",
+            "/Users/example/.codeium/windsurf",
+            "/Users/example/.windsurf",
+            "/Users/example/.continue",
+            "/Users/example/.roo",
+            "/Users/example/.kiro",
+            "/Users/example/.config",
+            "/Users/example/.config/opencode",
+            "/Users/example/.openclaw",
+        ];
+        for ancestor in ancestors {
+            let p = Path::new(ancestor);
+            assert!(
+                scope.allows(p),
+                "traversal ancestor must be traversable: {ancestor}"
+            );
+            assert!(
+                scope.is_traversal_ancestor(p),
+                "expected traversal ancestor: {ancestor}"
+            );
+            assert!(
+                scope.is_hidden_traversal_ancestor(p),
+                "expected hidden traversal ancestor: {ancestor}"
+            );
+        }
+
+        // Explicitly listing a curated traversal ancestor as an anchor turns it into a visible root.
+        let explicit_codex = Scope {
+            roots: vec![PathBuf::from("/")],
+            content_roots: Some(vec![PathBuf::from("/Users/example/.codex")]),
+            ..Scope::default()
+        };
+        assert!(!explicit_codex.is_traversal_ancestor(Path::new("/Users/example/.codex")));
+        assert!(!explicit_codex.is_hidden_traversal_ancestor(Path::new("/Users/example/.codex")));
+        assert!(explicit_codex.allows(Path::new("/Users/example/.codex/notes.md")));
+        assert!(!explicit_codex.allows(Path::new("/Users/example/.codex/auth.json")));
+
+        let excluded = [
+            "/Users/example/.codex/cache/x",
+            "/Users/example/.codex/skills/.git/HEAD",
+            "/Users/example/.codex/skills/.env",
+            "/Users/example/.codex/skills/.DS_Store",
+            "/Users/example/.gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl",
+            "/Users/example/.gemini/antigravity/conversations/c.pb",
+            "/Users/example/.gemini/config/settings.json",
+            "/Users/example/.claude/file-history/blob",
+            "/Users/example/.config/gh/hosts.yml",
+            "/Users/example/.codeium/windsurf/mcp_config.json",
+            "/Users/example/dev/.codex/skills/SKILL.md",
+            "/private/var/folders/tmp/.codex/skills/SKILL.md",
+        ];
+        for path in excluded {
+            let p = Path::new(path);
+            assert!(!scope.allows(p), "expected excluded: {path}");
+            assert!(
+                !scope.is_traversal_ancestor(p),
+                "excluded path marked as traversal ancestor: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn curated_macos_app_subtrees_and_explicit_library_anchor_symmetry() {
+        let default_scope = Scope::default();
+
+        let allowed = [
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/msg/file/2026-12/contract.pdf",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/msg/attach/a.png",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/2.0b2.0.9/abcd1234/Message/MessageTemp/chat99/File/spec.docx",
+            "/Users/example/Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/1688851234/Caches/Files/2026-12/deck.pptx",
+            "/Users/example/Library/Group Containers/88L2Q4487U.WeWorkMac/Documents/plan.md",
+            "/Users/example/Library/Containers/com.tencent.qq/Data/Documents/notes.txt",
+            "/Users/example/Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/10001/nt_qq/nt_data/File/2026-12/archive.zip",
+            "/Users/example/Library/Containers/com.alibaba.DingTalkMac/Data/Documents/report.xlsx",
+            "/Users/example/Library/Containers/com.bytedance.feishu/Data/Documents/minutes.docx",
+            "/Users/example/Library/Containers/com.larksuite.larkApp/Data/Documents/proposal.pdf",
+        ];
+        for path in allowed {
+            let p = Path::new(path);
+            assert!(default_scope.allows(p), "expected app path allowed: {path}");
+            assert!(
+                !default_scope.is_system_excluded(p),
+                "system excluded: {path}"
+            );
+            assert!(
+                !default_scope.is_sensitive_excluded(p),
+                "sensitive excluded: {path}"
+            );
+            assert!(
+                !default_scope.is_traversal_ancestor(p),
+                "unexpected traversal ancestor: {path}"
+            );
+        }
+
+        let app_ancestors = [
+            "/Users/example/Library",
+            "/Users/example/Library/Containers",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/msg",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Library/Application Support/com.tencent.xinWeChat/2.0b2.0.9/abcd1234/Message/MessageTemp/chat99",
+            "/Users/example/Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/1688851234/Caches",
+            "/Users/example/Library/Group Containers",
+            "/Users/example/Library/Group Containers/88L2Q4487U.WeWorkMac",
+            "/Users/example/Library/Containers/com.tencent.qq/Data/Library/Application Support/QQ/10001/nt_qq/nt_data",
+        ];
+        for ancestor in app_ancestors {
+            let p = Path::new(ancestor);
+            assert!(
+                default_scope.allows(p),
+                "expected app ancestor traversable: {ancestor}"
+            );
+            assert!(
+                default_scope.is_traversal_ancestor(p),
+                "expected traversal ancestor: {ancestor}"
+            );
+        }
+
+        let app_blocked = [
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/all_users/msg/file/x.pdf",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/db_storage/msg.db",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/db_storage/msg.db",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/cache/img.dat",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/temp/tmp.bin",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/msg/video/clip.mp4",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/msg/file/.DS_Store",
+            "/Users/example/Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/1688851234/Caches/OtherCache/cache.db",
+            "/Users/example/Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/1688851234/Caches/Files/Keychains/login.keychain-db",
+            "/Users/example/Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/1688851234/Caches/Files/.git/HEAD",
+            "/Users/example/Library/Containers/com.apple.Safari/Data/Documents/page.html",
+            "/Users/example/Library/Caches/com.tencent.xinWeChat/cache.db",
+        ];
+        for path in app_blocked {
+            assert!(
+                !default_scope.allows(Path::new(path)),
+                "expected app path blocked: {path}"
+            );
+        }
+
+        // Explicit ~/Library/... anchor symmetry (content_roots / roots / allow)
+        let xwechat_anchor = PathBuf::from(
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files",
+        );
+        let custom_app_anchor = PathBuf::from("/Users/example/Library/Application Support/MyNotes");
+        let explicit_lib = Scope {
+            roots: vec![PathBuf::from("/")],
+            content_roots: Some(vec![xwechat_anchor.clone(), custom_app_anchor.clone()]),
+            ..Scope::default()
+        };
+        assert!(!explicit_lib.is_traversal_ancestor(&xwechat_anchor));
+        assert!(!explicit_lib.is_traversal_ancestor(&custom_app_anchor));
+        assert!(explicit_lib.is_traversal_ancestor(Path::new("/Users/example/Library")));
+        assert!(
+            explicit_lib
+                .is_traversal_ancestor(Path::new("/Users/example/Library/Application Support"))
+        );
+        assert!(explicit_lib.allows(&custom_app_anchor.join("note.md")));
+        assert!(explicit_lib.allows(&xwechat_anchor.join("wxid_123/custom/notes.md")));
+        assert!(!explicit_lib.allows(&xwechat_anchor.join("wxid_123/db_storage/msg.db")));
+        assert!(!explicit_lib.allows(&xwechat_anchor.join("wxid_123/Caches/cache.db")));
+        assert!(!explicit_lib.allows(&custom_app_anchor.join("Caches/cache.db")));
+        assert!(!explicit_lib.allows(&custom_app_anchor.join("Keychains/login.keychain-db")));
+        assert!(!explicit_lib.allows(&custom_app_anchor.join("Cookies/cookies.db")));
+        assert!(!explicit_lib.allows(&custom_app_anchor.join(".private/secret.md")));
+        assert!(!explicit_lib.allows(Path::new("/Users/example/Library/Caches/x.db")));
+        assert!(!explicit_lib.allows(Path::new(
+            "/Users/example/Library/Application Support/OtherApp/secret.plist"
+        )));
+
+        // Explicitly naming ~/Library or /System keeps the root traversal-only while unlocking non-sensitive subtrees.
+        let library_root_scope = Scope {
+            roots: vec![PathBuf::from("/Users/example/Library")],
+            ..Scope::default()
+        };
+        assert!(library_root_scope.is_traversal_ancestor(Path::new("/Users/example/Library")));
+        assert!(library_root_scope.allows(Path::new(
+            "/Users/example/Library/Application Support/program/file"
+        )));
+        assert!(!library_root_scope.allows(Path::new("/Users/example/Library/Caches/x.db")));
+        assert!(!library_root_scope.allows(&xwechat_anchor.join("wxid_123/db_storage/msg.db")));
+
+        let system_root_scope = Scope {
+            roots: vec![PathBuf::from("/System")],
+            ..Scope::default()
+        };
+        assert!(system_root_scope.is_traversal_ancestor(Path::new("/System")));
+        assert!(system_root_scope.allows(Path::new("/System/Library/Fonts/Helvetica.ttc")));
+        assert!(!system_root_scope.allows(Path::new("/System/Library/Caches/x.db")));
+
+        // Explicitly naming WeWork Caches (without /Files) must not unlock Caches/OtherCache.
+        let wework_caches = PathBuf::from(
+            "/Users/example/Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/1688851234/Caches",
+        );
+        let wework_caches_scope = Scope {
+            roots: vec![PathBuf::from("/")],
+            content_roots: Some(vec![wework_caches.clone()]),
+            ..Scope::default()
+        };
+        assert!(!wework_caches_scope.allows(&wework_caches.join("OtherCache/cache.db")));
+        assert!(wework_caches_scope.allows(&wework_caches.join("Files/doc.pdf")));
+    }
+
+    #[test]
+    fn hard_credential_filename_guard_blocks_dot_and_library_only() {
+        let credential_names = [
+            "auth.json",
+            "AUTH.JSON",
+            "auth.json.lock",
+            "auth.lock",
+            "oauth_creds.json",
+            "google_accounts.json",
+            "credentials.json",
+            "credentials.yaml",
+            "credentials.yml",
+            "secrets.json",
+            "secrets.yaml",
+            "secrets.yml",
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            "mcp-oauth-tokens",
+            "mcp-oauth-tokens-v2.json",
+            "client.pem",
+            "Cert.PEM",
+            "signing.key",
+            "bundle.p12",
+            "export.pfx",
+            "passwords.kdbx",
+        ];
+        let explicit = Scope {
+            roots: vec![PathBuf::from("/")],
+            content_roots: Some(vec![
+                PathBuf::from("/Users/example/.codex"),
+                PathBuf::from("/Users/example/.gemini"),
+                PathBuf::from("/Users/example/.orca/bots"),
+                PathBuf::from("/Users/example/Library/Containers/com.tencent.qq/Data/Documents"),
+            ]),
+            ..Scope::default()
+        };
+        for name in credential_names {
+            for base in [
+                "/Users/example/.codex",
+                "/Users/example/.codex/skills",
+                "/Users/example/.gemini",
+                "/Users/example/.orca/bots",
+                "/Users/example/Library/Containers/com.tencent.qq/Data/Documents",
+            ] {
+                let p = Path::new(base).join(name);
+                assert!(
+                    is_sensitive_credential_file(&p),
+                    "credential guard missed {}",
+                    p.display()
+                );
+                assert!(
+                    !explicit.allows(&p),
+                    "credential file was allowed: {}",
+                    p.display()
+                );
+                assert!(
+                    explicit.is_sensitive_excluded(&p),
+                    "credential file not sensitive-excluded: {}",
+                    p.display()
+                );
+            }
+
+            // Normal non-hidden, non-Library project/document paths are never blocked.
+            let normal_dev = Path::new("/Users/example/dev/app").join(name);
+            assert!(
+                !is_sensitive_credential_file(&normal_dev),
+                "normal dev file blocked: {}",
+                normal_dev.display()
+            );
+            assert!(
+                explicit.allows(&normal_dev),
+                "normal dev file excluded: {}",
+                normal_dev.display()
+            );
+        }
+    }
+
+    #[test]
+    fn default_seed_paths_respects_root_and_allow_guards_and_expands_curated_dirs() {
+        assert!(Scope::default().default_seed_paths().is_empty());
+        assert!(
+            Scope {
+                roots: vec![PathBuf::from("/Users/example")],
+                ..Scope::default()
+            }
+            .default_seed_paths()
+            .is_empty()
+        );
+        assert!(
+            Scope {
+                roots: vec![PathBuf::from("/")],
+                allow: vec![PathBuf::from("/Users/example/Documents")],
+                ..Scope::default()
+            }
+            .default_seed_paths()
+            .is_empty()
+        );
+
+        let fake_home = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-seed-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&fake_home);
+        let codex_skills = fake_home.join(".codex/skills");
+        let codex_agents = fake_home.join(".codex/AGENTS.md");
+        let wechat_file = fake_home.join(
+            "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/msg/file",
+        );
+        let wechat_all_users = fake_home.join(
+            "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/all_users/msg/file",
+        );
+        let wework_files = fake_home.join(
+            "Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/p1/Caches/Files",
+        );
+        let wework_other = fake_home.join(
+            "Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/p1/Caches/Other",
+        );
+        for dir in [
+            &codex_skills,
+            &wechat_file,
+            &wechat_all_users,
+            &wework_files,
+            &wework_other,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(&codex_agents, "# agents\n").unwrap();
+        fs::write(fake_home.join(".codex/auth.json"), "{}").unwrap();
+
+        let seeds = scope_paths::collect_default_seed_paths_under(&fake_home, |_| true, |_| false);
+        assert!(seeds.contains(&codex_skills));
+        assert!(seeds.contains(&codex_agents));
+        assert!(seeds.contains(&wechat_file));
+        assert!(seeds.contains(&wework_files));
+        assert!(!seeds.contains(&wechat_all_users));
+        assert!(!seeds.contains(&wework_other));
+        assert!(!seeds.contains(&fake_home.join(".codex/auth.json")));
+
+        fs::remove_dir_all(fake_home).unwrap();
     }
 }

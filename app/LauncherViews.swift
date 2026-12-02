@@ -138,7 +138,6 @@ struct SearchWindow: View {
                                 inlinePreview?.activeWebContainer = container
                             }
                         )
-                        Spacer(minLength: 0)
                     }
                     .padding(12)
                     .frame(width: 410)

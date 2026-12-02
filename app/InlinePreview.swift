@@ -22,6 +22,7 @@ public enum RichPreviewFormat: Sendable, Equatable {
     case spreadsheet
     case delimited
     case plainText
+    case html
 }
 
 public struct RichPreviewContent: Sendable, Equatable {
@@ -32,6 +33,8 @@ public struct RichPreviewContent: Sendable, Equatable {
     public let memoryMimeTypes: [String: String]
     public let hasHighlights: Bool
     public let prefersPaperCanvas: Bool
+    public let primaryHighlights: [String]
+    public let secondaryHighlights: [String]
 
     public init(
         format: RichPreviewFormat,
@@ -40,7 +43,9 @@ public struct RichPreviewContent: Sendable, Equatable {
         memoryResources: [String: Data] = [:],
         memoryMimeTypes: [String: String] = [:],
         hasHighlights: Bool = false,
-        prefersPaperCanvas: Bool = false
+        prefersPaperCanvas: Bool = false,
+        primaryHighlights: [String] = [],
+        secondaryHighlights: [String] = []
     ) {
         self.format = format
         self.html = html
@@ -49,6 +54,8 @@ public struct RichPreviewContent: Sendable, Equatable {
         self.memoryMimeTypes = memoryMimeTypes
         self.hasHighlights = hasHighlights
         self.prefersPaperCanvas = prefersPaperCanvas
+        self.primaryHighlights = primaryHighlights
+        self.secondaryHighlights = secondaryHighlights
     }
 }
 

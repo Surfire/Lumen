@@ -1,0 +1,625 @@
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Component, Path, PathBuf},
+    sync::OnceLock,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CuratedMatch {
+    Allowed,
+    TraversalAncestor,
+}
+
+#[derive(Clone, Copy)]
+enum AppSegment {
+    Literal(&'static str),
+    Account,
+    NonDot,
+}
+
+const HARNESS_PREFIXES: &[&[&str]] = &[
+    &[".codex", "skills"],
+    &[".codex", "worktrees"],
+    &[".codex", "attachments"],
+    &[".codex", "generated_images"],
+    &[".codex", "handoffs"],
+    &[".codex", "memories"],
+    &[".codex", "memories_v2"],
+    &[".codex", "private-notes"],
+    &[".codex", "visualizations"],
+    &[".codex", "AGENTS.md"],
+    &[".gemini", "skills"],
+    &[".gemini", "GEMINI.md"],
+    &[".gemini", "config", "skills"],
+    &[".gemini", "antigravity", "brain"],
+    &[".gemini", "antigravity", "knowledge"],
+    &[".gemini", "antigravity", "scratch"],
+    &[".gemini", "antigravity", "skills"],
+    &[".gemini", "antigravity", "worktrees"],
+    &[".claude", "projects"],
+    &[".claude", "skills"],
+    &[".claude", "plans"],
+    &[".claude", "commands"],
+    &[".claude", "agents"],
+    &[".claude", "CLAUDE.md"],
+    &[".orca", "bots"],
+    &[".dsh", "profiles"],
+    &[".dsh", "sessions"],
+    &[".dsh", "storages"],
+    &[".agents", "skills"],
+    &[".cursor", "rules"],
+    &[".cursor", "skills"],
+    &[".cursor", "plans"],
+    &[".codeium", "windsurf", "memories"],
+    &[".codeium", "windsurf", "skills"],
+    &[".codeium", "windsurf", "rules"],
+    &[".codeium", "windsurf", "plans"],
+    &[".windsurf", "memories"],
+    &[".windsurf", "skills"],
+    &[".windsurf", "rules"],
+    &[".windsurf", "plans"],
+    &[".continue", "rules"],
+    &[".continue", "prompts"],
+    &[".roo", "rules"],
+    &[".roo", "modes"],
+    &[".kiro", "steering"],
+    &[".kiro", "specs"],
+    &[".config", "opencode", "agents"],
+    &[".config", "opencode", "commands"],
+    &[".config", "opencode", "skills"],
+    &[".config", "opencode", "plugins"],
+    &[".openclaw", "skills"],
+];
+
+const APP_PATTERNS: &[&[AppSegment]] = &[
+    // WeChat 4.x
+    &[
+        AppSegment::Literal("Containers"),
+        AppSegment::Literal("com.tencent.xinWeChat"),
+        AppSegment::Literal("Data"),
+        AppSegment::Literal("Documents"),
+        AppSegment::Literal("xwechat_files"),
+        AppSegment::Account,
+        AppSegment::Literal("msg"),
+        AppSegment::Literal("file"),
+    ],
+    &[
+        AppSegment::Literal("Containers"),
+        AppSegment::Literal("com.tencent.xinWeChat"),
+        AppSegment::Literal("Data"),
+        AppSegment::Literal("Documents"),
+        AppSegment::Literal("xwechat_files"),
+        AppSegment::Account,
+        AppSegment::Literal("msg"),
+        AppSegment::Literal("attach"),
+    ],
+    // WeChat 3.x
+    &[
+        AppSegment::Literal("Containers"),
+        AppSegment::Literal("com.tencent.xinWeChat"),
+        AppSegment::Literal("Data"),
+        AppSegment::Literal("Library"),
+        AppSegment::Literal("Application Support"),
+        AppSegment::Literal("com.tencent.xinWeChat"),
+        AppSegment::NonDot,
+        AppSegment::NonDot,
+        AppSegment::Literal("Message"),
+        AppSegment::Literal("MessageTemp"),
+        AppSegment::NonDot,
+        AppSegment::Literal("File"),
+    ],
+    // WeWork Container (specifically carve out Caches/Files only)
+    &[
+        AppSegment::Literal("Containers"),
+        AppSegment::Literal("com.tencent.WeWorkMac"),
+        AppSegment::Literal("Data"),
+        AppSegment::Literal("Documents"),
+        AppSegment::Literal("Profiles"),
+        AppSegment::NonDot,
+        AppSegment::Literal("Caches"),
+        AppSegment::Literal("Files"),
+    ],
+    // WeWork Group Container
+    &[
+        AppSegment::Literal("Group Containers"),
+        AppSegment::Literal("88L2Q4487U.WeWorkMac"),
+        AppSegment::Literal("Documents"),
+    ],
+    // QQ
+    &[
+        AppSegment::Literal("Containers"),
+        AppSegment::Literal("com.tencent.qq"),
+        AppSegment::Literal("Data"),
+        AppSegment::Literal("Documents"),
+    ],
+    &[
+        AppSegment::Literal("Containers"),
+        AppSegment::Literal("com.tencent.qq"),
+        AppSegment::Literal("Data"),
+        AppSegment::Literal("Library"),
+        AppSegment::Literal("Application Support"),
+        AppSegment::Literal("QQ"),
+        AppSegment::NonDot,
+        AppSegment::Literal("nt_qq"),
+        AppSegment::Literal("nt_data"),
+        AppSegment::Literal("File"),
+    ],
+    // DingTalk / Feishu / Lark
+    &[
+        AppSegment::Literal("Containers"),
+        AppSegment::Literal("com.alibaba.DingTalkMac"),
+        AppSegment::Literal("Data"),
+        AppSegment::Literal("Documents"),
+    ],
+    &[
+        AppSegment::Literal("Containers"),
+        AppSegment::Literal("com.bytedance.feishu"),
+        AppSegment::Literal("Data"),
+        AppSegment::Literal("Documents"),
+    ],
+    &[
+        AppSegment::Literal("Containers"),
+        AppSegment::Literal("com.larksuite.larkApp"),
+        AppSegment::Literal("Data"),
+        AppSegment::Literal("Documents"),
+    ],
+];
+
+const IM_CONTAINER_MARKERS: &[&str] = &[
+    "com.tencent.xinwechat",
+    "xwechat_files",
+    "com.tencent.weworkmac",
+    "88l2q4487u.weworkmac",
+    "com.tencent.qq",
+    "com.alibaba.dingtalkmac",
+    "com.bytedance.feishu",
+    "com.larksuite.larkapp",
+];
+
+fn current_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| crate::absolute(&home).ok())
+        .filter(|home| home != Path::new("/"))
+}
+
+pub(crate) fn home_relative_tail(path: &Path) -> Option<&Path> {
+    static HOME_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let home = HOME_DIR.get_or_init(current_home);
+    if let Some(home) = home
+        && let Ok(tail) = path.strip_prefix(home)
+    {
+        return Some(tail);
+    }
+    let mut parts = path.strip_prefix("/Users").ok()?.components();
+    let user = parts.next()?;
+    match user {
+        Component::Normal(name) if name != "Shared" && name != "Deleted Users" => {
+            Some(parts.as_path())
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn home_library_tail(path: &Path) -> Option<&Path> {
+    let mut parts = home_relative_tail(path)?.components();
+    let first = parts.next()?;
+    matches!(
+        first,
+        Component::Normal(name) if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case("Library"))
+    )
+    .then_some(parts.as_path())
+}
+
+// These directories must be traversable to reach the allowed subtrees, but
+// the traversal ancestors themselves are not searchable scope entries.
+pub(crate) fn scope_ancestor(path: &Path) -> bool {
+    path == Path::new("/System")
+        || home_library_tail(path).is_some_and(|p| p.as_os_str().is_empty())
+}
+
+pub(crate) fn system_path(path: &Path) -> bool {
+    if path.starts_with("/System")
+        && path != Path::new("/System")
+        && !path.starts_with("/System/Applications")
+    {
+        return true;
+    }
+    if let Some(tail) = home_library_tail(path) {
+        return !tail.as_os_str().is_empty()
+            && !tail.starts_with("Mobile Documents")
+            && !tail.starts_with("CloudStorage");
+    }
+    if home_relative_tail(path).is_some() {
+        return false;
+    }
+    [
+        "/Library",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/opt",
+        "/dev",
+        "/private/var",
+        "/private/etc",
+        "/private/tmp",
+        "/cores",
+        "/Network",
+        "/Users/Deleted Users",
+    ]
+    .iter()
+    .any(|p| path.starts_with(p))
+}
+
+pub(crate) fn library_sensitive_tail(path: &Path) -> Option<&Path> {
+    if let Some(tail) = home_library_tail(path) {
+        if !tail.as_os_str().is_empty()
+            && !tail.starts_with("Mobile Documents")
+            && !tail.starts_with("CloudStorage")
+        {
+            return Some(tail);
+        }
+        return None;
+    }
+    path.strip_prefix("/Library")
+        .or_else(|_| path.strip_prefix("/System/Library"))
+        .ok()
+}
+
+pub(crate) fn hard_sensitive_dot_segment(name: &str) -> bool {
+    if !name.starts_with('.') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(".env.")
+        || matches!(
+            lower.as_str(),
+            ".ssh"
+                | ".gnupg"
+                | ".gpg"
+                | ".aws"
+                | ".kube"
+                | ".docker"
+                | ".azure"
+                | ".gcloud"
+                | ".terraform"
+                | ".vault-token"
+                | ".netrc"
+                | ".npmrc"
+                | ".yarnrc"
+                | ".pypirc"
+                | ".gem"
+                | ".git-credentials"
+                | ".pgpass"
+                | ".my.cnf"
+                | ".password-store"
+                | ".1password"
+                | ".bitwarden"
+                | ".keychain"
+                | ".keychains"
+                | ".pki"
+                | ".certs"
+                | ".secrets"
+                | ".credentials"
+                | ".token"
+                | ".tokens"
+                | ".env"
+                | ".git"
+                | ".hg"
+                | ".svn"
+                | ".venv"
+                | ".cargo"
+                | ".gradle"
+                | ".m2"
+                | ".npm"
+                | ".pnpm-store"
+                | ".cache"
+                | ".trash"
+        )
+}
+
+pub(crate) fn has_dot_component(path: &Path) -> bool {
+    path.components().any(|part| {
+        part.as_os_str()
+            .as_encoded_bytes()
+            .first()
+            .is_some_and(|&byte| byte == b'.')
+    })
+}
+
+pub(crate) fn has_hard_sensitive_dot_segment(path: &Path) -> bool {
+    path.components().any(|part| {
+        part.as_os_str()
+            .to_str()
+            .is_some_and(hard_sensitive_dot_segment)
+    })
+}
+
+fn is_library_sensitive_name(name: &str) -> bool {
+    ["keychains", "cookies", "caches"]
+        .iter()
+        .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+}
+
+fn is_wework_caches_prefix(parts: &[&str]) -> bool {
+    parts.len() >= 7
+        && parts[0].eq_ignore_ascii_case("Containers")
+        && parts[1].eq_ignore_ascii_case("com.tencent.WeWorkMac")
+        && parts[2].eq_ignore_ascii_case("Data")
+        && parts[3].eq_ignore_ascii_case("Documents")
+        && parts[4].eq_ignore_ascii_case("Profiles")
+        && AppSegment::NonDot.matches(parts[5])
+        && parts[6].eq_ignore_ascii_case("Caches")
+}
+
+fn is_wework_caches_files_tail(components: &[&str]) -> bool {
+    is_wework_caches_prefix(components)
+        && components
+            .get(7)
+            .is_some_and(|seg| seg.eq_ignore_ascii_case("Files"))
+}
+
+pub(crate) fn is_wework_caches_traversal_ancestor(path: &Path) -> bool {
+    home_library_tail(path)
+        .and_then(normal_utf8_components)
+        .is_some_and(|parts| parts.len() == 7 && is_wework_caches_prefix(&parts))
+}
+
+pub(crate) fn has_library_sensitive_tail(path: &Path) -> bool {
+    let Some(tail) = library_sensitive_tail(path) else {
+        return false;
+    };
+    if home_library_tail(path).is_some()
+        && let Some(parts) = normal_utf8_components(tail)
+        && is_wework_caches_files_tail(&parts)
+    {
+        return parts
+            .iter()
+            .enumerate()
+            .any(|(idx, part)| idx != 6 && is_library_sensitive_name(part));
+    }
+    tail.components().any(|part| {
+        part.as_os_str()
+            .to_str()
+            .is_some_and(is_library_sensitive_name)
+    })
+}
+
+pub(crate) fn has_im_internal_segment(path: &Path) -> bool {
+    let mut in_im_container = false;
+    for part in path.components() {
+        let Some(name) = part.as_os_str().to_str() else {
+            continue;
+        };
+        if !in_im_container {
+            if IM_CONTAINER_MARKERS
+                .iter()
+                .any(|marker| name.eq_ignore_ascii_case(marker))
+            {
+                in_im_container = true;
+            }
+        } else if name.eq_ignore_ascii_case("db_storage") {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_sensitive_credential_file(path: &Path) -> bool {
+    if !has_dot_component(path) && home_library_tail(path).is_none() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "auth.json"
+            | "auth.json.lock"
+            | "auth.lock"
+            | "oauth_creds.json"
+            | "google_accounts.json"
+            | "credentials.json"
+            | "credentials.yaml"
+            | "credentials.yml"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+    ) || lower.starts_with("mcp-oauth-tokens")
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "pem" | "key" | "p12" | "pfx" | "kdbx"
+                )
+            })
+}
+
+pub(crate) fn sensitive_path(path: &Path) -> bool {
+    has_dot_component(path)
+        || has_library_sensitive_tail(path)
+        || has_im_internal_segment(path)
+        || is_sensitive_credential_file(path)
+}
+
+fn normal_utf8_components(path: &Path) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(s) => parts.push(s.to_str()?),
+            _ => return None,
+        }
+    }
+    Some(parts)
+}
+
+fn has_dot_slice(parts: &[&str]) -> bool {
+    parts.iter().any(|part| part.starts_with('.'))
+}
+
+impl AppSegment {
+    fn matches(self, seg: &str) -> bool {
+        match self {
+            Self::Literal(expected) => seg.eq_ignore_ascii_case(expected),
+            Self::Account => {
+                Self::NonDot.matches(seg)
+                    && !seg.eq_ignore_ascii_case("all_users")
+                    && !seg.eq_ignore_ascii_case("cache")
+                    && !seg.eq_ignore_ascii_case("temp")
+            }
+            Self::NonDot => {
+                !seg.is_empty()
+                    && !seg.starts_with('.')
+                    && !is_library_sensitive_name(seg)
+                    && !seg.eq_ignore_ascii_case("db_storage")
+            }
+        }
+    }
+}
+
+fn match_curated_tail<T>(
+    tail: &Path,
+    patterns: &[&[T]],
+    matches_seg: impl Fn(&T, &str) -> bool,
+) -> Option<CuratedMatch> {
+    if tail.as_os_str().is_empty() {
+        return None;
+    }
+    let parts = normal_utf8_components(tail)?;
+    let mut strict_prefix = false;
+    for pattern in patterns {
+        if parts.len() < pattern.len() {
+            if parts
+                .iter()
+                .zip(pattern.iter())
+                .all(|(part, expected)| matches_seg(expected, part))
+            {
+                strict_prefix = true;
+            }
+        } else if parts[..pattern.len()]
+            .iter()
+            .zip(pattern.iter())
+            .all(|(part, expected)| matches_seg(expected, part))
+            && !has_dot_slice(&parts[pattern.len()..])
+        {
+            return Some(CuratedMatch::Allowed);
+        }
+    }
+    strict_prefix.then_some(CuratedMatch::TraversalAncestor)
+}
+
+pub(crate) fn curated_harness_match(path: &Path) -> Option<CuratedMatch> {
+    let tail = home_relative_tail(path)?;
+    match_curated_tail(tail, HARNESS_PREFIXES, |expected, part| {
+        part.eq_ignore_ascii_case(expected)
+    })
+}
+
+pub(crate) fn curated_app_match(path: &Path) -> Option<CuratedMatch> {
+    let tail = home_library_tail(path)?;
+    match_curated_tail(tail, APP_PATTERNS, |expected, part| expected.matches(part))
+}
+
+fn leaf_exists_unfollowed(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_dir() || meta.is_file() || meta.file_type().is_symlink())
+}
+
+fn dir_exists_unfollowed(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+fn expand_app_pattern(current: PathBuf, remaining: &[AppSegment], out: &mut BTreeSet<PathBuf>) {
+    if remaining.is_empty() {
+        if leaf_exists_unfollowed(&current) {
+            out.insert(current);
+        }
+        return;
+    }
+    let literal_count = remaining
+        .iter()
+        .take_while(|seg| matches!(seg, AppSegment::Literal(_)))
+        .count();
+    if literal_count > 0 {
+        let mut next = current;
+        for seg in &remaining[..literal_count] {
+            if let AppSegment::Literal(name) = seg {
+                next.push(name);
+            }
+        }
+        let rest = &remaining[literal_count..];
+        if rest.is_empty() {
+            if leaf_exists_unfollowed(&next) {
+                out.insert(next);
+            }
+        } else if dir_exists_unfollowed(&next) {
+            expand_app_pattern(next, rest, out);
+        }
+        return;
+    }
+    let wildcard = remaining[0];
+    let rest = &remaining[1..];
+    let Ok(entries) = fs::read_dir(&current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if wildcard.matches(name) {
+            expand_app_pattern(entry.path(), rest, out);
+        }
+    }
+}
+
+pub(crate) fn collect_default_seed_paths_under(
+    home: &Path,
+    allows: impl Fn(&Path) -> bool,
+    is_traversal_ancestor: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let mut candidates = BTreeSet::new();
+    for prefix in HARNESS_PREFIXES {
+        let mut path = home.to_path_buf();
+        for seg in *prefix {
+            path.push(seg);
+        }
+        if leaf_exists_unfollowed(&path) {
+            candidates.insert(path);
+        }
+    }
+    let library = home.join("Library");
+    if dir_exists_unfollowed(&library) {
+        for pattern in APP_PATTERNS {
+            expand_app_pattern(library.clone(), pattern, &mut candidates);
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|path| allows(path) && !is_traversal_ancestor(path))
+        .collect()
+}
+
+pub(crate) fn collect_default_seed_paths(
+    allows: impl Fn(&Path) -> bool,
+    is_traversal_ancestor: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let Some(home) = current_home() else {
+        return Vec::new();
+    };
+    collect_default_seed_paths_under(&home, allows, is_traversal_ancestor)
+}

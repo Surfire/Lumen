@@ -333,6 +333,7 @@ impl NameIndex {
         let home = std::env::var_os("HOME").and_then(|home| crate::absolute(Path::new(&home)).ok());
         let conn = open_read(db)?;
         let tx = conn.unchecked_transaction()?;
+        let scope = crate::saved_index_scope(&tx)?;
         let Some(generation) = super::name_generation(&tx)? else {
             return Ok(None);
         };
@@ -396,9 +397,14 @@ impl NameIndex {
                 } else {
                     0
                 } | if path_has_noise_or_backup_segment(parent_path)
-                    || crate::sensitive_path(parent_path)
-                    || crate::system_path(parent_path)
-                {
+                    || scope.as_ref().map_or_else(
+                        || crate::sensitive_path(parent_path),
+                        |scope| scope.is_sensitive_excluded(parent_path),
+                    )
+                    || scope.as_ref().map_or_else(
+                        || crate::system_path(parent_path),
+                        |scope| scope.is_system_excluded(parent_path),
+                    ) {
                     NOISE
                 } else {
                     0
@@ -425,7 +431,10 @@ impl NameIndex {
             if flags & USER_AREA != 0
                 && (crate::development_noise_name(display)
                     || crate::backup_or_archive_segment(display)
-                    || crate::sensitive_path(Path::new(display)))
+                    || scope.as_ref().map_or_else(
+                        || crate::sensitive_path(Path::new(display)),
+                        |scope| scope.is_sensitive_excluded(Path::new(path)),
+                    ))
             {
                 flags |= NOISE;
             }
@@ -1192,6 +1201,64 @@ mod tests {
             note_hits[0].path.ends_with("obsidian-vault/项目笔记"),
             "expected live vault entry first, got {:?}",
             note_hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+
+        let scope = crate::Scope {
+            roots: vec![home.clone()],
+            documents: true,
+            content_roots: Some(vec![home.join(".orca/bots")]),
+            ..crate::Scope::default()
+        };
+        let (writer, _) = crate::open_write(&db, false).unwrap();
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO info(key,value) VALUES('scope', ?1)",
+                [serde_json::to_string(&scope).unwrap()],
+            )
+            .unwrap();
+        for (path, mtime) in [
+            (home.join(".orca/bots/deliverables/report.md"), 600_i64),
+            (home.join("backups/report.md"), 950_i64),
+            (
+                home.join("Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/msg/file/wechat-report.md"),
+                500_i64,
+            ),
+            (home.join("backups/wechat-report.md"), 950_i64),
+        ] {
+            let path_str = path.to_str().unwrap();
+            let display = path.file_name().unwrap().to_str().unwrap();
+            writer
+                .execute(
+                    "INSERT INTO item VALUES(NULL,?1,?2,'file','local',?3,'','',?4,?5)",
+                    rusqlite::params![
+                        path_str,
+                        display,
+                        crate::norm(display),
+                        crate::norm(path_str),
+                        mtime,
+                    ],
+                )
+                .unwrap();
+        }
+        drop(writer);
+        let (_, scoped_index) = NameIndex::load(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
+            .unwrap()
+            .unwrap();
+        let report_hits = scoped_index.search("report.md", None, 5);
+        assert!(
+            report_hits[0]
+                .path
+                .ends_with(".orca/bots/deliverables/report.md"),
+            "expected opted-in hidden folder item not to be demoted as noise, got {:?}",
+            report_hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+        let wechat_hits = scoped_index.search("wechat-report.md", None, 5);
+        assert!(
+            wechat_hits[0]
+                .path
+                .ends_with("xwechat_files/wxid_123/msg/file/wechat-report.md"),
+            "expected curated WeChat file not to be demoted as noise, got {:?}",
+            wechat_hits.iter().map(|h| &h.path).collect::<Vec<_>>()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1619,7 +1619,7 @@ printf 'second batch text'
         )
         .unwrap();
         db.execute_batch(
-            "PRAGMA user_version=2; DELETE FROM info WHERE key IN ('scope_policy_v3','scope_policy_v4','scope_policy_v5');",
+            "PRAGMA user_version=2; DELETE FROM info WHERE key IN ('scope_policy_v3','scope_policy_v4','scope_policy_v5','scope_policy_v6');",
         )
         .unwrap();
         let prior_scan = info("scan");
@@ -1691,7 +1691,7 @@ printf 'second batch text'
         .unwrap();
         // Simulate a catalog already reconciled by the previous policy.
         db.execute_batch(
-            "DELETE FROM info WHERE key IN ('scope_policy_v4','scope_policy_v5','watch_checkpoint_v1');
+            "DELETE FROM info WHERE key IN ('scope_policy_v4','scope_policy_v5','scope_policy_v6','watch_checkpoint_v1');
              INSERT OR REPLACE INTO info VALUES('scope_policy_v3','true');",
         )
         .unwrap();
@@ -4946,6 +4946,435 @@ static const struct { const void *replacement; const void *original; } interpose
         assert_eq!(image_lines.len(), 1);
         assert_eq!(image_lines[0]["processed"], 0);
         assert_eq!(image_lines[0]["next_after"], Value::Null);
+    }
+
+    #[test]
+    fn explicit_hidden_content_root_indexes_deliverables_and_blocks_sensitive_siblings() {
+        use std::os::unix::fs::symlink;
+
+        let f = Fixture::new();
+        let scope = fs::canonicalize(&f.0).unwrap().join("scope");
+        let bots = scope.join(".orca/bots");
+        let deliverables = bots.join("deliverables");
+        let private_sub = bots.join(".private");
+        let ssh_dir = scope.join(".ssh");
+        for dir in [&deliverables, &private_sub, &ssh_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let report = deliverables.join("report.md");
+        let sibling = scope.join(".orca/secret-sibling.txt");
+        let private_file = private_sub.join("hidden.md");
+        let env_file = bots.join(".env");
+        let ssh_key = ssh_dir.join("id_rsa");
+        let baseline = scope.join("notes.md");
+        fs::write(&report, "orca deliverable synthesis needle").unwrap();
+        fs::write(&sibling, "orca secret sibling needle").unwrap();
+        fs::write(&private_file, "orca private hidden needle").unwrap();
+        fs::write(&env_file, "API_KEY=orca_secret_env").unwrap();
+        fs::write(&ssh_key, "PRIVATE SSH KEY MATERIAL").unwrap();
+        fs::write(&baseline, "normal baseline").unwrap();
+        let link_to_report = scope.join("report-alias.md");
+        let link_to_ssh = scope.join("ssh-alias");
+        symlink(&report, &link_to_report).unwrap();
+        symlink(&ssh_key, &link_to_ssh).unwrap();
+
+        let scope_str = scope.to_str().unwrap();
+        f.run(&["index", "--root", scope_str, "--separate-content"]);
+
+        {
+            let mut serve = Serve::new(&f);
+            assert!(serve.names("report.md", "name").is_empty());
+            assert!(serve.names("report-alias.md", "name").is_empty());
+            assert!(serve.names("secret-sibling", "name").is_empty());
+            assert!(serve.names("hidden.md", "name").is_empty());
+            assert!(serve.names("id_rsa", "name").is_empty());
+            assert!(serve.names("ssh-alias", "name").is_empty());
+            assert_eq!(serve.names("notes.md", "name"), ["notes.md"]);
+        }
+
+        let bots_str = bots.to_str().unwrap();
+        let configured = f.run(&["content-scope", "--content-root", bots_str]);
+        assert_eq!(configured["content"]["pending"], 1);
+
+        {
+            let mut serve = Serve::new(&f);
+            assert_eq!(serve.names("report.md", "name"), ["report.md"]);
+            assert!(serve.names(".orca", "name").is_empty());
+            assert!(serve.names("secret-sibling", "name").is_empty());
+            assert!(serve.names("hidden.md", "name").is_empty());
+            assert!(serve.names(".env", "name").is_empty());
+            assert!(serve.names("id_rsa", "name").is_empty());
+            assert!(serve.names("ssh-alias", "name").is_empty());
+        }
+
+        assert_eq!(f.run(&["content"])["indexed"], 1);
+        assert_eq!(
+            f.run(&["diagnose", "--", report.to_str().unwrap()]),
+            serde_json::json!({
+                "name": "indexed",
+                "text": "indexed",
+                "semantic": "pending_gemma",
+                "availability": "local",
+            })
+        );
+        for excluded in [&sibling, &private_file, &env_file, &ssh_key] {
+            assert_eq!(
+                f.run(&["diagnose", "--", excluded.to_str().unwrap()])["name"],
+                "excluded",
+                "{}",
+                excluded.display()
+            );
+        }
+
+        // Re-running index preserves the explicitly opted-in hidden root and allows
+        // a 1-level symlink pointing into it while keeping .ssh symlinks blocked.
+        f.run(&["index", "--root", scope_str, "--content-root", bots_str]);
+        {
+            let mut serve = Serve::new(&f);
+            assert_eq!(
+                serve.names("orca deliverable synthesis needle", "text"),
+                ["report.md"]
+            );
+            assert_eq!(serve.names("report-alias.md", "name"), ["report-alias.md"]);
+            assert!(serve.names("ssh-alias", "name").is_empty());
+            assert!(serve.names(".orca", "name").is_empty());
+            assert!(serve.names("secret-sibling", "name").is_empty());
+        }
+
+        // Clearing the hidden content root immediately prunes its previously visible rows.
+        let cleared = f.run(&["content-scope"]);
+        assert_eq!(cleared["content"]["pending"], 0);
+        {
+            let mut serve = Serve::new(&f);
+            assert!(serve.names("report.md", "name").is_empty());
+            assert!(
+                serve
+                    .names("orca deliverable synthesis needle", "text")
+                    .is_empty()
+            );
+        }
+        assert_eq!(
+            f.run(&["diagnose", "--", report.to_str().unwrap()])["name"],
+            "excluded"
+        );
+
+        // Even explicitly passing .ssh as a root or content root keeps credential dotfiles excluded.
+        let ssh_fixture = Fixture::new();
+        let ssh_scope = fs::canonicalize(&ssh_fixture.0).unwrap();
+        let ssh_explicit = ssh_scope.join(".ssh");
+        fs::create_dir_all(&ssh_explicit).unwrap();
+        let explicit_key = ssh_explicit.join("id_rsa");
+        fs::write(&explicit_key, "PRIVATE").unwrap();
+        let sole_ssh = ssh_fixture
+            .cli()
+            .args(["index", "--root", ssh_explicit.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!sole_ssh.status.success());
+        ssh_fixture.run(&[
+            "index",
+            "--root",
+            ssh_scope.to_str().unwrap(),
+            "--content-root",
+            ssh_explicit.to_str().unwrap(),
+        ]);
+        let ssh_scoped = ssh_fixture.run(&[
+            "content-scope",
+            "--content-root",
+            ssh_explicit.to_str().unwrap(),
+        ]);
+        assert_eq!(ssh_scoped["content"]["pending"], 0);
+        let mut ssh_serve = Serve::new(&ssh_fixture);
+        assert!(ssh_serve.names("id_rsa", "name").is_empty());
+        assert_eq!(
+            ssh_fixture.run(&["diagnose", "--", explicit_key.to_str().unwrap()])["name"],
+            "excluded"
+        );
+    }
+
+    #[test]
+    fn explicit_wechat_library_content_root_indexes_files_and_blocks_internal_storage() {
+        let f = Fixture::new();
+        let home = fs::canonicalize(&f.0).unwrap().join("home");
+        let xwechat =
+            home.join("Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files");
+        let wx_file = xwechat.join("wxid_123/msg/file/contract.md");
+        let wx_extra = xwechat.join("wxid_123/extra/notes.md");
+        let wx_db = xwechat.join("wxid_123/db_storage/msg.db");
+        let wx_db_note = xwechat.join("wxid_123/db_storage/msg.txt");
+        let wx_cache = xwechat.join("wxid_123/Caches/cached.md");
+        let normal = home.join("Documents/readme.md");
+        for (path, body) in [
+            (&wx_file, "wechat curated contract prose"),
+            (&wx_extra, "wechat explicit extra prose"),
+            (&wx_db, "sqlite internal secret"),
+            (&wx_db_note, "db storage internal text"),
+            (&wx_cache, "wechat cache internal prose"),
+            (&normal, "normal user readme"),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let run_home = |args: &[&str]| -> Value {
+            let out = f.cli().env("HOME", &home).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+
+        run_home(&[
+            "index",
+            "--root",
+            home.to_str().unwrap(),
+            "--separate-content",
+        ]);
+        assert_eq!(
+            run_home(&["diagnose", "--", wx_file.to_str().unwrap()])["name"],
+            "indexed"
+        );
+        assert_eq!(
+            run_home(&["diagnose", "--", wx_file.to_str().unwrap()])["text"],
+            "text_disabled"
+        );
+        assert_eq!(
+            run_home(&["diagnose", "--", wx_extra.to_str().unwrap()])["name"],
+            "excluded"
+        );
+        assert_eq!(
+            run_home(&[
+                "validate-hit",
+                "--kind",
+                "directory",
+                "--availability",
+                "local",
+                "--",
+                home.join("Library").to_str().unwrap()
+            ])["valid"],
+            false
+        );
+
+        let scoped = run_home(&["content-scope", "--content-root", xwechat.to_str().unwrap()]);
+        assert_eq!(scoped["content"]["pending"], 2);
+        assert_eq!(run_home(&["content"])["indexed"], 2);
+
+        for indexed in [&wx_file, &wx_extra] {
+            let diag = run_home(&["diagnose", "--", indexed.to_str().unwrap()]);
+            assert_eq!(diag["name"], "indexed", "{}", indexed.display());
+            assert_eq!(diag["text"], "indexed", "{}", indexed.display());
+        }
+        for blocked in [&wx_db, &wx_db_note, &wx_cache] {
+            assert_eq!(
+                run_home(&["diagnose", "--", blocked.to_str().unwrap()])["name"],
+                "excluded",
+                "{}",
+                blocked.display()
+            );
+        }
+        assert_eq!(
+            run_home(&["query", "wechat explicit extra prose", "--mode", "text"])[0]["name"],
+            "notes.md"
+        );
+        assert_eq!(run_home(&["query", "msg.db"]), serde_json::json!([]));
+        assert_eq!(run_home(&["query", "cached.md"]), serde_json::json!([]));
+
+        // Switching content-scope away from ~/Library prunes non-curated Library rows via restrict_scope.
+        run_home(&[
+            "content-scope",
+            "--content-root",
+            normal.parent().unwrap().to_str().unwrap(),
+        ]);
+        assert_eq!(
+            run_home(&["diagnose", "--", wx_extra.to_str().unwrap()])["name"],
+            "excluded"
+        );
+        assert_eq!(
+            run_home(&["diagnose", "--", wx_file.to_str().unwrap()])["name"],
+            "indexed"
+        );
+        assert_eq!(
+            run_home(&["diagnose", "--", wx_file.to_str().unwrap()])["text"],
+            "outside_content_scope"
+        );
+        assert_eq!(
+            run_home(&[
+                "validate-hit",
+                "--kind",
+                "directory",
+                "--availability",
+                "local",
+                "--",
+                xwechat.join("wxid_123/msg").to_str().unwrap()
+            ])["valid"],
+            false
+        );
+    }
+
+    #[test]
+    fn explicit_harness_content_roots_keep_credentials_excluded_and_migrate_policy() {
+        use std::os::unix::fs::symlink;
+
+        let f = Fixture::new();
+        let home = fs::canonicalize(&f.0).unwrap().join("home");
+        let codex_dir = home.join(".codex");
+        let gemini_dir = home.join(".gemini");
+        let skill_doc = codex_dir.join("skills/my-skill/SKILL.md");
+        let codex_auth = codex_dir.join("auth.json");
+        let gemini_doc = gemini_dir.join("GEMINI.md");
+        let gemini_oauth = gemini_dir.join("oauth_creds.json");
+        let gemini_mcp = gemini_dir.join("mcp-oauth-tokens-v2.json");
+        let dev_auth = home.join("dev/app/auth.json");
+        let docs_dir = home.join("Documents");
+        for (path, body) in [
+            (&skill_doc, "codex skill guidance needle"),
+            (&codex_auth, r#"{"access_token":"secret-codex"}"#),
+            (&gemini_doc, "gemini workspace guidance needle"),
+            (&gemini_oauth, r#"{"refresh_token":"secret-gemini"}"#),
+            (&gemini_mcp, r#"{"oauth_token":"secret-mcp"}"#),
+            (&dev_auth, r#"{"dev_fixture":true}"#),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        fs::create_dir_all(&docs_dir).unwrap();
+        let auth_alias = docs_dir.join("codex-auth-alias.json");
+        symlink(&codex_auth, &auth_alias).unwrap();
+
+        let run_home = |args: &[&str]| -> Value {
+            let out = f.cli().env("HOME", &home).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+
+        run_home(&[
+            "index",
+            "--root",
+            home.to_str().unwrap(),
+            "--separate-content",
+        ]);
+        let scoped = run_home(&[
+            "content-scope",
+            "--content-root",
+            codex_dir.to_str().unwrap(),
+            "--content-root",
+            gemini_dir.to_str().unwrap(),
+        ]);
+        assert_eq!(scoped["content"]["pending"], 2);
+        assert_eq!(run_home(&["content"])["indexed"], 2);
+
+        for allowed in [&skill_doc, &gemini_doc] {
+            let diag = run_home(&["diagnose", "--", allowed.to_str().unwrap()]);
+            assert_eq!(diag["name"], "indexed", "{}", allowed.display());
+            assert_eq!(diag["text"], "indexed", "{}", allowed.display());
+        }
+        assert_eq!(
+            run_home(&["diagnose", "--", dev_auth.to_str().unwrap()])["name"],
+            "indexed"
+        );
+        for cred in [&codex_auth, &gemini_oauth, &gemini_mcp] {
+            assert_eq!(
+                run_home(&["diagnose", "--", cred.to_str().unwrap()])["name"],
+                "excluded",
+                "{}",
+                cred.display()
+            );
+        }
+        assert_eq!(
+            run_home(&["query", "oauth_creds.json"]),
+            serde_json::json!([])
+        );
+        assert_eq!(
+            run_home(&["query", "mcp-oauth-tokens-v2.json"]),
+            serde_json::json!([])
+        );
+        assert_eq!(
+            run_home(&["query", "codex-auth-alias.json"]),
+            serde_json::json!([])
+        );
+        assert_eq!(
+            run_home(&["query", "auth.json"]).as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            run_home(&["query", "auth.json"])[0]["path"],
+            dev_auth.to_str().unwrap()
+        );
+
+        // Simulate a v5 catalog containing a legacy auth.json row and missing SKILL.md,
+        // then verify watch --cached-start purges auth.json and re-seeds SKILL.md before Cached.
+        let db = rusqlite::Connection::open(f.0.join("test.sqlite")).unwrap();
+        let auth_path = codex_auth.to_str().unwrap();
+        db.execute(
+            "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path)
+             VALUES(?1,'auth.json','file','local','auth.json','','',?1)",
+            [auth_path],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+             SELECT id,name,full,initials,searchable_path FROM item WHERE path=?1",
+            [auth_path],
+        )
+        .unwrap();
+        db.execute(
+            "DELETE FROM item WHERE path=?1",
+            [skill_doc.to_str().unwrap()],
+        )
+        .unwrap();
+        db.execute_batch(
+            "DELETE FROM info WHERE key IN ('scope_policy_v6','watch_checkpoint_v1');
+             INSERT OR REPLACE INTO info VALUES('scope_policy_v5','true');",
+        )
+        .unwrap();
+        drop(db);
+
+        let watcher = Process::launch(f.cli().env("HOME", &home).args(["watch", "--cached-start"]));
+        assert_eq!(watcher.json()["event"], "cached");
+        assert_eq!(
+            run_home(&["diagnose", "--", codex_auth.to_str().unwrap()])["name"],
+            "excluded"
+        );
+        assert_eq!(
+            run_home(&["diagnose", "--", skill_doc.to_str().unwrap()])["name"],
+            "indexed"
+        );
+    }
+
+    #[test]
+    fn curated_default_scope_allows_harnesses_and_wechat_while_blocking_credentials() {
+        let scope = lumen::Scope::default();
+        for allowed in [
+            "/Users/example/.orca/bots/deliverables/deck.pdf",
+            "/Users/example/.gemini/antigravity/brain/plan.md",
+            "/Users/example/.codex/skills/my-skill/SKILL.md",
+            "/Users/example/.claude/plans/p.md",
+            "/Users/example/.dsh/profiles/a.yml",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/msg/file/contract.pdf",
+            "/Users/example/dev/app/auth.json",
+        ] {
+            assert!(
+                scope.allows(Path::new(allowed)),
+                "expected allowed: {allowed}"
+            );
+        }
+        for rejected in [
+            "/Users/example/.codex/auth.json",
+            "/Users/example/.codex/cache/x",
+            "/Users/example/.gemini/oauth_creds.json",
+            "/Users/example/.claude/file-history/blob",
+            "/Users/example/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/wxid_123/db_storage/msg.db",
+        ] {
+            assert!(
+                !scope.allows(Path::new(rejected)),
+                "expected rejected: {rejected}"
+            );
+        }
     }
 }
 

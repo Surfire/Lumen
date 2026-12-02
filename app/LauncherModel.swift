@@ -114,16 +114,18 @@ final class IndexStatusState: ObservableObject {
     @Published var gemmaCoverage: GemmaCoverage?
     @Published var imageCoverage: ImageCoverage?
     @Published var embeddingState = EmbeddingState.idle
+    @Published var embeddingPaused = false
     @Published var embeddingBatch: EmbeddingBatch?
     @Published var embeddingNotice: LauncherNotice?
     @Published var fileDiagnosis = FileDiagnosisState.idle
 
     var onScopeChanged: ((IndexScope) -> Void)?
 
-    init(scopePending: Bool, scope: IndexScope, contentPaused: Bool) {
+    init(scopePending: Bool, scope: IndexScope, contentPaused: Bool, embeddingPaused: Bool = false) {
         self.scopePending = scopePending
         self.scope = scope
         self.contentPaused = contentPaused
+        self.embeddingPaused = embeddingPaused
     }
 
     func set<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<IndexStatusState, Value>, to value: Value) {
@@ -241,7 +243,9 @@ final class Launcher: ObservableObject {
     var shouldDeferEmbeddingsToImages: (() -> Bool)?
     var maxEmbeddingBatchesPerTurn: (() -> Int?)?
     var onEmbeddingsTurnCompleted: (() -> Void)?
-    var isEmbeddingIndexingPaused: Bool { defaults?.bool(forKey: "gemmaIndexingPaused") == true }
+    var isEmbeddingIndexingPaused: Bool {
+        defaults.map { $0.bool(forKey: "gemmaIndexingPaused") } ?? indexStatus.embeddingPaused
+    }
     var indexPhase: IndexPhase { indexStatus.indexPhase }
     var indexWork: IndexWork? { indexStatus.indexWork }
     var indexReport: IndexReport? { indexStatus.indexReport }
@@ -272,6 +276,7 @@ final class Launcher: ObservableObject {
     }
 
     private var contentWriter: Process?
+    private var contentGeneration: UInt64 = 0
     private let engine: LauncherEngine
     private let defaults: UserDefaults?
     private var watchSupported: Bool?
@@ -336,7 +341,7 @@ final class Launcher: ObservableObject {
     }
 
     var settingsScope: IndexScope { (!scopePending ? savedScope : nil) ?? scope }
-    var canApplyScope: Bool { !closed && !contentRunning && indexWork == nil && indexPhase != .checking }
+    var canApplyScope: Bool { !closed && !isIndexing && indexPhase != .checking }
     var needsScopeSetup: Bool {
         scopePending || indexPhase == .needsIndex || indexPhase == .unreadable || watchState == .needsSetup
     }
@@ -526,7 +531,8 @@ final class Launcher: ObservableObject {
                                       documents: !content.isEmpty, content_roots: content)
         indexStatus = IndexStatusState(scopePending: engine.hasPendingScope,
                                        scope: initialScope,
-                                       contentPaused: defaults?.bool(forKey: "contentIndexingPaused") ?? false)
+                                       contentPaused: defaults?.bool(forKey: "contentIndexingPaused") ?? false,
+                                       embeddingPaused: defaults?.bool(forKey: "gemmaIndexingPaused") ?? false)
         language = locale ?? defaults?.string(forKey: "language") ?? "system"
         appearanceMode = defaults?.string(forKey: "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
         fileDefaultAction = defaults?.string(forKey: "fileDefaultAction").flatMap(FileDefaultAction.init(rawValue:)) ?? .open
@@ -1643,12 +1649,36 @@ final class Launcher: ObservableObject {
         applyScope(savedScope)
     }
 
+    private func cancelBackgroundIndexingForScopeUpdate() {
+        if contentWriter != nil || contentRunning {
+            contentGeneration &+= 1
+            if contentWriter?.isRunning == true { contentWriter?.terminate() }
+            contentWriter = nil
+            indexStatus.set(\.contentRunning, to: false)
+        }
+        if embeddingState == .verifying {
+            cancelModelCheck()
+        }
+        if indexWork == .embeddings || embeddingState == .running || embeddingState == .pausing || writer != nil {
+            embeddingStreamGeneration &+= 1
+            if writer?.isRunning == true { writer?.terminate() }
+            writer = nil
+            if indexWork == .embeddings { indexStatus.set(\.indexWork, to: nil) }
+        }
+        indexStatus.set(\.embeddingState, to: .idle)
+        indexStatus.set(\.embeddingBatch, to: nil)
+        indexStatus.set(\.embeddingNotice, to: nil)
+    }
+
     func buildIndex() {
-        pauseEmbeddings()
         guard canApplyScope else { return }
+        cancelBackgroundIndexingForScopeUpdate()
         let requested = scope
         let contentOnly = indexPhase == .ready && requested.content_roots != nil
-            && savedScope.map { requested.sharesNameScope(with: $0) && requested.content_roots != $0.content_roots } == true
+            && savedScope.map {
+                requested.sharesNameScope(with: $0)
+                    && (requested.content_roots != $0.content_roots || requested.content_filter != $0.content_filter)
+            } == true
         if !requested.contentFolders.isEmpty { defaults?.set(true, forKey: "gemmaIndexingEnabled") }
         indexStatus.set(\.contentFailed, to: false)
         scopeTrustedForLookup = false
@@ -1755,9 +1785,11 @@ final class Launcher: ObservableObject {
     private func startContentIfReady() {
         guard canSearch, !scopePending, !closed, indexWork == nil, !contentRunning,
               embeddingState != .verifying, contentNeedsBatch else { return }
+        contentGeneration &+= 1
+        let generation = contentGeneration
         indexStatus.set(\.contentRunning, to: true)
         contentWriter = engine.run(["content", "--max", "8"], priority: .background) { [weak self] response in
-            guard let self, !self.closed else { return }
+            guard let self, !self.closed, self.contentGeneration == generation else { return }
             self.contentWriter = nil
             self.indexStatus.set(\.contentRunning, to: false)
             guard response.succeeded, let batch = try? JSONDecoder().decode(ContentBatch.self, from: response.output) else {
@@ -1781,6 +1813,11 @@ final class Launcher: ObservableObject {
 
     func setEmbeddingIndexingPaused(_ paused: Bool) {
         defaults?.set(paused, forKey: "gemmaIndexingPaused")
+        indexStatus.set(\.embeddingPaused, to: paused)
+        if !paused && embeddingState == .paused {
+            indexStatus.set(\.embeddingState, to: .idle)
+            automaticBuildAttempted = false
+        }
     }
 
     func refreshCoverageAfterImageBuild() {
@@ -1840,10 +1877,12 @@ final class Launcher: ObservableObject {
             streamEmbeddings()
             return
         }
+        embeddingStreamGeneration &+= 1
+        let generation = embeddingStreamGeneration
         let maxBatches = batchesSeen == 0 ? (maxBatches ?? maxEmbeddingBatchesPerTurn?()) : maxBatches
         let arguments = engine.embedArguments(stream: false, max: 32)
         writer = engine.run(arguments, priority: .background) { [weak self] response in
-            guard let self, !self.closed else { return }
+            guard let self, !self.closed, self.embeddingStreamGeneration == generation else { return }
             self.writer = nil
             guard response.succeeded, let batch = try? JSONDecoder().decode(EmbeddingBatch.self, from: response.output) else {
                 self.recordModelFailure(response.diagnostic)

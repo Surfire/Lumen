@@ -834,13 +834,21 @@ struct LauncherSettings: View {
         LumenSettingsWell(padding: 12) {
             VStack(alignment: .leading, spacing: 8) {
                 if let coverage = indexStatus.contentCoverage, coverage.total > 0 {
+                    let textPaused = indexStatus.contentPaused && coverage.pending > 0
+                    let textLabel = textPaused
+                        ? (indexStatus.contentRunning
+                            ? model.t("正文：正在暂停 · 已处理 \(coverage.checked) / \(coverage.total) 份文档",
+                                      "Text: pausing · \(coverage.checked) of \(coverage.total) documents checked")
+                            : model.t("正文：已暂停 · 已处理 \(coverage.checked) / \(coverage.total) 份文档",
+                                      "Text: paused · \(coverage.checked) of \(coverage.total) documents checked"))
+                        : model.t("正文：已处理 \(coverage.checked) / \(coverage.total) 份文档",
+                                  "Text: \(coverage.checked) of \(coverage.total) documents checked")
                     ProgressView(value: Double(coverage.checked), total: Double(coverage.total)) {
-                        Text(model.t("正文：已处理 \(coverage.checked) / \(coverage.total) 份文档",
-                                     "Text: \(coverage.checked) of \(coverage.total) documents checked"))
+                        Text(textLabel)
                             .font(.system(size: 12.5))
-                            .foregroundStyle(SettingsTheme.textPrimary)
+                            .foregroundStyle(textPaused ? SettingsTheme.textSecondary : SettingsTheme.textPrimary)
                     }
-                    .tint(SettingsTheme.amber)
+                    .tint(textPaused ? SettingsTheme.textTertiary : SettingsTheme.amber)
                 }
                 semanticIndexStatus
                     .font(.system(size: 12.5))
@@ -1147,14 +1155,15 @@ struct LauncherSettings: View {
     // MARK: - Status & About (.advanced)
 
     @ViewBuilder private var statusAndAbout: some View {
+        let health = Self.indexHealthStatus(model: model, indexStatus: indexStatus)
         LumenSettingsCard(
             title: model.t("索引健康与统计", "Index Health & Counts"),
             icon: "waveform.path.ecg",
             trailing: {
-                LumenStatusPill(text: watchShortBadge, color: watchStatusColor)
+                LumenStatusPill(text: health.badge, color: health.color)
             }
         ) {
-            Text(watchLabel)
+            Text(health.summary)
                 .font(.system(size: 12.5))
                 .foregroundStyle(SettingsTheme.textPrimary)
 
@@ -1168,7 +1177,7 @@ struct LauncherSettings: View {
                         .foregroundStyle(SettingsTheme.textSecondary)
                 }
             } else if model.isIndexing {
-                ProgressView(model.activityTitle).controlSize(.small)
+                ProgressView().controlSize(.small)
             }
 
             if let notice = indexStatus.watchNotice {
@@ -1366,7 +1375,71 @@ struct LauncherSettings: View {
             }
             .font(.system(size: 12.5, weight: .medium))
             .foregroundStyle(SettingsTheme.textSecondary)
+
+            LumenSettingsHairline()
+
+            aboutColophon
         }
+    }
+
+    static func aboutColophonText(chinese: Bool) -> String {
+        chinese ? "用爱和 Gemini 打造" : "Built with love and Gemini"
+    }
+
+    private var aboutColophon: some View {
+        HStack {
+            Spacer(minLength: 0)
+            HStack(spacing: 6) {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.86, green: 0.33, blue: 0.40))
+                HStack(spacing: 3.5) {
+                    if model.zh {
+                        Text("用爱和")
+                            .foregroundStyle(SettingsTheme.textSecondary)
+                        Text("Gemini")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(SettingsTheme.amber)
+                        Text("打造")
+                            .foregroundStyle(SettingsTheme.textSecondary)
+                    } else {
+                        Text("Built with love and")
+                            .foregroundStyle(SettingsTheme.textSecondary)
+                        Text("Gemini")
+                            .fontWeight(.semibold)
+                            .foregroundStyle(SettingsTheme.amber)
+                    }
+                }
+                Image(systemName: "sparkles")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(SettingsTheme.amber.opacity(0.85))
+            }
+            .font(.system(size: 11.5, weight: .medium))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.86, green: 0.33, blue: 0.40).opacity(0.08),
+                                SettingsTheme.amber.opacity(0.09),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(SettingsTheme.wellBorder, lineWidth: 1)
+            )
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Self.aboutColophonText(chinese: model.zh))
+            .accessibilityIdentifier("settings.about.colophon")
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 2)
     }
 
     // MARK: - Helpers
@@ -1428,22 +1501,35 @@ struct LauncherSettings: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var watchStatusColor: Color {
-        switch indexStatus.watchState {
-        case .running: return SettingsTheme.green
-        case .paused, .failed: return SettingsTheme.amber
-        case .checking, .starting, .needsSetup, .unavailable: return SettingsTheme.textTertiary
+    static func indexHealthStatus(model: Launcher, indexStatus: IndexStatusState) -> (badge: String, color: Color, summary: String) {
+        if model.isIndexing {
+            return (model.t("索引中", "Indexing"), SettingsTheme.amber, model.activityTitle)
         }
-    }
-
-    private var watchShortBadge: String {
+        if (indexStatus.watchState == .starting || indexStatus.watchState == .running) && indexStatus.watchProgress != nil {
+            return (model.t("同步中", "Syncing"), SettingsTheme.amber, model.activityTitle)
+        }
         switch indexStatus.watchState {
-        case .running: return model.t("监听中", "Watching")
-        case .paused: return model.t("已暂停", "Paused")
-        case .failed: return model.t("已停止", "Stopped")
-        case .starting, .checking: return model.t("检查中", "Checking")
-        case .needsSetup: return model.t("待配置", "Setup Needed")
-        case .unavailable: return model.t("手动", "Manual")
+        case .running:
+            return (model.t("监听中", "Watching"), SettingsTheme.green,
+                    model.t("正在监听文件变化。", "Lumen is watching for file changes."))
+        case .paused:
+            return (model.t("已暂停", "Paused"), SettingsTheme.amber,
+                    model.t("索引范围应用成功后恢复文件监听。", "File watching resumes after the scope is applied."))
+        case .failed:
+            return (model.t("已停止", "Stopped"), SettingsTheme.amber,
+                    model.t("文件监听未运行。", "File watching is stopped."))
+        case .starting:
+            return (model.t("检查中", "Checking"), SettingsTheme.textTertiary,
+                    model.t("正在核对索引与访问权限…", "Checking the saved index and file access…"))
+        case .checking:
+            return (model.t("检查中", "Checking"), SettingsTheme.textTertiary,
+                    model.t("正在检查文件监听支持…", "Checking file watching support…"))
+        case .needsSetup:
+            return (model.t("待配置", "Setup Needed"), SettingsTheme.textTertiary,
+                    model.t("在「索引」中应用范围后可监听文件变化。", "Apply a scope in Index to watch for file changes."))
+        case .unavailable:
+            return (model.t("手动", "Manual"), SettingsTheme.textTertiary,
+                    model.t("当前版本请手动更新索引。", "Use manual index updates in this version."))
         }
     }
 
@@ -1458,6 +1544,7 @@ struct LauncherSettings: View {
             let count = coverage.embedded_chunks.formatted()
             let limit = coverage.chunk_limit.formatted()
             let partial = coverage.documents_enabled && !coverage.complete && !coverage.limited && coverage.pending
+            let semanticPaused = (indexStatus.embeddingState == .paused || indexStatus.embeddingPaused || model.isEmbeddingIndexingPaused) && !embeddingActive
             if !coverage.documents_enabled {
                 Text(model.t("启用正文索引才能生成语义索引。", "Enable document indexing to build a semantic index."))
                     .foregroundStyle(SettingsTheme.textSecondary)
@@ -1484,9 +1571,11 @@ struct LauncherSettings: View {
                 } else {
                     ProgressView { Text(label).font(.system(size: 12.5)) }
                 }
-            } else if partial && indexStatus.embeddingState == .paused && coverage.hasResults {
-                Text(model.t("语义向量：已暂停 · 已有 \(count) / \(limit) 段可检索",
-                             "Semantic vectors: paused · \(count) / \(limit) chunks searchable"))
+            } else if partial && semanticPaused {
+                Text(coverage.hasResults
+                     ? model.t("语义向量：已暂停 · 已有 \(count) / \(limit) 段可检索",
+                               "Semantic vectors: paused · \(count) / \(limit) chunks searchable")
+                     : model.t("语义向量：已暂停", "Semantic vectors: paused"))
                     .foregroundStyle(SettingsTheme.textSecondary)
             } else if coverage.hasResults {
                 Text(model.t("已有 \(count) / \(limit) 段可检索，仍有正文待处理。",
@@ -1506,19 +1595,6 @@ struct LauncherSettings: View {
                 Text(model.t("当前范围还没有可建立语义索引的正文。", "There is no document text to index in this scope yet."))
                     .foregroundStyle(SettingsTheme.textSecondary)
             }
-        }
-    }
-
-    private var watchLabel: String {
-        switch indexStatus.watchState {
-        case .checking: return model.t("正在检查文件监听支持…", "Checking file watching support…")
-        case .unavailable: return model.t("当前版本请手动更新索引。", "Use manual index updates in this version.")
-        case .needsSetup: return model.t("在「索引」中应用范围后可监听文件变化。",
-                                         "Apply a scope in Index to watch for file changes.")
-        case .paused: return model.t("索引范围应用成功后恢复文件监听。", "File watching resumes after the scope is applied.")
-        case .starting: return model.t("正在核对索引与访问权限…", "Checking the saved index and file access…")
-        case .running: return model.t("正在监听文件变化。", "Lumen is watching for file changes.")
-        case .failed: return model.t("文件监听未运行。", "File watching is stopped.")
         }
     }
 }

@@ -318,7 +318,7 @@ mod native {
     use std::ptr;
     use windows::{
         Win32::{
-            Foundation::{HRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK},
+            Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK},
             Graphics::Imaging::{
                 CLSID_WICImagingFactory, GUID_ContainerFormatHeif, GUID_ContainerFormatJpeg,
                 GUID_ContainerFormatPng, GUID_ContainerFormatWebp, GUID_WICPixelFormat8bppGray,
@@ -338,7 +338,7 @@ mod native {
             },
             UI::Shell::SHCreateMemStream,
         },
-        core::{GUID, Interface},
+        core::{GUID, HRESULT, Interface},
     };
 
     const MAX_INPUT_PIXELS: u64 = 32_000_000;

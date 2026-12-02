@@ -808,7 +808,7 @@ fn read_win_runtime_manifest(path: &Path) -> Result<BTreeMap<String, Asset>> {
         meta.len() <= MAX_CACHE_BYTES,
         "oversized Gemma runtime manifest"
     );
-    let mut file = crate::platform::open_no_recall(path)?;
+    let file = crate::platform::open_no_recall(path)?;
     ensure_win_opened_file_safe(&file, &meta)?;
     let mut bytes = Vec::new();
     file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut bytes)?;

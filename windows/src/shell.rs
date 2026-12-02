@@ -1147,7 +1147,7 @@ mod windows_host {
             }
         }
 
-        fn show_panel(&self) {
+        fn show_panel(self: &Rc<Self>) {
             let Some(hwnd) = self.main_hwnd() else {
                 return;
             };
@@ -1173,7 +1173,7 @@ mod windows_host {
             }
         }
 
-        fn toggle_panel(&self) {
+        fn toggle_panel(self: &Rc<Self>) {
             let Some(hwnd) = self.main_hwnd() else {
                 return;
             };
@@ -1766,6 +1766,10 @@ impl DialogAdapter for SmokeMockDialog {
 }
 
 fn run_smoke(onedrive_sample: Option<&Path>) -> Result<()> {
+    run_smoke_with(onedrive_sample, cfg!(windows))
+}
+
+fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> Result<()> {
     let temp = create_smoke_temp_dir()?;
 
     // 1. Per-monitor DPI awareness + monitor work-area geometry check.
@@ -1993,15 +1997,14 @@ fn run_smoke(onedrive_sample: Option<&Path>) -> Result<()> {
                 meta_after.len()
             );
         }
-        #[cfg(windows)]
-        if !matches!(outcome, PreviewOutcome::Placeholder { .. }) {
-            anyhow::bail!(
-                "expected PreviewOutcome::Placeholder for OneDrive sample {}, got {outcome:?}",
-                sample.display()
-            );
-        }
-        #[cfg(not(windows))]
-        if matches!(outcome, PreviewOutcome::Unavailable { .. }) {
+        if require_placeholder {
+            if !matches!(outcome, PreviewOutcome::Placeholder { .. }) {
+                anyhow::bail!(
+                    "expected PreviewOutcome::Placeholder for OneDrive sample {}, got {outcome:?}",
+                    sample.display()
+                );
+            }
+        } else if matches!(outcome, PreviewOutcome::Unavailable { .. }) {
             anyhow::bail!(
                 "unexpected PreviewOutcome::Unavailable for sample {}, got {outcome:?}",
                 sample.display()
@@ -2477,7 +2480,7 @@ mod tests {
         let temp = create_smoke_temp_dir().unwrap();
         let sample = temp.0.join("cloud-placeholder.txt");
         fs::write(&sample, b"placeholder-stub-bytes").unwrap();
-        run_smoke(Some(&sample)).expect("smoke with sample path succeeds");
+        run_smoke_with(Some(&sample), false).expect("smoke with sample path succeeds");
     }
 
     #[test]

@@ -1846,7 +1846,7 @@ pub(crate) mod tests {
         let first_fat_sid = sector_payloads.len() as u32;
         fat.resize(fat.len() + fat_sectors, FATSECT);
         fat.resize(fat_sectors * 128, FREESECT);
-        for chunk in fat.chunks_exact(128) {
+        for chunk in fat.as_chunks::<128>().0 {
             let mut fat_sec = vec![0u8; SECTOR];
             for (i, entry) in chunk.iter().enumerate() {
                 fat_sec[i * 4..i * 4 + 4].copy_from_slice(&entry.to_le_bytes());

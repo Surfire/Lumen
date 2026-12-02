@@ -669,45 +669,6 @@ fn is_resident(path: &Path, meta: &fs::Metadata) -> bool {
     !dataless(meta) && matches!(availability(path, meta), "local" | "provider_metadata_only")
 }
 
-#[cfg(windows)]
-fn windows_file_identity(file: &File) -> io::Result<(u32, u32, u32)> {
-    use std::{ffi::c_void, os::windows::io::AsRawHandle};
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-    #[repr(C)]
-    #[derive(Default)]
-    struct ByHandleFileInformation {
-        file_attributes: u32,
-        creation_time: FileTime,
-        last_access_time: FileTime,
-        last_write_time: FileTime,
-        volume_serial_number: u32,
-        file_size_high: u32,
-        file_size_low: u32,
-        number_of_links: u32,
-        file_index_high: u32,
-        file_index_low: u32,
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
-        -> i32;
-    }
-    let mut info = ByHandleFileInformation::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((
-        info.volume_serial_number,
-        info.file_index_high,
-        info.file_index_low,
-    ))
-}
-
 /// Open handle to a verified resident regular file (local or hydrated cloud
 /// file with `SF_DATALESS == 0`), keeping thread-level `NoMaterialization`
 /// active until the file descriptor is closed.

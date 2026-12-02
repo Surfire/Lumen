@@ -57,6 +57,7 @@ struct FileAttributeTagInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 #[allow(dead_code)]
 struct ByHandleFileInformation {
     dw_file_attributes: u32,
@@ -313,8 +314,9 @@ fn query_handle_identity(handle: RawHandle) -> io::Result<FileIdentity> {
         (info.file_attributes, info.reparse_tag)
     } else {
         let info = query_by_handle_info(handle)?;
+        let attrs = info.dw_file_attributes;
         cached_by_handle = Some(info);
-        (info.dw_file_attributes, 0)
+        (attrs, 0)
     };
 
     let mut id_info = MaybeUninit::<FileIdInfo>::zeroed();

@@ -543,7 +543,7 @@ enum DocumentPreviewRenderer {
                 resolved = URL(fileURLWithPath: decoded, relativeTo: baseDirectory).standardizedFileURL
             }
             // Never materialize cloud files; check pending status with materialization disabled.
-            let pending = (try? LocalFile.withMaterializationDisabled { isPending(resolved) }) ?? false
+            let pending = (try? LocalFile.withMaterializationDisabled { isPending(resolved) }) ?? true
             guard !pending else { return nil }
             if let existing = urlToToken[resolved] {
                 return "lumen-local://res/\(existing)"
@@ -651,15 +651,11 @@ enum DocumentPreviewRenderer {
         """
 
         let finalHTML: String
-        if let headRegex = try? NSRegularExpression(pattern: "<head\\b[^>]*>", options: [.caseInsensitive]),
-           let match = headRegex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
-           let range = Range(match.range, in: html) {
+        if let range = firstUncommentedTagRange(named: "head", in: html) {
             var mutable = html
             mutable.insert(contentsOf: headSnippet, at: range.upperBound)
             finalHTML = mutable
-        } else if let htmlRegex = try? NSRegularExpression(pattern: "<html\\b[^>]*>", options: [.caseInsensitive]),
-                  let match = htmlRegex.firstMatch(in: html, range: NSRange(html.startIndex..<html.endIndex, in: html)),
-                  let range = Range(match.range, in: html) {
+        } else if let range = firstUncommentedTagRange(named: "html", in: html) {
             var mutable = html
             mutable.insert(contentsOf: "<head>\(headSnippet)</head>", at: range.upperBound)
             finalHTML = mutable
@@ -737,6 +733,113 @@ enum DocumentPreviewRenderer {
         let clean = decoded.replacingOccurrences(of: "\0", with: "")
         guard !clean.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return clean
+    }
+
+    /// Finds the first `<tagName ...>` outside HTML comments (`<!-- ... -->`, or unclosed `<!--` to EOF).
+    static func firstUncommentedTagRange(named tagName: String, in html: String) -> Range<String.Index>? {
+        guard !tagName.isEmpty else { return nil }
+        let escaped = NSRegularExpression.escapedPattern(for: tagName)
+        guard let prefixRegex = try? NSRegularExpression(pattern: "<\(escaped)\\b", options: [.caseInsensitive]) else {
+            return nil
+        }
+        let lowerTagUTF8 = Array(tagName.lowercased().utf8)
+        let isASCIITag = tagName.utf8.allSatisfy { $0 < 0x80 }
+        let endsWithASCIIWord = isASCIITag && lowerTagUTF8.last.map(isASCIIWordByte) == true
+        let utf8 = html.utf8
+        var cursor = utf8.startIndex
+
+        while cursor < utf8.endIndex {
+            guard let lt = utf8[cursor...].firstIndex(of: 0x3C) else { return nil }
+            if hasCommentPrefix(in: utf8, at: lt) {
+                let bodyStart = utf8.index(lt, offsetBy: 4)
+                guard let afterComment = findCommentEnd(in: utf8, from: bodyStart) else {
+                    return nil
+                }
+                cursor = afterComment
+                continue
+            }
+            if let afterName = matchTagNamePrefix(
+                in: html,
+                utf8: utf8,
+                at: lt,
+                lowerTagUTF8: lowerTagUTF8,
+                isASCIITag: isASCIITag,
+                endsWithASCIIWord: endsWithASCIIWord,
+                prefixRegex: prefixRegex
+            ) {
+                guard let gt = utf8[afterName...].firstIndex(of: 0x3E) else {
+                    return nil
+                }
+                return lt..<utf8.index(after: gt)
+            }
+            cursor = utf8.index(after: lt)
+        }
+        return nil
+    }
+
+    private static func isASCIIWordByte(_ byte: UInt8) -> Bool {
+        (byte >= 0x41 && byte <= 0x5A) ||
+        (byte >= 0x61 && byte <= 0x7A) ||
+        (byte >= 0x30 && byte <= 0x39) ||
+        byte == 0x5F
+    }
+
+    private static func hasCommentPrefix(in utf8: String.UTF8View, at lt: String.UTF8View.Index) -> Bool {
+        let i1 = utf8.index(after: lt)
+        guard i1 < utf8.endIndex, utf8[i1] == 0x21 else { return false }
+        let i2 = utf8.index(after: i1)
+        guard i2 < utf8.endIndex, utf8[i2] == 0x2D else { return false }
+        let i3 = utf8.index(after: i2)
+        return i3 < utf8.endIndex && utf8[i3] == 0x2D
+    }
+
+    private static func findCommentEnd(in utf8: String.UTF8View, from start: String.UTF8View.Index) -> String.UTF8View.Index? {
+        var idx = start
+        while idx < utf8.endIndex {
+            if utf8[idx] == 0x2D {
+                let i1 = utf8.index(after: idx)
+                if i1 < utf8.endIndex, utf8[i1] == 0x2D {
+                    let i2 = utf8.index(after: i1)
+                    if i2 < utf8.endIndex, utf8[i2] == 0x3E {
+                        return utf8.index(after: i2)
+                    }
+                }
+            }
+            idx = utf8.index(after: idx)
+        }
+        return nil
+    }
+
+    private static func matchTagNamePrefix(
+        in html: String,
+        utf8: String.UTF8View,
+        at lt: String.UTF8View.Index,
+        lowerTagUTF8: [UInt8],
+        isASCIITag: Bool,
+        endsWithASCIIWord: Bool,
+        prefixRegex: NSRegularExpression
+    ) -> String.UTF8View.Index? {
+        if isASCIITag {
+            var idx = utf8.index(after: lt)
+            for expected in lowerTagUTF8 {
+                guard idx < utf8.endIndex else { return nil }
+                let byte = utf8[idx]
+                let lowerByte = (byte >= 0x41 && byte <= 0x5A) ? (byte + 32) : byte
+                guard lowerByte == expected else { return nil }
+                idx = utf8.index(after: idx)
+            }
+            guard idx < utf8.endIndex else { return nil }
+            let next = utf8[idx]
+            if endsWithASCIIWord && next < 0x80 {
+                return isASCIIWordByte(next) ? nil : idx
+            }
+        }
+        let searchRange = NSRange(lt..<html.endIndex, in: html)
+        guard let match = prefixRegex.firstMatch(in: html, options: [.anchored], range: searchRange),
+              let range = Range(match.range, in: html) else {
+            return nil
+        }
+        return range.upperBound
     }
 
     private static func replacingRegex(
@@ -1798,7 +1901,7 @@ private struct MarkdownRenderContext {
             resolved = URL(fileURLWithPath: decoded, relativeTo: baseDirectory).standardizedFileURL
         }
         // Never materialize cloud files; check pending status with materialization disabled.
-        let pending = (try? LocalFile.withMaterializationDisabled { isPending(resolved) }) ?? false
+        let pending = (try? LocalFile.withMaterializationDisabled { isPending(resolved) }) ?? true
         if pending {
             return .blockedCloud
         }

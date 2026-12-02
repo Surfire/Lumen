@@ -101,12 +101,18 @@ final class SnippetLibrary: ObservableObject {
     let directory: URL
     @Published private(set) var snippets: [SavedSnippet] = []
     @Published private(set) var migratedLegacyClipboard = false
+    private(set) var storageLoadFailed = false
 
     init(directory: URL = SnippetLibrary.defaultDirectory) {
         self.directory = directory
-        if let loaded = try? Self.loadEnvelope(from: directory) {
-            self.snippets = loaded.snippets
-            self.migratedLegacyClipboard = loaded.migratedLegacyClipboard
+        do {
+            if let loaded = try Self.loadEnvelope(from: directory) {
+                self.snippets = loaded.snippets
+                self.migratedLegacyClipboard = loaded.migratedLegacyClipboard
+            }
+        } catch {
+            self.storageLoadFailed = true
+            Self.log.error("snippet load failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -255,6 +261,10 @@ final class SnippetLibrary: ObservableObject {
     }
 
     private func commitEnvelope(migratedLegacyClipboard: Bool, snippets nextSnippets: [SavedSnippet]) -> Bool {
+        if storageLoadFailed {
+            Self.log.error("snippet persistence blocked after initial load failure")
+            return false
+        }
         let envelope = Envelope(migratedLegacyClipboard: migratedLegacyClipboard, snippets: nextSnippets)
         do {
             try Self.writeEnvelope(envelope, to: directory)

@@ -210,7 +210,7 @@ struct WindowLayoutPlanner {
             return .masterStack(master: Placement.clamp(axFrame(left), to: bounds),
                                 stack: clamp(Self.rows(2, in: right)))
         default:
-            if ratio.weights.count == 2 {
+            if ratio.weights.count == 2 && windowCount <= 4 {
                 let w0 = ratio.weights[0]
                 let w1 = ratio.weights[1]
                 if isPortrait && visible.width < 1000 {
@@ -335,17 +335,30 @@ struct WindowLayoutPlanner {
         let remaining = max(total - lockedSum, 0)
         if remaining > 0 {
             let floorMin = min(minFlexible, floor(remaining / CGFloat(flexible.count)))
-            let weightSum = flexible.reduce(CGFloat(0)) { $0 + max(initial[$1], 1) }
-            var allocated: CGFloat = 0
-            for (pos, index) in flexible.enumerated() {
-                let share: CGFloat
-                if pos == flexible.count - 1 {
-                    share = max(floor(remaining - allocated), floorMin)
+            var pool = remaining
+            var active = flexible
+            while !active.isEmpty {
+                let weightSum = active.reduce(CGFloat(0)) { $0 + max(initial[$1], 1) }
+                let under = active.count > 1
+                    ? active.filter { floor(pool * max(initial[$0], 1) / weightSum) < floorMin }
+                    : []
+                if !under.isEmpty {
+                    let clamped = Set(under)
+                    for index in under {
+                        result[index] = floorMin
+                        pool -= floorMin
+                    }
+                    active.removeAll { clamped.contains($0) }
                 } else {
-                    share = max(floor(remaining * max(initial[index], 1) / weightSum), floorMin)
+                    var allocated: CGFloat = 0
+                    for index in active.dropLast() {
+                        let share = floor(pool * max(initial[index], 1) / weightSum)
+                        result[index] = share
+                        allocated += share
+                    }
+                    result[active.last!] = max(pool - allocated, 0)
+                    break
                 }
-                result[index] = share
-                allocated += share
             }
         } else {
             for index in flexible { result[index] = minFlexible }

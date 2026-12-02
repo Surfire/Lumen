@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(windows)]
+#[path = "platform_windows.rs"]
+mod windows;
+
 pub fn availability(path: &Path, meta: &fs::Metadata) -> &'static str {
     classify(path, dataless(meta))
 }
@@ -113,7 +117,7 @@ fn dataless(meta: &fs::Metadata) -> bool {
     dataless_win_attributes(meta.file_attributes())
 }
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn dataless_win_attributes(attrs: u32) -> bool {
+pub(crate) fn dataless_win_attributes(attrs: u32) -> bool {
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
@@ -127,6 +131,75 @@ pub(super) fn dataless_win_attributes(attrs: u32) -> bool {
 pub(crate) fn is_windows_reparse_point(attrs: u32) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_cloud_filter_reparse_tag(tag: u32) -> bool {
+    const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+    const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
+    const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
+    (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD || tag == IO_REPARSE_TAG_ONEDRIVE
+}
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_disallowed_windows_reparse(attrs: u32, tag: u32) -> bool {
+    is_windows_reparse_point(attrs) && !is_cloud_filter_reparse_tag(tag)
+}
+#[cfg(windows)]
+pub(crate) use windows::{
+    file_identity as windows_file_identity, handle_identity as windows_handle_identity,
+};
+#[cfg(windows)]
+pub(crate) fn open_no_recall(path: &Path) -> io::Result<File> {
+    windows::open_no_recall(path)
+}
+#[cfg(windows)]
+pub(crate) fn directory_id(path: &Path) -> Option<(u64, u128)> {
+    windows::directory_id(path)
+}
+pub(crate) fn volume_serial(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::volume_serial(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+pub(crate) fn is_disallowed_reparse_entry(path: &Path, meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let attrs = meta.file_attributes();
+        if !is_windows_reparse_point(attrs) {
+            return false;
+        }
+        windows::file_identity(path)
+            .map(|id| is_disallowed_windows_reparse(id.file_attributes, id.reparse_tag))
+            .unwrap_or(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, meta);
+        false
+    }
+}
+pub(crate) fn is_allowed_symlink(path: &Path, meta: &fs::Metadata) -> bool {
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        windows::file_identity(path).is_ok_and(|id| {
+            is_windows_reparse_point(id.file_attributes)
+                && id.reparse_tag == windows::IO_REPARSE_TAG_SYMLINK
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        true
+    }
 }
 #[cfg(not(any(target_os = "macos", windows)))]
 fn dataless(_: &fs::Metadata) -> bool {
@@ -283,7 +356,12 @@ pub(crate) fn on_battery_power() -> bool {
     &buf[..len] == b"Battery Power"
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub(crate) fn on_battery_power() -> bool {
+    windows::on_battery_power()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn on_battery_power() -> bool {
     false
 }
@@ -417,7 +495,9 @@ pub(crate) struct CheckedLocalFile {
     #[cfg(unix)]
     ino: u64,
     #[cfg(windows)]
-    creation_time: u64,
+    volume_serial: u64,
+    #[cfg(windows)]
+    file_id: u128,
     expected_stamp: String,
     #[cfg(target_os = "macos")]
     _io: NoMaterialization,
@@ -444,9 +524,12 @@ impl CheckedLocalFile {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::fs::MetadataExt;
-            if is_windows_reparse_point(after.file_attributes())
-                || after.creation_time() != self.creation_time
+            let id = windows::handle_identity(&self.file)?;
+            if id.is_directory()
+                || id.volume_serial != self.volume_serial
+                || id.file_id != self.file_id
+                || is_disallowed_windows_reparse(id.file_attributes, id.reparse_tag)
+                || dataless_win_attributes(id.file_attributes)
             {
                 bail!("file changed while reading");
             }
@@ -515,36 +598,43 @@ pub(crate) fn open_local_checked(
     })
 }
 
-/// Open a resident regular file on Windows, rejecting reparse points and cloud
-/// placeholders before opening `File::open` and re-verifying after open.
+/// Open a resident regular file on Windows (local or hydrated Cloud Filter file),
+/// rejecting disallowed reparse points and cloud placeholders without recall.
 #[cfg(windows)]
 pub(crate) fn open_local_checked(
     path: &Path,
     limit: u64,
     stamp: Option<&str>,
 ) -> Result<CheckedLocalFile> {
-    use std::os::windows::fs::MetadataExt;
     let preflight = fs::symlink_metadata(path)?;
+    let preflight_id = windows::file_identity(path)?;
     if !preflight.is_file()
-        || is_windows_reparse_point(preflight.file_attributes())
+        || preflight_id.is_directory()
+        || is_disallowed_windows_reparse(preflight_id.file_attributes, preflight_id.reparse_tag)
+        || dataless_win_attributes(preflight_id.file_attributes)
         || preflight.len() > limit
         || !is_resident(path, &preflight)
     {
         bail!("not a small resident regular file");
     }
-    let file = File::open(path)?;
+    let file = windows::open_no_recall(path)?;
     let opened = file.metadata()?;
+    let opened_id = windows::handle_identity(&file)?;
+    let preflight_stamp = crate::index::stamp(&preflight);
+    let opened_stamp = crate::index::stamp(&opened);
     if !opened.is_file()
-        || is_windows_reparse_point(opened.file_attributes())
-        || opened.creation_time() != preflight.creation_time()
-        || opened.last_write_time() != preflight.last_write_time()
+        || opened_id.is_directory()
+        || opened_id.volume_serial != preflight_id.volume_serial
+        || opened_id.file_id != preflight_id.file_id
+        || is_disallowed_windows_reparse(opened_id.file_attributes, opened_id.reparse_tag)
+        || dataless_win_attributes(opened_id.file_attributes)
         || opened.len() != preflight.len()
         || opened.len() > limit
         || !is_resident(path, &opened)
+        || !crate::index::stamp_matches(&preflight_stamp, &opened_stamp)
     {
         bail!("file changed or is not resident");
     }
-    let opened_stamp = crate::index::stamp(&opened);
     if stamp.is_some_and(|expected| !crate::index::stamp_matches(expected, &opened_stamp)) {
         bail!("file changed before reading");
     }
@@ -552,7 +642,8 @@ pub(crate) fn open_local_checked(
         file,
         path: path.to_path_buf(),
         limit,
-        creation_time: opened.creation_time(),
+        volume_serial: opened_id.volume_serial,
+        file_id: opened_id.file_id,
         expected_stamp: opened_stamp,
     })
 }
@@ -930,7 +1021,12 @@ pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
+    windows::bulk_children(path, scratch)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn bulk_children(_: &Path, _: &mut Vec<u64>) -> Option<Children> {
     None
 }
@@ -994,7 +1090,15 @@ pub fn children_on_device(
     result
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn children_on_device(
+    path: &Path,
+    device: Option<u64>,
+) -> std::io::Result<Vec<std::ffi::OsString>> {
+    windows::children_on_device(path, device)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn children_on_device(path: &Path, _: Option<u64>) -> std::io::Result<Vec<std::ffi::OsString>> {
     fs::read_dir(path)?
         .map(|entry| entry.map(|entry| entry.file_name()))
@@ -1044,7 +1148,12 @@ pub fn filesystem_spelling(path: &Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn filesystem_spelling(path: &Path) -> std::path::PathBuf {
+    windows::filesystem_spelling(path)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn filesystem_spelling(path: &Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
@@ -1172,6 +1281,135 @@ mod tests {
         ));
         assert!(!is_windows_reparse_point(FILE_ATTRIBUTE_ARCHIVE));
         assert!(is_windows_reparse_point(FILE_ATTRIBUTE_REPARSE_POINT));
+    }
+
+    #[test]
+    fn cloud_filter_reparse_boundary_cross_platform() {
+        const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        const PLACEHOLDER_CLOUD_ATTRS: u32 = 0x0040_1620;
+        const HYDRATED_CLOUD_ATTRS: u32 = 0x0018_0420;
+
+        // Cloud Filter tags (IO_REPARSE_TAG_CLOUD*, IO_REPARSE_TAG_ONEDRIVE)
+        assert!(is_cloud_filter_reparse_tag(0x9000_701A));
+        assert!(is_cloud_filter_reparse_tag(0x9000_001A));
+        assert!(is_cloud_filter_reparse_tag(0x8000_0021));
+
+        // Symlinks, NTFS junctions, and unknown tags are NOT Cloud Filter tags.
+        assert!(!is_cloud_filter_reparse_tag(0xA000_000C));
+        assert!(!is_cloud_filter_reparse_tag(0xA000_0003));
+        assert!(!is_cloud_filter_reparse_tag(0));
+        assert!(!is_cloud_filter_reparse_tag(0x8000_001B));
+
+        // Real Windows 11 OneDrive attribute sets: placeholder vs hydrated.
+        assert!(is_windows_reparse_point(PLACEHOLDER_CLOUD_ATTRS));
+        assert!(dataless_win_attributes(PLACEHOLDER_CLOUD_ATTRS));
+        assert!(!is_disallowed_windows_reparse(
+            PLACEHOLDER_CLOUD_ATTRS,
+            0x9000_701A
+        ));
+        assert!(!is_disallowed_windows_reparse(
+            PLACEHOLDER_CLOUD_ATTRS,
+            0x9000_001A
+        ));
+        assert!(!is_disallowed_windows_reparse(
+            PLACEHOLDER_CLOUD_ATTRS,
+            0x8000_0021
+        ));
+
+        assert!(is_windows_reparse_point(HYDRATED_CLOUD_ATTRS));
+        assert!(!dataless_win_attributes(HYDRATED_CLOUD_ATTRS));
+        assert!(!is_disallowed_windows_reparse(
+            HYDRATED_CLOUD_ATTRS,
+            0x9000_701A
+        ));
+        assert!(!is_disallowed_windows_reparse(
+            HYDRATED_CLOUD_ATTRS,
+            0x9000_001A
+        ));
+        assert!(!is_disallowed_windows_reparse(
+            HYDRATED_CLOUD_ATTRS,
+            0x8000_0021
+        ));
+
+        // Symlinks, NTFS junctions, and unknown tags on reparse points are always disallowed.
+        for attrs in [
+            FILE_ATTRIBUTE_REPARSE_POINT,
+            PLACEHOLDER_CLOUD_ATTRS,
+            HYDRATED_CLOUD_ATTRS,
+        ] {
+            assert!(is_disallowed_windows_reparse(attrs, 0xA000_000C));
+            assert!(is_disallowed_windows_reparse(attrs, 0xA000_0003));
+            assert!(is_disallowed_windows_reparse(attrs, 0));
+            assert!(is_disallowed_windows_reparse(attrs, 0x8000_001B));
+        }
+
+        // Non-reparse entries ignore any residual tag bits.
+        assert!(!is_disallowed_windows_reparse(
+            FILE_ATTRIBUTE_ARCHIVE,
+            0xA000_000C
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_enumeration_spelling_and_identity() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-win-fs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sub = root.join("CamelDir");
+        let empty = root.join("EmptyDir");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir(&empty).unwrap();
+        let file = sub.join("NoteFile.txt");
+        fs::write(&file, b"hello windows").unwrap();
+
+        let mut scratch = Vec::new();
+        let entries = bulk_children(&sub, &mut scratch).expect("FindFirstFileExW enumeration");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "NoteFile.txt");
+        let info = entries[0].1.as_ref().expect("regular file FastInfo");
+        assert!(!info.directory);
+        assert!(!info.dataless);
+
+        assert!(
+            bulk_children(&empty, &mut scratch)
+                .expect("empty dir enumeration")
+                .is_empty()
+        );
+
+        let serial = volume_serial(&sub).expect("volume serial");
+        assert_eq!(
+            children_on_device(&sub, Some(serial)).unwrap(),
+            vec![std::ffi::OsString::from("NoteFile.txt")]
+        );
+        assert!(children_on_device(&sub, Some(serial.wrapping_add(1))).is_err());
+
+        let dir_id = directory_id(&sub).expect("directory FILE_ID_INFO");
+        assert_ne!(dir_id.1, 0);
+        assert!(directory_id(&file).is_none());
+
+        let path_id = windows_file_identity(&file).unwrap();
+        let opened = open_no_recall(&file).unwrap();
+        let fd_id = windows_handle_identity(&opened).unwrap();
+        assert_eq!(
+            (path_id.volume_serial, path_id.file_id),
+            (fd_id.volume_serial, fd_id.file_id)
+        );
+        drop(opened);
+
+        let canonical_sub = filesystem_spelling(&sub);
+        assert!(!canonical_sub.to_string_lossy().starts_with(r"\\?\"));
+        let wrong_case = canonical_sub
+            .parent()
+            .unwrap()
+            .join("cameldir")
+            .join("MissingTail.txt");
+        let spelled = filesystem_spelling(&wrong_case);
+        assert_eq!(spelled, canonical_sub.join("MissingTail.txt"));
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

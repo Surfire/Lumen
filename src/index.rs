@@ -225,6 +225,10 @@ pub(crate) struct ResolvedSymlink {
 /// Resolve a single symlink hop without following chained symlinks.
 /// Returns `None` for dangling links, multi-hop chains, or special files.
 pub(crate) fn resolve_one_level_symlink(path: &Path) -> Option<ResolvedSymlink> {
+    let link_meta = fs::symlink_metadata(path).ok()?;
+    if !platform::is_allowed_symlink(path, &link_meta) {
+        return None;
+    }
     let raw_target = fs::read_link(path).ok()?;
     let joined = if raw_target.is_absolute() {
         raw_target
@@ -232,8 +236,13 @@ pub(crate) fn resolve_one_level_symlink(path: &Path) -> Option<ResolvedSymlink> 
         path.parent()?.join(raw_target)
     };
     let target = absolute(&joined).ok()?;
+    #[cfg(windows)]
+    let target = platform::filesystem_spelling(&target);
     let metadata = fs::symlink_metadata(&target).ok()?;
-    if metadata.file_type().is_symlink() || !(metadata.is_file() || metadata.is_dir()) {
+    if metadata.file_type().is_symlink()
+        || !(metadata.is_file() || metadata.is_dir())
+        || platform::is_disallowed_reparse_entry(&target, &metadata)
+    {
         return None;
     }
     Some(ResolvedSymlink { target, metadata })
@@ -332,7 +341,7 @@ impl Coverage {
         })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub fn refreshed(&self) -> Result<Self> {
         let refreshed = Self::new(self.database.clone(), &self.scope)?;
         if self.scope.pdf_helper_policy == Some(PdfHelperPolicy::Bundled) {
@@ -401,10 +410,10 @@ pub fn scan_with_progress(
     let (mut conn, _lease) =
         open_write(&file, true).with_context(|| format!("open index {}", file.display()))?;
     restrict_scope(&mut conn, &coverage)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let checkpoint = crate::watch::checkpoint_before_scan(&conn, &coverage)?;
     let stats = reconcile(&mut conn, &coverage, true, progress)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     checkpoint(&conn)?;
     Ok(stats)
 }
@@ -457,7 +466,7 @@ pub(super) fn scan_external(
 
 /// Load only the complete scope. Legacy "scan" reports recorded roots but omitted
 /// deny rules and document options, so they cannot safely authorize a new scan.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn startup_scope(conn: &Connection, requested: &Scope) -> Result<Scope> {
     if requested.unspecified() {
         let stored: Option<String> = conn
@@ -468,8 +477,8 @@ pub(super) fn startup_scope(conn: &Connection, requested: &Scope) -> Result<Scop
                 serde_json::from_str(&stored).context("read saved watch scope")?;
             if saved.content_roots.is_none()
                 && saved.documents
-                && (saved.allow.is_empty() || saved.allow.iter().any(|p| p == Path::new("/")))
-                && saved.roots.iter().any(|p| p == Path::new("/"))
+                && (saved.allow.is_empty() || saved.allow.iter().any(|p| crate::is_volume_root(p)))
+                && saved.roots.iter().any(|p| crate::is_volume_root(p))
             {
                 saved.documents = false;
                 saved.content_roots = Some(Vec::new());
@@ -652,7 +661,7 @@ fn epoch_seconds() -> Option<u64> {
     Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn reconciliation_overdue(conn: &Connection, limit: Duration) -> Result<bool> {
     let completed: Option<String> = conn
         .query_row(
@@ -773,7 +782,7 @@ pub(super) fn reconcile(
     if !failed || prior_scan {
         write_info(&tx, "scan", &stats)?;
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if !failed && let Some(now) = epoch_seconds() {
         write_info(&tx, "watch_reconciled_at", &now)?;
     }
@@ -841,12 +850,13 @@ pub(crate) fn scan_added_roots(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn apply_changes(
     conn: &mut Connection,
     coverage: &Coverage,
     targets: std::collections::BTreeMap<PathBuf, bool>,
 ) -> Result<(ScanStats, bool)> {
+    #[cfg(target_os = "macos")]
     let _io = platform::NoMaterialization::enter()?;
     begin(conn)?.commit()?;
     let mut walk = Walk::new(conn, coverage);
@@ -910,19 +920,20 @@ fn write_info(tx: &Transaction<'_>, key: &str, value: &impl serde::Serialize) ->
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn mark_stale(tx: &Transaction<'_>, path: &Path, subtree: bool) -> Result<()> {
     if let Some(path) = path.to_str() {
         if subtree {
-            let base = path.strip_suffix('/').unwrap_or(path);
-            // With the default binary collation, [base+'/', base+'0') contains
+            // With the default binary collation, child_prefix_bounds covers
             // exactly the descendants, excluding similarly prefixed siblings.
-            tx.prepare_cached(
+            let mut stmt = tx.prepare_cached(
                 "INSERT OR IGNORE INTO stale SELECT id FROM item
                  WHERE (path=?1 OR (path>=?2 AND path<?3)) AND id NOT IN (SELECT id FROM observed)
                  AND id NOT IN (SELECT id FROM unverified)",
-            )?
-            .execute(params![path, format!("{base}/"), format!("{base}0")])?;
+            )?;
+            for (lo, hi) in crate::child_prefix_bounds(path) {
+                stmt.execute(params![path, lo, hi])?;
+            }
         } else {
             tx.prepare_cached(
                 "INSERT OR IGNORE INTO stale SELECT id FROM item
@@ -995,6 +1006,8 @@ struct Walk<'a> {
     changed: bool,
     #[cfg(unix)]
     seen_directories: std::collections::HashSet<(u64, u64)>,
+    #[cfg(windows)]
+    seen_directories: std::collections::HashSet<(u64, u128)>,
     pinyin: HashMap<String, (String, String)>,
 }
 
@@ -1012,7 +1025,7 @@ impl<'a> Walk<'a> {
             progress: None,
             readable_roots: 0,
             changed: false,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             seen_directories: std::collections::HashSet::new(),
             pinyin: HashMap::new(),
         }
@@ -1029,7 +1042,9 @@ impl<'a> Walk<'a> {
         while let Some(parent) = parents.pop() {
             match fs::symlink_metadata(parent) {
                 Ok(meta)
-                    if meta.is_dir() && platform::availability(parent, &meta) != "placeholder" => {}
+                    if meta.is_dir()
+                        && !platform::is_disallowed_reparse_entry(parent, &meta)
+                        && platform::availability(parent, &meta) != "placeholder" => {}
                 Ok(_) => return Ok(true),
                 Err(error) => {
                     if !confirmed_absent(&error) {
@@ -1061,8 +1076,16 @@ impl<'a> Walk<'a> {
                         directory: false, ..
                     }) => None,
                     _ => match fs::symlink_metadata(&path) {
-                        Ok(m) if m.is_file() || m.is_dir() => Some(m),
-                        Ok(m) if m.file_type().is_symlink() && self.coverage.external.is_none() => {
+                        Ok(m)
+                            if (m.is_file() || m.is_dir())
+                                && !platform::is_disallowed_reparse_entry(&path, &m) =>
+                        {
+                            Some(m)
+                        }
+                        Ok(m)
+                            if platform::is_allowed_symlink(&path, &m)
+                                && self.coverage.external.is_none() =>
+                        {
                             match resolve_one_level_symlink(&path) {
                                 Some(resolved)
                                     if !self.coverage.scope.deny.iter().any(|rule| {
@@ -1103,15 +1126,17 @@ impl<'a> Walk<'a> {
                     },
                 };
             if let Some(boundary) = &self.coverage.external {
-                let same_device = |meta: &fs::Metadata| {
+                let same_device = |entry_path: &Path, meta: &fs::Metadata| {
                     metadata_dev(meta)
+                        .or_else(|| platform::volume_serial(entry_path))
                         .zip(boundary.device())
                         .is_some_and(|(a, b)| a == b)
                 };
                 let on_device = match (&metadata, &symlink_entry) {
-                    (Some(meta), _) => same_device(meta),
+                    (Some(meta), _) => same_device(&path, meta),
                     (None, Some((link_meta, resolved))) => {
-                        same_device(link_meta) && same_device(&resolved.metadata)
+                        same_device(&path, link_meta)
+                            && same_device(&resolved.target, &resolved.metadata)
                     }
                     (None, None) => false,
                 };
@@ -1197,6 +1222,7 @@ impl<'a> Walk<'a> {
                     }
                     .filter(|meta| {
                         meta.is_file()
+                            && !platform::is_disallowed_reparse_entry(&path, meta)
                             && resident_content_availability(
                                 platform::availability(&path, meta),
                                 explicit,
@@ -1248,6 +1274,7 @@ impl<'a> Walk<'a> {
             if !descend {
                 continue;
             }
+            debug_assert!(metadata.is_some());
             #[cfg(unix)]
             {
                 let meta = metadata.expect("directory metadata was read");
@@ -1255,8 +1282,16 @@ impl<'a> Walk<'a> {
                     continue;
                 }
             }
-            #[cfg(not(unix))]
-            debug_assert!(metadata.is_some());
+            #[cfg(windows)]
+            {
+                let Some(dir_id) = platform::directory_id(&path) else {
+                    self.gap(&path)?;
+                    continue;
+                };
+                if !self.seen_directories.insert(dir_id) && !is_root {
+                    continue;
+                }
+            }
             if self.coverage.external.is_none()
                 && let Some(children) = platform::bulk_children(&path, &mut self.scratch)
             {
@@ -1510,6 +1545,7 @@ impl<'a> Walk<'a> {
                 && !body.body.is_empty()
                 && fs::symlink_metadata(path).is_ok_and(|m| {
                     m.is_file()
+                        && !platform::is_disallowed_reparse_entry(path, &m)
                         && resident_content_availability(platform::availability(path, &m), false)
                         && version(&m) == current
                 })
@@ -1611,22 +1647,39 @@ fn open_resident_document(
     path: &Path,
     expected: &fs::Metadata,
 ) -> std::io::Result<Option<fs::File>> {
-    use std::os::windows::fs::MetadataExt;
-    let resident = |m: &fs::Metadata| {
-        m.is_file()
-            && !platform::is_windows_reparse_point(m.file_attributes())
-            && platform::availability(path, m) != "placeholder"
-    };
+    let resident =
+        |m: &fs::Metadata| m.is_file() && platform::availability(path, m) != "placeholder";
     if !resident(expected) {
         return Ok(None);
     }
     let preflight = fs::symlink_metadata(path)?;
-    if !resident(&preflight) || stamp(&preflight) != stamp(expected) {
+    if !resident(&preflight) || !stamp_matches(&stamp(expected), &stamp(&preflight)) {
         return Ok(None);
     }
-    let file = fs::File::open(path)?;
+    let preflight_id = platform::windows_file_identity(path)?;
+    if preflight_id.is_directory()
+        || platform::is_disallowed_windows_reparse(
+            preflight_id.file_attributes,
+            preflight_id.reparse_tag,
+        )
+        || platform::dataless_win_attributes(preflight_id.file_attributes)
+    {
+        return Ok(None);
+    }
+    let file = platform::open_no_recall(path)?;
     let opened = file.metadata()?;
-    Ok((resident(&opened) && stamp(&opened) == stamp(expected)).then_some(file))
+    let opened_id = platform::windows_handle_identity(&file)?;
+    let ok = resident(&opened)
+        && !opened_id.is_directory()
+        && opened_id.volume_serial == preflight_id.volume_serial
+        && opened_id.file_id == preflight_id.file_id
+        && !platform::is_disallowed_windows_reparse(
+            opened_id.file_attributes,
+            opened_id.reparse_tag,
+        )
+        && !platform::dataless_win_attributes(opened_id.file_attributes)
+        && stamp_matches(&stamp(expected), &stamp(&opened));
+    Ok(ok.then_some(file))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -2389,7 +2442,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
     fn non_recursive_apply_changes_on_replaced_directory_preserves_nested_children() {
         let fixture = Fixture::new("non-recursive-replace");
@@ -2495,5 +2548,69 @@ mod tests {
             stamp_b,
             "0:36:4096:1700000000:500000000:docx-v1"
         ));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn mark_stale_purges_descendants_without_matching_similar_prefix_siblings() {
+        let fixture = Fixture::new("mark-stale-bounds");
+        let database = fixture.0.join("index.db");
+        let (mut conn, _lease) = open_write(&database, true).unwrap();
+        #[cfg(windows)]
+        let (target, child, sibling, observed_keep) = (
+            r"C:\Users\alice\dir",
+            r"C:\Users\alice\dir\sub\note.txt",
+            r"C:\Users\alice\dir2\keep.txt",
+            r"C:\Users\alice\dir\still-here.txt",
+        );
+        #[cfg(not(windows))]
+        let (target, child, sibling, observed_keep) = (
+            "/Users/alice/dir",
+            "/Users/alice/dir/sub/note.txt",
+            "/Users/alice/dir2/keep.txt",
+            "/Users/alice/dir/still-here.txt",
+        );
+        for (id, path) in [
+            (1_i64, target),
+            (2, child),
+            (3, sibling),
+            (4, observed_keep),
+        ] {
+            conn.execute(
+                "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                 VALUES(?1,?2,'n','file','local','n','','',?2,100)",
+                params![id, path],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+                 VALUES(?1,'n','','',?2)",
+                params![id, path],
+            )
+            .unwrap();
+        }
+        let tx = begin(&mut conn).unwrap();
+        tx.execute("INSERT INTO observed VALUES(4)", []).unwrap();
+        mark_stale(&tx, Path::new(target), true).unwrap();
+        let removed = purge(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(paths(&conn), vec![observed_keep, sibling]);
+        drop((conn, _lease));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_open_resident_document_allows_local_and_rejects_stale_stamp() {
+        let fixture = Fixture::new("open-resident-doc");
+        let file = fixture.0.join("doc.txt");
+        fs::write(&file, b"initial content").unwrap();
+        let meta = fs::symlink_metadata(&file).unwrap();
+        let opened = open_resident_document(&file, &meta).unwrap();
+        assert!(opened.is_some());
+        drop(opened);
+
+        fs::write(&file, b"modified longer content").unwrap();
+        assert!(open_resident_document(&file, &meta).unwrap().is_none());
     }
 }

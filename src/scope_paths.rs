@@ -244,9 +244,12 @@ fn current_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").filter(|value| !value.is_empty()));
     #[cfg(not(windows))]
     let raw = std::env::var_os("HOME").filter(|value| !value.is_empty());
-    raw.map(PathBuf::from)
-        .and_then(|home| crate::absolute(&home).ok())
-        .filter(|home| home.parent().is_some())
+    let home = raw
+        .map(PathBuf::from)
+        .and_then(|home| crate::absolute(&home).ok())?;
+    #[cfg(windows)]
+    let home = crate::platform::filesystem_spelling(&home);
+    home.parent().is_some().then_some(home)
 }
 
 pub(crate) fn home_relative_tail(path: &Path) -> Option<&Path> {
@@ -368,35 +371,39 @@ fn windows_im_documents_tail(path: &Path) -> Option<&Path> {
     .then_some(after_docs)
 }
 
+#[cfg(windows)]
+fn win_scope_ancestor(path: &Path) -> bool {
+    home_appdata_tail(path).is_some_and(|p| p.as_os_str().is_empty())
+        || windows_programdata_tail(path).is_some_and(|p| p.as_os_str().is_empty())
+}
+
+#[cfg(not(windows))]
+fn win_scope_ancestor(_path: &Path) -> bool {
+    false
+}
+
 // These directories must be traversable to reach the allowed subtrees, but
 // the traversal ancestors themselves are not searchable scope entries.
 pub(crate) fn scope_ancestor(path: &Path) -> bool {
-    if path == Path::new("/System")
+    path == Path::new("/System")
         || home_library_tail(path).is_some_and(|p| p.as_os_str().is_empty())
-    {
-        return true;
-    }
-    #[cfg(windows)]
-    if home_appdata_tail(path).is_some_and(|p| p.as_os_str().is_empty())
-        || windows_programdata_tail(path).is_some_and(|p| p.as_os_str().is_empty())
-    {
-        return true;
-    }
+        || win_scope_ancestor(path)
+}
+
+#[cfg(windows)]
+fn win_scoped_system_container(path: &Path) -> bool {
+    home_appdata_tail(path).is_some()
+        || windows_programdata_tail(path).is_some()
+        || windows_im_documents_tail(path).is_some()
+}
+
+#[cfg(not(windows))]
+fn win_scoped_system_container(_path: &Path) -> bool {
     false
 }
 
 pub(crate) fn is_scoped_system_container(path: &Path) -> bool {
-    if home_library_tail(path).is_some() || scope_ancestor(path) {
-        return true;
-    }
-    #[cfg(windows)]
-    if home_appdata_tail(path).is_some()
-        || windows_programdata_tail(path).is_some()
-        || windows_im_documents_tail(path).is_some()
-    {
-        return true;
-    }
-    false
+    home_library_tail(path).is_some() || scope_ancestor(path) || win_scoped_system_container(path)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]

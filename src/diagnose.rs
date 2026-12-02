@@ -180,26 +180,42 @@ enum SemanticTarget<'a> {
     PendingOnly,
 }
 
-pub fn diagnose(database: &Path, path: &Path) -> Diagnosis {
-    if !path.components().any(|c| c == Component::ParentDir)
-        && let Ok(path) = absolute(path)
-        && crate::external::is_external(&path)
-    {
-        return crate::external::diagnose(database, &path)
-            .unwrap_or_else(|| Diagnosis::blocked(Reason::IndexUnavailable));
+fn resolve_target_path(path: &Path) -> Result<PathBuf, Reason> {
+    // A lexical '..' can refer somewhere else when its preceding component is
+    // a symlink. Do not reinterpret such a path as the selected file.
+    if path.as_os_str().is_empty() || path.components().any(|c| c == Component::ParentDir) {
+        return Err(Reason::Unknown);
     }
-    diagnose_catalog(database, path)
+    let abs = absolute(path).map_err(|_| Reason::Unknown)?;
+    Ok(crate::platform::filesystem_spelling(&abs))
+}
+
+fn resolve_database_path(database: &Path) -> Result<PathBuf, Reason> {
+    let abs = absolute(database).map_err(|_| Reason::IndexUnavailable)?;
+    Ok(crate::platform::filesystem_spelling(&abs))
+}
+
+pub fn diagnose(database: &Path, path: &Path) -> Diagnosis {
+    diagnose_for_target(database, path, SemanticTarget::Gemma)
 }
 
 pub fn diagnose_with_model(database: &Path, path: &Path, model_id: &str, dims: usize) -> Diagnosis {
-    if !path.components().any(|c| c == Component::ParentDir)
-        && let Ok(path) = absolute(path)
-        && crate::external::is_external(&path)
-    {
+    diagnose_for_target(database, path, SemanticTarget::Model(model_id, dims))
+}
+
+fn diagnose_for_target(database: &Path, path: &Path, target: SemanticTarget<'_>) -> Diagnosis {
+    #[cfg(target_os = "macos")]
+    let Ok(_io) = crate::platform::NoMaterialization::enter() else {
+        return Diagnosis::blocked(Reason::Unknown);
+    };
+    let Ok(path) = resolve_target_path(path) else {
+        return Diagnosis::blocked(Reason::Unknown);
+    };
+    if crate::external::is_external(&path) {
         return crate::external::diagnose(database, &path)
             .unwrap_or_else(|| Diagnosis::blocked(Reason::IndexUnavailable));
     }
-    diagnose_catalog_with_target(database, path, SemanticTarget::Model(model_id, dims))
+    diagnose_resolved_catalog(database, &path, target)
 }
 
 pub fn diagnose_local_openai(
@@ -213,24 +229,18 @@ pub fn diagnose_local_openai(
         !worker.model().is_empty(),
         "local OpenAI embedding model must not be empty"
     );
-    if !path.components().any(|c| c == Component::ParentDir)
-        && let Ok(abs_path) = absolute(path)
-        && crate::external::is_external(&abs_path)
-    {
-        return Ok(crate::external::diagnose(database, &abs_path)
-            .unwrap_or_else(|| Diagnosis::blocked(Reason::IndexUnavailable)));
-    }
     #[cfg(target_os = "macos")]
     let Ok(_io) = crate::platform::NoMaterialization::enter() else {
         return Ok(Diagnosis::blocked(Reason::Unknown));
     };
-    if path.as_os_str().is_empty() || path.components().any(|c| c == Component::ParentDir) {
-        return Ok(Diagnosis::blocked(Reason::Unknown));
-    }
-    let Ok(path) = absolute(path) else {
+    let Ok(path) = resolve_target_path(path) else {
         return Ok(Diagnosis::blocked(Reason::Unknown));
     };
-    let Ok(database) = absolute(database) else {
+    if crate::external::is_external(&path) {
+        return Ok(crate::external::diagnose(database, &path)
+            .unwrap_or_else(|| Diagnosis::blocked(Reason::IndexUnavailable)));
+    }
+    let Ok(database) = resolve_database_path(database) else {
         return Ok(Diagnosis::blocked(Reason::IndexUnavailable));
     };
     let Ok(conn) = open_read(&database) else {
@@ -260,15 +270,18 @@ fn diagnose_catalog_with_target(
     let Ok(_io) = crate::platform::NoMaterialization::enter() else {
         return Diagnosis::blocked(Reason::Unknown);
     };
-    // A lexical '..' can refer somewhere else when its preceding component is
-    // a symlink. Do not reinterpret such a path as the selected file.
-    if path.as_os_str().is_empty() || path.components().any(|c| c == Component::ParentDir) {
-        return Diagnosis::blocked(Reason::Unknown);
-    }
-    let Ok(path) = absolute(path) else {
+    let Ok(path) = resolve_target_path(path) else {
         return Diagnosis::blocked(Reason::Unknown);
     };
-    let Ok(database) = absolute(database) else {
+    diagnose_resolved_catalog(database, &path, target)
+}
+
+fn diagnose_resolved_catalog(
+    database: &Path,
+    path: &Path,
+    target: SemanticTarget<'_>,
+) -> Diagnosis {
+    let Ok(database) = resolve_database_path(database) else {
         return Diagnosis::blocked(Reason::IndexUnavailable);
     };
     let Ok(conn) = open_read(&database) else {
@@ -277,7 +290,7 @@ fn diagnose_catalog_with_target(
     let Ok(snapshot) = conn.unchecked_transaction() else {
         return Diagnosis::blocked(Reason::IndexUnavailable);
     };
-    inspect_with_target(&snapshot, &database, &path, target)
+    inspect_with_target(&snapshot, &database, path, target)
 }
 
 /// Check one previously presented hit against the committed catalog and the
@@ -319,7 +332,7 @@ fn validate_catalog_hit(
     matched_by: Option<&str>,
 ) -> bool {
     let result = (|| -> crate::Result<bool> {
-        let database = absolute(database)?;
+        let database = crate::platform::filesystem_spelling(&absolute(database)?);
         let conn = open_read(&database)?;
         read_snapshot(&conn, |snapshot| {
             Ok(
@@ -1323,8 +1336,8 @@ mod portable_tests {
         std::fs::write(&stale_doc, "stale cached needle").unwrap();
         let abs_docs = absolute(&docs).unwrap();
         let abs_deleted = absolute(&deleted_doc).unwrap();
-        let abs_stale = absolute(&stale_doc).unwrap();
-        let abs_live = absolute(&live_doc).unwrap();
+        let abs_stale = crate::platform::filesystem_spelling(&absolute(&stale_doc).unwrap());
+        let abs_live = crate::platform::filesystem_spelling(&absolute(&live_doc).unwrap());
         let database = root.join("index.sqlite");
         crate::index::scan(
             &database,
@@ -1359,6 +1372,88 @@ mod portable_tests {
         assert_eq!(text_hits.len(), 1);
         assert_eq!(text_hits[0].path, abs_live.to_string_lossy());
         assert_ne!(text_hits[0].path, abs_stale.to_string_lossy());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn windows_short_path(path: &Path) -> Option<PathBuf> {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetShortPathNameW(
+                lpsz_long_path: *const u16,
+                lpsz_short_path: *mut u16,
+                cch_buffer: u32,
+            ) -> u32;
+        }
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+        if written == 0 || written >= needed {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn diagnose_normalizes_windows_short_8_3_paths_against_indexed_scope() {
+        let root = std::env::temp_dir().join(format!("lumen-diag-short-83-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let docs = root.join("Long Documents Folder");
+        std::fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("Long Note File.txt");
+        std::fs::write(&note, "short 8.3 path regression").unwrap();
+
+        let Some(short_note) = windows_short_path(&note) else {
+            std::fs::remove_dir_all(&root).unwrap();
+            return;
+        };
+        let canonical_note = crate::platform::filesystem_spelling(&absolute(&note).unwrap());
+        if short_note
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&canonical_note.to_string_lossy())
+        {
+            // Volume has 8.3 short names disabled; nothing distinct to test.
+            std::fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+
+        let database = root.join("index.sqlite");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![docs.clone()],
+                documents: true,
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+
+        let diag = diagnose(&database, &short_note);
+        assert_ne!(diag.name, Reason::Excluded);
+        assert_eq!(diag.name, Reason::Indexed);
+        assert_eq!(diag.text, Reason::Indexed);
+        assert_eq!(diag.availability, Some("local"));
+
+        let model_diag = diagnose_with_model(&database, &short_note, "test-model", 8);
+        assert_ne!(model_diag.name, Reason::Excluded);
+        assert_eq!(model_diag.name, Reason::Indexed);
+        assert_eq!(model_diag.text, Reason::Indexed);
+        assert_eq!(model_diag.semantic, Reason::PendingGemma);
+        assert_eq!(model_diag.availability, Some("local"));
 
         std::fs::remove_dir_all(&root).unwrap();
     }

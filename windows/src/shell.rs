@@ -53,6 +53,7 @@ pub fn run_with_options(smoke: bool, onedrive_sample: Option<PathBuf>) -> Result
 }
 
 /// Side-effect commands produced by pure `HostCore` state transitions for the native shell.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostEffect {
     SendToUi(HostToUi),
@@ -238,6 +239,13 @@ impl HostCore {
             dark_mode: self.dark_mode,
             locale: self.locale.clone(),
             index_status: self.engine.status(),
+            captured_context: None,
+            pinned_snippets: Vec::new(),
+            theme_mode: if self.dark_mode {
+                "dark".to_string()
+            } else {
+                "system".to_string()
+            },
         }
     }
 
@@ -341,6 +349,41 @@ impl HostCore {
                 Vec::new()
             }
             UiToHost::PreviewSheetSelect { index } => self.handle_preview_sheet_select(index),
+            UiToHost::HydrateAndPreview { .. }
+            | UiToHost::CancelPreviewHydration
+            | UiToHost::OpenSettings { .. }
+            | UiToHost::RequestSettingsSnapshot
+            | UiToHost::StripCapturedContext
+            | UiToHost::SetThemeMode { .. }
+            | UiToHost::SetLocale { .. }
+            | UiToHost::SetLaunchAtLogin { .. }
+            | UiToHost::SetClipboardConfig { .. }
+            | UiToHost::ClipboardAction { .. }
+            | UiToHost::SetSelectionEnabled { .. }
+            | UiToHost::SetBookmarksEnabled { .. }
+            | UiToHost::SetCurrencyAutoRefresh { .. }
+            | UiToHost::RefreshCurrencyRates
+            | UiToHost::SaveSnippet { .. }
+            | UiToHost::DeleteSnippet { .. }
+            | UiToHost::ToggleSnippetPin { .. }
+            | UiToHost::PickFolderFor { .. }
+            | UiToHost::PickFileForDiagnosis
+            | UiToHost::ApplyIndexScope { .. }
+            | UiToHost::TriggerReindex
+            | UiToHost::VolumeAction { .. }
+            | UiToHost::RemoveQuickSwitchPin { .. }
+            | UiToHost::AddQuickSwitchPin { .. }
+            | UiToHost::SaveAiProvider { .. }
+            | UiToHost::DeleteAiProvider { .. }
+            | UiToHost::SetTranslationTargetLang { .. }
+            | UiToHost::TestAiProvider { .. }
+            | UiToHost::FetchAiModels { .. }
+            | UiToHost::RunAiPrompt { .. }
+            | UiToHost::CancelAiPrompt
+            | UiToHost::ApplyAiResult { .. }
+            | UiToHost::SetScriptsConfig { .. }
+            | UiToHost::RefreshScripts
+            | UiToHost::OpenDataDir => Vec::new(),
         }
     }
 

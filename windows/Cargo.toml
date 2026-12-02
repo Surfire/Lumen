@@ -2,7 +2,7 @@
 
 [package]
 name = "lumen-win"
-version = "0.8.0-alpha.0"
+version = "0.9.0-alpha.0"
 edition = "2024"
 license = "MIT"
 description = "Native Windows launcher and local file/document search UI for Lumen"
@@ -10,6 +10,7 @@ description = "Native Windows launcher and local file/document search UI for Lum
 [dependencies]
 lumen = { path = ".." }
 anyhow = "1"
+rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 quick-xml = "0.42"
@@ -46,4 +47,11 @@ features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Registry",
+    "Win32_Storage_CloudFilters",
+    "Win32_UI_Accessibility",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
 ]

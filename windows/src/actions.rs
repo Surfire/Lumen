@@ -178,6 +178,38 @@ pub fn build_context_actions(
                 destructive: false,
             },
         ],
+        ResultKind::Snippet
+        | ResultKind::ClipboardItem
+        | ResultKind::Dictionary
+        | ResultKind::Translation
+        | ResultKind::QuickAnswer => vec![ContextActionItem {
+            id: "copy_value".to_string(),
+            label: "Copy".to_string(),
+            shortcut: Some("Enter".to_string()),
+            destructive: false,
+        }],
+        ResultKind::Bookmark => vec![
+            ContextActionItem {
+                id: "open_url".to_string(),
+                label: "Open in Browser".to_string(),
+                shortcut: Some("Enter".to_string()),
+                destructive: false,
+            },
+            ContextActionItem {
+                id: "copy_value".to_string(),
+                label: "Copy URL".to_string(),
+                shortcut: None,
+                destructive: false,
+            },
+        ],
+        ResultKind::WindowAction | ResultKind::Script | ResultKind::Settings => {
+            vec![ContextActionItem {
+                id: row.id.clone(),
+                label: row.title.clone(),
+                shortcut: Some("Enter".to_string()),
+                destructive: false,
+            }]
+        }
     }
 }
 
@@ -204,9 +236,17 @@ pub fn activate_result(
             };
             execute_action(action_id, target)
         }
-        ResultKind::Calculation => execute_action("copy_value", target),
-        ResultKind::WebQuicklink => execute_action("open_url", target),
+        ResultKind::Calculation
+        | ResultKind::Snippet
+        | ResultKind::ClipboardItem
+        | ResultKind::Dictionary
+        | ResultKind::Translation
+        | ResultKind::QuickAnswer => execute_action("copy_value", target),
+        ResultKind::WebQuicklink | ResultKind::Bookmark => execute_action("open_url", target),
         ResultKind::SystemAction => execute_action(&row.id, target),
+        ResultKind::WindowAction | ResultKind::Script | ResultKind::Settings => {
+            Ok(ActionOutcome::NoOp)
+        }
     }
 }
 

@@ -1399,7 +1399,19 @@ mod tests {
         );
         drop(opened);
 
-        let canonical_sub = filesystem_spelling(&sub);
+        // Verbatim input preserves its `\\?\` prefix while fixing case.
+        let spelled_verbatim = filesystem_spelling(&sub);
+        assert!(spelled_verbatim.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(
+            filesystem_spelling(&root.join("cameldir").join("MissingTail.txt")),
+            spelled_verbatim.join("MissingTail.txt")
+        );
+
+        // Non-verbatim input stays non-verbatim (no `\\?\`) while fixing case.
+        let non_verbatim_sub = std::env::temp_dir()
+            .join(format!("lumen-win-fs-{}", std::process::id()))
+            .join("CamelDir");
+        let canonical_sub = filesystem_spelling(&non_verbatim_sub);
         assert!(!canonical_sub.to_string_lossy().starts_with(r"\\?\"));
         let wrong_case = canonical_sub
             .parent()

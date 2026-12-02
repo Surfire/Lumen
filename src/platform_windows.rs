@@ -8,7 +8,7 @@ use std::{
         fs::OpenOptionsExt,
         io::{AsRawHandle, RawHandle},
     },
-    path::{Component, Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     ptr::{null, null_mut, without_provenance_mut},
 };
 
@@ -227,9 +227,26 @@ fn encode_extended_wide(path: &Path, append_wildcard: bool) -> Option<Vec<u16>> 
     Some(out)
 }
 
-fn path_from_extended_wide(wide: &[u16]) -> Option<PathBuf> {
+fn has_verbatim_prefix(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                Prefix::Verbatim(_)
+                    | Prefix::VerbatimDisk(_)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::DeviceNS(_)
+            )
+    )
+}
+
+fn path_from_final_wide(wide: &[u16], keep_verbatim: bool) -> Option<PathBuf> {
     if wide.is_empty() {
         return None;
+    }
+    if keep_verbatim {
+        return Some(PathBuf::from(OsString::from_wide(wide)));
     }
     const BACKSLASH: u16 = b'\\' as u16;
     const QMARK: u16 = b'?' as u16;
@@ -508,7 +525,7 @@ pub(super) fn children_on_device(path: &Path, device: Option<u64>) -> io::Result
     }
 }
 
-fn handle_final_path(handle: RawHandle) -> Option<PathBuf> {
+fn handle_final_path(handle: RawHandle, keep_verbatim: bool) -> Option<PathBuf> {
     let mut stack_buf = [0u16; 512];
     let len = unsafe {
         GetFinalPathNameByHandleW(
@@ -522,7 +539,7 @@ fn handle_final_path(handle: RawHandle) -> Option<PathBuf> {
         return None;
     }
     if (len as usize) < stack_buf.len() {
-        return path_from_extended_wide(&stack_buf[..len as usize]);
+        return path_from_final_wide(&stack_buf[..len as usize], keep_verbatim);
     }
     let mut heap_buf = vec![0u16; len as usize + 1];
     let written = unsafe {
@@ -536,10 +553,11 @@ fn handle_final_path(handle: RawHandle) -> Option<PathBuf> {
     if written == 0 || (written as usize) >= heap_buf.len() {
         return None;
     }
-    path_from_extended_wide(&heap_buf[..written as usize])
+    path_from_final_wide(&heap_buf[..written as usize], keep_verbatim)
 }
 
 pub(super) fn filesystem_spelling(path: &Path) -> PathBuf {
+    let keep_verbatim = has_verbatim_prefix(path);
     for prefix in path.ancestors() {
         let Ok(handle) = open_metadata_handle(prefix) else {
             continue;
@@ -549,7 +567,7 @@ pub(super) fn filesystem_spelling(path: &Path) -> PathBuf {
         {
             continue;
         }
-        if let Some(mut canonical) = handle_final_path(handle.0) {
+        if let Some(mut canonical) = handle_final_path(handle.0, keep_verbatim) {
             let suffix = path.strip_prefix(prefix).expect("ancestor prefix");
             for component in suffix.components() {
                 match component {

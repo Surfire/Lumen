@@ -1824,6 +1824,11 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
         #[cfg(windows)]
         {
             use crate::hotkey::HotKeyRegistration;
+            use windows::Win32::Foundation::ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION;
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+            };
+
             let default_reg = HotKeyRegistration::register(None, 0x4C56, parsed_alt);
             let default_status = default_reg.status().clone();
             drop(default_reg);
@@ -1848,23 +1853,69 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
                     break;
                 }
             }
+
+            let mut skipped_session0 = false;
             if !roundtrip_ok {
-                anyhow::bail!(
-                    "failed RegisterHotKey/UnregisterHotKey roundtrip on all ephemeral keys"
-                );
-            }
-            serde_json::json!({
-                "ok": true,
-                "parsed": [parsed_alt.format_shortcut(), parsed_ctrl_shift.format_shortcut()],
-                "default_alt_space": {
-                    "active": default_status.active,
-                    "conflict": default_status.conflict,
-                },
-                "ephemeral_roundtrip": {
-                    "active": roundtrip_ok,
-                    "shortcut": roundtrip_shortcut,
+                let probe_cfg = HotKeyConfig::parse("Ctrl+Shift+Alt+F9").unwrap_or(parsed_alt);
+                let probe = unsafe {
+                    RegisterHotKey(
+                        None,
+                        0x4C6F,
+                        HOT_KEY_MODIFIERS(probe_cfg.modifiers) | MOD_NOREPEAT,
+                        probe_cfg.vk,
+                    )
+                };
+                match probe {
+                    Ok(()) => {
+                        unsafe {
+                            let _ = UnregisterHotKey(None, 0x4C6F);
+                        }
+                        roundtrip_ok = true;
+                        roundtrip_shortcut = probe_cfg.format_shortcut();
+                    }
+                    Err(err)
+                        if err.code()
+                            == windows::core::HRESULT::from_win32(
+                                ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION.0,
+                            ) =>
+                    {
+                        skipped_session0 = true;
+                    }
+                    Err(err) => {
+                        anyhow::bail!(
+                            "failed RegisterHotKey/UnregisterHotKey roundtrip on all ephemeral keys: {err}"
+                        );
+                    }
                 }
-            })
+            }
+
+            if skipped_session0 {
+                serde_json::json!({
+                    "ok": true,
+                    "interactive_session": false,
+                    "skipped_session0": true,
+                    "parsed": [parsed_alt.format_shortcut(), parsed_ctrl_shift.format_shortcut()],
+                    "default_alt_space": {
+                        "active": default_status.active,
+                        "conflict": default_status.conflict,
+                    },
+                })
+            } else {
+                serde_json::json!({
+                    "ok": true,
+                    "interactive_session": true,
+                    "skipped_session0": false,
+                    "parsed": [parsed_alt.format_shortcut(), parsed_ctrl_shift.format_shortcut()],
+                    "default_alt_space": {
+                        "active": default_status.active,
+                        "conflict": default_status.conflict,
+                    },
+                    "ephemeral_roundtrip": {
+                        "active": roundtrip_ok,
+                        "shortcut": roundtrip_shortcut,
+                    }
+                })
+            }
         }
         #[cfg(not(windows))]
         {

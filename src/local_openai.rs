@@ -25,6 +25,7 @@ const MAX_PASSAGE_BYTES: usize = 8192;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const BATCH_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_ATTEMPT_CAP: Duration = Duration::from_secs(5);
+const MULTI_ADDR_CONNECT_CAP: Duration = Duration::from_millis(300);
 pub(crate) const PASSAGE_BATCH: usize = 16;
 const PASSAGE_BATCH_BYTES: usize = 12_000;
 
@@ -773,6 +774,15 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     }
 }
 
+fn connect_attempt_timeout(left: Duration, addrs_left: usize) -> Duration {
+    if addrs_left > 1 {
+        let share = (left / addrs_left as u32).max(Duration::from_millis(1));
+        share.min(left).min(MULTI_ADDR_CONNECT_CAP)
+    } else {
+        left.min(CONNECT_ATTEMPT_CAP)
+    }
+}
+
 enum EndpointStream {
     Tcp(TcpStream),
     #[cfg(unix)]
@@ -784,13 +794,13 @@ impl EndpointStream {
         match endpoint {
             ValidatedEndpoint::Http { host, addrs, .. } => {
                 let mut last_err = None;
-                for addr in addrs {
+                for (idx, addr) in addrs.iter().enumerate() {
                     ensure!(
                         addr.ip().is_loopback(),
                         "refusing non-loopback connection target {}",
                         addr.ip()
                     );
-                    let timeout = remaining(deadline)?.min(CONNECT_ATTEMPT_CAP);
+                    let timeout = connect_attempt_timeout(remaining(deadline)?, addrs.len() - idx);
                     match TcpStream::connect_timeout(addr, timeout) {
                         Ok(stream) => return Ok(Self::Tcp(stream)),
                         Err(err) => last_err = Some(err),
@@ -1579,5 +1589,63 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "probe_with_timeout exceeded bound ({elapsed:?}): {err:#}"
         );
+    }
+
+    #[test]
+    fn connect_splits_budget_and_falls_back_across_loopback_addrs() {
+        assert_eq!(
+            connect_attempt_timeout(Duration::from_millis(1500), 2),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            connect_attempt_timeout(Duration::from_millis(200), 2),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            connect_attempt_timeout(Duration::from_secs(30), 1),
+            CONNECT_ATTEMPT_CAP
+        );
+
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let dead_port = {
+            let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+            dead.local_addr().unwrap().port()
+        };
+        let dead_addr = SocketAddr::from(([127, 0, 0, 1], dead_port));
+        let server = thread::spawn(move || {
+            let (mut stream, _) = live.accept().unwrap();
+            let (req_line, _headers, body) = read_test_request(&mut stream);
+            assert_eq!(req_line, "POST /v1/embeddings HTTP/1.1");
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["model"], "multi-addr");
+            let v = [0.25_f32, 0.5, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0];
+            let payload =
+                serde_json::to_string(&serde_json::json!({"data":[{"index":0,"embedding":v}]}))
+                    .unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = stream.flush();
+        });
+
+        let worker = LocalOpenAiWorker {
+            endpoint: ValidatedEndpoint::Http {
+                host: "localhost".into(),
+                addrs: vec![dead_addr, live_addr],
+                base_path: String::new(),
+            },
+            model: "multi-addr".into(),
+            api_key: None,
+        };
+        let (model_id, dims) = worker
+            .probe_with_timeout(Duration::from_millis(1500))
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(model_id, "openai-local:multi-addr@8");
+        assert_eq!(dims, 8);
     }
 }

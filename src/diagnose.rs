@@ -27,64 +27,103 @@ use std::{
     },
 };
 
+#[cfg(target_os = "macos")]
+fn can_enumerate_dir(path: &Path) -> bool {
+    crate::watch::can_enumerate(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn can_enumerate_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || crate::platform::availability(path, &meta) == "placeholder"
+    {
+        return false;
+    }
+    let Ok(mut entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    entries.next().is_none_or(|entry| entry.is_ok())
+}
+
+#[cfg(target_os = "macos")]
+fn can_read_resident_document(path: &Path, stamp: Option<&str>) -> bool {
+    crate::watch::can_read_document(path, stamp)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn can_read_resident_document(path: &Path, stamp: Option<&str>) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file()
+        || !resident_content_availability(crate::platform::availability(path, &metadata), true)
+        || !stamp.is_none_or(|expected| {
+            crate::index::stamp_matches(expected, &crate::index::stamp(&metadata))
+        })
+    {
+        return false;
+    }
+    crate::index::check_document_access(path, &metadata).unwrap_or(false)
+}
+
 /// Guard the startup snapshot against out-of-band access changes, including
 /// privacy-policy revocation which may not produce any filesystem event.
 pub fn verify_cached_access(hits: &mut Vec<crate::Hit>) {
-    #[cfg(not(target_os = "macos"))]
-    hits.clear();
     #[cfg(target_os = "macos")]
-    {
-        let Ok(_io) = crate::platform::NoMaterialization::enter() else {
-            hits.clear();
-            return;
+    let Ok(_io) = crate::platform::NoMaterialization::enter() else {
+        hits.clear();
+        return;
+    };
+    let mut directory_access = std::collections::HashMap::<PathBuf, bool>::new();
+    let mut can_enumerate = |dir: &Path| -> bool {
+        *directory_access
+            .entry(dir.into())
+            .or_insert_with(|| can_enumerate_dir(dir))
+    };
+    hits.retain(|hit| {
+        let path = Path::new(&hit.path);
+        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+            return false;
+        }
+        let directory = hit.kind == "directory";
+        if !directory && hit.kind != "file" {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
         };
-        let mut directory_access = std::collections::HashMap::<PathBuf, bool>::new();
-        hits.retain(|hit| {
-            let path = Path::new(&hit.path);
-            if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        for ancestor in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            if !can_enumerate(ancestor) {
                 return false;
             }
-            let directory = hit.kind == "directory";
-            if !directory && hit.kind != "file" {
-                return false;
-            }
-            let Some(parent) = path.parent() else {
-                return false;
-            };
-            for ancestor in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
-                if !*directory_access
-                    .entry(ancestor.into())
-                    .or_insert_with(|| crate::watch::can_enumerate(ancestor))
-                {
-                    return false;
-                }
-            }
-            let Ok(live) = selected_metadata(path, directory) else {
-                return false;
-            };
-            if live.path != path || live.availability != hit.availability {
-                return false;
-            }
-            if directory
-                && live.symlink_target.is_none()
-                && live.availability != "placeholder"
-                && !*directory_access
-                    .entry(path.into())
-                    .or_insert_with(|| crate::watch::can_enumerate(path))
-            {
-                return false;
-            }
-            if hit.snippet.is_some() || hit.document_stamp.is_some() {
-                return hit.document_stamp.as_deref().is_some_and(|expected| {
-                    live.stamp
-                        .as_deref()
-                        .is_some_and(|actual| crate::index::stamp_matches(expected, actual))
-                        && crate::watch::can_read_document(path, Some(expected))
-                });
-            }
-            true
-        });
-    }
+        }
+        let Ok(live) = selected_metadata(path, directory) else {
+            return false;
+        };
+        if live.path != path || live.availability != hit.availability {
+            return false;
+        }
+        if directory
+            && live.symlink_target.is_none()
+            && live.availability != "placeholder"
+            && !can_enumerate(path)
+        {
+            return false;
+        }
+        if hit.snippet.is_some() || hit.document_stamp.is_some() {
+            return hit.document_stamp.as_deref().is_some_and(|expected| {
+                live.stamp
+                    .as_deref()
+                    .is_some_and(|actual| crate::index::stamp_matches(expected, actual))
+                    && can_read_resident_document(path, Some(expected))
+            });
+        }
+        true
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1265,6 +1304,61 @@ mod portable_tests {
 
         let missing = diagnose(&database, &abs_docs.join("missing.txt"));
         assert_eq!(missing.name, Reason::Missing);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn verify_cached_access_keeps_live_hits_and_drops_deleted_or_stale_hits() {
+        let root =
+            std::env::temp_dir().join(format!("lumen-diag-verify-cached-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let live_doc = docs.join("match-live.txt");
+        let deleted_doc = docs.join("match-deleted.txt");
+        let stale_doc = docs.join("stale-doc.txt");
+        std::fs::write(&live_doc, "portable cached access needle").unwrap();
+        std::fs::write(&deleted_doc, "portable cached access needle").unwrap();
+        std::fs::write(&stale_doc, "stale cached needle").unwrap();
+        let abs_docs = absolute(&docs).unwrap();
+        let abs_deleted = absolute(&deleted_doc).unwrap();
+        let abs_stale = absolute(&stale_doc).unwrap();
+        let abs_live = absolute(&live_doc).unwrap();
+        let database = root.join("index.sqlite");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![abs_docs],
+                documents: true,
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+
+        let mut session = crate::SearchSession::open(&database).unwrap();
+        let mut name_hits = session.search("match", crate::Mode::Name, 10).unwrap();
+        let mut text_hits = session.search("needle", crate::Mode::Text, 10).unwrap();
+        drop(session);
+
+        assert_eq!(name_hits.len(), 2);
+        assert_eq!(text_hits.len(), 3);
+
+        std::fs::remove_file(&abs_deleted).unwrap();
+        std::fs::write(
+            &abs_stale,
+            "modified content with different length and stamp",
+        )
+        .unwrap();
+
+        verify_cached_access(&mut name_hits);
+        assert_eq!(name_hits.len(), 1);
+        assert_eq!(name_hits[0].path, abs_live.to_string_lossy());
+
+        verify_cached_access(&mut text_hits);
+        assert_eq!(text_hits.len(), 1);
+        assert_eq!(text_hits[0].path, abs_live.to_string_lossy());
+        assert_ne!(text_hits[0].path, abs_stale.to_string_lossy());
 
         std::fs::remove_dir_all(&root).unwrap();
     }

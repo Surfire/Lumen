@@ -1,5 +1,8 @@
 //! Owns a pinned llama.cpp child over a private Unix socket.
-use crate::model::{Role, Unencodable};
+use crate::{
+    model::{Role, Unencodable},
+    semantic::http_pool,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 #[cfg(unix)]
@@ -47,14 +50,22 @@ const MAX_CACHE_BYTES: u64 = 64 * 1024;
 #[cfg(unix)]
 const MAX_FRAME: usize = 2 * 1024 * 1024;
 #[cfg(unix)]
+const RESPONSE_LIMITS: http_pool::ResponseLimits = http_pool::ResponseLimits {
+    label: "Gemma",
+    max_headers: 64 * 1024,
+    max_body: MAX_FRAME,
+    max_chunk_line: 4096,
+    max_trailers: 16 * 1024,
+    reject_redirects: true,
+};
+#[cfg(unix)]
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PASSAGE_BYTES: usize = 8192;
 /// Passages sent per `POST /v1/embeddings` request.
 pub(crate) const PASSAGE_BATCH: usize = 16;
-const PASSAGE_BATCH_BYTES: usize = 12_000;
-#[cfg(any(unix, test))]
-const PARALLEL_SLOTS: usize = 2;
+const PASSAGE_BATCH_BYTES: usize = 24_000;
+pub(crate) const PARALLEL_SLOTS: usize = 2;
 #[cfg(any(unix, test))]
 const SLOT_CONTEXT: usize = 2048;
 pub(crate) const IMAGE_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -222,6 +233,7 @@ impl GemmaModel {
             private,
             socket,
             key,
+            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
         };
         // The shell monitors the write end owned solely by Lumen. It reaps the
         // runtime after EOF, including when the launcher cancels Lumen by signal.
@@ -604,6 +616,8 @@ pub(crate) struct GemmaWorker {
     socket: PathBuf,
     #[cfg(unix)]
     key: String,
+    #[cfg(unix)]
+    pool: http_pool::HttpPool<UnixStream>,
 }
 
 impl GemmaWorker {
@@ -697,48 +711,25 @@ impl GemmaWorker {
         Ok(results.into_inner().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Encodes passages in batched requests. `None` marks an unencodable
-    /// passage; `Err` is a hard runtime failure.
+    /// Encodes passages in batched requests across up to `PARALLEL_SLOTS`
+    /// concurrent connections. `None` marks an unencodable passage; `Err` is a
+    /// hard runtime failure.
     pub(crate) fn encode_passages(&mut self, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>> {
-        let mut vectors = vec![None; texts.len()];
-        let valid: Vec<usize> = (0..texts.len()).filter(|&i| encodable(texts[i])).collect();
-        let mut start = 0;
-        while start < valid.len() {
-            let mut end = start;
-            let mut bytes = 0;
-            while end < valid.len()
-                && end - start < PASSAGE_BATCH
-                && (end == start || bytes + texts[valid[end]].len() <= PASSAGE_BATCH_BYTES)
-            {
-                bytes += texts[valid[end]].len();
-                end += 1;
-            }
-            let group: Vec<&str> = valid[start..end].iter().map(|&i| texts[i]).collect();
-            for (&i, vector) in valid[start..end].iter().zip(self.encode_bisect(&group)?) {
-                vectors[i] = vector;
-            }
-            start = end;
-        }
-        Ok(vectors)
-    }
-
-    // Split rejected requests so one unencodable passage never fails its neighbors.
-    fn encode_bisect(&self, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>> {
-        let inputs: Vec<String> = texts
-            .iter()
-            .map(|text| format!("title: none | text: {text}"))
-            .collect();
-        let timeout = ENCODE_TIMEOUT + Duration::from_secs(2) * texts.len() as u32;
-        match self.embed(serde_json::json!(inputs), texts.len(), timeout) {
-            Err(error) if error.is::<Unencodable>() && texts.len() == 1 => Ok(vec![None]),
-            Err(error) if error.is::<Unencodable>() => {
-                let mid = texts.len() / 2;
-                let mut vectors = self.encode_bisect(&texts[..mid])?;
-                vectors.extend(self.encode_bisect(&texts[mid..])?);
-                Ok(vectors)
-            }
-            result => Ok(result?.into_iter().map(Some).collect()),
-        }
+        http_pool::encode_passages_concurrent(
+            texts,
+            PASSAGE_BATCH,
+            PASSAGE_BATCH_BYTES,
+            PARALLEL_SLOTS,
+            encodable,
+            |slice| {
+                let inputs: Vec<String> = slice
+                    .iter()
+                    .map(|text| format!("title: none | text: {text}"))
+                    .collect();
+                let timeout = ENCODE_TIMEOUT + Duration::from_secs(2) * slice.len() as u32;
+                self.embed(serde_json::json!(inputs), slice.len(), timeout)
+            },
+        )
     }
 
     fn encode_input(&self, input: serde_json::Value, timeout: Duration) -> Result<Vec<f32>> {
@@ -831,66 +822,45 @@ impl GemmaWorker {
 
     #[cfg(unix)]
     fn request(&self, route: &str, payload: &[u8], deadline: Instant) -> Result<(u16, Vec<u8>)> {
-        let mut stream = UnixStream::connect(&self.socket)?;
-        stream.set_write_timeout(Some(remaining(deadline)?))?;
+        let mut request = Vec::with_capacity(256 + payload.len());
         write!(
-            stream,
-            "{route} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            request,
+            "{route} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             self.key,
             payload.len()
         )?;
-        stream.set_write_timeout(Some(remaining(deadline)?))?;
-        stream.write_all(payload)?;
-        let mut response = Vec::new();
-        let mut buffer = [0; 8192];
-        loop {
-            // macOS rejects socket options with EINVAL once the server has hung
-            // up; buffered reply bytes and EOF remain readable without blocking.
-            match stream.set_read_timeout(Some(remaining(deadline)?)) {
-                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
-                result => result?,
-            }
-            let count = stream.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            ensure!(
-                response.len() + count <= MAX_FRAME,
-                "Gemma reply exceeded its frame limit"
-            );
-            response.extend_from_slice(&buffer[..count]);
-        }
-        let end = response
-            .windows(4)
-            .position(|bytes| bytes == b"\r\n\r\n")
-            .context("invalid Gemma response headers")?;
-        let headers = std::str::from_utf8(&response[..end])?;
-        let mut lines = headers.split("\r\n");
-        let mut status_line = lines.next().unwrap_or_default().split_whitespace();
-        ensure!(
-            status_line.next() == Some("HTTP/1.1"),
-            "invalid Gemma HTTP version"
-        );
-        let status = status_line
-            .next()
-            .context("missing Gemma response status")?
-            .parse()?;
-        let length = lines
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("Content-Length")
-                    .then_some(value.trim())
-            })
-            .context("missing Gemma response length")?
-            .parse::<usize>()?;
-        let body = response.split_off(end + 4);
-        ensure!(body.len() == length, "truncated Gemma response body");
-        Ok((status, body))
+        request.extend_from_slice(payload);
+        http_pool::send_request(
+            &self.pool,
+            |_dl| UnixStream::connect(&self.socket).map_err(Into::into),
+            &request,
+            deadline,
+            &RESPONSE_LIMITS,
+        )
     }
 
     #[cfg(not(unix))]
     fn request(&self, _route: &str, _payload: &[u8], _deadline: Instant) -> Result<(u16, Vec<u8>)> {
         bail!("Gemma requires Apple Silicon macOS")
+    }
+}
+
+#[cfg(unix)]
+impl http_pool::HttpStream for UnixStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_read_timeout(self, timeout)
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_write_timeout(self, timeout)
+    }
+
+    fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read(buf)
+    }
+
+    fn write_raw(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write(buf)
     }
 }
 
@@ -922,21 +892,9 @@ fn image_base64(bytes: &[u8]) -> String {
 }
 
 #[cfg(unix)]
-fn remaining(deadline: Instant) -> io::Result<Duration> {
-    let time = deadline.saturating_duration_since(Instant::now());
-    if time.is_zero() {
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Gemma inference deadline elapsed",
-        ))
-    } else {
-        Ok(time)
-    }
-}
-
-#[cfg(unix)]
 impl Drop for GemmaWorker {
     fn drop(&mut self) {
+        self.pool.clear();
         if let Some(mut owner) = self.owner.take() {
             drop(owner.stdin.take());
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -1200,6 +1158,7 @@ mod tests {
             private,
             socket,
             key: "test".into(),
+            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
         };
         (worker, received)
     }
@@ -1235,6 +1194,7 @@ mod tests {
             private,
             socket,
             key: "test".into(),
+            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
         }
     }
 
@@ -1291,14 +1251,29 @@ mod tests {
                 assert_eq!(vector[k], 1.0, "item {k} must keep its own vector");
             }
         }
-        // 18 locally valid passages: a 16-item request bisects down to the one
-        // rejected passage, then the 2 remaining passages share one request.
+        // 18 locally valid passages: the 16-item sub-batch bisects down to the
+        // one rejected passage while the 2 remaining passages run concurrently
+        // on the second slot.
         let sent: Vec<usize> = sizes.try_iter().collect();
-        assert_eq!(sent, [16, 8, 4, 4, 2, 1, 1, 2, 8, 2]);
+        let mut has_expected_bisect = false;
+        for (idx, &size) in sent.iter().enumerate() {
+            if size == 2 {
+                let mut rest = sent.clone();
+                rest.remove(idx);
+                if rest == [16, 8, 4, 4, 2, 1, 1, 2, 8] {
+                    has_expected_bisect = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            has_expected_bisect,
+            "expected [16, 8, 4, 4, 2, 1, 1, 2, 8] plus concurrent [2], got {sent:?}"
+        );
 
-        // Requests stay below the UTF-8 byte budget.
+        // Requests stay below the UTF-8 byte budget (24_000 bytes).
         let padded: Vec<String> = (0..4)
-            .map(|k| format!("t{k} {}", "y".repeat(5000)))
+            .map(|k| format!("t{k} {}", "y".repeat(8050)))
             .collect();
         let refs: Vec<&str> = padded.iter().map(String::as_str).collect();
         let vectors = worker.encode_passages(&refs).unwrap();
@@ -1567,5 +1542,277 @@ mod tests {
             ))
         );
         assert_eq!(macos_default_home_from(None), None);
+    }
+
+    #[cfg(unix)]
+    fn try_read_http_input(stream: &mut UnixStream) -> Option<Vec<serde_json::Value>> {
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::new(stream);
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).ok()? == 0 {
+            return None;
+        }
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_length = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0_u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body).ok()?;
+        }
+        let json: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        serde_json::from_value(json["input"].clone()).ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keep_alive_pool_reuses_unix_socket_and_retries_stale_socket_once() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, mpsc};
+
+        // 1. Keep-Alive reuse across multiple requests on one Unix socket.
+        let private = PathBuf::from(format!(
+            "/private/tmp/lumen-gemma-ka-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&private);
+        DirBuilder::new().mode(0o700).create(&private).unwrap();
+        let socket = private.join("worker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let requests_srv = requests.clone();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::AcqRel);
+            while let Some(values) = try_read_http_input(&mut stream) {
+                requests_srv.fetch_add(1, Ordering::AcqRel);
+                let inputs: Vec<String> = values
+                    .into_iter()
+                    .map(|v| serde_json::from_value(v).unwrap())
+                    .collect();
+                let reply = rows(&inputs, |i| i);
+                write_http_reply(&mut stream, 200, &reply);
+            }
+        });
+
+        let mut worker = GemmaWorker {
+            owner: None,
+            private: private.clone(),
+            socket: socket.clone(),
+            key: "test".into(),
+            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+        };
+        assert_eq!(worker.encode(Role::Passage, "t1").unwrap()[1], 1.0);
+        assert_eq!(
+            worker.encode_passages(&["t2", "t3"]).unwrap()[1]
+                .as_ref()
+                .unwrap()[3],
+            1.0
+        );
+        assert_eq!(worker.encode(Role::Passage, "t4").unwrap()[4], 1.0);
+        assert_eq!(accepts.load(Ordering::Acquire), 1);
+        assert_eq!(requests.load(Ordering::Acquire), 3);
+        assert_eq!(worker.pool.idle_len(), 1);
+        drop(worker);
+        server.join().unwrap();
+
+        // 2. Stale pooled socket closed before request 2 retries once; Connection: close is not pooled.
+        let private2 = PathBuf::from(format!(
+            "/private/tmp/lumen-gemma-stale-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&private2);
+        DirBuilder::new().mode(0o700).create(&private2).unwrap();
+        let socket2 = private2.join("worker.sock");
+        let listener2 = UnixListener::bind(&socket2).unwrap();
+        let stale_accepts = Arc::new(AtomicUsize::new(0));
+        let stale_accepts_srv = stale_accepts.clone();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+
+        let server2 = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener2.accept().unwrap();
+                stale_accepts_srv.fetch_add(1, Ordering::AcqRel);
+                let values = try_read_http_input(&mut stream).unwrap();
+                let inputs: Vec<String> = values
+                    .into_iter()
+                    .map(|v| serde_json::from_value(v).unwrap())
+                    .collect();
+                let body = rows(&inputs, |i| i);
+                if idx == 1 {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                } else {
+                    write_http_reply(&mut stream, 200, &body);
+                }
+                drop(stream);
+                if idx == 0 {
+                    let _ = dropped_tx.send(());
+                }
+            }
+        });
+
+        let mut worker2 = GemmaWorker {
+            owner: None,
+            private: private2,
+            socket: socket2,
+            key: "test".into(),
+            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+        };
+        assert_eq!(worker2.encode(Role::Passage, "t1").unwrap()[1], 1.0);
+        assert_eq!(worker2.pool.idle_len(), 1);
+        dropped_rx.recv().unwrap();
+        // Retries stale pooled stream once and respects Connection: close on reply 2.
+        assert_eq!(worker2.encode(Role::Passage, "t2").unwrap()[2], 1.0);
+        assert_eq!(worker2.pool.idle_len(), 0);
+        assert_eq!(worker2.encode(Role::Passage, "t3").unwrap()[3], 1.0);
+        assert_eq!(stale_accepts.load(Ordering::Acquire), 3);
+        drop(worker2);
+        server2.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dual_slot_concurrent_encode_passages_overlaps_and_preserves_order_and_bisect() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::{Arc, Condvar};
+
+        let private = PathBuf::from(format!(
+            "/private/tmp/lumen-gemma-dual-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&private);
+        DirBuilder::new().mode(0o700).create(&private).unwrap();
+        let socket = private.join("worker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pair = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+        let accepts_srv = accepts.clone();
+        let stop_srv = stop.clone();
+        let pair_srv = pair.clone();
+
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        accepts_srv.fetch_add(1, Ordering::AcqRel);
+                        let pair_conn = pair_srv.clone();
+                        handlers.push(thread::spawn(move || {
+                            while let Some(values) = try_read_http_input(&mut stream) {
+                                let inputs: Vec<String> = values
+                                    .into_iter()
+                                    .map(|v| serde_json::from_value(v).unwrap())
+                                    .collect();
+                                if inputs.len() >= 15 {
+                                    let (lock, cvar) = &*pair_conn;
+                                    let mut state = lock.lock().unwrap();
+                                    state.0 += 1;
+                                    if state.0 >= 2 {
+                                        state.1 = true;
+                                        cvar.notify_all();
+                                    } else {
+                                        let (guard, _) = cvar
+                                            .wait_timeout_while(
+                                                state,
+                                                Duration::from_secs(2),
+                                                |s| !s.1,
+                                            )
+                                            .unwrap();
+                                        drop(guard);
+                                    }
+                                }
+                                let (status, body) = if inputs.iter().any(|s| s.ends_with("BAD")) {
+                                    (
+                                        400,
+                                        r#"{"error":{"message":"input exceeds the context size"}}"#
+                                            .to_owned(),
+                                    )
+                                } else if inputs.iter().any(|s| s.ends_with("HUGE")) {
+                                    (
+                                        500,
+                                        r#"{"error":{"message":"input is too large to process"}}"#
+                                            .to_owned(),
+                                    )
+                                } else {
+                                    (200, rows(&inputs, |i| i))
+                                };
+                                write_http_reply(&mut stream, status, &body);
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let mut worker = GemmaWorker {
+            owner: None,
+            private,
+            socket,
+            key: "test".into(),
+            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
+        };
+        let texts: Vec<String> = (0..32)
+            .map(|k| match k {
+                4 => "   ".into(),
+                9 => "t9 HUGE".into(),
+                21 => "t21 BAD".into(),
+                _ => format!("t{k}"),
+            })
+            .collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let vectors = worker.encode_passages(&refs).unwrap();
+
+        assert!(
+            pair.0.lock().unwrap().1,
+            "expected dual-slot concurrent execution"
+        );
+        assert_eq!(accepts.load(Ordering::Acquire), 2);
+        assert_eq!(worker.pool.idle_len(), 2);
+        assert_eq!(vectors.len(), 32);
+        for (k, vec_opt) in vectors.iter().enumerate() {
+            if [4, 9, 21].contains(&k) {
+                assert!(vec_opt.is_none(), "slot {k} must be skipped");
+            } else {
+                assert_eq!(vec_opt.as_ref().unwrap()[k], 1.0, "slot {k} out of order");
+            }
+        }
+
+        drop(worker);
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
     }
 }

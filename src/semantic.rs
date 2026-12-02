@@ -593,6 +593,594 @@ fn gemma_limit() -> i64 {
     vector_limit(gemma::DIMENSIONS as i64)
 }
 
+pub(crate) mod http_pool {
+    use crate::model::Unencodable;
+    use anyhow::{Context, Result, ensure};
+    use std::{
+        io,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    pub(crate) trait HttpStream: Sized {
+        fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+        fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+        fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+        fn write_raw(&mut self, buf: &[u8]) -> io::Result<usize>;
+    }
+
+    pub(crate) struct HttpPool<S> {
+        idle: Mutex<Vec<S>>,
+        max_idle: usize,
+    }
+
+    impl<S> HttpPool<S> {
+        pub(crate) const fn new(max_idle: usize) -> Self {
+            Self {
+                idle: Mutex::new(Vec::new()),
+                max_idle,
+            }
+        }
+
+        pub(crate) fn pop(&self) -> Option<S> {
+            self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        }
+
+        pub(crate) fn put(&self, stream: S) {
+            let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < self.max_idle {
+                guard.push(stream);
+            }
+        }
+
+        pub(crate) fn clear(&self) {
+            self.idle.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+
+        #[cfg(test)]
+        pub(crate) fn idle_len(&self) -> usize {
+            self.idle.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+    }
+
+    pub(crate) struct ResponseLimits {
+        pub(crate) label: &'static str,
+        pub(crate) max_headers: usize,
+        pub(crate) max_body: usize,
+        pub(crate) max_chunk_line: usize,
+        pub(crate) max_trailers: usize,
+        pub(crate) reject_redirects: bool,
+    }
+
+    enum AttemptError {
+        RetryableStale(anyhow::Error),
+        Fatal(anyhow::Error),
+    }
+
+    impl From<anyhow::Error> for AttemptError {
+        fn from(err: anyhow::Error) -> Self {
+            Self::Fatal(err)
+        }
+    }
+
+    fn is_stale_io_error(err: &io::Error) -> bool {
+        matches!(
+            err.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+        )
+    }
+
+    fn remaining(deadline: Instant, label: &str) -> io::Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{label} request deadline elapsed"),
+            ))
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn read_chunk<S: HttpStream>(
+        stream: &mut S,
+        buf: &mut [u8],
+        deadline: Instant,
+        label: &str,
+    ) -> io::Result<usize> {
+        loop {
+            // macOS rejects socket options with EINVAL once the peer has hung up;
+            // buffered reply bytes and EOF remain readable without blocking.
+            match stream.set_read_timeout(Some(remaining(deadline, label)?)) {
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => {}
+                result => result?,
+            }
+            match stream.read_raw(buf) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+
+    fn write_all_deadline<S: HttpStream>(
+        stream: &mut S,
+        mut data: &[u8],
+        deadline: Instant,
+        label: &str,
+    ) -> io::Result<()> {
+        while !data.is_empty() {
+            match stream.set_write_timeout(Some(remaining(deadline, label)?)) {
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => {}
+                result => result?,
+            }
+            match stream.write_raw(data) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        format!("failed to write request to {label} endpoint"),
+                    ));
+                }
+                Ok(n) => data = &data[n..],
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn send_request<S: HttpStream>(
+        pool: &HttpPool<S>,
+        connect: impl Fn(Instant) -> Result<S>,
+        request_bytes: &[u8],
+        deadline: Instant,
+        limits: &ResponseLimits,
+    ) -> Result<(u16, Vec<u8>)> {
+        if let Some(mut pooled) = pool.pop() {
+            match send_once(&mut pooled, request_bytes, deadline, limits, true) {
+                Ok((status, body, keep_alive)) => {
+                    if keep_alive {
+                        pool.put(pooled);
+                    }
+                    return Ok((status, body));
+                }
+                Err(AttemptError::RetryableStale(_)) => {
+                    drop(pooled);
+                }
+                Err(AttemptError::Fatal(err)) => return Err(err),
+            }
+        }
+        let mut fresh = connect(deadline)?;
+        match send_once(&mut fresh, request_bytes, deadline, limits, false) {
+            Ok((status, body, keep_alive)) => {
+                if keep_alive {
+                    pool.put(fresh);
+                }
+                Ok((status, body))
+            }
+            Err(AttemptError::RetryableStale(err) | AttemptError::Fatal(err)) => Err(err),
+        }
+    }
+
+    fn send_once<S: HttpStream>(
+        stream: &mut S,
+        request_bytes: &[u8],
+        deadline: Instant,
+        limits: &ResponseLimits,
+        from_pool: bool,
+    ) -> std::result::Result<(u16, Vec<u8>, bool), AttemptError> {
+        if let Err(err) = write_all_deadline(stream, request_bytes, deadline, limits.label) {
+            if from_pool && is_stale_io_error(&err) {
+                return Err(AttemptError::RetryableStale(err.into()));
+            }
+            return Err(AttemptError::Fatal(err.into()));
+        }
+        read_http_response(stream, deadline, limits, from_pool)
+    }
+
+    fn read_http_response<S: HttpStream>(
+        stream: &mut S,
+        deadline: Instant,
+        limits: &ResponseLimits,
+        from_pool: bool,
+    ) -> std::result::Result<(u16, Vec<u8>, bool), AttemptError> {
+        let label = limits.label;
+        let mut raw = Vec::new();
+        let mut scratch = [0_u8; 8192];
+        let header_end = loop {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if raw.len() >= limits.max_headers {
+                return Err(AttemptError::Fatal(anyhow::anyhow!(
+                    "{label} response headers exceeded limit"
+                )));
+            }
+            let n = match read_chunk(stream, &mut scratch, deadline, label) {
+                Ok(n) => n,
+                Err(err) => {
+                    if from_pool && raw.is_empty() && is_stale_io_error(&err) {
+                        return Err(AttemptError::RetryableStale(err.into()));
+                    }
+                    return Err(AttemptError::Fatal(err.into()));
+                }
+            };
+            if n == 0 {
+                let err = io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("unexpected EOF while reading {label} headers"),
+                );
+                if from_pool && raw.is_empty() {
+                    return Err(AttemptError::RetryableStale(err.into()));
+                }
+                return Err(AttemptError::Fatal(err.into()));
+            }
+            raw.extend_from_slice(&scratch[..n]);
+        };
+
+        let header_str = std::str::from_utf8(&raw[..header_end])
+            .with_context(|| format!("{label} response headers are not valid UTF-8"))?;
+        let mut lines = header_str.split("\r\n");
+        let status_line = lines
+            .next()
+            .with_context(|| format!("missing HTTP status line from {label} endpoint"))?;
+        let mut status_parts = status_line.split_whitespace();
+        let version = status_parts.next().unwrap_or_default();
+        let is_http_11 = version == "HTTP/1.1";
+        let is_http_10 = version == "HTTP/1.0";
+        if !is_http_11 && !is_http_10 {
+            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                "unsupported HTTP version '{version}' from {label} endpoint"
+            )));
+        }
+        let status: u16 = status_parts
+            .next()
+            .with_context(|| format!("missing HTTP status code from {label} endpoint"))?
+            .parse()
+            .with_context(|| format!("invalid HTTP status code from {label} endpoint"))?;
+        if limits.reject_redirects && (300..=399).contains(&status) {
+            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                "{label} endpoint returned HTTP {status} redirect; redirects are rejected"
+            )));
+        }
+
+        let mut is_chunked = false;
+        let mut content_length: Option<usize> = None;
+        let mut conn_close = false;
+        let mut conn_keep_alive = false;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    if token.eq_ignore_ascii_case("chunked") {
+                        is_chunked = true;
+                    } else if !token.eq_ignore_ascii_case("identity") {
+                        return Err(AttemptError::Fatal(anyhow::anyhow!(
+                            "unsupported Transfer-Encoding '{token}' from {label} endpoint"
+                        )));
+                    }
+                }
+            } else if name.eq_ignore_ascii_case("content-length") {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(AttemptError::Fatal(anyhow::anyhow!(
+                        "invalid Content-Length header '{value}'"
+                    )));
+                }
+                let parsed: usize = value.parse().context("Content-Length overflow")?;
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return Err(AttemptError::Fatal(anyhow::anyhow!(
+                        "conflicting Content-Length headers"
+                    )));
+                }
+                content_length = Some(parsed);
+            } else if name.eq_ignore_ascii_case("connection") {
+                for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    if token.eq_ignore_ascii_case("close") {
+                        conn_close = true;
+                    } else if token.eq_ignore_ascii_case("keep-alive") {
+                        conn_keep_alive = true;
+                    }
+                }
+            }
+        }
+
+        let rest = raw.split_off(header_end + 4);
+        let (body, framing_reusable) = if is_chunked {
+            let (body, clean_end) = read_chunked_body(stream, rest, deadline, limits)?;
+            (body, clean_end && content_length.is_none())
+        } else if let Some(expected) = content_length {
+            let body = read_fixed_body(stream, rest, expected, deadline, limits)?;
+            (body, true)
+        } else if status == 204 || status == 304 || (100..200).contains(&status) {
+            let clean = rest.is_empty();
+            (rest, clean)
+        } else {
+            let body = read_eof_body(stream, rest, deadline, limits)?;
+            (body, false)
+        };
+
+        let keep_alive =
+            framing_reusable && !conn_close && (is_http_11 || (is_http_10 && conn_keep_alive));
+        Ok((status, body, keep_alive))
+    }
+
+    fn read_fixed_body<S: HttpStream>(
+        stream: &mut S,
+        mut buf: Vec<u8>,
+        expected: usize,
+        deadline: Instant,
+        limits: &ResponseLimits,
+    ) -> Result<Vec<u8>> {
+        let label = limits.label;
+        ensure!(
+            expected <= limits.max_body,
+            "{label} response exceeded body cap"
+        );
+        ensure!(
+            buf.len() <= expected,
+            "{label} response body exceeded Content-Length"
+        );
+        let mut scratch = [0_u8; 8192];
+        while buf.len() < expected {
+            let want = (expected - buf.len()).min(scratch.len());
+            let n = read_chunk(stream, &mut scratch[..want], deadline, label)?;
+            ensure!(n > 0, "truncated {label} response body");
+            buf.extend_from_slice(&scratch[..n]);
+        }
+        Ok(buf)
+    }
+
+    fn read_eof_body<S: HttpStream>(
+        stream: &mut S,
+        mut buf: Vec<u8>,
+        deadline: Instant,
+        limits: &ResponseLimits,
+    ) -> Result<Vec<u8>> {
+        let label = limits.label;
+        ensure!(
+            buf.len() <= limits.max_body,
+            "{label} response exceeded body cap"
+        );
+        let mut scratch = [0_u8; 8192];
+        loop {
+            let n = read_chunk(stream, &mut scratch, deadline, label)?;
+            if n == 0 {
+                break;
+            }
+            ensure!(
+                buf.len().saturating_add(n) <= limits.max_body,
+                "{label} response exceeded body cap"
+            );
+            buf.extend_from_slice(&scratch[..n]);
+        }
+        Ok(buf)
+    }
+
+    fn read_chunked_body<S: HttpStream>(
+        stream: &mut S,
+        mut buf: Vec<u8>,
+        deadline: Instant,
+        limits: &ResponseLimits,
+    ) -> Result<(Vec<u8>, bool)> {
+        let label = limits.label;
+        let mut cursor = 0usize;
+        let mut decoded = Vec::new();
+        let mut scratch = [0_u8; 8192];
+
+        let read_more = |stream: &mut S, buf: &mut Vec<u8>, scratch: &mut [u8; 8192]| {
+            let n = read_chunk(stream, scratch, deadline, label)?;
+            if n > 0 {
+                buf.extend_from_slice(&scratch[..n]);
+            }
+            Ok::<usize, anyhow::Error>(n)
+        };
+
+        loop {
+            let line_end = loop {
+                if let Some(rel) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
+                    break cursor + rel;
+                }
+                ensure!(
+                    buf.len() - cursor <= limits.max_chunk_line,
+                    "malformed chunked response size line"
+                );
+                let n = read_more(stream, &mut buf, &mut scratch)?;
+                ensure!(n > 0, "unexpected EOF while reading chunk size");
+            };
+            let line = std::str::from_utf8(&buf[cursor..line_end])
+                .context("chunk size line is not valid UTF-8")?;
+            let hex = line.split(';').next().unwrap_or("").trim();
+            ensure!(
+                !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid chunked transfer size '{hex}'"
+            );
+            let size = usize::from_str_radix(hex, 16).context("chunk size overflow")?;
+            cursor = line_end + 2;
+
+            if size == 0 {
+                let mut trailer_bytes = 0usize;
+                loop {
+                    let trailer_end = loop {
+                        if let Some(rel) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
+                            break Some(cursor + rel);
+                        }
+                        ensure!(
+                            trailer_bytes + (buf.len() - cursor) <= limits.max_trailers,
+                            "chunked response trailers exceeded limit"
+                        );
+                        let n = read_more(stream, &mut buf, &mut scratch)?;
+                        if n == 0 {
+                            break None;
+                        }
+                    };
+                    match trailer_end {
+                        None => anyhow::bail!("truncated chunked response trailer"),
+                        Some(end) if end == cursor => {
+                            cursor = end + 2;
+                            break;
+                        }
+                        Some(end) => {
+                            trailer_bytes += (end - cursor) + 2;
+                            ensure!(
+                                trailer_bytes <= limits.max_trailers,
+                                "chunked response trailers exceeded limit"
+                            );
+                            cursor = end + 2;
+                        }
+                    }
+                }
+                break;
+            }
+
+            ensure!(
+                decoded.len().saturating_add(size) <= limits.max_body,
+                "{label} chunked response exceeded body cap"
+            );
+            let need = size.checked_add(2).context("chunk size overflow")?;
+            while buf.len() - cursor < need {
+                let n = read_more(stream, &mut buf, &mut scratch)?;
+                ensure!(n > 0, "truncated chunked response body");
+            }
+            decoded.extend_from_slice(&buf[cursor..cursor + size]);
+            ensure!(
+                &buf[cursor + size..cursor + size + 2] == b"\r\n",
+                "missing CRLF after chunk payload"
+            );
+            cursor += need;
+
+            if cursor >= 65_536 || cursor == buf.len() {
+                buf.drain(..cursor);
+                cursor = 0;
+            }
+        }
+
+        Ok((decoded, cursor == buf.len()))
+    }
+
+    pub(crate) fn encode_passages_concurrent(
+        texts: &[&str],
+        max_batch: usize,
+        max_batch_bytes: usize,
+        max_concurrency: usize,
+        encodable: impl Fn(&str) -> bool + Sync,
+        embed_slice: impl Fn(&[&str]) -> Result<Vec<Vec<f32>>> + Sync,
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        let mut vectors = vec![None; texts.len()];
+        let valid: Vec<usize> = (0..texts.len()).filter(|&i| encodable(texts[i])).collect();
+        if valid.is_empty() {
+            return Ok(vectors);
+        }
+        let mut groups: Vec<&[usize]> = Vec::new();
+        let mut start = 0;
+        while start < valid.len() {
+            let mut end = start;
+            let mut bytes = 0;
+            while end < valid.len()
+                && end - start < max_batch
+                && (end == start || bytes + texts[valid[end]].len() <= max_batch_bytes)
+            {
+                bytes += texts[valid[end]].len();
+                end += 1;
+            }
+            groups.push(&valid[start..end]);
+            start = end;
+        }
+        let workers = groups.len().min(max_concurrency.max(1));
+        if workers == 1 {
+            for &group in &groups {
+                let slice: Vec<&str> = group.iter().map(|&i| texts[i]).collect();
+                for (&i, vector) in group.iter().zip(encode_bisect(&slice, &embed_slice)?) {
+                    vectors[i] = vector;
+                }
+            }
+            return Ok(vectors);
+        }
+
+        type GroupVectors = Vec<Option<Vec<f32>>>;
+        let next = AtomicUsize::new(0);
+        let first_error: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let group_results: Mutex<Vec<Option<GroupVectors>>> = Mutex::new(vec![None; groups.len()]);
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if first_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some()
+                        {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::AcqRel);
+                        if idx >= groups.len() {
+                            break;
+                        }
+                        let group = groups[idx];
+                        let slice: Vec<&str> = group.iter().map(|&i| texts[i]).collect();
+                        match encode_bisect(&slice, &embed_slice) {
+                            Ok(encoded) => {
+                                group_results.lock().unwrap_or_else(|e| e.into_inner())[idx] =
+                                    Some(encoded);
+                            }
+                            Err(err) => {
+                                let mut latch =
+                                    first_error.lock().unwrap_or_else(|e| e.into_inner());
+                                if latch.is_none() {
+                                    *latch = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+        for (group, encoded) in groups.into_iter().zip(
+            group_results
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner()),
+        ) {
+            if let Some(encoded) = encoded {
+                for (&i, vector) in group.iter().zip(encoded) {
+                    vectors[i] = vector;
+                }
+            }
+        }
+        Ok(vectors)
+    }
+
+    fn encode_bisect(
+        texts: &[&str],
+        embed_slice: &(impl Fn(&[&str]) -> Result<Vec<Vec<f32>>> + Sync),
+    ) -> Result<Vec<Option<Vec<f32>>>> {
+        match embed_slice(texts) {
+            Err(error) if error.is::<Unencodable>() && texts.len() == 1 => Ok(vec![None]),
+            Err(error) if error.is::<Unencodable>() => {
+                let mid = texts.len() / 2;
+                let mut vectors = encode_bisect(&texts[..mid], embed_slice)?;
+                vectors.extend(encode_bisect(&texts[mid..], embed_slice)?);
+                Ok(vectors)
+            }
+            Ok(vectors) => Ok(vectors.into_iter().map(Some).collect()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 trait PassageEncoder {
     fn encode_passage(&mut self, text: &str) -> Result<Vec<f32>>;
 
@@ -620,7 +1208,7 @@ impl PassageEncoder for gemma::GemmaWorker {
     }
 
     fn batch_size(&self) -> usize {
-        gemma::PASSAGE_BATCH
+        gemma::PASSAGE_BATCH * gemma::PARALLEL_SLOTS
     }
 
     fn encode_passages(&mut self, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>> {
@@ -634,7 +1222,7 @@ impl PassageEncoder for LocalOpenAiWorker {
     }
 
     fn batch_size(&self) -> usize {
-        crate::local_openai::PASSAGE_BATCH
+        crate::local_openai::PASSAGE_BATCH * crate::local_openai::PARALLEL_SLOTS
     }
 
     fn encode_passages(&mut self, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>> {
@@ -654,16 +1242,6 @@ fn embed_model_batch(
     let (batch, yielded, _) =
         embed_model_batch_with_progress(conn, model_id, dims, encoder, max, initial_scope, stop)?;
     Ok((batch, yielded))
-}
-
-fn pending_unprepared_documents(conn: &Connection) -> Result<i64> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT count(*) FROM semantic_document p JOIN item i ON i.id=p.document_id
-             JOIN document_state ds ON ds.id=p.document_id
-             WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only')",
-        )?
-        .query_row([], |r| r.get(0))?)
 }
 
 fn embed_model_batch_with_progress(
@@ -874,7 +1452,6 @@ fn stream_model_with<E: PassageEncoder>(
             break;
         }
         let started = Instant::now();
-        let pending_before = pending_unprepared_documents(conn)?;
         let (batch, yielded, prepared_docs) = embed_model_batch_with_progress(
             conn,
             model_id,
@@ -884,13 +1461,10 @@ fn stream_model_with<E: PassageEncoder>(
             initial_scope.as_deref(),
             Some(stop),
         )?;
-        let pending_after = pending_unprepared_documents(conn)?;
         if yielded && batch.new_embeddings == 0 && batch.skipped_chunks == 0 {
             break;
         }
-        let progressed = batch.new_embeddings + batch.skipped_chunks > 0
-            || pending_after < pending_before
-            || prepared_docs;
+        let progressed = batch.new_embeddings + batch.skipped_chunks > 0 || prepared_docs;
         let done = !batch.has_more || !progressed || yielded;
         emit(&batch)?;
         if done {
@@ -1538,72 +2112,237 @@ fn save_skip(
     Ok(new)
 }
 
-const PREPARE_DOCUMENTS: i64 = 16;
+const PREPARE_DOCUMENTS: i64 = 64;
+const DOCUMENT_HEAD_GUARD_BYTES: usize = 128;
 
-/// Chunks the newest pending documents; one ordered scan prepares several.
-fn prepare_next_document(conn: &mut Connection, require_stamp: bool) -> Result<bool> {
-    let documents: Vec<i64> = conn
-        .prepare_cached(
-            "SELECT p.document_id FROM semantic_document p JOIN item i ON i.id=p.document_id
-             WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only')
-             AND EXISTS(SELECT 1 FROM document d WHERE d.id=p.document_id)
-             AND (NOT ?1 OR EXISTS(SELECT 1 FROM document_state ds WHERE ds.id=p.document_id))
-             ORDER BY i.mtime DESC,p.document_id LIMIT ?2",
-        )?
-        .query_map(params![require_stamp, PREPARE_DOCUMENTS], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    if documents.is_empty() {
-        return Ok(false);
+struct PrecomputedDoc {
+    id: i64,
+    stamp: Option<String>,
+    body_len: i64,
+    body_head: Vec<u8>,
+    ranges: Vec<Range<usize>>,
+}
+
+fn compute_chunk_ranges(body: &str, pages: &[crate::content::PageSpan]) -> Vec<Range<usize>> {
+    if pages.is_empty() {
+        chunk_ranges(body)
+    } else {
+        let ranges = pages
+            .iter()
+            .filter_map(|p| body.get(p.start..p.end).map(|text| (p.start, text)))
+            .flat_map(|(start, text)| {
+                chunk_ranges(text)
+                    .into_iter()
+                    .map(move |r| (r.start + start)..(r.end + start))
+            })
+            .collect();
+        sample_ranges(ranges)
     }
+}
+
+fn load_pages_if_present(
+    conn: &Connection,
+    has_pages: bool,
+    id: i64,
+) -> rusqlite::Result<Vec<crate::content::PageSpan>> {
+    if !has_pages {
+        return Ok(Vec::new());
+    }
+    conn.prepare_cached(
+        "SELECT page,start_byte,end_byte FROM pdf_page WHERE document_id=?1 ORDER BY page",
+    )?
+    .query_map([id], |r| {
+        Ok(crate::content::PageSpan {
+            number: r.get(0)?,
+            start: r.get::<_, u32>(1)? as usize,
+            end: r.get::<_, u32>(2)? as usize,
+        })
+    })?
+    .collect::<rusqlite::Result<_>>()
+}
+
+/// Chunks the newest pending documents; one ordered scan prepares several,
+/// computing chunk spans before taking the SQLite `Immediate` write lock.
+fn prepare_next_document(conn: &mut Connection, require_stamp: bool) -> Result<bool> {
+    let (has_state, has_pages, staged) = {
+        let read_tx = conn
+            .is_autocommit()
+            .then(|| conn.unchecked_transaction())
+            .transpose()?;
+        let db = read_tx.as_deref().unwrap_or(conn);
+        let has_state = crate::content::has_table(db, "document_state")?;
+        if require_stamp && !has_state {
+            if let Some(tx) = read_tx {
+                tx.commit()?;
+            }
+            return Ok(false);
+        }
+        let has_pages = crate::content::has_table(db, "pdf_page")?;
+        let raw_docs: Vec<(i64, String, Option<String>)> = if has_state {
+            db.prepare_cached(
+                "SELECT p.document_id, d.body, ds.stamp
+                 FROM semantic_document p
+                 JOIN item i ON i.id=p.document_id
+                 JOIN document d ON d.id=p.document_id
+                 LEFT JOIN document_state ds ON ds.id=p.document_id
+                 WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only')
+                   AND (NOT ?1 OR ds.stamp IS NOT NULL)
+                 ORDER BY i.mtime DESC,p.document_id LIMIT ?2",
+            )?
+            .query_map(params![require_stamp, PREPARE_DOCUMENTS], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        } else {
+            db.prepare_cached(
+                "SELECT p.document_id, d.body, NULL
+                 FROM semantic_document p
+                 JOIN item i ON i.id=p.document_id
+                 JOIN document d ON d.id=p.document_id
+                 WHERE p.prepared=0 AND i.availability IN ('local','provider_metadata_only')
+                 ORDER BY i.mtime DESC,p.document_id LIMIT ?1",
+            )?
+            .query_map([PREPARE_DOCUMENTS], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        if raw_docs.is_empty() {
+            if let Some(tx) = read_tx {
+                tx.commit()?;
+            }
+            return Ok(false);
+        }
+        let mut staged = Vec::with_capacity(raw_docs.len());
+        for (id, body, stamp) in raw_docs {
+            let pages = load_pages_if_present(db, has_pages, id)?;
+            staged.push((id, body, stamp, pages));
+        }
+        if let Some(tx) = read_tx {
+            tx.commit()?;
+        }
+        (has_state, has_pages, staged)
+    };
+
+    // Perform UTF-8 scanning and paragraph chunking outside any SQLite transaction.
+    let precomputed: Vec<PrecomputedDoc> = staged
+        .into_iter()
+        .map(|(id, body, stamp, pages)| {
+            let body_len = body.len() as i64;
+            let body_head = body.as_bytes()[..body.len().min(DOCUMENT_HEAD_GUARD_BYTES)].to_vec();
+            let ranges = compute_chunk_ranges(&body, &pages);
+            PrecomputedDoc {
+                id,
+                stamp,
+                body_len,
+                body_head,
+                ranges,
+            }
+        })
+        .collect();
+
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut prepared_any = false;
-    for id in documents {
-        let Some(body) = tx
-            .prepare_cached("SELECT body FROM document WHERE id=?1")?
-            .query_row([id], |r| r.get::<_, String>(0))
-            .optional()?
-        else {
-            continue;
-        };
-        prepared_any |= prepare_document(&tx, id, &body, require_stamp)?;
+    for doc in &precomputed {
+        prepared_any |=
+            prepare_precomputed_document(&tx, doc, has_state, has_pages, require_stamp)?;
     }
     tx.commit()?;
     Ok(prepared_any)
 }
 
-fn prepare_document(tx: &Connection, id: i64, body: &str, require_stamp: bool) -> Result<bool> {
-    let new = tx
-        .prepare_cached(
+fn prepare_precomputed_document(
+    tx: &Connection,
+    doc: &PrecomputedDoc,
+    has_state: bool,
+    has_pages: bool,
+    require_stamp: bool,
+) -> Result<bool> {
+    let new = if has_state {
+        tx.prepare_cached(
             "UPDATE semantic_document SET prepared=1 WHERE document_id=?1 AND prepared=0
-         AND EXISTS(SELECT 1 FROM document d JOIN item i USING(id)
-                    WHERE d.id=?1 AND d.body=?2 AND i.availability IN ('local','provider_metadata_only')
-                    AND (NOT ?3 OR EXISTS(SELECT 1 FROM document_state ds WHERE ds.id=d.id)))",
+             AND EXISTS(SELECT 1 FROM document d JOIN item i USING(id)
+                        LEFT JOIN document_state ds ON ds.id=d.id
+                        WHERE d.id=?1 AND ds.stamp IS ?2
+                          AND length(CAST(d.body AS BLOB))=?3
+                          AND substr(CAST(d.body AS BLOB), 1, 128)=?4
+                          AND i.availability IN ('local','provider_metadata_only')
+                          AND (NOT ?5 OR ds.stamp IS NOT NULL))",
         )?
-        .execute(params![id, body, require_stamp])?;
+        .execute(params![
+            doc.id,
+            doc.stamp.as_deref(),
+            doc.body_len,
+            doc.body_head.as_slice(),
+            require_stamp
+        ])?
+    } else {
+        tx.prepare_cached(
+            "UPDATE semantic_document SET prepared=1 WHERE document_id=?1 AND prepared=0
+             AND EXISTS(SELECT 1 FROM document d JOIN item i USING(id)
+                        WHERE d.id=?1
+                          AND length(CAST(d.body AS BLOB))=?2
+                          AND substr(CAST(d.body AS BLOB), 1, 128)=?3
+                          AND i.availability IN ('local','provider_metadata_only'))",
+        )?
+        .execute(params![doc.id, doc.body_len, doc.body_head.as_slice()])?
+    };
     if new != 0 {
-        let pages = crate::content::pages(tx, id)?;
-        let ranges = if pages.is_empty() {
-            chunk_ranges(body)
-        } else {
-            let ranges = pages
-                .iter()
-                .filter_map(|p| body.get(p.start..p.end).map(|text| (p.start, text)))
-                .flat_map(|(start, text)| {
-                    chunk_ranges(text)
-                        .into_iter()
-                        .map(move |r| (r.start + start)..(r.end + start))
-                })
-                .collect();
-            sample_ranges(ranges)
-        };
-        let mut insert = tx.prepare_cached(
-            "INSERT INTO semantic_chunk(document_id,start_byte,end_byte) VALUES(?,?,?)",
-        )?;
-        for range in ranges {
-            insert.execute(params![id, range.start as i64, range.end as i64])?;
-        }
+        insert_document_chunks(tx, doc.id, &doc.ranges)?;
+        return Ok(true);
     }
-    Ok(new != 0)
+
+    // Rare concurrent mutation guard: if the document is still pending (`prepared=0`)
+    // and eligible but its stamp/body changed while precomputing, re-chunk from fresh DB state.
+    let fresh_body: Option<String> = if has_state {
+        tx.prepare_cached(
+            "SELECT d.body FROM semantic_document p
+             JOIN document d ON d.id=p.document_id
+             JOIN item i ON i.id=d.id
+             WHERE p.document_id=?1 AND p.prepared=0
+               AND i.availability IN ('local','provider_metadata_only')
+               AND (NOT ?2 OR EXISTS(SELECT 1 FROM document_state ds WHERE ds.id=d.id))",
+        )?
+        .query_row(params![doc.id, require_stamp], |r| r.get(0))
+        .optional()?
+    } else if !require_stamp {
+        tx.prepare_cached(
+            "SELECT d.body FROM semantic_document p
+             JOIN document d ON d.id=p.document_id
+             JOIN item i ON i.id=d.id
+             WHERE p.document_id=?1 AND p.prepared=0
+               AND i.availability IN ('local','provider_metadata_only')",
+        )?
+        .query_row([doc.id], |r| r.get(0))
+        .optional()?
+    } else {
+        None
+    };
+    let Some(body) = fresh_body else {
+        return Ok(false);
+    };
+    let marked = tx
+        .prepare_cached(
+            "UPDATE semantic_document SET prepared=1 WHERE document_id=?1 AND prepared=0",
+        )?
+        .execute([doc.id])?;
+    if marked == 0 {
+        return Ok(false);
+    }
+    let pages = load_pages_if_present(tx, has_pages, doc.id)?;
+    let ranges = compute_chunk_ranges(&body, &pages);
+    insert_document_chunks(tx, doc.id, &ranges)?;
+    Ok(true)
+}
+
+fn insert_document_chunks(tx: &Connection, id: i64, ranges: &[Range<usize>]) -> Result<()> {
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO semantic_chunk(document_id,start_byte,end_byte) VALUES(?,?,?)",
+    )?;
+    for range in ranges {
+        insert.execute(params![id, range.start as i64, range.end as i64])?;
+    }
+    Ok(())
 }
 
 fn save_vector(
@@ -3966,12 +4705,12 @@ mod tests {
         let content_batch = crate::index_content(&database, 10).unwrap();
         assert_eq!(content_batch.indexed, 2);
 
-        // Seed 520 newer whitespace-only documents (> 32 * 16 = 512 docs prepared in one batch)
-        // so the first stream batch prepares 512 zero-chunk docs with has_more=true.
+        // Seed 2056 newer whitespace-only documents (> 32 * 64 = 2048 docs prepared in one batch)
+        // so the first stream batch prepares 2048 zero-chunk docs with has_more=true.
         {
             let conn = Connection::open(&database).unwrap();
             conn.execute_batch(
-                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<=520)
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<=2056)
                  INSERT INTO item(path,display,kind,availability,mtime,name,full,initials,searchable_path)
                  SELECT '/tmp/empty-'||i||'.txt','empty-'||i||'.txt','file','local',2000000000+i,'empty','empty','e','empty' FROM n;
                  INSERT INTO document(id,body,normalized)
@@ -4032,6 +4771,130 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stall_batches, [(0, 0, true)]);
+
+        drop(conn);
+        drop(_lease);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepare_next_document_batches_64_precomputes_chunks_and_guards_body_updates() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-semantic-prep64-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let first = docs.join("doc-00.txt");
+        fs::write(&first, "First substantive paragraph.").unwrap();
+        let database = root.join("index.db");
+        crate::scan(
+            &database,
+            &Scope {
+                roots: vec![docs],
+                documents: true,
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+
+        let (mut conn, _lease) = open_write(&database, false).unwrap();
+        // Seed 69 additional documents (70 total) to verify PREPARE_DOCUMENTS = 64 batching.
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<69)
+             INSERT INTO item(path,display,kind,availability,mtime,name,full,initials,searchable_path)
+             SELECT '/tmp/prep-'||i||'.txt','prep-'||i||'.txt','file','local',1900000000+i,'prep','prep','p','prep' FROM n;
+             INSERT INTO document(id,body,normalized)
+             SELECT id,'Document paragraph '||id,'document paragraph' FROM item WHERE path LIKE '/tmp/prep-%';
+             INSERT INTO document_state(id,stamp)
+             SELECT id,'stamp-'||id FROM item WHERE path LIKE '/tmp/prep-%';",
+        )
+        .unwrap();
+
+        assert!(prepare_next_document(&mut conn, true).unwrap());
+        let prepared_1: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM semantic_document WHERE prepared=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(prepared_1, 64);
+
+        assert!(prepare_next_document(&mut conn, true).unwrap());
+        let prepared_2: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM semantic_document WHERE prepared=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(prepared_2, 70);
+        assert!(!prepare_next_document(&mut conn, true).unwrap());
+
+        // Verify direct concurrent-guard path on a large (> 128B) document with stamp + length + head check.
+        let large_body = format!(
+            "Header sentence for large body. {}\n\nTail sentence here.",
+            "word ".repeat(30_000)
+        );
+        conn.execute(
+            "INSERT INTO item(path,display,kind,availability,mtime,name,full,initials,searchable_path)
+             VALUES('/tmp/large.txt','large.txt','file','local',2200000000,'large','large','l','large')",
+            [],
+        )
+        .unwrap();
+        let large_id: i64 = conn
+            .query_row("SELECT id FROM item WHERE path='/tmp/large.txt'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT INTO document(id,body,normalized) VALUES(?1,?2,'')",
+            params![large_id, &large_body],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO document_state(id,stamp) VALUES(?1,'large-v1')",
+            [large_id],
+        )
+        .unwrap();
+        let pages = load_pages_if_present(&conn, true, large_id).unwrap();
+        let doc = PrecomputedDoc {
+            id: large_id,
+            stamp: Some("large-v1".into()),
+            body_len: large_body.len() as i64,
+            body_head: large_body.as_bytes()[..DOCUMENT_HEAD_GUARD_BYTES].to_vec(),
+            ranges: compute_chunk_ranges(&large_body, &pages),
+        };
+        // Simulate a concurrent stamp/body update between read and write transactions.
+        let updated_body = "Replaced short paragraph after concurrent update.";
+        conn.execute(
+            "UPDATE document SET body=?2 WHERE id=?1",
+            params![large_id, updated_body],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE document_state SET stamp='large-v2' WHERE id=?1",
+            [large_id],
+        )
+        .unwrap();
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            assert!(prepare_precomputed_document(&tx, &doc, true, false, true).unwrap());
+            tx.commit().unwrap();
+        }
+        let chunk_text: String = conn
+            .query_row(
+                "SELECT CAST(substr(CAST(d.body AS BLOB), c.start_byte+1, c.end_byte-c.start_byte) AS TEXT)
+                 FROM semantic_chunk c JOIN document d ON d.id=c.document_id
+                 WHERE c.document_id=?1",
+                [large_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chunk_text, updated_body);
 
         drop(conn);
         drop(_lease);

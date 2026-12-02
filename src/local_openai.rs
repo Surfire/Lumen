@@ -1,5 +1,5 @@
 //! Strict loopback OpenAI-compatible local text embedding client (pure std).
-use crate::model::Unencodable;
+use crate::{model::Unencodable, semantic::http_pool};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 #[cfg(unix)]
@@ -25,17 +25,22 @@ use std::{
 };
 
 const API_KEY_ENV: &str = "LUMEN_EMBEDDING_API_KEY";
-const MAX_RESPONSE_HEADERS: usize = 64 * 1024;
-const MAX_RESPONSE_BODY: usize = 32 * 1024 * 1024;
-const MAX_CHUNK_LINE: usize = 4096;
-const MAX_TRAILER_BYTES: usize = 16 * 1024;
+const RESPONSE_LIMITS: http_pool::ResponseLimits = http_pool::ResponseLimits {
+    label: "local OpenAI",
+    max_headers: 64 * 1024,
+    max_body: 32 * 1024 * 1024,
+    max_chunk_line: 4096,
+    max_trailers: 16 * 1024,
+    reject_redirects: true,
+};
 const MAX_PASSAGE_BYTES: usize = 8192;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const BATCH_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_ATTEMPT_CAP: Duration = Duration::from_secs(5);
 const MULTI_ADDR_CONNECT_CAP: Duration = Duration::from_millis(300);
 pub(crate) const PASSAGE_BATCH: usize = 16;
-const PASSAGE_BATCH_BYTES: usize = 12_000;
+const PASSAGE_BATCH_BYTES: usize = 24_000;
+pub(crate) const PARALLEL_SLOTS: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalOpenAiConfig {
@@ -633,6 +638,7 @@ pub struct LocalOpenAiWorker {
     endpoint: ValidatedEndpoint,
     model: String,
     api_key: Option<String>,
+    pool: http_pool::HttpPool<EndpointStream>,
 }
 
 impl fmt::Debug for LocalOpenAiWorker {
@@ -653,6 +659,7 @@ impl LocalOpenAiWorker {
             endpoint,
             model: config.model.trim().to_owned(),
             api_key,
+            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
         })
     }
 
@@ -663,6 +670,7 @@ impl LocalOpenAiWorker {
             endpoint,
             model: String::new(),
             api_key,
+            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
         })
     }
 
@@ -789,40 +797,14 @@ impl LocalOpenAiWorker {
 
     pub fn encode_passages(&self, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>> {
         let _ = self.require_model()?;
-        let mut vectors = vec![None; texts.len()];
-        let valid: Vec<usize> = (0..texts.len()).filter(|&i| encodable(texts[i])).collect();
-        let mut start = 0;
-        while start < valid.len() {
-            let mut end = start;
-            let mut bytes = 0;
-            while end < valid.len()
-                && end - start < PASSAGE_BATCH
-                && (end == start || bytes + texts[valid[end]].len() <= PASSAGE_BATCH_BYTES)
-            {
-                bytes += texts[valid[end]].len();
-                end += 1;
-            }
-            let group: Vec<&str> = valid[start..end].iter().map(|&i| texts[i]).collect();
-            for (&i, vector) in valid[start..end].iter().zip(self.encode_bisect(&group)?) {
-                vectors[i] = vector;
-            }
-            start = end;
-        }
-        Ok(vectors)
-    }
-
-    fn encode_bisect(&self, texts: &[&str]) -> Result<Vec<Option<Vec<f32>>>> {
-        match self.embed_batch(texts, BATCH_TIMEOUT) {
-            Err(error) if error.is::<Unencodable>() && texts.len() == 1 => Ok(vec![None]),
-            Err(error) if error.is::<Unencodable>() => {
-                let mid = texts.len() / 2;
-                let mut vectors = self.encode_bisect(&texts[..mid])?;
-                vectors.extend(self.encode_bisect(&texts[mid..])?);
-                Ok(vectors)
-            }
-            Ok(vectors) => Ok(vectors.into_iter().map(Some).collect()),
-            Err(error) => Err(error),
-        }
+        http_pool::encode_passages_concurrent(
+            texts,
+            PASSAGE_BATCH,
+            PASSAGE_BATCH_BYTES,
+            PARALLEL_SLOTS,
+            encodable,
+            |slice| self.embed_batch(slice, BATCH_TIMEOUT),
+        )
     }
 
     fn embed_batch(&self, texts: &[&str], timeout: Duration) -> Result<Vec<Vec<f32>>> {
@@ -889,11 +871,10 @@ impl LocalOpenAiWorker {
         payload: Option<&[u8]>,
         deadline: Instant,
     ) -> Result<(u16, Vec<u8>)> {
-        let mut stream = EndpointStream::connect(&self.endpoint, deadline)?;
         let mut request = Vec::with_capacity(256 + payload.map_or(0, <[u8]>::len));
         write!(
             request,
-            "{method} {route} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n",
+            "{method} {route} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nAccept: application/json\r\n",
             self.endpoint.host_header()
         )?;
         if let Some(key) = self.api_key.as_deref() {
@@ -910,8 +891,13 @@ impl LocalOpenAiWorker {
         if let Some(body) = payload {
             request.extend_from_slice(body);
         }
-        stream.write_all_deadline(&request, deadline)?;
-        read_http_response(&mut stream, deadline)
+        http_pool::send_request(
+            &self.pool,
+            |dl| EndpointStream::connect(&self.endpoint, dl),
+            &request,
+            deadline,
+            &RESPONSE_LIMITS,
+        )
     }
 }
 
@@ -1067,272 +1053,32 @@ impl EndpointStream {
             Self::Unix(stream) => stream.set_write_timeout(timeout),
         }
     }
-
-    fn read_chunk(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
-        loop {
-            // macOS rejects socket options with EINVAL once the peer has closed;
-            // buffered bytes and EOF remain readable without blocking.
-            match self.set_read_timeout(Some(remaining(deadline)?)) {
-                Err(err) if err.kind() == io::ErrorKind::InvalidInput => {}
-                result => result?,
-            }
-            let read = match self {
-                Self::Tcp(stream) => stream.read(buf),
-                #[cfg(unix)]
-                Self::Unix(stream) => stream.read(buf),
-            };
-            match read {
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                other => return other,
-            }
-        }
-    }
-
-    fn write_all_deadline(&mut self, mut data: &[u8], deadline: Instant) -> io::Result<()> {
-        while !data.is_empty() {
-            self.set_write_timeout(Some(remaining(deadline)?))?;
-            let written = match self {
-                Self::Tcp(stream) => stream.write(data),
-                #[cfg(unix)]
-                Self::Unix(stream) => stream.write(data),
-            };
-            match written {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "failed to write request to local OpenAI endpoint",
-                    ));
-                }
-                Ok(n) => data = &data[n..],
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    }
 }
 
-fn read_http_response(stream: &mut EndpointStream, deadline: Instant) -> Result<(u16, Vec<u8>)> {
-    let mut raw = Vec::new();
-    let mut scratch = [0_u8; 8192];
-    let header_end = loop {
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        ensure!(
-            raw.len() < MAX_RESPONSE_HEADERS,
-            "local OpenAI response headers exceeded limit"
-        );
-        let n = stream.read_chunk(&mut scratch, deadline)?;
-        ensure!(n > 0, "unexpected EOF while reading local OpenAI headers");
-        raw.extend_from_slice(&scratch[..n]);
-    };
+impl http_pool::HttpStream for EndpointStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        EndpointStream::set_read_timeout(self, timeout)
+    }
 
-    let header_str = std::str::from_utf8(&raw[..header_end])
-        .context("local OpenAI response headers are not valid UTF-8")?;
-    let mut lines = header_str.split("\r\n");
-    let status_line = lines
-        .next()
-        .context("missing HTTP status line from local OpenAI endpoint")?;
-    let mut status_parts = status_line.split_whitespace();
-    let version = status_parts.next().unwrap_or_default();
-    ensure!(
-        version == "HTTP/1.1" || version == "HTTP/1.0",
-        "unsupported HTTP version '{version}' from local OpenAI endpoint"
-    );
-    let status: u16 = status_parts
-        .next()
-        .context("missing HTTP status code from local OpenAI endpoint")?
-        .parse()
-        .context("invalid HTTP status code from local OpenAI endpoint")?;
-    ensure!(
-        !(300..=399).contains(&status),
-        "local OpenAI endpoint returned HTTP {status} redirect; redirects are rejected"
-    );
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        EndpointStream::set_write_timeout(self, timeout)
+    }
 
-    let mut is_chunked = false;
-    let mut content_length: Option<usize> = None;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let name = name.trim();
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                if token.eq_ignore_ascii_case("chunked") {
-                    is_chunked = true;
-                } else if !token.eq_ignore_ascii_case("identity") {
-                    bail!("unsupported Transfer-Encoding '{token}' from local OpenAI endpoint");
-                }
-            }
-        } else if name.eq_ignore_ascii_case("content-length") {
-            ensure!(
-                !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
-                "invalid Content-Length header '{value}'"
-            );
-            let parsed: usize = value.parse().context("Content-Length overflow")?;
-            if let Some(prev) = content_length {
-                ensure!(prev == parsed, "conflicting Content-Length headers");
-            }
-            content_length = Some(parsed);
+    fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.read(buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.read(buf),
         }
     }
 
-    let rest = raw.split_off(header_end + 4);
-    let body = if is_chunked {
-        read_chunked_body(stream, rest, deadline)?
-    } else if let Some(expected) = content_length {
-        read_fixed_body(stream, rest, expected, deadline)?
-    } else {
-        read_eof_body(stream, rest, deadline)?
-    };
-    Ok((status, body))
-}
-
-fn read_fixed_body(
-    stream: &mut EndpointStream,
-    mut buf: Vec<u8>,
-    expected: usize,
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    ensure!(
-        expected <= MAX_RESPONSE_BODY,
-        "local OpenAI response exceeded 32 MiB body cap"
-    );
-    ensure!(
-        buf.len() <= expected,
-        "local OpenAI response body exceeded Content-Length"
-    );
-    let mut scratch = [0_u8; 8192];
-    while buf.len() < expected {
-        let want = (expected - buf.len()).min(scratch.len());
-        let n = stream.read_chunk(&mut scratch[..want], deadline)?;
-        ensure!(n > 0, "truncated local OpenAI response body");
-        buf.extend_from_slice(&scratch[..n]);
-    }
-    Ok(buf)
-}
-
-fn read_eof_body(
-    stream: &mut EndpointStream,
-    mut buf: Vec<u8>,
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    ensure!(
-        buf.len() <= MAX_RESPONSE_BODY,
-        "local OpenAI response exceeded 32 MiB body cap"
-    );
-    let mut scratch = [0_u8; 8192];
-    loop {
-        let n = stream.read_chunk(&mut scratch, deadline)?;
-        if n == 0 {
-            break;
-        }
-        ensure!(
-            buf.len().saturating_add(n) <= MAX_RESPONSE_BODY,
-            "local OpenAI response exceeded 32 MiB body cap"
-        );
-        buf.extend_from_slice(&scratch[..n]);
-    }
-    Ok(buf)
-}
-
-fn read_chunked_body(
-    stream: &mut EndpointStream,
-    mut buf: Vec<u8>,
-    deadline: Instant,
-) -> Result<Vec<u8>> {
-    let mut cursor = 0usize;
-    let mut decoded = Vec::new();
-    let mut scratch = [0_u8; 8192];
-
-    let read_more = |stream: &mut EndpointStream, buf: &mut Vec<u8>, scratch: &mut [u8; 8192]| {
-        let n = stream.read_chunk(scratch, deadline)?;
-        if n > 0 {
-            buf.extend_from_slice(&scratch[..n]);
-        }
-        Ok::<usize, anyhow::Error>(n)
-    };
-
-    loop {
-        let line_end = loop {
-            if let Some(rel) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
-                break cursor + rel;
-            }
-            ensure!(
-                buf.len() - cursor <= MAX_CHUNK_LINE,
-                "malformed chunked response size line"
-            );
-            let n = read_more(stream, &mut buf, &mut scratch)?;
-            ensure!(n > 0, "unexpected EOF while reading chunk size");
-        };
-        let line = std::str::from_utf8(&buf[cursor..line_end])
-            .context("chunk size line is not valid UTF-8")?;
-        let hex = line.split(';').next().unwrap_or("").trim();
-        ensure!(
-            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid chunked transfer size '{hex}'"
-        );
-        let size = usize::from_str_radix(hex, 16).context("chunk size overflow")?;
-        cursor = line_end + 2;
-
-        if size == 0 {
-            // Drain optional trailer headers until the terminating empty line.
-            let mut trailer_bytes = 0usize;
-            loop {
-                let trailer_end = loop {
-                    if let Some(rel) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
-                        break Some(cursor + rel);
-                    }
-                    ensure!(
-                        trailer_bytes + (buf.len() - cursor) <= MAX_TRAILER_BYTES,
-                        "chunked response trailers exceeded limit"
-                    );
-                    let n = read_more(stream, &mut buf, &mut scratch)?;
-                    if n == 0 {
-                        break None;
-                    }
-                };
-                match trailer_end {
-                    None => bail!("truncated chunked response trailer"),
-                    Some(end) if end == cursor => break,
-                    Some(end) => {
-                        trailer_bytes += (end - cursor) + 2;
-                        ensure!(
-                            trailer_bytes <= MAX_TRAILER_BYTES,
-                            "chunked response trailers exceeded limit"
-                        );
-                        cursor = end + 2;
-                    }
-                }
-            }
-            break;
-        }
-
-        ensure!(
-            decoded.len().saturating_add(size) <= MAX_RESPONSE_BODY,
-            "local OpenAI chunked response exceeded 32 MiB body cap"
-        );
-        let need = size.checked_add(2).context("chunk size overflow")?;
-        while buf.len() - cursor < need {
-            let n = read_more(stream, &mut buf, &mut scratch)?;
-            ensure!(n > 0, "truncated chunked response body");
-        }
-        decoded.extend_from_slice(&buf[cursor..cursor + size]);
-        ensure!(
-            &buf[cursor + size..cursor + size + 2] == b"\r\n",
-            "missing CRLF after chunk payload"
-        );
-        cursor += need;
-
-        if cursor >= 65_536 || cursor == buf.len() {
-            buf.drain(..cursor);
-            cursor = 0;
+    fn write_raw(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(stream) => stream.write(buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.write(buf),
         }
     }
-
-    Ok(decoded)
 }
 
 #[cfg(test)]
@@ -1860,6 +1606,7 @@ mod tests {
             },
             model: "multi-addr".into(),
             api_key: None,
+            pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
         };
         let (model_id, dims) = worker
             .probe_with_timeout(Duration::from_millis(1500))
@@ -2016,5 +1763,511 @@ mod tests {
         );
 
         fs::remove_dir_all(&tmp_dir).unwrap();
+    }
+
+    fn try_read_test_request(stream: &mut TcpStream) -> Option<(String, Vec<String>, Vec<u8>)> {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).ok()? == 0 {
+            return None;
+        }
+        let mut headers = Vec::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((name, val)) = trimmed.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_length = val.trim().parse().unwrap();
+            }
+            headers.push(trimmed.to_owned());
+        }
+        let mut body = vec![0_u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body).ok()?;
+        }
+        Some((request_line.trim().to_owned(), headers, body))
+    }
+
+    #[test]
+    fn http_keep_alive_reuses_pooled_sockets_and_caps_idle_pool() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts_srv = accepts.clone();
+        let requests_srv = requests.clone();
+        let stop_srv = stop.clone();
+
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        accepts_srv.fetch_add(1, Ordering::AcqRel);
+                        let req_count = requests_srv.clone();
+                        handlers.push(thread::spawn(move || {
+                            while let Some((req_line, headers, body)) =
+                                try_read_test_request(&mut stream)
+                            {
+                                assert!(
+                                    headers.iter().any(|h| h.eq_ignore_ascii_case("Connection: keep-alive")),
+                                    "expected keep-alive request header, got {headers:?}"
+                                );
+                                req_count.fetch_add(1, Ordering::AcqRel);
+                                let reply = if req_line.starts_with("GET ") {
+                                    let payload = r#"{"data":[{"id":"ka-model"}]}"#;
+                                    let half = payload.len() / 2;
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                                        half,
+                                        &payload[..half],
+                                        payload.len() - half,
+                                        &payload[half..],
+                                    )
+                                } else {
+                                    let json: serde_json::Value =
+                                        serde_json::from_slice(&body).unwrap();
+                                    let inputs = json["input"].as_array().unwrap();
+                                    let data: Vec<_> = (0..inputs.len())
+                                        .map(|i| {
+                                            serde_json::json!({
+                                                "index": i,
+                                                "embedding": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                                            })
+                                        })
+                                        .collect();
+                                    let payload =
+                                        serde_json::to_string(&serde_json::json!({ "data": data }))
+                                            .unwrap();
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                        payload.len(),
+                                        payload
+                                    )
+                                };
+                                if stream.write_all(reply.as_bytes()).is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+            url: format!("http://127.0.0.1:{port}/v1"),
+            model: "ka-model".into(),
+        })
+        .unwrap()
+        .with_api_key(None);
+
+        assert_eq!(worker.list_models().unwrap(), ["ka-model"]);
+        assert_eq!(
+            worker.probe().unwrap(),
+            ("openai-local:ka-model@8".into(), 8)
+        );
+        assert_eq!(worker.encode_query("hello").unwrap().len(), 8);
+        assert_eq!(worker.encode_passage("world").unwrap().len(), 8);
+
+        assert_eq!(accepts.load(Ordering::Acquire), 1);
+        assert_eq!(requests.load(Ordering::Acquire), 4);
+        assert_eq!(worker.pool.idle_len(), 1);
+
+        // Pool caps idle streams at PARALLEL_SLOTS (2).
+        let cap_pool = http_pool::HttpPool::new(PARALLEL_SLOTS);
+        cap_pool.put(1_u8);
+        cap_pool.put(2_u8);
+        cap_pool.put(3_u8);
+        assert_eq!(cap_pool.idle_len(), 2);
+
+        drop(worker);
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_connection_close_http10_and_eof_framing_never_return_socket_to_pool() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let payload = r#"{"data":[{"id":"close-model"}]}"#;
+            for step in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                accepts_srv.fetch_add(1, Ordering::AcqRel);
+                let (_req, _hdr, _body) = read_test_request(&mut stream);
+                let reply = match step {
+                    // 0: HTTP/1.1 with mixed-case Connection: Close + Content-Length;
+                    // server intentionally holds socket briefly to verify client doesn't hang.
+                    0 => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: Close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    ),
+                    // 1: HTTP/1.1 with Connection: close and NO Content-Length (EOF-delimited).
+                    1 => format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{payload}"),
+                    // 2: HTTP/1.0 without Connection: keep-alive (must NOT be pooled).
+                    2 => format!(
+                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    ),
+                    // 3: HTTP/1.0 WITH Connection: Keep-Alive (MAY be pooled).
+                    3 => format!(
+                        "HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\nContent-Length: {}\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    ),
+                    // 4: Chunked + Connection: close (must NOT be pooled).
+                    _ => format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                        payload.len(),
+                        payload
+                    ),
+                };
+                stream.write_all(reply.as_bytes()).unwrap();
+                let _ = stream.flush();
+                if step == 0 {
+                    thread::sleep(Duration::from_millis(60));
+                }
+                if step == 3 {
+                    // Handle one reused request on the HTTP/1.0 keep-alive socket.
+                    if let Some((_req, _hdr, _body)) = try_read_test_request(&mut stream) {
+                        let reused = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        stream.write_all(reused.as_bytes()).unwrap();
+                        let _ = stream.flush();
+                    }
+                }
+            }
+        });
+
+        let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+            url: format!("http://127.0.0.1:{port}/v1"),
+            model: "close-model".into(),
+        })
+        .unwrap()
+        .with_api_key(None);
+
+        // Step 0: Connection: Close
+        assert_eq!(worker.list_models().unwrap(), ["close-model"]);
+        assert_eq!(worker.pool.idle_len(), 0);
+        // Step 1: EOF-delimited body without Content-Length
+        assert_eq!(worker.list_models().unwrap(), ["close-model"]);
+        assert_eq!(worker.pool.idle_len(), 0);
+        // Step 2: HTTP/1.0 without keep-alive
+        assert_eq!(worker.list_models().unwrap(), ["close-model"]);
+        assert_eq!(worker.pool.idle_len(), 0);
+        // Step 3: HTTP/1.0 WITH Keep-Alive -> pooled -> next call reuses it!
+        assert_eq!(worker.list_models().unwrap(), ["close-model"]);
+        assert_eq!(worker.pool.idle_len(), 1);
+        assert_eq!(worker.list_models().unwrap(), ["close-model"]);
+        assert_eq!(worker.pool.idle_len(), 0);
+        // Step 4: Chunked + Connection: close
+        assert_eq!(worker.list_models().unwrap(), ["close-model"]);
+        assert_eq!(worker.pool.idle_len(), 0);
+
+        server.join().unwrap();
+        assert_eq!(accepts.load(Ordering::Acquire), 5);
+    }
+
+    #[test]
+    fn stale_pooled_socket_retries_once_before_status_and_never_masks_real_errors() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+
+        // 1. Stale pooled socket closed by server before request 2 retries once and succeeds.
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::AcqRel);
+            let _ = read_test_request(&mut s1);
+            let p1 = r#"{"data":[{"id":"first"}]}"#;
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                p1.len(),
+                p1
+            );
+            s1.write_all(r1.as_bytes()).unwrap();
+            let _ = s1.flush();
+            drop(s1);
+            let _ = dropped_tx.send(());
+
+            let (mut s2, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::AcqRel);
+            let _ = read_test_request(&mut s2);
+            let p2 = r#"{"data":[{"id":"reconnected"}]}"#;
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                p2.len(),
+                p2
+            );
+            s2.write_all(r2.as_bytes()).unwrap();
+            let _ = s2.flush();
+        });
+
+        let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+            url: format!("http://127.0.0.1:{port}/v1"),
+            model: "retry".into(),
+        })
+        .unwrap()
+        .with_api_key(None);
+        assert_eq!(worker.list_models().unwrap(), ["first"]);
+        assert_eq!(worker.pool.idle_len(), 1);
+        dropped_rx.recv().unwrap();
+        assert_eq!(worker.list_models().unwrap(), ["reconnected"]);
+        assert_eq!(accepts.load(Ordering::Acquire), 2);
+        server.join().unwrap();
+
+        // 2. Pooled socket dropping AFTER status line arrives must NOT retry.
+        let post_status_accepts = Arc::new(AtomicUsize::new(0));
+        let post_status_srv = post_status_accepts.clone();
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let server2 = thread::spawn(move || {
+            let (mut stream, _) = listener2.accept().unwrap();
+            post_status_srv.fetch_add(1, Ordering::AcqRel);
+            let _ = read_test_request(&mut stream);
+            let ok = r#"{"data":[{"id":"ok"}]}"#;
+            let reply1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                ok.len(),
+                ok
+            );
+            stream.write_all(reply1.as_bytes()).unwrap();
+            let _ = stream.flush();
+
+            // Second request on same pooled socket gets partial status+body then drop.
+            let _ = try_read_test_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                .unwrap();
+            let _ = stream.flush();
+        });
+        let worker2 = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+            url: format!("http://127.0.0.1:{port2}/v1"),
+            model: "post-status".into(),
+        })
+        .unwrap()
+        .with_api_key(None);
+        assert_eq!(worker2.list_models().unwrap(), ["ok"]);
+        assert_eq!(worker2.pool.idle_len(), 1);
+        assert!(worker2.list_models().is_err());
+        assert_eq!(worker2.pool.idle_len(), 0);
+        assert_eq!(post_status_accepts.load(Ordering::Acquire), 1);
+        server2.join().unwrap();
+
+        // 3. Fresh socket dropping before status line must NOT retry.
+        let fresh_accepts = Arc::new(AtomicUsize::new(0));
+        let fresh_srv = fresh_accepts.clone();
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port3 = listener3.local_addr().unwrap().port();
+        let server3 = thread::spawn(move || {
+            let (stream, _) = listener3.accept().unwrap();
+            fresh_srv.fetch_add(1, Ordering::AcqRel);
+            drop(stream);
+        });
+        let worker3 = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+            url: format!("http://127.0.0.1:{port3}/v1"),
+            model: "fresh-drop".into(),
+        })
+        .unwrap()
+        .with_api_key(None);
+        assert!(worker3.list_models().is_err());
+        assert_eq!(fresh_accepts.load(Ordering::Acquire), 1);
+        server3.join().unwrap();
+    }
+
+    #[test]
+    fn dual_slot_concurrent_encode_passages_preserves_order_and_bisects() {
+        use std::sync::{
+            Condvar, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let pair = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+        let accepts_srv = accepts.clone();
+        let stop_srv = stop.clone();
+        let pair_srv = pair.clone();
+
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        accepts_srv.fetch_add(1, Ordering::AcqRel);
+                        let pair_conn = pair_srv.clone();
+                        handlers.push(thread::spawn(move || {
+                            while let Some((_req, _hdr, body)) = try_read_test_request(&mut stream)
+                            {
+                                let json: serde_json::Value =
+                                    serde_json::from_slice(&body).unwrap();
+                                let inputs: Vec<String> = json["input"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|v| v.as_str().unwrap().to_owned())
+                                    .collect();
+                                if inputs.len() >= 15 {
+                                    let (lock, cvar) = &*pair_conn;
+                                    let mut state = lock.lock().unwrap();
+                                    state.0 += 1;
+                                    if state.0 >= 2 {
+                                        state.1 = true;
+                                        cvar.notify_all();
+                                    } else {
+                                        let (guard, _) = cvar
+                                            .wait_timeout_while(
+                                                state,
+                                                Duration::from_secs(2),
+                                                |s| !s.1,
+                                            )
+                                            .unwrap();
+                                        drop(guard);
+                                    }
+                                }
+                                let reply = if inputs.iter().any(|s| s.contains("OVERFLOW")) {
+                                    let err =
+                                        r#"{"error":{"message":"maximum context length exceeded"}}"#;
+                                    format!(
+                                        "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{}",
+                                        err.len(),
+                                        err
+                                    )
+                                } else {
+                                    let data: Vec<_> = inputs
+                                        .iter()
+                                        .enumerate()
+                                        .rev()
+                                        .map(|(i, text)| {
+                                            let axis: usize = text
+                                                .strip_prefix("doc-")
+                                                .unwrap()
+                                                .split_whitespace()
+                                                .next()
+                                                .unwrap()
+                                                .parse()
+                                                .unwrap();
+                                            let mut v = vec![0.0_f32; 32];
+                                            v[axis] = 1.0;
+                                            serde_json::json!({"index": i, "embedding": v})
+                                        })
+                                        .collect();
+                                    let payload =
+                                        serde_json::to_string(&serde_json::json!({ "data": data }))
+                                            .unwrap();
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                        payload.len(),
+                                        payload
+                                    )
+                                };
+                                if stream.write_all(reply.as_bytes()).is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+            url: format!("http://127.0.0.1:{port}/v1"),
+            model: "dual-slot".into(),
+        })
+        .unwrap()
+        .with_api_key(None);
+
+        let texts: Vec<String> = (0..32)
+            .map(|k| match k {
+                5 => "   ".into(),
+                19 => "doc-19 OVERFLOW".into(),
+                _ => format!("doc-{k} sample"),
+            })
+            .collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let results = worker.encode_passages(&refs).unwrap();
+
+        assert!(
+            pair.0.lock().unwrap().1,
+            "expected two sub-batch requests to execute concurrently"
+        );
+        assert_eq!(accepts.load(Ordering::Acquire), 2);
+        assert_eq!(results.len(), 32);
+        for (k, slot) in results.iter().enumerate() {
+            if k == 5 || k == 19 {
+                assert!(slot.is_none(), "slot {k} should be skipped");
+            } else {
+                let vec = slot.as_ref().unwrap();
+                assert_eq!(vec.len(), 32);
+                assert!((vec[k] - 1.0).abs() < 1e-5, "slot {k} out of order");
+            }
+        }
+        assert_eq!(worker.pool.idle_len(), 2);
+
+        // Second dual-slot call reuses the two pooled sockets without new accepts.
+        let clean: Vec<String> = (0..32).map(|k| format!("doc-{k} clean")).collect();
+        let clean_refs: Vec<&str> = clean.iter().map(String::as_str).collect();
+        let second = worker.encode_passages(&clean_refs).unwrap();
+        assert_eq!(accepts.load(Ordering::Acquire), 2);
+        assert!((0..32).all(|k| (second[k].as_ref().unwrap()[k] - 1.0).abs() < 1e-5));
+
+        drop(worker);
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
     }
 }

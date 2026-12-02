@@ -7060,7 +7060,7 @@ mod windows_host {
             return Err(windows::core::Error::from_thread().into());
         }
 
-        let settings_path = crate::paths::lumen_data_dir().join("settings.json");
+        let settings_path = WinSettings::default_path();
         let settings = WinSettings::load(&settings_path).unwrap_or_default();
         let engine = EngineHandle::open(&crate::paths::database_path())?;
         let locale = settings.locale.clone().unwrap_or_else(detect_user_locale);

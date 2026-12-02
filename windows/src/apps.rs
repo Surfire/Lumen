@@ -157,6 +157,25 @@ impl AppCatalog {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn hicon_to_png_data_uri(
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+) -> Option<String> {
+    windows_impl::hicon_to_png_data_uri(hicon)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_apps_folder_prefix(target: &str) -> Option<&str> {
+    const PREFIX: &str = "shell:AppsFolder\\";
+    if target.len() > PREFIX.len() && target[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        let aumid = target[PREFIX.len()..].trim();
+        if !aumid.is_empty() {
+            return Some(aumid);
+        }
+    }
+    None
+}
+
 fn extract_icon_uri(entry: &AppEntry) -> Option<String> {
     #[cfg(windows)]
     {
@@ -523,7 +542,10 @@ fn adler32(data: &[u8]) -> u32 {
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{AppEntry, base64_encode, encode_rgba_png, normalize_text, should_skip_app_name};
+    use super::{
+        AppEntry, base64_encode, encode_rgba_png, normalize_text, should_skip_app_name,
+        strip_apps_folder_prefix,
+    };
     use std::collections::HashSet;
     use std::ffi::c_void;
     use std::fs;
@@ -543,9 +565,10 @@ mod windows_impl {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         FOLDERID_AppsFolder, IEnumIDList, ILFree, IShellFolder, IShellItem, IShellItemImageFactory,
-        SHBindToObject, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS, SHCreateItemFromParsingName,
-        SHCreateItemWithParent, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetDesktopFolder,
-        SHGetFileInfoW, SHGetKnownFolderIDList, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
+        KF_FLAG_DEFAULT, SHBindToObject, SHCONTF_FOLDERS, SHCONTF_NONFOLDERS,
+        SHCreateItemFromParsingName, SHCreateItemInKnownFolder, SHCreateItemWithParent,
+        SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetDesktopFolder, SHGetFileInfoW,
+        SHGetKnownFolderIDList, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
         SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
@@ -919,6 +942,30 @@ mod windows_impl {
             || s.starts_with(r"\\")
     }
 
+    fn extract_shell_item_icon_uri(item: &IShellItem) -> Option<String> {
+        let factory = item.cast::<IShellItemImageFactory>().ok()?;
+        let hbm = unsafe {
+            factory.GetImage(
+                SIZE { cx: 32, cy: 32 },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+            )
+        }
+        .ok()?;
+        let _bm_guard = GdiObjGuard(HGDIOBJ::from(hbm));
+        let (w, h, rgba) = hbitmap_to_rgba(hbm, None)?;
+        let png = encode_rgba_png(w, h, &rgba)?;
+        Some(format!("data:image/png;base64,{}", base64_encode(&png)))
+    }
+
+    pub fn hicon_to_png_data_uri(hicon: HICON) -> Option<String> {
+        if hicon.is_invalid() {
+            return None;
+        }
+        let (w, h, rgba) = hicon_to_rgba(hicon)?;
+        let png = encode_rgba_png(w, h, &rgba)?;
+        Some(format!("data:image/png;base64,{}", base64_encode(&png)))
+    }
+
     pub fn extract_icon_data_uri(entry: &AppEntry) -> Option<String> {
         let target_str = entry.launch_path.to_string_lossy();
         if target_str.is_empty() {
@@ -935,6 +982,20 @@ mod windows_impl {
         }
 
         let _co = CoInitGuard::apartment();
+        if is_shell_target && let Some(aumid) = strip_apps_folder_prefix(&target_str) {
+            let aumid_w: Vec<u16> = aumid.encode_utf16().chain(std::iter::once(0)).collect();
+            if let Ok(item) = unsafe {
+                SHCreateItemInKnownFolder::<_, IShellItem>(
+                    &FOLDERID_AppsFolder,
+                    KF_FLAG_DEFAULT,
+                    PCWSTR::from_raw(aumid_w.as_ptr()),
+                )
+            } && let Some(uri) = extract_shell_item_icon_uri(&item)
+            {
+                return Some(uri);
+            }
+        }
+
         let wide: Vec<u16> = entry
             .launch_path
             .as_os_str()
@@ -947,20 +1008,9 @@ mod windows_impl {
                 PCWSTR::from_raw(wide.as_ptr()),
                 None::<&IBindCtx>,
             )
-        } && let Ok(factory) = item.cast::<IShellItemImageFactory>()
-            && let Ok(hbm) = unsafe {
-                factory.GetImage(
-                    SIZE { cx: 32, cy: 32 },
-                    SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
-                )
-            }
+        } && let Some(uri) = extract_shell_item_icon_uri(&item)
         {
-            let _bm_guard = GdiObjGuard(HGDIOBJ::from(hbm));
-            if let Some((w, h, rgba)) = hbitmap_to_rgba(hbm, None)
-                && let Some(png) = encode_rgba_png(w, h, &rgba)
-            {
-                return Some(format!("data:image/png;base64,{}", base64_encode(&png)));
-            }
+            return Some(uri);
         }
 
         if !is_shell_target {
@@ -976,10 +1026,8 @@ mod windows_impl {
             };
             if res != 0 && !sfi.hIcon.is_invalid() {
                 let _icon_guard = IconGuard(sfi.hIcon);
-                if let Some((w, h, rgba)) = hicon_to_rgba(sfi.hIcon)
-                    && let Some(png) = encode_rgba_png(w, h, &rgba)
-                {
-                    return Some(format!("data:image/png;base64,{}", base64_encode(&png)));
+                if let Some(uri) = hicon_to_png_data_uri(sfi.hIcon) {
+                    return Some(uri);
                 }
             }
         }
@@ -1217,6 +1265,25 @@ mod tests {
             Some("data:image/png;base64,AA==")
         );
         assert!(catalog.icon_for(&catalog.entries()[1]).is_none() || cfg!(windows));
+    }
+
+    #[test]
+    fn strips_shell_apps_folder_prefix_for_aumid_lookup() {
+        assert_eq!(
+            strip_apps_folder_prefix(
+                r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+            ),
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
+        );
+        assert_eq!(
+            strip_apps_folder_prefix(r"SHELL:appsfolder\  App.Id!Main  "),
+            Some("App.Id!Main")
+        );
+        assert_eq!(strip_apps_folder_prefix(r"shell:AppsFolder\"), None);
+        assert_eq!(
+            strip_apps_folder_prefix(r"C:\Windows\System32\notepad.exe"),
+            None
+        );
     }
 
     #[cfg(windows)]

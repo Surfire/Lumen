@@ -84,6 +84,15 @@ pub enum PreviewEligibility {
     Rejected(String),
 }
 
+/// Lifecycle outcome emitted by explicit user-triggered cloud placeholder hydration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HydrationEvent {
+    Progress(Option<u8>),
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+
 /// In-memory registry serving token-scoped preview HTML/asset bytes over `PREVIEW_ORIGIN`.
 #[derive(Clone, Debug, Default)]
 pub struct PreviewResourceRegistry {
@@ -270,6 +279,378 @@ pub fn is_verified_local_directory(path: &Path) -> bool {
         return false;
     }
     !is_path_cloud_placeholder_or_disallowed(path)
+}
+
+/// Drives chunked placeholder hydration with pre/post cancellation checks, progress reporting,
+/// and post-completion residency verification.
+pub fn hydrate_with_driver<D, V, F>(
+    total_bytes: u64,
+    chunk_size: u64,
+    is_placeholder: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: F,
+    mut hydrate_chunk: D,
+    mut verify_resident: V,
+) -> HydrationEvent
+where
+    D: FnMut(u64, u64) -> Result<(), String>,
+    V: FnMut() -> Result<bool, String>,
+    F: Fn(Option<u8>),
+{
+    if !is_placeholder {
+        return HydrationEvent::Completed;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return HydrationEvent::Cancelled;
+    }
+
+    on_progress(Some(0));
+    if total_bytes == 0 {
+        if let Err(err) = hydrate_chunk(0, 0) {
+            return HydrationEvent::Failed(err);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return HydrationEvent::Cancelled;
+        }
+        on_progress(Some(100));
+    } else {
+        let step = chunk_size.max(1);
+        let mut offset = 0u64;
+        while offset < total_bytes {
+            if cancel.load(Ordering::Relaxed) {
+                return HydrationEvent::Cancelled;
+            }
+            let len = (total_bytes - offset).min(step);
+            if let Err(err) = hydrate_chunk(offset, len) {
+                return HydrationEvent::Failed(err);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return HydrationEvent::Cancelled;
+            }
+            offset += len;
+            let pct = ((u128::from(offset) * 100) / u128::from(total_bytes)).min(100) as u8;
+            on_progress(Some(pct));
+        }
+    }
+
+    match verify_resident() {
+        Ok(true) => HydrationEvent::Completed,
+        Ok(false) => {
+            HydrationEvent::Failed("File is still marked as a cloud placeholder".to_string())
+        }
+        Err(err) => HydrationEvent::Failed(err),
+    }
+}
+
+/// Explicitly hydrates a user-requested cloud-only placeholder file.
+/// Passive preview paths (`render_preview`, `classify_preview_eligibility`,
+/// `is_path_cloud_placeholder_or_disallowed`) must NEVER call this function.
+pub fn hydrate_cloud_placeholder<F>(
+    path: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: F,
+) -> HydrationEvent
+where
+    F: Fn(Option<u8>),
+{
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => return HydrationEvent::Failed(format!("Cannot access file: {err}")),
+    };
+    if meta.file_type().is_symlink() {
+        return HydrationEvent::Failed("Refusing to hydrate symlink target".to_string());
+    }
+    if meta.is_dir() {
+        return HydrationEvent::Failed("Directories cannot be hydrated".to_string());
+    }
+    if !meta.is_file() {
+        return HydrationEvent::Failed("Target is not a regular file".to_string());
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (cancel, on_progress);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::macos::fs::MetadataExt;
+            if (meta.st_flags() & DARWIN_SF_DATALESS) != 0 {
+                return HydrationEvent::Failed(
+                    "Cloud placeholder hydration is only supported on Windows".to_string(),
+                );
+            }
+        }
+        HydrationEvent::Completed
+    }
+
+    #[cfg(windows)]
+    {
+        hydrate_cloud_placeholder_windows(path, &meta, cancel, on_progress)
+    }
+}
+
+#[cfg(windows)]
+fn hydrate_cloud_placeholder_windows<F>(
+    path: &Path,
+    meta: &fs::Metadata,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: F,
+) -> HydrationEvent
+where
+    F: Fn(Option<u8>),
+{
+    use std::cell::RefCell;
+    use std::io::Seek;
+    use std::mem::{MaybeUninit, size_of};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{
+        E_NOTIMPL, ERROR_CLOUD_FILE_NOT_SUPPORTED, ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT,
+        ERROR_CLOUD_FILE_REQUEST_ABORTED, ERROR_CLOUD_FILE_REQUEST_CANCELED,
+        ERROR_INVALID_FUNCTION, ERROR_NOT_A_CLOUD_FILE, ERROR_NOT_SUPPORTED, FreeLibrary, HANDLE,
+        HMODULE,
+    };
+    use windows::Win32::Storage::CloudFilters::{CF_HYDRATE_FLAG_NONE, CF_HYDRATE_FLAGS};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TAG_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileAttributeTagInfo, GetFileInformationByHandleEx,
+    };
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows::core::{Error, HRESULT, s, w};
+
+    type CfHydratePlaceholderFn = unsafe extern "system" fn(
+        HANDLE,
+        i64,
+        i64,
+        CF_HYDRATE_FLAGS,
+        *mut core::ffi::c_void,
+    ) -> HRESULT;
+
+    struct ModuleGuard(HMODULE);
+    impl Drop for ModuleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    fn is_unsupported_cf_hr(hr: HRESULT) -> bool {
+        hr == E_NOTIMPL
+            || hr == HRESULT::from_win32(ERROR_NOT_A_CLOUD_FILE.0)
+            || hr == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_SUPPORTED.0)
+            || hr == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0)
+            || hr == HRESULT::from_win32(ERROR_NOT_SUPPORTED.0)
+            || hr == HRESULT::from_win32(ERROR_INVALID_FUNCTION.0)
+    }
+
+    fn is_cancelled_cf_hr(hr: HRESULT) -> bool {
+        hr == HRESULT::from_win32(ERROR_CLOUD_FILE_REQUEST_CANCELED.0)
+            || hr == HRESULT::from_win32(ERROR_CLOUD_FILE_REQUEST_ABORTED.0)
+    }
+
+    fn verify_path_resident(path: &Path) -> Result<bool, String> {
+        let post_meta = fs::symlink_metadata(path)
+            .map_err(|err| format!("Failed to verify hydrated file attributes: {err}"))?;
+        if post_meta.file_type().is_symlink() || !post_meta.is_file() {
+            return Err("Target changed into non-regular file during hydration".to_string());
+        }
+        let attrs = post_meta.file_attributes();
+        if is_windows_placeholder_attrs(attrs) {
+            return Ok(false);
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            let Some((tag_attrs, tag)) = query_windows_attribute_tag(path) else {
+                return Err("Unable to inspect reparse tag after hydration".to_string());
+            };
+            if is_disallowed_reparse(tag_attrs, tag) {
+                return Err("Target has disallowed reparse tag after hydration".to_string());
+            }
+            if is_windows_placeholder_attrs(tag_attrs) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    let pre_attrs = meta.file_attributes();
+    let is_placeholder = if (pre_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        let Some((tag_attrs, tag)) = query_windows_attribute_tag(path) else {
+            return HydrationEvent::Failed(
+                "Unable to inspect reparse point attributes before hydration".to_string(),
+            );
+        };
+        if is_disallowed_reparse(tag_attrs, tag) {
+            return HydrationEvent::Failed(
+                "Refusing to hydrate non-cloud reparse point".to_string(),
+            );
+        }
+        is_windows_placeholder_attrs(tag_attrs) || is_windows_placeholder_attrs(pre_attrs)
+    } else {
+        is_windows_placeholder_attrs(pre_attrs)
+    };
+
+    if !is_placeholder {
+        return HydrationEvent::Completed;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return HydrationEvent::Cancelled;
+    }
+
+    // Open WITHOUT FILE_FLAG_OPEN_NO_RECALL so explicit user-triggered hydration can recall data.
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) => return HydrationEvent::Failed(format!("Failed to open placeholder: {err}")),
+    };
+
+    let opened_meta = match file.metadata() {
+        Ok(m) => m,
+        Err(err) => {
+            return HydrationEvent::Failed(format!("Failed to stat opened placeholder: {err}"));
+        }
+    };
+    if !opened_meta.is_file() {
+        return HydrationEvent::Failed("Target is not a regular file".to_string());
+    }
+    let mut post_info = MaybeUninit::<FILE_ATTRIBUTE_TAG_INFO>::zeroed();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileAttributeTagInfo,
+            post_info.as_mut_ptr().cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    }
+    .is_ok()
+    {
+        let info = unsafe { post_info.assume_init() };
+        if is_disallowed_reparse(info.FileAttributes, info.ReparseTag) {
+            return HydrationEvent::Failed(
+                "Refusing to hydrate non-cloud reparse point".to_string(),
+            );
+        }
+    }
+
+    let file_size = opened_meta.len();
+    let file_slot = RefCell::new(Some(file));
+
+    const CF_CHUNK_BYTES: u64 = 1024 * 1024;
+    const READ_CHUNK_BYTES: u64 = 256 * 1024;
+
+    if let Ok(module) =
+        unsafe { LoadLibraryExW(w!("cldapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+    {
+        let _mod_guard = ModuleGuard(module);
+        if let Some(proc_addr) = unsafe { GetProcAddress(module, s!("CfHydratePlaceholder")) } {
+            let cf_hydrate: CfHydratePlaceholderFn = unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, CfHydratePlaceholderFn>(
+                    proc_addr,
+                )
+            };
+            let unsupported_first_chunk = std::cell::Cell::new(false);
+            let cf_cancelled = std::cell::Cell::new(false);
+            let event = hydrate_with_driver(
+                file_size,
+                CF_CHUNK_BYTES,
+                true,
+                cancel,
+                &on_progress,
+                |offset, len| {
+                    let guard = file_slot.borrow();
+                    let Some(f) = guard.as_ref() else {
+                        return Err("Placeholder file handle closed unexpectedly".to_string());
+                    };
+                    let off_i64 = i64::try_from(offset)
+                        .map_err(|_| "Placeholder offset exceeds i64 range".to_string())?;
+                    let len_i64 = i64::try_from(len)
+                        .map_err(|_| "Placeholder chunk length exceeds i64 range".to_string())?;
+                    let hr = unsafe {
+                        cf_hydrate(
+                            HANDLE(f.as_raw_handle()),
+                            off_i64,
+                            len_i64,
+                            CF_HYDRATE_FLAG_NONE,
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    if hr.is_ok() {
+                        return Ok(());
+                    }
+                    if is_cancelled_cf_hr(hr) && cancel.load(Ordering::Relaxed) {
+                        cf_cancelled.set(true);
+                        return Err("Hydration cancelled".to_string());
+                    }
+                    if offset == 0 && is_unsupported_cf_hr(hr) {
+                        unsupported_first_chunk.set(true);
+                        return Err("Unsupported by CfHydratePlaceholder".to_string());
+                    }
+                    Err(format!(
+                        "Cloud hydration failed: {}",
+                        Error::from_hresult(hr)
+                    ))
+                },
+                || {
+                    drop(file_slot.borrow_mut().take());
+                    verify_path_resident(path)
+                },
+            );
+
+            if cf_cancelled.get() {
+                return HydrationEvent::Cancelled;
+            }
+            if !unsupported_first_chunk.get() {
+                return event;
+            }
+        }
+    }
+
+    // Fallback to chunked std::io::Read when provider does not use Windows Cloud Filter.
+    if let Some(ref mut f) = *file_slot.borrow_mut()
+        && let Err(err) = f.rewind()
+    {
+        return HydrationEvent::Failed(format!("Failed to rewind placeholder stream: {err}"));
+    }
+
+    let mut buf = vec![0u8; READ_CHUNK_BYTES as usize];
+    hydrate_with_driver(
+        file_size,
+        READ_CHUNK_BYTES,
+        true,
+        cancel,
+        &on_progress,
+        |_, len| {
+            let mut guard = file_slot.borrow_mut();
+            let Some(f) = guard.as_mut() else {
+                return Err("Placeholder file handle closed unexpectedly".to_string());
+            };
+            let mut remaining = len as usize;
+            while remaining > 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let to_read = remaining.min(buf.len());
+                match f.read(&mut buf[..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => remaining -= n,
+                    Err(err) => {
+                        return Err(format!("Failed reading placeholder bytes: {err}"));
+                    }
+                }
+            }
+            Ok(())
+        },
+        || {
+            drop(file_slot.borrow_mut().take());
+            verify_path_resident(path)
+        },
+    )
 }
 
 /// Renders an isolated CSP-protected HTML card for cloud-only placeholder files.
@@ -5390,6 +5771,115 @@ mod tests {
             std::os::unix::fs::symlink(&real_md, &link_md).unwrap();
             let outcome = render_preview(&link_md, None, &mut reg, 0);
             assert!(matches!(outcome, PreviewOutcome::Unavailable { .. }));
+        }
+    }
+
+    #[test]
+    fn passive_preview_paths_never_hydrate_and_explicit_driver_emits_monotonic_progress() {
+        use std::cell::RefCell;
+        use std::sync::atomic::AtomicBool;
+
+        let temp = TempDirGuard::new("hydration-driver");
+        let cloud_like = temp.0.join("OneDrive").join("deck.pptx");
+        fs::create_dir_all(cloud_like.parent().unwrap()).unwrap();
+        fs::write(&cloud_like, b"simulated resident bytes").unwrap();
+
+        let mut reg = PreviewResourceRegistry::new();
+        let passive = render_preview_with_synthetic_attrs(
+            &cloud_like,
+            FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            Some(IO_REPARSE_TAG_ONEDRIVE),
+            None,
+            &mut reg,
+            0,
+        );
+        assert!(matches!(passive, PreviewOutcome::Placeholder { .. }));
+
+        let cancel = AtomicBool::new(false);
+        let progress = RefCell::new(Vec::<Option<u8>>::new());
+        let chunks = RefCell::new(Vec::<(u64, u64)>::new());
+        let outcome = hydrate_with_driver(
+            2_500_000,
+            1_000_000,
+            true,
+            &cancel,
+            |pct| progress.borrow_mut().push(pct),
+            |off, len| {
+                chunks.borrow_mut().push((off, len));
+                Ok(())
+            },
+            || Ok(true),
+        );
+        assert_eq!(outcome, HydrationEvent::Completed);
+        assert_eq!(
+            *chunks.borrow(),
+            vec![(0, 1_000_000), (1_000_000, 1_000_000), (2_000_000, 500_000)]
+        );
+        let pcts: Vec<u8> = progress.borrow().iter().flatten().copied().collect();
+        assert_eq!(pcts.first().copied(), Some(0));
+        assert_eq!(pcts.last().copied(), Some(100));
+        assert!(pcts.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn hydrate_driver_cancels_midway_and_refuses_symlinks_and_non_resident() {
+        use std::cell::RefCell;
+        use std::sync::atomic::AtomicBool;
+
+        let cancel = AtomicBool::new(false);
+        let progress = RefCell::new(Vec::<Option<u8>>::new());
+        let seen_chunks = RefCell::new(0usize);
+        let outcome = hydrate_with_driver(
+            4_096,
+            1_024,
+            true,
+            &cancel,
+            |pct| progress.borrow_mut().push(pct),
+            |_, _| {
+                let n = {
+                    let mut guard = seen_chunks.borrow_mut();
+                    *guard += 1;
+                    *guard
+                };
+                if n == 2 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+            || Ok(true),
+        );
+        assert_eq!(outcome, HydrationEvent::Cancelled);
+        assert_eq!(*seen_chunks.borrow(), 2);
+
+        let still_placeholder = hydrate_with_driver(
+            1_024,
+            1_024,
+            true,
+            &AtomicBool::new(false),
+            |_| {},
+            |_, _| Ok(()),
+            || Ok(false),
+        );
+        assert!(matches!(still_placeholder, HydrationEvent::Failed(_)));
+
+        let temp = TempDirGuard::new("hydrate-guards");
+        assert!(matches!(
+            hydrate_cloud_placeholder(&temp.0, &AtomicBool::new(false), |_| {}),
+            HydrationEvent::Failed(_)
+        ));
+        let resident = temp.0.join("local.txt");
+        fs::write(&resident, b"hello").unwrap();
+        assert_eq!(
+            hydrate_cloud_placeholder(&resident, &AtomicBool::new(false), |_| {}),
+            HydrationEvent::Completed
+        );
+
+        #[cfg(unix)]
+        {
+            let symlink_path = temp.0.join("sym.txt");
+            std::os::unix::fs::symlink(&resident, &symlink_path).unwrap();
+            let sym_res = hydrate_cloud_placeholder(&symlink_path, &AtomicBool::new(false), |_| {});
+            assert!(matches!(sym_res, HydrationEvent::Failed(_)));
         }
     }
 }

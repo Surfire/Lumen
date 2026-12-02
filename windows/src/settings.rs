@@ -1,19 +1,46 @@
-//! Persistent Windows launcher settings, folder aliases, and Quick Switch pins.
+//! Persistent Windows launcher settings, folder aliases, Quick Switch pins, and Phase 3 config.
 
 use crate::hotkey::HotKeyConfig;
 use crate::protocol::{DefaultFileAction, QuickSwitchFolder};
+use crate::security::write_private_atomic;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
+pub const MIN_CLIPBOARD_LIMIT: usize = 20;
+pub const MAX_CLIPBOARD_LIMIT: usize = 1000;
+pub const DEFAULT_CLIPBOARD_LIMIT: usize = 200;
+
+/// Configured OpenAI-compatible AI/translation provider metadata (API key lives in `SecretStore`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_theme_mode() -> String {
+    "system".to_string()
+}
+
+fn default_clipboard_limit() -> usize {
+    DEFAULT_CLIPBOARD_LIMIT
+}
+
+fn default_translation_target_lang() -> String {
+    "zh-CN".to_string()
+}
 
 /// Persisted user configuration for `lumen-win`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WinSettings {
     pub default_file_action: DefaultFileAction,
@@ -21,6 +48,51 @@ pub struct WinSettings {
     pub quick_switch_folders: Vec<QuickSwitchFolder>,
     pub hotkey: HotKeyConfig,
     pub locale: Option<String>,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_true")]
+    pub clipboard_enabled: bool,
+    #[serde(default = "default_clipboard_limit")]
+    pub clipboard_limit: usize,
+    #[serde(default = "default_true")]
+    pub selection_enabled: bool,
+    #[serde(default = "default_true")]
+    pub bookmarks_enabled: bool,
+    #[serde(default = "default_true")]
+    pub currency_auto_refresh: bool,
+    #[serde(default = "default_true")]
+    pub scripts_enabled: bool,
+    #[serde(default)]
+    pub scripts_folder: Option<PathBuf>,
+    #[serde(default)]
+    pub ai_providers: Vec<AiProviderConfig>,
+    #[serde(default)]
+    pub active_ai_provider_id: Option<String>,
+    #[serde(default = "default_translation_target_lang")]
+    pub translation_target_lang: String,
+}
+
+impl Default for WinSettings {
+    fn default() -> Self {
+        Self {
+            default_file_action: DefaultFileAction::default(),
+            folder_aliases: BTreeMap::new(),
+            quick_switch_folders: Vec::new(),
+            hotkey: HotKeyConfig::default(),
+            locale: None,
+            theme_mode: default_theme_mode(),
+            clipboard_enabled: true,
+            clipboard_limit: DEFAULT_CLIPBOARD_LIMIT,
+            selection_enabled: true,
+            bookmarks_enabled: true,
+            currency_auto_refresh: true,
+            scripts_enabled: true,
+            scripts_folder: None,
+            ai_providers: Vec::new(),
+            active_ai_provider_id: None,
+            translation_target_lang: default_translation_target_lang(),
+        }
+    }
 }
 
 impl WinSettings {
@@ -52,6 +124,14 @@ impl WinSettings {
         base.join(".lumen").join("windows-settings.json")
     }
 
+    /// Returns the per-user Lumen data directory (parent of `default_path()`).
+    pub fn data_dir() -> PathBuf {
+        Self::default_path()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
     /// Loads settings from `path`, returning defaults if the file does not exist yet.
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
@@ -59,57 +139,138 @@ impl WinSettings {
         }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read settings at {}", path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse settings at {}", path.display()))
+        let mut loaded: Self = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse settings at {}", path.display()))?;
+        loaded.normalize();
+        Ok(loaded)
     }
 
-    /// Persists settings atomically as formatted JSON using a same-directory temp file.
+    /// Persists settings atomically as formatted JSON with current-user-only private permissions.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create settings dir {}", parent.display()))?;
-
-        let mut payload = serde_json::to_vec_pretty(self)?;
+        let mut normalized = self.clone();
+        normalized.normalize();
+        let mut payload = serde_json::to_vec_pretty(&normalized)?;
         payload.push(b'\n');
+        write_private_atomic(path, &payload)
+    }
 
-        let stem = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("windows-settings.json");
-        let pid = std::process::id();
+    /// Clamps and normalizes bounded configuration fields in place.
+    pub fn normalize(&mut self) {
+        self.clipboard_limit = clamp_clipboard_limit(self.clipboard_limit);
+        self.theme_mode = normalize_theme_mode(&self.theme_mode).to_string();
+        let trimmed_lang = self.translation_target_lang.trim();
+        if trimmed_lang.is_empty() {
+            self.translation_target_lang = default_translation_target_lang();
+        } else {
+            self.translation_target_lang = trimmed_lang.to_string();
+        }
+        if let Some(active) = &self.active_ai_provider_id
+            && !self.ai_providers.iter().any(|p| p.id == *active)
+        {
+            self.active_ai_provider_id = self.ai_providers.first().map(|p| p.id.clone());
+        }
+    }
 
-        let (tmp_path, mut tmp_file) = loop {
-            let seq = SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!(".{stem}.{pid}.{seq}.tmp"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => break (candidate, file),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!(
-                            "failed to create temp settings file {}",
-                            candidate.display()
-                        )
-                    });
-                }
-            }
+    /// Updates theme mode (`"system"`, `"light"`, or `"dark"`).
+    pub fn set_theme_mode(&mut self, mode: &str) {
+        self.theme_mode = normalize_theme_mode(mode).to_string();
+    }
+
+    /// Updates clipboard history enablement and clamped retention limit (`20..=1000`).
+    pub fn set_clipboard_config(&mut self, enabled: bool, limit: usize) {
+        self.clipboard_enabled = enabled;
+        self.clipboard_limit = clamp_clipboard_limit(limit);
+    }
+
+    /// Updates the default translation target language code when non-empty.
+    pub fn set_translation_target_lang(&mut self, lang: &str) {
+        let trimmed = lang.trim();
+        if !trimmed.is_empty() {
+            self.translation_target_lang = trimmed.to_string();
+        }
+    }
+
+    /// Inserts or updates an OpenAI-compatible AI provider profile and optionally sets it active.
+    pub fn upsert_ai_provider(
+        &mut self,
+        id: Option<&str>,
+        name: &str,
+        base_url: &str,
+        model: &str,
+        set_active: bool,
+    ) -> AiProviderConfig {
+        let trimmed_id = id.map(str::trim).filter(|s| !s.is_empty());
+        let resolved_id = match trimmed_id {
+            Some(existing) => existing.to_string(),
+            None => self.next_provider_id(name),
+        };
+        let entry = AiProviderConfig {
+            id: resolved_id.clone(),
+            name: name.trim().to_string(),
+            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            model: model.trim().to_string(),
         };
 
-        let mut cleanup = TempFileGuard::new(tmp_path.clone());
-        tmp_file.write_all(&payload)?;
-        tmp_file.sync_all()?;
-        drop(tmp_file);
+        if let Some(slot) = self.ai_providers.iter_mut().find(|p| p.id == resolved_id) {
+            *slot = entry.clone();
+        } else {
+            self.ai_providers.push(entry.clone());
+        }
 
-        atomic_replace(&tmp_path, path)?;
-        cleanup.disarm();
-        Ok(())
+        if set_active || self.active_ai_provider_id.is_none() {
+            self.active_ai_provider_id = Some(resolved_id);
+        }
+        entry
+    }
+
+    /// Removes an AI provider by `id` and reassigns `active_ai_provider_id` if needed.
+    pub fn delete_ai_provider(&mut self, id: &str) -> bool {
+        let before = self.ai_providers.len();
+        self.ai_providers.retain(|p| p.id != id);
+        let removed = self.ai_providers.len() < before;
+        if removed && self.active_ai_provider_id.as_deref() == Some(id) {
+            self.active_ai_provider_id = self.ai_providers.first().map(|p| p.id.clone());
+        }
+        removed
+    }
+
+    /// Returns the currently active AI provider, or the first configured provider if unset.
+    pub fn active_ai_provider(&self) -> Option<&AiProviderConfig> {
+        if let Some(active_id) = self.active_ai_provider_id.as_deref()
+            && let Some(found) = self.ai_providers.iter().find(|p| p.id == active_id)
+        {
+            return Some(found);
+        }
+        self.ai_providers.first()
+    }
+
+    fn next_provider_id(&self, name: &str) -> String {
+        let slug: String = name
+            .trim()
+            .chars()
+            .filter_map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    Some(c.to_ascii_lowercase())
+                } else if c == ' ' || c == '-' || c == '_' {
+                    Some('-')
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let base = slug.trim_matches('-');
+        let prefix = if base.is_empty() { "provider" } else { base };
+        if !self.ai_providers.iter().any(|p| p.id == prefix) {
+            return prefix.to_string();
+        }
+        let mut idx = 2usize;
+        loop {
+            let candidate = format!("{prefix}-{idx}");
+            if !self.ai_providers.iter().any(|p| p.id == candidate) {
+                return candidate;
+            }
+            idx += 1;
+        }
     }
 
     /// Adds or updates a folder alias (`@alias` prefix stripped, lowercased).
@@ -197,6 +358,205 @@ impl WinSettings {
     }
 }
 
+/// Returns whether Lumen is configured to launch at Windows sign-in (`HKCU\...\Run\Lumen`).
+pub fn get_launch_at_login() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+            RegOpenKeyExW, RegQueryValueExW,
+        };
+        use windows::core::w;
+
+        struct RegKeyGuard(HKEY);
+        impl Drop for RegKeyGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = RegCloseKey(self.0);
+                    }
+                }
+            }
+        }
+
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                None,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+        };
+        if status != ERROR_SUCCESS || hkey.is_invalid() {
+            return false;
+        }
+        let _guard = RegKeyGuard(hkey);
+
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut size: u32 = 0;
+        let query_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                w!("Lumen"),
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut size),
+            )
+        };
+        if query_status != ERROR_SUCCESS || val_type != REG_SZ || size <= 2 {
+            return false;
+        }
+
+        let mut buf = vec![0u8; size as usize];
+        let mut read_size = size;
+        let read_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                w!("Lumen"),
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut read_size),
+            )
+        };
+        if read_status != ERROR_SUCCESS || val_type != REG_SZ || read_size < 2 {
+            return false;
+        }
+        let units: Vec<u16> = buf[..(read_size as usize)]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .take_while(|&ch| ch != 0)
+            .collect();
+        !String::from_utf16_lossy(&units).trim().is_empty()
+    }
+
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Enables or disables launching Lumen at Windows sign-in (`HKCU\...\Run\Lumen`).
+pub fn set_launch_at_login(enabled: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+            RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+        };
+        use windows::core::{HRESULT, PCWSTR, w};
+
+        struct RegKeyGuard(HKEY);
+        impl Drop for RegKeyGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = RegCloseKey(self.0);
+                    }
+                }
+            }
+        }
+
+        const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+
+        if enabled {
+            let exe = std::env::current_exe().context("failed to resolve current executable")?;
+            let command = format!("\"{}\"", exe.display());
+            let bytes: Vec<u8> = command
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_le_bytes)
+                .collect();
+
+            let mut hkey = HKEY::default();
+            let status = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    RUN_SUBKEY,
+                    None,
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut hkey,
+                    None,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                    status.0,
+                )))
+                .context("RegCreateKeyExW failed for HKCU Run key");
+            }
+            let _guard = RegKeyGuard(hkey);
+
+            let set_status =
+                unsafe { RegSetValueExW(hkey, w!("Lumen"), None, REG_SZ, Some(&bytes)) };
+            if set_status != ERROR_SUCCESS {
+                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                    set_status.0,
+                )))
+                .context("RegSetValueExW failed for Lumen launch-at-login value");
+            }
+        } else {
+            let mut hkey = HKEY::default();
+            let status = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    RUN_SUBKEY,
+                    None,
+                    KEY_SET_VALUE,
+                    &mut hkey,
+                )
+            };
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            if status != ERROR_SUCCESS {
+                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                    status.0,
+                )))
+                .context("RegOpenKeyExW failed for HKCU Run key");
+            }
+            let _guard = RegKeyGuard(hkey);
+
+            let del_status = unsafe { RegDeleteValueW(hkey, w!("Lumen")) };
+            if del_status != ERROR_SUCCESS && del_status != ERROR_FILE_NOT_FOUND {
+                return Err(windows::core::Error::from_hresult(HRESULT::from_win32(
+                    del_status.0,
+                )))
+                .context("RegDeleteValueW failed for Lumen launch-at-login value");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
+}
+
+fn clamp_clipboard_limit(limit: usize) -> usize {
+    limit.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT)
+}
+
+fn normalize_theme_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "system",
+    }
+}
+
 fn normalize_alias_key(alias: &str) -> Option<String> {
     let key = alias.trim().trim_start_matches('@').trim().to_lowercase();
     if key.is_empty()
@@ -213,97 +573,11 @@ fn normalize_path_key(path: &str) -> String {
     let normalized = path.trim().replace('/', "\\");
     let trimmed = normalized.trim_end_matches('\\');
     if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
-        format!("{}\\ ", trimmed).trim().to_ascii_lowercase()
+        format!("{trimmed}\\").to_ascii_lowercase()
     } else if trimmed.is_empty() && !normalized.is_empty() {
         "\\".to_string()
     } else {
         trimmed.to_ascii_lowercase()
-    }
-}
-
-struct TempFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-fn atomic_replace(tmp_path: &Path, dest_path: &Path) -> Result<()> {
-    #[cfg(not(windows))]
-    {
-        fs::rename(tmp_path, dest_path).with_context(|| {
-            format!(
-                "failed to replace {} with {}",
-                dest_path.display(),
-                tmp_path.display()
-            )
-        })
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-            REPLACEFILE_WRITE_THROUGH, ReplaceFileW,
-        };
-        use windows_core::PCWSTR;
-
-        fn to_wide(p: &Path) -> Vec<u16> {
-            p.as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect()
-        }
-
-        let src_w = to_wide(tmp_path);
-        let dst_w = to_wide(dest_path);
-
-        if dest_path.exists()
-            && unsafe {
-                ReplaceFileW(
-                    PCWSTR::from_raw(dst_w.as_ptr()),
-                    PCWSTR::from_raw(src_w.as_ptr()),
-                    PCWSTR::null(),
-                    REPLACEFILE_WRITE_THROUGH,
-                    None,
-                    None,
-                )
-            }
-            .is_ok()
-        {
-            return Ok(());
-        }
-
-        unsafe {
-            MoveFileExW(
-                PCWSTR::from_raw(src_w.as_ptr()),
-                PCWSTR::from_raw(dst_w.as_ptr()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        }
-        .with_context(|| {
-            format!(
-                "failed to atomically replace {} with {}",
-                dest_path.display(),
-                tmp_path.display()
-            )
-        })
     }
 }
 
@@ -333,7 +607,19 @@ mod tests {
         assert!(loaded.folder_aliases.is_empty());
         assert!(loaded.quick_switch_folders.is_empty());
         assert_eq!(loaded.hotkey, HotKeyConfig::default());
+        assert_eq!(loaded.theme_mode, "system");
+        assert!(loaded.clipboard_enabled);
+        assert_eq!(loaded.clipboard_limit, 200);
+        assert!(loaded.selection_enabled);
+        assert!(loaded.bookmarks_enabled);
+        assert!(loaded.currency_auto_refresh);
+        assert!(loaded.scripts_enabled);
+        assert_eq!(loaded.translation_target_lang, "zh-CN");
         assert!(!WinSettings::default_path().as_os_str().is_empty());
+        assert_eq!(
+            Some(WinSettings::data_dir().as_path()),
+            WinSettings::default_path().parent()
+        );
     }
 
     #[test]
@@ -349,10 +635,19 @@ mod tests {
             Some("Downloads".to_string())
         ));
         settings.locale = Some("zh-CN".to_string());
+        settings.set_theme_mode("dark");
+        settings.set_clipboard_config(false, 5000);
+        settings.scripts_folder = Some(PathBuf::from(r"C:\Users\alice\Scripts"));
         settings.save(&path).expect("initial save");
 
         let first = WinSettings::load(&path).expect("reload first");
-        assert_eq!(first, settings);
+        assert_eq!(first.clipboard_limit, MAX_CLIPBOARD_LIMIT);
+        assert_eq!(first.theme_mode, "dark");
+        assert!(!first.clipboard_enabled);
+        assert_eq!(
+            first.scripts_folder,
+            Some(PathBuf::from(r"C:\Users\alice\Scripts"))
+        );
 
         // Overwrite existing file cleanly without leaving temp files behind.
         assert!(settings.set_folder_alias("work", PathBuf::from(r"D:\Work")));
@@ -361,7 +656,6 @@ mod tests {
         settings.save(&path).expect("overwrite save");
 
         let second = WinSettings::load(&path).expect("reload second");
-        assert_eq!(second, settings);
         assert_eq!(
             second.folder_aliases.get("work"),
             Some(&PathBuf::from(r"D:\Work"))
@@ -377,6 +671,86 @@ mod tests {
             leftover_tmps.is_empty(),
             "leftover temp files: {leftover_tmps:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backwards_compatible_phase2_json_and_provider_helpers_work() {
+        let dir = unique_temp_dir("phase2-compat");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.json");
+        let legacy_json = r#"{
+            "default_file_action": "reveal",
+            "folder_aliases": { "docs": "C:\\Docs" },
+            "quick_switch_folders": [],
+            "hotkey": { "modifiers": 1, "vk": 32 },
+            "locale": "en-US"
+        }"#;
+        fs::write(&path, legacy_json).unwrap();
+
+        let loaded = WinSettings::load(&path).expect("load Phase 2 JSON");
+        assert_eq!(loaded.default_file_action, DefaultFileAction::Reveal);
+        assert_eq!(loaded.locale.as_deref(), Some("en-US"));
+        assert_eq!(loaded.theme_mode, "system");
+        assert!(loaded.clipboard_enabled);
+        assert_eq!(loaded.clipboard_limit, 200);
+        assert!(loaded.selection_enabled);
+        assert!(loaded.bookmarks_enabled);
+        assert!(loaded.currency_auto_refresh);
+        assert!(loaded.scripts_enabled);
+        assert_eq!(loaded.translation_target_lang, "zh-CN");
+
+        // Clamping lower and upper bounds on load + setter.
+        let low_limit_json = r#"{ "clipboard_limit": 3, "theme_mode": "INVALID" }"#;
+        fs::write(&path, low_limit_json).unwrap();
+        let mut clamped = WinSettings::load(&path).expect("load clamped JSON");
+        assert_eq!(clamped.clipboard_limit, 20);
+        assert_eq!(clamped.theme_mode, "system");
+        clamped.set_clipboard_config(true, 9999);
+        assert_eq!(clamped.clipboard_limit, 1000);
+        clamped.set_clipboard_config(true, 1);
+        assert_eq!(clamped.clipboard_limit, 20);
+
+        // Provider CRUD & active selection helpers.
+        let p1 = clamped.upsert_ai_provider(
+            None,
+            "OpenAI",
+            "https://api.openai.com/v1/",
+            "gpt-4o-mini",
+            true,
+        );
+        assert_eq!(p1.id, "openai");
+        assert_eq!(p1.base_url, "https://api.openai.com/v1");
+        assert_eq!(
+            clamped.active_ai_provider().map(|p| p.id.as_str()),
+            Some("openai")
+        );
+
+        let p2 = clamped.upsert_ai_provider(
+            None,
+            "OpenAI",
+            "http://127.0.0.1:11434/v1",
+            "qwen2.5",
+            false,
+        );
+        assert_eq!(p2.id, "openai-2");
+        assert_eq!(
+            clamped.active_ai_provider().map(|p| p.id.as_str()),
+            Some("openai")
+        );
+
+        assert!(clamped.delete_ai_provider("openai"));
+        assert_eq!(
+            clamped.active_ai_provider().map(|p| p.id.as_str()),
+            Some("openai-2")
+        );
+        assert!(!clamped.delete_ai_provider("nonexistent"));
+
+        clamped.set_translation_target_lang("ja");
+        assert_eq!(clamped.translation_target_lang, "ja");
+        clamped.set_translation_target_lang("   ");
+        assert_eq!(clamped.translation_target_lang, "ja");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1865,6 +1865,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
     type Reply = fn(&[String]) -> (u16, String);
 
     struct CapturedRequest {

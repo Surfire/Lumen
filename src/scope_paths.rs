@@ -199,10 +199,10 @@ pub(crate) fn home_relative_tail(path: &Path) -> Option<&Path> {
     }
     #[cfg(windows)]
     {
-        let mut parts = path.components().peekable();
+        let mut parts = path.components();
         let mut saw_root = false;
         while matches!(
-            parts.peek(),
+            parts.clone().next(),
             Some(Component::Prefix(_) | Component::RootDir)
         ) {
             if matches!(parts.next(), Some(Component::RootDir)) {

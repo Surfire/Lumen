@@ -3138,10 +3138,11 @@ mod windows_host {
                 .name("lumen-win-fx".to_string())
                 .spawn(move || {
                     let mut store = CurrencyRateStore::load(cache_path, auto_refresh);
-                    let result = store
-                        .refresh_now()
-                        .map(|_| store)
-                        .map_err(|e| e.to_string());
+                    let refresh_err = store.refresh_now().err().map(|e| e.to_string());
+                    let result = match refresh_err {
+                        None => Ok(store),
+                        Some(err) => Err(err),
+                    };
                     let _ = tx.send(AuxHostEvent::CurrencyUpdated {
                         result,
                         notify_user,

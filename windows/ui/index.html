@@ -78,6 +78,30 @@
       </div>
     </header>
 
+    <!-- Selection / Clipboard Context Strip -->
+    <div id="context-strip" class="context-strip" hidden>
+      <div class="context-strip-lead">
+        <span id="context-badge" class="context-badge"></span>
+        <span id="context-app" class="context-app" hidden></span>
+        <span id="context-preview" class="context-preview"></span>
+      </div>
+      <div class="context-strip-actions">
+        <button id="context-tr-btn" class="context-action-btn" type="button" hidden>翻译 tr</button>
+        <button id="context-qa-btn" class="context-action-btn" type="button" hidden>问答 qa</button>
+        <button id="context-clear-btn" class="icon-btn icon-btn--sm" type="button" title="移除上下文 (Ctrl+Shift+Backspace)" aria-label="移除上下文">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Pinned Snippets Shelf -->
+    <div id="pinned-snippets" class="pinned-snippets" aria-label="置顶短语" hidden>
+      <span id="pinned-snippets-label" class="pinned-snippets-label"></span>
+      <div id="pinned-snippets-list" class="pinned-snippets-list" role="list"></div>
+    </div>
+
     <!-- Main Body -->
     <main id="main-body" class="main-body">
       <section id="results-pane" class="results-pane" aria-label="搜索结果">
@@ -85,6 +109,69 @@
         <div id="empty-state" class="empty-state" hidden>
           <div id="empty-state-title" class="empty-state-title"></div>
           <div id="empty-state-hint" class="empty-state-hint"></div>
+        </div>
+      </section>
+
+      <!-- Streaming AI Translation / Q&A Card -->
+      <section id="ai-stream-card" class="panel-card" aria-label="AI 助手输出" hidden>
+        <div class="panel-card-header">
+          <div class="panel-card-title-wrap">
+            <span id="ai-mode-badge" class="panel-mode-badge"></span>
+            <span id="ai-provider-badge" class="panel-meta-pill" hidden></span>
+            <span id="ai-status-pill" class="panel-status-pill"></span>
+          </div>
+          <div class="panel-card-controls">
+            <select id="ai-target-lang" class="panel-select" aria-label="目标语言" hidden>
+              <option value="simplified_chinese">简体中文</option>
+              <option value="traditional_chinese">繁體中文</option>
+              <option value="english">English</option>
+              <option value="japanese">日本語</option>
+              <option value="korean">한국어</option>
+              <option value="french">Français</option>
+              <option value="german">Deutsch</option>
+              <option value="spanish">Español</option>
+              <option value="italian">Italiano</option>
+              <option value="portuguese">Português</option>
+              <option value="russian">Русский</option>
+              <option value="arabic">العربية</option>
+            </select>
+            <button id="ai-cancel-btn" class="panel-btn" type="button" hidden>取消</button>
+            <button id="ai-retry-btn" class="panel-btn" type="button" hidden>重试</button>
+            <button id="ai-replace-btn" class="panel-btn panel-btn--primary" type="button" hidden>替换原文本</button>
+            <button id="ai-copy-btn" class="panel-btn" type="button" hidden>复制</button>
+            <button id="ai-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭 (Esc)" aria-label="关闭">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="ai-source-line" class="panel-source-line" hidden></div>
+        <div id="ai-error-banner" class="panel-error-banner" hidden></div>
+        <div id="ai-output-text" class="panel-output-text"></div>
+      </section>
+
+      <!-- Script Output Card -->
+      <section id="script-output-card" class="panel-card" aria-label="脚本输出" hidden>
+        <div class="panel-card-header">
+          <div class="panel-card-title-wrap">
+            <span id="script-title" class="panel-card-title"></span>
+            <span id="script-exit-badge" class="panel-status-pill"></span>
+            <span id="script-truncated-badge" class="panel-meta-pill" hidden></span>
+          </div>
+          <div class="panel-card-controls">
+            <button id="script-copy-btn" class="panel-btn" type="button">复制输出</button>
+            <button id="script-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭 (Esc)" aria-label="关闭">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="panel-mono-scroll">
+          <pre id="script-stdout" class="panel-mono-block" hidden></pre>
+          <pre id="script-stderr" class="panel-mono-block panel-mono-block--err" hidden></pre>
+          <div id="script-empty-note" class="panel-empty-note" hidden></div>
         </div>
       </section>
 
@@ -142,6 +229,20 @@
             <div id="preview-placeholder-provider" class="preview-state-meta"></div>
             <div id="preview-placeholder-path" class="preview-state-path"></div>
             <div id="preview-placeholder-note" class="preview-state-note"></div>
+            <button id="preview-hydrate-btn" class="preview-primary-btn" type="button">同步并预览</button>
+            <div id="preview-placeholder-hint" class="preview-state-hint"></div>
+          </div>
+
+          <div id="preview-downloading" class="preview-state-card preview-placeholder-card" hidden>
+            <div class="preview-spinner" aria-hidden="true"></div>
+            <span id="preview-downloading-provider" class="cloud-pill"></span>
+            <div id="preview-downloading-name" class="preview-state-title"></div>
+            <div class="preview-progress-wrap">
+              <progress id="preview-downloading-progress" class="preview-download-progress" max="100"></progress>
+              <span id="preview-downloading-pct" class="preview-downloading-pct"></span>
+            </div>
+            <div id="preview-downloading-path" class="preview-state-path"></div>
+            <button id="preview-cancel-download-btn" class="preview-btn" type="button">取消</button>
           </div>
 
           <div id="preview-unavailable" class="preview-state-card" hidden>
@@ -167,18 +268,26 @@
         <span id="status-dot" class="status-dot" aria-hidden="true"></span>
         <span id="status-text" class="status-text">已就绪</span>
       </div>
-      <div id="footer-legend" class="footer-legend">
-        <span class="legend-item"><kbd>↑↓</kbd><span>选择</span></span>
-        <span class="legend-sep">·</span>
-        <span class="legend-item"><kbd>↵</kbd><span>默认打开/定位</span></span>
-        <span class="legend-sep">·</span>
-        <span class="legend-item"><kbd>Tab</kbd><span>进目录</span></span>
-        <span class="legend-sep">·</span>
-        <span class="legend-item"><kbd>Ctrl+Y</kbd><span>内嵌预览</span></span>
-        <span class="legend-sep">·</span>
-        <span class="legend-item"><kbd>空格</kbd><span>独立预览</span></span>
-        <span class="legend-sep">·</span>
-        <span class="legend-item"><kbd>Ctrl+K</kbd><span>动作</span></span>
+      <div class="footer-right">
+        <div id="footer-legend" class="footer-legend">
+          <span class="legend-item"><kbd>↑↓</kbd><span>选择</span></span>
+          <span class="legend-sep">·</span>
+          <span class="legend-item"><kbd>↵</kbd><span>默认打开/定位</span></span>
+          <span class="legend-sep">·</span>
+          <span class="legend-item"><kbd>Tab</kbd><span>进目录</span></span>
+          <span class="legend-sep">·</span>
+          <span class="legend-item"><kbd>Ctrl+Y</kbd><span>内嵌预览</span></span>
+          <span class="legend-sep">·</span>
+          <span class="legend-item"><kbd>空格</kbd><span>独立预览</span></span>
+          <span class="legend-sep">·</span>
+          <span class="legend-item"><kbd>Ctrl+K</kbd><span>动作</span></span>
+        </div>
+        <button id="open-settings-btn" class="footer-settings-btn" type="button" title="设置 (Ctrl+,)" aria-label="设置 (Ctrl+,)">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 2.4l1.1 1.6 1.9-.3.5 1.8 1.7.9-.7 1.8.7 1.8-1.7.9-.5 1.8-1.9-.3L8 13.6l-1.1-1.6-1.9.3-.5-1.8-1.7-.9.7-1.8-.7-1.8 1.7-.9.5-1.8 1.9.3L8 2.4Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+            <circle cx="8" cy="8" r="1.9" fill="none" stroke="currentColor" stroke-width="1.2"/>
+          </svg>
+        </button>
       </div>
     </footer>
   </div>

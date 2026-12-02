@@ -1,0 +1,664 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https://lumen-local.invalid data:; style-src 'self'; script-src 'self'; frame-src https://lumen-local.invalid; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />
+  <title>Lumen Settings</title>
+  <link rel="stylesheet" href="settings.css" />
+  <script defer src="settings.js"></script>
+</head>
+<body>
+  <div id="settings-shell" class="settings-shell">
+    <!-- Left Sidebar (210px Warm Editorial) -->
+    <aside class="settings-sidebar" aria-label="设置导航">
+      <div class="sidebar-brand">
+        <img class="sidebar-logo" src="/lumen-icon.png" alt="Lumen" width="32" height="32" />
+        <div class="sidebar-brand-text">
+          <div class="sidebar-kicker">LUMEN</div>
+          <div id="sidebar-heading" class="sidebar-heading">偏好设置</div>
+        </div>
+      </div>
+
+      <nav id="sidebar-nav" class="sidebar-nav" role="tablist" aria-orientation="vertical">
+        <button class="nav-pill is-active" type="button" role="tab" data-tab="general" aria-selected="true">
+          <span class="nav-pill-title" data-i18n-zh="通用" data-i18n-en="General">通用</span>
+          <span class="nav-pill-sub" data-i18n-zh="快捷键、外观与剪贴板" data-i18n-en="Shortcut, appearance &amp; clipboard">快捷键、外观与剪贴板</span>
+        </button>
+        <button class="nav-pill" type="button" role="tab" data-tab="index" aria-selected="false">
+          <span class="nav-pill-title" data-i18n-zh="索引" data-i18n-en="Index">索引</span>
+          <span class="nav-pill-sub" data-i18n-zh="目录范围、过滤与外置盘" data-i18n-en="Folders, filters &amp; volumes">目录范围、过滤与外置盘</span>
+        </button>
+        <button class="nav-pill" type="button" role="tab" data-tab="ai" aria-selected="false">
+          <span class="nav-pill-title" data-i18n-zh="AI 与模型" data-i18n-en="AI &amp; Models">AI 与模型</span>
+          <span class="nav-pill-sub" data-i18n-zh="翻译与问答服务提供商" data-i18n-en="Translation &amp; Q&amp;A providers">翻译与问答服务提供商</span>
+        </button>
+        <button class="nav-pill" type="button" role="tab" data-tab="quicklinks" aria-selected="false">
+          <span class="nav-pill-title" data-i18n-zh="快捷链接" data-i18n-en="Quicklinks">快捷链接</span>
+          <span class="nav-pill-sub" data-i18n-zh="目录别名、置顶与网页命令" data-i18n-en="Aliases, pins &amp; web shortcuts">目录别名、置顶与网页命令</span>
+        </button>
+        <button class="nav-pill" type="button" role="tab" data-tab="snippets" aria-selected="false">
+          <span class="nav-pill-title" data-i18n-zh="常用短语" data-i18n-en="Snippets">常用短语</span>
+          <span class="nav-pill-sub" data-i18n-zh="永久短语与变量模板" data-i18n-en="Saved phrases &amp; templates">永久短语与变量模板</span>
+        </button>
+        <button class="nav-pill" type="button" role="tab" data-tab="scripts" aria-selected="false">
+          <span class="nav-pill-title" data-i18n-zh="脚本与指令" data-i18n-en="Scripts">脚本与指令</span>
+          <span class="nav-pill-sub" data-i18n-zh="本地可执行脚本与别名" data-i18n-en="Local executable scripts">本地可执行脚本与别名</span>
+        </button>
+        <button class="nav-pill" type="button" role="tab" data-tab="about" aria-selected="false">
+          <span class="nav-pill-title" data-i18n-zh="状态与关于" data-i18n-en="Status &amp; About">状态与关于</span>
+          <span class="nav-pill-sub" data-i18n-zh="索引统计、诊断与快捷键" data-i18n-en="Status, diagnosis &amp; about">索引统计、诊断与快捷键</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <span id="sidebar-status-dot" class="status-dot" aria-hidden="true"></span>
+        <span id="sidebar-version" class="sidebar-version">v0.9.0</span>
+      </div>
+    </aside>
+
+    <!-- Right Content Pane -->
+    <main class="settings-main">
+      <div class="settings-scroll">
+        <div class="settings-content">
+
+          <!-- 1. General -->
+          <section id="tab-general" class="tab-panel" role="tabpanel">
+            <header class="page-header">
+              <div class="page-kicker">GENERAL</div>
+              <h1 class="page-title" data-i18n-zh="通用" data-i18n-en="General">通用</h1>
+              <p class="page-desc" data-i18n-zh="全局快捷键、启动行为、外观语言、剪贴板与搜索来源。" data-i18n-en="Global shortcut, startup, appearance, clipboard history, and search sources.">全局快捷键、启动行为、外观语言、剪贴板与搜索来源。</p>
+            </header>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="启动与快捷键" data-i18n-en="Startup &amp; Shortcut">启动与快捷键</h2>
+              </div>
+              <div class="split-grid">
+                <div class="well">
+                  <div class="well-kicker" data-i18n-zh="启动行为" data-i18n-en="STARTUP">启动行为</div>
+                  <div class="row-between">
+                    <label for="launch-at-login-toggle" class="row-label" data-i18n-zh="登录时自动启动" data-i18n-en="Launch at Login">登录时自动启动</label>
+                    <label class="switch">
+                      <input id="launch-at-login-toggle" type="checkbox" />
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="well">
+                  <div class="well-kicker" data-i18n-zh="全局呼出快捷键" data-i18n-en="GLOBAL HOTKEY">全局呼出快捷键</div>
+                  <div class="hotkey-row">
+                    <div id="hotkey-keycaps" class="keycaps" tabindex="0"></div>
+                    <div class="hotkey-actions">
+                      <button id="hotkey-record-btn" class="btn btn-secondary" type="button" data-i18n-zh="录制…" data-i18n-en="Record…">录制…</button>
+                      <button id="hotkey-reset-btn" class="btn btn-secondary" type="button" data-i18n-zh="恢复 Alt+Space" data-i18n-en="Reset Alt+Space">恢复 Alt+Space</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div id="hotkey-conflict-banner" class="alert-banner alert-warn" hidden></div>
+              <p id="hotkey-help-note" class="note" data-i18n-zh="点击「录制…」后按下带 Ctrl / Alt / Shift / Win 的组合键，按 Esc 取消录制。" data-i18n-en="Click Record…, then press a key combination with Ctrl / Alt / Shift / Win. Press Esc to cancel.">点击「录制…」后按下带 Ctrl / Alt / Shift / Win 的组合键，按 Esc 取消录制。</p>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="外观与行为" data-i18n-en="Appearance &amp; Behavior">外观与行为</h2>
+              </div>
+              <div class="split-grid">
+                <div class="well">
+                  <div class="well-kicker" data-i18n-zh="外观主题" data-i18n-en="APPEARANCE">外观主题</div>
+                  <div id="theme-segmented" class="segmented" role="group" aria-label="外观主题">
+                    <button type="button" class="seg-btn" data-theme="system" data-i18n-zh="跟随系统" data-i18n-en="System">跟随系统</button>
+                    <button type="button" class="seg-btn" data-theme="light" data-i18n-zh="浅色" data-i18n-en="Light">浅色</button>
+                    <button type="button" class="seg-btn" data-theme="dark" data-i18n-zh="深色" data-i18n-en="Dark">深色</button>
+                  </div>
+                </div>
+                <div class="well">
+                  <div class="well-kicker" data-i18n-zh="界面语言" data-i18n-en="LANGUAGE">界面语言</div>
+                  <select id="locale-select" class="field-select" aria-label="界面语言">
+                    <option value="" data-i18n-zh="跟随系统" data-i18n-en="System">跟随系统</option>
+                    <option value="zh-CN">简体中文</option>
+                    <option value="en-US">English</option>
+                  </select>
+                </div>
+              </div>
+              <div class="well">
+                <div class="well-kicker" data-i18n-zh="文件默认动作" data-i18n-en="DEFAULT FILE ACTION">文件默认动作</div>
+                <div class="row-between">
+                  <div id="file-action-segmented" class="segmented" role="group" aria-label="文件默认动作">
+                    <button type="button" class="seg-btn" data-file-action="open" data-i18n-zh="直接打开" data-i18n-en="Open File">直接打开</button>
+                    <button type="button" class="seg-btn" data-file-action="reveal" data-i18n-zh="在资源管理器中显示" data-i18n-en="Reveal in Explorer">在资源管理器中显示</button>
+                  </div>
+                </div>
+                <p class="note" data-i18n-zh="按 Enter 执行默认动作，Ctrl+Enter 互换另一项；文件夹与应用始终直接打开。" data-i18n-en="Enter runs the default action and Ctrl+Enter swaps to the other. Folders and apps always open directly.">按 Enter 执行默认动作，Ctrl+Enter 互换另一项；文件夹与应用始终直接打开。</p>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="选中上下文与剪贴板" data-i18n-en="Selection Context &amp; Clipboard">选中上下文与剪贴板</h2>
+              </div>
+              <div class="well">
+                <div class="row-between">
+                  <div>
+                    <div class="row-label" data-i18n-zh="捕获前台选中文本/文件" data-i18n-en="Capture Foreground Selection">捕获前台选中文本/文件</div>
+                    <div class="row-sub" data-i18n-zh="呼出面板时自动捕获当前选中的文字或资源管理器文件（密码框严格屏蔽）。" data-i18n-en="Automatically captures selected text or Explorer files on open (password fields strictly blocked).">呼出面板时自动捕获当前选中的文字或资源管理器文件（密码框严格屏蔽）。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="selection-enabled-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <div class="row-label" data-i18n-zh="启用剪贴板历史" data-i18n-en="Enable Clipboard History">启用剪贴板历史</div>
+                    <div class="row-sub" data-i18n-zh="仅保存在本机私密目录，关闭记录不会清除已有历史。" data-i18n-en="Stored locally in a private directory. Disabling capture keeps existing entries.">仅保存在本机私密目录，关闭记录不会清除已有历史。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="clipboard-enabled-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <div class="row-label" data-i18n-zh="保留条数上限" data-i18n-en="Retention Limit">保留条数上限</div>
+                    <div class="row-sub" data-i18n-zh="置顶项目不会被自动淘汰；范围 20 – 1000 条。" data-i18n-en="Pinned entries are never evicted; valid range 20 – 1000.">置顶项目不会被自动淘汰；范围 20 – 1000 条。</div>
+                  </div>
+                  <div class="range-group">
+                    <input id="clipboard-limit-range" type="range" min="20" max="1000" step="10" value="200" />
+                    <input id="clipboard-limit-input" class="field-input field-input--num" type="number" min="20" max="1000" step="10" value="200" />
+                  </div>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <span id="clipboard-count-label" class="row-sub"></span>
+                  <div class="btn-row">
+                    <button id="clipboard-clear-btn" class="btn btn-secondary" type="button" data-i18n-zh="清空剪贴板历史…" data-i18n-en="Clear Clipboard…">清空剪贴板历史…</button>
+                    <button id="clipboard-clear-confirm-btn" class="btn btn-danger" type="button" hidden data-i18n-zh="确认全部清除" data-i18n-en="Confirm Clear All">确认全部清除</button>
+                    <button id="clipboard-clear-cancel-btn" class="btn btn-secondary" type="button" hidden data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+                  </div>
+                </div>
+              </div>
+              <details id="clipboard-items-details" class="disclosure">
+                <summary id="clipboard-items-summary" data-i18n-zh="查看最近剪贴板记录" data-i18n-en="Inspect Recent Clipboard Entries">查看最近剪贴板记录</summary>
+                <div id="clipboard-items-list" class="list-stack"></div>
+              </details>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="搜索来源与汇率" data-i18n-en="Search Sources &amp; Currency">搜索来源与汇率</h2>
+              </div>
+              <div class="well">
+                <div class="row-between">
+                  <div>
+                    <div class="row-label" data-i18n-zh="浏览器书签搜索" data-i18n-en="Browser Bookmarks">浏览器书签搜索</div>
+                    <div class="row-sub" data-i18n-zh="本地只读检索 Chrome / Edge / Brave / Arc / Firefox 书签。" data-i18n-en="Locally indexes Chrome / Edge / Brave / Arc / Firefox bookmarks.">本地只读检索 Chrome / Edge / Brave / Arc / Firefox 书签。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="bookmarks-enabled-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <div class="row-label" data-i18n-zh="每日自动刷新汇率" data-i18n-en="Daily Auto-Refresh Currency Rates">每日自动刷新汇率</div>
+                    <div id="currency-updated-label" class="row-sub"></div>
+                  </div>
+                  <div class="btn-row">
+                    <button id="currency-refresh-btn" class="btn btn-secondary" type="button" data-i18n-zh="立即刷新" data-i18n-en="Refresh Now">立即刷新</button>
+                    <label class="switch">
+                      <input id="currency-auto-toggle" type="checkbox" />
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </section>
+
+          <!-- 2. Index -->
+          <section id="tab-index" class="tab-panel" role="tabpanel" hidden>
+            <header class="page-header">
+              <div class="page-kicker">INDEX &amp; SCOPE</div>
+              <h1 class="page-title" data-i18n-zh="索引与目录范围" data-i18n-en="Index &amp; Scope">索引与目录范围</h1>
+              <p class="page-desc" data-i18n-zh="配置正文/文件名索引范围、排除规则以及外置存储与网络共享。" data-i18n-en="Configure content &amp; filename search scope, exclusions, and external or network volumes.">配置正文/文件名索引范围、排除规则以及外置存储与网络共享。</p>
+            </header>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="索引状态" data-i18n-en="Index Status">索引状态</h2>
+                <button id="index-reindex-btn" class="btn btn-secondary" type="button" data-i18n-zh="立即重建索引" data-i18n-en="Reindex Now">立即重建索引</button>
+              </div>
+              <div class="well">
+                <div class="row-between">
+                  <div class="status-inline">
+                    <span id="index-status-dot" class="status-dot" aria-hidden="true"></span>
+                    <span id="index-status-summary" class="row-label"></span>
+                  </div>
+                  <span id="index-total-pill" class="badge"></span>
+                </div>
+                <div id="index-status-msg" class="row-sub" hidden></div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="目录范围与正文提取" data-i18n-en="Folders &amp; Document Content">目录范围与正文提取</h2>
+              </div>
+
+              <div class="well">
+                <div class="row-between">
+                  <div>
+                    <div class="row-label" data-i18n-zh="启用文档正文内容索引" data-i18n-en="Index Document Content">启用文档正文内容索引</div>
+                    <div class="row-sub" data-i18n-zh="对下方「内容目录」中的本地 PDF、Office 与纯文本建立全文搜索索引（仅云端占位只索引名称）。" data-i18n-en="Extracts searchable text from local PDF, Office, and plain-text files inside Content Folders (online-only placeholders stay name-only).">对下方「内容目录」中的本地 PDF、Office 与纯文本建立全文搜索索引（仅云端占位只索引名称）。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="scope-documents-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="folder-group">
+                <div class="folder-group-header">
+                  <span class="folder-group-title" data-i18n-zh="内容目录" data-i18n-en="Content Folders">内容目录</span>
+                  <button id="add-scope-content-btn" class="btn btn-secondary" type="button" data-i18n-zh="+ 添加目录…" data-i18n-en="+ Add Folder…">+ 添加目录…</button>
+                </div>
+                <div id="scope-content-list" class="well list-stack"></div>
+              </div>
+
+              <div class="folder-group">
+                <div class="folder-group-header">
+                  <span class="folder-group-title" data-i18n-zh="仅包括（文件名范围）" data-i18n-en="Include Only (Filename Scope)">仅包括（文件名范围）</span>
+                  <button id="add-scope-allow-btn" class="btn btn-secondary" type="button" data-i18n-zh="+ 添加目录…" data-i18n-en="+ Add Folder…">+ 添加目录…</button>
+                </div>
+                <div id="scope-allow-list" class="well list-stack"></div>
+              </div>
+
+              <div class="folder-group">
+                <div class="folder-group-header">
+                  <span class="folder-group-title" data-i18n-zh="排除目录" data-i18n-en="Exclude Folders">排除目录</span>
+                  <button id="add-scope-deny-btn" class="btn btn-secondary" type="button" data-i18n-zh="+ 添加目录…" data-i18n-en="+ Add Folder…">+ 添加目录…</button>
+                </div>
+                <div id="scope-deny-list" class="well list-stack"></div>
+              </div>
+
+              <div id="scope-roots-wrap" class="well" hidden>
+                <div class="well-kicker" data-i18n-zh="当前生效扫描根目录" data-i18n-en="ACTIVE SCAN ROOTS">当前生效扫描根目录</div>
+                <div id="scope-roots-list" class="list-stack"></div>
+              </div>
+
+              <div class="apply-bar">
+                <span id="scope-dirty-pill" class="badge badge-warn" hidden data-i18n-zh="有未应用的更改" data-i18n-en="Unapplied changes">有未应用的更改</span>
+                <div class="btn-row">
+                  <button id="scope-revert-btn" class="btn btn-secondary" type="button" hidden data-i18n-zh="还原" data-i18n-en="Revert">还原</button>
+                  <button id="scope-apply-btn" class="btn btn-primary" type="button" data-i18n-zh="应用范围" data-i18n-en="Apply Scope">应用范围</button>
+                </div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="外置卷" data-i18n-en="External Volumes">外置卷</h2>
+              </div>
+              <div id="external-volumes-list" class="well list-stack"></div>
+            </article>
+          </section>
+
+          <!-- 3. AI & Models -->
+          <section id="tab-ai" class="tab-panel" role="tabpanel" hidden>
+            <header class="page-header">
+              <div class="page-kicker">AI &amp; MODELS</div>
+              <h1 class="page-title" data-i18n-zh="AI 与模型" data-i18n-en="AI &amp; Models">AI 与模型</h1>
+              <p class="page-desc" data-i18n-zh="配置 OpenAI 兼容服务商与默认翻译目标语言；密钥使用 Windows DPAPI 加密存储。" data-i18n-en="Configure OpenAI-compatible providers and default translation language. API keys are encrypted with Windows DPAPI.">配置 OpenAI 兼容服务商与默认翻译目标语言；密钥使用 Windows DPAPI 加密存储。</p>
+            </header>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="默认翻译设置" data-i18n-en="Translation Defaults">默认翻译设置</h2>
+              </div>
+              <div class="well">
+                <div class="row-between">
+                  <div>
+                    <div class="row-label" data-i18n-zh="默认翻译目标语言" data-i18n-en="Default Target Language">默认翻译目标语言</div>
+                    <div class="row-sub" data-i18n-zh="当未在 tr 命令中显式指定目标语言时使用。" data-i18n-en="Used when no explicit target language is specified in tr.">当未在 tr 命令中显式指定目标语言时使用。</div>
+                  </div>
+                  <select id="ai-default-target-lang" class="field-select" aria-label="默认翻译目标语言">
+                    <option value="simplified_chinese">简体中文 (zh-CN)</option>
+                    <option value="traditional_chinese">繁體中文 (zh-TW)</option>
+                    <option value="english">English</option>
+                    <option value="japanese">日本語</option>
+                    <option value="korean">한국어</option>
+                    <option value="french">Français</option>
+                    <option value="german">Deutsch</option>
+                    <option value="spanish">Español</option>
+                    <option value="italian">Italiano</option>
+                    <option value="portuguese">Português</option>
+                    <option value="russian">Русский</option>
+                    <option value="arabic">العربية</option>
+                  </select>
+                </div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="已配置的提供商" data-i18n-en="Configured Providers">已配置的提供商</h2>
+                <button id="ai-new-provider-btn" class="btn btn-secondary" type="button" data-i18n-zh="+ 新建提供商" data-i18n-en="+ New Provider">+ 新建提供商</button>
+              </div>
+              <div id="ai-providers-list" class="well list-stack"></div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 id="ai-form-heading" class="card-title" data-i18n-zh="添加 / 编辑提供商" data-i18n-en="Add / Edit Provider">添加 / 编辑提供商</h2>
+              </div>
+              <form id="ai-provider-form" class="form-stack">
+                <div class="split-grid">
+                  <div class="field-group">
+                    <label for="ai-name-input" class="field-label" data-i18n-zh="名称" data-i18n-en="Name">名称</label>
+                    <input id="ai-name-input" class="field-input" type="text" placeholder="Local oMLX / OpenAI" required />
+                  </div>
+                  <div class="field-group">
+                    <label for="ai-model-input" class="field-label" data-i18n-zh="模型 ID" data-i18n-en="Model ID">模型 ID</label>
+                    <input id="ai-model-input" class="field-input" type="text" list="ai-models-datalist" placeholder="qwen3 / gpt-4o-mini" />
+                    <datalist id="ai-models-datalist"></datalist>
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label for="ai-baseurl-input" class="field-label" data-i18n-zh="API 基址 (Base URL)" data-i18n-en="API Base URL">API 基址 (Base URL)</label>
+                  <input id="ai-baseurl-input" class="field-input" type="url" placeholder="http://127.0.0.1:8000/v1" required />
+                </div>
+
+                <div id="ai-discovered-wrap" class="field-group" hidden>
+                  <label for="ai-discovered-select" class="field-label" data-i18n-zh="快速选择已发现模型" data-i18n-en="Select Discovered Model">快速选择已发现模型</label>
+                  <select id="ai-discovered-select" class="field-select"></select>
+                </div>
+
+                <div class="field-group">
+                  <label for="ai-apikey-input" class="field-label" data-i18n-zh="API 密钥（可选）" data-i18n-en="API Key (Optional)">API 密钥（可选）</label>
+                  <input id="ai-apikey-input" class="field-input" type="password" autocomplete="off" placeholder="留空则保留已保存的密钥" />
+                </div>
+
+                <div class="form-checks">
+                  <label class="check-row">
+                    <input id="ai-set-active-check" type="checkbox" checked />
+                    <span data-i18n-zh="保存后设为当前启用提供商" data-i18n-en="Set as active provider on save">保存后设为当前启用提供商</span>
+                  </label>
+                  <label id="ai-clear-key-wrap" class="check-row" hidden>
+                    <input id="ai-clear-key-check" type="checkbox" />
+                    <span data-i18n-zh="清除已保存的 API 密钥" data-i18n-en="Clear saved API key">清除已保存的 API 密钥</span>
+                  </label>
+                </div>
+
+                <div id="ai-models-status" class="note" hidden></div>
+
+                <div class="form-footer">
+                  <div class="btn-row">
+                    <button id="ai-fetch-models-btn" class="btn btn-secondary" type="button" data-i18n-zh="获取模型" data-i18n-en="Fetch Models">获取模型</button>
+                    <button id="ai-test-btn" class="btn btn-secondary" type="button" disabled data-i18n-zh="测试连接" data-i18n-en="Test Connection">测试连接</button>
+                  </div>
+                  <div class="btn-row">
+                    <button id="ai-cancel-edit-btn" class="btn btn-secondary" type="button" hidden data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+                    <button id="ai-save-btn" class="btn btn-primary" type="submit" data-i18n-zh="保存提供商" data-i18n-en="Save Provider">保存提供商</button>
+                  </div>
+                </div>
+              </form>
+            </article>
+          </section>
+
+          <!-- 4. Quicklinks -->
+          <section id="tab-quicklinks" class="tab-panel" role="tabpanel" hidden>
+            <header class="page-header">
+              <div class="page-kicker">QUICKLINKS</div>
+              <h1 class="page-title" data-i18n-zh="快捷链接" data-i18n-en="Quicklinks">快捷链接</h1>
+              <p class="page-desc" data-i18n-zh="管理目录别名（@alias）、快速切换置顶目录以及内置网页搜索命令。" data-i18n-en="Manage folder aliases (@alias), Quick Switch pinned folders, and built-in web shortcuts.">管理目录别名（@alias）、快速切换置顶目录以及内置网页搜索命令。</p>
+            </header>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="目录别名 (@alias)" data-i18n-en="Folder Aliases (@alias)">目录别名 (@alias)</h2>
+              </div>
+              <form id="alias-form" class="form-stack">
+                <div class="alias-form-row">
+                  <input id="alias-name-input" class="field-input alias-key-input" type="text" placeholder="docs / work" />
+                  <input id="alias-path-input" class="field-input field-input--grow" type="text" placeholder="C:\Users\..." />
+                  <button id="alias-browse-btn" class="btn btn-secondary" type="button" data-i18n-zh="浏览…" data-i18n-en="Browse…">浏览…</button>
+                  <button id="alias-save-btn" class="btn btn-primary" type="submit" data-i18n-zh="保存" data-i18n-en="Save">保存</button>
+                </div>
+              </form>
+              <div id="folder-aliases-list" class="well list-stack"></div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="快速切换置顶目录" data-i18n-en="Quick Switch Pinned Folders">快速切换置顶目录</h2>
+                <button id="qs-pick-pin-btn" class="btn btn-secondary" type="button" data-i18n-zh="+ 选择并置顶目录…" data-i18n-en="+ Pin Folder…">+ 选择并置顶目录…</button>
+              </div>
+              <div id="quick-switch-list" class="well list-stack"></div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="内置网页快捷指令" data-i18n-en="Built-in Web Quicklinks">内置网页快捷指令</h2>
+              </div>
+              <div class="well ref-grid">
+                <div class="ref-row"><code>g &lt;query&gt;</code><span data-i18n-zh="Google 搜索" data-i18n-en="Google Search">Google 搜索</span></div>
+                <div class="ref-row"><code>gh &lt;query&gt;</code><span data-i18n-zh="GitHub 代码与仓库搜索" data-i18n-en="GitHub Search">GitHub 代码与仓库搜索</span></div>
+                <div class="ref-row"><code>wiki &lt;query&gt;</code><span data-i18n-zh="Wikipedia 百科词条" data-i18n-en="Wikipedia">Wikipedia 百科词条</span></div>
+                <div class="ref-row"><code>map &lt;query&gt;</code><span data-i18n-zh="Google 地图位置搜索" data-i18n-en="Google Maps">Google 地图位置搜索</span></div>
+                <div class="ref-row"><code>bd &lt;query&gt;</code><span data-i18n-zh="百度搜索" data-i18n-en="Baidu Search">百度搜索</span></div>
+              </div>
+            </article>
+          </section>
+
+          <!-- 5. Snippets -->
+          <section id="tab-snippets" class="tab-panel" role="tabpanel" hidden>
+            <header class="page-header">
+              <div class="page-kicker">SNIPPETS</div>
+              <h1 class="page-title" data-i18n-zh="常用短语" data-i18n-en="Snippets">常用短语</h1>
+              <p class="page-desc" data-i18n-zh="常用短语永久保存在独立短语库中，不会被剪贴板上限或清空影响；支持动态日期与剪贴板变量。" data-i18n-en="Snippets are permanently stored separately from clipboard history and support dynamic date and clipboard placeholders.">常用短语永久保存在独立短语库中，不会被剪贴板上限或清空影响；支持动态日期与剪贴板变量。</p>
+            </header>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 id="snippet-form-heading" class="card-title" data-i18n-zh="新建常用短语" data-i18n-en="New Snippet">新建常用短语</h2>
+              </div>
+              <form id="snippet-form" class="form-stack">
+                <div class="split-grid">
+                  <div class="field-group">
+                    <label for="snippet-alias-input" class="field-label" data-i18n-zh="别名（必填）" data-i18n-en="Alias (Required)">别名（必填）</label>
+                    <input id="snippet-alias-input" class="field-input" type="text" placeholder="fapiao / ribao" required />
+                  </div>
+                  <div class="field-group">
+                    <label for="snippet-title-input" class="field-label" data-i18n-zh="标题（可选）" data-i18n-en="Title (Optional)">标题（可选）</label>
+                    <input id="snippet-title-input" class="field-input" type="text" placeholder="留空则取正文首行" />
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <div class="row-between">
+                    <label for="snippet-content-input" class="field-label" data-i18n-zh="短语正文" data-i18n-en="Snippet Content">短语正文</label>
+                    <div class="var-chips">
+                      <button type="button" class="var-chip" data-var="{{date}}">{{date}}</button>
+                      <button type="button" class="var-chip" data-var="{{time}}">{{time}}</button>
+                      <button type="button" class="var-chip" data-var="{{datetime}}">{{datetime}}</button>
+                      <button type="button" class="var-chip" data-var="{{clipboard}}">{{clipboard}}</button>
+                    </div>
+                  </div>
+                  <textarea id="snippet-content-input" class="field-textarea" rows="4" placeholder="输入短语正文，点击上方变量按钮可插入动态占位符…"></textarea>
+                </div>
+
+                <div id="snippet-live-preview" class="well preview-well" hidden></div>
+
+                <div class="form-footer">
+                  <label class="check-row">
+                    <input id="snippet-pin-check" type="checkbox" />
+                    <span data-i18n-zh="在空搜索首页置顶显示" data-i18n-en="Pin to empty search home">在空搜索首页置顶显示</span>
+                  </label>
+                  <div class="btn-row">
+                    <button id="snippet-cancel-btn" class="btn btn-secondary" type="button" hidden data-i18n-zh="取消编辑" data-i18n-en="Cancel">取消编辑</button>
+                    <button id="snippet-save-btn" class="btn btn-primary" type="submit" data-i18n-zh="保存短语" data-i18n-en="Save Snippet">保存短语</button>
+                  </div>
+                </div>
+              </form>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="已保存短语" data-i18n-en="Saved Snippets">已保存短语</h2>
+                <span id="snippets-count-badge" class="badge">0</span>
+              </div>
+              <div id="snippets-list" class="well list-stack"></div>
+            </article>
+          </section>
+
+          <!-- 6. Scripts -->
+          <section id="tab-scripts" class="tab-panel" role="tabpanel" hidden>
+            <header class="page-header">
+              <div class="page-kicker">SCRIPTS</div>
+              <h1 class="page-title" data-i18n-zh="脚本与指令" data-i18n-en="Scripts">脚本与指令</h1>
+              <p class="page-desc" data-i18n-zh="启用并扫描本地 PowerShell / Batch 脚本目录，通过 @lumen.title 与 @lumen.alias 快速触发。" data-i18n-en="Enable and scan a local folder of PowerShell / Batch scripts using @lumen.title and @lumen.alias metadata.">启用并扫描本地 PowerShell / Batch 脚本目录，通过 @lumen.title 与 @lumen.alias 快速触发。</p>
+            </header>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="脚本配置" data-i18n-en="Script Configuration">脚本配置</h2>
+              </div>
+              <div class="well">
+                <div class="row-between">
+                  <div>
+                    <div class="row-label" data-i18n-zh="启用本地脚本" data-i18n-en="Enable Local Scripts">启用本地脚本</div>
+                    <div class="row-sub" data-i18n-zh="支持 .ps1、.cmd、.bat；脚本将以当前用户权限在所选目录中运行。" data-i18n-en="Supports .ps1, .cmd, .bat. Scripts run with your user permissions inside the selected folder.">支持 .ps1、.cmd、.bat；脚本将以当前用户权限在所选目录中运行。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="scripts-enabled-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div class="path-col">
+                    <div class="well-kicker" data-i18n-zh="脚本文件夹" data-i18n-en="SCRIPTS FOLDER">脚本文件夹</div>
+                    <div id="scripts-folder-path" class="mono-path"></div>
+                  </div>
+                  <div class="btn-row">
+                    <button id="scripts-browse-btn" class="btn btn-secondary" type="button" data-i18n-zh="选择文件夹…" data-i18n-en="Browse…">选择文件夹…</button>
+                    <button id="scripts-refresh-btn" class="btn btn-secondary" type="button" data-i18n-zh="刷新脚本" data-i18n-en="Refresh">刷新脚本</button>
+                  </div>
+                </div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="已发现脚本" data-i18n-en="Discovered Scripts">已发现脚本</h2>
+                <span id="scripts-count-badge" class="badge">0</span>
+              </div>
+              <div id="scripts-list" class="well list-stack"></div>
+            </article>
+          </section>
+
+          <!-- 7. Status & About -->
+          <section id="tab-about" class="tab-panel" role="tabpanel" hidden>
+            <header class="page-header">
+              <div class="page-kicker">STATUS &amp; ABOUT</div>
+              <h1 class="page-title" data-i18n-zh="状态与关于" data-i18n-en="Status &amp; About">状态与关于</h1>
+              <p class="page-desc" data-i18n-zh="查看索引健康统计、单文件排查诊断、本地数据目录与快捷键速查。" data-i18n-en="Inspect index health, single-file diagnostics, local data directory, and keyboard shortcuts.">查看索引健康统计、单文件排查诊断、本地数据目录与快捷键速查。</p>
+            </header>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="索引概览" data-i18n-en="Index Summary">索引概览</h2>
+                <button id="about-reindex-btn" class="btn btn-secondary" type="button" data-i18n-zh="立即重建索引" data-i18n-en="Reindex Now">立即重建索引</button>
+              </div>
+              <div class="well">
+                <div class="row-between">
+                  <span class="row-label" data-i18n-zh="运行状态" data-i18n-en="Status">运行状态</span>
+                  <span id="about-index-state" class="badge"></span>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <span class="row-label" data-i18n-zh="已索引条目" data-i18n-en="Total Indexed Items">已索引条目</span>
+                  <span id="about-index-count" class="mono-value">0</span>
+                </div>
+                <div id="about-index-msg-wrap" hidden>
+                  <div class="hairline"></div>
+                  <div id="about-index-msg" class="row-sub"></div>
+                </div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="单文件排查诊断" data-i18n-en="Single-File Diagnosis">单文件排查诊断</h2>
+                <button id="diagnosis-pick-btn" class="btn btn-secondary" type="button" data-i18n-zh="选择文件…" data-i18n-en="Choose File…">选择文件…</button>
+              </div>
+              <p class="note" data-i18n-zh="检查指定文件的名称、正文与语义索引覆盖情况（只读安全检查，不触发云端下载）。" data-i18n-en="Inspect name, document text, and semantic coverage for any file without hydrating cloud placeholders.">检查指定文件的名称、正文与语义索引覆盖情况（只读安全检查，不触发云端下载）。</p>
+              <div id="diagnosis-result-well" class="well" hidden>
+                <div id="diagnosis-path" class="mono-path"></div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <span class="row-label" data-i18n-zh="名称索引" data-i18n-en="Name Index">名称索引</span>
+                  <span id="diagnosis-name-val" class="badge"></span>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <span class="row-label" data-i18n-zh="正文索引" data-i18n-en="Document Text">正文索引</span>
+                  <span id="diagnosis-text-val" class="badge"></span>
+                </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <span class="row-label" data-i18n-zh="语义索引" data-i18n-en="Semantic">语义索引</span>
+                  <span id="diagnosis-semantic-val" class="badge"></span>
+                </div>
+                <div id="diagnosis-error-banner" class="alert-banner alert-err" hidden></div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="本地数据与关于" data-i18n-en="Data &amp; About">本地数据与关于</h2>
+                <button id="open-data-dir-btn" class="btn btn-secondary" type="button" data-i18n-zh="打开数据目录" data-i18n-en="Open Data Dir">打开数据目录</button>
+              </div>
+              <div class="about-hero">
+                <img class="about-logo" src="/lumen-icon.png" alt="Lumen" width="52" height="52" />
+                <div>
+                  <div class="about-name">Lumen</div>
+                  <div class="about-meta" data-i18n-zh="版本 0.9.0 · Windows 原生搜索启动器 · MIT 许可证" data-i18n-en="Version 0.9.0 · Native Windows Launcher · MIT License">版本 0.9.0 · Windows 原生搜索启动器 · MIT 许可证</div>
+                  <div id="about-data-dir" class="mono-path"></div>
+                </div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n-zh="快捷键速查" data-i18n-en="Keyboard Shortcuts">快捷键速查</h2>
+              </div>
+              <div class="well ref-grid">
+                <div class="ref-row"><kbd id="cheat-global-hotkey">Alt+Space</kbd><span data-i18n-zh="全局呼出 / 隐藏 Lumen" data-i18n-en="Toggle Lumen Panel">全局呼出 / 隐藏 Lumen</span></div>
+                <div class="ref-row"><kbd>Ctrl+,</kbd><span data-i18n-zh="打开偏好设置" data-i18n-en="Open Settings">打开偏好设置</span></div>
+                <div class="ref-row"><kbd>Tab</kbd><span data-i18n-zh="进入选中文件夹范围搜索" data-i18n-en="Scope search into folder">进入选中文件夹范围搜索</span></div>
+                <div class="ref-row"><kbd>Ctrl+Y</kbd><span data-i18n-zh="开关右侧内嵌预览" data-i18n-en="Toggle inline preview">开关右侧内嵌预览</span></div>
+                <div class="ref-row"><kbd>Space / F4</kbd><span data-i18n-zh="打开独立预览窗口" data-i18n-en="Open floating preview">打开独立预览窗口</span></div>
+                <div class="ref-row"><kbd>Ctrl+K / Alt+↵</kbd><span data-i18n-zh="打开上下文动作菜单" data-i18n-en="Open context action menu">打开上下文动作菜单</span></div>
+                <div class="ref-row"><kbd>Ctrl+Enter</kbd><span data-i18n-zh="执行文件备选动作（打开 / 定位）" data-i18n-en="Run alternate file action">执行文件备选动作（打开 / 定位）</span></div>
+                <div class="ref-row"><kbd>Ctrl+Shift+⌫</kbd><span data-i18n-zh="清除当前捕获上下文" data-i18n-en="Strip captured context">清除当前捕获上下文</span></div>
+              </div>
+            </article>
+          </section>
+
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Ephemeral Toast -->
+  <div id="settings-toast" class="settings-toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

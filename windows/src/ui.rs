@@ -3,6 +3,10 @@
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
 const APP_JS: &str = include_str!("../ui/app.js");
+const SETTINGS_HTML: &str = include_str!("../ui/settings.html");
+const SETTINGS_CSS: &str = include_str!("../ui/settings.css");
+const SETTINGS_JS: &str = include_str!("../ui/settings.js");
+const LUMEN_ICON_PNG: &[u8] = include_bytes!("../assets/lumen-64.png");
 
 const UI_CSP_HEADER: &str = "default-src 'self'; img-src 'self' https://lumen-local.invalid data:; style-src 'self'; script-src 'self'; frame-src https://lumen-local.invalid; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 
@@ -11,14 +15,18 @@ pub fn ui_csp_header() -> &'static str {
     UI_CSP_HEADER
 }
 
-/// Serves an embedded UI asset (`index.html`, `styles.css`, `app.js`) with its UTF-8 MIME type.
+/// Serves an embedded UI asset with its UTF-8 or binary MIME type.
 pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     let path_only = path.split(['?', '#']).next().unwrap_or(path);
     let normalized = path_only.trim_start_matches('/');
     match normalized {
         "" | "index.html" => Some(("text/html; charset=utf-8", INDEX_HTML.as_bytes())),
         "styles.css" => Some(("text/css; charset=utf-8", STYLES_CSS.as_bytes())),
-        "app.js" => Some(("application/javascript; charset=utf-8", APP_JS.as_bytes())),
+        "app.js" => Some(("text/javascript; charset=utf-8", APP_JS.as_bytes())),
+        "settings.html" => Some(("text/html; charset=utf-8", SETTINGS_HTML.as_bytes())),
+        "settings.css" => Some(("text/css; charset=utf-8", SETTINGS_CSS.as_bytes())),
+        "settings.js" => Some(("text/javascript; charset=utf-8", SETTINGS_JS.as_bytes())),
+        "lumen-icon.png" => Some(("image/png", LUMEN_ICON_PNG)),
         _ => None,
     }
 }
@@ -26,6 +34,26 @@ pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_no_external_http_urls(asset_name: &str, content: &str) {
+        let lower = content.to_ascii_lowercase();
+        for scheme in ["http://", "https://"] {
+            let mut offset = 0;
+            while let Some(idx) = lower[offset..].find(scheme) {
+                let abs = offset + idx;
+                let tail = &lower[abs..];
+                let allowed = tail.starts_with("https://lumen-local.invalid")
+                    || tail.starts_with("http://127.0.0.1")
+                    || tail.starts_with("http://www.w3.org/2000/svg");
+                assert!(
+                    allowed,
+                    "{asset_name} contains disallowed external URL near {:?}",
+                    &content[abs..content.len().min(abs + 48)]
+                );
+                offset = abs + scheme.len();
+            }
+        }
+    }
 
     #[test]
     fn embedded_ui_assets_resolve_with_utf8_mime_types() {
@@ -43,8 +71,28 @@ mod tests {
         assert!(!css_bytes.is_empty());
 
         let (js_mime, js_bytes) = serve_ui_asset("app.js").expect("app.js resolves");
-        assert_eq!(js_mime, "application/javascript; charset=utf-8");
+        assert_eq!(js_mime, "text/javascript; charset=utf-8");
         assert!(!js_bytes.is_empty());
+
+        let (settings_html_mime, settings_html_bytes) =
+            serve_ui_asset("/settings.html#ai").expect("settings.html resolves");
+        assert_eq!(settings_html_mime, "text/html; charset=utf-8");
+        assert!(!settings_html_bytes.is_empty());
+
+        let (settings_css_mime, settings_css_bytes) =
+            serve_ui_asset("/settings.css").expect("settings.css resolves");
+        assert_eq!(settings_css_mime, "text/css; charset=utf-8");
+        assert!(!settings_css_bytes.is_empty());
+
+        let (settings_js_mime, settings_js_bytes) =
+            serve_ui_asset("/settings.js").expect("settings.js resolves");
+        assert_eq!(settings_js_mime, "text/javascript; charset=utf-8");
+        assert!(!settings_js_bytes.is_empty());
+
+        let (icon_mime, icon_bytes) =
+            serve_ui_asset("/lumen-icon.png").expect("lumen-icon.png resolves");
+        assert_eq!(icon_mime, "image/png");
+        assert!(icon_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         assert!(serve_ui_asset("../protocol.rs").is_none());
         assert!(serve_ui_asset("unknown.js").is_none());
@@ -65,23 +113,57 @@ mod tests {
         assert!(!csp.contains("'unsafe-inline'"));
         assert!(!csp.contains("'unsafe-eval'"));
 
-        assert!(INDEX_HTML.contains("http-equiv=\"Content-Security-Policy\""));
-        assert!(INDEX_HTML.contains(csp));
-        assert!(INDEX_HTML.contains("<link rel=\"stylesheet\" href=\"styles.css\" />"));
-        assert!(INDEX_HTML.contains("<script defer src=\"app.js\"></script>"));
+        for (name, html, css_href, js_src) in [
+            ("index.html", INDEX_HTML, "styles.css", "app.js"),
+            (
+                "settings.html",
+                SETTINGS_HTML,
+                "settings.css",
+                "settings.js",
+            ),
+        ] {
+            assert!(html.contains("http-equiv=\"Content-Security-Policy\""));
+            assert!(html.contains(csp), "{name} missing strict CSP");
+            assert!(
+                html.contains(&format!("<link rel=\"stylesheet\" href=\"{css_href}\" />")),
+                "{name} missing local stylesheet link"
+            );
+            assert!(
+                html.contains(&format!("<script defer src=\"{js_src}\"></script>")),
+                "{name} missing local script tag"
+            );
 
-        let lower_html = INDEX_HTML.to_ascii_lowercase();
-        assert!(!lower_html.contains("<script src=\"http"));
-        assert!(!lower_html.contains("<link rel=\"stylesheet\" href=\"http"));
-        assert!(!lower_html.contains("<style"));
-        assert!(!lower_html.contains(" style=\""));
+            let lower_html = html.to_ascii_lowercase();
+            assert!(!lower_html.contains("<script src=\"http"));
+            assert!(!lower_html.contains("<link rel=\"stylesheet\" href=\"http"));
+            assert!(!lower_html.contains("<style"));
+            assert!(!lower_html.contains(" style=\""));
+            assert_no_external_http_urls(name, html);
+        }
 
-        let lower_css = STYLES_CSS.to_ascii_lowercase();
-        assert!(!lower_css.contains("@import"));
-        assert!(!lower_css.contains("http://"));
-        assert!(!lower_css.contains("https://"));
-        assert!(lower_css.contains("#f7f3ec"));
-        assert!(lower_css.contains("#1c1b18"));
+        for (name, css) in [("styles.css", STYLES_CSS), ("settings.css", SETTINGS_CSS)] {
+            let lower_css = css.to_ascii_lowercase();
+            assert!(!lower_css.contains("@import"), "{name} must not @import");
+            assert!(
+                !lower_css.contains("http://"),
+                "{name} must not use http://"
+            );
+            assert!(
+                !lower_css.contains("https://"),
+                "{name} must not use https://"
+            );
+        }
+
+        let lower_styles = STYLES_CSS.to_ascii_lowercase();
+        assert!(lower_styles.contains("#f7f3ec"));
+        assert!(lower_styles.contains("#1c1b18"));
+
+        let lower_settings_css = SETTINGS_CSS.to_ascii_lowercase();
+        assert!(lower_settings_css.contains("#faf8f5"));
+        assert!(lower_settings_css.contains("#1c1c1f"));
+
+        assert_no_external_http_urls("app.js", APP_JS);
+        assert_no_external_http_urls("settings.js", SETTINGS_JS);
     }
 
     #[test]
@@ -107,10 +189,88 @@ mod tests {
             "\"quick_switch_select\"",
             "\"quick_switch_dismiss\"",
             "\"preview_sheet_select\"",
+            "\"open_settings\"",
+            "\"strip_captured_context\"",
+            "\"hydrate_and_preview\"",
+            "\"cancel_preview_hydration\"",
+            "\"run_ai_prompt\"",
+            "\"cancel_ai_prompt\"",
+            "\"apply_ai_result\"",
         ] {
             assert!(
                 APP_JS.contains(msg_type),
                 "app.js missing UiToHost type {msg_type}"
+            );
+        }
+
+        for host_type in [
+            "\"state_update\"",
+            "\"inline_preview_update\"",
+            "\"ai_stream_update\"",
+            "\"script_output\"",
+            "\"context_menu_update\"",
+            "\"toast\"",
+        ] {
+            assert!(
+                APP_JS.contains(host_type),
+                "app.js missing HostToUi type {host_type}"
+            );
+        }
+
+        assert!(SETTINGS_JS.contains("chrome.webview"));
+        assert!(SETTINGS_JS.contains("postMessage"));
+        assert!(SETTINGS_JS.contains("compositionstart"));
+        assert!(SETTINGS_JS.contains("compositionend"));
+
+        for msg_type in [
+            "\"request_settings_snapshot\"",
+            "\"set_hotkey\"",
+            "\"set_launch_at_login\"",
+            "\"set_theme_mode\"",
+            "\"set_locale\"",
+            "\"set_default_file_action\"",
+            "\"set_selection_enabled\"",
+            "\"set_clipboard_config\"",
+            "\"clipboard_action\"",
+            "\"set_bookmarks_enabled\"",
+            "\"set_currency_auto_refresh\"",
+            "\"refresh_currency_rates\"",
+            "\"pick_folder_for\"",
+            "\"apply_index_scope\"",
+            "\"trigger_reindex\"",
+            "\"volume_action\"",
+            "\"save_ai_provider\"",
+            "\"delete_ai_provider\"",
+            "\"fetch_ai_models\"",
+            "\"test_ai_provider\"",
+            "\"set_translation_target_lang\"",
+            "\"set_folder_alias\"",
+            "\"remove_folder_alias\"",
+            "\"add_quick_switch_pin\"",
+            "\"remove_quick_switch_pin\"",
+            "\"save_snippet\"",
+            "\"delete_snippet\"",
+            "\"toggle_snippet_pin\"",
+            "\"set_scripts_config\"",
+            "\"refresh_scripts\"",
+            "\"pick_file_for_diagnosis\"",
+            "\"open_data_dir\"",
+        ] {
+            assert!(
+                SETTINGS_JS.contains(msg_type),
+                "settings.js missing UiToHost type {msg_type}"
+            );
+        }
+
+        for host_type in [
+            "\"settings_snapshot\"",
+            "\"picked_folder\"",
+            "\"ai_models_result\"",
+            "\"toast\"",
+        ] {
+            assert!(
+                SETTINGS_JS.contains(host_type),
+                "settings.js missing HostToUi type {host_type}"
             );
         }
     }

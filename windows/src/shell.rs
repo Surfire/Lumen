@@ -4640,7 +4640,7 @@ mod windows_host {
             (raw != 0).then_some(HWND(raw as *mut core::ffi::c_void))
         }
 
-        fn register_hotkey(&self, config: HotKeyConfig) {
+        fn register_hotkey(self: &Rc<Self>, config: HotKeyConfig) {
             let Some(hwnd) = self.main_hwnd() else {
                 return;
             };

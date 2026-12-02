@@ -2983,9 +2983,9 @@ fn parse_exif_orientation(payload: &[u8]) -> Option<u16> {
 #[cfg(windows)]
 mod win_native {
     use super::{
-        MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_PREVIEW_SIDE, MAX_RENDERED_PDF_PNG_BYTES,
-        PdfRenderOutcome, compute_pdf_render_dimensions, compute_scaled_dimensions,
-        resolve_pdf_target_page,
+        MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_PREVIEW_SIDE, MAX_PDF_RENDER_DIM,
+        MAX_RENDERED_PDF_PNG_BYTES, PdfRenderOutcome, compute_pdf_render_dimensions,
+        compute_scaled_dimensions, resolve_pdf_target_page,
     };
     use std::ptr;
     use std::sync::Once;

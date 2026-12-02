@@ -276,7 +276,7 @@ impl Kind {
     fn sql_filter(self) -> String {
         match self {
             #[cfg(windows)]
-            Self::App => " AND i.kind='file' AND (i.name GLOB '*.lnk' OR i.name GLOB '*.exe' OR i.name GLOB '*.appref-ms')".to_owned(),
+            Self::App => " AND ((i.kind='directory' AND i.name GLOB '*.app') OR (i.kind='file' AND (i.name GLOB '*.lnk' OR i.name GLOB '*.exe' OR i.name GLOB '*.appref-ms')))".to_owned(),
             #[cfg(not(windows))]
             Self::App => " AND i.kind='directory' AND i.name GLOB '*.app'".to_owned(),
             Self::Folder => " AND i.kind='directory' AND i.name NOT GLOB '*.app'".to_owned(),
@@ -854,7 +854,7 @@ mod tests {
             assert_eq!(Kind::classify("Tool.appref-ms", false), Kind::App);
             assert_eq!(
                 Kind::App.sql_filter(),
-                " AND i.kind='file' AND (i.name GLOB '*.lnk' OR i.name GLOB '*.exe' OR i.name GLOB '*.appref-ms')"
+                " AND ((i.kind='directory' AND i.name GLOB '*.app') OR (i.kind='file' AND (i.name GLOB '*.lnk' OR i.name GLOB '*.exe' OR i.name GLOB '*.appref-ms')))"
             );
         }
         #[cfg(not(windows))]

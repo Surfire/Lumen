@@ -134,6 +134,7 @@ mod engine {
     }
 
     impl BurstCoalescer {
+        #[cfg(any(not(test), target_os = "macos"))]
         pub(super) fn new() -> Self {
             Self {
                 parents: HashMap::new(),

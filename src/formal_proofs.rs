@@ -891,10 +891,11 @@ fn terms_parse_fuzz_permutation_conflict_bare_ext_and_semantic_gate() {
         assert_eq!(bare_with_kind.words, vec![bare]);
         assert!(bare_with_kind.kind.is_some());
 
+        let expected_path = if cfg!(windows) { r"\scope\sub\" } else { p1 };
         let bare_with_path = Terms::parse(&format!("{bare} {p1}")).unwrap();
         assert!(bare_with_path.suffix.is_none());
         assert_eq!(bare_with_path.words, vec![bare]);
-        assert_eq!(bare_with_path.paths, vec![p1]);
+        assert_eq!(bare_with_path.paths, vec![expected_path]);
 
         // Quoted filter syntax stays literal search words (INV-18)
         let quoted_all = Terms::parse(&format!("\"{p1}\" \"{k1}\" \"{e1}\" \"{bare}\"")).unwrap();
@@ -974,10 +975,27 @@ fn pinyin_readings_algebraic_consistency() {
 
 #[test]
 fn scope_and_privacy_monotonicity_adversarial_trees() {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/example".to_owned());
+    let home = crate::platform::home_env()
+        .and_then(|v| v.into_string().ok())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                r"C:\Users\example".to_owned()
+            } else {
+                "/Users/example".to_owned()
+            }
+        });
+    let volume_root = if cfg!(windows) {
+        Path::new(&home)
+            .ancestors()
+            .last()
+            .unwrap_or_else(|| Path::new(&home))
+            .to_path_buf()
+    } else {
+        PathBuf::from("/")
+    };
 
     let base_root_scope = Scope {
-        roots: vec![PathBuf::from("/")],
+        roots: vec![volume_root.clone()],
         ..Scope::default()
     };
     for seed in base_root_scope.default_seed_paths() {
@@ -994,7 +1012,7 @@ fn scope_and_privacy_monotonicity_adversarial_trees() {
         let curated_anc = PathBuf::from(&home).join(".codex");
 
         let mut scope = Scope {
-            roots: vec![PathBuf::from("/")],
+            roots: vec![volume_root.clone()],
             allow: if rng.gen_bool() {
                 vec![subtree.clone(), allowed_dir.clone(), curated_dir.clone()]
             } else {
@@ -1501,15 +1519,23 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
         "pdf_notes.txt",
         "readme",
     ];
+    let volume_root = if cfg!(windows) {
+        home.ancestors()
+            .last()
+            .unwrap_or(home.as_path())
+            .to_path_buf()
+    } else {
+        PathBuf::from("/")
+    };
     let scope_with_cr = serde_json::to_string(&Scope {
-        roots: vec![PathBuf::from("/")],
+        roots: vec![volume_root.clone()],
         documents: true,
-        content_roots: Some(vec![PathBuf::from(format!("{home_str}/.orca/bots"))]),
+        content_roots: Some(vec![home.join(".orca").join("bots")]),
         ..Scope::default()
     })
     .unwrap();
     let scope_without_cr = serde_json::to_string(&Scope {
-        roots: vec![PathBuf::from("/")],
+        roots: vec![volume_root],
         documents: true,
         content_roots: None,
         ..Scope::default()

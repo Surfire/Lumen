@@ -2908,13 +2908,13 @@ impl DocumentKind {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static TEST_PDF_TIMEOUT: std::cell::Cell<Duration> =
         const { std::cell::Cell::new(Duration::from_secs(15)) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn with_test_pdf_timeout<R>(timeout: std::time::Duration, f: impl FnOnce() -> R) -> R {
     struct Reset(Duration);
     impl Drop for Reset {
@@ -2938,9 +2938,9 @@ fn extract_pdf(bytes: Vec<u8>, helper: &PdfExtractor) -> Result<crate::content::
     } else {
         MAX_DOCUMENT
     };
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     let timeout = TEST_PDF_TIMEOUT.with(|cell| cell.get());
-    #[cfg(not(test))]
+    #[cfg(not(all(test, unix)))]
     let timeout = Duration::from_secs(15);
     let text = run_extractor(&mut command, bytes, limit, timeout)?;
     if pages {

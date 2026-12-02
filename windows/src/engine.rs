@@ -866,10 +866,7 @@ impl EngineHandle {
                 |batch| {
                     semantic_indexed = semantic_indexed.saturating_add(batch.new_embeddings);
                     batches += 1;
-                    if batches >= 64
-                        || !batch.has_more
-                        || (batch.new_embeddings == 0 && batch.skipped_chunks == 0)
-                    {
+                    if batches >= 64 || !batch.has_more {
                         stop.store(true, Ordering::Release);
                     }
                     Ok(())

@@ -190,7 +190,7 @@
   let activeTab = "general";
   let snapshot = {
     theme_mode: "system",
-    dark_mode: false,
+    dark_mode: null,
     locale: null,
     launch_at_login: false,
     default_file_action: "open",

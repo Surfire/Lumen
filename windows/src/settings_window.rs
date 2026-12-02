@@ -6,9 +6,7 @@ use crate::webview::UI_ORIGIN;
 use crate::{preview::PreviewResourceRegistry, protocol::UiToHost};
 #[cfg(windows)]
 use anyhow::Result;
-use std::cell::Cell;
-#[cfg(windows)]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -69,9 +67,14 @@ fn center_rect(work: (i32, i32, i32, i32), size: (i32, i32)) -> (i32, i32, i32, 
 struct SettingsWindowInner {
     #[cfg_attr(not(windows), allow(dead_code))]
     hwnd: Cell<isize>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    owner_hwnd: Cell<isize>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    notify_msg: Cell<u32>,
     #[cfg(windows)]
     webview: RefCell<Option<crate::webview::WebViewHost>>,
     dark_mode: Cell<bool>,
+    title: RefCell<String>,
     #[cfg(windows)]
     big_icon: Cell<isize>,
     #[cfg(windows)]
@@ -110,6 +113,18 @@ impl SettingsWindow {
         #[cfg(windows)]
         if let Some(hwnd) = self.hwnd() {
             windows_impl::apply_window_theme_and_corners(hwnd, dark_mode);
+        }
+    }
+
+    /// Updates the native Settings window title if created (and remembers it for initial creation).
+    pub fn set_title(&self, title: &str) {
+        *self.inner.title.borrow_mut() = title.to_string();
+        #[cfg(windows)]
+        if let Some(hwnd) = self.hwnd() {
+            let title_h = windows::core::HSTRING::from(title);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(hwnd, &title_h);
+            }
         }
     }
 
@@ -244,10 +259,11 @@ mod windows_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos,
-        GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO,
-        RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCCREATE, WM_NCDESTROY,
+        GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IsIconic, IsWindowVisible, LoadCursorW,
+        MINMAXINFO, PostMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCCREATE, WM_NCDESTROY, WM_SETFOCUS,
         WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{Error, HRESULT, HSTRING, PWSTR, w};
@@ -310,6 +326,17 @@ mod windows_impl {
                 (&dark_val as *const i32).cast(),
                 std::mem::size_of::<i32>() as u32,
             );
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
         }
     }
 
@@ -402,10 +429,24 @@ mod windows_impl {
         tab: Option<&str>,
     ) -> Result<()> {
         inner.dark_mode.set(dark_mode);
+        inner.owner_hwnd.set(owner.map_or(0, |h| h.0 as isize));
+        inner.notify_msg.set(notify_msg);
         let url = settings_url(tab);
+        let title_h = {
+            let stored = inner.title.borrow();
+            let text = if stored.is_empty() {
+                "Lumen Settings"
+            } else {
+                stored.as_str()
+            };
+            HSTRING::from(text)
+        };
 
         let hwnd = if inner.hwnd.get() != 0 {
             let existing = HWND(inner.hwnd.get() as *mut core::ffi::c_void);
+            unsafe {
+                let _ = SetWindowTextW(existing, &title_h);
+            }
             apply_window_theme_and_corners(existing, dark_mode);
             existing
         } else {
@@ -429,7 +470,7 @@ mod windows_impl {
                 CreateWindowExW(
                     SETTINGS_EX_STYLE,
                     w!("LumenWinSettings"),
-                    w!("Lumen Settings"),
+                    &title_h,
                     SETTINGS_STYLE,
                     x,
                     y,
@@ -569,6 +610,12 @@ mod windows_impl {
                 }
                 LRESULT(0)
             }
+            WM_SETFOCUS => {
+                if let Some(wv) = inner.webview.borrow().as_ref() {
+                    let _ = wv.focus();
+                }
+                LRESULT(0)
+            }
             WM_SIZE => {
                 let mut rect = RECT::default();
                 unsafe {
@@ -603,7 +650,20 @@ mod windows_impl {
                 }
                 LRESULT(0)
             }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            _ => {
+                let notify_msg = inner.notify_msg.get();
+                if notify_msg != 0 && msg == notify_msg {
+                    let owner_raw = inner.owner_hwnd.get();
+                    if owner_raw != 0 {
+                        let owner_hwnd = HWND(owner_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(Some(owner_hwnd), msg, wparam, lparam);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
     }
 
@@ -701,8 +761,12 @@ mod tests {
         assert_eq!(LUMEN_SETTINGS_CLASS, "LumenWinSettings");
         let win = SettingsWindow::new();
         assert!(!win.is_visible());
+        assert_eq!(win.inner.owner_hwnd.get(), 0);
+        assert_eq!(win.inner.notify_msg.get(), 0);
         win.set_dark_mode(true);
         assert!(win.inner.dark_mode.get());
+        win.set_title("Lumen 偏好设置");
+        assert_eq!(&*win.inner.title.borrow(), "Lumen 偏好设置");
         win.send_to_ui(&HostToUi::Toast {
             message: "test".to_string(),
             is_error: false,

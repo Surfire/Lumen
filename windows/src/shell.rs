@@ -95,6 +95,7 @@ pub enum HostEffect {
     RebindHotKey(HotKeyConfig),
     OpenSettingsWindow(Option<String>),
     UpdateTheme(bool),
+    UpdateLocale(bool),
     StartPreviewHydration {
         generation: u64,
         path: String,
@@ -152,6 +153,15 @@ pub enum HostEffect {
     IndexExternalVolume(PathBuf),
     OpenDataDir(PathBuf),
     OpenUrl(String),
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn settings_window_title(is_zh: bool) -> &'static str {
+    if is_zh {
+        "Lumen 偏好设置"
+    } else {
+        "Lumen Settings"
+    }
 }
 
 /// Default no-op `DialogAdapter` used until Wave 2 integrates `Win32DialogAdapter`.
@@ -796,6 +806,7 @@ impl HostCore {
                 self.locale = clean.unwrap_or_else(|| self.system_locale.clone());
                 let mut effects = self.persist_settings();
                 self.refresh_results();
+                effects.push(HostEffect::UpdateLocale(self.is_zh()));
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info("Updated display language"));
@@ -2409,8 +2420,8 @@ mod windows_host {
         SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
         WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY,
         WM_DPICHANGED, WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_NCCREATE,
-        WM_NCDESTROY, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        WM_NCDESTROY, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CAPTION,
+        WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     use windows::core::{PCWSTR, PWSTR, w};
 
@@ -2771,10 +2782,15 @@ mod windows_host {
 
         fn open_settings_window(&self, tab: Option<&str>) {
             self.hide_panel();
-            let (dark_mode, registry) = {
+            let (dark_mode, is_zh, registry) = {
                 let core = self.core.borrow();
-                (core.effective_dark_mode(), core.preview_registry())
+                (
+                    core.effective_dark_mode(),
+                    core.is_zh(),
+                    core.preview_registry(),
+                )
             };
+            self.settings_window.set_title(settings_window_title(is_zh));
             match self.settings_window.show(
                 self.main_hwnd(),
                 &self.user_data_dir,
@@ -3408,6 +3424,9 @@ mod windows_host {
                         }
                         self.settings_window.set_dark_mode(dark);
                     }
+                    HostEffect::UpdateLocale(is_zh) => {
+                        self.settings_window.set_title(settings_window_title(is_zh));
+                    }
                     HostEffect::StartPreviewHydration {
                         generation,
                         path,
@@ -3888,6 +3907,12 @@ mod windows_host {
             }
             WM_DPICHANGED => {
                 runtime.reposition_and_resize_main();
+                LRESULT(0)
+            }
+            WM_SETFOCUS => {
+                if let Some(wv) = runtime.main_webview.borrow().as_ref() {
+                    let _ = wv.focus();
+                }
                 LRESULT(0)
             }
             WM_SIZE => {
@@ -5376,11 +5401,23 @@ mod tests {
             e,
             HostEffect::SendToUi(HostToUi::StateUpdate { locale, .. }) if locale == "en-US"
         )));
+        assert!(
+            zh_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::UpdateLocale(false)))
+        );
+        assert_eq!(settings_window_title(false), "Lumen Settings");
         let auto_eff = core.handle_ui_message(UiToHost::SetLocale { locale: None });
         assert!(auto_eff.iter().any(|e| matches!(
             e,
             HostEffect::SendToUi(HostToUi::StateUpdate { locale, .. }) if locale == "zh-CN"
         )));
+        assert!(
+            auto_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::UpdateLocale(true)))
+        );
+        assert_eq!(settings_window_title(true), "Lumen 偏好设置");
 
         let save_ai_eff = core.handle_ui_message(UiToHost::SaveAiProvider {
             id: Some("p-test".to_string()),

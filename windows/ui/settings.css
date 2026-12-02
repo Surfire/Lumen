@@ -520,6 +520,8 @@ body {
 /* Segmented Control */
 .segmented {
   display: inline-flex;
+  width: fit-content;
+  align-self: flex-start;
   padding: 2px;
   border-radius: 8px;
   background: var(--card-bg);

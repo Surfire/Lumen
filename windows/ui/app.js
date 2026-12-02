@@ -2133,6 +2133,17 @@
     }
   });
 
+  window.addEventListener("focus", () => {
+    if (
+      dom.searchInput &&
+      !isContextMenuOpen() &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen()
+    ) {
+      dom.searchInput.focus();
+    }
+  });
+
   window.addEventListener("blur", () => {
     if (isComposing) {
       isComposing = false;

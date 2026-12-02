@@ -36,9 +36,41 @@ fn install_stream_stop_handler() {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn install_stream_stop_handler() {
     STOP_STREAM.store(false, Ordering::Release);
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn handle_stream_stop(ctrl_type: u32) -> i32 {
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    const CTRL_CLOSE_EVENT: u32 = 2;
+    if matches!(
+        ctrl_type,
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT
+    ) {
+        STOP_STREAM.store(true, Ordering::Release);
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(windows)]
+fn install_stream_stop_handler() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    STOP_STREAM.store(false, Ordering::Release);
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    REGISTERED.call_once(|| unsafe {
+        let _ = SetConsoleCtrlHandler(Some(handle_stream_stop), 1);
+    });
 }
 
 fn write_json_line<T: Serialize + ?Sized>(value: &T) -> Result<()> {
@@ -99,7 +131,104 @@ fn spawn_stdout_eof_watchdog() {
         });
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn is_pipe_broken(handle: *mut std::ffi::c_void) -> bool {
+    const FILE_PIPE_LOCAL_INFORMATION_CLASS: u32 = 24;
+    const FILE_PIPE_DISCONNECTED_STATE: u32 = 1;
+    const FILE_PIPE_CLOSING_STATE: u32 = 4;
+
+    #[repr(C)]
+    #[allow(dead_code)] // Populated by NtQueryInformationFile ABI.
+    struct IoStatusBlock {
+        status: isize,
+        information: usize,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)] // Remaining fields belong to the Win32 FILE_PIPE_LOCAL_INFORMATION ABI struct.
+    struct FilePipeLocalInformation {
+        named_pipe_type: u32,
+        named_pipe_configuration: u32,
+        maximum_instances: u32,
+        current_instances: u32,
+        inbound_quota: u32,
+        read_data_available: u32,
+        outbound_quota: u32,
+        write_quota_available: u32,
+        named_pipe_state: u32,
+        named_pipe_end: u32,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationFile(
+            file_handle: *mut std::ffi::c_void,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut std::ffi::c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
+    }
+
+    let mut iosb: IoStatusBlock = unsafe { std::mem::zeroed() };
+    let mut info: FilePipeLocalInformation = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        NtQueryInformationFile(
+            handle,
+            &raw mut iosb,
+            (&raw mut info).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<FilePipeLocalInformation>() as u32,
+            FILE_PIPE_LOCAL_INFORMATION_CLASS,
+        )
+    };
+    status < 0
+        || matches!(
+            info.named_pipe_state,
+            FILE_PIPE_DISCONNECTED_STATE | FILE_PIPE_CLOSING_STATE
+        )
+}
+
+#[cfg(windows)]
+fn spawn_stdout_eof_watchdog() {
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    const FILE_TYPE_PIPE: u32 = 3;
+    let invalid_handle = std::ptr::without_provenance_mut::<std::ffi::c_void>(usize::MAX);
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+        fn GetFileType(h_file: *mut std::ffi::c_void) -> u32;
+    }
+
+    struct SendHandle(*mut std::ffi::c_void);
+    // SAFETY: Win32 stdout HANDLE is thread-safe for read-only pipe state queries.
+    unsafe impl Send for SendHandle {}
+
+    let stdout_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if stdout_handle.is_null()
+        || stdout_handle == invalid_handle
+        || unsafe { GetFileType(stdout_handle) } != FILE_TYPE_PIPE
+    {
+        return;
+    }
+    // Use read-only NtQueryInformationFile(FilePipeLocalInformation) rather
+    // than 0-byte WriteFile so we never acquire the pipe's synchronous I/O
+    // lock, block on a full buffer, or inject 0-byte message frames.
+    let send_handle = SendHandle(stdout_handle);
+    let _ = std::thread::Builder::new()
+        .name("lumen-watch-stdout-eof".into())
+        .spawn(move || {
+            let handle = send_handle;
+            loop {
+                if is_pipe_broken(handle.0) {
+                    std::process::exit(0);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn spawn_stdout_eof_watchdog() {}
 
 #[derive(Parser)]
@@ -1376,5 +1505,37 @@ mod tests {
         assert!(verified["diagnostic"].is_null());
 
         server.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pipe_watchdog_and_ctrl_handler_behave_cleanly() {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreatePipe(
+                h_read_pipe: *mut *mut c_void,
+                h_write_pipe: *mut *mut c_void,
+                lp_pipe_attributes: *const c_void,
+                n_size: u32,
+            ) -> i32;
+            fn GetFileType(h_file: *mut c_void) -> u32;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        install_stream_stop_handler();
+        assert!(!STOP_STREAM.load(Ordering::Acquire));
+
+        let mut read_pipe = std::ptr::null_mut();
+        let mut write_pipe = std::ptr::null_mut();
+        assert_ne!(
+            unsafe { CreatePipe(&mut read_pipe, &mut write_pipe, std::ptr::null(), 0) },
+            0
+        );
+        assert_eq!(unsafe { GetFileType(write_pipe) }, 3);
+        assert!(!is_pipe_broken(write_pipe));
+        unsafe { CloseHandle(read_pipe) };
+        assert!(is_pipe_broken(write_pipe));
+        unsafe { CloseHandle(write_pipe) };
     }
 }

@@ -74,6 +74,12 @@ mod macos {
         recovery_cooldown: Duration,
         persistent: bool,
         guarded_cache: bool,
+        #[cfg(test)]
+        min_update_interval: Duration,
+        #[cfg(test)]
+        burst_quiet: Duration,
+        #[cfg(test)]
+        burst_max_hold: Duration,
     }
 
     const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(300);
@@ -96,8 +102,8 @@ mod macos {
     }
 
     impl BurstWindow {
-        fn deadline(&self) -> Instant {
-            (self.last_event + BURST_QUIET).min(self.started + BURST_MAX_HOLD)
+        fn deadline(&self, quiet: Duration, max_hold: Duration) -> Instant {
+            (self.last_event + quiet).min(self.started + max_hold)
         }
     }
 
@@ -112,6 +118,10 @@ mod macos {
     struct BurstCoalescer {
         parents: HashMap<PathBuf, ParentBurstState>,
         seq: u64,
+        #[cfg(test)]
+        quiet: Duration,
+        #[cfg(test)]
+        max_hold: Duration,
     }
 
     impl BurstCoalescer {
@@ -119,6 +129,42 @@ mod macos {
             Self {
                 parents: HashMap::new(),
                 seq: 0,
+                #[cfg(test)]
+                quiet: BURST_QUIET,
+                #[cfg(test)]
+                max_hold: BURST_MAX_HOLD,
+            }
+        }
+
+        #[cfg(test)]
+        fn with_bounds(quiet: Duration, max_hold: Duration) -> Self {
+            Self {
+                parents: HashMap::new(),
+                seq: 0,
+                quiet,
+                max_hold,
+            }
+        }
+
+        fn quiet(&self) -> Duration {
+            #[cfg(test)]
+            {
+                self.quiet
+            }
+            #[cfg(not(test))]
+            {
+                BURST_QUIET
+            }
+        }
+
+        fn max_hold(&self) -> Duration {
+            #[cfg(test)]
+            {
+                self.max_hold
+            }
+            #[cfg(not(test))]
+            {
+                BURST_MAX_HOLD
             }
         }
 
@@ -133,18 +179,25 @@ mod macos {
         }
 
         fn next_deadline(&self) -> Option<Instant> {
+            let (quiet, max_hold) = (self.quiet(), self.max_hold());
             self.parents
                 .values()
-                .filter_map(|state| state.burst.as_ref().map(BurstWindow::deadline))
+                .filter_map(|state| {
+                    state
+                        .burst
+                        .as_ref()
+                        .map(|burst| burst.deadline(quiet, max_hold))
+                })
                 .min()
         }
 
         fn flush_due(&mut self, now: Instant, targets: &mut BTreeMap<PathBuf, bool>) {
+            let (quiet, max_hold) = (self.quiet(), self.max_hold());
             for state in self.parents.values_mut() {
                 if state
                     .burst
                     .as_ref()
-                    .is_some_and(|burst| now >= burst.deadline())
+                    .is_some_and(|burst| now >= burst.deadline(quiet, max_hold))
                     && let Some(burst) = state.burst.take()
                 {
                     for (path, subtree) in burst.pending {
@@ -197,7 +250,9 @@ mod macos {
         ) {
             self.seq = self.seq.wrapping_add(1);
             let seq = self.seq;
-            if !self.parents.contains_key(parent) {
+            let state = if let Some(state) = self.parents.get_mut(parent) {
+                state
+            } else {
                 if self.parents.len() >= MAX_BURST_PARENTS
                     && let Some(evict_key) = self
                         .parents
@@ -211,19 +266,14 @@ mod macos {
                         merge_target(flushed, path, subtree);
                     }
                 }
-                self.parents.insert(
-                    parent.to_path_buf(),
-                    ParentBurstState {
+                self.parents
+                    .entry(parent.to_path_buf())
+                    .or_insert_with(|| ParentBurstState {
                         recent: VecDeque::new(),
                         last_seen_seq: seq,
                         burst: None,
-                    },
-                );
-            }
-            let state = self
-                .parents
-                .get_mut(parent)
-                .expect("parent state inserted above");
+                    })
+            };
             state.last_seen_seq = seq;
             while state
                 .recent
@@ -323,6 +373,12 @@ mod macos {
             recovery_cooldown: Duration::from_secs(30),
             persistent: true,
             guarded_cache,
+            #[cfg(test)]
+            min_update_interval: MIN_UPDATE_INTERVAL,
+            #[cfg(test)]
+            burst_quiet: BURST_QUIET,
+            #[cfg(test)]
+            burst_max_hold: BURST_MAX_HOLD,
         };
         resume::install_invalidation(&conn)?;
         maintain(&mut conn, coverage, policy, progress, start_stream, emit)
@@ -460,7 +516,15 @@ mod macos {
             recovery_cooldown,
             persistent,
             guarded_cache,
+            #[cfg(test)]
+            min_update_interval,
+            #[cfg(test)]
+            burst_quiet,
+            #[cfg(test)]
+            burst_max_hold,
         } = policy;
+        #[cfg(not(test))]
+        let min_update_interval = MIN_UPDATE_INTERVAL;
         let (mut sub, attempt_resume) =
             Subscription::start(conn, &coverage, persistent, true, &start)?;
         let mut resumed = false;
@@ -545,6 +609,9 @@ mod macos {
             && resumed
             && crate::index::reconciliation_overdue(conn, MAX_PERSISTED_RECONCILIATION_AGE)?;
         let mut pending_update = false;
+        #[cfg(test)]
+        let mut coalescer = BurstCoalescer::with_bounds(burst_quiet, burst_max_hold);
+        #[cfg(not(test))]
         let mut coalescer = BurstCoalescer::new();
         let mut batch = Vec::new();
         let mut pending_cursor = sub.cursor;
@@ -558,7 +625,7 @@ mod macos {
             let mut wait = interval.saturating_sub(now.saturating_duration_since(last_reconciled));
             if pending_update {
                 wait = wait.min(
-                    MIN_UPDATE_INTERVAL.saturating_sub(now.saturating_duration_since(last_emitted)),
+                    min_update_interval.saturating_sub(now.saturating_duration_since(last_emitted)),
                 );
             }
             if let Some(deadline) = coalescer.next_deadline() {
@@ -641,7 +708,7 @@ mod macos {
                     sub.save(conn, pending_cursor)?;
                 }
             }
-            if pending_update && last_emitted.elapsed() >= MIN_UPDATE_INTERVAL {
+            if pending_update && last_emitted.elapsed() >= min_update_interval {
                 emit(WatchEvent::Updated).context("emit watch update event")?;
                 last_emitted = Instant::now();
                 pending_update = false;
@@ -949,6 +1016,9 @@ mod macos {
                 recovery_cooldown: Duration::from_millis(80),
                 persistent: true,
                 guarded_cache: true,
+                min_update_interval: MIN_UPDATE_INTERVAL,
+                burst_quiet: BURST_QUIET,
+                burst_max_hold: BURST_MAX_HOLD,
             };
             let start = |sink: &Arc<Sink>, replay: Option<(&resume::Journal, u64)>| {
                 if let Some((_, cursor)) = replay {
@@ -1010,7 +1080,7 @@ mod macos {
                 .unwrap(),
             );
             let sink = RefCell::<Option<Arc<Sink>>>::new(None);
-            let periodic = Duration::from_secs(5);
+            let periodic = Duration::from_secs(2);
             let started = Instant::now();
             let mut updates = 0;
             let result = maintain(
@@ -1019,9 +1089,12 @@ mod macos {
                 MaintenancePolicy {
                     periodic,
                     // Leave time for Updated to restore access before recovery.
-                    recovery_cooldown: MIN_UPDATE_INTERVAL * 2,
+                    recovery_cooldown: Duration::from_millis(60),
                     persistent: false,
                     guarded_cache: false,
+                    min_update_interval: Duration::from_millis(25),
+                    burst_quiet: BURST_QUIET,
+                    burst_max_hold: BURST_MAX_HOLD,
                 },
                 None,
                 |s, _| {
@@ -1110,12 +1183,15 @@ mod macos {
             let target = absolute(&root.join("delivered.txt")).unwrap();
             let missed = absolute(&root.join("missed.txt")).unwrap();
             let sink = RefCell::<Option<Arc<Sink>>>::new(None);
-            let periodic = Duration::from_millis(if report_loss { 2500 } else { 500 });
+            let periodic = Duration::from_millis(if report_loss { 2000 } else { 120 });
             let policy = MaintenancePolicy {
                 periodic,
-                recovery_cooldown: Duration::from_millis(80),
+                recovery_cooldown: Duration::from_millis(40),
                 persistent: false,
                 guarded_cache: false,
+                min_update_interval: Duration::from_millis(25),
+                burst_quiet: BURST_QUIET,
+                burst_max_hold: BURST_MAX_HOLD,
             };
             let mut updates = 0;
             let started = Instant::now();
@@ -1362,6 +1438,7 @@ mod macos {
                 .map(|i| absolute(&burst_dir.join(format!("storm_{i:03}.txt"))).unwrap())
                 .collect();
 
+            let burst_quiet = Duration::from_millis(300);
             let result = maintain(
                 &mut conn,
                 coverage,
@@ -1370,6 +1447,9 @@ mod macos {
                     recovery_cooldown: Duration::from_secs(30),
                     persistent: true,
                     guarded_cache: false,
+                    min_update_interval: Duration::from_millis(25),
+                    burst_quiet,
+                    burst_max_hold: Duration::from_secs(2),
                 },
                 None,
                 |s, replay| {
@@ -1413,7 +1493,7 @@ mod macos {
                             let reader = crate::open_read(&db)?;
                             if updates == 1 {
                                 assert!(
-                                    ready_at.elapsed() < BURST_QUIET,
+                                    ready_at.elapsed() < burst_quiet,
                                     "sibling edit was delayed by burst coalescer: {:?}",
                                     ready_at.elapsed()
                                 );
@@ -1441,7 +1521,7 @@ mod macos {
                             } else {
                                 assert!(
                                     ready_at.elapsed()
-                                        >= BURST_QUIET.saturating_sub(Duration::from_millis(100)),
+                                        >= burst_quiet.saturating_sub(Duration::from_millis(50)),
                                     "burst flushed before quiet deadline: {:?}",
                                     ready_at.elapsed()
                                 );
@@ -1495,6 +1575,7 @@ mod macos {
                 .collect();
             let rearm_file = absolute(&root.join("rearm_added.txt")).unwrap();
 
+            let burst_quiet = Duration::from_millis(300);
             let result = maintain(
                 &mut conn,
                 coverage,
@@ -1503,6 +1584,9 @@ mod macos {
                     recovery_cooldown: Duration::from_secs(30),
                     persistent: false,
                     guarded_cache: false,
+                    min_update_interval: Duration::from_millis(25),
+                    burst_quiet,
+                    burst_max_hold: Duration::from_secs(2),
                 },
                 None,
                 |s, _| {
@@ -1528,7 +1612,7 @@ mod macos {
                         }
                         WatchEvent::Updated => {
                             assert!(
-                                ready_at.elapsed() < BURST_QUIET,
+                                ready_at.elapsed() < burst_quiet,
                                 "rearm was delayed by burst holdback: {:?}",
                                 ready_at.elapsed()
                             );
@@ -1629,14 +1713,6 @@ mod macos {
                 }
             }
 
-            let is_covered = |targets: &BTreeMap<PathBuf, bool>, path: &Path, subtree: bool| {
-                targets.get(path).is_some_and(|&t_sub| !subtree || t_sub)
-                    || path
-                        .ancestors()
-                        .skip(1)
-                        .any(|anc| targets.get(anc) == Some(&true))
-            };
-
             let assert_bounds = |coalescer: &BurstCoalescer| {
                 assert!(coalescer.parents.len() <= MAX_BURST_PARENTS);
                 for (parent, state) in &coalescer.parents {
@@ -1654,8 +1730,14 @@ mod macos {
                 |unresolved: &mut Vec<(PathBuf, bool, Instant)>,
                  targets: &BTreeMap<PathBuf, bool>,
                  now: Instant| {
+                    let has_subtree = targets.values().any(|&sub| sub);
                     unresolved.retain(|(path, subtree, arrived_at)| {
-                        let covered = is_covered(targets, path, *subtree);
+                        let covered = targets.get(path).is_some_and(|&t_sub| !subtree || t_sub)
+                            || (has_subtree
+                                && path
+                                    .ancestors()
+                                    .skip(1)
+                                    .any(|anc| targets.get(anc) == Some(&true)));
                         if covered {
                             let held = now.saturating_duration_since(*arrived_at);
                             assert!(
@@ -1671,157 +1753,209 @@ mod macos {
             let parent_dirs: Vec<PathBuf> = (0..300)
                 .map(|p| PathBuf::from(format!("/m/p_{p}")))
                 .collect();
-
+            let f_paths: Vec<Vec<PathBuf>> = (0..290)
+                .map(|p| {
+                    let max_f = if p < 4 { 66 } else { 1 };
+                    (0..max_f)
+                        .map(|f| parent_dirs[p].join(format!("f_{f}")))
+                        .collect()
+                })
+                .collect();
+            let s_paths: Vec<Vec<PathBuf>> = (0..8)
+                .map(|hot| {
+                    (0..1500)
+                        .map(|f| parent_dirs[hot].join(format!("s_{f}")))
+                        .collect()
+                })
+                .collect();
+            let h_paths: Vec<Vec<PathBuf>> = (0..3)
+                .map(|hot| {
+                    (0..200)
+                        .map(|f| parent_dirs[hot].join(format!("h_{f}")))
+                        .collect()
+                })
+                .collect();
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 6));
             let mut total_collapses = 0usize;
             let mut total_evictions = 0usize;
             let mut total_subtree_events = 0usize;
 
-            for sched in 0..1000_u64 {
-                let mut rng =
-                    Rng(0x5EED_CAFE_BABE_0001 ^ sched.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                let mut coalescer = BurstCoalescer::new();
-                let mut now = Instant::now();
-                let mut unresolved: Vec<(PathBuf, bool, Instant)> = Vec::new();
-                let mut step_targets = BTreeMap::new();
+            let results: Vec<(usize, usize, usize)> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for worker_id in 0..workers {
+                    let parent_dirs = &parent_dirs;
+                    let f_paths = &f_paths;
+                    let s_paths = &s_paths;
+                    let h_paths = &h_paths;
+                    handles.push(scope.spawn(move || {
+                        let mut r_cache: HashMap<(usize, usize), PathBuf> =
+                            HashMap::with_capacity(8192);
+                        let mut local_collapses = 0usize;
+                        let mut local_evictions = 0usize;
+                        let mut local_subtree_events = 0usize;
+                        let mut coalescer = BurstCoalescer::new();
+                        let mut unresolved: Vec<(PathBuf, bool, Instant)> = Vec::new();
+                        let mut step_targets = BTreeMap::new();
+                        let mut batch = Vec::new();
 
-                let steps = match sched % 4 {
-                    0 => 16,
-                    1 => 10,
-                    2 => 18,
-                    _ => 24,
-                };
+                        for sched in (worker_id as u64..1000_u64).step_by(workers) {
+                            let mut rng =
+                                Rng(0x5EED_CAFE_BABE_0001
+                                    ^ sched.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                            coalescer.clear();
+                            coalescer.seq = 0;
+                            let mut now = Instant::now();
+                            unresolved.clear();
 
-                for step in 0..steps {
-                    let delta_ms = match sched % 4 {
-                        2 => 500 + rng.range(1500) as u64,
-                        _ => 50 + rng.range(2200) as u64,
-                    };
-                    let target_now = now + Duration::from_millis(delta_ms);
-                    while let Some(deadline) = coalescer.next_deadline() {
-                        if deadline > target_now {
-                            break;
-                        }
-                        now = deadline;
-                        step_targets.clear();
-                        coalescer.flush_due(now, &mut step_targets);
-                        assert_bounds(&coalescer);
-                        if !step_targets.is_empty() {
-                            resolve_and_check_liveness(&mut unresolved, &step_targets, now);
-                        }
-                    }
-                    now = target_now;
-                    step_targets.clear();
-                    coalescer.flush_due(now, &mut step_targets);
-                    assert_bounds(&coalescer);
-                    if !step_targets.is_empty() {
-                        resolve_and_check_liveness(&mut unresolved, &step_targets, now);
-                    }
+                            let steps = match sched % 4 {
+                                0 => 16,
+                                1 => 10,
+                                2 => 18,
+                                _ => 24,
+                            };
 
-                    let mut batch = Vec::new();
-                    match sched % 4 {
-                        // Profile 0: exceed MAX_BURST_PARENTS (256) with mixed bursting and normal parents.
-                        0 if step == 0 => {
-                            let n_parents = 265 + rng.range(25);
-                            for (p, parent_dir) in parent_dirs.iter().enumerate().take(n_parents) {
-                                let count = if p < 4 { 66 } else { 1 };
-                                for f in 0..count {
-                                    let subtree = rng.range(8) == 0;
-                                    batch.push(make_change(
-                                        parent_dir.join(format!("f_{f}")),
-                                        subtree,
-                                    ));
+                            for step in 0..steps {
+                                let delta_ms = match sched % 4 {
+                                    2 => 500 + rng.range(1500) as u64,
+                                    _ => 50 + rng.range(2200) as u64,
+                                };
+                                let target_now = now + Duration::from_millis(delta_ms);
+                                while let Some(deadline) = coalescer.next_deadline() {
+                                    if deadline > target_now {
+                                        break;
+                                    }
+                                    now = deadline;
+                                    step_targets.clear();
+                                    coalescer.flush_due(now, &mut step_targets);
+                                    assert_bounds(&coalescer);
+                                    if !step_targets.is_empty() {
+                                        resolve_and_check_liveness(
+                                            &mut unresolved,
+                                            &step_targets,
+                                            now,
+                                        );
+                                    }
+                                }
+                                now = target_now;
+                                step_targets.clear();
+                                coalescer.flush_due(now, &mut step_targets);
+                                assert_bounds(&coalescer);
+                                if !step_targets.is_empty() {
+                                    resolve_and_check_liveness(&mut unresolved, &step_targets, now);
+                                }
+
+                                batch.clear();
+                                match sched % 4 {
+                                    // Profile 0: exceed MAX_BURST_PARENTS (256) with mixed bursting and normal parents.
+                                    0 if step == 0 => {
+                                        let n_parents = 265 + rng.range(25);
+                                        for f_parent in f_paths.iter().take(n_parents) {
+                                            for path in f_parent {
+                                                let subtree = rng.range(8) == 0;
+                                                batch.push(make_change(path.clone(), subtree));
+                                            }
+                                        }
+                                    }
+                                    // Profile 1: exceed MAX_BURST_PENDING_PER_PARENT (1024) in a hot parent.
+                                    1 if step == 0 => {
+                                        let hot = rng.range(8);
+                                        let n_files = 1100 + rng.range(400);
+                                        for path in s_paths[hot].iter().take(n_files) {
+                                            let subtree = rng.range(16) == 0;
+                                            batch.push(make_change(path.clone(), subtree));
+                                        }
+                                    }
+                                    // Profile 2: sustained storm on 1-3 parents testing BURST_MAX_HOLD liveness.
+                                    2 => {
+                                        let hot = rng.range(3);
+                                        let count = if step == 0 { 70 } else { 5 + rng.range(30) };
+                                        for _ in 0..count {
+                                            let f = rng.range(200);
+                                            let subtree = rng.range(5) == 0;
+                                            batch.push(make_change(
+                                                h_paths[hot][f].clone(),
+                                                subtree,
+                                            ));
+                                        }
+                                    }
+                                    // Profile 3: arbitrary mixed traffic across parents, file counts, and subtrees.
+                                    _ => {
+                                        let count = 1 + rng.range(110);
+                                        for _ in 0..count {
+                                            let p = if rng.range(4) == 0 {
+                                                rng.range(4)
+                                            } else {
+                                                rng.range(parent_dirs.len())
+                                            };
+                                            let f = rng.range(1400);
+                                            let subtree = rng.range(6) == 0;
+                                            let path = r_cache
+                                                .entry((p, f))
+                                                .or_insert_with(|| {
+                                                    parent_dirs[p].join(format!("r_{f}"))
+                                                })
+                                                .clone();
+                                            batch.push(make_change(path, subtree));
+                                        }
+                                    }
+                                }
+
+                                for change in &batch {
+                                    if change.subtree {
+                                        local_subtree_events += 1;
+                                    }
+                                    unresolved.push((change.path.clone(), change.subtree, now));
+                                }
+
+                                let prev_parents = coalescer.parents.len();
+                                let new_parents_hit = prev_parents == MAX_BURST_PARENTS;
+                                step_targets.clear();
+                                coalescer.ingest_batch(&mut batch, now, &mut step_targets);
+                                assert_bounds(&coalescer);
+                                if new_parents_hit && !step_targets.is_empty() {
+                                    local_evictions += 1;
+                                }
+                                local_collapses += coalescer
+                                    .parents
+                                    .values()
+                                    .filter(|s| s.burst.as_ref().is_some_and(|b| b.collapsed))
+                                    .count();
+
+                                if !step_targets.is_empty() {
+                                    resolve_and_check_liveness(&mut unresolved, &step_targets, now);
                                 }
                             }
-                        }
-                        // Profile 1: exceed MAX_BURST_PENDING_PER_PARENT (1024) in a hot parent.
-                        1 if step == 0 => {
-                            let hot = rng.range(8);
-                            let n_files = 1100 + rng.range(400);
-                            for f in 0..n_files {
-                                let subtree = rng.range(16) == 0;
-                                batch.push(make_change(
-                                    parent_dirs[hot].join(format!("s_{f}")),
-                                    subtree,
-                                ));
-                            }
-                        }
-                        // Profile 2: sustained storm on 1-3 parents testing BURST_MAX_HOLD liveness.
-                        2 => {
-                            let hot = rng.range(3);
-                            let count = if step == 0 { 70 } else { 5 + rng.range(30) };
-                            for _ in 0..count {
-                                let f = rng.range(200);
-                                let subtree = rng.range(5) == 0;
-                                batch.push(make_change(
-                                    parent_dirs[hot].join(format!("h_{f}")),
-                                    subtree,
-                                ));
-                            }
-                        }
-                        // Profile 3: arbitrary mixed traffic across parents, file counts, and subtrees.
-                        _ => {
-                            let count = 1 + rng.range(110);
-                            for _ in 0..count {
-                                let p = if rng.range(4) == 0 {
-                                    rng.range(4)
-                                } else {
-                                    rng.range(parent_dirs.len())
-                                };
-                                let f = rng.range(1400);
-                                let subtree = rng.range(6) == 0;
-                                batch.push(make_change(
-                                    parent_dirs[p].join(format!("r_{f}")),
-                                    subtree,
-                                ));
-                            }
-                        }
-                    }
 
-                    for change in &batch {
-                        if change.subtree {
-                            total_subtree_events += 1;
+                            // Drain remaining pending burst windows at their exact deadlines.
+                            let mut guard = 0usize;
+                            while let Some(deadline) = coalescer.next_deadline() {
+                                guard += 1;
+                                assert!(guard <= MAX_BURST_PARENTS + 4);
+                                now = deadline.max(now);
+                                step_targets.clear();
+                                coalescer.flush_due(now, &mut step_targets);
+                                assert_bounds(&coalescer);
+                                if !step_targets.is_empty() {
+                                    resolve_and_check_liveness(&mut unresolved, &step_targets, now);
+                                }
+                            }
+                            assert!(!coalescer.has_pending());
+                            assert!(
+                                unresolved.is_empty(),
+                                "schedule {sched} lost {} events",
+                                unresolved.len()
+                            );
                         }
-                        unresolved.push((change.path.clone(), change.subtree, now));
-                    }
-
-                    let prev_parents = coalescer.parents.len();
-                    let new_parents_hit = prev_parents == MAX_BURST_PARENTS;
-                    step_targets.clear();
-                    coalescer.ingest_batch(&mut batch, now, &mut step_targets);
-                    assert_bounds(&coalescer);
-                    if new_parents_hit && !step_targets.is_empty() {
-                        total_evictions += 1;
-                    }
-                    total_collapses += coalescer
-                        .parents
-                        .values()
-                        .filter(|s| s.burst.as_ref().is_some_and(|b| b.collapsed))
-                        .count();
-
-                    if !step_targets.is_empty() {
-                        resolve_and_check_liveness(&mut unresolved, &step_targets, now);
-                    }
+                        (local_collapses, local_evictions, local_subtree_events)
+                    }));
                 }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
 
-                // Drain remaining pending burst windows at their exact deadlines.
-                let mut guard = 0usize;
-                while let Some(deadline) = coalescer.next_deadline() {
-                    guard += 1;
-                    assert!(guard <= MAX_BURST_PARENTS + 4);
-                    now = deadline.max(now);
-                    step_targets.clear();
-                    coalescer.flush_due(now, &mut step_targets);
-                    assert_bounds(&coalescer);
-                    if !step_targets.is_empty() {
-                        resolve_and_check_liveness(&mut unresolved, &step_targets, now);
-                    }
-                }
-                assert!(!coalescer.has_pending());
-                assert!(
-                    unresolved.is_empty(),
-                    "schedule {sched} lost {} events",
-                    unresolved.len()
-                );
+            for (c, e, s) in results {
+                total_collapses += c;
+                total_evictions += e;
+                total_subtree_events += s;
             }
 
             assert!(total_collapses > 0);

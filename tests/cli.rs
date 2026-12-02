@@ -4786,7 +4786,15 @@ static const struct { const void *replacement; const void *original; } interpose
         set_age(&denied_doc, 60);
         set_age(&healthy_doc, 120);
         let helper = f.0.join("pdf-timeout-helper");
-        executable(&helper, "#!/bin/sh\ncat >/dev/null\nwhile :; do :; done\n");
+        let fast_fail_marker = f.0.join("pdf-timeout-fast-fail");
+        let marker_quoted = fast_fail_marker.to_str().unwrap().replace('\'', "'\\''");
+        let pdf_quoted = timeout_pdf.to_str().unwrap().replace('\'', "'\\''");
+        executable(
+            &helper,
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\nif [ -e '{marker_quoted}' ]; then\n  printf '\\n' >> '{pdf_quoted}'\n  exit 1\nfi\nwhile :; do :; done\n"
+            ),
+        );
 
         let root_str = root.to_str().unwrap();
         f.run(&[
@@ -4817,6 +4825,10 @@ static const struct { const void *replacement; const void *original; } interpose
             ["03-healthy.md"]
         );
 
+        // First call above already proved real 15s timeout + SIGKILL + pending rollback;
+        // fast-fail the redundant wrap-around call on `01-timeout.pdf` so the final
+        // denied-only batch check doesn't burn a second 15s spin.
+        fs::write(&fast_fail_marker, "").unwrap();
         let denied_only = f.run(&["content", "--max", "1"]);
         assert_eq!(denied_only["processed"], 0);
         assert!(

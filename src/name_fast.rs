@@ -660,9 +660,15 @@ mod tests {
     fn finish_build(fast: &NameFast) {
         let worker = &fast.build.as_ref().unwrap().worker;
         let deadline = Instant::now() + Duration::from_secs(30);
+        let mut spins = 0_u32;
         while !worker.is_finished() {
             assert!(Instant::now() < deadline, "name build did not complete");
-            thread::yield_now();
+            if spins < 16 {
+                spins += 1;
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -1011,10 +1017,15 @@ mod tests {
         let db = catalog.db();
         let (writer, _) = crate::open_write(&db, false)?;
         writer.execute_batch(
-            "WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<510001),
-             names(id,name) AS (SELECT n,printf('report-%06d.pdf',n) FROM numbers)
-             INSERT INTO item SELECT id,'/scope/'||name,name,'file','local',name,'','','/scope/'||name,0 FROM names;",
+            "DROP TRIGGER IF EXISTS item_name_generation_insert;
+             BEGIN IMMEDIATE;
+             WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<510001),
+              names(id,name) AS (SELECT n,printf('report-%06d.pdf',n) FROM numbers)
+             INSERT INTO item SELECT id,'/scope/'||name,name,'file','local',name,'','','/scope/'||name,0 FROM names;
+             COMMIT;
+             UPDATE info SET value='1' WHERE key='name_generation';",
         )?;
+        install_generation(&writer)?;
         let reader = open_read(&db)?;
         let mut fast = NameFast::new(&db, &reader);
         finish_build(&fast);
@@ -1176,14 +1187,13 @@ mod tests {
             db.execute_batch(
                 "CREATE TABLE item(id INTEGER PRIMARY KEY, path TEXT, display TEXT, kind TEXT,
                                   availability TEXT, name TEXT, full TEXT, initials TEXT, searchable_path TEXT);
-                 CREATE VIRTUAL TABLE name_fts USING fts5(name,full,initials,searchable_path,tokenize='trigram');",
+                 CREATE VIRTUAL TABLE name_fts USING fts5(name,full,initials,searchable_path,tokenize='trigram');
+                 BEGIN;",
             )?;
             let mut next_id = 1_i64;
             let mut insert = |path: &str, name: &str| -> Result<()> {
-                db.execute(
-                    "INSERT INTO item VALUES(?1,?2,?3,'file','local',?3,'','',?4)",
-                    params![next_id, path, name, path],
-                )?;
+                db.prepare_cached("INSERT INTO item VALUES(?1,?2,?3,'file','local',?3,'','',?4)")?
+                    .execute(params![next_id, path, name, path])?;
                 next_id += 1;
                 Ok(())
             };
@@ -1220,10 +1230,10 @@ mod tests {
                     &format!("{i}-note.txt"),
                 )?;
             }
-            db.execute(
+            db.execute_batch(
                 "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
-                 SELECT id,name,full,initials,searchable_path FROM item",
-                [],
+                 SELECT id,name,full,initials,searchable_path FROM item;
+                 COMMIT;",
             )?;
         }
         install_han_ending(&conn);

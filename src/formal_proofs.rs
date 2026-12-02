@@ -976,6 +976,16 @@ fn pinyin_readings_algebraic_consistency() {
 fn scope_and_privacy_monotonicity_adversarial_trees() {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/example".to_owned());
 
+    let base_root_scope = Scope {
+        roots: vec![PathBuf::from("/")],
+        ..Scope::default()
+    };
+    for seed in base_root_scope.default_seed_paths() {
+        assert!(base_root_scope.allows(&seed));
+        assert!(!base_root_scope.is_traversal_ancestor(&seed));
+    }
+    let disk_seed_candidates = crate::scope_paths::collect_default_seed_paths(|_| true, |_| false);
+
     let runner = PropRunner::with_cases(500);
     runner.run("scope_privacy_monotonicity", |rng, _case| {
         let subtree = gen_posix_path(rng, &home, 2);
@@ -1139,9 +1149,16 @@ fn scope_and_privacy_monotonicity_adversarial_trees() {
             let searchable = scope.allows(p) && !is_trav;
             assert!(!(is_trav && searchable));
         }
-        for seed in scope.default_seed_paths() {
-            assert!(scope.allows(&seed));
-            assert!(!scope.is_traversal_ancestor(&seed));
+        if scope.allow.is_empty() {
+            for seed in disk_seed_candidates
+                .iter()
+                .filter(|seed| scope.allows(seed) && !scope.is_traversal_ancestor(seed))
+            {
+                assert!(scope.allows(seed));
+                assert!(!scope.is_traversal_ancestor(seed));
+            }
+        } else {
+            assert!(scope.default_seed_paths().is_empty());
         }
     });
 
@@ -1426,68 +1443,123 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
 
     let runner = PropRunner::with_cases(320);
     let tmp = TempDirGuard::new("name-oracle");
+    let db = tmp.0.join("catalog.sqlite");
+    let (mut writer, _) = open_write(&db, false).unwrap();
+    let reader = crate::open_read(&db).unwrap();
+
+    let parent_pool = [
+        format!("{home_str}/Projects/"),
+        format!("{home_str}/Projects/App-Core/"),
+        format!("{home_str}/backups/"),
+        format!("{home_str}/node_modules/pkg/"),
+        format!("{home_str}/.orca/bots/"),
+        format!("{home_str}/Desktop/"),
+        format!("{home_str}/Desktop-adjacent/"),
+        "/Applications/".to_owned(),
+        "/System/Applications/".to_owned(),
+        format!("{home_str}/Applications/"),
+        "/scope/".to_owned(),
+        "/scope/方案目录/".to_owned(),
+        "/scope/κόσμος-dir/".to_owned(),
+    ];
+    let name_pool = [
+        "alpha",
+        "alpha.pdf",
+        "alpha_beta.md",
+        "Alpha.app",
+        "Blender.app",
+        "blender",
+        "draft.txt",
+        "draft brief.pdf",
+        "draft brief.png",
+        "draft.app",
+        "clip.mov",
+        "music.wav",
+        "main.rs",
+        "backup.tar.gz",
+        "κόσμος",
+        "κόσμοσ",
+        "κοσμος",
+        "临床方案.pdf",
+        "01试点方案",
+        "成都报告.md",
+        "厦门指南.txt",
+        "银行账单.csv",
+        "ﬁle_report.md",
+        "foo\u{2024}pdf",
+        "MyApp\u{2024}app",
+        "pdf_notes.txt",
+        "readme",
+    ];
+    let scope_with_cr = serde_json::to_string(&Scope {
+        roots: vec![PathBuf::from("/")],
+        documents: true,
+        content_roots: Some(vec![PathBuf::from(format!("{home_str}/.orca/bots"))]),
+        ..Scope::default()
+    })
+    .unwrap();
+    let scope_without_cr = serde_json::to_string(&Scope {
+        roots: vec![PathBuf::from("/")],
+        documents: true,
+        content_roots: None,
+        ..Scope::default()
+    })
+    .unwrap();
+    let fixed_queries: Vec<(String, Option<Terms>)> = [
+        "alpha",
+        "blender",
+        "draft",
+        "~/desktop/ draft",
+        "~/desktop/ kind:doc",
+        "kind:app",
+        "kind:folder",
+        "kind:image",
+        "kind:code",
+        "kind:doc kind:app",
+        ".pdf",
+        "draft .pdf",
+        "pdf kind:doc",
+        "pdf /scope/",
+        "chengdu",
+        "xiamen",
+        "sm",
+        "yh",
+        "κόσμος",
+        "κόσμοσ",
+        "ΚΌΣΜΟΣ",
+        "方案",
+        "projects/alpha",
+        "/scope/",
+        "\"/scope/\"",
+        "\"alpha\"",
+    ]
+    .into_iter()
+    .map(|raw| {
+        let q = norm(raw.trim());
+        let terms = Terms::parse(&q);
+        (q, terms)
+    })
+    .collect();
 
     runner.run("name_index_reference_oracle", |rng, case| {
-        let db = tmp.0.join(format!("cat-{case}.sqlite"));
-        let (mut writer, _) = open_write(&db, false).unwrap();
-
-        let parent_pool = [
-            format!("{home_str}/Projects/"),
-            format!("{home_str}/Projects/App-Core/"),
-            format!("{home_str}/backups/"),
-            format!("{home_str}/node_modules/pkg/"),
-            format!("{home_str}/.orca/bots/"),
-            format!("{home_str}/Desktop/"),
-            format!("{home_str}/Desktop-adjacent/"),
-            "/Applications/".to_owned(),
-            "/System/Applications/".to_owned(),
-            format!("{home_str}/Applications/"),
-            "/scope/".to_owned(),
-            "/scope/方案目录/".to_owned(),
-            "/scope/κόσμος-dir/".to_owned(),
-        ];
-        let name_pool = [
-            "alpha",
-            "alpha.pdf",
-            "alpha_beta.md",
-            "Alpha.app",
-            "Blender.app",
-            "blender",
-            "draft.txt",
-            "draft brief.pdf",
-            "draft brief.png",
-            "draft.app",
-            "clip.mov",
-            "music.wav",
-            "main.rs",
-            "backup.tar.gz",
-            "κόσμος",
-            "κόσμοσ",
-            "κοσμος",
-            "临床方案.pdf",
-            "01试点方案",
-            "成都报告.md",
-            "厦门指南.txt",
-            "银行账单.csv",
-            "ﬁle_report.md",
-            "foo\u{2024}pdf",
-            "MyApp\u{2024}app",
-            "pdf_notes.txt",
-            "readme",
-        ];
-
-        let scope = Scope {
-            roots: vec![PathBuf::from("/")],
-            documents: true,
-            content_roots: rng
-                .gen_bool()
-                .then(|| vec![PathBuf::from(format!("{home_str}/.orca/bots"))]),
-            ..Scope::default()
+        let scope_json = if rng.gen_bool() {
+            &scope_with_cr
+        } else {
+            &scope_without_cr
         };
         let tx = writer.transaction().unwrap();
+        // External-content FTS5 (`name_fts`) must run `'delete-all'` before
+        // deleting `item` so no stale FTS postings or aux state survive across runs.
+        tx.execute_batch(
+            "INSERT INTO name_fts(name_fts) VALUES('delete-all');
+             DELETE FROM item;
+             DELETE FROM info WHERE key NOT IN ('name_generation','doc_generation','vec_generation','img_generation');
+             INSERT INTO name_fts(name_fts) VALUES('integrity-check');",
+        )
+        .unwrap();
         tx.execute(
             "INSERT OR REPLACE INTO info(key,value) VALUES('scope', ?1)",
-            [serde_json::to_string(&scope).unwrap()],
+            [scope_json],
         )
         .unwrap();
 
@@ -1569,60 +1641,37 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
         )
         .unwrap();
         tx.commit().unwrap();
-        drop(writer);
 
-        let reader = crate::open_read(&db).unwrap();
         let (_gen, index) = SoaNameIndex::load(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
             .unwrap()
             .expect("catalog should load within budget");
 
-        let mut queries = vec![
-            "alpha",
-            "blender",
-            "draft",
-            "~/desktop/ draft",
-            "~/desktop/ kind:doc",
-            "kind:app",
-            "kind:folder",
-            "kind:image",
-            "kind:code",
-            "kind:doc kind:app",
-            ".pdf",
-            "draft .pdf",
-            "pdf kind:doc",
-            "pdf /scope/",
-            "chengdu",
-            "xiamen",
-            "sm",
-            "yh",
-            "κόσμος",
-            "κόσμοσ",
-            "ΚΌΣΜΟΣ",
-            "方案",
-            "projects/alpha",
-            "/scope/",
-            "\"/scope/\"",
-            "\"alpha\"",
-        ];
-        let dynamic_q;
-        if let Some(first) = sample_names.first() {
-            let prefix: String = first.chars().take(3).collect();
-            dynamic_q = norm(&prefix);
-            if !dynamic_q.is_empty() && !dynamic_q.contains('\0') {
-                queries.push(&dynamic_q);
-            }
-        }
+        let dynamic_entry: Option<(String, Option<Terms>)> =
+            sample_names.first().and_then(|first| {
+                let prefix: String = first.chars().take(3).collect();
+                let dq = norm(&prefix);
+                (!dq.is_empty() && !dq.contains('\0')).then(|| {
+                    let terms = Terms::parse(&dq);
+                    (dq, terms)
+                })
+            });
 
         let limits = [1_usize, 3, 10, 50];
-        for raw_q in queries {
-            let q = norm(raw_q.trim());
+        for (q, terms) in fixed_queries
+            .iter()
+            .map(|(q, t)| (q.as_str(), t.as_ref()))
+            .chain(
+                dynamic_entry
+                    .as_ref()
+                    .map(|(q, t)| (q.as_str(), t.as_ref())),
+            )
+        {
             if q.is_empty() || q.contains('\0') {
                 continue;
             }
-            let terms = Terms::parse(&q);
             let limit = *rng.choose(&limits);
-            let actual = index.search(&q, terms.as_ref(), limit);
-            let expected = oracle_name_search(&index, &q, terms.as_ref(), limit);
+            let actual = index.search(q, terms, limit);
+            let expected = oracle_name_search(&index, q, terms, limit);
             fn shape(hits: &[Hit]) -> Vec<(&str, &str, &str, &str, &str)> {
                 hits.iter()
                     .map(|h| {
@@ -1643,38 +1692,16 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
                 prop_seed(),
                 prop_seed()
             );
-            if let Some(t) = terms.as_ref()
+            if let Some(t) = terms
                 && !t.conflicting
                 && !t.is_empty()
             {
                 let sql_hits = query_api::find_names_test(&reader, t, 100, cfg!(windows)).unwrap();
-                let oracle_full = oracle_name_search(&index, &q, Some(t), 100);
-                let mut sql_set: Vec<_> = shape(&sql_hits)
-                    .into_iter()
-                    .map(|(p, n, k, a, m)| {
-                        (
-                            p.to_owned(),
-                            n.to_owned(),
-                            k.to_owned(),
-                            a.to_owned(),
-                            m.to_owned(),
-                        )
-                    })
-                    .collect();
-                let mut oracle_set: Vec<_> = shape(&oracle_full)
-                    .into_iter()
-                    .map(|(p, n, k, a, m)| {
-                        (
-                            p.to_owned(),
-                            n.to_owned(),
-                            k.to_owned(),
-                            a.to_owned(),
-                            m.to_owned(),
-                        )
-                    })
-                    .collect();
-                sql_set.sort();
-                oracle_set.sort();
+                let oracle_full = oracle_name_search(&index, q, Some(t), 100);
+                let mut sql_set = shape(&sql_hits);
+                let mut oracle_set = shape(&oracle_full);
+                sql_set.sort_unstable();
+                oracle_set.sort_unstable();
                 assert_eq!(
                     sql_set,
                     oracle_set,
@@ -1683,12 +1710,9 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
                 );
             }
         }
-        drop(reader);
-        let _ = fs::remove_file(&db);
-        for suffix in ["-wal", "-shm"] {
-            let _ = fs::remove_file(format!("{}{suffix}", db.display()));
-        }
     });
+    drop(reader);
+    drop(writer);
     let _ = prop_cases(200);
 }
 

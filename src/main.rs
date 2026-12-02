@@ -18,10 +18,12 @@ fn parse_content_filter(raw: &str) -> Result<ContentFilter, String> {
 
 static STOP_STREAM: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn handle_stream_stop(_: libc::c_int) {
     STOP_STREAM.store(true, Ordering::Release);
 }
 
+#[cfg(unix)]
 fn install_stream_stop_handler() {
     STOP_STREAM.store(false, Ordering::Release);
     unsafe {
@@ -32,6 +34,11 @@ fn install_stream_stop_handler() {
         libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
     }
+}
+
+#[cfg(not(unix))]
+fn install_stream_stop_handler() {
+    STOP_STREAM.store(false, Ordering::Release);
 }
 
 fn write_json_line<T: Serialize + ?Sized>(value: &T) -> Result<()> {
@@ -821,7 +828,10 @@ fn main() -> Result<()> {
         }
         Action::Content { max } => {
             // Only this short-lived worker and its extractor children run at low priority.
-            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+            #[cfg(unix)]
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10)
+            };
             println!(
                 "{}",
                 serde_json::to_string(&lumen::index_content(&db, max)?)?
@@ -1034,20 +1044,34 @@ mod tests {
     use std::io::Cursor;
 
     #[cfg(target_os = "macos")]
+    fn create_unique_temp_dir(prefix: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for attempt in 0..1000_u64 {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{n}-{attempt}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return std::fs::canonicalize(&candidate).unwrap_or(candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create temp dir {}: {err}", candidate.display()),
+            }
+        }
+        panic!(
+            "failed to allocate unique temp directory under {}",
+            base.display()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn checked_search_fills_limit_after_discarding_stale_candidates() {
-        use std::{
-            ffi::{CStr, OsStr},
-            fs,
-            os::unix::ffi::OsStrExt,
-            path::PathBuf,
-        };
-        let mut template = *b"/tmp/lumen-overfetch-XXXXXX\0";
-        let path = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
-        assert!(!path.is_null());
-        let dir = PathBuf::from(OsStr::from_bytes(
-            unsafe { CStr::from_ptr(path) }.to_bytes(),
-        ));
+        use std::{fs, path::PathBuf};
+        let dir = create_unique_temp_dir("lumen-overfetch");
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {

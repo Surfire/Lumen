@@ -1,19 +1,25 @@
 //! Owns a pinned llama.cpp child over a private Unix socket.
 use crate::model::{Role, Unencodable};
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(unix)]
+use serde::Serialize;
+#[cfg(unix)]
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
-    fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Read, Write},
+    fs::{DirBuilder, OpenOptions},
+    io::Write,
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream,
         process::CommandExt,
     },
-    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+};
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -21,38 +27,69 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(any(unix, test))]
+use std::{
+    ffi::OsString,
+    fs::File,
+    io::{self, Read},
+};
 
 pub const DIMENSIONS: usize = 768;
 pub const ID: &str = "gemma2/text/q8_0/b11457/retrieval-v1/768/l2/2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135";
+#[cfg(unix)]
 const MODEL_FILE: &str = "embeddinggemma-2-Q8_0.gguf";
 const PROJECTOR_FILE: &str = "mmproj-embeddinggemma-2-Q8_0.gguf";
+#[cfg(unix)]
 const VERIFICATION_CACHE: &str = ".verified-assets-v1.json";
+#[cfg(unix)]
 const MAX_CACHE_BYTES: u64 = 64 * 1024;
 // Sixteen 768-dimensional JSON vectors stay well below this reply limit.
+#[cfg(unix)]
 const MAX_FRAME: usize = 2 * 1024 * 1024;
+#[cfg(unix)]
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PASSAGE_BYTES: usize = 8192;
 /// Passages sent per `POST /v1/embeddings` request.
 pub(crate) const PASSAGE_BATCH: usize = 16;
 const PASSAGE_BATCH_BYTES: usize = 12_000;
+#[cfg(any(unix, test))]
 const PARALLEL_SLOTS: usize = 2;
+#[cfg(any(unix, test))]
 const SLOT_CONTEXT: usize = 2048;
 pub(crate) const IMAGE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(12);
 const IMAGE_CONCURRENCY: usize = 2;
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 struct Asset {
     size: u64,
     sha256: String,
 }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 struct Manifest {
     model: Asset,
     image_projector: Asset,
     runtime: BTreeMap<String, Asset>,
+}
+
+#[cfg(any(windows, test))]
+fn windows_default_home_from(
+    local_appdata: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+) -> Option<PathBuf> {
+    local_appdata
+        .map(PathBuf::from)
+        .or_else(|| userprofile.map(|home| PathBuf::from(home).join("AppData").join("Local")))
+        .map(|base| base.join("Lumen").join("Gemma2"))
+}
+
+#[cfg(any(not(windows), test))]
+fn macos_default_home_from(home: Option<&OsStr>) -> Option<PathBuf> {
+    home.map(|home| PathBuf::from(home).join("Library/Application Support/Lumen/Gemma2"))
 }
 
 #[derive(Debug)]
@@ -65,8 +102,19 @@ impl GemmaModel {
         let home = match home {
             Some(path) => crate::absolute(path)?,
             None => {
-                PathBuf::from(std::env::var_os("HOME").context("cannot locate Gemma resources")?)
-                    .join("Library/Application Support/Lumen/Gemma2")
+                #[cfg(windows)]
+                {
+                    windows_default_home_from(
+                        std::env::var_os("LOCALAPPDATA").as_deref(),
+                        std::env::var_os("USERPROFILE").as_deref(),
+                    )
+                    .context("cannot locate Gemma resources")?
+                }
+                #[cfg(not(windows))]
+                {
+                    macos_default_home_from(std::env::var_os("HOME").as_deref())
+                        .context("cannot locate Gemma resources")?
+                }
             }
         };
         Ok(Self { home })
@@ -85,13 +133,22 @@ impl GemmaModel {
             cfg!(all(target_os = "macos", target_arch = "aarch64")),
             "Gemma requires Apple Silicon macOS"
         );
-        let manifest: Manifest =
-            serde_json::from_str(include_str!("../scripts/gemma-assets.json"))?;
-        self.check_assets(&manifest, verify, projector)?;
-        Ok(())
+        #[cfg(unix)]
+        {
+            let manifest: Manifest =
+                serde_json::from_str(include_str!("../scripts/gemma-assets.json"))?;
+            self.check_assets(&manifest, verify, projector)?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (verify, projector);
+            unreachable!("Gemma requires Apple Silicon macOS")
+        }
     }
 
     // Return the number of assets actually hashed, not including cache hits.
+    #[cfg(unix)]
     fn check_assets(
         &self,
         manifest: &Manifest,
@@ -144,6 +201,7 @@ impl GemmaModel {
         self.start_profile(Some(crate::absolute(projector)?))
     }
 
+    #[cfg(unix)]
     fn start_profile(&self, projector: Option<PathBuf>) -> Result<GemmaWorker> {
         self.assets(true, projector.as_deref())?;
         let mut random = [0_u8; 32];
@@ -208,8 +266,14 @@ IFS= read -r owner || :
         }
         bail!("verified Gemma runtime did not become healthy before the startup deadline")
     }
+
+    #[cfg(not(unix))]
+    fn start_profile(&self, _projector: Option<PathBuf>) -> Result<GemmaWorker> {
+        bail!("Gemma requires Apple Silicon macOS")
+    }
 }
 
+#[cfg(any(unix, test))]
 fn server_args(
     model: &Path,
     projector: Option<&Path>,
@@ -254,6 +318,7 @@ fn server_args(
     args
 }
 
+#[cfg(unix)]
 fn check_directory(path: &Path) -> Result<fs::Metadata> {
     let meta = fs::metadata(path).context("Gemma resource directory is missing")?;
     ensure!(
@@ -263,6 +328,7 @@ fn check_directory(path: &Path) -> Result<fs::Metadata> {
     Ok(meta)
 }
 
+#[cfg(unix)]
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct AssetMetadata {
     dev: u64,
@@ -273,6 +339,7 @@ struct AssetMetadata {
     mode: u32,
 }
 
+#[cfg(unix)]
 impl From<&fs::Metadata> for AssetMetadata {
     fn from(meta: &fs::Metadata) -> Self {
         Self {
@@ -286,14 +353,17 @@ impl From<&fs::Metadata> for AssetMetadata {
     }
 }
 
+#[cfg(unix)]
 #[derive(Deserialize, Serialize)]
 struct Verification {
     metadata: AssetMetadata,
     sha256: String,
 }
 
+#[cfg(unix)]
 type Verifications = BTreeMap<String, Verification>;
 
+#[cfg(unix)]
 fn read_verifications(path: &Path) -> Result<Verifications> {
     let file = OpenOptions::new()
         .read(true)
@@ -313,6 +383,7 @@ fn read_verifications(path: &Path) -> Result<Verifications> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+#[cfg(unix)]
 fn write_verifications(home: &Path, path: &Path, cache: &Verifications) -> Result<()> {
     let mut nonce = [0_u8; 8];
     File::open("/dev/urandom")?.read_exact(&mut nonce)?;
@@ -338,6 +409,7 @@ fn write_verifications(home: &Path, path: &Path, cache: &Verifications) -> Resul
 }
 
 // Return whether this call actually hashed the asset.
+#[cfg(unix)]
 fn asset(path: &Path, expected: &Asset, verify: bool, cache: &mut Verifications) -> Result<bool> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -389,6 +461,7 @@ fn asset(path: &Path, expected: &Asset, verify: bool, cache: &mut Verifications)
     Ok(true)
 }
 
+#[cfg(any(unix, test))]
 fn sha256_file(reader: &mut impl Read) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
@@ -403,6 +476,7 @@ fn sha256_file(reader: &mut impl Read) -> Result<String> {
     Ok(hasher.finalize_hex())
 }
 
+#[cfg(any(unix, test))]
 struct Sha256 {
     state: [u32; 8],
     buffer: [u8; 64],
@@ -521,9 +595,13 @@ impl Sha256 {
 }
 
 pub(crate) struct GemmaWorker {
+    #[cfg(unix)]
     owner: Option<Child>,
+    #[cfg(unix)]
     private: PathBuf,
+    #[cfg(unix)]
     socket: PathBuf,
+    #[cfg(unix)]
     key: String,
 }
 
@@ -750,6 +828,7 @@ impl GemmaWorker {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn request(&self, route: &str, payload: &[u8], deadline: Instant) -> Result<(u16, Vec<u8>)> {
         let mut stream = UnixStream::connect(&self.socket)?;
         stream.set_write_timeout(Some(remaining(deadline)?))?;
@@ -807,6 +886,11 @@ impl GemmaWorker {
         ensure!(body.len() == length, "truncated Gemma response body");
         Ok((status, body))
     }
+
+    #[cfg(not(unix))]
+    fn request(&self, _route: &str, _payload: &[u8], _deadline: Instant) -> Result<(u16, Vec<u8>)> {
+        bail!("Gemma requires Apple Silicon macOS")
+    }
 }
 
 fn encodable(text: &str) -> bool {
@@ -836,6 +920,7 @@ fn image_base64(bytes: &[u8]) -> String {
     encoded
 }
 
+#[cfg(unix)]
 fn remaining(deadline: Instant) -> io::Result<Duration> {
     let time = deadline.saturating_duration_since(Instant::now());
     if time.is_zero() {
@@ -848,6 +933,7 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     }
 }
 
+#[cfg(unix)]
 impl Drop for GemmaWorker {
     fn drop(&mut self) {
         if let Some(mut owner) = self.owner.take() {
@@ -872,9 +958,12 @@ impl Drop for GemmaWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs::FileTimes;
+    #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(unix)]
     #[test]
     fn verification_cache_survives_fresh_models_and_invalidates_on_metadata_or_digest_change() {
         let home = std::env::temp_dir().join(format!("lumen-gemma-digest-{}", std::process::id()));
@@ -988,6 +1077,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_gemma_directory_allows_external_ssd_while_blocking_world_writable_or_symlink_files()
      {
@@ -1039,8 +1129,10 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
     type Reply = fn(&[String]) -> (u16, String);
 
+    #[cfg(unix)]
     fn read_http_input(stream: &mut UnixStream) -> Vec<serde_json::Value> {
         let mut request = Vec::new();
         let mut buffer = [0; 8192];
@@ -1066,6 +1158,7 @@ mod tests {
         serde_json::from_value(json["input"].clone()).unwrap()
     }
 
+    #[cfg(unix)]
     fn write_http_reply(stream: &mut UnixStream, status: u16, reply: &str) {
         let _ = write!(
             stream,
@@ -1076,6 +1169,7 @@ mod tests {
 
     // Serves llama.cpp-shaped `/v1/embeddings` replies on a private Unix socket
     // and records the number of inputs in every request.
+    #[cfg(unix)]
     fn stub_worker(name: &str, reply: Reply) -> (GemmaWorker, std::sync::mpsc::Receiver<usize>) {
         use std::os::unix::net::UnixListener;
         let private = PathBuf::from(format!(
@@ -1109,6 +1203,7 @@ mod tests {
         (worker, received)
     }
 
+    #[cfg(unix)]
     fn stub_image_server<F>(name: &str, reply: F) -> GemmaWorker
     where
         F: Fn(&[serde_json::Value]) -> (u16, String) + Send + Sync + 'static,
@@ -1143,6 +1238,7 @@ mod tests {
     }
 
     // Input `t<k> ...` embeds as the unit vector on axis k.
+    #[cfg(unix)]
     fn one_hot(input: &str) -> Vec<f32> {
         let text = input.strip_prefix("title: none | text: t").unwrap();
         let axis: usize = text.split(' ').next().unwrap().parse().unwrap();
@@ -1151,6 +1247,7 @@ mod tests {
         vector
     }
 
+    #[cfg(unix)]
     fn rows(inputs: &[String], index: impl Fn(usize) -> usize) -> String {
         let data: Vec<_> = inputs
             .iter()
@@ -1161,6 +1258,7 @@ mod tests {
         serde_json::json!({ "data": data }).to_string()
     }
 
+    #[cfg(unix)]
     #[test]
     fn batched_passages_map_reply_indices_and_bisect_around_unencodable_inputs() {
         let (mut worker, sizes) = stub_worker("batch", |inputs| {
@@ -1216,6 +1314,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn batched_passages_reject_duplicate_indices_and_server_failures() {
         let (mut worker, _) = stub_worker("index", |inputs| (200, rows(inputs, |_| 0)));
@@ -1251,6 +1350,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn axis_reply(axis: usize) -> String {
         let mut vector = vec![0.0_f32; DIMENSIONS];
         vector[axis] = 1.0;
@@ -1310,6 +1410,7 @@ mod tests {
         assert_eq!(flag(&low_cpu, "--threads-batch"), "2");
     }
 
+    #[cfg(unix)]
     #[test]
     fn encode_image_sniffs_jpeg_and_png_data_uris() {
         let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -1337,6 +1438,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn encode_images_preserves_order_and_honors_mid_batch_stop_and_errors() {
         let payloads: Vec<Vec<u8>> = (0..5)
@@ -1434,5 +1536,35 @@ mod tests {
             }
         });
         assert!(err_worker.encode_images(&six_refs[..4], None).is_err());
+    }
+
+    #[test]
+    fn platform_default_gemma_home_resolves_localappdata_and_home() {
+        assert_eq!(
+            windows_default_home_from(Some(OsStr::new("C:\\Users\\demo\\AppData\\Local")), None),
+            Some(
+                PathBuf::from("C:\\Users\\demo\\AppData\\Local")
+                    .join("Lumen")
+                    .join("Gemma2")
+            )
+        );
+        assert_eq!(
+            windows_default_home_from(None, Some(OsStr::new("C:\\Users\\demo"))),
+            Some(
+                PathBuf::from("C:\\Users\\demo")
+                    .join("AppData")
+                    .join("Local")
+                    .join("Lumen")
+                    .join("Gemma2")
+            )
+        );
+        assert_eq!(windows_default_home_from(None, None), None);
+        assert_eq!(
+            macos_default_home_from(Some(OsStr::new("/Users/demo"))),
+            Some(PathBuf::from(
+                "/Users/demo/Library/Application Support/Lumen/Gemma2"
+            ))
+        );
+        assert_eq!(macos_default_home_from(None), None);
     }
 }

@@ -2324,6 +2324,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn legacy_search_uses_saved_scope_without_ending_the_callers_transaction() {
         use std::os::unix::fs::PermissionsExt;
@@ -3588,16 +3589,29 @@ mod tests {
                 2
             );
 
-            let missing_sock = LocalOpenAiConfig {
-                url: format!("unix://{}", root.join("stopped.sock").display()),
-                model: "embed-upgrade".into(),
-            };
-            let offline_unix = crate::status_with_local_openai(&conn, &missing_sock).unwrap();
-            assert_eq!(
-                offline_unix["local_openai"]["model_id"],
-                "openai-local:embed-upgrade@16"
-            );
-            assert_eq!(offline_unix["local_openai"]["dimensions"], 16);
+            #[cfg(unix)]
+            {
+                let missing_sock = LocalOpenAiConfig {
+                    url: format!("unix://{}", root.join("stopped.sock").display()),
+                    model: "embed-upgrade".into(),
+                };
+                let offline_unix = crate::status_with_local_openai(&conn, &missing_sock).unwrap();
+                assert_eq!(
+                    offline_unix["local_openai"]["model_id"],
+                    "openai-local:embed-upgrade@16"
+                );
+                assert_eq!(offline_unix["local_openai"]["dimensions"], 16);
+            }
+            #[cfg(not(unix))]
+            {
+                let unsupported_sock = LocalOpenAiConfig {
+                    url: "unix:///nonexistent/stopped.sock".into(),
+                    model: "embed-upgrade".into(),
+                };
+                let offline_unix =
+                    crate::status_with_local_openai(&conn, &unsupported_sock).unwrap();
+                assert!(offline_unix["local_openai"]["model_id"].is_null());
+            }
 
             let invalid_cfg = LocalOpenAiConfig {
                 url: "https://api.openai.com/v1".into(),

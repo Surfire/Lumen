@@ -6,10 +6,11 @@ use crate::{
 use anyhow::{Context, bail, ensure};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
@@ -228,10 +229,16 @@ fn uuid_valid(uuid: &str) -> bool {
 }
 
 fn check_folder_meta(meta: &fs::Metadata) -> Result<()> {
+    #[cfg(unix)]
     ensure!(
         meta.is_dir()
             && meta.uid() == unsafe { libc::geteuid() }
             && meta.permissions().mode() & 0o077 == 0,
+        "external volume catalog must be in a user-only directory"
+    );
+    #[cfg(not(unix))]
+    ensure!(
+        meta.is_dir(),
         "external volume catalog must be in a user-only directory"
     );
     Ok(())
@@ -272,44 +279,115 @@ fn registration(conn: &Connection) -> Option<Mount> {
         .then_some(volume)
 }
 
+#[cfg(not(unix))]
+fn system_time_stamp(time: Option<std::time::SystemTime>) -> Option<(i64, u32)> {
+    let time = time?;
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => Some((
+            i64::try_from(duration.as_secs()).ok()?,
+            duration.subsec_nanos(),
+        )),
+        Err(err) => {
+            let duration = err.duration();
+            Some((
+                -i64::try_from(duration.as_secs()).ok()?,
+                duration.subsec_nanos(),
+            ))
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DirStamp {
+    #[cfg(unix)]
     dev: u64,
+    #[cfg(unix)]
     ino: u64,
     size: u64,
+    #[cfg(unix)]
     nlink: u64,
+    #[cfg(unix)]
     mtime: i64,
+    #[cfg(unix)]
     mtime_nsec: i64,
+    #[cfg(unix)]
     ctime: i64,
+    #[cfg(unix)]
     ctime_nsec: i64,
+    #[cfg(not(unix))]
+    modified: Option<(i64, u32)>,
+    #[cfg(not(unix))]
+    created: Option<(i64, u32)>,
+    #[cfg(windows)]
+    attributes: u32,
 }
 
 impl DirStamp {
     fn of(meta: &fs::Metadata) -> Self {
-        Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            size: meta.size(),
-            nlink: meta.nlink(),
-            mtime: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            ctime: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
+        #[cfg(unix)]
+        {
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                size: meta.size(),
+                nlink: meta.nlink(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            use std::os::windows::fs::MetadataExt;
+            Self {
+                size: meta.len(),
+                modified: system_time_stamp(meta.modified().ok()),
+                created: system_time_stamp(meta.created().ok()),
+                #[cfg(windows)]
+                attributes: meta.file_attributes(),
+            }
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileId {
+    #[cfg(unix)]
     dev: u64,
+    #[cfg(unix)]
     ino: u64,
+    #[cfg(not(unix))]
+    size: u64,
+    #[cfg(not(unix))]
+    modified: Option<(i64, u32)>,
+    #[cfg(not(unix))]
+    created: Option<(i64, u32)>,
+    #[cfg(windows)]
+    attributes: u32,
 }
 
 impl FileId {
     fn of(meta: &fs::Metadata) -> Self {
-        Self {
-            dev: meta.dev(),
-            ino: meta.ino(),
+        #[cfg(unix)]
+        {
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            use std::os::windows::fs::MetadataExt;
+            Self {
+                size: meta.len(),
+                modified: system_time_stamp(meta.modified().ok()),
+                created: system_time_stamp(meta.created().ok()),
+                #[cfg(windows)]
+                attributes: meta.file_attributes(),
+            }
         }
     }
 }
@@ -592,6 +670,7 @@ mod test_counters {
         PRIMARY_OPENS.with(|count| count.set(count.get() + 1));
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn snapshot() -> (usize, usize, usize) {
         (
             DIR_SCANS.with(Cell::get),
@@ -690,6 +769,7 @@ pub fn index_volume(
     expected_uuid: Option<&str>,
     progress: Option<&crate::ScanProgressReporter>,
 ) -> Result<crate::ScanStats> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     #[cfg(target_os = "macos")]
     let _io = crate::platform::NoMaterialization::enter()?;
@@ -736,8 +816,12 @@ pub fn index_volume(
     let (mut conn, _lease) = crate::open_write(&catalog, true)?;
     // A partially completed manual scan must never become searchable.
     conn.execute("DELETE FROM info WHERE key=?1", [KEY])?;
+    #[cfg(unix)]
+    let device = Some(metadata.dev());
+    #[cfg(not(unix))]
+    let device = None;
     let boundary = Boundary {
-        device: Some(metadata.dev()),
+        device,
         ..current.boundary(volume)
     };
     let stats = crate::index::scan_external(&catalog, &mut conn, boundary, deny, progress)?;
@@ -1737,5 +1821,32 @@ mod tests {
         );
         assert!(!visible[0]);
         assert!(diagnose(&primary, &file).is_none());
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn portable_metadata_stamps_and_uuid_validation_work_without_macos() {
+        assert!(uuid_valid("01234567-89ab-cdef-0123-456789abcdef"));
+        assert!(!uuid_valid("not-a-uuid"));
+        assert!(!is_external(Path::new("relative/Volumes/drive")));
+
+        let root = std::env::temp_dir().join(format!("lumen-ext-portable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let sample = root.join("sample.sqlite");
+        fs::write(&sample, b"sqlite-placeholder").unwrap();
+
+        let dir_meta = fs::symlink_metadata(&root).unwrap();
+        let file_meta = fs::symlink_metadata(&sample).unwrap();
+        assert!(DirStamp::of(&dir_meta) == DirStamp::of(&dir_meta));
+        assert!(FileId::of(&file_meta) == FileId::of(&file_meta));
+        #[cfg(not(unix))]
+        assert!(check_folder_meta(&dir_meta).is_ok());
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -1,32 +1,37 @@
 use serde_json::Value;
 use std::{
-    ffi::{CStr, OsStr},
     fs,
     io::Write,
-    os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
-        Self::under(std::path::Path::new("/tmp"))
+        Self::under(&std::env::temp_dir())
     }
     fn under(parent: &std::path::Path) -> Self {
-        let mut template = parent.join("lumen-test-XXXXXX").into_os_string().into_vec();
-        template.push(0);
-        // mkdtemp mutates this writable C template and atomically creates a
-        // private directory, even when tests start in the same clock tick.
-        let path = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
-        assert!(
-            !path.is_null(),
-            "mkdtemp: {}",
-            std::io::Error::last_os_error()
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for attempt in 0..1000_u64 {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = parent.join(format!("lumen-t-{pid}-{nanos}-{n}-{attempt}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create test dir {}: {err}", dir.display()),
+            }
+        }
+        panic!(
+            "failed to allocate unique test directory under {}",
+            parent.display()
         );
-        let path = unsafe { CStr::from_ptr(path) }.to_bytes();
-        let dir = PathBuf::from(OsStr::from_bytes(path));
-        Self(dir)
     }
     fn cli(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_lumen"));
@@ -85,10 +90,8 @@ fn custom_root_indexes_project_material_but_not_development_noise() {
     let hits = f.run(&["query", "scope-probe"]);
     assert_eq!(hits.as_array().unwrap().len(), 1);
     assert!(
-        hits[0]["path"]
-            .as_str()
-            .unwrap()
-            .ends_with("/src/scope-probe.txt")
+        std::path::Path::new(hits[0]["path"].as_str().unwrap())
+            .ends_with(std::path::Path::new("src").join("scope-probe.txt"))
     );
 }
 
@@ -5558,6 +5561,7 @@ fn content_filter_json_survives_restarts_and_preview_reads_the_catalog() {
     assert!(!rejected.status.success());
 }
 
+#[cfg(unix)]
 #[test]
 fn local_openai_missing_unix_socket_keeps_status_working_while_failing_probe_and_embed() {
     let f = Fixture::new();
@@ -5672,6 +5676,102 @@ fn local_openai_missing_unix_socket_keeps_status_working_while_failing_probe_and
         assert!(
             stderr.contains("Unix socket"),
             "expected Unix socket error in stderr for {args:?}, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn local_openai_unreachable_loopback_keeps_status_working_while_failing_probe_and_embed() {
+    let f = Fixture::new();
+    let docs = fs::canonicalize(&f.0).unwrap().join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    fs::write(
+        docs.join("manual.md"),
+        "Orbital rendezvous guidance and thermal radiator calibration notes.",
+    )
+    .unwrap();
+    f.run(&["index", "--root", docs.to_str().unwrap(), "--documents"]);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let dead_url = format!("http://127.0.0.1:{port}/v1");
+
+    let status = f.run(&["status", "--openai-url", &dead_url, "--openai-model", "m"]);
+    assert_eq!(status["documents"], 1);
+    assert!(status["local_openai"]["model_id"].is_null());
+    assert!(status["local_openai"]["dimensions"].is_null());
+    assert_eq!(status["local_openai"]["coverage"]["embedded_chunks"], 0);
+    assert_eq!(status["local_openai"]["coverage"]["pending"], true);
+    assert_eq!(status["gemma"]["pending"], true);
+
+    assert_eq!(
+        f.run(&["query", "Orbital rendezvous", "--mode", "text"])[0]["name"],
+        "manual.md"
+    );
+
+    for args in [
+        vec![
+            "model-status",
+            "--openai-url",
+            &dead_url,
+            "--openai-model",
+            "m",
+        ],
+        vec![
+            "model-status",
+            "--verify",
+            "--openai-url",
+            &dead_url,
+            "--openai-model",
+            "m",
+        ],
+    ] {
+        let model_status = f.run(&args);
+        assert_eq!(model_status["backend"], "local_openai");
+        assert_eq!(model_status["available"], false);
+        assert_eq!(model_status["verified"], false);
+        assert!(
+            model_status["diagnostic"].is_string(),
+            "expected diagnostic for unreachable loopback: {model_status}"
+        );
+    }
+
+    for args in [
+        vec!["embed", "--openai-url", &dead_url, "--openai-model", "m"],
+        vec![
+            "semantic-serve",
+            "--openai-url",
+            &dead_url,
+            "--openai-model",
+            "m",
+        ],
+    ] {
+        let out = f.cli().args(&args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "expected command {args:?} to fail on unreachable loopback"
+        );
+    }
+
+    #[cfg(not(unix))]
+    {
+        let out = f
+            .cli()
+            .args([
+                "embed",
+                "--openai-url",
+                "unix:///stopped-server.sock",
+                "--openai-model",
+                "m",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Unix"),
+            "expected clean Unix socket error on Windows, got: {stderr}"
         );
     }
 }

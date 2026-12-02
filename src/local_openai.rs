@@ -3,12 +3,17 @@ use crate::model::Unencodable;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{
-    fmt, fs,
+    fmt,
     io::{self, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
-    os::unix::{fs::FileTypeExt, net::UnixStream},
-    path::{Component, Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
+};
+#[cfg(unix)]
+use std::{
+    fs,
+    os::unix::{fs::FileTypeExt, net::UnixStream},
+    path::{Component, Path},
 };
 
 const API_KEY_ENV: &str = "LUMEN_EMBEDDING_API_KEY";
@@ -108,6 +113,7 @@ pub fn validate_loopback_url(raw: &str) -> Result<ValidatedEndpoint> {
     bail!("local OpenAI endpoint URL must start with http:// or unix://");
 }
 
+#[cfg(unix)]
 fn validate_unix_endpoint(rest: &str) -> Result<ValidatedEndpoint> {
     ensure!(
         rest.starts_with('/') && rest.len() > 1,
@@ -126,6 +132,12 @@ fn validate_unix_endpoint(rest: &str) -> Result<ValidatedEndpoint> {
     })
 }
 
+#[cfg(not(unix))]
+fn validate_unix_endpoint(_rest: &str) -> Result<ValidatedEndpoint> {
+    bail!("unix:// Unix domain socket endpoints are not supported on this platform");
+}
+
+#[cfg(unix)]
 fn verify_unix_socket(socket_path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(socket_path)
         .with_context(|| format!("inspect Unix socket {}", socket_path.display()))?;
@@ -763,6 +775,7 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 
 enum EndpointStream {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
@@ -792,10 +805,19 @@ impl EndpointStream {
                 ))
             }
             ValidatedEndpoint::Unix { socket_path, .. } => {
-                verify_unix_socket(socket_path)?;
-                let stream = UnixStream::connect(socket_path)
-                    .with_context(|| format!("connect to Unix socket {}", socket_path.display()))?;
-                Ok(Self::Unix(stream))
+                #[cfg(unix)]
+                {
+                    verify_unix_socket(socket_path)?;
+                    let stream = UnixStream::connect(socket_path).with_context(|| {
+                        format!("connect to Unix socket {}", socket_path.display())
+                    })?;
+                    Ok(Self::Unix(stream))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = socket_path;
+                    bail!("unix:// Unix domain socket endpoints are not supported on this platform")
+                }
             }
         }
     }
@@ -803,6 +825,7 @@ impl EndpointStream {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_read_timeout(timeout),
+            #[cfg(unix)]
             Self::Unix(stream) => stream.set_read_timeout(timeout),
         }
     }
@@ -810,6 +833,7 @@ impl EndpointStream {
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Tcp(stream) => stream.set_write_timeout(timeout),
+            #[cfg(unix)]
             Self::Unix(stream) => stream.set_write_timeout(timeout),
         }
     }
@@ -824,6 +848,7 @@ impl EndpointStream {
             }
             let read = match self {
                 Self::Tcp(stream) => stream.read(buf),
+                #[cfg(unix)]
                 Self::Unix(stream) => stream.read(buf),
             };
             match read {
@@ -838,6 +863,7 @@ impl EndpointStream {
             self.set_write_timeout(Some(remaining(deadline)?))?;
             let written = match self {
                 Self::Tcp(stream) => stream.write(data),
+                #[cfg(unix)]
                 Self::Unix(stream) => stream.write(data),
             };
             match written {
@@ -1082,10 +1108,11 @@ fn read_chunked_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixListener;
     use std::{
         io::{BufRead, BufReader},
         net::TcpListener,
-        os::unix::net::UnixListener,
         sync::Arc,
         thread,
     };
@@ -1187,24 +1214,40 @@ mod tests {
 
         // Syntactically valid missing Unix socket path is allowed at config/worker
         // construction (cold-start safe) and rejected lazily on transport connect.
-        let missing_unix = "unix:///nonexistent/lumen-no-such.sock";
-        assert!(matches!(
-            validate_loopback_url(missing_unix).unwrap(),
-            ValidatedEndpoint::Unix { ref socket_path, .. }
-                if socket_path == Path::new("/nonexistent/lumen-no-such.sock")
-        ));
-        let missing_worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
-            url: missing_unix.into(),
-            model: "bge-m3".into(),
-        })
-        .unwrap()
-        .with_api_key(None);
-        assert!(missing_worker.check_reachable().is_err());
-        assert!(missing_worker.list_models().is_err());
-        assert!(missing_worker.probe().is_err());
-        assert!(missing_worker.encode_query("hello").is_err());
-        assert!(missing_worker.encode_passage("hello").is_err());
-        assert!(missing_worker.encode_passages(&["hello"]).is_err());
+        #[cfg(unix)]
+        {
+            let missing_unix = "unix:///nonexistent/lumen-no-such.sock";
+            assert!(matches!(
+                validate_loopback_url(missing_unix).unwrap(),
+                ValidatedEndpoint::Unix { ref socket_path, .. }
+                    if socket_path == Path::new("/nonexistent/lumen-no-such.sock")
+            ));
+            let missing_worker = LocalOpenAiWorker::new(&LocalOpenAiConfig {
+                url: missing_unix.into(),
+                model: "bge-m3".into(),
+            })
+            .unwrap()
+            .with_api_key(None);
+            assert!(missing_worker.check_reachable().is_err());
+            assert!(missing_worker.list_models().is_err());
+            assert!(missing_worker.probe().is_err());
+            assert!(missing_worker.encode_query("hello").is_err());
+            assert!(missing_worker.encode_passage("hello").is_err());
+            assert!(missing_worker.encode_passages(&["hello"]).is_err());
+        }
+        #[cfg(not(unix))]
+        {
+            let missing_unix = "unix:///nonexistent/lumen-no-such.sock";
+            let err = validate_loopback_url(missing_unix).unwrap_err();
+            assert!(err.to_string().contains("Unix"), "{err:#}");
+            assert!(
+                LocalOpenAiWorker::new(&LocalOpenAiConfig {
+                    url: missing_unix.into(),
+                    model: "bge-m3".into(),
+                })
+                .is_err()
+            );
+        }
 
         // Route joining handles /v1 suffix without duplicating /v1/v1.
         let ep_v1 = validate_loopback_url("http://127.0.0.1:8000/v1/").unwrap();
@@ -1350,6 +1393,7 @@ mod tests {
         handle.join().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_socket_endpoint_roundtrip_and_symlink_rejection() {
         let root = fs::canonicalize(std::env::temp_dir())

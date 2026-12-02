@@ -120,7 +120,8 @@ impl Rules {
             })
             .map(|root| (*root).clone())
             .collect();
-        roots.sort_by_key(|root| format!("{}/", root.display()));
+        let sep = std::path::MAIN_SEPARATOR;
+        roots.sort_by_key(|root| format!("{}{sep}", root.to_string_lossy().trim_end_matches(sep)));
         roots.dedup();
         (!roots.is_empty()).then_some(Self { roots, names })
     }
@@ -136,11 +137,13 @@ impl Rules {
             && self.names.content_filter.category(path) == Some(ContentCategory::Image)
     }
 
-    /// Disjoint `[root/, root0)` ranges in ascending path order.
+    /// Disjoint `[root<sep>, root<next>)` ranges in ascending path order.
     fn bounds(&self) -> impl Iterator<Item = (String, String)> + '_ {
-        self.roots.iter().filter_map(|root| {
-            let root = root.to_str()?;
-            Some((format!("{root}/"), format!("{root}0")))
+        let sep = std::path::MAIN_SEPARATOR;
+        let next = char::from(sep as u8 + 1);
+        self.roots.iter().filter_map(move |root| {
+            let root = root.to_str()?.trim_end_matches(sep);
+            Some((format!("{root}{sep}"), format!("{root}{next}")))
         })
     }
 
@@ -1519,6 +1522,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn image_stream_boots_worker_once_and_stops_on_completion_or_signal() {
         let root = fs::canonicalize(std::env::temp_dir())
@@ -1837,6 +1841,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn mtime_index_covers_batch_and_pending_queries_and_indexes_recent_first_across_roots() {
         let root = fs::canonicalize(std::env::temp_dir())
@@ -1858,19 +1863,13 @@ mod tests {
         let new_img = root_z.join("new.png");
         fs::write(&old_img, png).unwrap();
         fs::write(&new_img, png).unwrap();
-        let set_mtime = |path: &Path, secs: i64| {
-            let cpath = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-            let times = [
-                libc::timeval {
-                    tv_sec: secs,
-                    tv_usec: 0,
-                },
-                libc::timeval {
-                    tv_sec: secs,
-                    tv_usec: 0,
-                },
-            ];
-            assert_eq!(unsafe { libc::utimes(cpath.as_ptr(), times.as_ptr()) }, 0);
+        let set_mtime = |path: &Path, secs: u64| {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_times(
+                fs::FileTimes::new()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)),
+            )
+            .unwrap();
         };
         set_mtime(&old_img, 1_700_000_000);
         set_mtime(&new_img, 1_700_010_000);
@@ -2067,6 +2066,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     const TINY_PNG: &[u8] = &[
         0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
         b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
@@ -2075,12 +2075,14 @@ mod tests {
         0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
     ];
 
+    #[cfg(target_os = "macos")]
     fn axis_vec(axis: usize) -> Vec<f32> {
         let mut v = vec![0.0_f32; DIMENSIONS];
         v[axis] = 1.0;
         v
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn batch_encode_preserves_order_across_mixed_valid_unreadable_and_reused_rows() {
         let root = fs::canonicalize(std::env::temp_dir())
@@ -2225,6 +2227,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     fn half_to_f32(bytes: &[u8]) -> f32 {
         let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
         let sign = ((bits & 0x8000) as u32) << 16;
@@ -2237,6 +2240,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn mid_batch_stop_pins_cursor_to_last_completed_row_without_skipping_unencoded_rows() {
         let root = fs::canonicalize(std::env::temp_dir())
@@ -2397,6 +2401,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn image_stream_invokes_pace_between_batches_only() {
         let root = fs::canonicalize(std::env::temp_dir())

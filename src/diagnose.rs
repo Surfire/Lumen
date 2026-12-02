@@ -587,7 +587,7 @@ fn inspect_with_target(
     inspect_file_with_target(conn, &scope, &file, target)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 fn inspect_file(conn: &Connection, scope: &Scope, file: &Selected) -> Diagnosis {
     inspect_file_with_target(conn, scope, file, SemanticTarget::Gemma)
 }
@@ -753,9 +753,69 @@ pub(super) struct MetadataBatch {
 }
 
 #[cfg(not(target_os = "macos"))]
+fn io_reason_portable(error: std::io::Error) -> Reason {
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Reason::Missing,
+        std::io::ErrorKind::PermissionDenied => Reason::Unreadable,
+        _ => Reason::Unknown,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 impl MetadataBatch {
-    fn selected_metadata(&mut self, _: &Path, _: bool) -> Result<Selected, Reason> {
-        Err(Reason::Unknown)
+    fn selected_metadata(&mut self, path: &Path, directory: bool) -> Result<Selected, Reason> {
+        if path.as_os_str().is_empty() || path.components().any(|c| c == Component::ParentDir) {
+            return Err(Reason::Unknown);
+        }
+        let parent = path.parent().ok_or(Reason::NotFile)?;
+        let mut ancestors: Vec<&Path> = parent.ancestors().collect();
+        ancestors.reverse();
+        for ancestor in ancestors {
+            let meta = std::fs::symlink_metadata(ancestor).map_err(io_reason_portable)?;
+            if meta.file_type().is_symlink() {
+                return Err(Reason::Symlink);
+            }
+            if !meta.is_dir() {
+                return Err(Reason::Missing);
+            }
+            if crate::platform::availability(ancestor, &meta) == "placeholder" {
+                return Err(Reason::CloudAncestor);
+            }
+        }
+        let meta = std::fs::symlink_metadata(path).map_err(io_reason_portable)?;
+        if meta.file_type().is_symlink() {
+            let Some(resolved) = crate::index::resolve_one_level_symlink(path) else {
+                return Err(Reason::Symlink);
+            };
+            if resolved.metadata.is_dir() != directory {
+                return Err(Reason::NotFile);
+            }
+            let link_availability = crate::platform::availability(path, &meta);
+            let availability = crate::index::symlink_availability(link_availability, &resolved);
+            let abs_path = absolute(path).map_err(|_| Reason::Unknown)?;
+            return Ok(Selected {
+                path: abs_path,
+                availability,
+                stamp: None,
+                symlink_target: Some(resolved.target),
+            });
+        }
+        if directory {
+            if !meta.is_dir() {
+                return Err(Reason::NotFile);
+            }
+        } else if !meta.is_file() {
+            return Err(Reason::NotFile);
+        }
+        let availability = crate::platform::availability(path, &meta);
+        let abs_path = absolute(path).map_err(|_| Reason::Unknown)?;
+        let stamp = (availability != "placeholder").then(|| crate::index::stamp(&meta));
+        Ok(Selected {
+            path: abs_path,
+            availability,
+            stamp,
+            symlink_target: None,
+        })
     }
 }
 
@@ -1166,5 +1226,46 @@ mod tests {
         assert!(validator.check(&mut batch, &skill, "file", "local", None, None));
         drop(conn);
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn selected_metadata_and_local_stamp_cover_resident_and_missing_paths() {
+        let root = std::env::temp_dir().join(format!("lumen-diag-portable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("note.txt");
+        std::fs::write(&note, "hello portable diagnose").unwrap();
+        let abs_docs = absolute(&docs).unwrap();
+        let abs_note = absolute(&note).unwrap();
+        let database = root.join("index.sqlite");
+        crate::index::scan(
+            &database,
+            &Scope {
+                roots: vec![abs_docs.clone()],
+                documents: true,
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+
+        assert!(local_stamp(&abs_docs, true).is_some());
+        assert!(local_stamp(&abs_note, false).is_some());
+        assert!(local_stamp(&abs_docs.join("missing.txt"), false).is_none());
+
+        let diag = diagnose(&database, &abs_note);
+        assert_eq!(diag.name, Reason::Indexed);
+        assert_eq!(diag.text, Reason::Indexed);
+        assert_eq!(diag.availability, Some("local"));
+
+        let missing = diagnose(&database, &abs_docs.join("missing.txt"));
+        assert_eq!(missing.name, Reason::Missing);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -5,7 +5,7 @@ mod formal_support;
 
 use crate::{
     Hit, Scope, child_prefix_bounds, norm, open_write,
-    pinyin::{self, contextual_input, legacy, readings_for_test},
+    pinyin::{self, legacy, readings_for_test},
     query::{Terms, test_api as query_api},
     scope_paths::{
         CuratedMatch, curated_app_match, curated_harness_match, hard_sensitive_dot_segment,
@@ -32,7 +32,14 @@ struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(tag: &str) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let raw = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        #[cfg(windows)]
+        let base = raw
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map_or_else(|| raw.clone(), PathBuf::from);
+        #[cfg(not(windows))]
+        let base = raw;
         for _ in 0..64 {
             let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = base.join(format!("lumen-formal-{tag}-{}-{seq}", std::process::id()));
@@ -660,9 +667,24 @@ fn prefix_end_surrogate_gap_and_unicode_theorem() {
 #[test]
 fn child_prefix_bounds_no_sibling_leak_theorem() {
     // Exhaustively check every ASCII byte and non-ASCII char after a parent base.
-    for root in ["/", "/a", "/a/", "/scope/dir", "/scope/dir/", "/中文目录"] {
+    let roots: &[&str] = if cfg!(windows) {
+        &[
+            r"C:\",
+            r"C:\a",
+            r"C:\a\",
+            r"C:\scope\dir",
+            r"C:\scope\dir\",
+            r"C:\中文目录",
+            "/",
+            "/a",
+            "/scope/dir",
+        ]
+    } else {
+        &["/", "/a", "/a/", "/scope/dir", "/scope/dir/", "/中文目录"]
+    };
+    for &root in roots {
         let bounds = child_prefix_bounds(root);
-        let base = root.strip_suffix('/').unwrap_or(root);
+        let base = root.trim_end_matches(['/', '\\']);
         let in_bounds = |cand: &str| {
             bounds
                 .iter()
@@ -673,6 +695,14 @@ fn child_prefix_bounds_no_sibling_leak_theorem() {
         for child in ["x", "0", "-", " ", "方案.pdf", "sub/deep.txt"] {
             let full = format!("{base}/{child}");
             assert!(in_bounds(&full), "missing child {full:?} under {root:?}");
+            #[cfg(windows)]
+            {
+                let full_win = format!("{base}\\{}", child.replace('/', "\\"));
+                assert!(
+                    in_bounds(&full_win),
+                    "missing windows child {full_win:?} under {root:?}"
+                );
+            }
         }
 
         // Non-root base itself is excluded.
@@ -683,10 +713,10 @@ fn child_prefix_bounds_no_sibling_leak_theorem() {
             );
         }
 
-        // No sibling sharing prefix `base` + char != '/' can ever match.
+        // No sibling sharing prefix `base` + non-separator char can ever match.
         for b in 0_u8..=127 {
             let ch = b as char;
-            if ch != '/' {
+            if ch != '/' && (!cfg!(windows) || ch != '\\') {
                 let sibling = format!("{base}{ch}rest");
                 assert!(
                     !in_bounds(&sibling),
@@ -707,7 +737,7 @@ fn child_prefix_bounds_no_sibling_leak_theorem() {
     runner.run("child_prefix_bounds_randomized", |rng, _case| {
         let root_path = gen_posix_path(rng, "/scope", 4);
         let root_str = root_path.to_str().unwrap();
-        let base = root_str.strip_suffix('/').unwrap_or(root_str);
+        let base = root_str.trim_end_matches(['/', '\\']);
         let bounds = child_prefix_bounds(root_str);
         let in_bounds = |s: &str| {
             bounds
@@ -902,7 +932,7 @@ fn pinyin_readings_algebraic_consistency() {
 
         #[cfg(target_os = "macos")]
         {
-            let ctx = contextual_input(phrase);
+            let ctx = crate::pinyin::contextual_input(phrase);
             assert!(ctx.contains(syllables));
         }
     }
@@ -1371,7 +1401,11 @@ fn name_index_matches_reference_oracle_across_300_randomized_catalogs() {
         &crate::platform::home_env().unwrap_or_else(|| "/Users/example".into()),
     ))
     .unwrap();
-    let home_str = home.to_str().unwrap().trim_end_matches('/').to_owned();
+    let home_str = home
+        .to_str()
+        .unwrap()
+        .trim_end_matches(['/', '\\'])
+        .to_owned();
 
     let runner = PropRunner::with_cases(320);
     let tmp = TempDirGuard::new("name-oracle");
@@ -1617,7 +1651,7 @@ fn formal_support_shrinkers_and_run_with_shrink_stay_valid() {
         },
         |(s, p, xs)| {
             assert!(std::str::from_utf8(s.as_bytes()).is_ok());
-            assert!(p.is_absolute());
+            assert!(p.has_root());
             assert_eq!(shrink_usize(xs.len()).is_empty(), xs.is_empty());
             Ok(())
         },

@@ -3669,9 +3669,16 @@ mod tests {
             }
         }
 
-        let root = fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!("lumen-gemma-single-wal-{}", std::process::id()));
+        let raw_temp =
+            fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        #[cfg(windows)]
+        let clean_temp = raw_temp
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map_or_else(|| raw_temp.clone(), PathBuf::from);
+        #[cfg(not(windows))]
+        let clean_temp = raw_temp;
+        let root = clean_temp.join(format!("lumen-gemma-single-wal-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let docs = root.join("docs");
         let media = root.join("media");
@@ -3787,18 +3794,25 @@ mod tests {
 
     #[test]
     fn paragraph_path_allowed_enforces_content_filter_rules() {
-        let root = fs::canonicalize(std::env::temp_dir())
-            .unwrap()
-            .join(format!("lumen-paragraph-filter-{}", std::process::id()));
+        let raw_temp =
+            fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        #[cfg(windows)]
+        let clean_temp = raw_temp
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map_or_else(|| raw_temp.clone(), PathBuf::from);
+        #[cfg(not(windows))]
+        let clean_temp = raw_temp;
+        let root = clean_temp.join(format!("lumen-paragraph-filter-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let docs = root.join("docs");
         fs::create_dir_all(docs.join("secret")).unwrap();
         fs::create_dir_all(docs.join("dist")).unwrap();
         fs::create_dir_all(docs.join("src")).unwrap();
         let note = docs.join("note.txt");
-        let secret = docs.join("secret/hidden.txt");
-        let bundle = docs.join("dist/bundle.txt");
-        let code = docs.join("src/lib.rs");
+        let secret = docs.join("secret").join("hidden.txt");
+        let bundle = docs.join("dist").join("bundle.txt");
+        let code = docs.join("src").join("lib.rs");
         let log = docs.join("run.log");
         for path in [&note, &secret, &bundle, &code, &log] {
             fs::write(path, "Searchable paragraph content.").unwrap();
@@ -3825,7 +3839,7 @@ mod tests {
         assert!(paragraph_path_allowed(&ocr_scope, &docs.join("scan.png")));
         assert!(!paragraph_path_allowed(
             &ocr_scope,
-            &docs.join("dist/scan.png")
+            &docs.join("dist").join("scan.png")
         ));
 
         let pdf_scope = Scope {

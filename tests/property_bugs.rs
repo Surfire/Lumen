@@ -6,16 +6,19 @@ use formal_support::{
     PropRunner, bfs_check, gen_ascii_string, gen_bytes, gen_path_segment, gen_posix_path,
     gen_unicode_string, gen_unicode_with_nul,
 };
-use lumen::stream_local_openai;
 use lumen::{
-    ContentFilter, GemmaModel, LocalOpenAiConfig, Mode, Model, ModelBackend, ScanPhase,
-    ScanProgressReporter, Scope, SearchSession, WatchEvent, apply_content_scope,
-    apply_content_scope_with_filter, diagnose, embed_batch, image_status, index_content,
+    ContentFilter, GemmaModel, LocalOpenAiConfig, Mode, ScanPhase, ScanProgressReporter, Scope,
+    SearchSession, apply_content_scope, apply_content_scope_with_filter, diagnose, embed_batch,
+    image_status, index_content,
     local_openai::{canonical_model_id, list_models_for_url, sanitize_model_name},
-    open_read, query_allows_semantic, saved_index_scope, scan, scan_with_progress, search,
+    open_read, query_allows_semantic, saved_index_scope, scan, scan_with_progress,
     standard_database, status_with_local_openai, validate_hit, validate_loopback_url,
-    verify_cached_access, watch_with_progress,
+    verify_cached_access,
 };
+#[cfg(unix)]
+use lumen::{Model, ModelBackend, search, stream_local_openai};
+#[cfg(target_os = "macos")]
+use lumen::{WatchEvent, watch_with_progress};
 use rusqlite::Connection;
 use serde_json::json;
 use std::{
@@ -25,31 +28,44 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::PathBuf,
-    process::{Command, Stdio},
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "macos")]
+use std::{
+    process::{Command, Stdio},
+    sync::atomic::AtomicUsize,
+};
 
 struct TempDirGuard {
     path: PathBuf,
+    #[cfg(unix)]
     chmod_restore: Vec<PathBuf>,
 }
 
 impl TempDirGuard {
     fn new(tag: &str) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let raw = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        #[cfg(windows)]
+        let base = raw
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map_or_else(|| raw.clone(), PathBuf::from);
+        #[cfg(not(windows))]
+        let base = raw;
         for _ in 0..128 {
             let seq = NEXT.fetch_add(1, Ordering::Relaxed);
             let dir = base.join(format!("lumen-prop-{tag}-{}-{seq}", std::process::id()));
             if fs::create_dir(&dir).is_ok() {
                 return Self {
                     path: dir,
+                    #[cfg(unix)]
                     chmod_restore: Vec::new(),
                 };
             }
@@ -61,6 +77,7 @@ impl TempDirGuard {
         self.path.join("index.sqlite")
     }
 
+    #[cfg(unix)]
     fn track_chmod(&mut self, p: PathBuf) {
         self.chmod_restore.push(p);
     }
@@ -367,15 +384,15 @@ fn bug_4f77707_path_search_and_content_handles_randomized_trees() {
     assert!(standard_database().is_absolute());
     let guard = TempDirGuard::new("4f77707");
     let root = guard.path.join("workspace");
-    fs::create_dir_all(root.join("alpha/nested")).unwrap();
-    fs::create_dir_all(root.join("alpha-other/nested")).unwrap();
+    fs::create_dir_all(root.join("alpha").join("nested")).unwrap();
+    fs::create_dir_all(root.join("alpha-other").join("nested")).unwrap();
     fs::write(
-        root.join("alpha/nested/report.txt"),
+        root.join("alpha").join("nested").join("report.txt"),
         "quarterly report body",
     )
     .unwrap();
     fs::write(
-        root.join("alpha-other/nested/report.txt"),
+        root.join("alpha-other").join("nested").join("report.txt"),
         "sibling report body",
     )
     .unwrap();
@@ -557,6 +574,25 @@ fn bug_d6827e9_contextual_pinyin_readings_and_legacy_aliases() {
     )
     .unwrap();
 
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Populate legacy readings directly so legacy alias search is also verified off-macOS.
+        let writer = Connection::open(&db).unwrap();
+        for (display, full, initials) in [
+            ("成都会报.txt", "chengdouhuibao", "cdhb"),
+            ("厦门指南.txt", "shamenzhinan", "smzn"),
+            ("银行流水.csv", "yinxingliushui", "yxls"),
+            ("长沙规划.md", "zhangshaguihua", "zsgh"),
+        ] {
+            writer
+                .execute(
+                    "UPDATE item SET full=?1, initials=?2 WHERE display=?3",
+                    [full, initials, display],
+                )
+                .unwrap();
+        }
+    }
+
     let mut session = SearchSession::open(&db).unwrap();
     for (q, expected_sub) in [
         ("chengdu", "成都会报"),
@@ -595,19 +631,31 @@ fn bug_8bc2065_gemma_model_verification_fails_closed() {
 // Bug provenance: 95794b9 — fix(win-phase0): gate anyhow::Context on macOS and avoid peekable in scope_paths
 #[test]
 fn bug_95794b9_scope_curated_paths_property_without_peekable_panics() {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/alice".to_owned());
+    let home = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                PathBuf::from(r"C:\Users\alice")
+            } else {
+                PathBuf::from("/Users/alice")
+            }
+        });
+    let root = if cfg!(windows) {
+        home.ancestors().last().unwrap_or(&home).to_path_buf()
+    } else {
+        PathBuf::from("/")
+    };
     let scope = Scope {
-        roots: vec![PathBuf::from("/")],
+        roots: vec![root],
         ..Scope::default()
     };
     let runner = PropRunner::with_cases(300);
     runner.run("95794b9_scope_curated_paths", |rng, _case| {
         let seg = gen_path_segment(rng);
-        let curated = PathBuf::from(&home).join(".codex").join("skills").join(&seg);
-        let secret = PathBuf::from(&home).join(".codex").join("skills").join(".ssh").join(&seg);
-        let wework_files = PathBuf::from(&home)
-            .join("Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/acct/Caches/Files")
-            .join(&seg);
+        let curated = home.join(".codex").join("skills").join(&seg);
+        let secret = home.join(".codex").join("skills").join(".ssh").join(&seg);
         assert!(!scope.allows(&secret));
         let denied_seg = seg.starts_with('.')
             || matches!(
@@ -623,10 +671,34 @@ fn bug_95794b9_scope_curated_paths_property_without_peekable_panics() {
                     | "db_storage"
             );
         if !denied_seg {
-            assert!(scope.allows(&curated), "curated denied: {}", curated.display());
-            assert!(scope.allows(&wework_files), "wework denied: {}", wework_files.display());
-        } else if seg.eq_ignore_ascii_case("db_storage") {
-            assert!(!scope.allows(&wework_files), "db_storage leaked");
+            assert!(
+                scope.allows(&curated),
+                "curated denied: {}",
+                curated.display()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let wework_files = home
+                .join("Library")
+                .join("Containers")
+                .join("com.tencent.WeWorkMac")
+                .join("Data")
+                .join("Documents")
+                .join("Profiles")
+                .join("acct")
+                .join("Caches")
+                .join("Files")
+                .join(&seg);
+            if !denied_seg {
+                assert!(
+                    scope.allows(&wework_files),
+                    "wework denied: {}",
+                    wework_files.display()
+                );
+            } else if seg.eq_ignore_ascii_case("db_storage") {
+                assert!(!scope.allows(&wework_files), "db_storage leaked");
+            }
         }
     });
 }
@@ -640,7 +712,7 @@ fn bug_50bbba5_symlinks_credentials_and_content_filter_guards() {
     fs::create_dir_all(root.join(".ssh")).unwrap();
     fs::write(&outside, "outside secret").unwrap();
     fs::write(root.join("visible.txt"), "hello").unwrap();
-    fs::write(root.join(".ssh/id_rsa"), "PRIVATE").unwrap();
+    fs::write(root.join(".ssh").join("id_rsa"), "PRIVATE").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, root.join("link.txt")).unwrap();
 
@@ -659,7 +731,7 @@ fn bug_50bbba5_symlinks_credentials_and_content_filter_guards() {
     assert!(session.search("id_rsa", Mode::Name, 10).unwrap().is_empty());
     assert!(!validate_hit(
         &db,
-        &root.join(".ssh/id_rsa"),
+        &root.join(".ssh").join("id_rsa"),
         "file",
         "local",
         None,
@@ -736,7 +808,10 @@ fn bug_082617b_model_id_collision_freedom_and_unix_cold_start() {
         assert_ne!(c1, c2);
     });
 
+    #[cfg(unix)]
     assert!(validate_loopback_url("unix:///tmp/not-yet-started.sock").is_ok());
+    #[cfg(not(unix))]
+    assert!(validate_loopback_url("unix:///tmp/not-yet-started.sock").is_err());
     assert!(validate_loopback_url("unix:///").is_err());
     assert!(validate_loopback_url("unix://relative.sock").is_err());
     assert!(validate_loopback_url("unix:///tmp/../etc/passwd").is_err());
@@ -979,7 +1054,7 @@ fn bug_6e3aebe_two_han_warm_vs_cold_search_parity() {
     let root = guard.path.join("han");
     fs::create_dir_all(root.join("方案目录")).unwrap();
     fs::write(root.join("方案"), "").unwrap();
-    fs::write(root.join("方案目录/01-note.txt"), "").unwrap();
+    fs::write(root.join("方案目录").join("01-note.txt"), "").unwrap();
     fs::write(root.join("测试方案.md"), "").unwrap();
     fs::write(root.join("试点方案"), "").unwrap();
     let db = guard.db();
@@ -1236,7 +1311,7 @@ fn bug_eb55d56_greek_final_sigma_warm_and_cold_parity() {
     fs::create_dir_all(root.join("κόσμος-archive")).unwrap();
     fs::write(root.join("κόσμος"), "").unwrap();
     fs::write(root.join("κόσμοσ"), "").unwrap();
-    fs::write(root.join("κόσμος-archive/notes"), "").unwrap();
+    fs::write(root.join("κόσμος-archive").join("notes"), "").unwrap();
     fs::write(root.join("κοσμος"), "").unwrap();
     let db = guard.db();
     scan(
@@ -1383,7 +1458,7 @@ fn bug_925c48c_denied_content_cleared_and_traversal_ancestors_pruned() {
     );
 
     // Also verify chmod 000 document content clears on index_content when unreadable/denied.
-    let f2 = guard.path.join("root2/unreadable.txt");
+    let f2 = guard.path.join("root2").join("unreadable.txt");
     fs::create_dir_all(f2.parent().unwrap()).unwrap();
     fs::write(&f2, "chmod_denied_token").unwrap();
     guard.track_chmod(f2.clone());
@@ -1464,10 +1539,10 @@ fn bug_29b1585_search_hot_path_bounds_and_default_noise_exclusions() {
     fs::create_dir_all(root.join("node_modules")).unwrap();
     fs::create_dir_all(root.join(".venv")).unwrap();
     fs::write(root.join("Cargo.toml"), "[package]\nname=\"p\"\n").unwrap();
-    fs::write(root.join("src/needle.txt"), "ok").unwrap();
-    fs::write(root.join("target/needle.txt"), "noise").unwrap();
-    fs::write(root.join("node_modules/needle.txt"), "noise").unwrap();
-    fs::write(root.join(".venv/needle.txt"), "noise").unwrap();
+    fs::write(root.join("src").join("needle.txt"), "ok").unwrap();
+    fs::write(root.join("target").join("needle.txt"), "noise").unwrap();
+    fs::write(root.join("node_modules").join("needle.txt"), "noise").unwrap();
+    fs::write(root.join(".venv").join("needle.txt"), "noise").unwrap();
 
     let db = guard.db();
     scan(
@@ -1481,7 +1556,7 @@ fn bug_29b1585_search_hot_path_bounds_and_default_noise_exclusions() {
     let mut session = SearchSession::open(&db).unwrap();
     let hits = session.search("needle", Mode::Name, 20).unwrap();
     assert_eq!(hits.len(), 1);
-    assert!(hits[0].path.ends_with("src/needle.txt"));
+    assert!(hits[0].path.replace('\\', "/").ends_with("src/needle.txt"));
 
     assert!(query_allows_semantic("quarterly report"));
     assert!(!query_allows_semantic("kind:doc report"));

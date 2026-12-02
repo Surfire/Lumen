@@ -333,7 +333,7 @@ struct WindowLayoutPlanner {
         guard !flexible.isEmpty else { return result }
 
         let remaining = max(total - lockedSum, 0)
-        if remaining > 0 {
+        if remaining >= CGFloat(flexible.count) {
             let floorMin = min(minFlexible, floor(remaining / CGFloat(flexible.count)))
             var pool = remaining
             var active = flexible
@@ -361,7 +361,8 @@ struct WindowLayoutPlanner {
                 }
             }
         } else {
-            for index in flexible { result[index] = minFlexible }
+            let fallback = min(minFlexible, max(total, 1))
+            for index in flexible { result[index] = fallback }
         }
         return result
     }

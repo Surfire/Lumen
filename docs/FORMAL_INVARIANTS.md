@@ -2,7 +2,7 @@
 
 > **Scope**: Phase 1 verification baseline synthesized from the codebase audit (`phase1_audit_results.json`, 82 implicit invariants, 55 historical bug commits plus 3 supplemental Swift feature/fix commits) and Phase 1 hardening suites.
 >
-> **Document status**: Fully synced across all Phase 1 sibling workstreams: `safety-fixes` (`ed816e7`), `rust-critical-fixes` (`a803358`), `swift-critical-fixes` (`2708695`), `formal-proofs` (`9fb913d`), and `swift-props-and-docs` ([`scripts/test-swift-properties.swift`](../scripts/test-swift-properties.swift)).
+> **Document status**: Synced across all landed Phase 1 commits on `rewrite_lumen_formally`: `e5ecb15` (safety fixes), `a9ce82f` (Rust critical fixes), `a3f49c8` (Swift critical fixes), `2d75aae` (formal proofs & Rust property suite), `7086feb` / `614ad6c` ([`scripts/test-swift-properties.swift`](../scripts/test-swift-properties.swift) & registry), plus the subsequent Carbon review hardening on `rewrite_lumen_formally`.
 
 ---
 
@@ -139,14 +139,14 @@
 | `INV-68` | `app/ClipboardStore.swift:536-556, 700-715, 824-836` | `ClipboardStore` never evicts pinned items when enforcing or lowering the retention limit and refuses unpinned inserts once pinned count reaches limit. | `bfs-model-check` | `[TESTED: Property+Oracle]` |
 | `INV-69` | `app/LauncherHighlight.swift:92-124` | `LauncherHighlight.text(_:size:colorScheme:mode:)` assumes `String.Index` positions produced on the newly allocated `scanned` prefix string map 1-to-1 into `AttributedString(value)`. | `type-system` | `[DEFERRED TO PHASE 2]` |
 | `INV-70` | `app/LauncherHighlight.swift:191-218, 288-345` | `PinyinAlias` assumes its joined text is pure ASCII so `NSString` UTF-16 ranges in `contiguous()` and UTF-8 byte offsets in `subsequence()` index the same `owners` array. | `kani/proptest` | `[TESTED: Property+Oracle]` |
-| `INV-71` | `app/WindowManagement.swift:24-28, 241-246, 317-354` | `WindowLayoutPlanner.distribute1D` allocates flexible window shares summing to at most `remaining = max(total - lockedSum, 0)` so reflowed cells tile bounds without overlap. | `kani/proptest` | `[FIXED: Phase 1]` `[TESTED: Property+Oracle]` |
+| `INV-71` | `app/WindowManagement.swift:24-28, 241-246, 317-367` | `WindowLayoutPlanner.distribute1D` yields non-overlapping cells summing to `total` (`c.width >= 1`) whenever `remaining >= CGFloat(flexible.count)`, and clamps tight-budget fallback (`remaining < CGFloat(flexible.count)`) to `min(minFlexible, max(total, 1))` so cells stay `>= 1pt` and within `bounds`. | `kani/proptest` | `[FIXED: Phase 1]` `[TESTED: Property+Oracle]` |
 | `INV-72` | `app/WindowManagement.swift:176-229, 447-456` | `WindowLayoutPlanner.autoTileLayout(windowCount:on:ratio:)` returns `min(windowCount, 6)` cells matching `windowCount` up to the 6-window tiling cap on wide landscape displays (`>= 2000pt`). | `exhaustive` | `[FIXED: Phase 1]` `[PROVED: Exhaustive]` |
 | `INV-73` | `app/SnippetLibrary.swift:105-111, 257-268, 325-416` | `SnippetLibrary` distinguishes a missing `snippets.json` file from a failed/corrupted load so subsequent saves or migrations never overwrite existing user snippets. | `bfs-model-check` | `[FIXED: Phase 1]` `[TESTED: Property+Oracle]` |
 | `INV-74` | `app/SnippetLibrary.swift:270-279` | `boundedContent` / `cappedUTF8` / `boundedText` byte-capping at 16 KiB or 32 KiB never splits a multi-byte UTF-8 scalar. | `kani/proptest` | `[TESTED: Property+Oracle]` |
 | `INV-75` | `app/LauncherCalculation.swift:34-38, 328-362` | `CalculationResult.evaluate` never emits non-numeric IEEE-754 strings (`"inf"` or `"nan"`) into `display` or `copyValue`. | `kani/proptest` | `[DEFERRED TO PHASE 2]` |
 | `INV-76` | `app/LauncherBookmarks.swift:360-383, 484-503` | `BookmarkLibrary.syncNow(force: false)` waits for an active sync to publish up-to-date entries before returning, and `inFlightTask` serializes concurrent refreshes. | `bfs-model-check` | `[DEFERRED TO PHASE 2]` |
 | `INV-77` | `app/DocumentPreviewRenderer.swift:539-555, 1794-1812` | HTML and Markdown preview asset resolvers fail closed (`?? true`) if cloud-materialization protection cannot be enabled and never admit cloud-only placeholders into `localResources`. | `bfs-model-check` | `[FIXED: Phase 1]` `[INTENTIONAL SECURITY BOUNDARY]` |
-| `INV-78` | `app/DocumentPreviewRenderer.swift:499-512, 648-668` | `renderHTML` always injects its strict Content-Security-Policy meta tag into an active `<head>` element rather than inside an HTML comment or attribute. | `kani/proptest` | `[FIXED: Phase 1]` `[TESTED: Property+Oracle]` |
+| `INV-78` | `app/DocumentPreviewRenderer.swift:499-515, 648-875` | `renderHTML` strips `content-security-policy`/`refresh` `<meta>` tags and injects its strict CSP meta tag into an active `<head>` outside comments, quoted attributes, and RCDATA/raw-text elements (`<title>`, `<style>`, `<textarea>`, `<xmp>`, `<noscript>`, `<script>`, `<iframe>`). | `kani/proptest` | `[FIXED: Phase 1]` `[TESTED: Property+Oracle]` *(verified in live `WKWebView`)* |
 | `INV-79` | `app/DocumentPreviewRenderer.swift:2351-2389, 2499-2573, 2671-2676, 2857-2871` | Markdown inline parsing and `HTMLSanitizer` run in $O(N)$ time on bounded inputs up to `maxMarkdownBytes` (2 MiB) and `maxHTMLBytes` (4 MiB). | `kani/proptest` | `[DEFERRED TO PHASE 2]` |
 | `INV-80` | `app/DocumentPreviewRenderer.swift:2029-2041` | Markdown paragraph rendering preserves an even number of trailing backslashes (e.g. `\\`) as a literal backslash rather than converting it into a `<br>` hard line break. | `oracle-diff` | `[DEFERRED TO PHASE 2]` |
 | `INV-81` | `app/LauncherModel.swift:1441-1468, 1851-1986` | `applyTextEmbeddingBackend` invalidates any in-flight embedding writer so stale batch completions cannot mutate the newly configured backend's state. | `bfs-model-check` | `[DEFERRED TO PHASE 2]` |
@@ -158,45 +158,45 @@
 
 ### 2A. Counterexamples Fixed in Phase 1
 
-1. **Cross-Thread / Non-LIFO `IOPOL_VFS_MATERIALIZE_DATALESS_FILES` Policy Corruption (`INV-01`, `src/platform.rs`, fixed in `ed816e7`)**
+1. **Cross-Thread / Non-LIFO `IOPOL_VFS_MATERIALIZE_DATALESS_FILES` Policy Corruption (`INV-01`, `src/platform.rs`, fixed in `e5ecb15`)**
    - *Counterexample*: `NoMaterialization(i32)` previously implemented `Send + Sync` and reset `setiopolicy_np(3, 1, self.0)` unconditionally in `Drop`. Moving across threads or dropping inner/outer guards out of LIFO order (`drop(outer)` before `drop(inner)`) restored the pre-outer policy prematurely while `inner` was still live, risking cloud-file materialization.
    - *Phase 1 Fix & Verification*: Replaced raw `i32` with `NoMaterialization(PhantomData<*const ()>)` (`!Send + !Sync`) backed by TLS `ReentrantPolicyTracker` (`depth` refcount + `checked_add`, OS restore strictly on outermost exit). Verified via compile-time `!Send + !Sync` proof, live Darwin non-LIFO drop test, and exhaustive 4-guard interleaving model check (`no_materialization_and_checked_local_file_are_not_send_or_sync`, `no_materialization_non_lifo_nested_drop_restores_policy_only_on_outermost`, `reentrant_policy_tracker_exhaustive_interleavings_and_error_paths`).
 
-2. **Windows `open_local_checked` Reparse-Point Swap TOCTOU (`INV-02`, `src/platform.rs`, fixed in `ed816e7`)**
+2. **Windows `open_local_checked` Reparse-Point Swap TOCTOU (`INV-02`, `src/platform.rs`, fixed in `e5ecb15`)**
    - *Counterexample*: On Windows, `File::open(path)` followed `symlink_metadata(path)` without `FILE_FLAG_OPEN_REPARSE_POINT`, permitting an attacker/race swapping `path` to a symlink/junction between `lstat` and `open`.
    - *Phase 1 Fix*: Replaced `File::open(path)` with `OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)` (`0x0020_0000`).
 
-3. **macOS `decode_codepage` Embedded-NUL Truncation (`src/platform.rs`, fixed in `ed816e7`)**
+3. **macOS `decode_codepage` Embedded-NUL Truncation (`src/platform.rs`, fixed in `e5ecb15`)**
    - *Counterexample*: `CFStringGetCString` + `position(|&b| b == 0)` truncated decoded legacy codepage strings at the first `0x00` byte (`b"abc\0def"` -> `"abc"`).
    - *Phase 1 Fix & Verification*: Switched to `CFStringGetBytes` with `cf_len == 0` fast path and exact `used_len` truncation, verified across codepages `1252`, `65001`, `936`, `950`, and `932` (`decode_codepage_preserves_embedded_nuls`).
 
-4. **Watcher Unbounded Per-Parent Burst Memory & Unreadable-Tree Checkpoint Commit (`INV-51`, `INV-52`, `src/watch.rs`, fixed in `ed816e7`)**
+4. **Watcher Unbounded Per-Parent Burst Memory & Unreadable-Tree Checkpoint Commit (`INV-51`, `INV-52`, `src/watch.rs`, fixed in `e5ecb15`)**
    - *Counterexample*: `BurstCoalescer` bounded `parents.len() <= 256` (`MAX_BURST_PARENTS`) without capping `burst.pending.len()` under one parent, and `reconcile_startup` saved `sub.cursor` even when `stats.entries_unreadable != 0`.
    - *Phase 1 Fix & Verification*: Added `MAX_BURST_PENDING_PER_PARENT = 1024` + `BurstWindow::collapsed` subtree collapse and gated `reconcile_startup` `sub.save` on `stats.entries_unreadable == 0`. Verified via `burst_coalescer_collapses_2000_file_storm_to_parent_subtree`, `burst_coalescer_model_check_1000_schedules`, and `reconcile_startup_withholds_checkpoint_when_entries_unreadable`.
 
-5. **Word `.doc` `field_stack` & Subtitle Stripper $O(N^2)$ CPU Cliffs (`INV-34`, `INV-35`, `src/legacy_office.rs`, fixed in `a803358`)**
+5. **Word `.doc` `field_stack` & Subtitle Stripper $O(N^2)$ CPU Cliffs (`INV-34`, `INV-35`, `src/legacy_office.rs`, fixed in `a9ce82f`)**
    - *Counterexample*: `doc_text` scanned `field_stack.iter().any(...)` per character (16M `0x13` + 16M printable chars $\to \approx 2.56 \times 10^{14}$ ops) and `clean_subtitle_line` scanned to EOF on every unclosed `<` or `{\` ($\approx 3.2 \times 10^{13}$ ops on 8 MiB input).
    - *Phase 1 Fix & Verification*: Added `instruction_depth: usize` counter in `doc_text` and monotonic `next_gt` / `next_brace` scan cursors in `clean_subtitle_line`. Verified via `legacy_office::tests::doc_text_field_stack_matches_nested_oracle_and_runs_linearly` and `legacy_office::tests::clean_subtitle_line_matches_oracle_and_runs_linearly` (`<250ms` on 200k adversarial inputs).
 
-6. **Gemma + Image Search Snapshot Split-Brain & `paragraph_path_allowed` Filter Bypass (`INV-44`, `INV-45`, `src/semantic.rs`, `src/image_search.rs`, fixed in `a803358`)**
+6. **Gemma + Image Search Snapshot Split-Brain & `paragraph_path_allowed` Filter Bypass (`INV-44`, `INV-45`, `src/semantic.rs`, `src/image_search.rs`, fixed in `a9ce82f`)**
    - *Counterexample*: `GemmaSearchSession::search` ran `rank_gemma` and `image_search::rank_with_query` in two separate `read_snapshot` transactions, and `paragraph_path_allowed` omitted `scope.content_filter.excludes` / `category(path).is_some()`.
    - *Phase 1 Fix & Verification*: Extracted `rank_with_query_in_snapshot` so both rankings execute in one pinned `read_snapshot`, and aligned `paragraph_path_allowed` with `content::eligible_kind`. Verified via `semantic::tests::gemma_search_uses_one_wal_snapshot_across_paragraphs_and_images` and `semantic::tests::paragraph_path_allowed_enforces_content_filter_rules`.
 
-7. **Chunked HTTP Response EOF Truncation Acceptance (`INV-48`, `src/local_openai.rs`, fixed in `a803358`)**
+7. **Chunked HTTP Response EOF Truncation Acceptance (`INV-48`, `src/local_openai.rs`, fixed in `a9ce82f`)**
    - *Counterexample*: `read_chunked_body` returned `Ok` via `None => break` if EOF occurred after `0\r\n` without the terminating trailer `\r\n`.
    - *Phase 1 Fix & Verification*: Changed EOF before trailer terminator to `bail!("truncated chunked response trailer")` (`local_openai::tests::read_chunked_body_rejects_truncated_trailer_and_accepts_valid_trailers`).
 
-8. **2-Weight 5–6 Window Tiling Drop & `distribute1D` Over-Allocation (`INV-71`, `INV-72`, `app/WindowManagement.swift`, fixed in `2708695` / `a3f49c8`)**
-   - *Counterexample*: `weightedAutoTileLayout` returned a 2×2 grid (4 cells) for 5–6 windows with 2-weight ratios on ultrawide displays (`>=2000pt`), and `distribute1D` clamped flexible slots up to `floorMin` without deducting from `remaining` (e.g. `total=1000, locked=600, flex=[100,300,100], minFlexible=240` $\to [133, 240, 133] = 506 > 400$, overlapping windows).
-   - *Phase 1 Fix & Verification*: Guarded 2×2 grid with `ratio.weights.count == 2 && windowCount <= 4` so 5–6 windows fall through to `autoTileLayout(..., ratio: nil)`, and replaced `distribute1D` clamping with iterative water-filling preserving exact `[840, 600]` / `[600, 666, 334]` parity. Verified unconditionally in `testWindowManagement`.
+8. **2-Weight 5–6 Window Tiling Drop & `distribute1D` Over-Allocation / Tight-Budget Discontinuity (`INV-71`, `INV-72`, `app/WindowManagement.swift`, fixed in `a3f49c8` + Carbon review fix)**
+   - *Counterexample*: `weightedAutoTileLayout` returned a 2×2 grid (4 cells) for 5–6 windows with 2-weight ratios on ultrawide displays (`>=2000pt`), `distribute1D` clamped flexible slots up to `floorMin` without deducting from `remaining`, and `0 < remaining < flexible.count` produced `width == 0` cells while `remaining == 0` jumped past `total`.
+   - *Phase 1 Fix & Verification*: Guarded 2×2 grid with `ratio.weights.count == 2 && windowCount <= 4`, replaced `distribute1D` clamping with iterative water-filling when `remaining >= CGFloat(flexible.count)`, and bounded the tight-budget fallback to `min(minFlexible, max(total, 1))`. Verified unconditionally in `testWindowManagement`.
 
-9. **Corrupt `snippets.json` Silent Overwrite (`INV-73`, `app/SnippetLibrary.swift`, fixed in `2708695` / `a3f49c8`)**
+9. **Corrupt `snippets.json` Silent Overwrite (`INV-73`, `app/SnippetLibrary.swift`, fixed in `a3f49c8`)**
    - *Counterexample*: `SnippetLibrary.init(directory:)` ignored load errors with `try? Self.loadEnvelope(...)`, leaving `snippets=[]`; subsequent `save()` or `migrateLegacyClipboardTemplates` overwrote the user's `snippets.json`.
    - *Phase 1 Fix & Verification*: Added `private(set) var storageLoadFailed = false` on load failure and made `commitEnvelope` refuse writes (`return false`) when `storageLoadFailed == true` (protecting corrupt, unreadable, and symlinked `snippets.json`). Verified unconditionally in `testTemplatesAndSnippets`.
 
-10. **HTML Preview CSP Comment Bypass & Fail-Open Cloud Check (`INV-77`, `INV-78`, `app/DocumentPreviewRenderer.swift`, fixed in `2708695` / `a3f49c8`)**
-    - *Counterexample*: `<!-- <head> --><html><head>...</head>` caused regex `<head\b[^>]*>` to inject the CSP meta tag inside the HTML comment; `withMaterializationDisabled` failure fell back via `?? false` instead of failing closed.
-    - *Phase 1 Fix & Verification*: Changed both fallbacks (`resolveLocalAsset` line 546 and `resolveImageSource` line 1801) to `?? true` and replaced raw `<head>`/`<html>` regex matching with `firstUncommentedTagRange(named:in:)` skipping `<!-- ... -->` and unclosed `<!--` to EOF. Verified unconditionally in `testCloudBoundaryAndPreviewRenderer`.
+10. **HTML Preview CSP Comment/Attribute/RCDATA Bypass & Fail-Open Cloud Check (`INV-77`, `INV-78`, `app/DocumentPreviewRenderer.swift`, fixed in `a3f49c8` + Carbon review fix)**
+    - *Counterexample*: `<!-- <head> -->`, `<head title='>'>`, `<html data-x='<head>'>`, `<title><head></title>`/`<style>`/`<textarea>`/`<xmp>`, and `<meta title=">" http-equiv="refresh">` bypassed CSP injection or `refresh` stripping; `withMaterializationDisabled` failure fell back via `?? false`.
+    - *Phase 1 Fix & Verification*: Changed both cloud fallbacks (`resolveLocalAsset` line 546 and `resolveImageSource` line 1801) to `?? true`, added quote-, comment-, and raw-text-aware `stripBlockedMetaTags`, `injectHeadSnippet`, and `firstUncommentedTagRange`. Verified unconditionally in `testCloudBoundaryAndPreviewRenderer` including live `WKWebView` DOM `csp == 1 && refresh == 0` assertions.
 
 ---
 
@@ -289,14 +289,14 @@ Every commit from the 55-commit historical bug audit (`phase1_audit_results.json
 
 ### 3.2 Phase 1 Sibling Hardening & Proof Tests (Non-Audit Additions)
 
-- **Safety Fixes (`ed816e7`)**:
+- **Safety Fixes (`e5ecb15`)**:
   - `src/platform.rs`: `no_materialization_and_checked_local_file_are_not_send_or_sync`, `no_materialization_non_lifo_nested_drop_restores_policy_only_on_outermost`, `reentrant_policy_tracker_exhaustive_interleavings_and_error_paths`, `decode_codepage_preserves_embedded_nuls`.
   - `src/watch.rs`: `burst_coalescer_collapses_2000_file_storm_to_parent_subtree`, `burst_coalescer_model_check_1000_schedules`, `reconcile_startup_withholds_checkpoint_when_entries_unreadable`.
-- **Rust Critical Fixes (`a803358`)**:
+- **Rust Critical Fixes (`a9ce82f`)**:
   - `src/legacy_office.rs`: `legacy_office::tests::doc_text_field_stack_matches_nested_oracle_and_runs_linearly`, `legacy_office::tests::clean_subtitle_line_matches_oracle_and_runs_linearly`.
   - `src/semantic.rs`: `semantic::tests::gemma_search_uses_one_wal_snapshot_across_paragraphs_and_images`, `semantic::tests::paragraph_path_allowed_enforces_content_filter_rules`.
   - `src/local_openai.rs`: `local_openai::tests::read_chunked_body_rejects_truncated_trailer_and_accepts_valid_trailers`.
-- **Formal Proofs (`9fb913d`)**:
+- **Formal Proofs (`2d75aae`)**:
   - `src/formal_proofs.rs`: `simd_find_bytes_exhaustive_lane_boundaries`, `simd_find_bytes_randomized_multikb_equivalence`, `scan_pool_chunk_adversarial_and_randomized_equivalence`, `vector_from_half_exhaustive_and_roundtrip`, `vector_to_half_exact_exponent_and_rounding_boundaries`, `vector_to_half_exhaustive_u32` (`#[ignore]`, full $2^{32}$), `vector_dot_f16_f32_parity_dims_0_to_80`, `vector_adaptive_floor_invariants`, `prefix_end_surrogate_gap_and_unicode_theorem`, `child_prefix_bounds_no_sibling_leak_theorem`, `terms_parse_fuzz_permutation_conflict_bare_ext_and_semantic_gate`, `pinyin_readings_algebraic_consistency`, `scope_and_privacy_monotonicity_adversarial_trees`, `name_index_matches_reference_oracle_across_300_randomized_catalogs`, `formal_support_shrinkers_and_run_with_shrink_stay_valid`.
   - `tests/property_bugs.rs`: `ffi_boundary_fuzzing_null_invalid_utf8_json_and_xlsx`, `local_openai_ssrf_model_id_and_chunked_http_fuzzing`, `legacy_office_and_docx_malformed_4kb_fuzzing_and_state_bfs`.
 

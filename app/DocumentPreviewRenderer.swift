@@ -505,11 +505,11 @@ enum DocumentPreviewRenderer {
             "<embed\\b[^>]*/?>",
             "<applet\\b[^>]*>[\\s\\S]*?</applet\\s*>",
             "<base\\b[^>]*>",
-            "<meta\\b[^>]*http-equiv\\s*=\\s*(?:\"(?:content-security-policy|refresh)\"|'(?:content-security-policy|refresh)'|(?:content-security-policy|refresh))[^>]*>",
         ]
         for pattern in activeStripPatterns {
             html = replacingRegex(pattern, in: html, template: "")
         }
+        html = stripBlockedMetaTags(in: html)
 
         let baseDirectory = url.deletingLastPathComponent().standardizedFileURL
         var localResources: [String: URL] = [:]
@@ -650,18 +650,7 @@ enum DocumentPreviewRenderer {
         <meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="\(csp)"><style>:where(body){background-color:#ffffff;color:#1d1d1f;}img[data-lumen-blocked]{display:none!important;}</style>
         """
 
-        let finalHTML: String
-        if let range = firstUncommentedTagRange(named: "head", in: html) {
-            var mutable = html
-            mutable.insert(contentsOf: headSnippet, at: range.upperBound)
-            finalHTML = mutable
-        } else if let range = firstUncommentedTagRange(named: "html", in: html) {
-            var mutable = html
-            mutable.insert(contentsOf: "<head>\(headSnippet)</head>", at: range.upperBound)
-            finalHTML = mutable
-        } else {
-            finalHTML = "<!DOCTYPE html><html><head>\(headSnippet)</head><body>\(html)</body></html>"
-        }
+        let finalHTML = injectHeadSnippet(headSnippet, into: html)
 
         let needles = highlightNeedles(from: evidence)
         let hasHighlights = !needles.primary.isEmpty || !needles.secondary.isEmpty
@@ -735,16 +724,78 @@ enum DocumentPreviewRenderer {
         return clean
     }
 
-    /// Finds the first `<tagName ...>` outside HTML comments (`<!-- ... -->`, or unclosed `<!--` to EOF).
+    /// Strips `<meta>` tags whose `http-equiv` is `content-security-policy` or `refresh`
+    /// using quote-, comment-, and raw-text-aware tag scanning so `>` inside attributes cannot truncate matches.
+    static func stripBlockedMetaTags(in html: String) -> String {
+        let utf8 = html.utf8
+        var out = String()
+        out.reserveCapacity(html.count)
+        var copyCursor = utf8.startIndex
+        var scanCursor = utf8.startIndex
+
+        while scanCursor < utf8.endIndex {
+            guard let lt = utf8[scanCursor...].firstIndex(of: 0x3C) else { break }
+            if hasCommentPrefix(in: utf8, at: lt) {
+                let bodyStart = utf8.index(lt, offsetBy: 4)
+                guard let afterComment = findCommentEnd(in: utf8, from: bodyStart) else { break }
+                scanCursor = afterComment
+                continue
+            }
+            let next = utf8.index(after: lt)
+            guard next < utf8.endIndex else { break }
+            if utf8[next] == 0x21 || utf8[next] == 0x3F {
+                guard let endDecl = utf8[next...].firstIndex(of: 0x3E) else { break }
+                scanCursor = utf8.index(after: endDecl)
+                continue
+            }
+            guard let parsed = extractASCIITagName(in: utf8, from: next),
+                  let tagEnd = htmlTagEnd(in: utf8, from: parsed.afterName) else {
+                scanCursor = next
+                continue
+            }
+            if !parsed.isClosing && parsed.nameLower == "meta" {
+                let tag = String(html[lt..<tagEnd])
+                let httpEquiv = attributeValue("http-equiv", in: tag)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if httpEquiv == "content-security-policy" || httpEquiv == "refresh" {
+                    out += String(html[copyCursor..<lt])
+                    copyCursor = tagEnd
+                }
+            } else if !parsed.isClosing && isHTMLRawTextElement(parsed.nameLower) {
+                scanCursor = skipRawTextElement(named: parsed.nameLower, in: utf8, from: tagEnd)
+                continue
+            }
+            scanCursor = tagEnd
+        }
+
+        if copyCursor == utf8.startIndex {
+            return html
+        }
+        out += String(html[copyCursor...])
+        return out
+    }
+
+    /// Injects `headSnippet` into the first active `<head>` tag outside comments, quoted attributes,
+    /// declarations, and RCDATA/raw-text elements (`<title>`, `<style>`, `<textarea>`, `<xmp>`, `<noscript>`, `<script>`, `<iframe>`).
+    static func injectHeadSnippet(_ headSnippet: String, into html: String) -> String {
+        if let headRange = firstUncommentedTagRange(named: "head", in: html) {
+            var mutable = html
+            mutable.insert(contentsOf: headSnippet, at: headRange.upperBound)
+            return mutable
+        }
+        if let htmlRange = firstUncommentedTagRange(named: "html", in: html) {
+            var mutable = html
+            mutable.insert(contentsOf: "<head>\(headSnippet)</head>", at: htmlRange.upperBound)
+            return mutable
+        }
+        return "<!DOCTYPE html><html><head>\(headSnippet)</head><body>\(html)</body></html>"
+    }
+
+    /// Finds the first `<tagName ...>` outside HTML comments, quoted attributes, and RCDATA/raw-text elements.
     static func firstUncommentedTagRange(named tagName: String, in html: String) -> Range<String.Index>? {
         guard !tagName.isEmpty else { return nil }
-        let escaped = NSRegularExpression.escapedPattern(for: tagName)
-        guard let prefixRegex = try? NSRegularExpression(pattern: "<\(escaped)\\b", options: [.caseInsensitive]) else {
-            return nil
-        }
-        let lowerTagUTF8 = Array(tagName.lowercased().utf8)
-        let isASCIITag = tagName.utf8.allSatisfy { $0 < 0x80 }
-        let endsWithASCIIWord = isASCIITag && lowerTagUTF8.last.map(isASCIIWordByte) == true
+        let targetLower = tagName.lowercased()
         let utf8 = html.utf8
         var cursor = utf8.startIndex
 
@@ -758,30 +809,117 @@ enum DocumentPreviewRenderer {
                 cursor = afterComment
                 continue
             }
-            if let afterName = matchTagNamePrefix(
-                in: html,
-                utf8: utf8,
-                at: lt,
-                lowerTagUTF8: lowerTagUTF8,
-                isASCIITag: isASCIITag,
-                endsWithASCIIWord: endsWithASCIIWord,
-                prefixRegex: prefixRegex
-            ) {
-                guard let gt = utf8[afterName...].firstIndex(of: 0x3E) else {
+            let next = utf8.index(after: lt)
+            guard next < utf8.endIndex else { return nil }
+            if utf8[next] == 0x21 || utf8[next] == 0x3F {
+                guard let endDecl = utf8[next...].firstIndex(of: 0x3E) else { return nil }
+                cursor = utf8.index(after: endDecl)
+                continue
+            }
+            guard let parsed = extractASCIITagName(in: utf8, from: next) else {
+                cursor = next
+                continue
+            }
+            guard let tagEnd = htmlTagEnd(in: utf8, from: parsed.afterName) else {
+                return nil
+            }
+            if !parsed.isClosing {
+                if parsed.nameLower == targetLower {
+                    return lt..<tagEnd
+                }
+                if parsed.nameLower == "body" {
                     return nil
                 }
-                return lt..<utf8.index(after: gt)
+                if isHTMLRawTextElement(parsed.nameLower) {
+                    cursor = skipRawTextElement(named: parsed.nameLower, in: utf8, from: tagEnd)
+                    continue
+                }
             }
-            cursor = utf8.index(after: lt)
+            cursor = tagEnd
         }
         return nil
     }
 
-    private static func isASCIIWordByte(_ byte: UInt8) -> Bool {
-        (byte >= 0x41 && byte <= 0x5A) ||
-        (byte >= 0x61 && byte <= 0x7A) ||
-        (byte >= 0x30 && byte <= 0x39) ||
-        byte == 0x5F
+    private static func isHTMLRawTextElement(_ lowerTag: String) -> Bool {
+        switch lowerTag {
+        case "title", "style", "textarea", "xmp", "noscript", "script", "iframe":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isASCIITagNameStart(_ byte: UInt8) -> Bool {
+        (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+    }
+
+    private static func isASCIITagNameByte(_ byte: UInt8) -> Bool {
+        isASCIITagNameStart(byte) || (byte >= 0x30 && byte <= 0x39) || byte == 0x2D || byte == 0x3A
+    }
+
+    private static func extractASCIITagName(
+        in utf8: String.UTF8View,
+        from start: String.UTF8View.Index
+    ) -> (nameLower: String, afterName: String.UTF8View.Index, isClosing: Bool)? {
+        var idx = start
+        var isClosing = false
+        if idx < utf8.endIndex && utf8[idx] == 0x2F {
+            isClosing = true
+            idx = utf8.index(after: idx)
+        }
+        guard idx < utf8.endIndex && isASCIITagNameStart(utf8[idx]) else { return nil }
+        var bytes: [UInt8] = []
+        while idx < utf8.endIndex && isASCIITagNameByte(utf8[idx]) {
+            let b = utf8[idx]
+            bytes.append((b >= 0x41 && b <= 0x5A) ? (b + 32) : b)
+            idx = utf8.index(after: idx)
+        }
+        if idx < utf8.endIndex {
+            let sep = utf8[idx]
+            guard sep <= 0x20 || sep == 0x2F || sep == 0x3E else { return nil }
+        }
+        return (String(decoding: bytes, as: UTF8.self), idx, isClosing)
+    }
+
+    private static func htmlTagEnd(in utf8: String.UTF8View, from start: String.UTF8View.Index) -> String.UTF8View.Index? {
+        var idx = start
+        var quote: UInt8?
+        while idx < utf8.endIndex {
+            let byte = utf8[idx]
+            if let activeQuote = quote {
+                if byte == activeQuote {
+                    quote = nil
+                }
+            } else if byte == 0x22 || byte == 0x27 {
+                quote = byte
+            } else if byte == 0x3E {
+                return utf8.index(after: idx)
+            }
+            idx = utf8.index(after: idx)
+        }
+        return nil
+    }
+
+    private static func skipRawTextElement(
+        named lowerTag: String,
+        in utf8: String.UTF8View,
+        from start: String.UTF8View.Index
+    ) -> String.UTF8View.Index {
+        var idx = start
+        while idx < utf8.endIndex {
+            guard let lt = utf8[idx...].firstIndex(of: 0x3C) else { return utf8.endIndex }
+            let slash = utf8.index(after: lt)
+            guard slash < utf8.endIndex else { return utf8.endIndex }
+            if utf8[slash] == 0x2F,
+               let parsed = extractASCIITagName(in: utf8, from: slash),
+               parsed.isClosing,
+               parsed.nameLower == lowerTag,
+               let closeEnd = utf8[parsed.afterName...].firstIndex(of: 0x3E) {
+                return utf8.index(after: closeEnd)
+            }
+            idx = slash
+        }
+        return utf8.endIndex
     }
 
     private static func hasCommentPrefix(in utf8: String.UTF8View, at lt: String.UTF8View.Index) -> Bool {
@@ -808,38 +946,6 @@ enum DocumentPreviewRenderer {
             idx = utf8.index(after: idx)
         }
         return nil
-    }
-
-    private static func matchTagNamePrefix(
-        in html: String,
-        utf8: String.UTF8View,
-        at lt: String.UTF8View.Index,
-        lowerTagUTF8: [UInt8],
-        isASCIITag: Bool,
-        endsWithASCIIWord: Bool,
-        prefixRegex: NSRegularExpression
-    ) -> String.UTF8View.Index? {
-        if isASCIITag {
-            var idx = utf8.index(after: lt)
-            for expected in lowerTagUTF8 {
-                guard idx < utf8.endIndex else { return nil }
-                let byte = utf8[idx]
-                let lowerByte = (byte >= 0x41 && byte <= 0x5A) ? (byte + 32) : byte
-                guard lowerByte == expected else { return nil }
-                idx = utf8.index(after: idx)
-            }
-            guard idx < utf8.endIndex else { return nil }
-            let next = utf8[idx]
-            if endsWithASCIIWord && next < 0x80 {
-                return isASCIIWordByte(next) ? nil : idx
-            }
-        }
-        let searchRange = NSRange(lt..<html.endIndex, in: html)
-        guard let match = prefixRegex.firstMatch(in: html, options: [.anchored], range: searchRange),
-              let range = Range(match.range, in: html) else {
-            return nil
-        }
-        return range.upperBound
     }
 
     private static func replacingRegex(

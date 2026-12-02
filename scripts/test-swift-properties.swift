@@ -8,6 +8,7 @@ import ImageIO
 import SQLite3
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 
 // MARK: - Deterministic PRNG (SplitMix64) & Property Harness
 
@@ -1101,6 +1102,7 @@ private func testWindowManagement(rng: inout SplitMix64) throws {
                 let rfSum = rf.reduce(CGFloat(0)) { $0 + $1.width }
                 try propCheck(rfSum <= totalW + 0.5, "reflow total width exceeded bounds: \(rfSum) > \(totalW)")
                 for i in 0..<rf.count {
+                    try propCheck(rf[i].width >= 1, "reflow produced zero-width cell: \(rf[i])")
                     try propCheck(b.contains(rf[i]), "randomized reflow escaped bounds: \(rf[i]) not in \(b)")
                     for j in (i + 1)..<rf.count {
                         let inter = rf[i].intersection(rf[j])
@@ -1110,6 +1112,40 @@ private func testWindowManagement(rng: inout SplitMix64) throws {
                 }
             }
         }
+
+        // Carbon Finding #3: tight budget boundary (0 < remaining < flexible.count) and unconstrained actualSizes
+        let tightCols = WindowLayoutPlanner.AutoTileLayout.columns([
+            CGRect(x: 0, y: 0, width: 500, height: 800),
+            CGRect(x: 500, y: 0, width: 250, height: 800),
+            CGRect(x: 750, y: 0, width: 250, height: 800),
+        ])
+        let tightBounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        if let tightRF = flexPlanner.reflow(
+            tightCols,
+            actualSizes: [
+                CGSize(width: 999, height: 800),
+                CGSize(width: 250, height: 800),
+                CGSize(width: 250, height: 800),
+            ],
+            bounds: tightBounds
+        ) {
+            for c in tightRF {
+                try propCheck(c.width >= 1 && tightBounds.contains(c),
+                              "tight budget reflow produced invalid/zero-width cell: \(c)")
+            }
+        }
+        try propCheck(
+            flexPlanner.reflow(
+                tightCols,
+                actualSizes: [
+                    CGSize(width: 500, height: 800),
+                    CGSize(width: 250, height: 800),
+                    CGSize(width: 250, height: 800),
+                ],
+                bounds: tightBounds
+            ) == nil,
+            "unconstrained actualSizes must return nil"
+        )
         _ = uwBounds
     }
 }
@@ -1496,7 +1532,8 @@ private func testLauncherFileQueryAndHotKey(rng: inout SplitMix64) throws {
     try propCheck(LaunchCatalog.bareDictionaryWord(String(repeating: "中", count: 9)) == nil, ">8 CJK accepted")
 }
 
-private func testCloudBoundaryAndPreviewRenderer() throws {
+@MainActor
+private func testCloudBoundaryAndPreviewRenderer() async throws {
     // Bug provenance: 01440e3 — Phase 1 (Swift): unblock cloud actions, remove stamp paranoia, and de-noise search UI
     // Bug provenance: 6a0d638 — Preserve repeated Spotlight qualifiers and allow resident iCloud drags
 
@@ -1619,7 +1656,74 @@ private func testCloudBoundaryAndPreviewRenderer() throws {
         let unclosedCSP = unclosedOut.range(of: "http-equiv=\"Content-Security-Policy\"")?.lowerBound
         try propCheck(bodyIdx != nil && unclosedCSP != nil && unclosedCSP! < bodyIdx!,
                       "unclosed comment trapped CSP injection: \(unclosedOut.prefix(220))")
+
+        // Carbon Finding #1: all 4 HTML CSP injection / meta-strip bypass vectors + live WKWebView DOM check
+        let carbonVectors: [(String, String)] = [
+            ("attr-gt", "<html><head title='>'></head><body>hi</body></html>"),
+            ("attr-head", "<html data-x='<head>'><head><title>t</title></head><body>hi</body></html>"),
+            ("rcdata-title", "<title><head></title><body>hi</body>"),
+            ("rcdata-style", "<style>/* <head> */</style><body>hi</body>"),
+            ("rcdata-textarea", "<textarea><head></textarea><body>hi</body>"),
+            ("rcdata-xmp", "<xmp><head></xmp><body>hi</body>"),
+            ("meta-attr-gt", "<html><head><meta title=\">\" http-equiv=\"refresh\" content=\"0;url=https://example.com\"></head><body>hi</body></html>"),
+        ]
+        for (name, payload) in carbonVectors {
+            let vURL = tmp.appendingPathComponent("carbon-\(name).html")
+            try Data(payload.utf8).write(to: vURL)
+            let vRendered = DocumentPreviewRenderer.render(url: vURL, format: .html, evidence: nil, isPending: { _ in false })
+            guard let vOut = vRendered?.html else { throw TestFailure(message: "\(name) rendered nil") }
+            try propCheck(vOut.contains("http-equiv=\"Content-Security-Policy\""),
+                          "\(name) lost CSP meta tag: \(vOut.prefix(220))")
+            try propCheck(!vOut.lowercased().contains("http-equiv=\"refresh\""),
+                          "\(name) failed to strip http-equiv=refresh: \(vOut.prefix(220))")
+
+            // Live WKWebView DOM verification (on MainActor): exactly 1 active CSP <meta> and 0 refresh <meta>
+            let counts = try await evaluateWebKitMetaCounts(html: vOut)
+            try propCheck(counts.csp == 1 && counts.refresh == 0,
+                          "WKWebView DOM check failed for \(name): csp=\(counts.csp) refresh=\(counts.refresh) html=\(vOut.prefix(240))")
+        }
     }
+}
+
+@MainActor
+private final class WebKitTestDelegate: NSObject, WKNavigationDelegate {
+    var onFinish: ((Error?) -> Void)?
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        onFinish?(nil)
+        onFinish = nil
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        onFinish?(error)
+        onFinish = nil
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        onFinish?(error)
+        onFinish = nil
+    }
+}
+
+@MainActor
+private func evaluateWebKitMetaCounts(html: String) async throws -> (csp: Int, refresh: Int) {
+    let config = WKWebViewConfiguration()
+    let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), configuration: config)
+    let delegate = WebKitTestDelegate()
+    webView.navigationDelegate = delegate
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+        delegate.onFinish = { err in
+            if let err { cont.resume(throwing: err) } else { cont.resume() }
+        }
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+    let raw = try await webView.evaluateJavaScript(
+        "[document.querySelectorAll('meta[http-equiv=\"Content-Security-Policy\"]').length, document.querySelectorAll('meta[http-equiv=\"refresh\"]').length]"
+    )
+    guard let arr = raw as? [NSNumber], arr.count == 2 else {
+        throw TestFailure(message: "unexpected WKWebView JS result: \(String(describing: raw))")
+    }
+    return (arr[0].intValue, arr[1].intValue)
 }
 
 private final class MockFileDialogAXAdapter: FileDialogAXAdapter, @unchecked Sendable {
@@ -2115,8 +2219,8 @@ struct SwiftPropertyRunner {
         try runSuite("LauncherFileQuery & HotKey & BareDictionaryWord (6a0d638, 1c4f7c0, 0d0a788)") {
             try testLauncherFileQueryAndHotKey(rng: &rng)
         }
-        try runSuite("FileAction Cloud Boundary, LocalFile & DocumentPreviewRenderer (01440e3, 6a0d638)") {
-            try testCloudBoundaryAndPreviewRenderer()
+        try await runAsyncSuite("FileAction Cloud Boundary, LocalFile & DocumentPreviewRenderer (01440e3, 6a0d638)") {
+            try await testCloudBoundaryAndPreviewRenderer()
         }
         try await runAsyncSuite("FileDialogBridge, Engine Timeout, Model Watch/Image & Banners (7969f22, 880a90f, bff8535, 7c68eef, b3c45cc, 819101e, d55ce1c)") {
             try await testStateMachinesAndBanners(rng: &rng)

@@ -123,6 +123,8 @@ pub struct WinSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub update_channel: UpdateChannel,
+    #[serde(default = "default_true")]
+    pub explorer_quicklook_enabled: bool,
 }
 
 impl Default for WinSettings {
@@ -152,6 +154,7 @@ impl Default for WinSettings {
             gemma_mirror: default_gemma_mirror(),
             auto_check_updates: true,
             update_channel: UpdateChannel::Stable,
+            explorer_quicklook_enabled: true,
         }
     }
 }
@@ -971,6 +974,28 @@ mod tests {
         settings.save(&path).expect("save stable channel");
         let reloaded_stable = WinSettings::load(&path).expect("reload stable channel");
         assert_eq!(reloaded_stable.update_channel, UpdateChannel::Stable);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explorer_quicklook_enabled_defaults_true_and_roundtrips() {
+        assert!(WinSettings::default().explorer_quicklook_enabled);
+
+        let dir = unique_temp_dir("explorer-quicklook");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Legacy JSON missing `explorer_quicklook_enabled` defaults to `true`.
+        fs::write(&path, r#"{"clipboard_enabled":true}"#).unwrap();
+        let legacy = WinSettings::load(&path).expect("load legacy settings");
+        assert!(legacy.explorer_quicklook_enabled);
+
+        let mut updated = legacy;
+        updated.explorer_quicklook_enabled = false;
+        updated.save(&path).expect("save false");
+        let reloaded = WinSettings::load(&path).expect("reload false");
+        assert!(!reloaded.explorer_quicklook_enabled);
 
         let _ = fs::remove_dir_all(&dir);
     }

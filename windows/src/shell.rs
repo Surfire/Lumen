@@ -23,15 +23,14 @@ use crate::mft::{
 use crate::preview::{
     HydrationEvent, PreviewOutcome, PreviewResourceRegistry, hydrate_with_driver,
     is_allowed_webview_url, preview_xlsx_via_ffi, render_preview,
-    render_preview_with_synthetic_attrs, unsupported_preview_reason,
+    render_preview_with_synthetic_attrs, unsupported_quicklook_preview_reason_localized,
 };
 use crate::protocol::{
     ContentScopePreviewView, ContextActionItem, ExternalVolumeView, FileDiagnosisView,
     FileDialogBanner, HostToUi, HotKeyStatusView, ImageOcrStatusView, IndexScopeView,
     LocalGemmaStatusView, MftStatusView, MftVolumeView, OverlayState, PanelGeometry,
-    PreviewPayload, PreviewUiState, QuickSwitchFolder, ResultKind, ResultRow, ScopeBreadcrumb,
-    ScriptOutputView, SettingsSnapshot, TranslationProviderView, TranslationStateView, UiToHost,
-    UpdateStatusView,
+    PreviewUiState, QuickSwitchFolder, ResultKind, ResultRow, ScopeBreadcrumb, ScriptOutputView,
+    SettingsSnapshot, TranslationProviderView, TranslationStateView, UiToHost, UpdateStatusView,
 };
 use crate::quick_switch::{
     DialogAdapter, DialogContext, DialogKind, SwitchOutcome, open_explorer_folders,
@@ -169,9 +168,10 @@ pub enum HostEffect {
     PushSelectionUpdate(usize),
     ResizePanel,
     HidePanel,
-    ShowFloatingPreview(PreviewPayload),
+    ShowFloatingPreview(PreviewUiState),
     HideFloatingPreview,
     RebindHotKey(HotKeyConfig),
+    SyncQuickLookHook(bool),
     PerformShellAction {
         action_id: String,
         path: String,
@@ -704,6 +704,50 @@ impl HostCore {
 
     pub fn set_floating_preview_open(&mut self, open: bool) {
         self.floating_preview_open = open;
+    }
+
+    pub fn floating_preview_from_explorer(&self) -> bool {
+        self.floating_preview_from_explorer
+    }
+
+    pub fn set_floating_preview_from_explorer(&mut self, from_explorer: bool) {
+        self.floating_preview_from_explorer = from_explorer;
+    }
+
+    pub fn set_floating_preview_state(&mut self, state: PreviewUiState) {
+        self.floating_preview_state = state;
+    }
+
+    pub fn update_status(&self) -> &UpdateStatusView {
+        &self.update_status
+    }
+
+    /// Opens the floating QuickLook window for an Explorer/Desktop selected item (`from_explorer = true`)
+    /// with explicit cloud download permission (`allow_cloud_download = true`).
+    pub fn open_explorer_quicklook_preview(&mut self, path: String) -> Vec<HostEffect> {
+        self.preview_sheet_index = 0;
+        self.preview_pdf_page = 0;
+        self.open_floating_preview_with_options(path, true, true)
+    }
+
+    fn floating_preview_update_effect(&self) -> HostEffect {
+        HostEffect::SendToUi(HostToUi::FloatingPreviewUpdate {
+            state: self.floating_preview_state.clone(),
+            dark_mode: self.effective_dark_mode(),
+            locale: self.locale.clone(),
+            from_explorer: self.floating_preview_from_explorer,
+        })
+    }
+
+    fn floating_preview_path(&self) -> Option<String> {
+        match &self.floating_preview_state {
+            PreviewUiState::Loading { path }
+            | PreviewUiState::Placeholder { path, .. }
+            | PreviewUiState::Downloading { path, .. }
+            | PreviewUiState::Unavailable { path, .. } => Some(path.clone()),
+            PreviewUiState::Ready(payload) => Some(payload.path.clone()),
+            PreviewUiState::Hidden => None,
+        }
     }
 
     pub fn ai_request_gen(&self) -> u64 {
@@ -1282,6 +1326,9 @@ impl HostCore {
                 self.floating_preview_open = false;
                 self.floating_preview_state = PreviewUiState::Hidden;
                 self.floating_preview_from_explorer = false;
+                if !matches!(self.overlay, OverlayState::InlinePreview { .. }) {
+                    self.preview_state = PreviewUiState::Hidden;
+                }
                 vec![HostEffect::HideFloatingPreview]
             }
             UiToHost::FloatingPreviewReady => {
@@ -1966,6 +2013,7 @@ impl HostCore {
             UiToHost::SetExplorerQuicklookEnabled { enabled } => {
                 self.settings.explorer_quicklook_enabled = enabled;
                 let mut effects = self.persist_settings();
+                effects.push(HostEffect::SyncQuickLookHook(enabled));
                 effects.push(self.settings_snapshot_effect());
                 effects.push(toast_info(if enabled {
                     self.t(
@@ -2178,6 +2226,8 @@ impl HostCore {
             } else {
                 self.cancel_preview_render();
                 self.floating_preview_open = false;
+                self.floating_preview_state = PreviewUiState::Hidden;
+                self.floating_preview_from_explorer = false;
                 effects.push(HostEffect::HideFloatingPreview);
             }
         }
@@ -2309,9 +2359,269 @@ impl HostCore {
             effects.extend(self.handle_push_folder_scope(path, name));
             return effects;
         }
+        if action_id == "search_in_parent" {
+            let Some(parent) = Path::new(&path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            else {
+                effects.push(self.state_update_effect());
+                effects.push(toast_error(
+                    self.t("无法确定父目录", "Parent folder unavailable"),
+                ));
+                return effects;
+            };
+            let parent_str = parent.to_string_lossy().into_owned();
+            let name = folder_display_name(&parent_str);
+            effects.extend(self.handle_push_folder_scope(parent_str, name));
+            return effects;
+        }
+        if action_id == "pin_folder" {
+            let target_key = quick_switch_dedupe_key(&path);
+            if target_key.is_empty() {
+                effects.push(self.state_update_effect());
+                effects.push(toast_error(
+                    self.t("文件夹路径不能为空", "Folder path cannot be empty"),
+                ));
+                return effects;
+            }
+            let was_pinned = self
+                .settings
+                .quick_switch_folders
+                .iter()
+                .any(|item| item.pinned && quick_switch_dedupe_key(&item.path) == target_key);
+            if was_pinned {
+                self.settings
+                    .quick_switch_folders
+                    .retain(|item| quick_switch_dedupe_key(&item.path) != target_key);
+                effects.extend(self.persist_settings());
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(
+                    self.t("已取消置顶到快速切换", "Unpinned folder from Quick Switch"),
+                ));
+            } else if self
+                .settings
+                .add_quick_switch_pin(PathBuf::from(&path), None)
+            {
+                effects.extend(self.persist_settings());
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(
+                    self.t("已置顶到快速切换", "Pinned folder for Quick Switch"),
+                ));
+            } else {
+                effects.push(self.state_update_effect());
+                effects.push(toast_error(
+                    self.t("文件夹路径不能为空", "Folder path cannot be empty"),
+                ));
+            }
+            effects.push(HostEffect::ResizePanel);
+            return effects;
+        }
         if action_id == "activate_snippet" {
             self.record_frecency_key(&path);
             effects.extend(self.activate_snippet_by_id(&path));
+            return effects;
+        }
+        if action_id == "copy_snippet" {
+            let snip_id = if self.snippets.get(&path).is_some() {
+                path.clone()
+            } else {
+                self.results
+                    .get(self.selected_index)
+                    .filter(|r| r.kind == ResultKind::Snippet)
+                    .map(|r| r.id.clone())
+                    .unwrap_or(path)
+            };
+            let Some(snippet) = self.snippets.get(&snip_id).cloned() else {
+                effects.push(self.state_update_effect());
+                effects.push(toast_error(self.t("未找到该短语", "Snippet not found")));
+                return effects;
+            };
+            let safe_clip = read_safe_clipboard_for_snippet();
+            let expanded = expand_template_now(&snippet.content, safe_clip.as_deref());
+            let _ = self.snippets.note_used(&snippet.id);
+            self.record_frecency_key(&snippet.id);
+            self.mark_clipboard_consumed_or_stripped();
+            let toast_msg = format_copied_toast(&expanded, self.is_zh());
+            effects.push(HostEffect::CopyText {
+                text: expanded,
+                toast_message: Some(toast_msg),
+            });
+            effects.push(self.state_update_effect());
+            effects.push(self.settings_snapshot_effect());
+            effects.push(HostEffect::ResizePanel);
+            return effects;
+        }
+        if action_id == "toggle_snippet_pin" {
+            let snip_id = if self.snippets.get(&path).is_some() {
+                path.clone()
+            } else {
+                self.results
+                    .get(self.selected_index)
+                    .filter(|r| r.kind == ResultKind::Snippet)
+                    .map(|r| r.id.clone())
+                    .unwrap_or(path)
+            };
+            match self.snippets.toggle_pin(&snip_id) {
+                Ok(Some(pinned)) => {
+                    self.refresh_results();
+                    let msg = if pinned {
+                        self.t("已置顶到首页", "Pinned snippet to home")
+                    } else {
+                        self.t("已取消首页置顶", "Unpinned snippet from home")
+                    };
+                    effects.push(self.state_update_effect());
+                    effects.push(self.settings_snapshot_effect());
+                    effects.push(toast_info(msg));
+                    effects.push(HostEffect::ResizePanel);
+                }
+                Ok(None) => {
+                    effects.push(self.state_update_effect());
+                    effects.push(toast_error(self.t("未找到该短语", "Snippet not found")));
+                }
+                Err(err) => {
+                    effects.push(self.state_update_effect());
+                    effects.push(toast_error(err.to_string()));
+                }
+            }
+            return effects;
+        }
+        if action_id == "manage_snippets" {
+            self.dismiss_transient_state();
+            self.pending_snippet_prefill = None;
+            self.refresh_settings_probes();
+            effects.extend([
+                HostEffect::HideFloatingPreview,
+                HostEffect::HidePanel,
+                HostEffect::OpenSettingsWindow(Some("snippets".to_string())),
+                self.state_update_effect(),
+                self.settings_snapshot_effect(),
+            ]);
+            return effects;
+        }
+        if action_id == "copy_clipboard" {
+            let selected_row = self
+                .results
+                .get(self.selected_index)
+                .filter(|r| r.kind == ResultKind::ClipboardItem)
+                .cloned();
+            let lookup_id = selected_row
+                .as_ref()
+                .map(|r| r.id.clone())
+                .unwrap_or_else(|| path.clone());
+            if let Some(item) = self.clipboard.get_item(&lookup_id).cloned() {
+                let toast_msg = self
+                    .t("已复制到剪贴板", "Copied clipboard entry")
+                    .to_string();
+                self.mark_clipboard_consumed_or_stripped();
+                if item.kind != "text" {
+                    effects.push(HostEffect::CopyClipboardItem {
+                        item,
+                        toast_message: Some(toast_msg),
+                    });
+                } else {
+                    let text = item
+                        .text
+                        .or_else(|| selected_row.as_ref().and_then(|r| r.path.clone()))
+                        .unwrap_or(path);
+                    effects.push(HostEffect::CopyText {
+                        text,
+                        toast_message: Some(toast_msg),
+                    });
+                }
+                effects.push(self.state_update_effect());
+                return effects;
+            }
+            let fallback = selected_row
+                .and_then(|r| r.path)
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or(path);
+            if !fallback.trim().is_empty() {
+                let toast_msg = self
+                    .t("已复制到剪贴板", "Copied clipboard entry")
+                    .to_string();
+                self.mark_clipboard_consumed_or_stripped();
+                effects.push(HostEffect::CopyText {
+                    text: fallback,
+                    toast_message: Some(toast_msg),
+                });
+                effects.push(self.state_update_effect());
+                return effects;
+            }
+            effects.push(self.state_update_effect());
+            effects.push(toast_error(self.t(
+                "该剪贴板条目没有可复制的内容",
+                "Clipboard entry has no content to copy",
+            )));
+            return effects;
+        }
+        if action_id == "clipboard_save_snippet" {
+            let selected_row = self
+                .results
+                .get(self.selected_index)
+                .filter(|r| r.kind == ResultKind::ClipboardItem)
+                .cloned();
+            let lookup_id = selected_row
+                .as_ref()
+                .map(|r| r.id.clone())
+                .unwrap_or_else(|| path.clone());
+            let resolved_text = self
+                .clipboard
+                .get_item(&lookup_id)
+                .and_then(|item| {
+                    item.text
+                        .clone()
+                        .or_else(|| item.file_path.clone())
+                        .or_else(|| (!item.paths.is_empty()).then(|| item.paths.join("\n")))
+                })
+                .or_else(|| {
+                    selected_row
+                        .and_then(|r| r.path)
+                        .filter(|p| !p.trim().is_empty())
+                })
+                .unwrap_or(path);
+            if resolved_text.trim().is_empty() {
+                effects.push(self.state_update_effect());
+                effects.push(toast_error(self.t(
+                    "该剪贴板条目没有可保存为短语的文本",
+                    "Clipboard entry has no text to save as a snippet",
+                )));
+                return effects;
+            }
+            self.dismiss_transient_state();
+            self.pending_snippet_prefill = Some(resolved_text);
+            self.refresh_settings_probes();
+            effects.extend([
+                HostEffect::HideFloatingPreview,
+                HostEffect::HidePanel,
+                HostEffect::OpenSettingsWindow(Some("snippets".to_string())),
+                self.state_update_effect(),
+                self.settings_snapshot_effect(),
+            ]);
+            return effects;
+        }
+        if matches!(
+            action_id.as_str(),
+            "clipboard_toggle_pin" | "clipboard_delete" | "clipboard_clear"
+        ) {
+            let selected_clip_id = self
+                .results
+                .get(self.selected_index)
+                .filter(|r| r.kind == ResultKind::ClipboardItem)
+                .map(|r| r.id.clone())
+                .or_else(|| (!path.trim().is_empty()).then(|| path.clone()));
+            let mapped = match action_id.as_str() {
+                "clipboard_toggle_pin" => {
+                    self.handle_clipboard_action("toggle_pin", selected_clip_id)
+                }
+                "clipboard_delete" => self.handle_clipboard_action("delete", selected_clip_id),
+                _ => self.handle_clipboard_action("clear_unpinned", None),
+            };
+            effects.extend(mapped);
+            effects.push(HostEffect::ResizePanel);
             return effects;
         }
         if matches!(
@@ -2425,6 +2735,8 @@ impl HostCore {
     fn handle_open_floating_preview(&mut self) -> Vec<HostEffect> {
         if self.floating_preview_open {
             self.floating_preview_open = false;
+            self.floating_preview_state = PreviewUiState::Hidden;
+            self.floating_preview_from_explorer = false;
             return vec![HostEffect::HideFloatingPreview];
         }
         let Some(path) = self.active_or_selected_preview_path() else {
@@ -2440,42 +2752,105 @@ impl HostCore {
         path: String,
         allow_cloud_download: bool,
     ) -> Vec<HostEffect> {
-        self.floating_preview_from_explorer = false;
-        if let Some(reason) = unsupported_preview_reason(Path::new(&path)) {
+        self.open_floating_preview_with_options(path, allow_cloud_download, false)
+    }
+
+    fn open_floating_preview_with_options(
+        &mut self,
+        path: String,
+        allow_cloud_download: bool,
+        from_explorer: bool,
+    ) -> Vec<HostEffect> {
+        self.floating_preview_from_explorer = from_explorer;
+        if let Some(reason) =
+            unsupported_quicklook_preview_reason_localized(Path::new(&path), &self.locale)
+        {
             self.cancel_preview_render();
             let state = PreviewUiState::Unavailable {
                 path,
                 reason: reason.clone(),
             };
-            self.preview_state = state.clone();
             self.floating_preview_state = state.clone();
-            return vec![
-                HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
-                toast_error(reason),
-            ];
+            if from_explorer {
+                self.floating_preview_open = true;
+                return vec![
+                    HostEffect::ShowFloatingPreview(state),
+                    self.floating_preview_update_effect(),
+                ];
+            }
+            self.preview_state = state.clone();
+            let mut effects = vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state,
+            })];
+            if self.floating_preview_open {
+                effects.push(self.floating_preview_update_effect());
+            }
+            effects.push(toast_error(reason));
+            return effects;
         }
         let generation = self.next_preview_render_gen();
         let loading = PreviewUiState::Loading { path: path.clone() };
-        self.preview_state = loading.clone();
         self.floating_preview_state = loading.clone();
-        let query = (!self.query.trim().is_empty()).then(|| self.query.trim().to_string());
-        vec![
-            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: loading }),
-            HostEffect::StartPreviewRender {
-                generation,
-                path,
-                query,
-                sheet_index: self.preview_sheet_index,
-                page: self.preview_pdf_page,
-                locale: self.locale.clone(),
-                floating: true,
-                allow_cloud_download,
-            },
-        ]
+        let query = (!from_explorer && !self.query.trim().is_empty())
+            .then(|| self.query.trim().to_string());
+        let mut effects = if from_explorer {
+            self.floating_preview_open = true;
+            vec![
+                HostEffect::ShowFloatingPreview(loading),
+                self.floating_preview_update_effect(),
+            ]
+        } else {
+            self.preview_state = loading.clone();
+            let mut list = vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: loading,
+            })];
+            if self.floating_preview_open {
+                list.push(self.floating_preview_update_effect());
+            }
+            list
+        };
+        effects.push(HostEffect::StartPreviewRender {
+            generation,
+            path,
+            query,
+            sheet_index: self.preview_sheet_index,
+            page: self.preview_pdf_page,
+            locale: self.locale.clone(),
+            floating: true,
+            allow_cloud_download,
+        });
+        effects
     }
 
     fn handle_cancel_preview_hydration(&mut self) -> Vec<HostEffect> {
         self.cancel_preview_hydration();
+        let toast_msg = self
+            .t("已取消云端文件下载", "Cancelled cloud download")
+            .to_string();
+        if self.floating_preview_open
+            && let PreviewUiState::Downloading {
+                name,
+                path,
+                provider,
+                ..
+            } = &self.floating_preview_state
+        {
+            let state = PreviewUiState::Placeholder {
+                name: name.clone(),
+                path: path.clone(),
+                provider: provider.clone(),
+            };
+            self.floating_preview_state = state.clone();
+            if self.floating_preview_from_explorer {
+                return vec![self.floating_preview_update_effect(), toast_info(toast_msg)];
+            }
+            self.preview_state = state.clone();
+            return vec![
+                HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                self.floating_preview_update_effect(),
+                toast_info(toast_msg),
+            ];
+        }
         if let PreviewUiState::Downloading {
             name,
             path,
@@ -2491,7 +2866,7 @@ impl HostCore {
             self.preview_state = state.clone();
             return vec![
                 HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
-                toast_info(self.t("已取消云端文件下载", "Cancelled cloud download")),
+                toast_info(toast_msg),
             ];
         }
         Vec::new()
@@ -2510,6 +2885,17 @@ impl HostCore {
                     provider: msg.provider,
                     progress,
                 };
+                if msg.floating {
+                    self.floating_preview_state = state.clone();
+                    if self.floating_preview_from_explorer {
+                        return vec![self.floating_preview_update_effect()];
+                    }
+                    self.preview_state = state.clone();
+                    return vec![
+                        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                        self.floating_preview_update_effect(),
+                    ];
+                }
                 self.preview_state = state.clone();
                 vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
                     state,
@@ -2530,9 +2916,13 @@ impl HostCore {
                     }
                 }
                 if msg.floating {
-                    let mut effects = self.open_floating_preview_for_path(msg.path, false);
-                    effects.push(self.state_update_effect());
-                    effects
+                    if self.floating_preview_from_explorer {
+                        self.open_floating_preview_with_options(msg.path, false, true)
+                    } else {
+                        let mut effects = self.open_floating_preview_for_path(msg.path, false);
+                        effects.push(self.state_update_effect());
+                        effects
+                    }
                 } else {
                     let mut effects = self.open_inline_preview_for_path(msg.path, false);
                     effects.push(self.state_update_effect());
@@ -2546,6 +2936,17 @@ impl HostCore {
                     path: msg.path,
                     provider: msg.provider,
                 };
+                if msg.floating {
+                    self.floating_preview_state = state.clone();
+                    if self.floating_preview_from_explorer {
+                        return vec![self.floating_preview_update_effect()];
+                    }
+                    self.preview_state = state.clone();
+                    return vec![
+                        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                        self.floating_preview_update_effect(),
+                    ];
+                }
                 self.preview_state = state.clone();
                 vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
                     state,
@@ -2556,6 +2957,21 @@ impl HostCore {
                     path: msg.path,
                     reason: reason.clone(),
                 };
+                if msg.floating {
+                    self.floating_preview_state = state.clone();
+                    if self.floating_preview_from_explorer {
+                        return vec![
+                            HostEffect::ShowFloatingPreview(state),
+                            self.floating_preview_update_effect(),
+                        ];
+                    }
+                    self.preview_state = state.clone();
+                    return vec![
+                        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                        self.floating_preview_update_effect(),
+                        toast_error(reason),
+                    ];
+                }
                 self.preview_state = state.clone();
                 vec![
                     HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
@@ -2570,11 +2986,30 @@ impl HostCore {
         let Some(path) = self.active_or_selected_preview_path() else {
             return Vec::new();
         };
-        if let Some(reason) = unsupported_preview_reason(Path::new(&path)) {
+        let floating = self.floating_preview_open
+            && !matches!(self.overlay, OverlayState::InlinePreview { .. });
+        if let Some(reason) =
+            unsupported_quicklook_preview_reason_localized(Path::new(&path), &self.locale)
+        {
             let state = PreviewUiState::Unavailable {
                 path,
                 reason: reason.clone(),
             };
+            if floating {
+                self.floating_preview_state = state.clone();
+                if self.floating_preview_from_explorer {
+                    return vec![
+                        HostEffect::ShowFloatingPreview(state),
+                        self.floating_preview_update_effect(),
+                    ];
+                }
+                self.preview_state = state.clone();
+                return vec![
+                    HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                    self.floating_preview_update_effect(),
+                    toast_error(reason),
+                ];
+            }
             self.preview_state = state.clone();
             return vec![
                 HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
@@ -2583,22 +3018,36 @@ impl HostCore {
         }
         let generation = self.next_preview_render_gen();
         let loading = PreviewUiState::Loading { path: path.clone() };
-        self.preview_state = loading.clone();
-        let query = (!self.query.trim().is_empty()).then(|| self.query.trim().to_string());
-        vec![
-            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: loading }),
-            HostEffect::StartPreviewRender {
-                generation,
-                path,
-                query,
-                sheet_index: index,
-                page: self.preview_pdf_page,
-                locale: self.locale.clone(),
-                floating: self.floating_preview_open
-                    && !matches!(self.overlay, OverlayState::InlinePreview { .. }),
-                allow_cloud_download: false,
-            },
-        ]
+        let query = (!self.floating_preview_from_explorer && !self.query.trim().is_empty())
+            .then(|| self.query.trim().to_string());
+        let mut effects = if floating {
+            self.floating_preview_state = loading.clone();
+            if self.floating_preview_from_explorer {
+                vec![self.floating_preview_update_effect()]
+            } else {
+                self.preview_state = loading.clone();
+                vec![
+                    HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: loading }),
+                    self.floating_preview_update_effect(),
+                ]
+            }
+        } else {
+            self.preview_state = loading.clone();
+            vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: loading,
+            })]
+        };
+        effects.push(HostEffect::StartPreviewRender {
+            generation,
+            path,
+            query,
+            sheet_index: index,
+            page: self.preview_pdf_page,
+            locale: self.locale.clone(),
+            floating,
+            allow_cloud_download: false,
+        });
+        effects
     }
 
     fn handle_preview_pdf_page(&mut self, page: usize) -> Vec<HostEffect> {
@@ -2607,11 +3056,30 @@ impl HostCore {
         let Some(path) = self.active_or_selected_preview_path() else {
             return Vec::new();
         };
-        if let Some(reason) = unsupported_preview_reason(Path::new(&path)) {
+        let floating = self.floating_preview_open
+            && !matches!(self.overlay, OverlayState::InlinePreview { .. });
+        if let Some(reason) =
+            unsupported_quicklook_preview_reason_localized(Path::new(&path), &self.locale)
+        {
             let state = PreviewUiState::Unavailable {
                 path,
                 reason: reason.clone(),
             };
+            if floating {
+                self.floating_preview_state = state.clone();
+                if self.floating_preview_from_explorer {
+                    return vec![
+                        HostEffect::ShowFloatingPreview(state),
+                        self.floating_preview_update_effect(),
+                    ];
+                }
+                self.preview_state = state.clone();
+                return vec![
+                    HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                    self.floating_preview_update_effect(),
+                    toast_error(reason),
+                ];
+            }
             self.preview_state = state.clone();
             return vec![
                 HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
@@ -2620,22 +3088,36 @@ impl HostCore {
         }
         let generation = self.next_preview_render_gen();
         let loading = PreviewUiState::Loading { path: path.clone() };
-        self.preview_state = loading.clone();
-        let query = (!self.query.trim().is_empty()).then(|| self.query.trim().to_string());
-        vec![
-            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: loading }),
-            HostEffect::StartPreviewRender {
-                generation,
-                path,
-                query,
-                sheet_index: self.preview_sheet_index,
-                page: clamped_page,
-                locale: self.locale.clone(),
-                floating: self.floating_preview_open
-                    && !matches!(self.overlay, OverlayState::InlinePreview { .. }),
-                allow_cloud_download: false,
-            },
-        ]
+        let query = (!self.floating_preview_from_explorer && !self.query.trim().is_empty())
+            .then(|| self.query.trim().to_string());
+        let mut effects = if floating {
+            self.floating_preview_state = loading.clone();
+            if self.floating_preview_from_explorer {
+                vec![self.floating_preview_update_effect()]
+            } else {
+                self.preview_state = loading.clone();
+                vec![
+                    HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: loading }),
+                    self.floating_preview_update_effect(),
+                ]
+            }
+        } else {
+            self.preview_state = loading.clone();
+            vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: loading,
+            })]
+        };
+        effects.push(HostEffect::StartPreviewRender {
+            generation,
+            path,
+            query,
+            sheet_index: self.preview_sheet_index,
+            page: clamped_page,
+            locale: self.locale.clone(),
+            floating,
+            allow_cloud_download: false,
+        });
+        effects
     }
 
     /// Processes an asynchronous [`PreviewOutcome`] returned by the preview worker thread,
@@ -2650,22 +3132,20 @@ impl HostCore {
         match msg.outcome {
             PreviewOutcome::Ready(payload) => {
                 self.preview_pdf_page = payload.current_page;
-                let state = PreviewUiState::Ready(payload.clone());
+                let state = PreviewUiState::Ready(payload);
                 if msg.floating {
                     self.floating_preview_open = true;
                     self.floating_preview_state = state.clone();
-                    let floating_msg = HostEffect::SendToUi(HostToUi::FloatingPreviewUpdate {
-                        state: state.clone(),
-                        dark_mode: self.effective_dark_mode(),
-                        locale: self.locale.clone(),
-                        from_explorer: self.floating_preview_from_explorer,
-                    });
-                    if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
+                    let floating_msg = self.floating_preview_update_effect();
+                    let show = HostEffect::ShowFloatingPreview(state.clone());
+                    if self.floating_preview_from_explorer {
+                        vec![show, floating_msg]
+                    } else if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
                         self.preview_state = state.clone();
                         vec![
                             HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                            show,
                             floating_msg,
-                            HostEffect::ShowFloatingPreview(payload),
                         ]
                     } else {
                         self.preview_state = PreviewUiState::Hidden;
@@ -2673,8 +3153,8 @@ impl HostCore {
                             HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
                                 state: PreviewUiState::Hidden,
                             }),
+                            show,
                             floating_msg,
-                            HostEffect::ShowFloatingPreview(payload),
                         ]
                     }
                 } else {
@@ -2695,8 +3175,10 @@ impl HostCore {
                 if msg.allow_cloud_download {
                     let mut effects =
                         self.begin_preview_hydration(name, path, provider, msg.floating);
-                    effects.push(self.state_update_effect());
-                    effects.push(HostEffect::ResizePanel);
+                    if !(msg.floating && self.floating_preview_from_explorer) {
+                        effects.push(self.state_update_effect());
+                        effects.push(HostEffect::ResizePanel);
+                    }
                     effects
                 } else {
                     let state = PreviewUiState::Placeholder {
@@ -2704,8 +3186,8 @@ impl HostCore {
                         path: path.clone(),
                         provider: provider.clone(),
                     };
-                    self.preview_state = state.clone();
                     if !msg.floating {
+                        self.preview_state = state.clone();
                         self.overlay = OverlayState::InlinePreview { path };
                         vec![
                             HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
@@ -2713,15 +3195,29 @@ impl HostCore {
                             HostEffect::ResizePanel,
                         ]
                     } else {
+                        self.floating_preview_state = state.clone();
+                        if self.floating_preview_from_explorer {
+                            self.floating_preview_open = true;
+                            return vec![
+                                HostEffect::ShowFloatingPreview(state),
+                                self.floating_preview_update_effect(),
+                            ];
+                        }
+                        self.preview_state = state.clone();
                         let msg_text = if self.is_zh() {
                             format!("{name}（{provider}）仅云端保存")
                         } else {
                             format!("{name} ({provider}) is cloud-only")
                         };
-                        vec![
-                            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
-                            toast_info(msg_text),
-                        ]
+                        let mut effects =
+                            vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                                state,
+                            })];
+                        if self.floating_preview_open {
+                            effects.push(self.floating_preview_update_effect());
+                        }
+                        effects.push(toast_info(msg_text));
+                        effects
                     }
                 }
             }
@@ -2730,13 +3226,26 @@ impl HostCore {
                     path: path.clone(),
                     reason: reason.clone(),
                 };
-                self.preview_state = state.clone();
                 if msg.floating {
-                    vec![
-                        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
-                        toast_error(reason),
-                    ]
+                    self.floating_preview_state = state.clone();
+                    if self.floating_preview_from_explorer {
+                        self.floating_preview_open = true;
+                        return vec![
+                            HostEffect::ShowFloatingPreview(state),
+                            self.floating_preview_update_effect(),
+                        ];
+                    }
+                    self.preview_state = state.clone();
+                    let mut effects = vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                        state,
+                    })];
+                    if self.floating_preview_open {
+                        effects.push(self.floating_preview_update_effect());
+                    }
+                    effects.push(toast_error(reason));
+                    effects
                 } else {
+                    self.preview_state = state.clone();
                     self.overlay = OverlayState::InlinePreview { path };
                     vec![
                         HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
@@ -2914,7 +3423,9 @@ impl HostCore {
         path: String,
         allow_cloud_download: bool,
     ) -> Vec<HostEffect> {
-        if let Some(reason) = unsupported_preview_reason(Path::new(&path)) {
+        if let Some(reason) =
+            unsupported_quicklook_preview_reason_localized(Path::new(&path), &self.locale)
+        {
             self.cancel_preview_render();
             let state = PreviewUiState::Unavailable {
                 path: path.clone(),
@@ -2964,20 +3475,41 @@ impl HostCore {
             provider: provider.clone(),
             progress: Some(0),
         };
-        self.overlay = OverlayState::InlinePreview { path: path.clone() };
-        self.preview_state = downloading.clone();
+        let mut effects = if floating {
+            self.floating_preview_state = downloading.clone();
+            if self.floating_preview_from_explorer {
+                self.floating_preview_open = true;
+                vec![
+                    HostEffect::ShowFloatingPreview(downloading),
+                    self.floating_preview_update_effect(),
+                ]
+            } else {
+                self.preview_state = downloading.clone();
+                let mut list = vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                    state: downloading,
+                })];
+                if self.floating_preview_open {
+                    list.push(self.floating_preview_update_effect());
+                }
+                list
+            }
+        } else {
+            self.overlay = OverlayState::InlinePreview { path: path.clone() };
+            self.preview_state = downloading.clone();
+            vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: downloading,
+            })]
+        };
 
-        vec![
-            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: downloading }),
-            HostEffect::StartPreviewHydration {
-                generation,
-                path,
-                name,
-                provider,
-                floating,
-                cancel,
-            },
-        ]
+        effects.push(HostEffect::StartPreviewHydration {
+            generation,
+            path,
+            name,
+            provider,
+            floating,
+            cancel,
+        });
+        effects
     }
 
     fn refresh_inline_preview_for_selection(&mut self) -> Vec<HostEffect> {
@@ -3007,7 +3539,14 @@ impl HostCore {
     fn active_or_selected_preview_path(&self) -> Option<String> {
         match &self.overlay {
             OverlayState::InlinePreview { path } => Some(path.clone()),
-            _ => self.selected_preview_path(),
+            _ if self.floating_preview_from_explorer && self.floating_preview_open => {
+                self.floating_preview_path()
+            }
+            _ => self.selected_preview_path().or_else(|| {
+                self.floating_preview_open
+                    .then(|| self.floating_preview_path())
+                    .flatten()
+            }),
         }
     }
 
@@ -4141,6 +4680,92 @@ fn toast_error(message: impl Into<String>) -> HostEffect {
     })
 }
 
+#[cfg(any(windows, test))]
+fn build_tray_menu_state(
+    zh: bool,
+    index_status: &crate::protocol::IndexStatusView,
+    update_status: &UpdateStatusView,
+) -> crate::tray::TrayMenuState {
+    let status_line = if index_status.indexing_paused {
+        if index_status.total_items > 0 {
+            if zh {
+                format!("索引已暂停 · {} 项", index_status.total_items)
+            } else {
+                format!("Indexing Paused · {} items", index_status.total_items)
+            }
+        } else if zh {
+            "索引已暂停".to_string()
+        } else {
+            "Indexing Paused".to_string()
+        }
+    } else if index_status.indexing {
+        if index_status.total_items > 0 {
+            if zh {
+                format!("正在索引… · {} 项", index_status.total_items)
+            } else {
+                format!("Indexing… · {} items", index_status.total_items)
+            }
+        } else if zh {
+            "正在索引…".to_string()
+        } else {
+            "Indexing…".to_string()
+        }
+    } else if index_status.ready {
+        if zh {
+            format!("索引就绪 · {} 项", index_status.total_items)
+        } else {
+            format!("Index Ready · {} items", index_status.total_items)
+        }
+    } else if zh {
+        "索引未就绪".to_string()
+    } else {
+        "Index Not Ready".to_string()
+    };
+
+    let detail_line = if index_status.watcher_state == "failed" {
+        Some(if zh {
+            "文件监听异常".to_string()
+        } else {
+            "File watcher error".to_string()
+        })
+    } else if let Some(scan) = index_status.scan_progress.as_ref() {
+        match scan.total {
+            Some(total) if total > 0 => Some(if zh {
+                format!("扫描进度：{} / {}", scan.processed, total)
+            } else {
+                format!("Scanning: {} / {}", scan.processed, total)
+            }),
+            _ if scan.processed > 0 => Some(if zh {
+                format!("已扫描 {} 项", scan.processed)
+            } else {
+                format!("Scanned {} items", scan.processed)
+            }),
+            _ => None,
+        }
+    } else if index_status.documents > 0 {
+        Some(if zh {
+            format!("已索引正文 {} 篇", index_status.documents)
+        } else {
+            format!("{} indexed documents", index_status.documents)
+        })
+    } else {
+        None
+    };
+
+    let update_available_version = if update_status.state == "available" {
+        update_status.latest_version.clone()
+    } else {
+        None
+    };
+
+    crate::tray::TrayMenuState {
+        zh,
+        status_line,
+        detail_line,
+        update_available_version,
+    }
+}
+
 fn merge_quick_switch_folders(
     pinned: &[QuickSwitchFolder],
     explorer: Vec<QuickSwitchFolder>,
@@ -4374,8 +4999,9 @@ mod windows_host {
     };
     use crate::hotkey::HotKeyRegistration;
     use crate::icons::load_embedded_app_icon;
-    use crate::preview::{hydrate_cloud_placeholder, render_preview_with_options};
+    use crate::preview::{hydrate_cloud_placeholder, render_quicklook_preview_with_options};
     use crate::protocol::{IndexStatusView, ScriptOutputView};
+    use crate::quicklook::{QuickLookHook, resolve_quicklook_selected_path};
     use crate::scripts::execute_script_with_selected_paths;
     use crate::search::{
         apply_frecency_bonus, hit_to_row_with_options, plan_lane2_query, score_for_hit,
@@ -4385,7 +5011,8 @@ mod windows_host {
     use crate::settings_window::SettingsWindow;
     use crate::translation::{list_models, test_provider};
     use crate::tray::{
-        CMD_TRAY_QUIT, CMD_TRAY_REINDEX, CMD_TRAY_SETTINGS, CMD_TRAY_SHOW, TrayController,
+        CMD_TRAY_CHECK_UPDATES, CMD_TRAY_QUIT, CMD_TRAY_REINDEX, CMD_TRAY_SETTINGS, CMD_TRAY_SHOW,
+        CMD_TRAY_TRANSLATE, TrayController,
     };
     use crate::updater::{
         check_for_updates_for_channel, download_verified_installer, launch_verified_installer,
@@ -4472,6 +5099,7 @@ mod windows_host {
     const WM_APP_SCRIPT_EVENT: u32 = WM_APP + 7;
     const WM_APP_AUX_EVENT: u32 = WM_APP + 8;
     const WM_APP_SEARCH_EVENT: u32 = WM_APP + 9;
+    const WM_APP_QUICKLOOK_TRIGGER: u32 = WM_APP + 10;
 
     const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
     const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
@@ -5012,7 +5640,9 @@ mod windows_host {
     struct ShellRuntime {
         hwnd: Cell<isize>,
         floating_hwnd: Cell<isize>,
+        floating_owner_hwnd: Cell<isize>,
         win_event_hook: Cell<isize>,
+        quicklook_hook: RefCell<QuickLookHook>,
         core: RefCell<HostCore>,
         main_webview: RefCell<Option<WebViewHost>>,
         floating_webview: RefCell<Option<WebViewHost>>,
@@ -5478,8 +6108,43 @@ mod windows_host {
             self.push_settings_snapshot();
         }
 
-        fn show_floating_preview(self: &Rc<Self>, payload: PreviewPayload) {
-            let is_zh = self.core.borrow().is_zh();
+        fn sync_quicklook_hook(&self, enabled: bool) {
+            if enabled {
+                if self.quicklook_hook.borrow().is_installed() {
+                    return;
+                }
+                let target_raw = self.hwnd.get();
+                if target_raw == 0 {
+                    return;
+                }
+                if let Err(err) = self
+                    .quicklook_hook
+                    .borrow_mut()
+                    .install(target_raw, WM_APP_QUICKLOOK_TRIGGER)
+                {
+                    let is_zh = self.core.borrow().is_zh();
+                    let msg = if is_zh {
+                        format!("启用资源管理器空格快速预览失败：{err}")
+                    } else {
+                        format!("Failed to enable Explorer Quick Look hook: {err}")
+                    };
+                    if self.main_webview.borrow().is_some() {
+                        self.send_toast(msg, true);
+                    }
+                }
+            } else {
+                self.quicklook_hook.borrow_mut().uninstall();
+            }
+        }
+
+        fn show_floating_preview(self: &Rc<Self>, state: PreviewUiState) {
+            let (is_zh, from_explorer) = {
+                let core = self.core.borrow();
+                (core.is_zh(), core.floating_preview_from_explorer())
+            };
+            if !from_explorer {
+                self.floating_owner_hwnd.set(0);
+            }
             let Some(floating_hwnd) = self.ensure_floating_window() else {
                 let msg = if is_zh {
                     "无法打开悬浮预览窗口"
@@ -5498,10 +6163,23 @@ mod windows_host {
                 let _ = SetWindowTextW(floating_hwnd, title);
             }
 
-            let anchor = self.main_hwnd().unwrap_or(floating_hwnd);
+            let owner_hwnd = if from_explorer {
+                let raw = self.floating_owner_hwnd.get();
+                (raw != 0)
+                    .then_some(HWND(raw as *mut core::ffi::c_void))
+                    .filter(|h| unsafe { IsWindow(Some(*h)).as_bool() })
+            } else {
+                None
+            };
+            let anchor = owner_hwnd
+                .or_else(|| self.main_hwnd())
+                .unwrap_or(floating_hwnd);
             let dpi = unsafe { GetDpiForWindow(anchor) }.max(96);
             let logical_w = 820;
-            let logical_h = (payload.viewport_height + 44).clamp(360, 760);
+            let logical_h = match &state {
+                PreviewUiState::Ready(payload) => (payload.viewport_height + 44).clamp(360, 760),
+                _ => 480,
+            };
             let work = window_monitor_work_area(anchor);
             let (x, y, w, h) = compute_panel_window_rect(work, (logical_w, logical_h), dpi);
             let was_visible = unsafe { IsWindowVisible(floating_hwnd).as_bool() };
@@ -5521,22 +6199,34 @@ mod windows_host {
             let needs_create = self.floating_webview.borrow().is_none();
             if needs_create {
                 let registry = self.core.borrow().preview_registry();
+                let preview_shell_url = format!("{UI_ORIGIN}/preview.html");
                 let config = WebViewConfig {
                     parent_hwnd: floating_hwnd,
                     user_data_dir: self.user_data_dir.clone(),
-                    initial_url: payload.url.clone(),
-                    enable_web_messages: false,
+                    initial_url: preview_shell_url,
+                    enable_web_messages: true,
                     registry,
                     inbound_tx: self.inbound_tx.clone(),
                     notify_msg: WM_APP_WEB_MESSAGE,
                 };
                 match WebViewHost::create(config) {
                     Ok(host) => {
+                        if !was_visible {
+                            let _ = host.focus();
+                        }
                         *self.floating_webview.borrow_mut() = Some(host);
                     }
                     Err(err) => {
-                        self.core.borrow_mut().set_floating_preview_open(false);
-                        let msg = if self.core.borrow().is_zh() {
+                        let mut core = self.core.borrow_mut();
+                        core.set_floating_preview_open(false);
+                        core.set_floating_preview_from_explorer(false);
+                        core.set_floating_preview_state(PreviewUiState::Hidden);
+                        drop(core);
+                        self.floating_owner_hwnd.set(0);
+                        unsafe {
+                            let _ = ShowWindow(floating_hwnd, SW_HIDE);
+                        }
+                        let msg = if is_zh {
                             format!("悬浮预览加载失败：{err}")
                         } else {
                             format!("Floating preview failed: {err}")
@@ -5546,8 +6236,10 @@ mod windows_host {
                     }
                 }
             } else if let Some(wv) = self.floating_webview.borrow().as_ref() {
-                let _ = wv.navigate(&payload.url);
                 let _ = wv.set_visible(true);
+                if !was_visible {
+                    let _ = wv.focus();
+                }
             }
 
             let mut client = RECT::default();
@@ -5559,9 +6251,17 @@ mod windows_host {
             }
         }
 
-        fn hide_floating_preview(&self, restore_main_focus: bool) {
+        fn hide_floating_preview(&self, restore_focus: bool) {
+            let from_explorer = self
+                .core
+                .try_borrow()
+                .map(|c| c.floating_preview_from_explorer())
+                .unwrap_or(false);
+            let owner_raw = self.floating_owner_hwnd.replace(0);
             if let Ok(mut core) = self.core.try_borrow_mut() {
                 core.set_floating_preview_open(false);
+                core.set_floating_preview_state(PreviewUiState::Hidden);
+                core.set_floating_preview_from_explorer(false);
             }
             if let Some(wv) = self.floating_webview.borrow().as_ref() {
                 let _ = wv.set_visible(false);
@@ -5571,15 +6271,23 @@ mod windows_host {
                     let _ = ShowWindow(floating_hwnd, SW_HIDE);
                 }
             }
-            if restore_main_focus
-                && let Some(main_hwnd) = self.main_hwnd()
-                && unsafe { IsWindowVisible(main_hwnd).as_bool() }
-            {
-                unsafe {
-                    let _ = SetForegroundWindow(main_hwnd);
-                }
-                if let Some(wv) = self.main_webview.borrow().as_ref() {
-                    let _ = wv.focus();
+            if restore_focus {
+                if (from_explorer || owner_raw != 0) && owner_raw != 0 {
+                    let owner = HWND(owner_raw as *mut core::ffi::c_void);
+                    if unsafe { IsWindow(Some(owner)).as_bool() } {
+                        unsafe {
+                            let _ = SetForegroundWindow(owner);
+                        }
+                    }
+                } else if let Some(main_hwnd) = self.main_hwnd()
+                    && unsafe { IsWindowVisible(main_hwnd).as_bool() }
+                {
+                    unsafe {
+                        let _ = SetForegroundWindow(main_hwnd);
+                    }
+                    if let Some(wv) = self.main_webview.borrow().as_ref() {
+                        let _ = wv.focus();
+                    }
                 }
             }
         }
@@ -5600,7 +6308,7 @@ mod windows_host {
                     0,
                     820,
                     540,
-                    self.main_hwnd(),
+                    None,
                     None,
                     Some(hinstance),
                     Some(raw_ptr),
@@ -6068,7 +6776,7 @@ mod windows_host {
                                 Ok(g) => g,
                                 Err(poison) => poison.into_inner(),
                             };
-                            render_preview_with_options(
+                            render_quicklook_preview_with_options(
                                 Path::new(&job.path),
                                 job.query.as_deref(),
                                 &mut reg_guard,
@@ -7148,11 +7856,12 @@ mod windows_host {
                     }
                     HostEffect::ResizePanel => self.resize_main_only(),
                     HostEffect::HidePanel => self.hide_panel(),
-                    HostEffect::ShowFloatingPreview(payload) => {
-                        self.show_floating_preview(payload);
+                    HostEffect::ShowFloatingPreview(state) => {
+                        self.show_floating_preview(state);
                     }
                     HostEffect::HideFloatingPreview => self.hide_floating_preview(!hiding_panel),
                     HostEffect::RebindHotKey(cfg) => self.register_hotkey(cfg),
+                    HostEffect::SyncQuickLookHook(enabled) => self.sync_quicklook_hook(enabled),
                     HostEffect::PerformShellAction { action_id, path } => {
                         self.spawn_deferred_shell_action(action_id, path);
                     }
@@ -7497,6 +8206,7 @@ mod windows_host {
                 core.update_cancel.store(true, Ordering::Release);
             }
             self.tray.borrow_mut().remove();
+            self.quicklook_hook.borrow_mut().uninstall();
             if let Some(mut hk) = self.hotkey.borrow_mut().take() {
                 hk.unregister();
             }
@@ -7622,7 +8332,9 @@ mod windows_host {
         let runtime = Rc::new(ShellRuntime {
             hwnd: Cell::new(0),
             floating_hwnd: Cell::new(0),
+            floating_owner_hwnd: Cell::new(0),
             win_event_hook: Cell::new(0),
+            quicklook_hook: RefCell::new(QuickLookHook::new()),
             core: RefCell::new(core),
             main_webview: RefCell::new(None),
             floating_webview: RefCell::new(None),
@@ -7705,6 +8417,9 @@ mod windows_host {
         }
         let hotkey_cfg = runtime.core.borrow().hotkey_config();
         runtime.register_hotkey(hotkey_cfg);
+        if runtime.core.borrow().settings().explorer_quicklook_enabled {
+            runtime.sync_quicklook_hook(true);
+        }
 
         // Embed locked-down WebView2 UI surface; show native MessageBoxW if WebView2 init fails.
         let registry = runtime.core.borrow().preview_registry();
@@ -7819,6 +8534,11 @@ mod windows_host {
                 && (msg.wParam.0 == VK_UP.0 as usize || msg.wParam.0 == VK_DOWN.0 as usize)
                 && let Some(fh) = runtime.floating_hwnd()
                 && (msg.hwnd == fh || unsafe { IsChild(fh, msg.hwnd).as_bool() })
+                && !runtime
+                    .core
+                    .try_borrow()
+                    .map(|c| c.floating_preview_from_explorer())
+                    .unwrap_or(false)
                 && unsafe {
                     GetAsyncKeyState(i32::from(VK_CONTROL.0)) >= 0
                         && GetAsyncKeyState(i32::from(VK_MENU.0)) >= 0
@@ -7922,11 +8642,40 @@ mod windows_host {
                         return LRESULT(0);
                     }
                 }
-                let is_zh = runtime.core.borrow().is_zh();
+                let tray_state = {
+                    let core = runtime.core.borrow();
+                    let idx_status = core.engine().cached_status();
+                    build_tray_menu_state(core.is_zh(), &idx_status, core.update_status())
+                };
                 runtime
                     .tray
                     .borrow()
-                    .handle_callback_localized(hwnd, lparam, is_zh);
+                    .handle_callback_with_state(hwnd, lparam, &tray_state);
+                LRESULT(0)
+            }
+            WM_APP_QUICKLOOK_TRIGGER => {
+                let fg_hwnd = wparam.0 as isize;
+                let floating_visible = runtime
+                    .floating_hwnd()
+                    .is_some_and(|fh| unsafe { IsWindowVisible(fh).as_bool() });
+                let from_explorer = runtime
+                    .core
+                    .try_borrow()
+                    .map(|c| c.floating_preview_from_explorer())
+                    .unwrap_or(false);
+                if floating_visible && from_explorer {
+                    runtime.hide_floating_preview(true);
+                    return LRESULT(0);
+                }
+                let Some(path) = resolve_quicklook_selected_path(fg_hwnd) else {
+                    return LRESULT(0);
+                };
+                runtime.floating_owner_hwnd.set(fg_hwnd);
+                let effects = runtime
+                    .core
+                    .borrow_mut()
+                    .open_explorer_quicklook_preview(path.to_string_lossy().into_owned());
+                runtime.execute_effects(effects);
                 LRESULT(0)
             }
             WM_APP_WEB_MESSAGE => {
@@ -7971,7 +8720,28 @@ mod windows_host {
                 let cmd = (wparam.0 & 0xFFFF) as u16;
                 match cmd {
                     CMD_TRAY_SHOW => runtime.show_panel(),
+                    CMD_TRAY_TRANSLATE => {
+                        runtime.show_panel();
+                        let effects =
+                            runtime
+                                .core
+                                .borrow_mut()
+                                .handle_ui_message(UiToHost::QueryChanged {
+                                    query: "tr ".to_string(),
+                                    scope_stack: Vec::new(),
+                                    mode: None,
+                                });
+                        runtime.execute_effects(effects);
+                    }
                     CMD_TRAY_SETTINGS => runtime.open_settings_window(None),
+                    CMD_TRAY_CHECK_UPDATES => {
+                        runtime.open_settings_window(Some("about"));
+                        let effects = runtime
+                            .core
+                            .borrow_mut()
+                            .handle_ui_message(UiToHost::CheckForUpdates);
+                        runtime.execute_effects(effects);
+                    }
                     CMD_TRAY_REINDEX => {
                         let engine = runtime.core.borrow().engine().clone();
                         let hwnd_raw = hwnd.0 as isize;
@@ -8110,6 +8880,7 @@ mod windows_host {
             WM_DESTROY => {
                 let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
                 runtime.tray.borrow_mut().remove();
+                runtime.quicklook_hook.borrow_mut().uninstall();
                 if let Some(mut hk) = runtime.hotkey.borrow_mut().take() {
                     hk.unregister();
                 }
@@ -8146,18 +8917,41 @@ mod windows_host {
                 let state = (wparam.0 & 0xFFFF) as u32;
                 if state == WA_INACTIVE {
                     let other = HWND(lparam.0 as *mut core::ffi::c_void);
-                    let ime_composing = runtime.core.borrow().ime_composing();
+                    let ime_composing = runtime
+                        .core
+                        .try_borrow()
+                        .map(|c| c.ime_composing())
+                        .unwrap_or(false);
                     let fg = unsafe { GetForegroundWindow() };
                     let stays_internal = runtime.is_main_or_floating_family(other)
                         || runtime.is_main_or_floating_family(fg);
                     if !ime_composing && !stays_internal {
-                        runtime.hide_panel();
+                        let from_explorer = runtime
+                            .core
+                            .try_borrow()
+                            .map(|c| c.floating_preview_from_explorer())
+                            .unwrap_or(false);
+                        let main_visible = runtime
+                            .main_hwnd()
+                            .is_some_and(|mh| unsafe { IsWindowVisible(mh).as_bool() });
+                        if from_explorer && !main_visible {
+                            runtime.hide_floating_preview(false);
+                        } else {
+                            runtime.hide_panel();
+                        }
                     }
                 }
                 LRESULT(0)
             }
             WM_KEYDOWN => {
-                if wparam.0 == VK_UP.0 as usize || wparam.0 == VK_DOWN.0 as usize {
+                let from_explorer = runtime
+                    .core
+                    .try_borrow()
+                    .map(|c| c.floating_preview_from_explorer())
+                    .unwrap_or(false);
+                if !from_explorer
+                    && (wparam.0 == VK_UP.0 as usize || wparam.0 == VK_DOWN.0 as usize)
+                {
                     let delta = if wparam.0 == VK_UP.0 as usize { -1 } else { 1 };
                     runtime
                         .core
@@ -8175,6 +8969,32 @@ mod windows_host {
                     return LRESULT(0);
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_DPICHANGED => {
+                if lparam.0 != 0 {
+                    let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                    let w = (suggested.right - suggested.left).max(320);
+                    let h = (suggested.bottom - suggested.top).max(240);
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            suggested.left,
+                            suggested.top,
+                            w,
+                            h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    let mut client = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut client);
+                    }
+                    if let Some(wv) = runtime.floating_webview.borrow().as_ref() {
+                        let _ = wv.resize(client.right.max(1), client.bottom.max(1));
+                    }
+                }
+                LRESULT(0)
             }
             WM_SIZE => {
                 let mut rect = RECT::default();
@@ -10704,18 +11524,18 @@ mod tests {
             },
             ResultRow {
                 id: "f2".to_string(),
-                title: "movie.mp4".to_string(),
+                title: "disk.iso".to_string(),
                 subtitle: temp.0.display().to_string(),
                 path: Some(
                     temp.0
                         .join("OneDrive")
-                        .join("movie.mp4")
+                        .join("disk.iso")
                         .display()
                         .to_string(),
                 ),
                 kind: ResultKind::File,
                 availability: Some("placeholder".to_string()),
-                category_badge: Some("MP4".to_string()),
+                category_badge: Some("ISO".to_string()),
                 icon_data_uri: None,
                 symbol: None,
                 snippet: None,
@@ -10739,14 +11559,14 @@ mod tests {
                 .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
         );
 
-        // 3. OpenFloatingPreview on unsupported extension (.mp4/.zip/.iso) returns Unavailable without hydration.
-        let float_mp4 = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+        // 3. OpenFloatingPreview on unsupported extension (.iso/.exe/.dll/.bin) returns Unavailable without hydration.
+        let float_iso = core.handle_ui_message(UiToHost::OpenFloatingPreview);
         assert!(
-            !float_mp4
+            !float_iso
                 .iter()
                 .any(|e| matches!(e, HostEffect::StartPreviewHydration { .. }))
         );
-        assert!(float_mp4.iter().any(|e| matches!(
+        assert!(float_iso.iter().any(|e| matches!(
             e,
             HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
                 state: PreviewUiState::Unavailable { .. }
@@ -11735,5 +12555,379 @@ mod tests {
             false,
         );
         assert!(core.settings_snapshot().last_update_check_at.is_some());
+    }
+
+    #[test]
+    fn wave2a_quicklook_wiring_tray_state_and_context_actions() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+
+        // 1. Unified preview formats: inline & floating QuickLook accept .pptx/.zip/.mp4/.url/folders
+        //    and reject .iso/.exe/.dll/.bin without hydration.
+        let sample_dir = temp.0.join("DocsFolder");
+        fs::create_dir_all(&sample_dir).unwrap();
+        for name in [
+            "deck.pptx",
+            "bundle.zip",
+            "clip.mp4",
+            "link.url",
+            "song.mp3",
+        ] {
+            let p = sample_dir.join(name);
+            fs::write(&p, b"placeholder").unwrap();
+            core.results = vec![ResultRow {
+                id: format!("id-{name}"),
+                title: name.to_string(),
+                subtitle: sample_dir.display().to_string(),
+                path: Some(p.display().to_string()),
+                kind: ResultKind::File,
+                availability: Some("local".to_string()),
+                category_badge: None,
+                icon_data_uri: None,
+                symbol: None,
+                snippet: None,
+                has_preview: true,
+                highlight_ranges: Vec::new(),
+            }];
+            core.selected_index = 0;
+            let inline_effs = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+            assert!(
+                inline_effs.iter().any(|e| matches!(
+                    e,
+                    HostEffect::StartPreviewRender {
+                        floating: false,
+                        ..
+                    }
+                )),
+                "{name} should trigger inline StartPreviewRender"
+            );
+            let _ = core.handle_ui_message(UiToHost::CloseInlinePreview);
+
+            let float_effs = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+            assert!(
+                float_effs
+                    .iter()
+                    .any(|e| matches!(e, HostEffect::StartPreviewRender { floating: true, .. })),
+                "{name} should trigger floating StartPreviewRender"
+            );
+            let _ = core.handle_ui_message(UiToHost::CloseInlinePreview);
+            let _ = core.handle_ui_message(UiToHost::CloseFloatingPreview);
+        }
+        core.results = vec![ResultRow {
+            id: "dir-row".to_string(),
+            title: "DocsFolder".to_string(),
+            subtitle: temp.0.display().to_string(),
+            path: Some(sample_dir.display().to_string()),
+            kind: ResultKind::File,
+            availability: Some("local".to_string()),
+            category_badge: Some("Folder".to_string()),
+            icon_data_uri: None,
+            symbol: Some("folder".to_string()),
+            snippet: None,
+            has_preview: true,
+            highlight_ranges: Vec::new(),
+        }];
+        core.selected_index = 0;
+        assert!(
+            core.handle_ui_message(UiToHost::ToggleInlinePreview)
+                .iter()
+                .any(|e| matches!(
+                    e,
+                    HostEffect::StartPreviewRender {
+                        floating: false,
+                        ..
+                    }
+                ))
+        );
+        let _ = core.handle_ui_message(UiToHost::CloseInlinePreview);
+
+        // 2. SetExplorerQuicklookEnabled emits SyncQuickLookHook(enabled).
+        let hook_off =
+            core.handle_ui_message(UiToHost::SetExplorerQuicklookEnabled { enabled: false });
+        assert!(
+            hook_off
+                .iter()
+                .any(|e| matches!(e, HostEffect::SyncQuickLookHook(false)))
+        );
+        let hook_on =
+            core.handle_ui_message(UiToHost::SetExplorerQuicklookEnabled { enabled: true });
+        assert!(
+            hook_on
+                .iter()
+                .any(|e| matches!(e, HostEffect::SyncQuickLookHook(true)))
+        );
+
+        // 3. Explorer QuickLook opens floating window immediately on Loading/Unavailable/Downloading/Ready
+        //    with from_explorer=true, without setting InlinePreview overlay.
+        let iso_path = sample_dir.join("disk.iso");
+        let ql_iso = core.open_explorer_quicklook_preview(iso_path.display().to_string());
+        assert!(core.floating_preview_open());
+        assert!(core.floating_preview_from_explorer());
+        assert!(matches!(core.overlay, OverlayState::None));
+        assert!(ql_iso.iter().any(|e| matches!(
+            e,
+            HostEffect::ShowFloatingPreview(PreviewUiState::Unavailable { .. })
+        )));
+        assert!(ql_iso.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::FloatingPreviewUpdate {
+                state: PreviewUiState::Unavailable { .. },
+                from_explorer: true,
+                ..
+            })
+        )));
+
+        let doc_path = sample_dir.join("report.pdf");
+        fs::write(&doc_path, b"%PDF-1.7\n").unwrap();
+        let ql_pdf = core.open_explorer_quicklook_preview(doc_path.display().to_string());
+        let render_gen = ql_pdf
+            .iter()
+            .find_map(|e| match e {
+                HostEffect::StartPreviewRender {
+                    generation,
+                    floating: true,
+                    allow_cloud_download: true,
+                    ..
+                } => Some(*generation),
+                _ => None,
+            })
+            .expect("expected Explorer QuickLook StartPreviewRender");
+        assert!(ql_pdf.iter().any(|e| matches!(
+            e,
+            HostEffect::ShowFloatingPreview(PreviewUiState::Loading { .. })
+        )));
+        let ready_effs = core.handle_preview_render_completed(PreviewRenderResultMsg {
+            generation: render_gen,
+            path: doc_path.display().to_string(),
+            floating: true,
+            allow_cloud_download: true,
+            outcome: PreviewOutcome::Ready(crate::protocol::PreviewPayload {
+                title: "report.pdf".to_string(),
+                path: doc_path.display().to_string(),
+                format: "pdf".to_string(),
+                token: "tok".to_string(),
+                url: format!("{PREVIEW_ORIGIN}/doc/tok"),
+                csp_nonce: "nonce".to_string(),
+                viewport_height: 520,
+                match_count: 0,
+                sheet_names: Vec::new(),
+                active_sheet: 0,
+                current_page: 1,
+                total_pages: 3,
+            }),
+        });
+        assert!(ready_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::FloatingPreviewUpdate {
+                state: PreviewUiState::Ready(_),
+                from_explorer: true,
+                ..
+            })
+        )));
+        let page_effs = core.handle_ui_message(UiToHost::PreviewPdfPage { page: 2 });
+        assert!(page_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::StartPreviewRender {
+                path,
+                page: 2,
+                floating: true,
+                ..
+            } if path == &doc_path.display().to_string()
+        )));
+        let close_effs = core.handle_ui_message(UiToHost::CloseFloatingPreview);
+        assert!(
+            close_effs
+                .iter()
+                .any(|e| matches!(e, HostEffect::HideFloatingPreview))
+        );
+        assert!(!core.floating_preview_open());
+        assert!(!core.floating_preview_from_explorer());
+
+        // 4. TrayMenuState reflects locale, IndexStatusView, and available update version.
+        let idx_ready = crate::protocol::IndexStatusView {
+            ready: true,
+            total_items: 256,
+            documents: 42,
+            ..Default::default()
+        };
+        let upd_avail = UpdateStatusView {
+            state: "available".to_string(),
+            latest_version: Some("0.8.1".to_string()),
+            ..Default::default()
+        };
+        let tray_zh = build_tray_menu_state(true, &idx_ready, &upd_avail);
+        assert!(tray_zh.zh);
+        assert!(tray_zh.status_line.contains("256"));
+        assert_eq!(tray_zh.detail_line.as_deref(), Some("已索引正文 42 篇"));
+        assert_eq!(tray_zh.update_available_version.as_deref(), Some("0.8.1"));
+
+        let tray_en = build_tray_menu_state(
+            false,
+            &crate::protocol::IndexStatusView {
+                indexing_paused: true,
+                total_items: 10,
+                watcher_state: "failed".to_string(),
+                ..Default::default()
+            },
+            &UpdateStatusView::default(),
+        );
+        assert!(tray_en.status_line.contains("Indexing Paused"));
+        assert_eq!(tray_en.detail_line.as_deref(), Some("File watcher error"));
+        assert_eq!(tray_en.update_available_version, None);
+
+        // 5. New context actions: search_in_parent, pin_folder, clipboard actions, snippet actions.
+        let child_file = sample_dir.join("notes.txt");
+        fs::write(&child_file, b"hello").unwrap();
+        let parent_eff = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "search_in_parent".to_string(),
+            path: child_file.display().to_string(),
+        });
+        assert_eq!(
+            core.scope_stack.last().map(|s| s.path.as_str()),
+            Some(sample_dir.to_string_lossy().as_ref())
+        );
+        assert!(
+            parent_eff
+                .iter()
+                .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+        );
+
+        let pin_eff = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "pin_folder".to_string(),
+            path: sample_dir.display().to_string(),
+        });
+        assert!(
+            core.settings
+                .quick_switch_folders
+                .iter()
+                .any(|f| f.pinned && f.path == sample_dir.display().to_string())
+        );
+        assert!(pin_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast {
+                is_error: false,
+                ..
+            })
+        )));
+        let _unpin_eff = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "pin_folder".to_string(),
+            path: sample_dir.display().to_string(),
+        });
+        assert!(
+            !core
+                .settings
+                .quick_switch_folders
+                .iter()
+                .any(|f| f.path == sample_dir.display().to_string())
+        );
+
+        // Clipboard context actions: copy_clipboard, clipboard_toggle_pin, clipboard_save_snippet, clipboard_delete, clipboard_clear.
+        core.record_system_clipboard_change(
+            301,
+            false,
+            Some("first line\nsecond line".to_string()),
+            None,
+        );
+        core.record_system_clipboard_change(302, false, Some("another clip".to_string()), None);
+        let _ = core.handle_ui_message(UiToHost::QueryChanged {
+            query: "cb ".to_string(),
+            scope_stack: Vec::new(),
+            mode: None,
+        });
+        assert!(core.results.len() >= 2);
+        core.selected_index = 0;
+        let first_id = core.results[0].id.clone();
+        let first_path_text = core.results[0].path.clone().unwrap_or_default();
+
+        let copy_cb = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "copy_clipboard".to_string(),
+            path: first_path_text.clone(),
+        });
+        assert!(copy_cb.iter().any(|e| matches!(
+            e,
+            HostEffect::CopyText { text, .. } if text == "another clip"
+        )));
+
+        let _ = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "clipboard_toggle_pin".to_string(),
+            path: first_path_text.clone(),
+        });
+        assert!(core.clipboard.get_item(&first_id).is_some_and(|i| i.pinned));
+
+        let save_snip = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "clipboard_save_snippet".to_string(),
+            path: first_path_text,
+        });
+        assert!(save_snip.iter().any(|e| matches!(
+            e,
+            HostEffect::OpenSettingsWindow(Some(tab)) if tab == "snippets"
+        )));
+        assert_eq!(
+            core.settings_snapshot().pending_snippet_prefill.as_deref(),
+            Some("another clip")
+        );
+
+        let _ = core.handle_ui_message(UiToHost::QueryChanged {
+            query: "cb ".to_string(),
+            scope_stack: Vec::new(),
+            mode: None,
+        });
+        let unpinned_idx = core
+            .results
+            .iter()
+            .position(|r| r.id != first_id)
+            .expect("second unpinned clipboard row");
+        core.selected_index = unpinned_idx;
+        let unpinned_id = core.results[unpinned_idx].id.clone();
+        let _ = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "clipboard_delete".to_string(),
+            path: "first line\nsecond line".to_string(),
+        });
+        assert!(core.clipboard.get_item(&unpinned_id).is_none());
+
+        core.record_system_clipboard_change(303, false, Some("temp unpinned".to_string()), None);
+        let _ = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "clipboard_clear".to_string(),
+            path: String::new(),
+        });
+        assert!(core.clipboard.get_item(&first_id).is_some());
+        assert_eq!(core.clipboard.items.len(), 1);
+
+        // Snippet context actions: copy_snippet, toggle_snippet_pin, manage_snippets.
+        let _ = core.handle_ui_message(UiToHost::SaveSnippet {
+            id: None,
+            title: "Greeting".to_string(),
+            alias: "!hi".to_string(),
+            content: "Hello on {{date}}".to_string(),
+            pinned_to_home: false,
+        });
+        let snip_id = core.snippets.all_views()[0].id.clone();
+        let copy_snip = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "copy_snippet".to_string(),
+            path: snip_id.clone(),
+        });
+        assert!(copy_snip.iter().any(|e| matches!(
+            e,
+            HostEffect::CopyText { text, .. } if text.starts_with("Hello on ") && !text.contains("{{date}}")
+        )));
+
+        let _ = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "toggle_snippet_pin".to_string(),
+            path: snip_id.clone(),
+        });
+        assert!(
+            core.snippets
+                .get(&snip_id)
+                .is_some_and(|s| s.pinned_to_home)
+        );
+
+        let manage_eff = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "manage_snippets".to_string(),
+            path: snip_id,
+        });
+        assert!(manage_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::OpenSettingsWindow(Some(tab)) if tab == "snippets"
+        )));
     }
 }

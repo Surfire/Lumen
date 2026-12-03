@@ -1140,6 +1140,12 @@ pub fn render_quicklook_preview_with_options(
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
         return render_folder_preview(path, &title, &path_str, query, locale, registry);
     }
+    if let Some(reason) = unsupported_quicklook_preview_reason_localized(path, locale) {
+        return PreviewOutcome::Unavailable {
+            path: path_str,
+            reason,
+        };
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -10541,6 +10547,12 @@ mod tests {
             unsupported_quicklook_preview_reason_localized(Path::new("disk.iso"), "en-US")
                 .is_some()
         );
+        let iso_path = temp.0.join("disk.iso");
+        fs::write(&iso_path, b"not-for-text-preview").unwrap();
+        assert!(matches!(
+            render_quicklook_preview_with_options(&iso_path, None, &mut reg, 0, 0, "en-US", None),
+            PreviewOutcome::Unavailable { .. }
+        ));
         assert!(unsupported_preview_reason(&mp4_path).is_some());
         assert!(unsupported_preview_reason(&zip_path).is_some());
     }

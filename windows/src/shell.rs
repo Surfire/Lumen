@@ -9010,6 +9010,10 @@ mod windows_host {
                 runtime.hide_floating_preview(true);
                 LRESULT(0)
             }
+            WM_APP_WEB_MESSAGE => {
+                runtime.drain_inbound_messages();
+                LRESULT(0)
+            }
             WM_NCDESTROY => {
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

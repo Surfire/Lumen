@@ -945,8 +945,10 @@ fn is_quicklook_extra_extension(ext: &str) -> bool {
             | "webloc"
             | "zip"
             | "mp4"
+            | "m4v"
             | "mov"
             | "webm"
+            | "mkv"
             | "mp3"
             | "wav"
             | "m4a"
@@ -4041,9 +4043,10 @@ fn render_zip_preview(
 
 fn media_mime_for_ext(ext: &str) -> Option<(&'static str, bool)> {
     match ext {
-        "mp4" => Some(("video/mp4", true)),
+        "mp4" | "m4v" => Some(("video/mp4", true)),
         "mov" => Some(("video/quicktime", true)),
         "webm" => Some(("video/webm", true)),
+        "mkv" => Some(("video/x-matroska", true)),
         "mp3" => Some(("audio/mpeg", false)),
         "wav" => Some(("audio/wav", false)),
         "m4a" => Some(("audio/mp4", false)),
@@ -10541,6 +10544,14 @@ mod tests {
         // 4. QuickLook extension support vs legacy Wave 1 extension support.
         assert!(unsupported_quicklook_preview_reason_localized(&zip_path, "en-US").is_none());
         assert!(unsupported_quicklook_preview_reason_localized(&mp4_path, "en-US").is_none());
+        assert!(
+            unsupported_quicklook_preview_reason_localized(Path::new("movie.m4v"), "en-US")
+                .is_none()
+        );
+        assert!(
+            unsupported_quicklook_preview_reason_localized(Path::new("movie.mkv"), "en-US")
+                .is_none()
+        );
         assert!(unsupported_quicklook_preview_reason_localized(&dir, "en-US").is_none());
         assert!(
             unsupported_quicklook_preview_reason_localized(Path::new("disk.iso"), "en-US")

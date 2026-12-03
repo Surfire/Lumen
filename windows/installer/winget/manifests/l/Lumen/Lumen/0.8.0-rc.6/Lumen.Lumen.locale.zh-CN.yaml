@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
 
 PackageIdentifier: Lumen.Lumen
-PackageVersion: 0.8.0-rc.5
+PackageVersion: 0.8.0-rc.6
 PackageLocale: zh-CN
 Publisher: Lumen
 PublisherUrl: https://github.com/Surfire/Lumen
@@ -25,6 +25,6 @@ Tags:
   - 剪贴板
   - OCR
   - 人工智能
-ReleaseNotesUrl: https://github.com/Surfire/Lumen/releases/tag/v0.8.0-rc.5
+ReleaseNotesUrl: https://github.com/Surfire/Lumen/releases/tag/v0.8.0-rc.6
 ManifestType: locale
 ManifestVersion: 1.6.0

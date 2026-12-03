@@ -1312,7 +1312,7 @@ impl HostCore {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             app_build: option_env!("LUMEN_BUILD_NUMBER")
                 .or_else(|| option_env!("GITHUB_RUN_NUMBER"))
-                .unwrap_or("52")
+                .unwrap_or("53")
                 .to_string(),
             theme_mode: self.settings.theme_mode.clone(),
             dark_mode: self.effective_dark_mode(),
@@ -5147,7 +5147,10 @@ mod windows_host {
     use crate::icons::load_embedded_app_icon;
     use crate::preview::{hydrate_cloud_placeholder, render_quicklook_preview_with_options};
     use crate::protocol::{IndexStatusView, ScriptOutputView};
-    use crate::quicklook::{QuickLookHook, resolve_quicklook_selected_path};
+    use crate::quicklook::{
+        QuickLookHook, resolve_quicklook_selected_path_for_tab,
+        set_quicklook_floating_preview_state,
+    };
     use crate::scripts::execute_script_with_selected_paths;
     use crate::search::{
         apply_frecency_bonus, hit_to_row_with_options, plan_lane2_query, score_for_hit,
@@ -6326,6 +6329,7 @@ mod windows_host {
                 self.floating_owner_hwnd.set(0);
             }
             let Some(floating_hwnd) = self.ensure_floating_window() else {
+                set_quicklook_floating_preview_state(0, false);
                 let msg = if is_zh {
                     "无法打开悬浮预览窗口"
                 } else {
@@ -6334,6 +6338,7 @@ mod windows_host {
                 self.send_toast(msg, true);
                 return;
             };
+            set_quicklook_floating_preview_state(floating_hwnd.0 as isize, from_explorer);
             let title = if is_zh {
                 FLOATING_WINDOW_TITLE_ZH
             } else {
@@ -6391,6 +6396,7 @@ mod windows_host {
                         *self.floating_webview.borrow_mut() = Some(host);
                     }
                     Err(err) => {
+                        set_quicklook_floating_preview_state(0, false);
                         let mut core = self.core.borrow_mut();
                         core.set_floating_preview_open(false);
                         core.set_floating_preview_from_explorer(false);
@@ -6433,6 +6439,7 @@ mod windows_host {
         }
 
         fn hide_floating_preview(&self, restore_focus: bool) {
+            set_quicklook_floating_preview_state(0, false);
             let from_explorer = self
                 .core
                 .try_borrow()
@@ -8920,6 +8927,7 @@ mod windows_host {
             }
             WM_APP_QUICKLOOK_TRIGGER => {
                 let fg_hwnd = wparam.0 as isize;
+                let active_tab_hwnd = lparam.0;
                 let floating_visible = runtime
                     .floating_hwnd()
                     .is_some_and(|fh| unsafe { IsWindowVisible(fh).as_bool() });
@@ -8932,7 +8940,11 @@ mod windows_host {
                     runtime.hide_floating_preview(true);
                     return LRESULT(0);
                 }
-                let Some(path) = resolve_quicklook_selected_path(fg_hwnd) else {
+                if fg_hwnd == 0 {
+                    return LRESULT(0);
+                }
+                let Some(path) = resolve_quicklook_selected_path_for_tab(fg_hwnd, active_tab_hwnd)
+                else {
                     return LRESULT(0);
                 };
                 runtime.floating_owner_hwnd.set(fg_hwnd);

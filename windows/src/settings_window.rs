@@ -131,7 +131,9 @@ impl SettingsWindow {
     /// Sends a `HostToUi` message to the Settings WebView2 instance if initialized.
     pub fn send_to_ui(&self, msg: &HostToUi) {
         #[cfg(windows)]
-        if let Some(wv) = self.inner.webview.borrow().as_ref() {
+        if let Ok(guard) = self.inner.webview.try_borrow()
+            && let Some(wv) = guard.as_ref()
+        {
             let _ = wv.post_message(msg);
         }
         #[cfg(not(windows))]
@@ -196,7 +198,8 @@ impl SettingsWindow {
 #[cfg(windows)]
 impl Drop for SettingsWindow {
     fn drop(&mut self) {
-        if let Some(mut wv) = self.inner.webview.borrow_mut().take() {
+        let wv = self.inner.webview.borrow_mut().take();
+        if let Some(mut wv) = wv {
             wv.close();
         }
         if let Some(hwnd) = self.hwnd() {
@@ -602,7 +605,9 @@ mod windows_impl {
 
         match msg {
             WM_CLOSE => {
-                if let Some(wv) = inner.webview.borrow().as_ref() {
+                if let Ok(guard) = inner.webview.try_borrow()
+                    && let Some(wv) = guard.as_ref()
+                {
                     let _ = wv.set_visible(false);
                 }
                 unsafe {
@@ -611,7 +616,9 @@ mod windows_impl {
                 LRESULT(0)
             }
             WM_SETFOCUS => {
-                if let Some(wv) = inner.webview.borrow().as_ref() {
+                if let Ok(guard) = inner.webview.try_borrow()
+                    && let Some(wv) = guard.as_ref()
+                {
                     let _ = wv.focus();
                 }
                 LRESULT(0)
@@ -621,7 +628,9 @@ mod windows_impl {
                 unsafe {
                     let _ = GetClientRect(hwnd, &mut rect);
                 }
-                if let Some(wv) = inner.webview.borrow().as_ref() {
+                if let Ok(guard) = inner.webview.try_borrow()
+                    && let Some(wv) = guard.as_ref()
+                {
                     let _ = wv.resize(rect.right.max(1), rect.bottom.max(1));
                 }
                 LRESULT(0)

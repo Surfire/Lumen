@@ -55,18 +55,48 @@ pub fn is_disallowed_explorer_ancestor_class(class: &str) -> bool {
     )
 }
 
+/// Returns `true` when `vk_code`/`scan_code` represents a Spacebar press in `WH_KEYBOARD_LL`,
+/// covering both physical `VK_SPACE` (`0x20`) and RDP/IME `VK_PACKET` (`0xE7`) delivering `' '` (`0x20`).
+pub fn is_quicklook_space_key(vk_code: u32, scan_code: u32) -> bool {
+    vk_code == 0x20 || is_quicklook_packet_space(vk_code, scan_code)
+}
+
+/// Returns `true` when `vk_code`/`scan_code` is a `VK_PACKET` (`0xE7`) Unicode space (`' '`, `0x20`)
+/// emitted by RDP clients in Unicode keyboard mode.
+pub fn is_quicklook_packet_space(vk_code: u32, scan_code: u32) -> bool {
+    vk_code == 0xE7 && scan_code == 0x20
+}
+
 /// Resolves the currently selected file or folder path from the active Explorer or Desktop
 /// window (`fg_hwnd`) without triggering cloud placeholder hydration.
 pub fn resolve_quicklook_selected_path(fg_hwnd: isize) -> Option<PathBuf> {
+    resolve_quicklook_selected_path_for_tab(fg_hwnd, 0)
+}
+
+/// Resolves the currently selected file or folder path from a specific Explorer tab (`active_tab_hwnd`)
+/// or Desktop window (`fg_hwnd`) without triggering cloud placeholder hydration.
+pub fn resolve_quicklook_selected_path_for_tab(
+    fg_hwnd: isize,
+    active_tab_hwnd: isize,
+) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        win32::resolve_quicklook_selected_path(fg_hwnd)
+        win32::resolve_quicklook_selected_path_for_tab(fg_hwnd, active_tab_hwnd)
     }
     #[cfg(not(windows))]
     {
-        let _ = fg_hwnd;
+        let _ = (fg_hwnd, active_tab_hwnd);
         None
     }
+}
+
+/// Updates hook-side state of the floating QuickLook window so `Space` and `Esc` close it
+/// even when OS foreground lock keeps Explorer active or focus is inside an embedded iframe.
+pub fn set_quicklook_floating_preview_state(floating_hwnd: isize, active_from_explorer: bool) {
+    #[cfg(windows)]
+    win32::set_floating_preview_state(floating_hwnd, active_from_explorer);
+    #[cfg(not(windows))]
+    let _ = (floating_hwnd, active_from_explorer);
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -74,6 +104,7 @@ pub fn resolve_quicklook_selected_path(fg_hwnd: isize) -> Option<PathBuf> {
 struct SpaceInterceptGuard {
     active: std::sync::atomic::AtomicBool,
     pressed_ms: std::sync::atomic::AtomicU64,
+    verify_physical_down: std::sync::atomic::AtomicBool,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -84,6 +115,7 @@ impl SpaceInterceptGuard {
         Self {
             active: std::sync::atomic::AtomicBool::new(false),
             pressed_ms: std::sync::atomic::AtomicU64::new(0),
+            verify_physical_down: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -92,9 +124,11 @@ impl SpaceInterceptGuard {
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
-    fn arm(&self, now_ms: u64) {
+    fn arm(&self, now_ms: u64, is_packet: bool) {
         self.pressed_ms
             .store(now_ms, std::sync::atomic::Ordering::Release);
+        self.verify_physical_down
+            .store(!is_packet, std::sync::atomic::Ordering::Release);
         self.active
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -104,7 +138,12 @@ impl SpaceInterceptGuard {
             return false;
         }
         let pressed_at = self.pressed_ms.load(std::sync::atomic::Ordering::Acquire);
-        if now_ms.saturating_sub(pressed_at) >= Self::MAX_HOLD_MS || !key_still_down {
+        let verify_physical = self
+            .verify_physical_down
+            .load(std::sync::atomic::Ordering::Acquire);
+        if now_ms.saturating_sub(pressed_at) >= Self::MAX_HOLD_MS
+            || (verify_physical && !key_still_down)
+        {
             self.active
                 .store(false, std::sync::atomic::Ordering::Release);
             return false;
@@ -177,27 +216,35 @@ mod win32 {
     use super::*;
     use std::mem::size_of;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::time::Instant;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
+        GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_PACKET, VK_RWIN, VK_SHIFT,
+        VK_SPACE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, FindWindowExW, GA_PARENT, GUI_INMENUMODE, GUI_POPUPMENUMODE,
+        CallNextHookEx, FindWindowExW, GA_PARENT, GA_ROOT, GUI_INMENUMODE, GUI_POPUPMENUMODE,
         GUI_SYSTEMMENUMODE, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow,
-        GetGUIThreadInfo, GetWindowThreadProcessId, HHOOK, IsWindowVisible, KBDLLHOOKSTRUCT,
-        PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-        WM_SYSKEYUP,
+        GetGUIThreadInfo, GetWindowThreadProcessId, HHOOK, IsChild, IsWindowVisible,
+        KBDLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+        WM_KEYDOWN, WM_KEYUP, WM_SYSKEYUP,
     };
     use windows_core::{PCWSTR, w};
 
     static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
     static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
     static HOOK_TRIGGER_MSG: AtomicU32 = AtomicU32::new(0);
+    static FLOATING_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
+    static FLOATING_PREVIEW_FROM_EXPLORER: AtomicBool = AtomicBool::new(false);
     static HOOK_EPOCH: OnceLock<Instant> = OnceLock::new();
     static INTERCEPTED_SPACE: SpaceInterceptGuard = SpaceInterceptGuard::new();
+
+    pub(super) fn set_floating_preview_state(floating_hwnd: isize, active_from_explorer: bool) {
+        FLOATING_PREVIEW_HWND.store(floating_hwnd, Ordering::Release);
+        FLOATING_PREVIEW_FROM_EXPLORER.store(active_from_explorer, Ordering::Release);
+    }
 
     fn monotonic_ms() -> u64 {
         let epoch = HOOK_EPOCH.get_or_init(Instant::now);
@@ -229,6 +276,8 @@ mod win32 {
         HOOK_HANDLE.store(0, Ordering::Release);
         HOOK_TARGET_HWND.store(0, Ordering::Release);
         HOOK_TRIGGER_MSG.store(0, Ordering::Release);
+        FLOATING_PREVIEW_HWND.store(0, Ordering::Release);
+        FLOATING_PREVIEW_FROM_EXPLORER.store(false, Ordering::Release);
         INTERCEPTED_SPACE.clear();
     }
 
@@ -314,6 +363,20 @@ mod win32 {
             .then_some(fallback_gui)
     }
 
+    fn focused_explorer_tab_hwnd(fg_hwnd: HWND, focus_hwnd: HWND) -> Option<HWND> {
+        let mut cur = focus_hwnd;
+        for _ in 0..12 {
+            if cur.is_invalid() || cur == fg_hwnd {
+                break;
+            }
+            if window_class_name(cur) == "ShellTabWindowClass" {
+                return Some(cur);
+            }
+            cur = unsafe { GetAncestor(cur, GA_PARENT) };
+        }
+        None
+    }
+
     fn has_disallowed_explorer_ancestor(fg_hwnd: HWND, focus_hwnd: HWND) -> bool {
         let mut cur = focus_hwnd;
         for _ in 0..8 {
@@ -330,14 +393,17 @@ mod win32 {
         false
     }
 
-    pub(super) fn resolve_quicklook_selected_path(fg_hwnd: isize) -> Option<PathBuf> {
+    pub(super) fn resolve_quicklook_selected_path_for_tab(
+        fg_hwnd: isize,
+        active_tab_hwnd: isize,
+    ) -> Option<PathBuf> {
         if fg_hwnd == 0 {
             return None;
         }
         let hwnd = HWND(fg_hwnd as *mut core::ffi::c_void);
         let class = window_class_name(hwnd);
         if is_explorer_window_class(&class) {
-            crate::selection::query_explorer_selected_paths(fg_hwnd)
+            crate::selection::query_explorer_selected_paths_for_tab(fg_hwnd, active_tab_hwnd)
                 .into_iter()
                 .next()
         } else if is_desktop_shell_class(&class) && has_shelldll_defview_child(hwnd) {
@@ -374,25 +440,71 @@ mod win32 {
         let msg = wparam.0 as u32;
 
         if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-            if kb.vkCode == VK_SPACE.0 as u32 {
+            if is_quicklook_space_key(kb.vkCode, kb.scanCode) {
                 INTERCEPTED_SPACE.clear();
             }
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
 
-        if msg != WM_KEYDOWN || kb.vkCode != VK_SPACE.0 as u32 || any_modifier_down() {
+        if msg != WM_KEYDOWN || any_modifier_down() {
+            return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+        }
+
+        let is_space = is_quicklook_space_key(kb.vkCode, kb.scanCode);
+        let is_escape = kb.vkCode == VK_ESCAPE.0 as u32;
+        if !is_space && !is_escape {
+            return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+        }
+
+        let preview_open = FLOATING_PREVIEW_FROM_EXPLORER.load(Ordering::Acquire);
+        if is_escape && !preview_open {
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
 
         let now_ms = monotonic_ms();
-        let space_still_down = unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) < 0 };
-        if INTERCEPTED_SPACE.should_suppress_repeat(now_ms, space_still_down) {
-            return LRESULT(1);
+        let is_packet = is_quicklook_packet_space(kb.vkCode, kb.scanCode);
+        if is_space {
+            let space_still_down = !is_packet && unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) < 0 };
+            if INTERCEPTED_SPACE.should_suppress_repeat(now_ms, space_still_down) {
+                return LRESULT(1);
+            }
         }
 
         let fg_hwnd = unsafe { GetForegroundWindow() };
         if fg_hwnd.is_invalid() {
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+        }
+
+        let target_raw = HOOK_TARGET_HWND.load(Ordering::Acquire);
+        let trigger_msg = HOOK_TRIGGER_MSG.load(Ordering::Acquire);
+        if preview_open {
+            let ph_raw = FLOATING_PREVIEW_HWND.load(Ordering::Acquire);
+            let in_floating = ph_raw != 0 && {
+                let ph = HWND(ph_raw as *mut core::ffi::c_void);
+                fg_hwnd == ph
+                    || unsafe { GetAncestor(fg_hwnd, GA_ROOT) } == ph
+                    || unsafe { IsChild(ph, fg_hwnd).as_bool() }
+            };
+            if in_floating {
+                if target_raw != 0
+                    && trigger_msg != 0
+                    && unsafe {
+                        PostMessageW(
+                            Some(HWND(target_raw as *mut core::ffi::c_void)),
+                            trigger_msg,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    }
+                    .is_ok()
+                {
+                    if is_space {
+                        INTERCEPTED_SPACE.arm(now_ms, is_packet);
+                    }
+                    return LRESULT(1);
+                }
+                return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+            }
         }
 
         let fg_class = window_class_name(fg_hwnd);
@@ -410,9 +522,28 @@ mod win32 {
             || gui.flags.contains(GUI_POPUPMENUMODE)
             || gui.flags.contains(GUI_SYSTEMMENUMODE)
             || !gui.hwndMenuOwner.is_invalid();
-        if !gui.hwndCaret.is_invalid() {
+        if in_menu_mode || !gui.hwndCaret.is_invalid() {
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
+
+        if is_escape {
+            if target_raw != 0
+                && trigger_msg != 0
+                && unsafe {
+                    PostMessageW(
+                        Some(HWND(target_raw as *mut core::ffi::c_void)),
+                        trigger_msg,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                }
+                .is_ok()
+            {
+                return LRESULT(1);
+            }
+            return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+        }
+
         let focus_class = if gui.hwndFocus.is_invalid() {
             String::new()
         } else {
@@ -429,8 +560,12 @@ mod win32 {
             return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
         }
 
-        let target_raw = HOOK_TARGET_HWND.load(Ordering::Acquire);
-        let trigger_msg = HOOK_TRIGGER_MSG.load(Ordering::Acquire);
+        let active_tab_raw = if is_explorer_window_class(&fg_class) && !gui.hwndFocus.is_invalid() {
+            focused_explorer_tab_hwnd(fg_hwnd, gui.hwndFocus).map_or(0, |h| h.0 as isize)
+        } else {
+            0
+        };
+
         if target_raw != 0
             && trigger_msg != 0
             && unsafe {
@@ -438,12 +573,12 @@ mod win32 {
                     Some(HWND(target_raw as *mut core::ffi::c_void)),
                     trigger_msg,
                     WPARAM(fg_hwnd.0 as usize),
-                    LPARAM(0),
+                    LPARAM(active_tab_raw),
                 )
             }
             .is_ok()
         {
-            INTERCEPTED_SPACE.arm(now_ms);
+            INTERCEPTED_SPACE.arm(now_ms, is_packet);
             return LRESULT(1);
         }
 
@@ -507,13 +642,29 @@ mod tests {
 
         let guard = SpaceInterceptGuard::new();
         // Repeated press inside hold window while key is down is suppressed.
-        guard.arm(100);
+        guard.arm(100, false);
         assert!(guard.should_suppress_repeat(250, true));
         // Auto-heals if WM_KEYUP was lost and key is no longer physically down.
         assert!(!guard.should_suppress_repeat(300, false));
         // Auto-heals if hold exceeds MAX_HOLD_MS.
-        guard.arm(1000);
+        guard.arm(1000, false);
         assert!(!guard.should_suppress_repeat(2500, true));
+
+        // VK_PACKET Space from RDP suppresses repeat even when GetAsyncKeyState is false,
+        // clears cleanly on WM_KEYUP, and still self-heals on hold timeout.
+        assert!(is_quicklook_space_key(0x20, 0));
+        assert!(is_quicklook_space_key(0x20, 0x39));
+        assert!(is_quicklook_space_key(0xE7, 0x20));
+        assert!(is_quicklook_packet_space(0xE7, 0x20));
+        assert!(!is_quicklook_space_key(0xE7, 0x41));
+        assert!(!is_quicklook_space_key(0x41, 0x20));
+
+        guard.arm(2000, true);
+        assert!(guard.should_suppress_repeat(2100, false));
+        guard.clear();
+        assert!(!guard.should_suppress_repeat(2150, false));
+        guard.arm(3000, true);
+        assert!(!guard.should_suppress_repeat(4500, false));
     }
 
     #[test]
@@ -570,6 +721,9 @@ mod tests {
             assert!(!hook.is_installed());
             assert!(resolve_quicklook_selected_path(0).is_none());
             assert!(resolve_quicklook_selected_path(1234).is_none());
+            assert!(resolve_quicklook_selected_path_for_tab(0, 0).is_none());
+            assert!(resolve_quicklook_selected_path_for_tab(1234, 5678).is_none());
+            set_quicklook_floating_preview_state(0, false);
         }
     }
 }

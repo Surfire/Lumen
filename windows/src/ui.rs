@@ -6,6 +6,9 @@ const APP_JS: &str = include_str!("../ui/app.js");
 const SETTINGS_HTML: &str = include_str!("../ui/settings.html");
 const SETTINGS_CSS: &str = include_str!("../ui/settings.css");
 const SETTINGS_JS: &str = include_str!("../ui/settings.js");
+const PREVIEW_HTML: &str = include_str!("../ui/preview.html");
+const PREVIEW_CSS: &str = include_str!("../ui/preview.css");
+const PREVIEW_JS: &str = include_str!("../ui/preview.js");
 const LUMEN_ICON_PNG: &[u8] = include_bytes!("../assets/lumen-64.png");
 
 const UI_CSP_HEADER: &str = "default-src 'self'; img-src 'self' https://lumen-local.invalid data:; style-src 'self'; script-src 'self'; frame-src https://lumen-local.invalid; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
@@ -26,6 +29,9 @@ pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "settings.html" => Some(("text/html; charset=utf-8", SETTINGS_HTML.as_bytes())),
         "settings.css" => Some(("text/css; charset=utf-8", SETTINGS_CSS.as_bytes())),
         "settings.js" => Some(("text/javascript; charset=utf-8", SETTINGS_JS.as_bytes())),
+        "preview" | "preview.html" => Some(("text/html; charset=utf-8", PREVIEW_HTML.as_bytes())),
+        "preview.css" => Some(("text/css; charset=utf-8", PREVIEW_CSS.as_bytes())),
+        "preview.js" => Some(("text/javascript; charset=utf-8", PREVIEW_JS.as_bytes())),
         "lumen-icon.png" => Some(("image/png", LUMEN_ICON_PNG)),
         _ => None,
     }
@@ -89,6 +95,25 @@ mod tests {
         assert_eq!(settings_js_mime, "text/javascript; charset=utf-8");
         assert!(!settings_js_bytes.is_empty());
 
+        let (preview_html_mime, preview_html_bytes) =
+            serve_ui_asset("/preview.html").expect("preview.html resolves");
+        assert_eq!(preview_html_mime, "text/html; charset=utf-8");
+        assert!(!preview_html_bytes.is_empty());
+        let (preview_alias_mime, preview_alias_bytes) =
+            serve_ui_asset("preview").expect("preview path alias resolves");
+        assert_eq!(preview_alias_mime, preview_html_mime);
+        assert_eq!(preview_alias_bytes, preview_html_bytes);
+
+        let (preview_css_mime, preview_css_bytes) =
+            serve_ui_asset("/preview.css").expect("preview.css resolves");
+        assert_eq!(preview_css_mime, "text/css; charset=utf-8");
+        assert!(!preview_css_bytes.is_empty());
+
+        let (preview_js_mime, preview_js_bytes) =
+            serve_ui_asset("/preview.js").expect("preview.js resolves");
+        assert_eq!(preview_js_mime, "text/javascript; charset=utf-8");
+        assert!(!preview_js_bytes.is_empty());
+
         let (icon_mime, icon_bytes) =
             serve_ui_asset("/lumen-icon.png").expect("lumen-icon.png resolves");
         assert_eq!(icon_mime, "image/png");
@@ -121,6 +146,7 @@ mod tests {
                 "settings.css",
                 "settings.js",
             ),
+            ("preview.html", PREVIEW_HTML, "preview.css", "preview.js"),
         ] {
             assert!(html.contains("http-equiv=\"Content-Security-Policy\""));
             assert!(html.contains(csp), "{name} missing strict CSP");
@@ -141,7 +167,11 @@ mod tests {
             assert_no_external_http_urls(name, html);
         }
 
-        for (name, css) in [("styles.css", STYLES_CSS), ("settings.css", SETTINGS_CSS)] {
+        for (name, css) in [
+            ("styles.css", STYLES_CSS),
+            ("settings.css", SETTINGS_CSS),
+            ("preview.css", PREVIEW_CSS),
+        ] {
             let lower_css = css.to_ascii_lowercase();
             assert!(!lower_css.contains("@import"), "{name} must not @import");
             assert!(
@@ -164,6 +194,9 @@ mod tests {
 
         assert_no_external_http_urls("app.js", APP_JS);
         assert_no_external_http_urls("settings.js", SETTINGS_JS);
+        assert_no_external_http_urls("preview.js", PREVIEW_JS);
+        assert!(PREVIEW_CSS.to_ascii_lowercase().contains("#f7f3ec"));
+        assert!(PREVIEW_CSS.to_ascii_lowercase().contains("#1c1b18"));
     }
 
     #[test]
@@ -282,5 +315,35 @@ mod tests {
         assert!(SETTINGS_HTML.contains("Gemini"));
         assert!(SETTINGS_HTML.contains("打造"));
         assert!(!SETTINGS_JS.contains("if (!recordingHotkey || isImeActive(e))"));
+
+        for id in [
+            "ql-frame",
+            "ql-pdf-prev",
+            "ql-pdf-indicator",
+            "ql-pdf-next",
+            "ql-open-btn",
+            "ql-close-btn",
+            "ql-hydrate-btn",
+            "ql-cancel-btn",
+        ] {
+            assert!(PREVIEW_HTML.contains(id), "preview.html missing #{id}");
+        }
+        assert!(PREVIEW_HTML.contains("sandbox=\"allow-scripts\""));
+        assert!(PREVIEW_JS.contains("chrome.webview"));
+        assert!(PREVIEW_JS.contains("postMessage"));
+        for msg_type in [
+            "\"floating_preview_update\"",
+            "\"floating_preview_ready\"",
+            "\"preview_pdf_page\"",
+            "\"hydrate_and_preview\"",
+            "\"cancel_preview_hydration\"",
+            "\"close_floating_preview\"",
+            "\"run_context_action\"",
+        ] {
+            assert!(
+                PREVIEW_JS.contains(msg_type),
+                "preview.js missing message type {msg_type}"
+            );
+        }
     }
 }

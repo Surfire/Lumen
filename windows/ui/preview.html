@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https://lumen-local.invalid data:; style-src 'self'; script-src 'self'; frame-src https://lumen-local.invalid; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />
+  <title>Lumen QuickLook</title>
+  <link rel="stylesheet" href="preview.css" />
+  <script defer src="preview.js"></script>
+</head>
+<body>
+  <div id="ql-shell" class="ql-shell">
+    <header class="ql-header">
+      <div class="ql-title-wrap">
+        <span id="ql-format-badge" class="ql-format-badge" hidden></span>
+        <span id="ql-title" class="ql-title">QuickLook</span>
+        <span id="ql-match-badge" class="ql-match-badge" hidden></span>
+      </div>
+
+      <div id="ql-pdf-nav" class="ql-pdf-nav" role="navigation" hidden>
+        <button id="ql-pdf-prev" class="ql-nav-btn" type="button" title="上一页" aria-label="上一页">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M10 3.5L5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <span id="ql-pdf-indicator" class="ql-pdf-indicator"></span>
+        <button id="ql-pdf-next" class="ql-nav-btn" type="button" title="下一页" aria-label="下一页">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="ql-header-actions">
+        <button id="ql-open-btn" class="ql-btn ql-btn--primary" type="button" title="打开 (Enter)" hidden>
+          <span id="ql-open-label">打开</span>
+          <kbd>Enter</kbd>
+        </button>
+        <button id="ql-close-btn" class="ql-icon-btn" type="button" title="关闭 (Space / Esc)" aria-label="关闭">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="ql-sheets" class="ql-sheets" role="tablist" hidden></div>
+
+    <main id="ql-body" class="ql-body">
+      <div id="ql-loading" class="ql-state-card" hidden>
+        <div class="ql-spinner" aria-hidden="true"></div>
+        <div id="ql-loading-text" class="ql-state-title"></div>
+        <div id="ql-loading-path" class="ql-state-path"></div>
+      </div>
+
+      <iframe
+        id="ql-frame"
+        class="ql-frame"
+        title="QuickLook Preview"
+        sandbox="allow-scripts"
+        referrerpolicy="no-referrer"
+        hidden
+      ></iframe>
+
+      <div id="ql-placeholder" class="ql-state-card" hidden>
+        <div class="ql-cloud-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <path d="M6.8 18h10.7a4 4 0 0 0 .4-7.98A5.5 5.5 0 0 0 7.1 8.6a4.2 4.2 0 0 0-.3 9.4Z" fill="currentColor" opacity="0.16"/>
+            <path d="M6.8 18h10.7a4 4 0 0 0 .4-7.98A5.5 5.5 0 0 0 7.1 8.6a4.2 4.2 0 0 0-.3 9.4Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <span id="ql-placeholder-badge" class="ql-cloud-pill"></span>
+        <div id="ql-placeholder-name" class="ql-state-title"></div>
+        <div id="ql-placeholder-provider" class="ql-state-meta"></div>
+        <div id="ql-placeholder-path" class="ql-state-path"></div>
+        <div id="ql-placeholder-note" class="ql-state-note"></div>
+        <button id="ql-hydrate-btn" class="ql-primary-btn" type="button">同步并预览</button>
+      </div>
+
+      <div id="ql-downloading" class="ql-state-card" hidden>
+        <div class="ql-spinner" aria-hidden="true"></div>
+        <span id="ql-downloading-provider" class="ql-cloud-pill"></span>
+        <div id="ql-downloading-name" class="ql-state-title"></div>
+        <div class="ql-progress-wrap">
+          <progress id="ql-download-progress" class="ql-download-progress" max="100"></progress>
+          <span id="ql-download-pct" class="ql-download-pct"></span>
+        </div>
+        <div id="ql-downloading-path" class="ql-state-path"></div>
+        <button id="ql-cancel-btn" class="ql-btn" type="button">取消</button>
+      </div>
+
+      <div id="ql-unavailable" class="ql-state-card" hidden>
+        <div id="ql-unavailable-title" class="ql-state-title"></div>
+        <div id="ql-unavailable-reason" class="ql-state-note"></div>
+        <div id="ql-unavailable-path" class="ql-state-path"></div>
+        <button id="ql-unavailable-open-btn" class="ql-btn ql-btn--primary" type="button" hidden>使用默认应用打开</button>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

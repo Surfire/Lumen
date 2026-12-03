@@ -17,6 +17,7 @@ pub mod paths;
 pub mod preview;
 pub mod protocol;
 pub mod quick_switch;
+pub mod quicklook;
 pub mod scripts;
 pub mod search;
 pub mod security;

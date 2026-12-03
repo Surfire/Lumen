@@ -3487,10 +3487,9 @@ fn validate_safe_http_url(raw: &str) -> Option<(String, String, String)> {
     let lower = trimmed.to_ascii_lowercase();
     let (scheme, after_scheme) = if let Some(rest) = lower.strip_prefix("https://") {
         ("HTTPS", &trimmed[8..8 + rest.len()])
-    } else if let Some(rest) = lower.strip_prefix("http://") {
-        ("HTTP", &trimmed[7..7 + rest.len()])
     } else {
-        return None;
+        let rest = lower.strip_prefix("http://")?;
+        ("HTTP", &trimmed[7..7 + rest.len()])
     };
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.starts_with(['.', ':']) || authority.contains('@') {

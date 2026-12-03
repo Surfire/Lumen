@@ -281,7 +281,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.
 
 ### 5. Further Documentation & Verification Gates
 
-- **Site & Community**: [Landing Page](https://surfire.github.io/Lumen/) · [GitHub Discussions](https://github.com/Surfire/Lumen/discussions) · [Contributing Guide](CONTRIBUTING.md)
+- **Site & Community**: [Landing Page](https://surfire.github.io/Lumen/) · [GitHub Discussions](https://github.com/Surfire/Lumen/discussions) · [Contributing Guide](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 - **User Guides**: [Offline Semantics](docs/offline-gemma.md) · [Multimodal Image Search](docs/offline-image-search.md) · [Translation & Q&A Providers](docs/TRANSLATION.md) · [Upgrading & Rollback](docs/UPGRADING.md)
 - **Engineering & Benchmarks**: [Architecture](docs/ARCHITECTURE.md) · [Benchmark Protocol](docs/BENCHMARK.md) · [Compatibility](docs/COMPATIBILITY.md) · [Releasing Guide](docs/RELEASING.md) · [Changelog](CHANGELOG.md) · [Third-Party Licenses](THIRD_PARTY.md)
 
@@ -304,4 +304,7 @@ python3 scripts/smoke-install-app.py
 
 </details>
 
-Released under the [MIT License](LICENSE). Independently built with inspiration from Tinycast, Oil Find, DigUp, and Luminator Index.
+## License & Trademark Notice
+
+- **Source Code**: Released under the [MIT License](LICENSE). Independently built with inspiration from Tinycast, Oil Find, DigUp, and Luminator Index.
+- **Name & Official Icon**: The MIT License applies to the source code and does not grant trademark or branding rights. The **Lumen** name and official application icon/logo assets (including `app/Assets/`, `windows/assets/`, and `assets/readme/lumen-logo.png`) are reserved for official releases published from `Surfire/Lumen`. Third-party forks, redistributions, or commercial derivatives must use a distinct name and icon and must not imply official endorsement.

@@ -2338,6 +2338,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func startAutomaticUpdates() {
+        #if LUMEN_SMOKE
+        if smoke == nil {
+            LauncherUpdater.cleanupStaleBackups()
+        }
+        #else
+        LauncherUpdater.cleanupStaleBackups()
+        #endif
         updateSettings.startAutomaticChecks()
         updateSettings.$release.dropFirst().sink { [weak self] _ in
             self?.scheduleStatusMenuUpdate()

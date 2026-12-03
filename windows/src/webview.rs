@@ -154,7 +154,7 @@ fn parse_single_byte_range(header: &str, total_len: usize) -> Option<ParsedByteR
     ))
 }
 
-/// Resolves a WebView2 request, including lazy per-page PDF rasterization outside the mutex.
+/// Resolves a WebView2 request, including lock-free UI_ORIGIN assets and lazy per-page PDF rasterization outside the mutex.
 pub fn resolve_virtual_request_lazy(
     uri: &str,
     range_header: Option<&str>,
@@ -162,6 +162,25 @@ pub fn resolve_virtual_request_lazy(
 ) -> VirtualResponse {
     if !is_allowed_webview_url(uri) {
         return VirtualResponse::forbidden();
+    }
+    if let Some(subpath) = extract_origin_subpath(uri, UI_ORIGIN) {
+        if has_invalid_subpath(subpath) {
+            return VirtualResponse::forbidden();
+        }
+        let asset_path = if subpath.is_empty() {
+            "index.html"
+        } else {
+            subpath
+        };
+        return match crate::ui::serve_ui_asset(asset_path) {
+            Some((mime, bytes)) => {
+                let csp = mime
+                    .starts_with("text/html")
+                    .then_some(crate::ui::ui_csp_header());
+                VirtualResponse::ok(mime, bytes.to_vec(), csp)
+            }
+            None => VirtualResponse::not_found(),
+        };
     }
     if let Some(subpath) = extract_origin_subpath(uri, PREVIEW_ORIGIN)
         && !subpath.is_empty()
@@ -987,5 +1006,12 @@ mod tests {
             &shared,
         );
         assert_eq!(external.status, 403);
+
+        // UI_ORIGIN assets must resolve without acquiring the preview registry mutex.
+        let _held_guard = shared.lock().unwrap();
+        let ui_resp =
+            resolve_virtual_request_lazy(&format!("{UI_ORIGIN}/index.html"), None, &shared);
+        assert_eq!(ui_resp.status, 200);
+        assert!(!ui_resp.body.is_empty());
     }
 }

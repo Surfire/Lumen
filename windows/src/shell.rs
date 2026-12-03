@@ -204,6 +204,7 @@ pub enum HostEffect {
         locale: String,
         floating: bool,
         allow_cloud_download: bool,
+        debounce_ms: u64,
     },
     StartPreviewHydration {
         generation: u64,
@@ -1312,7 +1313,7 @@ impl HostCore {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             app_build: option_env!("LUMEN_BUILD_NUMBER")
                 .or_else(|| option_env!("GITHUB_RUN_NUMBER"))
-                .unwrap_or("55")
+                .unwrap_or("56")
                 .to_string(),
             theme_mode: self.settings.theme_mode.clone(),
             dark_mode: self.effective_dark_mode(),
@@ -2327,7 +2328,7 @@ impl HostCore {
             if let Some(path) = self.selected_preview_path() {
                 self.preview_sheet_index = 0;
                 self.preview_pdf_page = 0;
-                effects.extend(self.open_floating_preview_for_path(path, false));
+                effects.extend(self.open_floating_preview_with_debounce(path, false, false, 75));
             } else {
                 self.cancel_preview_render();
                 self.floating_preview_open = false;
@@ -2892,6 +2893,16 @@ impl HostCore {
         allow_cloud_download: bool,
         from_explorer: bool,
     ) -> Vec<HostEffect> {
+        self.open_floating_preview_with_debounce(path, allow_cloud_download, from_explorer, 0)
+    }
+
+    fn open_floating_preview_with_debounce(
+        &mut self,
+        path: String,
+        allow_cloud_download: bool,
+        from_explorer: bool,
+        debounce_ms: u64,
+    ) -> Vec<HostEffect> {
         self.floating_preview_from_explorer = from_explorer;
         if let Some(reason) =
             unsupported_quicklook_preview_reason_localized(Path::new(&path), &self.locale)
@@ -2949,6 +2960,7 @@ impl HostCore {
             locale: self.locale.clone(),
             floating: true,
             allow_cloud_download,
+            debounce_ms,
         });
         effects
     }
@@ -3177,6 +3189,7 @@ impl HostCore {
             locale: self.locale.clone(),
             floating,
             allow_cloud_download: false,
+            debounce_ms: 0,
         });
         effects
     }
@@ -3247,6 +3260,7 @@ impl HostCore {
             locale: self.locale.clone(),
             floating,
             allow_cloud_download: false,
+            debounce_ms: 0,
         });
         effects
     }
@@ -3554,6 +3568,15 @@ impl HostCore {
         path: String,
         allow_cloud_download: bool,
     ) -> Vec<HostEffect> {
+        self.open_inline_preview_with_debounce(path, allow_cloud_download, 0)
+    }
+
+    fn open_inline_preview_with_debounce(
+        &mut self,
+        path: String,
+        allow_cloud_download: bool,
+        debounce_ms: u64,
+    ) -> Vec<HostEffect> {
         if let Some(reason) =
             unsupported_quicklook_preview_reason_localized(Path::new(&path), &self.locale)
         {
@@ -3584,6 +3607,7 @@ impl HostCore {
                 locale: self.locale.clone(),
                 floating: false,
                 allow_cloud_download,
+                debounce_ms,
             },
         ]
     }
@@ -3649,13 +3673,17 @@ impl HostCore {
             self.cancel_preview_render();
             self.overlay = OverlayState::None;
             self.preview_state = PreviewUiState::Hidden;
-            return vec![HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
-                state: PreviewUiState::Hidden,
-            })];
+            return vec![
+                HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                    state: PreviewUiState::Hidden,
+                }),
+                self.state_update_effect(),
+                HostEffect::ResizePanel,
+            ];
         };
         self.preview_sheet_index = 0;
         self.preview_pdf_page = 0;
-        self.open_inline_preview_for_path(path, false)
+        self.open_inline_preview_with_debounce(path, false, 75)
     }
 
     fn clipboard_item_preview_path(&self, row: &ResultRow) -> Option<String> {
@@ -5145,7 +5173,7 @@ mod windows_host {
     };
     use crate::hotkey::HotKeyRegistration;
     use crate::icons::load_embedded_app_icon;
-    use crate::preview::{hydrate_cloud_placeholder, render_quicklook_preview_with_options};
+    use crate::preview::hydrate_cloud_placeholder;
     use crate::protocol::{IndexStatusView, ScriptOutputView};
     use crate::quicklook::{
         QuickLookHook, resolve_quicklook_selected_path_for_tab,
@@ -5292,6 +5320,7 @@ mod windows_host {
         locale: String,
         floating: bool,
         allow_cloud_download: bool,
+        debounce_ms: u64,
     }
 
     struct AiStreamMsg {
@@ -6951,10 +6980,32 @@ mod windows_host {
                             if shutdown_flag.load(Ordering::Acquire) {
                                 return;
                             }
-                            match guard.take() {
-                                Some(job) => job,
-                                None => continue,
+                            let Some(mut candidate) = guard.take() else {
+                                continue;
+                            };
+                            // Coalesce rapid arrow-key navigation so skipped Word/PDF files are never parsed.
+                            while candidate.debounce_ms > 0
+                                && !shutdown_flag.load(Ordering::Acquire)
+                            {
+                                let wait_dur = Duration::from_millis(candidate.debounce_ms);
+                                let (next_guard, timeout_res) =
+                                    match cvar.wait_timeout(guard, wait_dur) {
+                                        Ok(pair) => pair,
+                                        Err(poison) => poison.into_inner(),
+                                    };
+                                guard = next_guard;
+                                if shutdown_flag.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if let Some(newer) = guard.take() {
+                                    candidate = newer;
+                                    continue;
+                                }
+                                if timeout_res.timed_out() {
+                                    break;
+                                }
                             }
+                            candidate
                         };
 
                         if shutdown_flag.load(Ordering::Acquire)
@@ -6963,26 +7014,39 @@ mod windows_host {
                             continue;
                         }
 
-                        let outcome = {
-                            let mut reg_guard = match registry.lock() {
-                                Ok(g) => g,
-                                Err(poison) => poison.into_inner(),
-                            };
-                            render_quicklook_preview_with_options(
+                        // Render into a thread-local staged registry without holding the shared
+                        // WebView2 resource mutex so the UI thread never blocks on disk/ZIP/DOCX work.
+                        let mut staged = crate::preview::PreviewResourceRegistry::new();
+                        let Some(outcome) =
+                            crate::preview::render_quicklook_preview_with_options_cancellable(
                                 Path::new(&job.path),
                                 job.query.as_deref(),
-                                &mut reg_guard,
+                                &mut staged,
                                 job.sheet_index,
                                 job.page,
                                 &job.locale,
                                 Some(&engine),
+                                Some((preview_gen.as_ref(), job.generation)),
                             )
+                        else {
+                            continue;
                         };
 
                         if shutdown_flag.load(Ordering::Acquire)
                             || preview_gen.load(Ordering::Acquire) != job.generation
                         {
                             continue;
+                        }
+
+                        {
+                            let mut reg_guard = match registry.lock() {
+                                Ok(g) => g,
+                                Err(poison) => poison.into_inner(),
+                            };
+                            if preview_gen.load(Ordering::Acquire) != job.generation {
+                                continue;
+                            }
+                            reg_guard.merge_from(staged);
                         }
 
                         let _ = tx.send(PreviewWorkerMsg::Render(PreviewRenderResultMsg {
@@ -8171,6 +8235,7 @@ mod windows_host {
                         locale,
                         floating,
                         allow_cloud_download,
+                        debounce_ms,
                     } => {
                         self.schedule_preview_render(PreviewRenderJob {
                             generation,
@@ -8181,6 +8246,7 @@ mod windows_host {
                             locale,
                             floating,
                             allow_cloud_download,
+                            debounce_ms,
                         });
                     }
                     HostEffect::StartPreviewHydration {
@@ -10077,6 +10143,7 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
             locale,
             floating,
             allow_cloud_download,
+            ..
         } = eff
         {
             let outcome = {
@@ -13307,5 +13374,102 @@ mod tests {
             e,
             HostEffect::OpenSettingsWindow(Some(tab)) if tab == "snippets"
         )));
+    }
+
+    #[test]
+    fn inline_preview_selection_move_debounces_and_syncs_state_on_non_file_row() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+        let f1 = temp.0.join("a.docx");
+        let f2 = temp.0.join("b.docx");
+        fs::write(&f1, b"dummy").unwrap();
+        fs::write(&f2, b"dummy").unwrap();
+
+        core.results = vec![
+            ResultRow {
+                id: "f1".to_string(),
+                kind: ResultKind::File,
+                title: "a.docx".to_string(),
+                subtitle: temp.0.display().to_string(),
+                path: Some(f1.display().to_string()),
+                availability: Some("local".to_string()),
+                category_badge: None,
+                icon_data_uri: None,
+                symbol: None,
+                snippet: None,
+                has_preview: true,
+                highlight_ranges: Vec::new(),
+            },
+            ResultRow {
+                id: "f2".to_string(),
+                kind: ResultKind::File,
+                title: "b.docx".to_string(),
+                subtitle: temp.0.display().to_string(),
+                path: Some(f2.display().to_string()),
+                availability: Some("local".to_string()),
+                category_badge: None,
+                icon_data_uri: None,
+                symbol: None,
+                snippet: None,
+                has_preview: true,
+                highlight_ranges: Vec::new(),
+            },
+            ResultRow {
+                id: "app1".to_string(),
+                kind: ResultKind::App,
+                title: "Notepad".to_string(),
+                subtitle: "App".to_string(),
+                path: None,
+                availability: None,
+                category_badge: None,
+                icon_data_uri: None,
+                symbol: None,
+                snippet: None,
+                has_preview: false,
+                highlight_ranges: Vec::new(),
+            },
+        ];
+        core.selected_index = 0;
+
+        // Direct Ctrl+Y toggle uses debounce_ms = 0 (instant open).
+        let open_effs = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+        assert!(open_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::StartPreviewRender {
+                floating: false,
+                debounce_ms: 0,
+                ..
+            }
+        )));
+
+        // ArrowDown to next file uses debounce_ms > 0 to coalesce rapid Word switching.
+        let move_effs = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+        assert!(move_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::StartPreviewRender {
+                floating: false,
+                debounce_ms: 75,
+                ..
+            }
+        )));
+
+        // ArrowDown onto a non-file row emits Hidden + StateUpdate + ResizePanel so UI never spins.
+        let non_file_effs = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+        assert!(non_file_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+                state: PreviewUiState::Hidden
+            })
+        )));
+        assert!(
+            non_file_effs
+                .iter()
+                .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+        );
+        assert!(
+            non_file_effs
+                .iter()
+                .any(|e| matches!(e, HostEffect::ResizePanel))
+        );
     }
 }

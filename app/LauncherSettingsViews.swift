@@ -1711,6 +1711,14 @@ private struct LauncherUpdateControls: View {
                         .foregroundStyle(SettingsTheme.green)
                 }
 
+                if updates.isAdHocBuild {
+                    Text(model.t("自动更新会原地替换当前应用，不会产生重复副本；若希望更新后免重复授予文件夹权限，可在终端运行一次 scripts/setup-local-signing.sh 绑定本机签名证书。",
+                                 "Updates replace this app in place without creating duplicates. Run scripts/setup-local-signing.sh once if you want macOS to preserve folder permissions across ad-hoc updates."))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(SettingsTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if let lastCheck = updates.lastUpdateCheckAt {
                     Text(model.t("上次检查：\(Self.checkDateFormatter.string(from: lastCheck))",
                                  "Last checked: \(Self.checkDateFormatter.string(from: lastCheck))"))

@@ -155,6 +155,49 @@ def exercise(work, keychain, password):
                 )
             fixtures.installer.verify_bundle(ad_hoc_app)
             print(f'PASS: ad-hoc-fallback — {expected}')
+
+            # Verify ad-hoc community build supports verified in-place atomic swap + SHA-256 check.
+            ad_hoc_base = work / 'ad-hoc-base/Lumen.app'
+            command('/usr/bin/ditto', BUILT, ad_hoc_base)
+            p_base = info(ad_hoc_base)
+            p_base.update(CFBundleVersion='20', CFBundleShortVersionString='0.4.0')
+            (ad_hoc_base / 'Contents/Info.plist').write_bytes(plistlib.dumps(p_base))
+            command('/usr/bin/codesign', '--force', '--sign', '-', '--deep', str(ad_hoc_base))
+
+            ad_hoc_new = work / 'ad-hoc-new/Lumen.app'
+            command('/usr/bin/ditto', BUILT, ad_hoc_new)
+            p_new = info(ad_hoc_new)
+            p_new.update(CFBundleVersion='21', CFBundleShortVersionString='0.5.0')
+            (ad_hoc_new / 'Contents/Info.plist').write_bytes(plistlib.dumps(p_new))
+            command('/usr/bin/codesign', '--force', '--sign', '-', '--deep', str(ad_hoc_new))
+            with zipfile.ZipFile(public / 'ad-hoc-upgrade.zip', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                for path in [ad_hoc_new, *sorted(ad_hoc_new.rglob('*'))]:
+                    archive.write(path, path.relative_to(ad_hoc_new.parent))
+            ad_hoc_sha = digest('ad-hoc-upgrade.zip')
+            (public / 'ad-hoc-install.json').write_bytes(json.dumps(
+                dict(version='0.5.0', build='21', url=f'{base}/ad-hoc-upgrade.zip', sha256=ad_hoc_sha, notes='Community RC')
+            ).encode())
+            (public / 'ad-hoc-bad-sha.json').write_bytes(json.dumps(
+                dict(version='0.5.0', build='21', url=f'{base}/ad-hoc-upgrade.zip', sha256='0' * 64, notes='Bad SHA')
+            ).encode())
+
+            ad_hoc_target = work / 'ad-hoc-in-place/Applications/Lumen.app'
+            command('/usr/bin/ditto', ad_hoc_base, ad_hoc_target)
+            bad_res = subprocess.run(
+                [ad_hoc_target / 'Contents/MacOS/Lumen', '--updater-smoke', f'{base}/ad-hoc-bad-sha.json', 'ad-hoc-in-place'],
+                text=True, capture_output=True, timeout=30
+            )
+            assert bad_res.returncode == 1 and 'SHA-256 does not match' in (bad_res.stdout + bad_res.stderr), (
+                bad_res.returncode, bad_res.stdout, bad_res.stderr
+            )
+            ok_res = subprocess.run(
+                [ad_hoc_target / 'Contents/MacOS/Lumen', '--updater-smoke', f'{base}/ad-hoc-install.json', 'ad-hoc-in-place'],
+                text=True, capture_output=True, timeout=30
+            )
+            ok_out = ok_res.stdout + ok_res.stderr
+            assert ok_res.returncode == 0 and 'Installed ad-hoc 0.5.0 (build 21)' in ok_out, (ok_res.returncode, ok_out)
+            assert info(ad_hoc_target)['CFBundleVersion'] == '21', info(ad_hoc_target)
+            print('PASS: ad-hoc-in-place — Installed ad-hoc 0.5.0 (build 21)')
         finally:
             server.shutdown()
             thread.join()

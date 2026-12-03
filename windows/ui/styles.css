@@ -539,7 +539,8 @@ kbd {
   background: var(--surface-elevated);
 }
 
-.row-icon--settings {
+.row-icon--settings,
+.row-icon--cmd {
   background: var(--accent-soft);
   color: var(--accent);
   border: 1px solid var(--accent-border);
@@ -655,14 +656,16 @@ kbd {
 }
 
 .row-badge--settings,
-.row-badge--img {
+.row-badge--img,
+.row-badge--cmd {
   background: var(--accent-soft);
   color: var(--accent);
   border: 1px solid var(--accent-border);
   font-weight: 600;
 }
 
-.row-badge--img {
+.row-badge--img,
+.row-badge--cmd {
   font-family: var(--font-mono);
   letter-spacing: 0.25px;
 }

@@ -1,6 +1,6 @@
 # Lumen Engineering & Anti-Over-Defense Guidelines
 
-This repository implements **Lumen** (`v0.5+`), a native macOS search launcher and local file/document/multimodal index built with Rust (`src/`) and AppKit/SwiftUI (`app/`).
+This repository implements **Lumen** (`v0.5+`), a cross-platform native search launcher and local file/document/multimodal index built with a shared Rust engine (`src/`), a native macOS app (`app/`, AppKit/SwiftUI), and a native Windows launcher (`windows/`).
 
 ## 6 Anti-Over-Defense Red Lines (Mandatory)
 
@@ -37,9 +37,17 @@ Before writing code for any new feature, new setting/command, data-model change,
 3. **Minimum Information Content (Delete Before Adding)**: Can smart defaults + deleting legacy code solve the user pain without adding new settings toggles, text fields, dialogs, or child processes? Hide power-user overrides behind progressive disclosure.
 4. **Kernel-Anchored Boundaries & Controlled Growth**: Are security/cloud/network boundaries anchored in real OS attributes (`SF_DATALESS`, `fstatfs` `f_fstypename`, leaf certificate DER) rather than path-string guesses? Keep new subsystem orchestration cohesive in its own module rather than expanding God objects like `app/LumenApp.swift`.
 
+## Cross-Platform Parity & Live GUI Verification
+
+- **Feature & UX parity**: Keep user-facing features and interactive polish aligned across macOS (`app/`) and Windows (`windows/`); never silently ship a degraded Windows fallback or omit core parity items without explicit user approval.
+- **Single owner for interactive flows**: Keep tightly coupled GUI interaction flows (global hotkeys, window focus/input reset, QuickLook/PDF preview, clipboard preview, settings/indexing responsiveness) under a single platform owner rather than splitting across disconnected workers.
+- **Live OS check vs. compile green**: Strictly distinguish **compile / Rust unit-test green** from **live OS interactive verification**. Never report Windows GUI interactions as verified based solely on cross-compilation, CI, or Rust unit tests. Before cutting an RC/release, run live target-OS interactive checks (macOS desktop + Windows desktop/RDP, covering no stray console window, hotkey wake/recording, QuickLook/PDF preview, clipboard preview, and indexing responsiveness) or explicitly list unverified GUI items as pending live testing.
+
 ## Verification Gates
 
 Run all relevant checks before reporting `worker_done`:
+
+### macOS (`src/` + `app/`)
 
 ```sh
 cargo fmt --check
@@ -53,5 +61,14 @@ python3 scripts/smoke-relaunch.py target/Lumen.app
 python3 scripts/smoke-translation.py
 ```
 
+### Windows (`windows/`)
+
+```sh
+cargo fmt --manifest-path windows/Cargo.toml --check
+cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path windows/Cargo.toml --locked
+```
+
+- On Windows, verify packaging with `scripts/build-win-installer.ps1` and perform live desktop/RDP GUI interaction checks before releasing.
 - Keep all existing comments/docstrings unrelated to your changes intact.
 - Never `git push` or touch unrelated branches (`lumen/*`).

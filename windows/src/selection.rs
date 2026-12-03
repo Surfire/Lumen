@@ -618,7 +618,7 @@ mod win32 {
             };
 
             if class_name == "CabinetWClass" || class_name == "ExploreWClass" {
-                let paths = query_explorer_selected_paths(target_hwnd);
+                let paths = query_explorer_selected_paths(target_hwnd, 0);
                 if !paths.is_empty() {
                     return SelectionProbe::Captured(CapturedContext::SelectedFiles {
                         paths,

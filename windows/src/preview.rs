@@ -2392,7 +2392,6 @@ enum PdfRenderOutcome {
         total_pages: usize,
     },
     PasswordProtected,
-    TooLarge,
     Unavailable,
 }
 
@@ -5117,10 +5116,11 @@ mod win_native {
         }
         if target_page > 200 {
             for extra in [target_page.saturating_sub(1), target_page, target_page + 1] {
-                if extra >= 1 && extra <= total_pages {
-                    if let Some(dims) = query_pdf_page_dims(&doc, extra) {
-                        page_sizes[extra - 1] = dims;
-                    }
+                if extra >= 1
+                    && extra <= total_pages
+                    && let Some(dims) = query_pdf_page_dims(&doc, extra)
+                {
+                    page_sizes[extra - 1] = dims;
                 }
             }
         }

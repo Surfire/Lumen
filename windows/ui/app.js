@@ -753,6 +753,34 @@
       ]);
     }
 
+    if (kind === "command_hint") {
+      return createSvgElement("0 0 16 16", [
+        {
+          tag: "rect",
+          attrs: {
+            x: "2",
+            y: "2.5",
+            width: "12",
+            height: "11",
+            rx: "2.2",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.2",
+          },
+        },
+        {
+          attrs: {
+            d: "M4.8 6l2.3 2-2.3 2M8.4 10h2.8",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.25",
+            "stroke-linecap": "round",
+            "stroke-linejoin": "round",
+          },
+        },
+      ]);
+    }
+
     return createSvgElement("0 0 16 16", [
       {
         attrs: {
@@ -1091,6 +1119,7 @@
     const iconWrap = document.createElement("div");
     iconWrap.className = "row-icon" +
       (row.kind === "settings" ? " row-icon--settings" : "") +
+      (row.kind === "command_hint" ? " row-icon--cmd" : "") +
       (isClipImg ? " row-icon--thumb" : "");
     if (iconUri) {
       iconWrap.classList.add("has-img");
@@ -1147,6 +1176,7 @@
       const catBadge = document.createElement("span");
       catBadge.className = "row-badge" +
         (row.kind === "settings" ? " row-badge--settings" : "") +
+        (row.kind === "command_hint" ? " row-badge--cmd" : "") +
         (isClipboardImageBadge(row.category_badge) ? " row-badge--img" : "") +
         (isClipboardFilesBadge(row.category_badge) ? " row-badge--files" : "");
       catBadge.textContent = row.category_badge;
@@ -1781,6 +1811,14 @@
 
   function syncQueryFromHost(hostQuery) {
     const q = String(hostQuery || "");
+    if (q === "" && dom.searchInput.value !== "") {
+      pendingQueries.length = 0;
+      dom.searchInput.value = "";
+      lastSentQuery = "";
+      state.navigatedSelection = false;
+      return;
+    }
+
     const echoIdx = pendingQueries.indexOf(q);
     if (echoIdx !== -1) {
       pendingQueries.splice(0, echoIdx + 1);
@@ -1795,6 +1833,12 @@
       dom.searchInput.value = q;
       lastSentQuery = q;
       state.navigatedSelection = false;
+      if (q.length > 0) {
+        dom.searchInput.focus();
+        if (typeof dom.searchInput.setSelectionRange === "function") {
+          dom.searchInput.setSelectionRange(q.length, q.length);
+        }
+      }
     }
   }
 
@@ -2259,6 +2303,20 @@
       return;
     }
 
+    // Quick copy name (Ctrl+Shift+C) / copy path (Ctrl+Alt+C)
+    if (!isAiStreamOpen() && !isScriptOutputOpen()) {
+      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && lower === "c") {
+        e.preventDefault();
+        postToHost({ type: "run_quick_action", action_id: "copy_name" });
+        return;
+      }
+      if (e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && lower === "c") {
+        e.preventDefault();
+        postToHost({ type: "run_quick_action", action_id: "copy_path" });
+        return;
+      }
+    }
+
     // Focus search input cleanly on Ctrl+L
     if (e.ctrlKey && !e.altKey && !e.metaKey && lower === "l") {
       e.preventDefault();
@@ -2365,9 +2423,18 @@
       return;
     }
 
-    // Scope into folder (Tab)
+    // Scope into folder or complete command hint (Tab)
     if (key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
       const selected = state.results[state.selectedIndex];
+      if (selected && selected.kind === "command_hint") {
+        e.preventDefault();
+        postToHost({
+          type: "activate",
+          index: state.selectedIndex,
+          alternate: false,
+        });
+        return;
+      }
       if (isFolderRow(selected)) {
         e.preventDefault();
         postToHost({

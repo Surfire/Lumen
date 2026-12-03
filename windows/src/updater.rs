@@ -4,6 +4,7 @@ use crate::gemma_runtime::{
     StreamWriteSpec, is_non_resident_or_reparse, normalize_sha256_hex, sha256_file_stream,
     verify_file_size_and_sha256, winhttp_download_bytes, winhttp_stream_download,
 };
+use crate::settings::UpdateChannel;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering as CmpOrdering;
@@ -16,10 +17,16 @@ pub use crate::gemma_runtime::{ValidatedDownloadUrl, validate_download_url};
 /// Default GitHub Releases manifest feed URL for Windows Lumen builds.
 pub const DEFAULT_UPDATE_FEED_URL: &str =
     "https://github.com/Surfire/Lumen/releases/latest/download/lumen-update-windows.json";
+/// GitHub Releases API URL used to discover prerelease manifests when `UpdateChannel::Prerelease` is selected.
+pub const DEFAULT_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/Surfire/Lumen/releases?per_page=10";
 /// Maximum update manifest payload size (`256 KiB`).
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+/// Maximum GitHub Releases API JSON payload size (`1 MiB`).
+pub const MAX_RELEASES_API_BYTES: usize = 1024 * 1024;
 /// Maximum verified Windows installer payload size (`256 MiB`).
 pub const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
+const WINDOWS_MANIFEST_ASSET_NAME: &str = "lumen-update-windows.json";
 
 /// Windows release manifest published alongside GitHub Release artifacts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,10 +289,70 @@ pub fn parse_release_manifest(
     Ok(manifest)
 }
 
-/// Evaluates manifest JSON bytes against `current_version`.
-pub fn evaluate_manifest_bytes(
+#[derive(Deserialize)]
+struct GitHubReleaseAsset {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubReleaseEntry {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GitHubReleaseAsset>,
+}
+
+/// Selects the download URL for `asset_name` from the highest eligible SemVer release in GitHub Releases JSON.
+pub fn select_manifest_url_from_releases_json(
+    bytes: &[u8],
+    channel: UpdateChannel,
+    asset_name: &str,
+    allow_loopback_http: bool,
+) -> Result<Option<String>> {
+    ensure!(
+        bytes.len() <= MAX_RELEASES_API_BYTES,
+        "releases API payload exceeded {MAX_RELEASES_API_BYTES} bytes limit"
+    );
+    let releases: Vec<GitHubReleaseEntry> =
+        serde_json::from_slice(bytes).context("invalid GitHub releases JSON")?;
+
+    let mut best: Option<(SemVer, String)> = None;
+    for release in releases {
+        if release.draft || (channel == UpdateChannel::Stable && release.prerelease) {
+            continue;
+        }
+        let Ok(ver) = parse_semver(&release.tag_name) else {
+            continue;
+        };
+        if channel == UpdateChannel::Stable && !ver.pre.is_empty() {
+            continue;
+        }
+        let Some(asset) = release.assets.into_iter().find(|a| {
+            a.name == asset_name
+                && validate_download_url(&a.browser_download_url, allow_loopback_http).is_ok()
+        }) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(best_ver, _)| ver > *best_ver) {
+            best = Some((ver, asset.browser_download_url));
+        }
+    }
+
+    Ok(best.map(|(_, url)| url))
+}
+
+/// Evaluates manifest JSON bytes against `current_version` using the specified [`UpdateChannel`].
+pub fn evaluate_manifest_bytes_for_channel(
     bytes: &[u8],
     current_version: &str,
+    channel: UpdateChannel,
     allow_loopback_http: bool,
 ) -> UpdateCheckOutcome {
     if let Err(err) = parse_semver(current_version) {
@@ -295,6 +362,15 @@ pub fn evaluate_manifest_bytes(
         Ok(m) => m,
         Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
     };
+    if channel == UpdateChannel::Stable
+        && let Ok(manifest_ver) = parse_semver(&manifest.version)
+        && !manifest_ver.pre.is_empty()
+    {
+        return UpdateCheckOutcome::UpToDate {
+            current: current_version.to_string(),
+            latest: current_version.to_string(),
+        };
+    }
     if is_newer_version(&manifest.version, current_version) {
         UpdateCheckOutcome::Available(manifest)
     } else {
@@ -303,6 +379,20 @@ pub fn evaluate_manifest_bytes(
             latest: manifest.version,
         }
     }
+}
+
+/// Evaluates manifest JSON bytes against `current_version` on the stable channel.
+pub fn evaluate_manifest_bytes(
+    bytes: &[u8],
+    current_version: &str,
+    allow_loopback_http: bool,
+) -> UpdateCheckOutcome {
+    evaluate_manifest_bytes_for_channel(
+        bytes,
+        current_version,
+        UpdateChannel::Stable,
+        allow_loopback_http,
+    )
 }
 
 /// Streams `path` once and verifies its SHA-256 digest matches `expected_sha256`.
@@ -327,6 +417,28 @@ pub fn validate_downloaded_installer(path: &Path, manifest: &WindowsReleaseManif
     verify_file_size_and_sha256(path, manifest.size, &manifest.sha256)
 }
 
+fn fetch_and_evaluate_manifest(
+    url: &str,
+    current_version: &str,
+    channel: UpdateChannel,
+    cancel: &AtomicBool,
+    allow_loopback_http: bool,
+) -> UpdateCheckOutcome {
+    let parsed = match validate_download_url(url, allow_loopback_http) {
+        Ok(u) => u,
+        Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
+    };
+    match winhttp_download_bytes(&parsed, MAX_MANIFEST_BYTES, cancel, allow_loopback_http) {
+        Ok(bytes) => evaluate_manifest_bytes_for_channel(
+            &bytes,
+            current_version,
+            channel,
+            allow_loopback_http,
+        ),
+        Err(err) => UpdateCheckOutcome::Error(err.to_string()),
+    }
+}
+
 /// Checks `feed_url` (defaulting to [`DEFAULT_UPDATE_FEED_URL`]) over HTTPS via WinHTTP.
 pub fn check_for_updates(feed_url: Option<&str>, current_version: &str) -> UpdateCheckOutcome {
     check_for_updates_with_options(feed_url, current_version, false)
@@ -338,19 +450,79 @@ pub fn check_for_updates_with_options(
     current_version: &str,
     allow_loopback_http: bool,
 ) -> UpdateCheckOutcome {
+    check_for_updates_for_channel(
+        feed_url,
+        current_version,
+        UpdateChannel::Stable,
+        allow_loopback_http,
+    )
+}
+
+/// Checks for updates on `channel` (`Stable` manifest feed or `Prerelease` GitHub Releases API).
+pub fn check_for_updates_for_channel(
+    feed_override: Option<&str>,
+    current_version: &str,
+    channel: UpdateChannel,
+    allow_loopback_http: bool,
+) -> UpdateCheckOutcome {
     if let Err(err) = parse_semver(current_version) {
         return UpdateCheckOutcome::Error(format!("invalid current version: {err}"));
     }
-    let url = feed_url.unwrap_or(DEFAULT_UPDATE_FEED_URL);
-    let parsed = match validate_download_url(url, allow_loopback_http) {
+    let cancel = AtomicBool::new(false);
+    if let Some(url) = feed_override {
+        return fetch_and_evaluate_manifest(
+            url,
+            current_version,
+            channel,
+            &cancel,
+            allow_loopback_http,
+        );
+    }
+    if channel == UpdateChannel::Stable {
+        return fetch_and_evaluate_manifest(
+            DEFAULT_UPDATE_FEED_URL,
+            current_version,
+            channel,
+            &cancel,
+            allow_loopback_http,
+        );
+    }
+
+    let api_parsed = match validate_download_url(DEFAULT_RELEASES_API_URL, allow_loopback_http) {
         Ok(u) => u,
         Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
     };
-    let cancel = AtomicBool::new(false);
-    match winhttp_download_bytes(&parsed, MAX_MANIFEST_BYTES, &cancel, allow_loopback_http) {
-        Ok(bytes) => evaluate_manifest_bytes(&bytes, current_version, allow_loopback_http),
-        Err(err) => UpdateCheckOutcome::Error(err.to_string()),
-    }
+    let releases_bytes = match winhttp_download_bytes(
+        &api_parsed,
+        MAX_RELEASES_API_BYTES,
+        &cancel,
+        allow_loopback_http,
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
+    };
+    let manifest_url = match select_manifest_url_from_releases_json(
+        &releases_bytes,
+        channel,
+        WINDOWS_MANIFEST_ASSET_NAME,
+        allow_loopback_http,
+    ) {
+        Ok(Some(url)) => url,
+        Ok(None) => {
+            return UpdateCheckOutcome::UpToDate {
+                current: current_version.to_string(),
+                latest: current_version.to_string(),
+            };
+        }
+        Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
+    };
+    fetch_and_evaluate_manifest(
+        &manifest_url,
+        current_version,
+        channel,
+        &cancel,
+        allow_loopback_http,
+    )
 }
 
 /// Downloads the Windows installer described by `manifest` into `dest_dir` using WinHTTP
@@ -693,5 +865,237 @@ mod tests {
         let err_outcome = UpdateCheckOutcome::Error("manifest sha256 must be 64 hex".to_string());
         assert!(localized_update_status_message(&err_outcome, true).contains("检查更新失败"));
         assert!(localize_updater_error("SHA-256 mismatch for file", true).contains("SHA-256"));
+    }
+
+    #[test]
+    fn select_manifest_url_from_releases_json_filters_drafts_channels_and_unsafe_urls() {
+        let releases_json = br#"[
+            {
+                "tag_name": "v2.0.0",
+                "draft": true,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "lumen-update-windows.json",
+                        "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v2.0.0/lumen-update-windows.json"
+                    }
+                ]
+            },
+            {
+                "tag_name": "v1.1.0-rc.2",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {
+                        "name": "lumen-update-windows.json",
+                        "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v1.1.0-rc.2/lumen-update-windows.json"
+                    }
+                ]
+            },
+            {
+                "tag_name": "v1.0.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "other.json",
+                        "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v1.0.0/other.json"
+                    },
+                    {
+                        "name": "lumen-update-windows.json",
+                        "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v1.0.0/lumen-update-windows.json"
+                    }
+                ]
+            }
+        ]"#;
+
+        // Draft v2.0.0 ignored; prerelease v1.1.0-rc.2 ignored on Stable -> picks v1.0.0.
+        assert_eq!(
+            select_manifest_url_from_releases_json(
+                releases_json,
+                UpdateChannel::Stable,
+                "lumen-update-windows.json",
+                false
+            )
+            .unwrap()
+            .as_deref(),
+            Some(
+                "https://github.com/Surfire/Lumen/releases/download/v1.0.0/lumen-update-windows.json"
+            )
+        );
+
+        // On Prerelease, RC v1.1.0-rc.2 > v1.0.0 -> picks v1.1.0-rc.2.
+        assert_eq!(
+            select_manifest_url_from_releases_json(
+                releases_json,
+                UpdateChannel::Prerelease,
+                "lumen-update-windows.json",
+                false
+            )
+            .unwrap()
+            .as_deref(),
+            Some(
+                "https://github.com/Surfire/Lumen/releases/download/v1.1.0-rc.2/lumen-update-windows.json"
+            )
+        );
+
+        // When GA > RC exists (1.1.0 > 1.1.0-rc.2), Prerelease selects GA.
+        let ga_gt_rc = br#"[
+            {
+                "tag_name": "v1.1.0-rc.2",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {
+                        "name": "lumen-update-windows.json",
+                        "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v1.1.0-rc.2/lumen-update-windows.json"
+                    }
+                ]
+            },
+            {
+                "tag_name": "v1.1.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "lumen-update-windows.json",
+                        "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v1.1.0/lumen-update-windows.json"
+                    }
+                ]
+            }
+        ]"#;
+        assert_eq!(
+            select_manifest_url_from_releases_json(
+                ga_gt_rc,
+                UpdateChannel::Prerelease,
+                "lumen-update-windows.json",
+                false
+            )
+            .unwrap()
+            .as_deref(),
+            Some(
+                "https://github.com/Surfire/Lumen/releases/download/v1.1.0/lumen-update-windows.json"
+            )
+        );
+
+        // Unsafe http:// URLs are rejected; loopback http:// is only allowed when flag is true.
+        let unsafe_urls = br#"[
+            {
+                "tag_name": "v1.3.0-rc.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {
+                        "name": "lumen-update-windows.json",
+                        "browser_download_url": "http://evil.example.com/lumen-update-windows.json"
+                    }
+                ]
+            },
+            {
+                "tag_name": "v1.2.0-rc.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {
+                        "name": "lumen-update-windows.json",
+                        "browser_download_url": "http://127.0.0.1:41234/lumen-update-windows.json"
+                    }
+                ]
+            }
+        ]"#;
+        assert_eq!(
+            select_manifest_url_from_releases_json(
+                unsafe_urls,
+                UpdateChannel::Prerelease,
+                "lumen-update-windows.json",
+                false
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            select_manifest_url_from_releases_json(
+                unsafe_urls,
+                UpdateChannel::Prerelease,
+                "lumen-update-windows.json",
+                true
+            )
+            .unwrap()
+            .as_deref(),
+            Some("http://127.0.0.1:41234/lumen-update-windows.json")
+        );
+    }
+
+    #[test]
+    fn evaluate_manifest_bytes_for_channel_respects_stable_and_prerelease_rules() {
+        let sha = "e".repeat(64);
+        let rc_manifest = format!(
+            r#"{{
+                "version": "0.9.0-rc.1",
+                "build": "90",
+                "url": "https://github.com/Surfire/Lumen/releases/download/v0.9.0-rc.1/Lumen-0.9.0-rc.1-win64-setup.exe",
+                "sha256": "{sha}",
+                "size": 2048,
+                "notes": "RC build"
+            }}"#
+        );
+
+        // Stable rejects prerelease manifest versions even when SemVer is newer.
+        assert_eq!(
+            evaluate_manifest_bytes_for_channel(
+                rc_manifest.as_bytes(),
+                "0.8.0",
+                UpdateChannel::Stable,
+                false
+            ),
+            UpdateCheckOutcome::UpToDate {
+                current: "0.8.0".to_string(),
+                latest: "0.8.0".to_string(),
+            }
+        );
+
+        // Prerelease accepts newer prerelease manifest versions.
+        let available = evaluate_manifest_bytes_for_channel(
+            rc_manifest.as_bytes(),
+            "0.8.0",
+            UpdateChannel::Prerelease,
+            false,
+        );
+        assert!(matches!(available, UpdateCheckOutcome::Available(_)));
+
+        // Prerelease does not downgrade from GA 0.9.0 to 0.9.0-rc.1.
+        assert_eq!(
+            evaluate_manifest_bytes_for_channel(
+                rc_manifest.as_bytes(),
+                "0.9.0",
+                UpdateChannel::Prerelease,
+                false
+            ),
+            UpdateCheckOutcome::UpToDate {
+                current: "0.9.0".to_string(),
+                latest: "0.9.0-rc.1".to_string(),
+            }
+        );
+
+        // Stable upgrades an RC installation to a GA release.
+        let ga_manifest = format!(
+            r#"{{
+                "version": "0.9.0",
+                "build": "95",
+                "url": "https://github.com/Surfire/Lumen/releases/download/v0.9.0/Lumen-0.9.0-win64-setup.exe",
+                "sha256": "{sha}",
+                "size": 2048,
+                "notes": "GA build"
+            }}"#
+        );
+        assert!(matches!(
+            evaluate_manifest_bytes_for_channel(
+                ga_manifest.as_bytes(),
+                "0.9.0-rc.1",
+                UpdateChannel::Stable,
+                false
+            ),
+            UpdateCheckOutcome::Available(_)
+        ));
     }
 }

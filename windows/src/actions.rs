@@ -8,6 +8,15 @@ use anyhow::{Result, bail};
 pub enum ActionOutcome {
     NoOp,
     DismissPanel,
+    FillQuery(String),
+    CopyText {
+        text: String,
+        toast: String,
+    },
+    DeferredShellAction {
+        action_id: String,
+        path: String,
+    },
     Toast {
         message: String,
         is_error: bool,
@@ -155,13 +164,13 @@ pub fn build_context_actions_localized(
             items.push(ContextActionItem {
                 id: "copy_path".to_string(),
                 label: t("复制路径", "Copy Path"),
-                shortcut: None,
+                shortcut: Some("Ctrl+Alt+C".to_string()),
                 destructive: false,
             });
             items.push(ContextActionItem {
                 id: "copy_name".to_string(),
                 label: t("复制名称", "Copy Name"),
-                shortcut: None,
+                shortcut: Some("Ctrl+Shift+C".to_string()),
                 destructive: false,
             });
             items
@@ -184,13 +193,13 @@ pub fn build_context_actions_localized(
             items.push(ContextActionItem {
                 id: "copy_name".to_string(),
                 label: t("复制名称", "Copy Name"),
-                shortcut: None,
+                shortcut: Some("Ctrl+Shift+C".to_string()),
                 destructive: false,
             });
             items.push(ContextActionItem {
                 id: "copy_path".to_string(),
                 label: t("复制目标路径", "Copy Target"),
-                shortcut: None,
+                shortcut: Some("Ctrl+Alt+C".to_string()),
                 destructive: false,
             });
             items
@@ -243,7 +252,7 @@ pub fn build_context_actions_localized(
             ContextActionItem {
                 id: "copy_path".to_string(),
                 label: t("复制路径", "Copy Path"),
-                shortcut: None,
+                shortcut: Some("Ctrl+Alt+C".to_string()),
                 destructive: false,
             },
         ],
@@ -333,6 +342,18 @@ pub fn build_context_actions_localized(
             shortcut: Some("Enter".to_string()),
             destructive: false,
         }],
+        ResultKind::CommandHint => {
+            if row.path.as_deref().is_some_and(|p| !p.is_empty()) {
+                vec![ContextActionItem {
+                    id: "fill_query".to_string(),
+                    label: t("填入指令前缀", "Fill Command Prefix"),
+                    shortcut: Some("Enter".to_string()),
+                    destructive: false,
+                }]
+            } else {
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -342,6 +363,16 @@ pub fn activate_result(
     default_action: DefaultFileAction,
     alternate: bool,
 ) -> Result<ActionOutcome> {
+    activate_result_localized(row, default_action, alternate, false)
+}
+
+/// Dispatches localized primary (`Enter`) or alternate (`Ctrl+Enter`) activation for a `ResultRow`.
+pub fn activate_result_localized(
+    row: &ResultRow,
+    default_action: DefaultFileAction,
+    alternate: bool,
+    is_zh: bool,
+) -> Result<ActionOutcome> {
     let target = row.path.as_deref().unwrap_or(row.title.as_str());
     match row.kind {
         ResultKind::File | ResultKind::QuickSwitchFolder => {
@@ -349,7 +380,7 @@ pub fn activate_result(
                 (DefaultFileAction::Open, false) | (DefaultFileAction::Reveal, true) => "open",
                 (DefaultFileAction::Reveal, false) | (DefaultFileAction::Open, true) => "reveal",
             };
-            execute_action(action_id, target)
+            execute_action_localized(action_id, target, is_zh)
         }
         ResultKind::App => {
             let action_id = if alternate && !is_uwp_target(target) {
@@ -357,16 +388,20 @@ pub fn activate_result(
             } else {
                 "launch_app"
             };
-            execute_action(action_id, target)
+            execute_action_localized(action_id, target, is_zh)
         }
-        ResultKind::Calculation | ResultKind::Dictionary => execute_action("copy_value", target),
+        ResultKind::Calculation | ResultKind::Dictionary => {
+            execute_action_localized("copy_value", target, is_zh)
+        }
         ResultKind::Snippet => Ok(ActionOutcome::ActivateSnippet(row.id.clone())),
         ResultKind::ClipboardItem => Ok(ActionOutcome::PasteClipboard {
             id: row.id.clone(),
             text: target.to_string(),
         }),
-        ResultKind::WebQuicklink | ResultKind::Bookmark => execute_action("open_url", target),
-        ResultKind::SystemAction => execute_action(&row.id, target),
+        ResultKind::WebQuicklink | ResultKind::Bookmark => {
+            execute_action_localized("open_url", target, is_zh)
+        }
+        ResultKind::SystemAction => execute_action_localized(&row.id, target, is_zh),
         ResultKind::WindowAction => Ok(ActionOutcome::RunWindowCommand(row.id.clone())),
         ResultKind::Script => Ok(ActionOutcome::RunScript(row.id.clone())),
         ResultKind::Translation => Ok(ActionOutcome::RunAi {
@@ -388,6 +423,10 @@ pub fn activate_result(
                 .map(str::to_string);
             Ok(ActionOutcome::OpenSettings(tab))
         }
+        ResultKind::CommandHint => match row.path.as_deref() {
+            Some(prefix) if !prefix.is_empty() => Ok(ActionOutcome::FillQuery(prefix.to_string())),
+            _ => Ok(ActionOutcome::NoOp),
+        },
     }
 }
 
@@ -400,12 +439,29 @@ pub fn open_validated_url(url: &str) -> Result<()> {
 
 /// Executes a named action against a result target path or identifier.
 pub fn execute_action(action_id: &str, path: &str) -> Result<ActionOutcome> {
+    execute_action_localized(action_id, path, false)
+}
+
+/// Executes a named action against a result target path or identifier with localized copy toasts.
+pub fn execute_action_localized(action_id: &str, path: &str, is_zh: bool) -> Result<ActionOutcome> {
     let trimmed = path.trim();
     match action_id {
+        "fill_query" => {
+            if trimmed.is_empty() {
+                Ok(ActionOutcome::NoOp)
+            } else {
+                Ok(ActionOutcome::FillQuery(path.to_string()))
+            }
+        }
         "preview" => {
             if trimmed.is_empty() {
                 return Ok(ActionOutcome::Toast {
-                    message: "No target path to preview".to_string(),
+                    message: if is_zh {
+                        "没有可预览的目标路径"
+                    } else {
+                        "No target path to preview"
+                    }
+                    .to_string(),
                     is_error: true,
                 });
             }
@@ -433,13 +489,17 @@ pub fn execute_action(action_id: &str, path: &str) -> Result<ActionOutcome> {
             } else {
                 validate_local_target(trimmed)?;
             }
-            windows_impl::shell_open(trimmed, None, None)?;
-            Ok(ActionOutcome::DismissPanel)
+            Ok(ActionOutcome::DeferredShellAction {
+                action_id: "open".to_string(),
+                path: trimmed.to_string(),
+            })
         }
         "launch_app" => {
             validate_app_target(trimmed)?;
-            windows_impl::shell_open(trimmed, None, None)?;
-            Ok(ActionOutcome::DismissPanel)
+            Ok(ActionOutcome::DeferredShellAction {
+                action_id: "launch_app".to_string(),
+                path: trimmed.to_string(),
+            })
         }
         "open_url" => {
             validate_http_url(trimmed)?;
@@ -493,22 +553,25 @@ pub fn execute_action(action_id: &str, path: &str) -> Result<ActionOutcome> {
         }
         "reveal" | "open_location" => {
             validate_local_target(trimmed)?;
-            windows_impl::reveal_in_explorer(trimmed)?;
-            Ok(ActionOutcome::DismissPanel)
+            Ok(ActionOutcome::DeferredShellAction {
+                action_id: action_id.to_string(),
+                path: trimmed.to_string(),
+            })
         }
         "open_terminal_here" => {
             validate_local_target(trimmed)?;
-            windows_impl::open_terminal_here(trimmed)?;
-            Ok(ActionOutcome::DismissPanel)
+            Ok(ActionOutcome::DeferredShellAction {
+                action_id: "open_terminal_here".to_string(),
+                path: trimmed.to_string(),
+            })
         }
         "copy_path" | "copy_value" | "copy" => {
             if trimmed.is_empty() {
                 bail!("nothing to copy");
             }
-            windows_impl::copy_to_clipboard(trimmed)?;
-            Ok(ActionOutcome::Toast {
-                message: format!("Copied: {}", truncate_for_toast(trimmed)),
-                is_error: false,
+            Ok(ActionOutcome::CopyText {
+                toast: format_copied_toast(trimmed, is_zh),
+                text: trimmed.to_string(),
             })
         }
         "copy_name" => {
@@ -516,37 +579,73 @@ pub fn execute_action(action_id: &str, path: &str) -> Result<ActionOutcome> {
                 bail!("nothing to copy");
             }
             let name = extract_copy_name(trimmed);
-            windows_impl::copy_to_clipboard(&name)?;
-            Ok(ActionOutcome::Toast {
-                message: format!("Copied: {}", truncate_for_toast(&name)),
-                is_error: false,
+            Ok(ActionOutcome::CopyText {
+                toast: format_copied_toast(&name, is_zh),
+                text: name,
             })
         }
-        "run_system" => execute_action(trimmed, ""),
-        "system:lock" | "lock" => {
-            windows_impl::lock_workstation()?;
-            Ok(ActionOutcome::DismissPanel)
-        }
-        "system:sleep" | "sleep" => {
-            windows_impl::sleep_system()?;
-            Ok(ActionOutcome::DismissPanel)
-        }
+        "run_system" => execute_action_localized(trimmed, "", is_zh),
+        "system:lock" | "lock" => Ok(ActionOutcome::DeferredShellAction {
+            action_id: "system:lock".to_string(),
+            path: String::new(),
+        }),
+        "system:sleep" | "sleep" => Ok(ActionOutcome::DeferredShellAction {
+            action_id: "system:sleep".to_string(),
+            path: String::new(),
+        }),
         "system:empty_trash" | "system:empty-trash" | "empty_trash" => {
             Ok(ActionOutcome::EmptyRecycleBin)
         }
-        "system:mute" | "mute" => {
-            windows_impl::set_system_mute(true)?;
-            Ok(ActionOutcome::DismissPanel)
-        }
-        "system:unmute" | "unmute" => {
-            windows_impl::set_system_mute(false)?;
-            Ok(ActionOutcome::DismissPanel)
-        }
+        "system:mute" | "mute" => Ok(ActionOutcome::DeferredShellAction {
+            action_id: "system:mute".to_string(),
+            path: String::new(),
+        }),
+        "system:unmute" | "unmute" => Ok(ActionOutcome::DeferredShellAction {
+            action_id: "system:unmute".to_string(),
+            path: String::new(),
+        }),
         other if other.starts_with("window:") => {
             Ok(ActionOutcome::RunWindowCommand(other.to_string()))
         }
         other if other.starts_with("script:") => Ok(ActionOutcome::RunScript(other.to_string())),
         other => bail!("unsupported action: {other}"),
+    }
+}
+
+/// Executes a validated OS/COM shell action outside UI `RefCell` borrows and the message pump.
+pub fn perform_deferred_shell_action(action_id: &str, path: &str) -> Result<()> {
+    let trimmed = path.trim();
+    match action_id {
+        "open" => {
+            if trimmed.is_empty() {
+                bail!("missing target path for open");
+            }
+            if is_http_like(trimmed) {
+                validate_http_url(trimmed)?;
+            } else if is_uwp_target(trimmed) {
+                validate_shell_apps_uri(trimmed)?;
+            } else {
+                validate_local_target(trimmed)?;
+            }
+            windows_impl::shell_open(trimmed, None, None)
+        }
+        "launch_app" => {
+            validate_app_target(trimmed)?;
+            windows_impl::shell_open(trimmed, None, None)
+        }
+        "reveal" | "open_location" => {
+            validate_local_target(trimmed)?;
+            windows_impl::reveal_in_explorer(trimmed)
+        }
+        "open_terminal_here" => {
+            validate_local_target(trimmed)?;
+            windows_impl::open_terminal_here(trimmed)
+        }
+        "system:lock" | "lock" => windows_impl::lock_workstation(),
+        "system:sleep" | "sleep" => windows_impl::sleep_system(),
+        "system:mute" | "mute" => windows_impl::set_system_mute(true),
+        "system:unmute" | "unmute" => windows_impl::set_system_mute(false),
+        other => bail!("unsupported deferred shell action: {other}"),
     }
 }
 
@@ -632,6 +731,15 @@ fn truncate_for_toast(text: &str) -> String {
     }
 }
 
+pub(crate) fn format_copied_toast(text: &str, is_zh: bool) -> String {
+    let preview = truncate_for_toast(text);
+    if is_zh {
+        format!("已复制：{preview}")
+    } else {
+        format!("Copied: {preview}")
+    }
+}
+
 #[cfg(not(windows))]
 mod windows_impl {
     use anyhow::{Result, bail};
@@ -646,10 +754,6 @@ mod windows_impl {
 
     pub fn open_terminal_here(_path: &str) -> Result<()> {
         bail!("Open terminal here is only supported on Windows")
-    }
-
-    pub fn copy_to_clipboard(_text: &str) -> Result<()> {
-        bail!("Win32 clipboard is only supported on Windows")
     }
 
     pub fn lock_workstation() -> Result<()> {
@@ -809,10 +913,6 @@ mod windows_impl {
             return Ok(());
         }
         shell_open("cmd.exe", Some("/K"), Some(&dir_str))
-    }
-
-    pub fn copy_to_clipboard(text: &str) -> Result<()> {
-        crate::clipboard::write_clipboard_text_with_seq(text).map(|_| ())
     }
 
     pub fn lock_workstation() -> Result<()> {
@@ -1018,10 +1118,13 @@ mod tests {
             Some("1200"),
             Some("Calc"),
         );
-        let res = activate_result(&calc_row, DefaultFileAction::Open, false);
-        if cfg!(not(windows)) {
-            assert!(res.is_err());
-        }
+        assert_eq!(
+            activate_result(&calc_row, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::CopyText {
+                text: "1200".to_string(),
+                toast: "Copied: 1200".to_string(),
+            }
+        );
 
         let web_row = row(
             ResultKind::WebQuicklink,
@@ -1151,10 +1254,13 @@ mod tests {
                 .iter()
                 .any(|a| a.id == "copy_value")
         );
-        let dict_res = activate_result(&dict, DefaultFileAction::Open, false);
-        if cfg!(not(windows)) {
-            assert!(dict_res.is_err());
-        }
+        assert_eq!(
+            activate_result(&dict, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::CopyText {
+                text: "cache — 缓存".to_string(),
+                toast: "Copied: cache — 缓存".to_string(),
+            }
+        );
 
         let tr = row(
             ResultKind::Translation,
@@ -1334,5 +1440,166 @@ mod tests {
             Ok(RecycleBinOutcome::Cancelled)
         );
         assert!(classify_empty_recycle_bin_hresult(0x8007_0005_u32 as i32).is_err());
+    }
+
+    #[test]
+    fn deferred_shell_actions_copy_shortcuts_and_command_hints_work_cross_platform() {
+        let file = row(
+            ResultKind::File,
+            "f1",
+            "Budget 2026.xlsx",
+            Some(r"C:\Users\alice\Documents\Budget 2026.xlsx"),
+            Some("XLSX"),
+        );
+        let file_actions = build_context_actions_localized(&file, DefaultFileAction::Open, true);
+        assert_eq!(
+            file_actions
+                .iter()
+                .find(|a| a.id == "copy_name")
+                .and_then(|a| a.shortcut.as_deref()),
+            Some("Ctrl+Shift+C")
+        );
+        assert_eq!(
+            file_actions
+                .iter()
+                .find(|a| a.id == "copy_path")
+                .and_then(|a| a.shortcut.as_deref()),
+            Some("Ctrl+Alt+C")
+        );
+
+        let app = row(
+            ResultKind::App,
+            "app:code",
+            "Visual Studio Code",
+            Some(r"C:\Apps\Code.lnk"),
+            Some("App"),
+        );
+        let app_actions = build_context_actions(&app, DefaultFileAction::Open);
+        assert_eq!(
+            app_actions
+                .iter()
+                .find(|a| a.id == "copy_name")
+                .and_then(|a| a.shortcut.as_deref()),
+            Some("Ctrl+Shift+C")
+        );
+        assert_eq!(
+            app_actions
+                .iter()
+                .find(|a| a.id == "copy_path")
+                .and_then(|a| a.shortcut.as_deref()),
+            Some("Ctrl+Alt+C")
+        );
+
+        let qs = row(
+            ResultKind::QuickSwitchFolder,
+            "qs:docs",
+            "Docs",
+            Some(r"C:\Users\alice\Documents"),
+            Some("Pinned"),
+        );
+        let qs_actions = build_context_actions(&qs, DefaultFileAction::Open);
+        assert_eq!(
+            qs_actions
+                .iter()
+                .find(|a| a.id == "copy_path")
+                .and_then(|a| a.shortcut.as_deref()),
+            Some("Ctrl+Alt+C")
+        );
+
+        // Primary and Ctrl+Enter activations defer OS/COM calls off the UI borrow.
+        assert_eq!(
+            activate_result(&file, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::DeferredShellAction {
+                action_id: "open".to_string(),
+                path: r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string(),
+            }
+        );
+        assert_eq!(
+            activate_result(&file, DefaultFileAction::Open, true).unwrap(),
+            ActionOutcome::DeferredShellAction {
+                action_id: "reveal".to_string(),
+                path: r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string(),
+            }
+        );
+        assert_eq!(
+            activate_result(&app, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::DeferredShellAction {
+                action_id: "launch_app".to_string(),
+                path: r"C:\Apps\Code.lnk".to_string(),
+            }
+        );
+        assert_eq!(
+            activate_result(&app, DefaultFileAction::Open, true).unwrap(),
+            ActionOutcome::DeferredShellAction {
+                action_id: "open_location".to_string(),
+                path: r"C:\Apps\Code.lnk".to_string(),
+            }
+        );
+        assert_eq!(
+            execute_action("open_terminal_here", r"C:\Users\alice\Documents").unwrap(),
+            ActionOutcome::DeferredShellAction {
+                action_id: "open_terminal_here".to_string(),
+                path: r"C:\Users\alice\Documents".to_string(),
+            }
+        );
+        for sys_id in ["system:lock", "system:sleep", "system:mute"] {
+            assert_eq!(
+                execute_action(sys_id, sys_id).unwrap(),
+                ActionOutcome::DeferredShellAction {
+                    action_id: sys_id.to_string(),
+                    path: String::new(),
+                }
+            );
+        }
+
+        // Copy actions return localized CopyText outcomes without blocking on Win32 clipboard.
+        assert_eq!(
+            execute_action_localized(
+                "copy_name",
+                r"C:\Users\alice\Documents\Budget 2026.xlsx",
+                true
+            )
+            .unwrap(),
+            ActionOutcome::CopyText {
+                text: "Budget 2026.xlsx".to_string(),
+                toast: "已复制：Budget 2026.xlsx".to_string(),
+            }
+        );
+        assert_eq!(
+            execute_action_localized("copy_path", r"C:\Users\alice\Documents", false).unwrap(),
+            ActionOutcome::CopyText {
+                text: r"C:\Users\alice\Documents".to_string(),
+                toast: r"Copied: C:\Users\alice\Documents".to_string(),
+            }
+        );
+
+        // CommandHint fills non-empty prefix and ignores shortcut legend rows (`path: None`).
+        let hint = row(
+            ResultKind::CommandHint,
+            "hint:tr",
+            "AI Translate",
+            Some("tr "),
+            Some("tr"),
+        );
+        assert_eq!(
+            activate_result(&hint, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::FillQuery("tr ".to_string())
+        );
+        assert_eq!(
+            execute_action("fill_query", "tr ").unwrap(),
+            ActionOutcome::FillQuery("tr ".to_string())
+        );
+
+        let legend = row(
+            ResultKind::CommandHint,
+            "hint:shortcuts",
+            "Shortcuts",
+            None,
+            Some("Keys"),
+        );
+        assert_eq!(
+            activate_result(&legend, DefaultFileAction::Open, false).unwrap(),
+            ActionOutcome::NoOp
+        );
     }
 }

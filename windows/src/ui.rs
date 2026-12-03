@@ -181,6 +181,7 @@ mod tests {
             "\"activate\"",
             "\"toggle_context_menu\"",
             "\"run_context_action\"",
+            "\"run_quick_action\"",
             "\"push_folder_scope\"",
             "\"pop_folder_scope\"",
             "\"toggle_inline_preview\"",
@@ -255,6 +256,7 @@ mod tests {
             "\"refresh_scripts\"",
             "\"pick_file_for_diagnosis\"",
             "\"open_data_dir\"",
+            "\"set_update_channel\"",
         ] {
             assert!(
                 SETTINGS_JS.contains(msg_type),
@@ -274,6 +276,7 @@ mod tests {
             );
         }
 
+        assert!(SETTINGS_HTML.contains("update-channel-select"));
         assert!(SETTINGS_HTML.contains("用爱和"));
         assert!(SETTINGS_HTML.contains("Built with love and"));
         assert!(SETTINGS_HTML.contains("Gemini"));

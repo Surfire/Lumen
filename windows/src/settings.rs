@@ -13,6 +13,15 @@ pub const MIN_CLIPBOARD_LIMIT: usize = 20;
 pub const MAX_CLIPBOARD_LIMIT: usize = 1000;
 pub const DEFAULT_CLIPBOARD_LIMIT: usize = 200;
 
+/// Release channel used when checking for Windows updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Prerelease,
+}
+
 /// Configured OpenAI-compatible AI/translation provider metadata (API key lives in `SecretStore`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -112,6 +121,8 @@ pub struct WinSettings {
     pub gemma_mirror: String,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
 }
 
 impl Default for WinSettings {
@@ -140,6 +151,7 @@ impl Default for WinSettings {
             local_openai_model: String::new(),
             gemma_mirror: default_gemma_mirror(),
             auto_check_updates: true,
+            update_channel: UpdateChannel::Stable,
         }
     }
 }
@@ -913,6 +925,52 @@ mod tests {
         assert_eq!(normalized.local_openai_url, "http://127.0.0.1:11434/v1");
         assert_eq!(normalized.local_openai_model, "bge-m3");
         assert_eq!(normalized.gemma_mirror, "huggingface");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_channel_defaults_roundtrip_and_legacy_compat() {
+        assert_eq!(UpdateChannel::default(), UpdateChannel::Stable);
+        assert_eq!(
+            serde_json::to_string(&UpdateChannel::Stable).unwrap(),
+            "\"stable\""
+        );
+        assert_eq!(
+            serde_json::to_string(&UpdateChannel::Prerelease).unwrap(),
+            "\"prerelease\""
+        );
+        assert_eq!(
+            serde_json::from_str::<UpdateChannel>("\"stable\"").unwrap(),
+            UpdateChannel::Stable
+        );
+        assert_eq!(
+            serde_json::from_str::<UpdateChannel>("\"prerelease\"").unwrap(),
+            UpdateChannel::Prerelease
+        );
+
+        let dir = unique_temp_dir("update-channel");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Legacy JSON missing `update_channel` defaults to `Stable`.
+        fs::write(&path, r#"{"auto_check_updates":true}"#).unwrap();
+        let legacy = WinSettings::load(&path).expect("load legacy settings");
+        assert_eq!(legacy.update_channel, UpdateChannel::Stable);
+
+        // Roundtrip `"prerelease"` and `"stable"` through WinSettings::save/load.
+        let mut settings = legacy;
+        settings.update_channel = UpdateChannel::Prerelease;
+        settings.save(&path).expect("save prerelease channel");
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"update_channel\": \"prerelease\""));
+        let reloaded = WinSettings::load(&path).expect("reload prerelease channel");
+        assert_eq!(reloaded.update_channel, UpdateChannel::Prerelease);
+
+        settings.update_channel = UpdateChannel::Stable;
+        settings.save(&path).expect("save stable channel");
+        let reloaded_stable = WinSettings::load(&path).expect("reload stable channel");
+        assert_eq!(reloaded_stable.update_channel, UpdateChannel::Stable);
 
         let _ = fs::remove_dir_all(&dir);
     }

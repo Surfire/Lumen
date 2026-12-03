@@ -123,6 +123,11 @@ struct LumenRelease: Decodable, Equatable {
     let notes: String
 }
 
+enum UpdateChannel: String, CaseIterable, Codable, Sendable {
+    case stable
+    case prerelease
+}
+
 struct UpdateCheckResult: Equatable {
     let release: LumenRelease?
     let installableInPlace: Bool
@@ -150,8 +155,22 @@ private enum DownloadError: LocalizedError {
 final class LauncherUpdater: Sendable {
     private static let feed = URL(string: "https://github.com/Surfire/Lumen/releases/latest/download/lumen-update.json.cms")!
     private static let adHocFeed = URL(string: "https://github.com/Surfire/Lumen/releases/latest/download/lumen-update.json")!
+    private static let releasesAPI = URL(string: "https://api.github.com/repos/Surfire/Lumen/releases?per_page=10")!
     private static let manifestByteLimit = 256 * 1024
+    private static let releasesByteLimit = 1024 * 1024
     private static let validation = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+
+    private struct GitHubReleaseEntry: Decodable {
+        struct Asset: Decodable {
+            let name: String
+            let browser_download_url: String
+        }
+
+        let draft: Bool?
+        let prerelease: Bool?
+        let tag_name: String
+        let assets: [Asset]
+    }
     private let feed: URL
     private let session: URLSession
     private let transport: UpdateTransport
@@ -185,15 +204,15 @@ final class LauncherUpdater: Sendable {
         (try? runningIdentity()) != nil
     }
 
-    func check() async throws -> LumenRelease? {
+    func check(from url: URL? = nil, channel: UpdateChannel = .stable) async throws -> LumenRelease? {
         let (_, certificate) = try runningIdentity()
-        let cms = try await downloadBytes(feed, limit: Self.manifestByteLimit, message: "Invalid release manifest size.")
-        return try Self.parseAndCompareManifest(Self.signedContent(cms, certificate), transport: transport)
+        let cms = try await downloadBytes(url ?? feed, limit: Self.manifestByteLimit, message: "Invalid release manifest size.")
+        return try Self.parseAndCompareManifest(Self.signedContent(cms, certificate), transport: transport, channel: channel)
     }
 
-    func checkAdHoc(from url: URL? = nil) async throws -> LumenRelease? {
+    func checkAdHoc(from url: URL? = nil, channel: UpdateChannel = .stable) async throws -> LumenRelease? {
         let payload = try await downloadBytes(url ?? Self.adHocFeed, limit: Self.manifestByteLimit, message: "Invalid release manifest size.")
-        return try Self.parseAndCompareManifest(payload, transport: transport)
+        return try Self.parseAndCompareManifest(payload, transport: transport, channel: channel)
     }
 
     private var adHocFallbackFeed: URL? {
@@ -206,19 +225,105 @@ final class LauncherUpdater: Sendable {
         return nil
     }
 
-    func checkForUpdates() async throws -> UpdateCheckResult {
+    func checkForUpdates(channel: UpdateChannel = .stable) async throws -> UpdateCheckResult {
+        if channel == .prerelease, feed == Self.feed {
+            return try await checkForPrereleaseUpdates()
+        }
         if isReleaseSigned() {
             do {
-                let found = try await check()
+                let found = try await check(channel: channel)
                 return UpdateCheckResult(release: found, installableInPlace: true)
             } catch DownloadError.notFound {
                 guard let fallback = adHocFallbackFeed else {
                     throw DownloadError.notFound
                 }
-                return UpdateCheckResult(release: try await checkAdHoc(from: fallback), installableInPlace: false)
+                return UpdateCheckResult(release: try await checkAdHoc(from: fallback, channel: channel), installableInPlace: false)
             }
         }
-        return UpdateCheckResult(release: try await checkAdHoc(), installableInPlace: false)
+        return UpdateCheckResult(release: try await checkAdHoc(channel: channel), installableInPlace: false)
+    }
+
+    private func checkForPrereleaseUpdates() async throws -> UpdateCheckResult {
+        let signed = isReleaseSigned()
+        let shortVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "0.0.0"
+        let headers = [
+            "User-Agent": "Lumen/\(shortVersion)",
+            "Accept": "application/vnd.github+json",
+        ]
+        let releasesData = try await downloadBytes(
+            Self.releasesAPI,
+            limit: Self.releasesByteLimit,
+            message: "Invalid release feed size.",
+            headers: headers
+        )
+        guard let manifestURL = Self.selectReleaseManifestURL(
+            fromReleasesJSON: releasesData,
+            channel: .prerelease,
+            preferSignedCMS: signed,
+            transport: transport
+        ) else {
+            return UpdateCheckResult(release: nil, installableInPlace: signed)
+        }
+        let isSignedCMS = manifestURL.lastPathComponent == "lumen-update.json.cms"
+        if isSignedCMS && signed {
+            let found = try await check(from: manifestURL, channel: .prerelease)
+            return UpdateCheckResult(release: found, installableInPlace: true)
+        }
+        let found = try await checkAdHoc(from: manifestURL, channel: .prerelease)
+        return UpdateCheckResult(release: found, installableInPlace: false)
+    }
+
+    static func selectReleaseManifestURL(
+        fromReleasesJSON data: Data,
+        channel: UpdateChannel,
+        preferSignedCMS: Bool,
+        transport: UpdateTransport
+    ) -> URL? {
+        guard let entries = try? JSONDecoder().decode([GitHubReleaseEntry].self, from: data) else {
+            return nil
+        }
+        var best: (version: LumenSemVer, url: URL)?
+        for entry in entries {
+            if entry.draft == true { continue }
+            if channel == .stable && entry.prerelease == true { continue }
+            let rawTag = entry.tag_name
+            let versionString = (rawTag.hasPrefix("v") || rawTag.hasPrefix("V"))
+                ? String(rawTag.dropFirst())
+                : rawTag
+            guard let semVer = LumenSemVer.parse(versionString) else { continue }
+            guard let assetURL = selectManifestAssetURL(
+                from: entry.assets,
+                preferSignedCMS: preferSignedCMS,
+                transport: transport
+            ) else { continue }
+            if let currentBest = best {
+                if semVer > currentBest.version {
+                    best = (semVer, assetURL)
+                }
+            } else {
+                best = (semVer, assetURL)
+            }
+        }
+        return best?.url
+    }
+
+    private static func selectManifestAssetURL(
+        from assets: [GitHubReleaseEntry.Asset],
+        preferSignedCMS: Bool,
+        transport: UpdateTransport
+    ) -> URL? {
+        let preferredNames = preferSignedCMS
+            ? ["lumen-update.json.cms", "lumen-update.json"]
+            : ["lumen-update.json"]
+        for targetName in preferredNames {
+            for asset in assets where asset.name == targetName {
+                if let url = URL(string: asset.browser_download_url), transport.allows(url) {
+                    return url
+                }
+            }
+        }
+        return nil
     }
 
     nonisolated static func releasePageURL(for release: LumenRelease?) -> URL {
@@ -262,11 +367,18 @@ final class LauncherUpdater: Sendable {
         return newBuild > oldBuild && newSemVer >= oldSemVer
     }
 
-    private static func parseAndCompareManifest(_ data: Data, transport: UpdateTransport) throws -> LumenRelease? {
+    static func parseAndCompareManifest(
+        _ data: Data,
+        transport: UpdateTransport,
+        channel: UpdateChannel = .stable,
+        currentVersion: String? = nil,
+        currentBuild: String? = nil
+    ) throws -> LumenRelease? {
         let release = try JSONDecoder().decode(LumenRelease.self, from: data)
         let current = Bundle.main.infoDictionary ?? [:]
-        guard let oldVersion = current["CFBundleShortVersionString"] as? String,
-              let oldBuild = current["CFBundleVersion"] as? String,
+        guard let oldVersion = currentVersion ?? (current["CFBundleShortVersionString"] as? String),
+              let oldBuild = currentBuild ?? (current["CFBundleVersion"] as? String),
+              let newSemVer = LumenSemVer.parse(release.version),
               let shouldOffer = compareVersions(
                   currentVersion: oldVersion,
                   currentBuild: oldBuild,
@@ -275,11 +387,23 @@ final class LauncherUpdater: Sendable {
               ),
               release.sha256.range(of: #"\A[0-9a-fA-F]{64}\z"#, options: .regularExpression) != nil,
               transport.allows(release.url) else { throw UpdateError("Invalid release manifest.") }
+        if channel == .stable && !newSemVer.pre.isEmpty {
+            return nil
+        }
         return shouldOffer ? release : nil
     }
 
-    private func downloadBytes(_ url: URL, limit: Int, message: String) async throws -> Data {
-        let file = try await download(url)
+    private func downloadBytes(
+        _ url: URL,
+        limit: Int,
+        message: String,
+        headers: [String: String] = [:]
+    ) async throws -> Data {
+        var request = URLRequest(url: url)
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        let file = try await download(request)
         defer { try? FileManager.default.removeItem(at: file) }
         let input = try FileHandle(forReadingFrom: file)
         defer { try? input.close() }
@@ -349,8 +473,12 @@ final class LauncherUpdater: Sendable {
     }
 
     private func download(_ url: URL) async throws -> URL {
-        guard transport.allows(url) else { throw UpdateError("Update URLs must use HTTPS.") }
-        let (file, response) = try await session.download(from: url)
+        try await download(URLRequest(url: url))
+    }
+
+    private func download(_ request: URLRequest) async throws -> URL {
+        guard let url = request.url, transport.allows(url) else { throw UpdateError("Update URLs must use HTTPS.") }
+        let (file, response) = try await session.download(for: request)
         guard let http = response as? HTTPURLResponse,
               let finalURL = http.url, transport.allows(finalURL) else {
             try? FileManager.default.removeItem(at: file)
@@ -478,6 +606,7 @@ final class UpdateSettings: ObservableObject {
     static let checkInterval: TimeInterval = 24 * 60 * 60
     private static let autoCheckKey = "updates.autoCheck.v1"
     private static let lastCheckKey = "updates.lastCheckAt.v1"
+    private static let channelKey = "updates.channel.v1"
     private nonisolated static let defaultPollInterval: Duration = .seconds(6 * 60 * 60)
 
     @Published var autoCheckUpdates: Bool {
@@ -489,6 +618,15 @@ final class UpdateSettings: ObservableObject {
             } else if autoChecksStarted, autoCheckTask == nil {
                 scheduleAutoChecks(initialDelay: .seconds(30), pollInterval: activePollInterval)
             }
+        }
+    }
+    @Published var updateChannel: UpdateChannel {
+        didSet {
+            guard updateChannel != oldValue else { return }
+            defaults.set(updateChannel.rawValue, forKey: Self.channelKey)
+            release = nil
+            checked = false
+            error = nil
         }
     }
     @Published private(set) var lastUpdateCheckAt: Date?
@@ -515,6 +653,12 @@ final class UpdateSettings: ObservableObject {
         self.relaunch = relaunch
         self.canInstallInPlace = updater.isReleaseSigned()
         self.autoCheckUpdates = defaults.object(forKey: Self.autoCheckKey) as? Bool ?? true
+        if let rawChannel = defaults.string(forKey: Self.channelKey),
+           let channel = UpdateChannel(rawValue: rawChannel) {
+            self.updateChannel = channel
+        } else {
+            self.updateChannel = .stable
+        }
         if let timestamp = defaults.object(forKey: Self.lastCheckKey) as? Double {
             self.lastUpdateCheckAt = Date(timeIntervalSince1970: timestamp)
         }
@@ -590,9 +734,11 @@ final class UpdateSettings: ObservableObject {
     }
 
     private func performCheck() async throws {
+        let channel = updateChannel
         self.release = nil
         self.checked = false
-        let result = try await updater.checkForUpdates()
+        let result = try await updater.checkForUpdates(channel: channel)
+        guard self.updateChannel == channel else { return }
         self.release = result.release
         self.canInstallInPlace = result.installableInPlace
         self.checked = true

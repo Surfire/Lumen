@@ -308,10 +308,168 @@ final class LauncherSmoke {
     }
 
     @MainActor
+    private static func verifyUpdateChannelOffline(updater: LauncherUpdater) throws {
+        let transport = UpdateTransport(loopbackOnly: false)
+        let mixedReleasesJSON = Data(#"""
+        [
+          {
+            "draft": true,
+            "prerelease": false,
+            "tag_name": "v0.9.0",
+            "assets": [
+              {"name": "lumen-update.json.cms", "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v0.9.0/lumen-update.json.cms"}
+            ]
+          },
+          {
+            "draft": false,
+            "prerelease": false,
+            "tag_name": "v0.99.0",
+            "assets": [
+              {"name": "lumen-update.json.cms", "browser_download_url": "http://github.com/Surfire/Lumen/releases/download/v0.99.0/lumen-update.json.cms"}
+            ]
+          },
+          {
+            "draft": false,
+            "prerelease": true,
+            "tag_name": "v0.8.0-rc.2",
+            "assets": [
+              {"name": "lumen-update.json.cms", "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v0.8.0-rc.2/lumen-update.json.cms"}
+            ]
+          },
+          {
+            "draft": false,
+            "prerelease": true,
+            "tag_name": "v0.8.0-rc.3",
+            "assets": [
+              {"name": "lumen-update.json.cms", "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v0.8.0-rc.3/lumen-update.json.cms"},
+              {"name": "lumen-update.json", "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v0.8.0-rc.3/lumen-update.json"}
+            ]
+          },
+          {
+            "draft": false,
+            "prerelease": false,
+            "tag_name": "v0.7.0",
+            "assets": [
+              {"name": "lumen-update.json", "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v0.7.0/lumen-update.json"}
+            ]
+          }
+        ]
+        """#.utf8)
+
+        guard LauncherUpdater.selectReleaseManifestURL(
+            fromReleasesJSON: mixedReleasesJSON,
+            channel: .stable,
+            preferSignedCMS: true,
+            transport: transport
+        )?.absoluteString == "https://github.com/Surfire/Lumen/releases/download/v0.7.0/lumen-update.json" else {
+            throw Failure("Stable channel failed to skip draft/prerelease/insecure URLs or fall back to lumen-update.json")
+        }
+        guard LauncherUpdater.selectReleaseManifestURL(
+            fromReleasesJSON: mixedReleasesJSON,
+            channel: .prerelease,
+            preferSignedCMS: true,
+            transport: transport
+        )?.absoluteString == "https://github.com/Surfire/Lumen/releases/download/v0.8.0-rc.3/lumen-update.json.cms" else {
+            throw Failure("Prerelease channel failed to pick v0.8.0-rc.3 CMS manifest")
+        }
+        guard LauncherUpdater.selectReleaseManifestURL(
+            fromReleasesJSON: mixedReleasesJSON,
+            channel: .prerelease,
+            preferSignedCMS: false,
+            transport: transport
+        )?.absoluteString == "https://github.com/Surfire/Lumen/releases/download/v0.8.0-rc.3/lumen-update.json" else {
+            throw Failure("Prerelease ad-hoc selection failed to pick v0.8.0-rc.3 JSON manifest")
+        }
+
+        let gaPreferredJSON = Data(#"""
+        [
+          {
+            "draft": false,
+            "prerelease": true,
+            "tag_name": "v0.8.0-rc.3",
+            "assets": [
+              {"name": "lumen-update.json.cms", "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/v0.8.0-rc.3/lumen-update.json.cms"}
+            ]
+          },
+          {
+            "draft": false,
+            "prerelease": false,
+            "tag_name": "V0.8.0",
+            "assets": [
+              {"name": "lumen-update.json.cms", "browser_download_url": "https://github.com/Surfire/Lumen/releases/download/V0.8.0/lumen-update.json.cms"}
+            ]
+          }
+        ]
+        """#.utf8)
+        guard LauncherUpdater.selectReleaseManifestURL(
+            fromReleasesJSON: gaPreferredJSON,
+            channel: .prerelease,
+            preferSignedCMS: true,
+            transport: transport
+        )?.absoluteString == "https://github.com/Surfire/Lumen/releases/download/V0.8.0/lumen-update.json.cms" else {
+            throw Failure("Prerelease channel failed to prefer 0.8.0 GA over 0.8.0-rc.3")
+        }
+
+        let suite = "io.github.surfire.lumen.update-channel-smoke.\(UUID().uuidString)"
+        guard let channelDefaults = UserDefaults(suiteName: suite) else {
+            throw Failure("Failed to create isolated UserDefaults suite for updateChannel smoke")
+        }
+        defer { channelDefaults.removePersistentDomain(forName: suite) }
+
+        let initial = UpdateSettings(defaults: channelDefaults, updater: updater) { _ in }
+        guard initial.updateChannel == .stable else {
+            throw Failure("UpdateSettings.updateChannel did not default to .stable")
+        }
+        initial.updateChannel = .prerelease
+        guard channelDefaults.string(forKey: "updates.channel.v1") == "prerelease" else {
+            throw Failure("UpdateSettings.updateChannel did not persist .prerelease under updates.channel.v1")
+        }
+        let reloaded = UpdateSettings(defaults: channelDefaults, updater: updater) { _ in }
+        guard reloaded.updateChannel == .prerelease else {
+            throw Failure("UpdateSettings.updateChannel failed to reload .prerelease")
+        }
+        reloaded.updateChannel = .stable
+        let restored = UpdateSettings(defaults: channelDefaults, updater: updater) { _ in }
+        guard restored.updateChannel == .stable else {
+            throw Failure("UpdateSettings.updateChannel failed to persist .stable restoration")
+        }
+
+        let rcManifest = Data(#"""
+        {
+          "version": "0.8.0-rc.3",
+          "build": "99",
+          "url": "https://github.com/Surfire/Lumen/releases/download/v0.8.0-rc.3/Lumen.app.zip",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "notes": "RC3"
+        }
+        """#.utf8)
+        guard try LauncherUpdater.parseAndCompareManifest(
+            rcManifest,
+            transport: transport,
+            channel: .stable,
+            currentVersion: "0.7.0",
+            currentBuild: "10"
+        ) == nil else {
+            throw Failure("Stable channel accepted a pre-release manifest in parseAndCompareManifest")
+        }
+        guard try LauncherUpdater.parseAndCompareManifest(
+            rcManifest,
+            transport: transport,
+            channel: .prerelease,
+            currentVersion: "0.7.0",
+            currentBuild: "10"
+        )?.version == "0.8.0-rc.3" else {
+            throw Failure("Prerelease channel rejected a newer pre-release manifest in parseAndCompareManifest")
+        }
+    }
+
+    @MainActor
     private static func verifyUpdateSettingsFlow(updater: LauncherUpdater, defaults: UserDefaults) async throws {
+        try verifyUpdateChannelOffline(updater: updater)
         var relaunched: URL?
         let settings = UpdateSettings(defaults: defaults, updater: updater) { relaunched = $0 }
-        guard settings.canInstallInPlace, settings.autoCheckUpdates, settings.shouldAutoCheck() else {
+        guard settings.canInstallInPlace, settings.autoCheckUpdates, settings.shouldAutoCheck(),
+              settings.updateChannel == .stable else {
             throw Failure("Unexpected initial UpdateSettings state")
         }
         settings.autoCheckUpdates = false
@@ -322,8 +480,26 @@ final class LauncherSmoke {
         settings.autoCheckUpdates = true
         settings.check()
         await settings.waitForIdle()
-        guard settings.error == nil, let release = settings.release, let checkedAt = settings.lastUpdateCheckAt else {
+        guard settings.error == nil, settings.checked, settings.release != nil else {
             throw Failure("UpdateSettings.check() failed: \(settings.error ?? "missing release")")
+        }
+        settings.updateChannel = .prerelease
+        guard settings.release == nil, !settings.checked, settings.error == nil else {
+            throw Failure("Changing updateChannel did not clear cached update check state")
+        }
+        settings.check()
+        await settings.waitForIdle()
+        guard settings.error == nil, settings.checked, settings.release != nil else {
+            throw Failure("UpdateSettings.check() on prerelease custom smoke feed failed: \(settings.error ?? "missing release")")
+        }
+        settings.updateChannel = .stable
+        guard settings.release == nil, !settings.checked, settings.error == nil else {
+            throw Failure("Restoring updateChannel to .stable did not clear cached update check state")
+        }
+        settings.check()
+        await settings.waitForIdle()
+        guard settings.error == nil, settings.checked, let release = settings.release, let checkedAt = settings.lastUpdateCheckAt else {
+            throw Failure("UpdateSettings.check() after restoring .stable failed: \(settings.error ?? "missing release")")
         }
         guard !settings.shouldAutoCheck(now: checkedAt.addingTimeInterval(23 * 3600)),
               settings.shouldAutoCheck(now: checkedAt.addingTimeInterval(24 * 3600 + 1)) else {
@@ -8188,6 +8364,7 @@ final class LauncherSmoke {
         try check(!settings.isVisible && !NSApp.isActive, "Settings verification activated the app or showed a window")
         try await verifyV063SwiftDecoupleSettings()
         try verifyFileDefaultActionPersistence()
+        try Self.verifyUpdateChannelOffline(updater: LauncherUpdater(smokeFeed: nil))
         print("v0.6.1 Settings UI & Local OpenAI Embedding smoke passed (config roundtrip, loopback validation, decoupled CLI args, zero 鹿鸣, Light/Dark rendering)")
     }
 

@@ -143,7 +143,8 @@ pub fn frecency_key_for_row(row: &ResultRow) -> Option<&str> {
         | ResultKind::Dictionary
         | ResultKind::Translation
         | ResultKind::QuickAnswer
-        | ResultKind::WebQuicklink => None,
+        | ResultKind::WebQuicklink
+        | ResultKind::CommandHint => None,
     }
 }
 
@@ -260,7 +261,8 @@ fn is_explicit_unscoped_command(
     captured_context: Option<&CapturedContext>,
 ) -> bool {
     let _ = settings;
-    match_web_quicklink(raw_trimmed, captured_context, false).is_some()
+    matches!(raw_trimmed, "?" | "？")
+        || match_web_quicklink(raw_trimmed, captured_context, false).is_some()
         || split_command_prefix(raw_trimmed, &["cb", "clip", "剪贴板"]).is_some()
         || split_command_prefix(raw_trimmed, &["sn", "短语"]).is_some()
         || split_command_prefix(raw_trimmed, &["win", "分屏", "窗口"]).is_some()
@@ -286,6 +288,12 @@ fn evaluate_search_core(
 
     if raw_trimmed.is_empty() && active_scope.is_none() {
         return Vec::new();
+    }
+
+    if active_scope.is_none()
+        && let Some(rows) = match_command_discovery(raw_trimmed, services.settings, is_zh)
+    {
+        return rows;
     }
 
     // 1. Explicit unscoped command prefixes (unless starting with `@` folder alias syntax).
@@ -1660,10 +1668,222 @@ fn match_translation_command(
     })
 }
 
+/// Returns command discovery hints and shortcut legend rows when the user types `?` or `？`.
+pub(crate) fn match_command_discovery(
+    raw: &str,
+    settings: &WinSettings,
+    is_zh: bool,
+) -> Option<Vec<ResultRow>> {
+    if !matches!(raw.trim(), "?" | "？") {
+        return None;
+    }
+
+    struct HintSpec {
+        id: &'static str,
+        fill_prefix: &'static str,
+        badge: &'static str,
+        zh_title: &'static str,
+        en_title: &'static str,
+        zh_sub: &'static str,
+        en_sub: &'static str,
+    }
+
+    const SPECS: &[HintSpec] = &[
+        HintSpec {
+            id: "tr",
+            fill_prefix: "tr ",
+            badge: "tr",
+            zh_title: "AI 翻译 — tr <目标语言> <文本>",
+            en_title: "AI Translate — tr <lang> <text>",
+            zh_sub: "按 Enter / Tab 填入前缀 · 支持选中或剪贴板文本",
+            en_sub: "Press Enter / Tab to fill · Works with selection or clipboard",
+        },
+        HintSpec {
+            id: "qa",
+            fill_prefix: "qa ",
+            badge: "qa",
+            zh_title: "AI 问答 — qa <问题> 或 ? <问题>",
+            en_title: "Ask AI — qa <question> or ? <question>",
+            zh_sub: "按 Enter / Tab 填入前缀 · 支持结合当前选中文本提问",
+            en_sub: "Press Enter / Tab to fill · Includes selected text context",
+        },
+        HintSpec {
+            id: "cb",
+            fill_prefix: "cb ",
+            badge: "cb",
+            zh_title: "剪贴板历史 — cb <关键词>",
+            en_title: "Clipboard History — cb <filter>",
+            zh_sub: "搜索、粘贴或置顶剪贴板文本、图片与文件",
+            en_sub: "Search, paste, or pin clipboard text, images & files",
+        },
+        HintSpec {
+            id: "sn",
+            fill_prefix: "sn ",
+            badge: "sn",
+            zh_title: "短语片段 — sn <关键词>",
+            en_title: "Snippets — sn <filter>",
+            zh_sub: "快速展开常用文本模板与变量",
+            en_sub: "Expand reusable text snippets and templates",
+        },
+        HintSpec {
+            id: "win",
+            fill_prefix: "win ",
+            badge: "win",
+            zh_title: "窗口分屏 — win <方向/比例>",
+            en_title: "Window Management — win <layout>",
+            zh_sub: "左半屏、右半屏、居中、最大化或自动平铺窗口",
+            en_sub: "Left/right half, center, maximize, or auto-tile windows",
+        },
+        HintSpec {
+            id: "img",
+            fill_prefix: "img ",
+            badge: "img",
+            zh_title: "以文搜图 — img <画面描述>",
+            en_title: "Image Search — img <description>",
+            zh_sub: "基于本地 EmbeddingGemma 2 离线检索图片",
+            en_sub: "Offline image search powered by EmbeddingGemma 2",
+        },
+        HintSpec {
+            id: "bm",
+            fill_prefix: "bm ",
+            badge: "bm",
+            zh_title: "浏览器书签 — bm <关键词>",
+            en_title: "Bookmarks — bm <keyword>",
+            zh_sub: "检索 Chrome / Edge 浏览器书签",
+            en_sub: "Search Chrome / Edge browser bookmarks",
+        },
+        HintSpec {
+            id: "g",
+            fill_prefix: "g ",
+            badge: "g",
+            zh_title: "Google 搜索 — g <关键词>",
+            en_title: "Google Search — g <query>",
+            zh_sub: "在默认浏览器打开 Google 搜索",
+            en_sub: "Search Google in default browser",
+        },
+        HintSpec {
+            id: "bd",
+            fill_prefix: "bd ",
+            badge: "bd",
+            zh_title: "百度搜索 — bd <关键词>",
+            en_title: "Baidu Search — bd <query>",
+            zh_sub: "在默认浏览器打开百度搜索",
+            en_sub: "Search Baidu in default browser",
+        },
+        HintSpec {
+            id: "zh",
+            fill_prefix: "zh ",
+            badge: "zh",
+            zh_title: "知乎搜索 — zh <关键词>",
+            en_title: "Zhihu Search — zh <query>",
+            zh_sub: "在默认浏览器打开知乎搜索",
+            en_sub: "Search Zhihu in default browser",
+        },
+        HintSpec {
+            id: "gh",
+            fill_prefix: "gh ",
+            badge: "gh",
+            zh_title: "GitHub 搜索 — gh <关键词>",
+            en_title: "GitHub Search — gh <query>",
+            zh_sub: "在默认浏览器检索 GitHub 仓库与代码",
+            en_sub: "Search GitHub repositories and code",
+        },
+        HintSpec {
+            id: "wiki",
+            fill_prefix: "wiki ",
+            badge: "wiki",
+            zh_title: "维基百科 — wiki <词条>",
+            en_title: "Wikipedia — wiki <query>",
+            zh_sub: "在默认浏览器检索维基百科",
+            en_sub: "Search Wikipedia in default browser",
+        },
+        HintSpec {
+            id: "map",
+            fill_prefix: "map ",
+            badge: "map",
+            zh_title: "地图搜索 — map <地点>",
+            en_title: "Maps Search — map <place>",
+            zh_sub: "在默认浏览器打开 Google 地图搜索",
+            en_sub: "Search Google Maps in default browser",
+        },
+    ];
+
+    let mut rows: Vec<ResultRow> = SPECS
+        .iter()
+        .map(|spec| ResultRow {
+            id: format!("hint:{}", spec.id),
+            title: if is_zh { spec.zh_title } else { spec.en_title }.to_string(),
+            subtitle: if is_zh { spec.zh_sub } else { spec.en_sub }.to_string(),
+            path: Some(spec.fill_prefix.to_string()),
+            kind: ResultKind::CommandHint,
+            availability: None,
+            category_badge: Some(spec.badge.to_string()),
+            icon_data_uri: None,
+            symbol: Some("command".to_string()),
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        })
+        .collect();
+
+    for (alias, folder_path) in &settings.folder_aliases {
+        rows.push(ResultRow {
+            id: format!("hint:alias:{alias}"),
+            title: if is_zh {
+                format!("文件夹别名 — @{alias} <文件名>")
+            } else {
+                format!("Folder Alias — @{alias} <file>")
+            },
+            subtitle: folder_path.to_string_lossy().into_owned(),
+            path: Some(format!("@{alias} ")),
+            kind: ResultKind::CommandHint,
+            availability: None,
+            category_badge: Some(format!("@{alias}")),
+            icon_data_uri: None,
+            symbol: Some("folder".to_string()),
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        });
+    }
+
+    rows.push(ResultRow {
+        id: "hint:shortcuts".to_string(),
+        title: if is_zh {
+            "常用快捷键"
+        } else {
+            "Shortcuts"
+        }
+        .to_string(),
+        subtitle: if is_zh {
+            "Space / Ctrl+Y 预览 · Ctrl+K 菜单 · Ctrl+Shift+C 复制名称 · Ctrl+Alt+C 复制路径"
+        } else {
+            "Space / Ctrl+Y Preview · Ctrl+K Menu · Ctrl+Shift+C Copy Name · Ctrl+Alt+C Copy Path"
+        }
+        .to_string(),
+        path: None,
+        kind: ResultKind::CommandHint,
+        availability: None,
+        category_badge: Some(if is_zh { "快捷键" } else { "Keys" }.to_string()),
+        icon_data_uri: None,
+        symbol: Some("command".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    });
+
+    Some(rows)
+}
+
 fn is_qa_command(raw: &str) -> bool {
-    split_command_prefix(raw, &["qa", "ask", "问"]).is_some()
-        || raw.starts_with('?')
-        || raw.starts_with('？')
+    if split_command_prefix(raw, &["qa", "ask", "问"]).is_some() {
+        return true;
+    }
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('?')
+        .or_else(|| trimmed.strip_prefix('？'))
+        .is_some_and(|rest| !rest.trim().is_empty())
 }
 
 fn match_qa_command(
@@ -3426,6 +3646,114 @@ mod tests {
         );
         let files_row_en = clipboard_item_to_row(files_view, &[], false);
         assert_eq!(files_row_en.category_badge.as_deref(), Some("FILES"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn command_discovery_triggers_on_bare_question_mark_and_not_qa() {
+        let (root, _, engine) = setup_engine_fixture("cmd-discovery");
+        let apps = sample_apps();
+        let file_icons = FileIconCache::new();
+        let mut settings = WinSettings::default();
+        settings.set_folder_alias("proj", root.clone());
+        let rates = CurrencyRateSnapshot::fallback();
+        let snippets = SnippetLibrary::load(root.join("Snippets").join("snippets.json")).unwrap();
+        let clipboard = ClipboardHistoryStore::load(root.join("clipboard.json"), 50).unwrap();
+        let bookmarks = BookmarkLibrary::new(false);
+        let scripts = ScriptCatalog::default();
+
+        let zh_services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("zh-CN"),
+        };
+
+        for q in ["?", "？", "  ?  ", "  ？ "] {
+            assert!(!is_qa_command(q), "bare `{q}` must not trigger QA");
+            let state = QueryState {
+                query: q.to_string(),
+                ..Default::default()
+            };
+            assert!(
+                plan_lane2_query(&state, &settings, None).is_none(),
+                "bare `{q}` must not schedule Lane 2 search"
+            );
+            let rows = evaluate_search_with_services(&state, &zh_services);
+            assert!(
+                !rows.is_empty() && rows.iter().all(|r| r.kind == ResultKind::CommandHint),
+                "expected CommandHint rows for `{q}`: {rows:?}"
+            );
+            for expected_prefix in [
+                "tr ", "qa ", "cb ", "sn ", "win ", "img ", "bm ", "g ", "bd ", "zh ", "gh ",
+                "wiki ", "map ", "@proj ",
+            ] {
+                assert!(
+                    rows.iter()
+                        .any(|r| r.path.as_deref() == Some(expected_prefix)),
+                    "missing prefix `{expected_prefix}` in command discovery"
+                );
+            }
+            let legend = rows
+                .iter()
+                .find(|r| r.id == "hint:shortcuts")
+                .expect("expected shortcut legend row");
+            assert_eq!(legend.path, None);
+            assert!(legend.subtitle.contains("Ctrl+Shift+C"));
+            assert!(legend.subtitle.contains("Ctrl+Alt+C"));
+            assert!(legend.subtitle.contains("Space / Ctrl+Y"));
+            assert!(legend.subtitle.contains("Ctrl+K"));
+        }
+
+        // English localization check
+        let en_rows = match_command_discovery("?", &settings, false).unwrap();
+        assert!(en_rows.iter().any(|r| r.title.contains("AI Translate")));
+        assert!(
+            en_rows
+                .iter()
+                .any(|r| r.id == "hint:shortcuts" && r.subtitle.contains("Copy Path"))
+        );
+
+        // Inside a folder scope, `?` must NOT show unscoped command discovery.
+        let scoped_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "?".to_string(),
+                scope_stack: vec![ScopeBreadcrumb {
+                    path: root.to_string_lossy().into_owned(),
+                    name: "root".to_string(),
+                }],
+                mode: None,
+            },
+            &zh_services,
+        );
+        assert!(
+            !scoped_rows
+                .iter()
+                .any(|r| r.kind == ResultKind::CommandHint),
+            "scoped `?` must not trigger command discovery"
+        );
+
+        // `? <question>` and `？ <question>` MUST still trigger QuickAnswer.
+        for qa_q in ["? what is rust", "？ 什么是异步", "?rust"] {
+            assert!(is_qa_command(qa_q), "`{qa_q}` should trigger QA");
+            let qa_rows = evaluate_search_with_services(
+                &QueryState {
+                    query: qa_q.to_string(),
+                    ..Default::default()
+                },
+                &zh_services,
+            );
+            assert_eq!(qa_rows.len(), 1);
+            assert_eq!(qa_rows[0].kind, ResultKind::QuickAnswer);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

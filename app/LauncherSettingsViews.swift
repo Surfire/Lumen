@@ -1647,6 +1647,20 @@ private struct LauncherUpdateControls: View {
                    isOn: $updates.autoCheckUpdates)
                 .toggleStyle(.switch)
                 .accessibilityIdentifier("settings.updates.autoCheck")
+            VStack(alignment: .leading, spacing: 4) {
+                Picker(model.t("更新通道", "Update Channel"), selection: $updates.updateChannel) {
+                    Text(model.t("仅正式版", "Stable Only")).tag(UpdateChannel.stable)
+                    Text(model.t("包含测试版 (RC / Beta)", "Include Pre-releases (RC / Beta)")).tag(UpdateChannel.prerelease)
+                }
+                .pickerStyle(.menu)
+                .accessibilityIdentifier("settings.updates.channel")
+                .disabled(updates.busy)
+                Text(model.t("正式版仅接收稳定发布；测试版通道包含 RC / Beta 等测试构建。",
+                             "Stable follows GA releases; Pre-release includes RC and Beta test builds."))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(SettingsTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let backup = updates.backup {
                 Text(model.t("更新已安装。正在重新打开 Lumen；若未自动重启，请手动退出并重开。",
                              "Update installed. Relaunching Lumen; quit and reopen manually if needed."))

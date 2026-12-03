@@ -47,6 +47,7 @@ where
 }
 
 fn main() -> Result<()> {
+    install_panic_hook();
     let opts = parse_cli_args(std::env::args_os().skip(1))?;
 
     if opts.smoke {
@@ -55,6 +56,48 @@ fn main() -> Result<()> {
     }
 
     lumen_win::shell::run_with_launch_options(opts.smoke, opts.onedrive_sample, opts.start_hidden)
+}
+
+fn format_panic_log_line(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    };
+    let location = info
+        .location()
+        .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("[{ts}] panic at {location}: {payload}\n")
+}
+
+fn append_panic_log(dir: &std::path::Path, line: &str) {
+    let _ = std::fs::create_dir_all(dir);
+    let log_path = dir.join("lumen-win-panic.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+fn install_panic_hook() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let line = format_panic_log_line(info);
+        let dir = lumen_win::paths::lumen_data_dir();
+        append_panic_log(&dir, &line);
+        prev_hook(info);
+    }));
 }
 
 #[cfg(windows)]
@@ -107,5 +150,20 @@ mod tests {
             }
         );
         assert!(parse_cli_args(args(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn append_panic_log_writes_best_effort_without_panicking() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-win-panic-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        append_panic_log(&dir, "[123] panic at main.rs:1:1: boom\n");
+        let content = std::fs::read_to_string(dir.join("lumen-win-panic.log")).unwrap();
+        assert!(content.contains("panic at main.rs:1:1: boom"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

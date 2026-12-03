@@ -785,6 +785,17 @@
                     <span class="switch-slider"></span>
                   </label>
                 </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="update-channel-select" class="row-label" data-i18n-zh="更新通道" data-i18n-en="Update Channel">更新通道</label>
+                    <div class="row-sub" data-i18n-zh="仅接收正式发布版本，或提前体验 RC 测试版本。" data-i18n-en="Stay on GA releases or opt into RC/Beta test builds.">仅接收正式发布版本，或提前体验 RC 测试版本。</div>
+                  </div>
+                  <select id="update-channel-select" class="field-select" aria-label="更新通道">
+                    <option value="stable" data-i18n-zh="仅正式版" data-i18n-en="Stable Only">仅正式版</option>
+                    <option value="prerelease" data-i18n-zh="包含测试版 (RC)" data-i18n-en="Include Pre-releases">包含测试版 (RC)</option>
+                  </select>
+                </div>
                 <div id="update-notes-wrap" hidden>
                   <div class="hairline"></div>
                   <div class="well-kicker" data-i18n-zh="更新说明" data-i18n-en="RELEASE NOTES">更新说明</div>

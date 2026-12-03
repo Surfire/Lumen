@@ -229,6 +229,7 @@
     updateStatusBadge: document.getElementById("update-status-badge"),
     updateCurrentVersion: document.getElementById("update-current-version"),
     autoCheckUpdatesToggle: document.getElementById("auto-check-updates-toggle"),
+    updateChannelSelect: document.getElementById("update-channel-select"),
     updateNotesWrap: document.getElementById("update-notes-wrap"),
     updateNotesBody: document.getElementById("update-notes-body"),
     updateShaWrap: document.getElementById("update-sha-wrap"),
@@ -286,6 +287,7 @@
     mft_acceleration_enabled: false,
     gemma_semantic_enabled: false,
     auto_check_updates: true,
+    update_channel: "stable",
     gemma_status: {
       vulkan_available: false,
       gpu_name: null,
@@ -1581,6 +1583,11 @@
     if (dom.autoCheckUpdatesToggle) {
       dom.autoCheckUpdatesToggle.checked = Boolean(snapshot.auto_check_updates);
     }
+    if (dom.updateChannelSelect) {
+      const ch = String(snapshot.update_channel || "stable").toLowerCase();
+      dom.updateChannelSelect.value = ch === "prerelease" ? "prerelease" : "stable";
+      dom.updateChannelSelect.setAttribute("aria-label", t("更新通道", "Update Channel"));
+    }
 
     const upd = snapshot.update_status || {};
     const st = String(upd.state || "idle").toLowerCase();
@@ -2298,6 +2305,15 @@
         enabled: dom.autoCheckUpdatesToggle.checked,
       });
     });
+
+    if (dom.updateChannelSelect) {
+      dom.updateChannelSelect.addEventListener("change", () => {
+        postToHost({
+          type: "set_update_channel",
+          channel: dom.updateChannelSelect.value,
+        });
+      });
+    }
 
     dom.updateCheckBtn.addEventListener("click", () => {
       postToHost({ type: "check_for_updates" });

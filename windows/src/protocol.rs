@@ -327,6 +327,13 @@ pub enum HostToUi {
         message: String,
         is_error: bool,
     },
+    IndexStatusUpdate {
+        index_status: IndexStatusView,
+        #[serde(default)]
+        semantic_chunks: u64,
+        #[serde(default)]
+        image_vectors: u64,
+    },
     SettingsSnapshot(Box<SettingsSnapshot>),
     AiModelsResult {
         models: Vec<String>,

@@ -101,10 +101,12 @@ pub struct EngineHandle {
     gemma_reaper_signal: Arc<(Mutex<bool>, Condvar)>,
     state: Arc<Mutex<EngineRuntimeState>>,
     cached_status_view: Arc<Mutex<Option<IndexStatusView>>>,
+    cached_scope_view: Arc<Mutex<Option<IndexScopeView>>>,
     reindexing: Arc<AtomicBool>,
     indexing_paused: Arc<AtomicBool>,
     embedding_config: Arc<Mutex<EmbeddingRuntimeConfig>>,
     write_lock: Arc<Mutex<()>>,
+    watch_ctrl_lock: Arc<Mutex<()>>,
     watch_control: Arc<Mutex<WatchControl>>,
     content_drain: Arc<Mutex<ContentDrainControl>>,
     #[cfg(test)]
@@ -152,10 +154,12 @@ impl EngineHandle {
             gemma_reaper_signal: Arc::new((Mutex::new(false), Condvar::new())),
             state: Arc::new(Mutex::new(initial_rt)),
             cached_status_view: Arc::new(Mutex::new(Some(initial_status))),
+            cached_scope_view: Arc::new(Mutex::new(None)),
             reindexing: Arc::new(AtomicBool::new(false)),
             indexing_paused: Arc::new(AtomicBool::new(false)),
             embedding_config: Arc::new(Mutex::new(initial_embed_cfg)),
             write_lock: Arc::new(Mutex::new(())),
+            watch_ctrl_lock: Arc::new(Mutex::new(())),
             watch_control: Arc::new(Mutex::new(WatchControl::default())),
             content_drain: Arc::new(Mutex::new(ContentDrainControl::default())),
             #[cfg(test)]
@@ -209,18 +213,61 @@ impl EngineHandle {
         }
     }
 
-    /// Pauses or resumes background watching and content/semantic/image indexing pipelines.
+    fn has_active_watch_or_drain(&self) -> bool {
+        let watch_active = self
+            .watch_control
+            .lock()
+            .ok()
+            .is_some_and(|wc| wc.thread.is_some());
+        let drain_active = self
+            .content_drain
+            .lock()
+            .ok()
+            .is_some_and(|cd| cd.thread.is_some());
+        let watch_started = self.state.lock().is_ok_and(|st| st.watch_started);
+        watch_active || drain_active || watch_started
+    }
+
+    fn spawn_watch_state_sync(&self, paused: bool) {
+        let handle = self.clone();
+        let _ = std::thread::Builder::new()
+            .name("lumen-win-watch-ctrl".to_string())
+            .spawn(move || {
+                let _guard = handle
+                    .watch_ctrl_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let currently_paused = handle.indexing_paused.load(Ordering::Acquire);
+                if paused || currently_paused {
+                    handle.pause_watcher();
+                } else {
+                    handle.resume_watcher();
+                }
+                let _ = handle.refresh_cached_status();
+                if let Some(notifier) = handle.current_notifier() {
+                    notifier(EngineEvent::Updated);
+                }
+                if !handle.indexing_paused.load(Ordering::Acquire) {
+                    handle.maybe_start_background_index_pipeline(handle.current_notifier(), false);
+                }
+            });
+    }
+
+    /// Pauses or resumes background watching and content/semantic/image indexing pipelines
+    /// without blocking the Win32 UI thread.
     pub fn set_indexing_paused(&self, paused: bool) {
         let prev = self.indexing_paused.swap(paused, Ordering::AcqRel);
         if paused {
-            self.pause_watcher();
             if let Ok(mut st) = self.state.lock() {
                 st.watcher_state = "paused".to_string();
                 st.content_running = false;
                 st.semantic_running = false;
                 st.image_running = false;
             }
-            let _ = self.refresh_cached_status();
+            self.sync_runtime_to_cached_status();
+            if self.has_active_watch_or_drain() {
+                self.spawn_watch_state_sync(true);
+            }
             if !prev && let Some(notifier) = self.current_notifier() {
                 notifier(EngineEvent::Updated);
             }
@@ -235,19 +282,22 @@ impl EngineHandle {
                     st.watcher_error = None;
                 }
             }
-            self.resume_watcher();
-            let _ = self.refresh_cached_status();
+            self.sync_runtime_to_cached_status();
+            if self.has_active_watch_or_drain() {
+                self.spawn_watch_state_sync(false);
+            } else {
+                self.maybe_start_background_index_pipeline(self.current_notifier(), false);
+            }
             if let Some(notifier) = self.current_notifier() {
                 notifier(EngineEvent::Updated);
             }
-            self.maybe_start_background_index_pipeline(self.current_notifier(), false);
         }
     }
 
-    /// Clears watcher errors, unpauses indexing, and restarts the background file watcher.
+    /// Clears watcher errors, unpauses indexing, and restarts the background file watcher
+    /// without blocking the Win32 UI thread.
     pub fn restart_watcher(&self) {
         self.indexing_paused.store(false, Ordering::Release);
-        self.pause_watcher();
         if let Ok(mut st) = self.state.lock() {
             st.watcher_error = None;
             st.watcher_state = if st.watch_started {
@@ -256,12 +306,37 @@ impl EngineHandle {
                 "idle".to_string()
             };
         }
-        self.resume_watcher();
-        let _ = self.refresh_cached_status();
+        self.sync_runtime_to_cached_status();
+        if self.has_active_watch_or_drain() {
+            let handle = self.clone();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-watch-ctrl".to_string())
+                .spawn(move || {
+                    let _guard = handle
+                        .watch_ctrl_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    handle.pause_watcher();
+                    if !handle.indexing_paused.load(Ordering::Acquire) {
+                        handle.resume_watcher();
+                    }
+                    let _ = handle.refresh_cached_status();
+                    if let Some(notifier) = handle.current_notifier() {
+                        notifier(EngineEvent::Updated);
+                    }
+                    if !handle.indexing_paused.load(Ordering::Acquire) {
+                        handle.maybe_start_background_index_pipeline(
+                            handle.current_notifier(),
+                            false,
+                        );
+                    }
+                });
+        } else {
+            self.maybe_start_background_index_pipeline(self.current_notifier(), false);
+        }
         if let Some(notifier) = self.current_notifier() {
             notifier(EngineEvent::Updated);
         }
-        self.maybe_start_background_index_pipeline(self.current_notifier(), false);
     }
 
     /// Computes a read-only preview of what a proposed content scope would index.
@@ -1144,6 +1219,7 @@ impl EngineHandle {
                     }
                     lumen::WatchEvent::Ready => {
                         let _ = self.reload();
+                        let _ = self.refresh_cached_scope_view();
                         if let Ok(mut st) = self.state.lock() {
                             st.watcher_state = "watching".to_string();
                             st.watcher_error = None;
@@ -1158,6 +1234,7 @@ impl EngineHandle {
                     }
                     lumen::WatchEvent::Updated => {
                         let _ = self.reload();
+                        let _ = self.refresh_cached_scope_view();
                         if let Ok(mut st) = self.state.lock() {
                             st.watcher_state = "watching".to_string();
                             st.watcher_error = None;
@@ -1214,6 +1291,8 @@ impl EngineHandle {
         let reset = ResetFlag(Arc::clone(&self.reindexing));
         let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(on_event);
         self.record_notifier(&notifier);
+        self.mark_reindex_preparing("Reindexing...");
+        notifier(EngineEvent::Updated);
         let notifier_worker = Arc::clone(&notifier);
 
         if std::thread::Builder::new()
@@ -1222,12 +1301,6 @@ impl EngineHandle {
                 let mut _reset = Some(reset);
                 let write_guard = handle.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 handle.pause_watcher();
-                if let Ok(mut st) = handle.state.lock() {
-                    st.watcher_state = "scanning".to_string();
-                    st.watcher_error = None;
-                }
-                handle.set_runtime_state(true, Some("Reindexing...".to_string()));
-                notifier_worker(EngineEvent::Updated);
 
                 if let Some(parent) = handle.db_path.parent()
                     && !parent.as_os_str().is_empty()
@@ -1246,7 +1319,19 @@ impl EngineHandle {
                     return;
                 }
 
-                let scope = handle.saved_scope().unwrap_or_else(Self::default_scope);
+                let mut scope = handle.saved_scope().unwrap_or_else(Self::default_scope);
+                let empty_content = Vec::new();
+                let content_slice = scope.content_roots.as_deref().unwrap_or(&empty_content);
+                let (norm_roots, norm_allow) = normalize_scope_roots_and_allow(
+                    scope.roots.clone(),
+                    scope.allow.clone(),
+                    content_slice,
+                    &Self::default_scope().roots,
+                    lumen::is_external_path,
+                );
+                scope.roots = norm_roots;
+                scope.allow = norm_allow;
+
                 let progress =
                     handle.start_scan_progress_reporter(Some(Arc::clone(&notifier_worker)));
                 let scan_res =
@@ -1259,6 +1344,7 @@ impl EngineHandle {
                     Ok(_) => {
                         let _ = handle.reload();
                         handle.invalidate_slow_session();
+                        let _ = handle.refresh_cached_scope_view();
                         if let Ok(mut st) = handle.state.lock() {
                             st.watcher_state = if handle.indexing_paused.load(Ordering::Acquire) {
                                 "paused".to_string()
@@ -1335,6 +1421,25 @@ impl EngineHandle {
         }
     }
 
+    /// Returns the cached `IndexScopeView` without opening SQLite on every UI snapshot.
+    pub fn cached_scope_view(&self) -> IndexScopeView {
+        if let Ok(guard) = self.cached_scope_view.lock()
+            && let Some(view) = guard.as_ref()
+        {
+            return view.clone();
+        }
+        self.refresh_cached_scope_view()
+    }
+
+    /// Reads the current persisted scope from SQLite once and updates the cached view.
+    pub fn refresh_cached_scope_view(&self) -> IndexScopeView {
+        let view = self.current_scope_view();
+        if let Ok(mut guard) = self.cached_scope_view.lock() {
+            *guard = Some(view.clone());
+        }
+        view
+    }
+
     /// Updates the index scope and triggers a background reindex using `lumen` APIs.
     pub fn apply_scope_and_reindex<F>(&self, scope: IndexScopeView, on_event: F) -> Result<()>
     where
@@ -1362,13 +1467,17 @@ impl EngineHandle {
             fs::create_dir_all(parent)?;
         }
 
-        let mut roots = parse_scope_paths(&scope.roots);
-        if roots.is_empty() {
-            roots = Self::default_scope().roots;
-        }
-        let allow = parse_scope_paths(&scope.allow);
+        let raw_roots = parse_scope_paths(&scope.roots);
+        let raw_allow = parse_scope_paths(&scope.allow);
         let deny = parse_scope_paths(&scope.deny);
         let content_vec = parse_scope_paths(&scope.content_roots);
+        let (roots, allow) = normalize_scope_roots_and_allow(
+            raw_roots,
+            raw_allow,
+            &content_vec,
+            &Self::default_scope().roots,
+            lumen::is_external_path,
+        );
         let documents = scope.documents || !content_vec.is_empty();
         let content_roots = if content_vec.is_empty() {
             None
@@ -1392,18 +1501,14 @@ impl EngineHandle {
         let handle = self.clone();
         let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(on_event);
         self.record_notifier(&notifier);
+        self.mark_reindex_preparing("Applying index scope...");
+        notifier(EngineEvent::Updated);
         std::thread::Builder::new()
             .name("lumen-win-scope-reindex".to_string())
             .spawn(move || {
                 let mut _reset = Some(reset);
                 let write_guard = handle.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 handle.pause_watcher();
-                if let Ok(mut st) = handle.state.lock() {
-                    st.watcher_state = "scanning".to_string();
-                    st.watcher_error = None;
-                }
-                handle.set_runtime_state(true, Some("Applying index scope...".to_string()));
-                notifier(EngineEvent::Updated);
 
                 let same_name_scope = handle.saved_scope().is_some_and(|prior| {
                     prior.roots == new_scope.roots
@@ -1444,6 +1549,7 @@ impl EngineHandle {
                     Ok(()) => {
                         let _ = handle.reload();
                         handle.invalidate_slow_session();
+                        let _ = handle.refresh_cached_scope_view();
                         if let Ok(mut st) = handle.state.lock() {
                             st.watcher_state = if handle.indexing_paused.load(Ordering::Acquire) {
                                 "paused".to_string()
@@ -1605,21 +1711,77 @@ impl EngineHandle {
         }
     }
 
-    fn set_runtime_state(&self, indexing: bool, message: Option<String>) {
-        if let Ok(mut st) = self.state.lock() {
-            st.indexing = indexing;
-            st.message = message.clone();
-        }
+    fn sync_runtime_to_cached_status(&self) {
+        let rt = match self.state.lock() {
+            Ok(st) => st.clone(),
+            Err(_) => return,
+        };
+        let paused = self.indexing_paused.load(Ordering::Acquire);
         if let Ok(mut cached) = self.cached_status_view.lock()
             && let Some(ref mut view) = *cached
         {
-            view.indexing = indexing;
-            view.message = if view.ready {
-                message
-            } else {
-                message.or_else(|| Some("Index not built yet".to_string()))
-            };
+            Self::merge_runtime_into_status(view, &rt, paused);
         }
+    }
+
+    fn merge_runtime_into_status(
+        view: &mut IndexStatusView,
+        rt: &EngineRuntimeState,
+        indexing_paused: bool,
+    ) {
+        view.indexing = rt.indexing;
+        view.message = if view.ready {
+            rt.message.clone()
+        } else {
+            rt.message
+                .clone()
+                .or_else(|| Some("Index not built yet".to_string()))
+        };
+        view.watcher_state = rt.watcher_state.clone();
+        view.watcher_error = rt.watcher_error.clone();
+        view.indexing_paused = indexing_paused;
+        if rt.scan_progress.is_some() {
+            view.scan_progress = rt.scan_progress.clone();
+        }
+        if let Some(ref mut cov) = view.content_coverage {
+            cov.running = rt.content_running;
+            cov.paused = indexing_paused;
+            cov.failed = rt.content_failed;
+            cov.error = rt.content_error.clone();
+        }
+        if let Some(ref mut sem) = view.semantic_coverage {
+            sem.running = rt.semantic_running;
+            sem.paused = indexing_paused;
+            sem.error = rt.semantic_error.clone();
+        }
+        if let Some(ref mut img) = view.image_coverage {
+            img.running = rt.image_running;
+        }
+    }
+
+    fn mark_reindex_preparing(&self, message: &str) {
+        if let Ok(mut st) = self.state.lock() {
+            st.indexing = true;
+            st.message = Some(message.to_string());
+            st.watcher_state = "scanning".to_string();
+            st.watcher_error = None;
+            st.scan_progress = Some(ScanProgressView {
+                phase: "preparing".to_string(),
+                processed: 0,
+                total: None,
+                elapsed_ms: 0,
+                eta_ms: None,
+            });
+        }
+        self.sync_runtime_to_cached_status();
+    }
+
+    fn set_runtime_state(&self, indexing: bool, message: Option<String>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.indexing = indexing;
+            st.message = message;
+        }
+        self.sync_runtime_to_cached_status();
     }
 
     pub fn search(&self, query: &str, mode: Mode, limit: usize) -> Result<Vec<Hit>> {
@@ -2308,12 +2470,20 @@ impl EngineHandle {
     }
 
     /// Returns the cached `IndexStatusView` without running SQLite aggregation queries on keystrokes.
-    /// Populates the cache once if never populated yet.
+    /// Populates the cache once if never populated yet, and overlays live runtime scan/pipeline state.
     pub fn cached_status(&self) -> IndexStatusView {
         if let Ok(cached) = self.cached_status_view.lock()
             && let Some(view) = cached.as_ref()
         {
-            return view.clone();
+            let mut merged = view.clone();
+            drop(cached);
+            let paused = self.indexing_paused.load(Ordering::Acquire);
+            if let Ok(rt) = self.state.lock() {
+                Self::merge_runtime_into_status(&mut merged, &rt, paused);
+            } else {
+                merged.indexing_paused = paused;
+            }
+            return merged;
         }
         self.refresh_cached_status()
     }
@@ -2430,6 +2600,66 @@ fn parse_scope_paths(raw: &[String]) -> Vec<PathBuf> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .collect()
+}
+
+pub(crate) fn path_is_covered_by(ancestors: &[PathBuf], candidate: &Path) -> bool {
+    ancestors.iter().any(|ancestor| {
+        if candidate == ancestor || candidate.starts_with(ancestor) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let a = ancestor
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            let c = candidate
+                .to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            !a.is_empty()
+                && (c == a
+                    || c.strip_prefix(&a)
+                        .is_some_and(|rest| rest.starts_with('\\')))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+pub(crate) fn normalize_scope_roots_and_allow(
+    roots: Vec<PathBuf>,
+    mut allow: Vec<PathBuf>,
+    content_roots: &[PathBuf],
+    default_roots: &[PathBuf],
+    is_external: fn(&Path) -> bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut out_roots = if roots.is_empty() {
+        default_roots.to_vec()
+    } else {
+        roots
+    };
+    for path in &allow {
+        if !is_external(path) && !path_is_covered_by(&out_roots, path) {
+            out_roots.push(path.clone());
+        }
+    }
+    for path in content_roots {
+        if is_external(path) {
+            continue;
+        }
+        if !path_is_covered_by(&out_roots, path) {
+            out_roots.push(path.clone());
+        }
+        if !allow.is_empty() && !path_is_covered_by(&allow, path) {
+            allow.push(path.clone());
+        }
+    }
+    (out_roots, allow)
 }
 
 fn content_filter_from_view(scope: &IndexScopeView) -> lumen::ContentFilter {
@@ -3474,5 +3704,88 @@ mod tests {
         assert!(!engine.status().indexing_paused);
         engine.restart_watcher();
         assert!(!engine.status().indexing_paused);
+    }
+
+    #[test]
+    fn scope_normalization_promotes_secondary_roots_and_indexes_dev_source_files() {
+        let temp = make_temp_dir("rc5-secondary-root");
+        let default_home = temp.0.join("c_users_alice");
+        let secondary_drive = temp.0.join("d_drive");
+        let rope_source = secondary_drive
+            .join("dev")
+            .join("python")
+            .join("Rope-Sapphire")
+            .join("source");
+        fs::create_dir_all(&default_home).unwrap();
+        fs::create_dir_all(&rope_source).unwrap();
+        fs::write(default_home.join("readme.txt"), "home doc\n").unwrap();
+        let target_py = rope_source.join("sapphire_core.py");
+        fs::write(&target_py, "def sapphire_entry():\n    return 42\n").unwrap();
+
+        let (roots_a, allow_a) = normalize_scope_roots_and_allow(
+            vec![default_home.clone()],
+            vec![rope_source.clone()],
+            &[],
+            std::slice::from_ref(&default_home),
+            |_| false,
+        );
+        assert!(path_is_covered_by(&roots_a, &rope_source));
+        assert_eq!(allow_a, vec![rope_source.clone()]);
+
+        let (roots_b, allow_b) = normalize_scope_roots_and_allow(
+            vec![default_home.clone()],
+            vec![default_home.clone()],
+            std::slice::from_ref(&rope_source),
+            std::slice::from_ref(&default_home),
+            |_| false,
+        );
+        assert!(path_is_covered_by(&roots_b, &rope_source));
+        assert!(path_is_covered_by(&allow_b, &rope_source));
+
+        let db_path = temp.0.join("index.sqlite");
+        let engine = EngineHandle::open(&db_path).expect("open engine");
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Simulate a user adding a path on D:\ to content_roots while roots still only holds C:\Users\...
+        engine
+            .apply_scope_and_reindex(
+                IndexScopeView {
+                    roots: vec![default_home.to_string_lossy().into_owned()],
+                    allow: Vec::new(),
+                    deny: Vec::new(),
+                    documents: true,
+                    content_roots: vec![rope_source.to_string_lossy().into_owned()],
+                    enable_code: true,
+                    ..IndexScopeView::default()
+                },
+                move |evt| {
+                    let _ = tx.send(evt);
+                },
+            )
+            .expect("apply scope");
+
+        let mut saw_preparing = false;
+        let mut saw_ready = false;
+        while let Ok(evt) = rx.recv_timeout(Duration::from_secs(10)) {
+            if engine.cached_status().indexing {
+                saw_preparing = true;
+            }
+            if evt == EngineEvent::Ready {
+                saw_ready = true;
+                break;
+            }
+            assert_ne!(evt, EngineEvent::ReindexFailed);
+        }
+        assert!(saw_preparing || engine.cached_status().ready);
+        assert!(saw_ready);
+
+        let hits = engine
+            .search("sapphire_core.py", Mode::Name, 10)
+            .expect("search secondary root file");
+        assert!(
+            hits.iter().any(|h| h.name == "sapphire_core.py"),
+            "expected sapphire_core.py from secondary D:\\-style root to be searchable, got {hits:?}"
+        );
+        let scope_after = engine.cached_scope_view();
+        assert!(scope_after.roots.len() >= 2);
     }
 }

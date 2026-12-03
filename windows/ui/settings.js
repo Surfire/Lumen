@@ -131,6 +131,10 @@
     indexStatusMsg: document.getElementById("index-status-msg"),
     indexPipelineProgress: document.getElementById("index-pipeline-progress"),
     indexPauseResumeBtn: document.getElementById("index-pause-resume-btn"),
+    pipelineScanRow: document.getElementById("pipeline-scan-row"),
+    pipelineScanLabel: document.getElementById("pipeline-scan-label"),
+    pipelineScanText: document.getElementById("pipeline-scan-text"),
+    pipelineScanBar: document.getElementById("pipeline-scan-bar"),
     pipelineContentRow: document.getElementById("pipeline-content-row"),
     pipelineContentText: document.getElementById("pipeline-content-text"),
     pipelineContentBar: document.getElementById("pipeline-content-bar"),
@@ -148,6 +152,7 @@
     scopeEnableCodeToggle: document.getElementById("scope-enable-code-toggle"),
     ocrLanguagesList: document.getElementById("ocr-languages-list"),
     addScopeContentBtn: document.getElementById("add-scope-content-btn"),
+    addScopeRootsBtn: document.getElementById("add-scope-roots-btn"),
     addScopeAllowBtn: document.getElementById("add-scope-allow-btn"),
     addScopeDenyBtn: document.getElementById("add-scope-deny-btn"),
     scopeContentList: document.getElementById("scope-content-list"),
@@ -168,6 +173,8 @@
     scopeDenyList: document.getElementById("scope-deny-list"),
     scopeRootsWrap: document.getElementById("scope-roots-wrap"),
     scopeRootsList: document.getElementById("scope-roots-list"),
+    scopeLocalDrivesWrap: document.getElementById("scope-local-drives-wrap"),
+    scopeLocalDrivesList: document.getElementById("scope-local-drives-list"),
     scopeDirtyPill: document.getElementById("scope-dirty-pill"),
     scopeRevertBtn: document.getElementById("scope-revert-btn"),
     scopeApplyBtn: document.getElementById("scope-apply-btn"),
@@ -981,6 +988,19 @@
     dom.indexStatusSummary.textContent = summaryText;
     dom.indexTotalPill.textContent = t(`${idx.total_items || 0} 项`, `${idx.total_items || 0} items`);
 
+    if (dom.indexReindexBtn) {
+      dom.indexReindexBtn.disabled = Boolean(idx.indexing);
+      dom.indexReindexBtn.textContent = idx.indexing
+        ? t("正在重建索引…", "Reindexing…")
+        : t("立即重建索引", "Reindex Now");
+    }
+    if (dom.aboutReindexBtn) {
+      dom.aboutReindexBtn.disabled = Boolean(idx.indexing);
+      dom.aboutReindexBtn.textContent = idx.indexing
+        ? t("正在重建索引…", "Reindexing…")
+        : t("立即重建索引", "Reindex Now");
+    }
+
     if (idx.message) {
       dom.indexStatusMsg.hidden = false;
       dom.indexStatusMsg.textContent = idx.message;
@@ -1016,6 +1036,18 @@
       dom.indexSemanticBadge.textContent = semText;
     }
 
+    const formatScanPhaseLabel = (rawPhase) => {
+      const norm = String(rawPhase || "").trim().toLowerCase();
+      if (norm === "preparing") return t("准备中", "Preparing");
+      if (norm === "scanning" || norm === "scan") return t("扫描目录", "Scanning");
+      if (norm === "finalizing") return t("写入索引", "Finalizing");
+      if (norm === "done") return t("已完成", "Done");
+      return rawPhase ? String(rawPhase) : t("扫描目录", "Scanning");
+    };
+    const sp = idx.scan_progress || null;
+    const spPhaseNorm = sp ? String(sp.phase || "").trim().toLowerCase() : "";
+    const showScan = Boolean(idx.indexing || (sp && spPhaseNorm !== "done"));
+
     // Live Indexing Pipeline Progress Well (#index-pipeline-progress)
     if (dom.indexPipelineProgress) {
       const showContent = Boolean(
@@ -1030,8 +1062,39 @@
         imgCov &&
         (imgCov.vectors > 0 || imgCov.vector_limit > 0 || imgCov.running || imgCov.pending || imgCov.limited)
       );
-      const showPipeline = showContent || showSemantic || showImage || Boolean(idx.indexing) || isPaused;
+      const showPipeline = showScan || showContent || showSemantic || showImage || Boolean(idx.indexing) || isPaused;
       dom.indexPipelineProgress.hidden = !showPipeline;
+
+      if (dom.pipelineScanRow) {
+        dom.pipelineScanRow.hidden = !showScan;
+        if (showScan) {
+          const processed = sp ? Number(sp.processed) || 0 : 0;
+          const total = sp && typeof sp.total === "number" && Number.isFinite(sp.total) && sp.total > 0 ? sp.total : null;
+          if (dom.pipelineScanLabel) {
+            dom.pipelineScanLabel.textContent = sp
+              ? t(`文件扫描（${formatScanPhaseLabel(sp.phase)}）`, `File Scan (${formatScanPhaseLabel(sp.phase)})`)
+              : t("文件扫描（准备中）", "File Scan (Preparing)");
+          }
+          const parts = [
+            total !== null
+              ? `${processed} / ${total}`
+              : processed > 0
+                ? t(`已扫描 ${processed} 项`, `${processed} scanned`)
+                : t("正在扫描…", "Scanning…"),
+          ];
+          if (total !== null) {
+            const pct = Math.max(0, Math.min(100, Math.round((processed / total) * 100)));
+            parts.push(`${pct}%`);
+            dom.pipelineScanBar.value = pct;
+          } else {
+            dom.pipelineScanBar.removeAttribute("value");
+          }
+          if (sp && typeof sp.eta_ms === "number" && Number.isFinite(sp.eta_ms)) {
+            parts.push(t(`预计剩余 ${formatDurationMs(sp.eta_ms)}`, `ETA ${formatDurationMs(sp.eta_ms)}`));
+          }
+          dom.pipelineScanText.textContent = parts.join(" · ");
+        }
+      }
 
       if (dom.indexPauseResumeBtn) {
         dom.indexPauseResumeBtn.textContent = isPaused
@@ -1197,17 +1260,14 @@
     }
 
     if (dom.aboutScanProgressWrap) {
-      const sp = idx.scan_progress || null;
-      if (sp) {
+      if (showScan) {
         dom.aboutScanProgressWrap.hidden = false;
-        const phaseRaw = String(sp.phase || "").trim();
-        dom.aboutScanPhase.textContent = phaseRaw
-          ? t(`正在扫描：${phaseRaw}`, `Scanning: ${phaseRaw}`)
-          : t("正在扫描目录…", "Scanning folders…");
-        const processed = Number(sp.processed) || 0;
-        const total = typeof sp.total === "number" && Number.isFinite(sp.total) && sp.total > 0 ? sp.total : null;
+        const phaseLabel = sp ? formatScanPhaseLabel(sp.phase) : t("准备中", "Preparing");
+        dom.aboutScanPhase.textContent = t(`正在扫描：${phaseLabel}`, `Scanning: ${phaseLabel}`);
+        const processed = sp ? Number(sp.processed) || 0 : 0;
+        const total = sp && typeof sp.total === "number" && Number.isFinite(sp.total) && sp.total > 0 ? sp.total : null;
         const metaParts = [total !== null ? `${processed} / ${total}` : t(`已处理 ${processed}`, `${processed} processed`)];
-        if (typeof sp.eta_ms === "number" && Number.isFinite(sp.eta_ms)) {
+        if (sp && typeof sp.eta_ms === "number" && Number.isFinite(sp.eta_ms)) {
           metaParts.push(t(`预计剩余 ${formatDurationMs(sp.eta_ms)}`, `ETA ${formatDurationMs(sp.eta_ms)}`));
         }
         dom.aboutScanMeta.textContent = metaParts.join(" · ");
@@ -1313,6 +1373,58 @@
     }
 
     renderScopeFolderList(
+      dom.scopeRootsList,
+      scopeDraft.roots,
+      "roots",
+      t("尚未添加索引目录，将使用默认用户主目录。", "No scan roots added; default user locations will be used.")
+    );
+
+    if (dom.scopeLocalDrivesWrap && dom.scopeLocalDrivesList) {
+      const normalizeWinRoot = (raw) =>
+        String(raw || "").trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+      const existingRootsNorm = (scopeDraft.roots || []).map(normalizeWinRoot).filter(Boolean);
+      const isPathCoveredByRoots = (candidate) => {
+        const cand = normalizeWinRoot(candidate);
+        return existingRootsNorm.some((root) => root === cand || cand.startsWith(root + "\\"));
+      };
+      const fixedVols = (snapshot.mft_status && Array.isArray(snapshot.mft_status.volumes))
+        ? snapshot.mft_status.volumes
+        : [];
+      const candidates = fixedVols.filter((vol) => {
+        const rp = String(vol && vol.root_path || "").trim();
+        if (!rp) return false;
+        const rpNorm = normalizeWinRoot(rp);
+        if (isPathCoveredByRoots(rpNorm)) return false;
+        if (rpNorm === "c:" && existingRootsNorm.some((r) => r.startsWith("c:\\users\\"))) {
+          return false;
+        }
+        return true;
+      });
+      dom.scopeLocalDrivesList.textContent = "";
+      if (candidates.length > 0) {
+        dom.scopeLocalDrivesWrap.hidden = false;
+        for (const vol of candidates) {
+          const rootPath = String(vol.root_path || "").trim();
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "noise-pill";
+          const fsPart = vol.filesystem ? ` (${vol.filesystem})` : "";
+          btn.textContent = `+ ${rootPath}${fsPart}`;
+          btn.addEventListener("click", () => {
+            if (!isPathCoveredByRoots(rootPath)) {
+              scopeDraft.roots = [...(scopeDraft.roots || []), rootPath];
+              scopeDirty = true;
+              renderIndexTab();
+            }
+          });
+          dom.scopeLocalDrivesList.appendChild(btn);
+        }
+      } else {
+        dom.scopeLocalDrivesWrap.hidden = true;
+      }
+    }
+
+    renderScopeFolderList(
       dom.scopeContentList,
       scopeDraft.content_roots,
       "content_roots",
@@ -1384,19 +1496,6 @@
       "deny",
       t("尚未添加手动排除目录。", "No excluded folders added.")
     );
-
-    if (Array.isArray(scopeDraft.roots) && scopeDraft.roots.length > 0) {
-      dom.scopeRootsWrap.hidden = false;
-      dom.scopeRootsList.textContent = "";
-      for (const r of scopeDraft.roots) {
-        const el = document.createElement("div");
-        el.className = "mono-path";
-        el.textContent = r;
-        dom.scopeRootsList.appendChild(el);
-      }
-    } else {
-      dom.scopeRootsWrap.hidden = true;
-    }
 
     dom.scopeDirtyPill.hidden = !scopeDirty;
     dom.scopeRevertBtn.hidden = !scopeDirty;
@@ -2274,6 +2373,25 @@
     if (!msg || typeof msg !== "object") return;
 
     switch (msg.type) {
+      case "index_status_update": {
+        if (msg.index_status && typeof msg.index_status === "object") {
+          snapshot.index_status = msg.index_status;
+        }
+        if (snapshot.gemma_status && typeof snapshot.gemma_status === "object") {
+          if (typeof msg.semantic_chunks === "number") {
+            snapshot.gemma_status.semantic_chunks = msg.semantic_chunks;
+          }
+          if (typeof msg.image_vectors === "number") {
+            snapshot.gemma_status.image_vectors = msg.image_vectors;
+          }
+        }
+        renderIndexStatusUI();
+        if (activeTab === "ai") {
+          renderGemmaSection();
+        }
+        break;
+      }
+
       case "settings_snapshot": {
         snapshot = Object.assign({}, snapshot, msg);
         if (!scopeDirty) {
@@ -2311,7 +2429,13 @@
         const pickedPath = String(msg.path || "").trim();
         if (!pickedPath) return;
 
-        if (target === "scope_allow") {
+        if (target === "scope_roots") {
+          if (!scopeDraft.roots.includes(pickedPath)) {
+            scopeDraft.roots.push(pickedPath);
+            scopeDirty = true;
+            renderIndexTab();
+          }
+        } else if (target === "scope_allow") {
           if (!scopeDraft.allow.includes(pickedPath)) {
             scopeDraft.allow.push(pickedPath);
             scopeDirty = true;
@@ -2715,6 +2839,11 @@
       });
     }
 
+    if (dom.addScopeRootsBtn) {
+      dom.addScopeRootsBtn.addEventListener("click", () => {
+        postToHost({ type: "pick_folder_for", target: "scope_roots" });
+      });
+    }
     dom.addScopeContentBtn.addEventListener("click", () => {
       postToHost({ type: "pick_folder_for", target: "scope_content" });
     });

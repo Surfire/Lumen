@@ -31,7 +31,7 @@ pub const MAX_ITEM_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_IMAGE_PNG_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum thumbnail dimension (width or height) in pixels for clipboard image previews.
-pub const THUMBNAIL_MAX_SIDE: u32 = 128;
+pub const THUMBNAIL_MAX_SIDE: u32 = 320;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_DIB_PIXELS: u64 = 32_000_000;
@@ -257,6 +257,26 @@ pub struct ClipboardHistoryItem {
 
 fn default_text_kind() -> String {
     "text".to_string()
+}
+
+/// Returns the MIME type when `path` has a previewable raster/vector image extension.
+pub fn clipboard_image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `path` is a common image format safe for automatic clipboard preview.
+pub fn is_previewable_image_path(path: &Path) -> bool {
+    clipboard_image_mime_for_path(path).is_some()
 }
 
 fn display_file_name(path: &str) -> &str {
@@ -974,8 +994,9 @@ pub(crate) fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         }
     }
 
-    // Many Windows producers write 32bpp BI_RGB (BGRX) with alpha=0 for opaque images.
-    if bpp == 32 && masks.is_none() && !any_nonzero_alpha {
+    // Many Windows producers (including 32bpp BI_RGB and CF_DIBV5 BI_BITFIELDS captures)
+    // write all-zero alpha bytes for opaque images.
+    if bpp == 32 && !any_nonzero_alpha {
         for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
@@ -1601,12 +1622,13 @@ mod win32 {
 
     enum RawClipboardCapture {
         Text(String),
+        Png(Vec<u8>),
         Dib(Vec<u8>),
         Hdrop(Vec<u8>),
     }
 
-    /// Reads `CF_HDROP`, `CF_UNICODETEXT`, or `CF_DIBV5`/`CF_DIB` from the Windows clipboard
-    /// only after checking `is_sensitive_while_clipboard_open()` and verifying sequence stability.
+    /// Reads `CF_HDROP`, `CF_UNICODETEXT`, registered `"PNG"`, or `CF_DIBV5`/`CF_DIB` from the Windows
+    /// clipboard only after checking `is_sensitive_while_clipboard_open()` and sequence stability.
     pub fn capture_clipboard_payload_if_safe() -> Option<CapturedClipboardPayload> {
         let seq_before = unsafe { GetClipboardSequenceNumber() };
         if unsafe { OpenClipboard(None) }.is_err() {
@@ -1618,6 +1640,7 @@ mod win32 {
             return None;
         }
 
+        let png_format = register_format("PNG");
         let raw = if let Some(hdrop) =
             read_clipboard_hglobal_bytes(u32::from(CF_HDROP.0), MAX_READ_HDROP_BYTES)
         {
@@ -1625,6 +1648,12 @@ mod win32 {
         } else if let Some(text) = read_clipboard_text_while_open().filter(|s| !s.trim().is_empty())
         {
             Some(RawClipboardCapture::Text(text))
+        } else if let Some(png) = (png_format != 0)
+            .then(|| read_clipboard_hglobal_bytes(png_format, MAX_IMAGE_PNG_BYTES))
+            .flatten()
+            .filter(|bytes| bytes.starts_with(PNG_MAGIC))
+        {
+            Some(RawClipboardCapture::Png(png))
         } else if let Some(dibv5) =
             read_clipboard_hglobal_bytes(u32::from(CF_DIBV5.0), MAX_READ_DIB_BYTES)
         {
@@ -1644,6 +1673,18 @@ mod win32 {
             RawClipboardCapture::Text(text) => Some(CapturedClipboardPayload::Text(text)),
             RawClipboardCapture::Hdrop(bytes) => {
                 parse_cf_hdrop_bytes(&bytes).map(CapturedClipboardPayload::Files)
+            }
+            RawClipboardCapture::Png(png_bytes) => {
+                let thumbnail_data_uri =
+                    decode_png_to_rgba_wic(&png_bytes)
+                        .ok()
+                        .and_then(|(width, height, rgba)| {
+                            make_png_thumbnail_data_uri(width, height, &rgba, THUMBNAIL_MAX_SIDE)
+                        });
+                Some(CapturedClipboardPayload::Image {
+                    png_bytes,
+                    thumbnail_data_uri,
+                })
             }
             RawClipboardCapture::Dib(dib) => {
                 let (width, height, rgba) = dib_to_rgba(&dib)?;
@@ -2204,6 +2245,23 @@ mod tests {
         let (w5, h5, rgba5) = dib_to_rgba(&dibv5).expect("decode DIBv5");
         assert_eq!((w5, h5), (2, 1));
         assert_eq!(rgba5, vec![0xAA, 0xBB, 0xCC, 0x80, 0x11, 0x22, 0x33, 0xFF]);
+
+        // 32bpp BI_BITFIELDS (CF_DIBV5) with all-zero alpha channel must decode opaque (alpha=255),
+        // not invisible transparent pixels.
+        let opaque_dibv5 = make_dib_v5_bitfields(
+            2,
+            -1,
+            [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000],
+            &[0x00_AA_BB_CC, 0x00_11_22_33],
+        );
+        let (ow, oh, orgba) = dib_to_rgba(&opaque_dibv5).expect("decode opaque DIBv5");
+        assert_eq!((ow, oh), (2, 1));
+        assert_eq!(orgba, vec![0xAA, 0xBB, 0xCC, 0xFF, 0x11, 0x22, 0x33, 0xFF]);
+
+        assert_eq!(THUMBNAIL_MAX_SIDE, 320);
+        assert!(is_previewable_image_path(Path::new(r"C:\shot.PNG")));
+        assert!(is_previewable_image_path(Path::new("photo.webp")));
+        assert!(!is_previewable_image_path(Path::new("notes.txt")));
 
         // Round-trip RGBA -> CF_DIB -> RGBA preserves pixels and alpha.
         let rt_dib = rgba_to_dib(2, 1, &rgba5).expect("encode CF_DIB");

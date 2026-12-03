@@ -6,7 +6,10 @@ use crate::actions::{
 };
 use crate::apps::AppCatalog;
 use crate::bookmarks::BookmarkLibrary;
-use crate::clipboard::{ClipboardHistoryItem, ClipboardHistoryStore, ClipboardTracker};
+use crate::clipboard::{
+    ClipboardHistoryItem, ClipboardHistoryStore, ClipboardTracker, MAX_IMAGE_PNG_BYTES,
+    clipboard_image_mime_for_path,
+};
 use crate::currency::CurrencyRateStore;
 use crate::engine::{EmbeddingRuntimeConfig, EngineHandle};
 use crate::frecency::FrecencyStore;
@@ -22,8 +25,9 @@ use crate::mft::{
 };
 use crate::preview::{
     HydrationEvent, PreviewOutcome, PreviewResourceRegistry, hydrate_with_driver,
-    is_allowed_webview_url, preview_xlsx_via_ffi, render_preview,
-    render_preview_with_synthetic_attrs, unsupported_quicklook_preview_reason_localized,
+    is_allowed_webview_url, is_path_cloud_placeholder_or_disallowed, preview_xlsx_via_ffi,
+    render_preview, render_preview_with_synthetic_attrs,
+    unsupported_quicklook_preview_reason_localized,
 };
 use crate::protocol::{
     ContentScopePreviewView, ContextActionItem, ExternalVolumeView, FileDiagnosisView,
@@ -178,6 +182,7 @@ pub enum HostEffect {
     },
     EmptyRecycleBin,
     OpenSettingsWindow(Option<String>),
+    RefreshSettingsProbes,
     UpdateTheme(bool),
     UpdateLocale(bool),
     ScheduleAsyncSearch {
@@ -1047,11 +1052,24 @@ impl HostCore {
     }
 
     /// Computes logical `(width, height)` for the current launcher panel state.
+    pub fn is_clipboard_panel_mode(&self) -> bool {
+        self.active_dialog.is_none()
+            && (self.mode.as_deref() == Some("clipboard")
+                || (self.scope_stack.is_empty() && clipboard_command_tail(&self.query).is_some()))
+    }
+
     pub fn current_logical_size(&self) -> (i32, i32) {
         let has_banner = self.file_dialog_banner().is_some();
         let empty_query = self.query.trim().is_empty() && self.scope_stack.is_empty();
-        let (w, mut h) =
+        let (mut w, mut h) =
             PanelGeometry::compute_size(&self.results, &self.overlay, has_banner, empty_query);
+        let shell_chrome = PanelGeometry::HEADER_HEIGHT
+            + PanelGeometry::FOOTER_HEIGHT
+            + if has_banner {
+                PanelGeometry::BANNER_HEIGHT
+            } else {
+                0
+            };
         if self.captured_context.is_some() {
             h += 32;
         }
@@ -1062,6 +1080,20 @@ impl HostCore {
             && !self.snippets.pinned_views().is_empty();
         if showing_pinned_snippets {
             h += 36;
+        }
+        if self.is_clipboard_panel_mode()
+            && !self.results.is_empty()
+            && matches!(self.overlay, OverlayState::None)
+        {
+            w = w.max(760);
+            let cb_min_h = shell_chrome
+                + if self.captured_context.is_some() {
+                    32
+                } else {
+                    0
+                }
+                + 340;
+            h = h.max(cb_min_h);
         }
         if self.ai_card_open || self.script_card_open {
             let card_min_h = PanelGeometry::HEADER_HEIGHT
@@ -1080,6 +1112,71 @@ impl HostCore {
             h = h.max(card_min_h);
         }
         (w, h)
+    }
+
+    fn enrich_clipboard_view_image_url(
+        &self,
+        view: &mut crate::protocol::ClipboardItemView,
+    ) -> bool {
+        let safe_id: String = view
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe_id.is_empty() {
+            return false;
+        }
+        let token = format!("res/cb-{safe_id}");
+        let url = format!("{PREVIEW_ORIGIN}/{token}");
+
+        if let Ok(reg) = self.preview_registry.lock()
+            && reg.get(&token).is_some()
+        {
+            view.image_data_uri = Some(url);
+            return true;
+        }
+
+        let (path_candidate, mime) = if view.kind == "image" {
+            let Some(fp) = view.file_path.as_deref() else {
+                return false;
+            };
+            (PathBuf::from(fp), "image/png")
+        } else if view.kind == "files" && view.paths.len() == 1 {
+            let p = PathBuf::from(&view.paths[0]);
+            let Some(mime) = clipboard_image_mime_for_path(&p) else {
+                return false;
+            };
+            (p, mime)
+        } else {
+            return false;
+        };
+
+        if is_path_cloud_placeholder_or_disallowed(&path_candidate) {
+            return false;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path_candidate) else {
+            return false;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() == 0
+            || meta.len() > MAX_IMAGE_PNG_BYTES as u64
+        {
+            return false;
+        }
+        let Ok(bytes) = fs::read(&path_candidate) else {
+            return false;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_IMAGE_PNG_BYTES {
+            return false;
+        }
+        if let Ok(mut reg) = self.preview_registry.lock() {
+            reg.insert(token, mime.to_string(), bytes);
+            view.image_data_uri = Some(url);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn state_update_message(&self) -> HostToUi {
@@ -1101,12 +1198,23 @@ impl HostCore {
         } else {
             "search"
         };
-        let clipboard_items = if panel_mode == "clipboard" && self.settings.clipboard_enabled {
+        let mut clipboard_items = if panel_mode == "clipboard" && self.settings.clipboard_enabled {
             self.clipboard
                 .search(clipboard_tail.unwrap_or(""), self.settings.clipboard_limit)
         } else {
             Vec::new()
         };
+        if !clipboard_items.is_empty() {
+            let len = clipboard_items.len();
+            let selected = self.selected_index.min(len.saturating_sub(1));
+            for (idx, item) in clipboard_items.iter_mut().enumerate() {
+                let near_head = idx < 12;
+                let near_sel = idx.abs_diff(selected) <= 4;
+                if (near_head || near_sel) && matches!(item.kind.as_str(), "image" | "files") {
+                    self.enrich_clipboard_view_image_url(item);
+                }
+            }
+        }
         let is_zh = self.is_zh();
         HostToUi::StateUpdate {
             query: self.query.clone(),
@@ -1169,11 +1277,7 @@ impl HostCore {
             .cached_gemma_home
             .clone()
             .unwrap_or_else(|| inspect_gemma_home(&self.gemma_home_dir()));
-        let (semantic_chunks, image_vectors) = if self.cached_gemma_home.is_some() {
-            self.cached_gemma_counts
-        } else {
-            self.engine.gemma_coverage_counts()
-        };
+        let (semantic_chunks, image_vectors) = self.cached_gemma_counts;
         let gemma_status = LocalGemmaStatusView {
             vulkan_available: hw.vulkan_available,
             gpu_name: hw.gpu_name.clone(),
@@ -1208,7 +1312,7 @@ impl HostCore {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             app_build: option_env!("LUMEN_BUILD_NUMBER")
                 .or_else(|| option_env!("GITHUB_RUN_NUMBER"))
-                .unwrap_or("51")
+                .unwrap_or("52")
                 .to_string(),
             theme_mode: self.settings.theme_mode.clone(),
             dark_mode: self.effective_dark_mode(),
@@ -1235,14 +1339,11 @@ impl HostCore {
             explorer_quicklook_enabled: self.settings.explorer_quicklook_enabled,
             snippets: self.snippets.all_views(),
             pending_snippet_prefill: self.pending_snippet_prefill.clone(),
-            index_scope: self.engine.current_scope_view(),
+            index_scope: self.engine.cached_scope_view(),
             content_scope_preview: self.content_scope_preview.clone(),
-            index_status: Some(self.engine.status()),
+            index_status: Some(self.engine.cached_status()),
             file_diagnosis: self.file_diagnosis.clone(),
-            external_volumes: self
-                .cached_external_volumes
-                .clone()
-                .unwrap_or_else(|| self.engine.list_external_volumes()),
+            external_volumes: self.cached_external_volumes.clone().unwrap_or_default(),
             ai_providers,
             translation_target_lang: self.settings.translation_target_lang.clone(),
             scripts_enabled: self.settings.scripts_enabled,
@@ -1468,27 +1569,29 @@ impl HostCore {
             UiToHost::OpenSettings { tab } => {
                 self.dismiss_transient_state();
                 self.pending_snippet_prefill = None;
-                self.refresh_settings_probes();
                 vec![
                     HostEffect::HideFloatingPreview,
                     HostEffect::HidePanel,
                     HostEffect::OpenSettingsWindow(tab),
+                    HostEffect::RefreshSettingsProbes,
                 ]
             }
             UiToHost::OpenSnippetsWithPrefill { content } => {
                 self.dismiss_transient_state();
                 self.pending_snippet_prefill = (!content.is_empty()).then_some(content);
-                self.refresh_settings_probes();
                 vec![
                     HostEffect::HideFloatingPreview,
                     HostEffect::HidePanel,
                     HostEffect::OpenSettingsWindow(Some("snippets".to_string())),
                     self.settings_snapshot_effect(),
+                    HostEffect::RefreshSettingsProbes,
                 ]
             }
             UiToHost::RequestSettingsSnapshot => {
-                self.refresh_settings_probes();
-                vec![self.settings_snapshot_effect()]
+                vec![
+                    self.settings_snapshot_effect(),
+                    HostEffect::RefreshSettingsProbes,
+                ]
             }
             UiToHost::StripCapturedContext => {
                 self.captured_context = None;
@@ -1774,9 +1877,9 @@ impl HostCore {
             UiToHost::OpenDataDir => vec![HostEffect::OpenDataDir(self.data_dir.clone())],
             UiToHost::SetMftAcceleration { enabled } => {
                 self.settings.mft_acceleration_enabled = enabled;
-                self.refresh_settings_probes();
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
+                effects.push(HostEffect::RefreshSettingsProbes);
                 effects.push(toast_info(if enabled {
                     self.t(
                         "已启用 NTFS MFT 快速索引（免提权）",
@@ -1790,9 +1893,9 @@ impl HostCore {
             UiToHost::SetGemmaSemanticEnabled { enabled } => {
                 self.settings.gemma_semantic_enabled = enabled;
                 self.sync_engine_embedding_config();
-                self.refresh_gemma_cache();
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
+                effects.push(HostEffect::RefreshSettingsProbes);
                 effects.push(toast_info(if enabled {
                     self.t(
                         "已启用本地 EmbeddingGemma 2 语义搜索",
@@ -1804,8 +1907,10 @@ impl HostCore {
                 effects
             }
             UiToHost::RefreshGemmaStatus => {
-                self.refresh_settings_probes();
-                vec![self.settings_snapshot_effect()]
+                vec![
+                    self.settings_snapshot_effect(),
+                    HostEffect::RefreshSettingsProbes,
+                ]
             }
             UiToHost::DownloadGemmaAssets { include_projector } => {
                 if self.gemma_downloading {
@@ -2231,6 +2336,32 @@ impl HostCore {
                 effects.push(HostEffect::HideFloatingPreview);
             }
         }
+        if self.is_clipboard_panel_mode()
+            && let Some(row) = self.results.get(self.selected_index)
+            && row.kind == ResultKind::ClipboardItem
+        {
+            let safe_id: String = row
+                .id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            let token = format!("res/cb-{safe_id}");
+            let already_cached = !safe_id.is_empty()
+                && self
+                    .preview_registry
+                    .lock()
+                    .ok()
+                    .is_some_and(|reg| reg.get(&token).is_some());
+            if !already_cached
+                && let Some(item) = self.clipboard.get_item(&row.id)
+                && (item.kind == "image"
+                    || (item.kind == "files"
+                        && item.paths.len() == 1
+                        && clipboard_image_mime_for_path(Path::new(&item.paths[0])).is_some()))
+            {
+                effects.push(self.state_update_effect());
+            }
+        }
         effects.push(HostEffect::PushSelectionUpdate(self.selected_index));
         effects
     }
@@ -2492,13 +2623,13 @@ impl HostCore {
         if action_id == "manage_snippets" {
             self.dismiss_transient_state();
             self.pending_snippet_prefill = None;
-            self.refresh_settings_probes();
             effects.extend([
                 HostEffect::HideFloatingPreview,
                 HostEffect::HidePanel,
                 HostEffect::OpenSettingsWindow(Some("snippets".to_string())),
                 self.state_update_effect(),
                 self.settings_snapshot_effect(),
+                HostEffect::RefreshSettingsProbes,
             ]);
             return effects;
         }
@@ -2593,13 +2724,13 @@ impl HostCore {
             }
             self.dismiss_transient_state();
             self.pending_snippet_prefill = Some(resolved_text);
-            self.refresh_settings_probes();
             effects.extend([
                 HostEffect::HideFloatingPreview,
                 HostEffect::HidePanel,
                 HostEffect::OpenSettingsWindow(Some("snippets".to_string())),
                 self.state_update_effect(),
                 self.settings_snapshot_effect(),
+                HostEffect::RefreshSettingsProbes,
             ]);
             return effects;
         }
@@ -3527,11 +3658,26 @@ impl HostCore {
         self.open_inline_preview_for_path(path, false)
     }
 
+    fn clipboard_item_preview_path(&self, row: &ResultRow) -> Option<String> {
+        let item = self.clipboard.get_item(&row.id)?;
+        if item.kind == "image" {
+            item.file_path.clone()
+        } else if item.kind == "files" {
+            item.paths
+                .first()
+                .cloned()
+                .or_else(|| item.file_path.clone())
+        } else {
+            None
+        }
+    }
+
     fn selected_preview_path(&self) -> Option<String> {
         self.results
             .get(self.selected_index)
             .and_then(|row| match row.kind {
                 ResultKind::File | ResultKind::QuickSwitchFolder => row.path.clone(),
+                ResultKind::ClipboardItem => self.clipboard_item_preview_path(row),
                 _ => None,
             })
     }
@@ -5058,7 +5204,7 @@ mod windows_host {
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
         KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL,
         VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
-        VK_UP, VK_V,
+        VK_SPACE, VK_UP, VK_V,
     };
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
@@ -5066,16 +5212,17 @@ mod windows_host {
         SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CREATESTRUCTW, CreateWindowExW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE,
-        DBT_DEVNODES_CHANGED, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        EVENT_SYSTEM_FOREGROUND, FindWindowW, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GWLP_USERDATA,
-        GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
-        GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IDC_ARROW, IsChild,
-        IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MB_ICONERROR, MB_OK, MSG,
-        MessageBoxW, OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE,
-        SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WA_INACTIVE,
+        BringWindowToTop, CREATESTRUCTW, CreateWindowExW, DBT_DEVICEARRIVAL,
+        DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, DefWindowProcW, DestroyWindow,
+        DispatchMessageW, EVENT_SYSTEM_FOREGROUND, FindWindowW, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE,
+        GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
+        GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW,
+        GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsChild, IsIconic, IsWindow,
+        IsWindowVisible, KillTimer, LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
+        OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW,
+        SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WA_INACTIVE,
         WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE,
         WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
         WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_NCCREATE,
@@ -5201,6 +5348,13 @@ mod windows_host {
         ContentScopePreviewReady(Result<ContentScopePreviewView, String>),
         FileDiagnosisReady(FileDiagnosisView),
         ExternalVolumesRefreshed(Vec<ExternalVolumeView>),
+        SettingsProbesReady {
+            mft_volumes: Vec<NtfsVolumeInfo>,
+            ocr_languages: Vec<String>,
+            gemma_home: GemmaHomeStatus,
+            gemma_counts: (u64, u64),
+            external_volumes: Vec<ExternalVolumeView>,
+        },
         ActionError(String),
     }
 
@@ -5466,6 +5620,18 @@ mod windows_host {
         }
     }
 
+    fn post_engine_event(pending: &Arc<AtomicBool>, hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        if pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
+        }
+    }
+
     fn foreground_app_name() -> Option<String> {
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd.0.is_null() {
@@ -5641,6 +5807,7 @@ mod windows_host {
         hwnd: Cell<isize>,
         floating_hwnd: Cell<isize>,
         floating_owner_hwnd: Cell<isize>,
+        floating_showing: Cell<bool>,
         win_event_hook: Cell<isize>,
         quicklook_hook: RefCell<QuickLookHook>,
         core: RefCell<HostCore>,
@@ -5668,6 +5835,9 @@ mod windows_host {
         currency_refreshing: Cell<bool>,
         gemma_warming: Cell<bool>,
         volumes_refreshing: Cell<bool>,
+        settings_probes_refreshing: Cell<bool>,
+        engine_event_pending: Arc<AtomicBool>,
+        last_engine_indexing: Cell<bool>,
         last_bookmarks_refresh: Cell<Option<Instant>>,
         last_inactive_hide_at: Cell<Option<Instant>>,
         last_active_hotkey: Cell<Option<HotKeyConfig>>,
@@ -5826,6 +5996,7 @@ mod windows_host {
                     let snap = self.core.borrow().settings_snapshot();
                     self.settings_window
                         .send_to_ui(&HostToUi::SettingsSnapshot(Box::new(snap)));
+                    self.spawn_refresh_settings_probes();
                 }
                 Err(err) => {
                     let msg = if is_zh {
@@ -6138,6 +6309,15 @@ mod windows_host {
         }
 
         fn show_floating_preview(self: &Rc<Self>, state: PreviewUiState) {
+            struct ResetShowing<'a>(&'a Cell<bool>);
+            impl Drop for ResetShowing<'_> {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            self.floating_showing.set(true);
+            let _reset_showing = ResetShowing(&self.floating_showing);
+
             let (is_zh, from_explorer) = {
                 let core = self.core.borrow();
                 (core.is_zh(), core.floating_preview_from_explorer())
@@ -6187,13 +6367,10 @@ mod windows_host {
                 let flags = if was_visible {
                     SWP_NOZORDER | SWP_NOACTIVATE
                 } else {
-                    SWP_NOZORDER
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE
                 };
-                let _ = SetWindowPos(floating_hwnd, None, x, y, w, h, flags);
-                if !was_visible {
-                    let _ = ShowWindow(floating_hwnd, SW_SHOW);
-                    let _ = SetForegroundWindow(floating_hwnd);
-                }
+                let insert_after = (!was_visible).then_some(HWND_TOPMOST);
+                let _ = SetWindowPos(floating_hwnd, insert_after, x, y, w, h, flags);
             }
 
             let needs_create = self.floating_webview.borrow().is_none();
@@ -6211,9 +6388,6 @@ mod windows_host {
                 };
                 match WebViewHost::create(config) {
                     Ok(host) => {
-                        if !was_visible {
-                            let _ = host.focus();
-                        }
                         *self.floating_webview.borrow_mut() = Some(host);
                     }
                     Err(err) => {
@@ -6237,9 +6411,6 @@ mod windows_host {
                 }
             } else if let Some(wv) = self.floating_webview.borrow().as_ref() {
                 let _ = wv.set_visible(true);
-                if !was_visible {
-                    let _ = wv.focus();
-                }
             }
 
             let mut client = RECT::default();
@@ -6248,6 +6419,16 @@ mod windows_host {
             }
             if let Some(wv) = self.floating_webview.borrow().as_ref() {
                 let _ = wv.resize(client.right.max(1), client.bottom.max(1));
+            }
+            if !was_visible {
+                unsafe {
+                    let _ = ShowWindow(floating_hwnd, SW_SHOW);
+                    let _ = BringWindowToTop(floating_hwnd);
+                    let _ = SetForegroundWindow(floating_hwnd);
+                }
+                if let Some(wv) = self.floating_webview.borrow().as_ref() {
+                    let _ = wv.focus();
+                }
             }
         }
 
@@ -7049,6 +7230,40 @@ mod windows_host {
             }
         }
 
+        fn spawn_refresh_settings_probes(&self) {
+            if self.settings_probes_refreshing.replace(true) {
+                return;
+            }
+            let hwnd_raw = self.hwnd.get();
+            let tx = self.aux_tx.clone();
+            let (engine, gemma_home_dir) = {
+                let core = self.core.borrow();
+                (core.engine().clone(), core.gemma_home_dir())
+            };
+            if std::thread::Builder::new()
+                .name("lumen-win-probes".to_string())
+                .spawn(move || {
+                    let mft_volumes = detect_ntfs_volumes();
+                    let ocr_languages = lumen::available_ocr_languages();
+                    let gemma_home = inspect_gemma_home(&gemma_home_dir);
+                    let gemma_counts = engine.gemma_coverage_counts();
+                    let external_volumes = engine.list_external_volumes();
+                    let _ = engine.refresh_cached_scope_view();
+                    let _ = tx.send(AuxHostEvent::SettingsProbesReady {
+                        mft_volumes,
+                        ocr_languages,
+                        gemma_home,
+                        gemma_counts,
+                        external_volumes,
+                    });
+                    post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
+                })
+                .is_err()
+            {
+                self.settings_probes_refreshing.set(false);
+            }
+        }
+
         fn spawn_gemma_download(
             &self,
             include_projector: bool,
@@ -7830,6 +8045,24 @@ mod windows_host {
                         self.core.borrow_mut().set_external_volumes(volumes);
                         self.push_settings_snapshot();
                     }
+                    AuxHostEvent::SettingsProbesReady {
+                        mft_volumes,
+                        ocr_languages,
+                        gemma_home,
+                        gemma_counts,
+                        external_volumes,
+                    } => {
+                        self.settings_probes_refreshing.set(false);
+                        {
+                            let mut core = self.core.borrow_mut();
+                            core.cached_mft_volumes = mft_volumes;
+                            core.cached_ocr_languages = ocr_languages;
+                            core.cached_gemma_home = Some(gemma_home);
+                            core.cached_gemma_counts = gemma_counts;
+                            core.set_external_volumes(external_volumes);
+                        }
+                        self.push_settings_snapshot();
+                    }
                     AuxHostEvent::ActionError(err) => {
                         self.send_toast(err, true);
                     }
@@ -7868,6 +8101,9 @@ mod windows_host {
                     HostEffect::EmptyRecycleBin => self.spawn_empty_recycle_bin(),
                     HostEffect::OpenSettingsWindow(tab) => {
                         self.open_settings_window(tab.as_deref());
+                    }
+                    HostEffect::RefreshSettingsProbes => {
+                        self.spawn_refresh_settings_probes();
                     }
                     HostEffect::UpdateTheme(dark) => {
                         if let Some(mh) = self.main_hwnd() {
@@ -8048,15 +8284,17 @@ mod windows_host {
                     HostEffect::TriggerReindex => {
                         let engine = self.core.borrow().engine().clone();
                         let hwnd_raw = self.hwnd.get();
+                        let pending = Arc::clone(&self.engine_event_pending);
                         engine.trigger_reindex(move |_| {
-                            post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
+                            post_engine_event(&pending, hwnd_raw);
                         });
                     }
                     HostEffect::ApplyIndexScope(scope) => {
                         let engine = self.core.borrow().engine().clone();
                         let hwnd_raw = self.hwnd.get();
+                        let pending = Arc::clone(&self.engine_event_pending);
                         if let Err(err) = engine.apply_scope_and_reindex(scope, move |_| {
-                            post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
+                            post_engine_event(&pending, hwnd_raw);
                         }) {
                             self.send_toast(err.to_string(), true);
                         } else {
@@ -8069,8 +8307,9 @@ mod windows_host {
                     HostEffect::IndexExternalVolume(root) => {
                         let engine = self.core.borrow().engine().clone();
                         let hwnd_raw = self.hwnd.get();
+                        let pending = Arc::clone(&self.engine_event_pending);
                         engine.index_external_volume(root, move |_| {
-                            post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
+                            post_engine_event(&pending, hwnd_raw);
                         });
                     }
                     HostEffect::OpenDataDir(dir) => {
@@ -8333,6 +8572,7 @@ mod windows_host {
             hwnd: Cell::new(0),
             floating_hwnd: Cell::new(0),
             floating_owner_hwnd: Cell::new(0),
+            floating_showing: Cell::new(false),
             win_event_hook: Cell::new(0),
             quicklook_hook: RefCell::new(QuickLookHook::new()),
             core: RefCell::new(core),
@@ -8360,6 +8600,9 @@ mod windows_host {
             currency_refreshing: Cell::new(false),
             gemma_warming: Cell::new(false),
             volumes_refreshing: Cell::new(false),
+            settings_probes_refreshing: Cell::new(false),
+            engine_event_pending: Arc::new(AtomicBool::new(false)),
+            last_engine_indexing: Cell::new(false),
             last_bookmarks_refresh: Cell::new(None),
             last_inactive_hide_at: Cell::new(None),
             last_active_hotkey: Cell::new(None),
@@ -8448,16 +8691,21 @@ mod windows_host {
         runtime.spawn_search_worker();
         runtime.spawn_preview_worker();
 
-        // Start in-process background scanner + watcher notifying UI thread via PostMessageW.
+        // Start in-process background scanner + watcher notifying UI thread via coalesced PostMessageW.
         let hwnd_raw = hwnd.0 as isize;
-        engine.ensure_background_watch(move |_event: EngineEvent| {
-            post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
-        });
+        {
+            let pending = Arc::clone(&runtime.engine_event_pending);
+            engine.ensure_background_watch(move |_event: EngineEvent| {
+                post_engine_event(&pending, hwnd_raw);
+            });
+        }
 
-        // Discover apps, bookmarks, and scripts off the UI thread so cold startup shows immediately.
+        // Discover apps, bookmarks, scripts, and initial settings probes off the UI thread.
         {
             let tx = runtime.aux_tx.clone();
             let stop = Arc::clone(&runtime.shutdown_flag);
+            let startup_engine = engine.clone();
+            let gemma_home_dir = runtime.core.borrow().gemma_home_dir();
             let _ = std::thread::Builder::new()
                 .name("lumen-win-startup".to_string())
                 .spawn(move || {
@@ -8487,6 +8735,23 @@ mod windows_host {
                             let _ = tx.send(AuxHostEvent::ScriptsLoaded(scripts));
                             post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
                         }
+                    }
+
+                    if !stop.load(Ordering::Acquire) {
+                        let mft_volumes = detect_ntfs_volumes();
+                        let ocr_languages = lumen::available_ocr_languages();
+                        let gemma_home = inspect_gemma_home(&gemma_home_dir);
+                        let gemma_counts = startup_engine.gemma_coverage_counts();
+                        let external_volumes = startup_engine.list_external_volumes();
+                        let _ = startup_engine.refresh_cached_scope_view();
+                        let _ = tx.send(AuxHostEvent::SettingsProbesReady {
+                            mft_volumes,
+                            ocr_languages,
+                            gemma_home,
+                            gemma_counts,
+                            external_volumes,
+                        });
+                        post_wakeup(hwnd_raw, WM_APP_AUX_EVENT);
                     }
                 });
         }
@@ -8703,17 +8968,55 @@ mod windows_host {
                 LRESULT(0)
             }
             WM_APP_ENGINE_EVENT => {
-                let idx_status = runtime.core.borrow().engine().refresh_cached_status();
-                runtime.core.borrow_mut().refresh_results();
-                if runtime.settings_window.is_visible() {
-                    runtime.core.borrow_mut().refresh_gemma_cache();
-                }
-                let msg = runtime.core.borrow().state_update_message();
-                runtime.send_to_ui(msg);
-                runtime.push_settings_snapshot();
+                runtime.engine_event_pending.store(false, Ordering::Release);
+                let idx_status = runtime.core.borrow().engine().cached_status();
                 let is_zh = runtime.core.borrow().is_zh();
                 let tip = format_tray_tooltip(&idx_status, is_zh);
                 runtime.tray.borrow().update_tooltip(&tip);
+
+                if runtime.settings_window.is_visible() {
+                    let (semantic_chunks, image_vectors) = {
+                        let mut core = runtime.core.borrow_mut();
+                        let sem = idx_status
+                            .semantic_coverage
+                            .as_ref()
+                            .map(|c| c.embedded_chunks)
+                            .unwrap_or(core.cached_gemma_counts.0);
+                        let img = idx_status
+                            .image_coverage
+                            .as_ref()
+                            .map(|c| c.vectors)
+                            .unwrap_or(core.cached_gemma_counts.1);
+                        core.cached_gemma_counts = (sem, img);
+                        (sem, img)
+                    };
+                    runtime
+                        .settings_window
+                        .send_to_ui(&HostToUi::IndexStatusUpdate {
+                            index_status: idx_status.clone(),
+                            semantic_chunks,
+                            image_vectors,
+                        });
+                }
+
+                let main_visible = runtime
+                    .main_hwnd()
+                    .is_some_and(|mh| unsafe { IsWindowVisible(mh).as_bool() });
+                if main_visible {
+                    if !idx_status.indexing {
+                        runtime.core.borrow_mut().refresh_results();
+                    }
+                    let msg = runtime.core.borrow().state_update_message();
+                    runtime.send_to_ui(msg);
+                }
+
+                let was_indexing = runtime.last_engine_indexing.replace(idx_status.indexing);
+                if was_indexing && !idx_status.indexing {
+                    if runtime.settings_window.is_visible() {
+                        runtime.push_settings_snapshot();
+                    }
+                    runtime.spawn_refresh_settings_probes();
+                }
                 LRESULT(0)
             }
             WM_COMMAND => {
@@ -8745,8 +9048,9 @@ mod windows_host {
                     CMD_TRAY_REINDEX => {
                         let engine = runtime.core.borrow().engine().clone();
                         let hwnd_raw = hwnd.0 as isize;
+                        let pending = Arc::clone(&runtime.engine_event_pending);
                         engine.trigger_reindex(move |_| {
-                            post_wakeup(hwnd_raw, WM_APP_ENGINE_EVENT);
+                            post_engine_event(&pending, hwnd_raw);
                         });
                     }
                     CMD_TRAY_QUIT => {
@@ -8925,7 +9229,7 @@ mod windows_host {
                     let fg = unsafe { GetForegroundWindow() };
                     let stays_internal = runtime.is_main_or_floating_family(other)
                         || runtime.is_main_or_floating_family(fg);
-                    if !ime_composing && !stays_internal {
+                    if !ime_composing && !stays_internal && !runtime.floating_showing.get() {
                         let from_explorer = runtime
                             .core
                             .try_borrow()
@@ -8964,7 +9268,9 @@ mod windows_host {
                     runtime.execute_effects(effects);
                     return LRESULT(0);
                 }
-                if wparam.0 == VK_ESCAPE.0 as usize {
+                if wparam.0 == VK_ESCAPE.0 as usize
+                    || (from_explorer && wparam.0 == VK_SPACE.0 as usize)
+                {
                     runtime.hide_floating_preview(true);
                     return LRESULT(0);
                 }
@@ -12410,6 +12716,58 @@ mod tests {
             HostEffect::SendToUi(HostToUi::StateUpdate { panel_mode, clipboard_items, .. })
                 if panel_mode == "clipboard" && clipboard_items.iter().any(|c| c.preview.contains("clipboard-needle"))
         )));
+
+        // 6b. Clipboard image + single local image file auto-preview URL, split geometry, and Ctrl+Y/Space.
+        let clip_img_path = temp.0.join("sample-clip.png");
+        let clip_png = crate::clipboard::encode_png_rgba(4, 4, &[255u8; 64]).unwrap();
+        fs::write(&clip_img_path, &clip_png).unwrap();
+        core.record_system_clipboard_image(202, false, clip_png.clone(), None, None);
+        core.record_system_clipboard_files(
+            203,
+            false,
+            vec![clip_img_path.to_string_lossy().into_owned()],
+            Some("Explorer".to_string()),
+        );
+        let cb_media_effs = core.handle_ui_message(UiToHost::QueryChanged {
+            query: "cb".to_string(),
+            scope_stack: Vec::new(),
+            mode: None,
+        });
+        assert!(cb_media_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::StateUpdate { panel_mode, clipboard_items, .. })
+                if panel_mode == "clipboard"
+                    && clipboard_items.iter().any(|c| c.kind == "files" && c.image_data_uri.as_deref().is_some_and(|u| u.starts_with(PREVIEW_ORIGIN)))
+                    && clipboard_items.iter().any(|c| c.kind == "image" && c.image_data_uri.as_deref().is_some_and(|u| u.starts_with(PREVIEW_ORIGIN)))
+        )), "expected both image and single-image file clipboard items to get PREVIEW_ORIGIN preview URLs");
+
+        let (cb_w, cb_h) = core.current_logical_size();
+        assert!(
+            cb_w >= 760,
+            "clipboard split panel width should be >= 760, got {cb_w}"
+        );
+        assert!(cb_h >= PanelGeometry::HEADER_HEIGHT + PanelGeometry::FOOTER_HEIGHT + 340);
+
+        // Selected item 0 is the copied PNG file -> Ctrl+Y opens inline preview.
+        let cb_ctrl_y = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+        assert!(matches!(core.overlay, OverlayState::InlinePreview { .. }));
+        assert!(cb_ctrl_y.iter().any(|e| matches!(
+            e,
+            HostEffect::StartPreviewRender { path, floating: false, .. }
+                if path == &clip_img_path.to_string_lossy()
+        )));
+        let _ = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+        assert!(matches!(core.overlay, OverlayState::None));
+
+        // Move selection to clipboard image item and press Space (OpenFloatingPreview).
+        let _ = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+        let cb_space = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+        assert!(
+            cb_space
+                .iter()
+                .any(|e| matches!(e, HostEffect::StartPreviewRender { floating: true, .. }))
+        );
+        let _ = core.handle_ui_message(UiToHost::CloseFloatingPreview);
 
         // 7. ScriptEntry.argument prompts via ScriptArgumentPrompt when no inline arg was typed;
         //    SubmitScriptArgument dispatches RunScript; Silent & Compact modes do not force script_card_open.

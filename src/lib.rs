@@ -175,6 +175,12 @@ pub(crate) fn is_volume_root(path: &Path) -> bool {
     }
 }
 
+/// Returns `true` when `path` resides on a removable, optical, remote/SMB, or USB external drive
+/// that must be indexed via `index_volume` rather than the primary catalog.
+pub fn is_external_path(path: &Path) -> bool {
+    absolute(path).is_ok_and(|abs| external::is_external(&abs))
+}
+
 pub(crate) fn child_prefix_bounds(root: &str) -> Vec<(String, String)> {
     #[cfg(windows)]
     {

@@ -2,7 +2,7 @@
 
 [package]
 name = "lumen-win"
-version = "0.8.0-rc.6"
+version = "0.8.0-rc.7"
 edition = "2024"
 license = "MIT"
 description = "Native Windows launcher and local file/document search UI for Lumen"
@@ -57,6 +57,7 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_System_IO",
     "Win32_System_Console",
+    "Win32_System_WinRT",
     "Data_Pdf",
     "Foundation",
     "Storage_Streams",

@@ -245,11 +245,11 @@ final class LocalPreviewPanel: NSPanel {
 
         let ext = url.pathExtension.lowercased()
         if page != nil || ext == "pdf",
-           let document = PDFDocument(url: url), !document.isLocked,
+           let document = MacPreviewRenderer.openUnlockedPDF(at: url), !document.isLocked,
            document.pageCount > 0 {
             let index = min(max((page ?? 1) - 1, 0), document.pageCount - 1)
             if let pdfPage = document.page(at: index) {
-                let bounds = pdfPage.bounds(for: .cropBox)
+                let bounds = pdfPage.bounds(for: MacPreviewRenderer.effectivePDFDisplayBox(for: pdfPage))
                 let rotated = abs(pdfPage.rotation) % 180 == 90
                 let w = rotated ? bounds.height : bounds.width
                 let h = rotated ? bounds.width : bounds.height
@@ -333,32 +333,24 @@ final class LocalPreviewPanel: NSPanel {
         let view: NSView
         var destination: PDFPage?
         var firstHighlight: PDFSelection?
-        if let page {
-            let display = PDFView(frame: frame)
-            guard page > 0, let document = PDFDocument(url: url), !document.isLocked,
-                  page <= document.pageCount, let target = document.page(at: page - 1) else { return nil }
-            display.displayMode = .singlePageContinuous
-            display.autoScales = true
-            display.document = document
-            let matches = MacPreviewRenderer.pdfPageSelections(in: document, on: target, highlight: resolvedHighlight, snippet: snippet)
-            if !matches.isEmpty {
-                display.highlightedSelections = matches
-                firstHighlight = matches.first
-            }
-            preview = nil
-            pdf = display
-            imageView = nil
-            webPreviewContainer = nil
-            destination = target
-            view = display
-        } else if ext == "pdf",
-                  let document = PDFDocument(url: url), !document.isLocked,
-                  document.pageCount > 0 {
+        if (page != nil || ext == "pdf"),
+           let document = MacPreviewRenderer.openUnlockedPDF(at: url),
+           !document.isLocked, document.pageCount > 0 {
             let display = PDFView(frame: frame)
             display.displayMode = .singlePageContinuous
             display.autoScales = true
             display.document = document
-            if resolvedHighlight != nil || snippet != nil {
+            if let page {
+                let targetIndex = min(max(page - 1, 0), document.pageCount - 1)
+                if let target = document.page(at: targetIndex) {
+                    let matches = MacPreviewRenderer.pdfPageSelections(in: document, on: target, highlight: resolvedHighlight, snippet: snippet)
+                    if !matches.isEmpty {
+                        display.highlightedSelections = matches
+                        firstHighlight = matches.first
+                    }
+                    destination = target
+                }
+            } else if resolvedHighlight != nil || snippet != nil {
                 let limit = min(document.pageCount, 40)
                 for index in 0..<limit {
                     guard let candidate = document.page(at: index) else { continue }

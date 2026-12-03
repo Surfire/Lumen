@@ -3694,6 +3694,34 @@ final class LauncherSmoke {
         let sizeDir = directory.appendingPathComponent("adaptive-sizes", isDirectory: true)
         try FileManager.default.createDirectory(at: sizeDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: sizeDir) }
+        // Regression test: rotated PDF preserves display aspect ratio and clamps out-of-range page numbers.
+        do {
+            let rotatedPDFURL = sizeDir.appendingPathComponent("rotated-90.pdf")
+            let rawPDF = NSMutableData()
+            var box = CGRect(x: 0, y: 0, width: 200, height: 400)
+            if let consumer = CGDataConsumer(data: rawPDF as CFMutableData),
+               let cgPDF = CGContext(consumer: consumer, mediaBox: &box, nil) {
+                cgPDF.beginPDFPage(nil)
+                cgPDF.setFillColor(CGColor(red: 0.1, green: 0.2, blue: 0.8, alpha: 1))
+                cgPDF.fill(CGRect(x: 20, y: 20, width: 80, height: 80))
+                cgPDF.endPDFPage()
+                cgPDF.closePDF()
+            }
+            if let rotDoc = PDFDocument(data: rawPDF as Data), let page0 = rotDoc.page(at: 0) {
+                page0.rotation = 90
+                try check(rotDoc.write(to: rotatedPDFURL), "could not write rotated PDF fixture")
+                let doc = try MacPreviewRenderer().load(
+                    PreviewSelection(id: rotatedPDFURL.path, revision: "r1", url: rotatedPDFURL, kind: .pdf(matchPage: 99)),
+                    isPending: { _ in false }
+                )
+                guard case .pdf(let pngData, 1, false)? = doc.visual,
+                      let rep = NSBitmapImageRep(data: pngData) else {
+                    throw Failure("rotated PDF did not clamp out-of-range page and render PNG")
+                }
+                try check(rep.pixelsWide == 960 && rep.pixelsHigh == 480,
+                          "rotated 90 PDF did not render in landscape proportions: \(rep.pixelsWide)x\(rep.pixelsHigh)")
+            }
+        }
         func writePNG(name: String, width: Int, height: Int) throws -> URL {
             let fileURL = sizeDir.appendingPathComponent(name)
             guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,

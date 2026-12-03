@@ -199,7 +199,7 @@ public struct MacInlinePreviewView: View {
         case .pdf(_, let displayedPage, let isMatchPage):
             let text = isMatchPage
                 ? label("命中第 \(displayedPage) 页", "Match on page \(displayedPage)")
-                : label("预览第 \(displayedPage) 页（未定位命中页）", "Page \(displayedPage) preview (match page unknown)")
+                : label("预览第 \(displayedPage) 页（按空格查看完整 PDF）", "Page \(displayedPage) preview (Space for full PDF)")
             return (text, text)
         }
     }

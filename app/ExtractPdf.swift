@@ -8,8 +8,11 @@ struct ExtractedPage: Encodable {
 
 let bytes = FileHandle.standardInput.readData(ofLength: 24 * 1024 * 1024 + 1)
 guard !bytes.isEmpty, bytes.count <= 24 * 1024 * 1024,
-      let pdf = PDFDocument(data: bytes), !pdf.isLocked, pdf.pageCount > 0,
-      pdf.pageCount <= 350 else { exit(2) }
+      let pdf = PDFDocument(data: bytes) else { exit(2) }
+if pdf.isLocked {
+    _ = pdf.unlock(withPassword: "")
+}
+guard !pdf.isLocked, pdf.pageCount > 0, pdf.pageCount <= 350 else { exit(2) }
 var size = 0
 var pages: [ExtractedPage] = []
 for i in 0..<pdf.pageCount {

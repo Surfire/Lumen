@@ -123,21 +123,51 @@ public struct MacPreviewRenderer: Sendable {
         return try png(image)
     }
 
-    private func pdf(_ url: URL, matchPage: Int?, evidence: PreviewEvidence?) throws -> PreviewDocument {
-        guard let document = PDFDocument(url: url), !document.isLocked else {
-            throw PreviewFailure.invalidContent
+    static func openUnlockedPDF(at url: URL) -> PDFDocument? {
+        guard let document = PDFDocument(url: url) else { return nil }
+        if document.isLocked {
+            _ = document.unlock(withPassword: "")
         }
-        let number = matchPage ?? 1
-        guard number > 0, number <= document.pageCount,
-              let page = document.page(at: number - 1) else { throw PreviewFailure.unavailablePage }
+        return document
+    }
 
-        let box = page.bounds(for: .cropBox)
-        guard box.width.isFinite, box.height.isFinite, box.width > 0, box.height > 0 else {
+    static func effectivePDFDisplayBox(for page: PDFPage) -> PDFDisplayBox {
+        let crop = page.bounds(for: .cropBox)
+        if crop.width.isFinite, crop.height.isFinite, crop.width > 0, crop.height > 0 {
+            return .cropBox
+        }
+        return .mediaBox
+    }
+
+    private func pdf(_ url: URL, matchPage: Int?, evidence: PreviewEvidence?) throws -> PreviewDocument {
+        guard let document = Self.openUnlockedPDF(at: url) else {
             throw PreviewFailure.invalidContent
         }
-        let longest = max(box.width, box.height)
-        let size = CGSize(width: max(1, floor(960 * (box.width / longest))),
-                          height: max(1, floor(960 * (box.height / longest))))
+        if document.isLocked {
+            return PreviewDocument(evidence: evidence, quickLookURL: url)
+        }
+        guard document.pageCount > 0 else {
+            throw PreviewFailure.unavailablePage
+        }
+        let requested = matchPage ?? 1
+        let validRequestedPage = requested > 0 && requested <= document.pageCount
+        let number = validRequestedPage ? requested : 1
+        let isMatchPage = matchPage != nil && validRequestedPage
+        guard let page = document.page(at: number - 1) else {
+            throw PreviewFailure.unavailablePage
+        }
+
+        let displayBox = Self.effectivePDFDisplayBox(for: page)
+        let box = page.bounds(for: displayBox)
+        let rotated = abs(page.rotation) % 180 == 90
+        let displayW = rotated ? box.height : box.width
+        let displayH = rotated ? box.width : box.height
+        guard displayW.isFinite, displayH.isFinite, displayW > 0, displayH > 0 else {
+            throw PreviewFailure.invalidContent
+        }
+        let longest = max(displayW, displayH)
+        let size = CGSize(width: max(1, floor(960 * (displayW / longest))),
+                          height: max(1, floor(960 * (displayH / longest))))
         try Task.checkCancellation()
         // Rasterize a single page in a fixed-size bitmap: independent of AppKit
         // backing scale. Never route the actual file through Quick Look implicitly.
@@ -150,13 +180,16 @@ public struct MacPreviewRenderer: Sendable {
         let outRect = CGRect(origin: .zero, size: size)
         ctx.setFillColor(CGColor(gray: 1, alpha: 1))
         ctx.fill(outRect)
-        guard let ref = page.pageRef else { throw PreviewFailure.invalidContent }
-        ctx.concatenate(ref.getDrawingTransform(.cropBox, rect: outRect, rotate: 0, preserveAspectRatio: true))
-        ctx.drawPDFPage(ref)
-        if matchPage != nil {
+        let pageTransform = page.transform(for: displayBox)
+        let mappedBox = box.applying(pageTransform)
+        ctx.saveGState()
+        ctx.scaleBy(x: size.width / displayW, y: size.height / displayH)
+        ctx.translateBy(x: -mappedBox.minX, y: -mappedBox.minY)
+        page.draw(with: displayBox, to: ctx)
+        if isMatchPage {
             let selections = Self.pdfPageSelections(in: document, on: page, highlight: evidence?.highlight, snippet: evidence?.text)
             if !selections.isEmpty {
-                ctx.saveGState()
+                ctx.concatenate(pageTransform)
                 ctx.setFillColor(CGColor(red: 1.0, green: 0.82, blue: 0.18, alpha: 0.34))
                 for selection in selections {
                     for line in selection.selectionsByLine() where line.pages.contains(page) {
@@ -166,12 +199,12 @@ public struct MacPreviewRenderer: Sendable {
                         }
                     }
                 }
-                ctx.restoreGState()
             }
         }
+        ctx.restoreGState()
         guard let bitmap = ctx.makeImage() else { throw PreviewFailure.invalidContent }
         let validEvidence = evidence.flatMap { $0.page == nil || $0.page == number ? $0 : nil }
-        return PreviewDocument(visual: .pdf(try png(bitmap), displayedPage: number, isMatchPage: matchPage != nil),
+        return PreviewDocument(visual: .pdf(try png(bitmap), displayedPage: number, isMatchPage: isMatchPage),
                                evidence: validEvidence)
     }
 
@@ -275,7 +308,7 @@ public struct MacPreviewRenderer: Sendable {
         if ext == "pdf" {
             if let document = try? renderer.pdf(url, matchPage: nil, evidence: nil),
                case .pdf(let data, _, _)? = document.visual, let image = NSImage(data: data) {
-                let pages = PDFDocument(url: url)?.pageCount ?? 1
+                let pages = Self.openUnlockedPDF(at: url)?.pageCount ?? 1
                 return .done(.image(image, sizeLabel: "PDF · 1/\(pages)", bytes: bytes))
             }
         } else if type?.conforms(to: .image) == true {

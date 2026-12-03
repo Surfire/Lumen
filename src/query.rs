@@ -17,7 +17,9 @@ pub(super) struct Terms {
 impl Terms {
     /// The single unquoted token path retains its existing ranking and fast indexes.
     pub(super) fn parse(query: &str) -> Option<Self> {
-        if !query.chars().any(|c| c.is_whitespace() || quote(c))
+        if !query
+            .chars()
+            .any(|c| c.is_whitespace() || quote(c) || c == '/' || (cfg!(windows) && c == '\\'))
             && explicit_extension(query).is_none()
             && Kind::parse(query).is_none()
             && path_prefix(query).is_none()
@@ -378,8 +380,8 @@ fn push_anchor_phrases(
     legacy: Option<&pinyin::LegacyReading>,
     windows_sep: bool,
 ) {
-    if windows_sep && word.contains(['/', '\\']) {
-        for segment in word.split(['/', '\\']) {
+    if word.contains('/') || (windows_sep && word.contains('\\')) {
+        for segment in word.split(|c| c == '/' || (windows_sep && c == '\\')) {
             if segment.chars().count() >= 3 && !segment.contains('\0') {
                 phrases.push(fts_phrase(segment));
             }
@@ -471,35 +473,40 @@ fn find_names_with_sep(
     struct Word<'a> {
         word: &'a str,
         legacy: Option<pinyin::LegacyReading>,
+        slash_dir: Option<&'a str>,
+        slash_leaf: Option<&'a str>,
     }
     let aliases: Vec<_> = terms
         .words
         .iter()
-        .map(|word| Word {
-            word,
-            legacy: pinyin::legacy(word),
+        .map(|word| {
+            let (slash_dir, slash_leaf) = word
+                .rfind(|c| c == '/' || (windows_sep && c == '\\'))
+                .and_then(|idx| {
+                    let leaf = &word[idx + 1..];
+                    (!leaf.is_empty()).then_some((&word[..idx], leaf))
+                })
+                .unzip();
+            Word {
+                word,
+                legacy: pinyin::legacy(word),
+                slash_dir,
+                slash_leaf,
+            }
         })
         .collect();
     let has_alias = aliases.iter().any(|term| term.legacy.is_some());
-    let words = if has_alias {
+    let has_slash = aliases.iter().any(|term| term.slash_leaf.is_some());
+    let structured = has_alias || has_slash;
+    let words = if structured {
         serde_json::to_string(&aliases)?
     } else {
         serde_json::to_string(&terms.words)?
     };
-    let anchor = if has_alias {
+    let anchor = {
         let mut phrases = Vec::new();
         for term in &aliases {
             push_anchor_phrases(&mut phrases, term.word, term.legacy.as_ref(), windows_sep);
-        }
-        if let Some(suffix) = &terms.suffix {
-            push_anchor_phrases(&mut phrases, suffix, None, false);
-        }
-        phrases.sort_unstable();
-        phrases.join(" AND ")
-    } else {
-        let mut phrases = Vec::new();
-        for word in &terms.words {
-            push_anchor_phrases(&mut phrases, word, None, windows_sep);
         }
         if let Some(suffix) = &terms.suffix {
             push_anchor_phrases(&mut phrases, suffix, None, false);
@@ -520,7 +527,7 @@ fn find_names_with_sep(
     } else {
         ("item i", anchor)
     };
-    let term = if has_alias {
+    let term = if structured {
         "(t.value ->> '$.word')"
     } else {
         "t.value"
@@ -534,39 +541,89 @@ fn find_names_with_sep(
     } else {
         ""
     };
-    let path_match = if windows_sep {
-        format!("instr(replace(i.searchable_path,'/','\\'),replace({term},'/','\\'))>0")
+    let path_norm = if windows_sep {
+        "replace(i.searchable_path,'/','\\')"
     } else {
-        format!("instr(i.searchable_path,{term})>0")
+        "i.searchable_path"
+    };
+    let term_norm = if windows_sep {
+        format!("replace({term},'/','\\')")
+    } else {
+        term.to_owned()
+    };
+    let path_match = format!("instr({path_norm},{term_norm})>0");
+    let slash_clause = if has_slash {
+        let dir_norm = if windows_sep {
+            "replace(t.value ->> '$.slash_dir','/','\\')"
+        } else {
+            "(t.value ->> '$.slash_dir')"
+        };
+        let sep_lit = if windows_sep { "'\\'" } else { "'/'" };
+        let parent_expr = format!("substr({path_norm},1,length({path_norm})-length(i.name))");
+        format!(
+            " WHEN (t.value ->> '$.slash_leaf') IS NOT NULL
+                   AND instr(i.name, t.value ->> '$.slash_leaf')>0
+                   AND ({dir_norm}=''
+                        OR ({parent_expr} = ({dir_norm} || {sep_lit}))
+                        OR (length({parent_expr}) > length({dir_norm}) + 1
+                            AND substr({parent_expr}, -(length({dir_norm}) + 2)) = ({sep_lit} || {dir_norm} || {sep_lit})))
+              THEN 2"
+        )
+    } else {
+        String::new()
     };
     let field_rank = format!(
         "CASE
         WHEN i.name={term} THEN 0
         WHEN instr(i.name,{term})=1 THEN 1
         WHEN instr(i.name,{term})>0 THEN 2
-        WHEN instr(i.full,{term})>0 OR instr(i.initials,{term})>0{legacy} THEN 3
+        WHEN instr(i.full,{term})>0 OR instr(i.initials,{term})>0{legacy} THEN 3{slash_clause}
         WHEN {path_match} THEN 4
         ELSE 5 END"
     );
+    let leaf_rank = if has_slash {
+        format!(
+            "CASE
+            WHEN (t.value ->> '$.slash_leaf') IS NOT NULL AND ({field_rank}) IN (2,4)
+                 AND instr(i.name, t.value ->> '$.slash_leaf')>0 THEN
+                CASE
+                WHEN i.name=(t.value ->> '$.slash_leaf') THEN 0
+                WHEN instr(i.name, t.value ->> '$.slash_leaf')=1 THEN 1
+                ELSE 2 END
+            ELSE ({field_rank}) END"
+        )
+    } else {
+        field_rank.clone()
+    };
+    let mtime_order = if name_fast::has_mtime(conn)? {
+        "i.mtime DESC,"
+    } else {
+        ""
+    };
     let filters = terms.filters_sql(windows_sep);
     let paths = serde_json::to_string(&terms.paths)?;
     let sql = format!(
         "SELECT i.path,i.display,i.kind,i.availability,
                 coalesce((SELECT max({field_rank}) FROM json_each(?1) t),0) AS worst,
+                coalesce((SELECT min({leaf_rank}) FROM json_each(?1) t),0) AS best,
                 coalesce((SELECT sum({field_rank}) FROM json_each(?1) t),0) AS total
          FROM {from}
          WHERE ?3 IS NOT NULL AND ?5 IS NOT NULL AND i.availability<>'unverified' AND {SUFFIX_FILTER}
            {filters} AND NOT EXISTS (SELECT 1 FROM json_each(?1) t WHERE {field_rank}=5)
-         ORDER BY worst,total,length(i.display),i.path LIMIT ?4"
+         ORDER BY (best>=4),worst,best,total,{mtime_order}length(i.display),i.path LIMIT ?4"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(
         params![words, terms.suffix, input, limit as i64, paths],
         |row| {
-            let reason = match row.get::<_, i64>(4)? {
-                4 => "path",
-                3 => "pinyin",
-                _ => "name",
+            let worst = row.get::<_, i64>(4)?;
+            let best = row.get::<_, i64>(5)?;
+            let reason = if best >= 4 {
+                "path"
+            } else if worst == 3 || best == 3 {
+                "pinyin"
+            } else {
+                "name"
             };
             row_hit(row, reason)
         },
@@ -829,6 +886,82 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["draft.txt"]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_multi_term_and_slash_path_rank_by_name_and_mtime() -> Result<()> {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-query-rank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("index.sqlite");
+        let (writer, _) = crate::open_write(&db, false)?;
+        let rows = [
+            (
+                "/users/demo/worktrees/Lumen/older/assets/readme/social-preview.png",
+                "social-preview.png",
+                1_700_000_100_i64,
+            ),
+            (
+                "/users/demo/worktrees/Lumen/newer/assets/readme/social-preview.png",
+                "social-preview.png",
+                1_700_000_900_i64,
+            ),
+            (
+                "/users/demo/worktrees/Lumen/Cargo.toml",
+                "Cargo.toml",
+                1_700_000_999_i64,
+            ),
+        ];
+        for (path, display, mtime) in rows {
+            writer.execute(
+                "INSERT INTO item VALUES(NULL,?1,?2,'file','local',?3,'','',?4,?5)",
+                params![path, display, norm(display), norm(path), mtime],
+            )?;
+        }
+        writer.execute_batch(
+            "INSERT INTO name_fts(rowid,name,full,initials,searchable_path)
+             SELECT id,name,full,initials,searchable_path FROM item;",
+        )?;
+        drop(writer);
+
+        let reader = crate::open_read(&db)?;
+        let multi = find_names(
+            &reader,
+            &Terms::parse(&norm("lumen social-preview.png")).unwrap(),
+            10,
+        )?;
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].matched_by, "name");
+        assert!(multi[0].path.contains("/newer/"));
+        assert!(multi[1].path.contains("/older/"));
+
+        let slash = find_names(
+            &reader,
+            &Terms {
+                words: vec![norm("assets/readme/social-preview.png")],
+                ..Terms::default()
+            },
+            10,
+        )?;
+        assert_eq!(slash.len(), 2);
+        assert_eq!(slash[0].matched_by, "name");
+        assert!(slash[0].path.contains("/newer/"));
+
+        let pure = find_names(
+            &reader,
+            &Terms {
+                words: vec![norm("lumen")],
+                ..Terms::default()
+            },
+            10,
+        )?;
+        let cargo = pure.iter().find(|h| h.name == "Cargo.toml").unwrap();
+        assert_eq!(cargo.matched_by, "path");
+
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

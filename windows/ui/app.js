@@ -3124,7 +3124,7 @@
       }
     }
 
-    // Selection navigation (ArrowUp / ArrowDown)
+    // Selection navigation (ArrowUp / ArrowDown / PageUp / PageDown / Home / End)
     if (key === "ArrowDown") {
       e.preventDefault();
       state.navigatedSelection = true;
@@ -3135,6 +3135,38 @@
       e.preventDefault();
       state.navigatedSelection = true;
       postToHost({ type: "move_selection", delta: -1 });
+      return;
+    }
+    if (
+      (key === "PageDown" || key === "PageUp") &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      state.results.length > 0
+    ) {
+      e.preventDefault();
+      state.navigatedSelection = true;
+      postToHost({ type: "move_selection", delta: key === "PageDown" ? 8 : -8 });
+      return;
+    }
+    if (
+      (key === "Home" || key === "End") &&
+      !e.altKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      state.results.length > 0 &&
+      (e.ctrlKey || !inputFocused || state.navigatedSelection || !dom.searchInput.value)
+    ) {
+      e.preventDefault();
+      state.navigatedSelection = true;
+      postToHost({ type: "move_selection", delta: key === "End" ? 1000000 : -1000000 });
       return;
     }
 

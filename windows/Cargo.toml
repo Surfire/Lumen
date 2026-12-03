@@ -2,7 +2,7 @@
 
 [package]
 name = "lumen-win"
-version = "0.8.0-rc.9"
+version = "0.8.0-rc.10"
 edition = "2024"
 license = "MIT"
 description = "Native Windows launcher and local file/document search UI for Lumen"

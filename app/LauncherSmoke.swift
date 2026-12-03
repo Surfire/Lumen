@@ -4033,11 +4033,24 @@ final class LauncherSmoke {
         }
         try check(!app.inlinePreview.isOpen, "a query change retained the prior preview")
         try key(kVK_ANSI_Y, "y", in: app, throughPanel: true, flags: [.command])
-        try key(kVK_DownArrow, "\u{f701}", in: app)
+        try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true)
         guard let selectedImage = model.selectedHit?.path else { throw Failure("image navigation lost selection") }
-        try check(!app.inlinePreview.isOpen, "rapid selection did not close the previous image preview")
-        try key(kVK_ANSI_Y, "y", in: app, throughPanel: true, flags: [.command])
-        try await until("explicit preview did not show the newly selected image") {
+        try await until("persistent Cmd+Y inline preview did not automatically follow selection to the second image") {
+            if case .ready(let selection, let preview) = app.inlinePreview.state,
+               case .image? = preview.visual { return selection.id == selectedImage }
+            return false
+        }
+        try key(kVK_End, "\u{f72b}", in: app, throughPanel: true)
+        try check(model.selectedHit?.path == model.hits.last?.path, "End key did not jump to the last row")
+        try key(kVK_Home, "\u{f729}", in: app, throughPanel: true)
+        try check(model.selectedHit?.path == model.hits.first?.path, "Home key did not jump to the first row")
+        try key(kVK_PageDown, "\u{f72d}", in: app, throughPanel: true)
+        try check(model.selectedHit?.path == model.hits.last?.path, "PageDown did not page down the result list")
+        try key(kVK_PageUp, "\u{f72c}", in: app, throughPanel: true)
+        try check(model.selectedHit?.path == model.hits.first?.path, "PageUp did not page up the result list")
+        // Navigate back to the second image so the optional capture matches the second fixture.
+        try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true)
+        try await until("persistent Cmd+Y inline preview did not refresh back to the second image") {
             if case .ready(let selection, let preview) = app.inlinePreview.state,
                case .image? = preview.visual { return selection.id == selectedImage }
             return false
@@ -4046,6 +4059,8 @@ final class LauncherSmoke {
             try capture("lumen-inline-image.png", appearance: .darkAqua, window: app.panel)
             app.panel.appearance = nil
         }
+        try key(kVK_ANSI_Y, "y", in: app, throughPanel: true, flags: [.command])
+        try check(!app.inlinePreview.isOpen, "second Cmd+Y did not close persistent inline preview")
 
         try type("code-preview-fixture", into: app)
         try await until("name-only code fixture became selectable") {
@@ -4184,8 +4199,10 @@ final class LauncherSmoke {
                   "preview did not show indeterminate progress before the percentage")
         try moveOffPlaceholder()
         try await until("selection change did not cancel cloud sync") { self.previewDownloadsCancelled == 1 }
-        try check(app.inlinePreview.state == .closed && previewDownloadsStarted == 1,
-                  "selection change started another preview or download")
+        try check(previewDownloadsStarted == 1,
+                  "selection change started another cloud download")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(app.inlinePreview.state == .closed, "Escape did not close persistent preview after leaving placeholder")
         try await startDownload()
         try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
         try await until("Escape did not cancel cloud sync") { self.previewDownloadsCancelled == 2 }

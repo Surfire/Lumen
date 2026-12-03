@@ -303,7 +303,43 @@ fn probe_uia_element(probe: &dyn UiaElementProbe, app_name: Option<String>) -> S
 }
 
 #[cfg(any(windows, test))]
-const MAX_UIA_ANCESTOR_HOPS: usize = 6;
+const MAX_UIA_ANCESTOR_HOPS: usize = 20;
+
+#[cfg(any(windows, test))]
+const CHROMIUM_WAKE_RETRIES: usize = 4;
+
+#[cfg(any(windows, test))]
+const CHROMIUM_WAKE_RETRY_DELAY_MS: u64 = 35;
+
+#[cfg(any(windows, test))]
+fn retry_cold_probe<P, W, S>(
+    initial: SelectionProbe,
+    max_retries: usize,
+    mut wake: W,
+    mut sleep_step: S,
+    mut probe_once: P,
+) -> SelectionProbe
+where
+    P: FnMut() -> SelectionProbe,
+    W: FnMut(),
+    S: FnMut(),
+{
+    match initial {
+        SelectionProbe::Captured(_) | SelectionProbe::PasswordBlocked => return initial,
+        SelectionProbe::Empty => {}
+    }
+
+    wake();
+    for _ in 0..max_retries {
+        sleep_step();
+        let outcome = probe_once();
+        match outcome {
+            SelectionProbe::Captured(_) | SelectionProbe::PasswordBlocked => return outcome,
+            SelectionProbe::Empty => {}
+        }
+    }
+    SelectionProbe::Empty
+}
 
 #[cfg(any(windows, test))]
 fn probe_uia_with_next<F>(initial: SelectionProbe, mut next_probe: F) -> SelectionProbe
@@ -362,7 +398,8 @@ mod win32 {
     use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextEditPattern,
-        IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_TextEditPatternId,
+        IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Descendants,
+        UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_TextEditPatternId,
         UIA_TextPatternId, UIA_ValuePatternId,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -375,11 +412,11 @@ mod win32 {
         SIGDN_FILESYSPATH, SVGIO_SELECTION, ShellWindows,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, OBJID_CLIENT,
-        SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, WM_GETOBJECT,
+        FindWindowExW, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow,
+        GetGUIThreadInfo, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+        OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, WM_GETOBJECT,
     };
-    use windows_core::{BSTR, Interface, PWSTR};
+    use windows_core::{BSTR, Interface, PCWSTR, PWSTR, w};
 
     const MAX_UIA_GET_TEXT_CHARS: i32 = 16_384;
 
@@ -551,60 +588,25 @@ mod win32 {
                 return SelectionProbe::Empty;
             };
 
-            let focused = focused_element_for_target(&automation, hwnd, pid);
-            if let Some(ref elem) = focused {
-                match probe_element_with_ancestors(&automation, elem, pid, app_name.clone()) {
-                    SelectionProbe::PasswordBlocked => return SelectionProbe::PasswordBlocked,
-                    SelectionProbe::Captured(ctx) => return SelectionProbe::Captured(ctx),
-                    SelectionProbe::Empty => {}
-                }
-
-                // If focused element already had TextPattern (just empty selection) and is not
-                // Chromium, avoid extra WM_GETOBJECT wakeups.
-                let has_text_pattern = unsafe {
-                    elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                }
-                .is_ok();
-                if has_text_pattern || class_name != "Chrome_WidgetWin_1" {
+            if class_name != "Chrome_WidgetWin_1" {
+                let Some(ref elem) = focused_element_for_target(&automation, hwnd, pid) else {
                     return SelectionProbe::Empty;
-                }
-            } else if class_name != "Chrome_WidgetWin_1" {
-                return SelectionProbe::Empty;
+                };
+                return probe_element_with_ancestors(&automation, elem, pid, app_name);
             }
 
-            // Wake Chromium/Electron lazy accessibility tree gently and retry once.
-            let mut wake_targets = vec![hwnd];
-            let target_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
-            if target_tid != 0 {
-                let mut gui = GUITHREADINFO {
-                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-                    ..Default::default()
-                };
-                if unsafe { GetGUIThreadInfo(target_tid, &mut gui) }.is_ok()
-                    && !gui.hwndFocus.0.is_null()
-                    && gui.hwndFocus != hwnd
-                    && unsafe { IsWindow(Some(gui.hwndFocus)).as_bool() }
-                {
-                    wake_targets.push(gui.hwndFocus);
-                }
-            }
-            for target in wake_targets {
-                unsafe {
-                    let _ = SendMessageTimeoutW(
-                        target,
-                        WM_GETOBJECT,
-                        WPARAM(0),
-                        LPARAM(OBJID_CLIENT.0 as isize),
-                        SMTO_ABORTIFHUNG,
-                        150,
-                        None,
-                    );
-                }
-            }
-            let Some(retried) = focused_element_for_target(&automation, hwnd, pid) else {
-                return SelectionProbe::Empty;
-            };
-            probe_element_with_ancestors(&automation, &retried, pid, app_name)
+            let initial = probe_chromium_once(&automation, hwnd, pid, app_name.clone());
+            retry_cold_probe(
+                initial,
+                CHROMIUM_WAKE_RETRIES,
+                || wake_chromium_accessibility(hwnd),
+                || {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        CHROMIUM_WAKE_RETRY_DELAY_MS,
+                    ))
+                },
+                || probe_chromium_once(&automation, hwnd, pid, app_name.clone()),
+            )
         }
 
         fn replace_foreground_selection(
@@ -787,6 +789,29 @@ mod win32 {
         unsafe { elem.CurrentProcessId() }.is_ok_and(|pid| pid > 0 && (pid as u32) == target_pid)
     }
 
+    fn element_for_hwnd(
+        automation: &IUIAutomation,
+        hwnd: HWND,
+        target_pid: u32,
+    ) -> Option<IUIAutomationElement> {
+        let elem = unsafe { automation.ElementFromHandle(hwnd) }.ok()?;
+        element_matches_pid(&elem, target_pid).then_some(elem)
+    }
+
+    fn variant_i4(val: i32) -> VARIANT {
+        VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_I4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { lVal: val },
+                }),
+            },
+        }
+    }
+
     fn focused_element_for_target(
         automation: &IUIAutomation,
         hwnd: HWND,
@@ -808,8 +833,7 @@ mod win32 {
                 for candidate in [gui.hwndFocus, gui.hwndActive] {
                     if !candidate.0.is_null()
                         && unsafe { IsWindow(Some(candidate)).as_bool() }
-                        && let Ok(elem) = unsafe { automation.ElementFromHandle(candidate) }
-                        && element_matches_pid(&elem, target_pid)
+                        && let Some(elem) = element_for_hwnd(automation, candidate, target_pid)
                     {
                         return Some(elem);
                     }
@@ -817,12 +841,100 @@ mod win32 {
             }
         }
 
-        if let Ok(elem) = unsafe { automation.ElementFromHandle(hwnd) }
-            && element_matches_pid(&elem, target_pid)
-        {
-            return Some(elem);
+        element_for_hwnd(automation, hwnd, target_pid)
+    }
+
+    fn probe_chromium_document(
+        automation: &IUIAutomation,
+        hwnd: HWND,
+        target_pid: u32,
+        app_name: Option<String>,
+    ) -> SelectionProbe {
+        let Some(root) = element_for_hwnd(automation, hwnd, target_pid) else {
+            return SelectionProbe::Empty;
+        };
+        let doc_type = variant_i4(UIA_DocumentControlTypeId.0);
+        let Ok(cond) =
+            (unsafe { automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &doc_type) })
+        else {
+            return SelectionProbe::Empty;
+        };
+        let Ok(doc) = (unsafe { root.FindFirst(TreeScope_Descendants, &cond) }) else {
+            return SelectionProbe::Empty;
+        };
+        if !element_matches_pid(&doc, target_pid) {
+            return SelectionProbe::Empty;
         }
-        None
+        probe_uia_element(&LiveUiaElement { elem: &doc }, app_name)
+    }
+
+    fn probe_chromium_once(
+        automation: &IUIAutomation,
+        hwnd: HWND,
+        target_pid: u32,
+        app_name: Option<String>,
+    ) -> SelectionProbe {
+        if let Some(ref elem) = focused_element_for_target(automation, hwnd, target_pid) {
+            match probe_element_with_ancestors(automation, elem, target_pid, app_name.clone()) {
+                SelectionProbe::PasswordBlocked => return SelectionProbe::PasswordBlocked,
+                SelectionProbe::Captured(ctx) => return SelectionProbe::Captured(ctx),
+                SelectionProbe::Empty => {}
+            }
+        }
+        probe_chromium_document(automation, hwnd, target_pid, app_name)
+    }
+
+    fn wake_chromium_accessibility(hwnd: HWND) {
+        let mut wake_targets = vec![hwnd];
+        let target_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        if target_tid != 0 {
+            let mut gui = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetGUIThreadInfo(target_tid, &mut gui) }.is_ok()
+                && !gui.hwndFocus.0.is_null()
+                && !wake_targets.contains(&gui.hwndFocus)
+                && unsafe { IsWindow(Some(gui.hwndFocus)).as_bool() }
+            {
+                wake_targets.push(gui.hwndFocus);
+            }
+        }
+
+        let mut child_after: Option<HWND> = None;
+        for _ in 0..16 {
+            let Ok(child) = (unsafe {
+                FindWindowExW(
+                    Some(hwnd),
+                    child_after,
+                    w!("Chrome_RenderWidgetHostHWND"),
+                    PCWSTR::null(),
+                )
+            }) else {
+                break;
+            };
+            if child.0.is_null() {
+                break;
+            }
+            if unsafe { IsWindow(Some(child)) }.as_bool() && !wake_targets.contains(&child) {
+                wake_targets.push(child);
+            }
+            child_after = Some(child);
+        }
+
+        for target in wake_targets {
+            unsafe {
+                let _ = SendMessageTimeoutW(
+                    target,
+                    WM_GETOBJECT,
+                    WPARAM(0),
+                    LPARAM(OBJID_CLIENT.0 as isize),
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    None,
+                );
+            }
+        }
     }
 
     fn probe_element_with_ancestors(
@@ -858,17 +970,7 @@ mod win32 {
         };
 
         for idx in 0..count {
-            let var = VARIANT {
-                Anonymous: VARIANT_0 {
-                    Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
-                        vt: VT_I4,
-                        wReserved1: 0,
-                        wReserved2: 0,
-                        wReserved3: 0,
-                        Anonymous: VARIANT_0_0_0 { lVal: idx },
-                    }),
-                },
-            };
+            let var = variant_i4(idx);
             let Ok(disp) = (unsafe { shell_windows.Item(&var) }) else {
                 continue;
             };
@@ -1264,5 +1366,161 @@ mod tests {
             Some("hello world"),
             Some("hello world")
         ));
+    }
+
+    #[test]
+    fn deep_ancestor_traversal_beyond_six_hops_captures_selected_text() {
+        let leaf_empty = MockUiaProbe {
+            is_password: false,
+            is_enabled: true,
+            can_replace: false,
+            secret_text: "",
+            pattern_accessed: Cell::new(false),
+        };
+        let ancestor_selected = MockUiaProbe {
+            is_password: false,
+            is_enabled: true,
+            can_replace: false,
+            secret_text: "selected inside deep Chromium DOM",
+            pattern_accessed: Cell::new(false),
+        };
+
+        // 12 hops exceeds the old 6-hop cap while staying within MAX_UIA_ANCESTOR_HOPS (20).
+        let mut hops = 0usize;
+        let recovered = probe_uia_with_next(
+            probe_uia_element(&leaf_empty, Some("msedge".to_string())),
+            || {
+                hops += 1;
+                if hops < 12 {
+                    Some(probe_uia_element(&leaf_empty, Some("msedge".to_string())))
+                } else if hops == 12 {
+                    Some(probe_uia_element(
+                        &ancestor_selected,
+                        Some("msedge".to_string()),
+                    ))
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(hops, 12);
+        assert_eq!(
+            recovered,
+            SelectionProbe::Captured(CapturedContext::SelectedText {
+                text: "selected inside deep Chromium DOM".to_string(),
+                app_name: Some("msedge".to_string()),
+                can_replace: false,
+            })
+        );
+
+        // Selection beyond MAX_UIA_ANCESTOR_HOPS (20) still terminates cleanly at 20 hops.
+        let mut too_deep_hops = 0usize;
+        let capped = probe_uia_with_next(
+            probe_uia_element(&leaf_empty, Some("msedge".to_string())),
+            || {
+                too_deep_hops += 1;
+                if too_deep_hops <= MAX_UIA_ANCESTOR_HOPS {
+                    Some(probe_uia_element(&leaf_empty, Some("msedge".to_string())))
+                } else {
+                    Some(probe_uia_element(
+                        &ancestor_selected,
+                        Some("msedge".to_string()),
+                    ))
+                }
+            },
+        );
+        assert_eq!(too_deep_hops, MAX_UIA_ANCESTOR_HOPS);
+        assert_eq!(capped, SelectionProbe::Empty);
+    }
+
+    #[test]
+    fn bounded_retry_helper_captures_on_retry_stops_on_password_and_skips_when_warm() {
+        assert_eq!(CHROMIUM_WAKE_RETRIES, 4);
+        assert_eq!(CHROMIUM_WAKE_RETRY_DELAY_MS, 35);
+
+        let warm_ctx = CapturedContext::SelectedText {
+            text: "already warm".to_string(),
+            app_name: Some("msedge".to_string()),
+            can_replace: false,
+        };
+        let mut wake_calls = 0usize;
+        let mut sleep_calls = 0usize;
+        let mut probe_calls = 0usize;
+        let warm_result = retry_cold_probe(
+            SelectionProbe::Captured(warm_ctx.clone()),
+            CHROMIUM_WAKE_RETRIES,
+            || wake_calls += 1,
+            || sleep_calls += 1,
+            || {
+                probe_calls += 1;
+                SelectionProbe::Empty
+            },
+        );
+        assert_eq!(warm_result, SelectionProbe::Captured(warm_ctx));
+        assert_eq!((wake_calls, sleep_calls, probe_calls), (0, 0, 0));
+
+        // Captures on retry #3 after cold wake.
+        let delayed_ctx = CapturedContext::SelectedText {
+            text: "woken edge selection".to_string(),
+            app_name: Some("msedge".to_string()),
+            can_replace: false,
+        };
+        let mut wake_calls = 0usize;
+        let mut sleep_calls = 0usize;
+        let mut probe_calls = 0usize;
+        let delayed_result = retry_cold_probe(
+            SelectionProbe::Empty,
+            CHROMIUM_WAKE_RETRIES,
+            || wake_calls += 1,
+            || sleep_calls += 1,
+            || {
+                probe_calls += 1;
+                if probe_calls == 3 {
+                    SelectionProbe::Captured(delayed_ctx.clone())
+                } else {
+                    SelectionProbe::Empty
+                }
+            },
+        );
+        assert_eq!(delayed_result, SelectionProbe::Captured(delayed_ctx));
+        assert_eq!((wake_calls, sleep_calls, probe_calls), (1, 3, 3));
+
+        // Stops immediately when PasswordBlocked is encountered on retry #2 without continuing.
+        let mut wake_calls = 0usize;
+        let mut sleep_calls = 0usize;
+        let mut probe_calls = 0usize;
+        let blocked_on_retry = retry_cold_probe(
+            SelectionProbe::Empty,
+            CHROMIUM_WAKE_RETRIES,
+            || wake_calls += 1,
+            || sleep_calls += 1,
+            || {
+                probe_calls += 1;
+                if probe_calls == 2 {
+                    SelectionProbe::PasswordBlocked
+                } else {
+                    SelectionProbe::Empty
+                }
+            },
+        );
+        assert_eq!(blocked_on_retry, SelectionProbe::PasswordBlocked);
+        assert_eq!((wake_calls, sleep_calls, probe_calls), (1, 2, 2));
+
+        // Stops immediately with zero wakes/sleeps/retries if initial probe is PasswordBlocked.
+        let mut wake_calls = 0usize;
+        let mut sleep_calls = 0usize;
+        let mut probe_calls = 0usize;
+        let blocked_initial = retry_cold_probe(
+            SelectionProbe::PasswordBlocked,
+            CHROMIUM_WAKE_RETRIES,
+            || wake_calls += 1,
+            || sleep_calls += 1,
+            || {
+                probe_calls += 1;
+                SelectionProbe::Empty
+            },
+        );
+        assert_eq!(blocked_initial, SelectionProbe::PasswordBlocked);
+        assert_eq!((wake_calls, sleep_calls, probe_calls), (0, 0, 0));
     }
 }

@@ -28,6 +28,8 @@ open -a "$HOME/Applications/Lumen.app"
 
 Run all relevant checks before opening a pull request:
 
+### macOS (`src/` + `app/`)
+
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
@@ -45,6 +47,14 @@ python3 scripts/smoke-updater.py
 python3 scripts/smoke-install-app.py
 ```
 
+### Windows (`windows/`)
+
+```sh
+cargo fmt --manifest-path windows/Cargo.toml --check
+cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path windows/Cargo.toml --locked
+```
+
 ## Engineering & Privacy Rules
 
 - **Keep PRs focused**: One clear fix or feature per PR; include real regression tests that fail without the fix and assert observable behavior rather than mocking out the unit under test.
@@ -55,6 +65,11 @@ python3 scripts/smoke-install-app.py
 - **Keep personal data out of commits**: Never commit personal paths, local SQLite indexes, cloud folder listings, private screenshots, credentials, signing certificates, or build caches (see [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)).
 - **Attribution & third-party code**: Do not copy code, icons, or proprietary assets from third-party launchers; follow [THIRD_PARTY.md](THIRD_PARTY.md) and [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
-## License
+## Pull Request & Security Policy
 
-By contributing to Lumen, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+- All changes to `main` must go through a Pull Request, pass required CI checks (`verify` and `verify-windows`), and receive maintainer approval (see [`.github/CODEOWNERS`](.github/CODEOWNERS)).
+- Please report security or privacy vulnerabilities privately as described in [SECURITY.md](SECURITY.md) rather than opening a public issue.
+
+## License & Branding
+
+By contributing to Lumen, you agree that your contributions will be licensed under the [MIT License](LICENSE). The **Lumen** name and official icon/logo assets remain reserved for official releases from `Surfire/Lumen`.

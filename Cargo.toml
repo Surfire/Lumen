@@ -3,7 +3,7 @@ name = "lumen"
 version = "0.8.0-rc.9"
 edition = "2024"
 license = "MIT"
-description = "Local macOS file and document search"
+description = "Cross-platform local file, document, and offline AI search engine for macOS and Windows"
 
 [lib]
 crate-type = ["rlib", "staticlib"]

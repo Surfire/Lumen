@@ -264,7 +264,7 @@ open -a "$HOME/Applications/Lumen.app"
 
 ### 5. 进阶文档与开发验证门禁
 
-- **主页与开源协作**：[Lumen 官网主页](https://surfire.github.io/Lumen/) · [社区讨论 Discussions](https://github.com/Surfire/Lumen/discussions) · [贡献指南 CONTRIBUTING](CONTRIBUTING.md)
+- **主页与开源协作**：[Lumen 官网主页](https://surfire.github.io/Lumen/) · [社区讨论 Discussions](https://github.com/Surfire/Lumen/discussions) · [贡献指南 CONTRIBUTING](CONTRIBUTING.md) · [安全策略 SECURITY](SECURITY.md)
 - **使用与配置**：[离线语义配置](docs/offline-gemma.md) · [多模态以文搜图](docs/offline-image-search.md) · [翻译与问答配置](docs/TRANSLATION.md) · [升级与回滚](docs/UPGRADING.md)
 - **架构与基准**：[系统架构设计](docs/ARCHITECTURE.md) · [性能基准协议](docs/BENCHMARK.md) · [兼容性说明](docs/COMPATIBILITY.md) · [发布指南](docs/RELEASING.md) · [更新日志](CHANGELOG.md) · [第三方许可](THIRD_PARTY.md)
 
@@ -298,4 +298,7 @@ python3 scripts/smoke-install-app.py
 
 </details>
 
-源码基于 [MIT License](LICENSE) 开源。产品与工程灵感致敬 Tinycast、Oil Find、DigUp 与 Luminator Index。
+## 开源协议与商标声明
+
+- **源代码许可**：本仓库源代码基于 [MIT License](LICENSE) 开源。产品与工程灵感致敬 Tinycast、Oil Find、DigUp 与 Luminator Index。
+- **名称与图标保留（Trademark Notice）**：MIT 协议仅授权源代码使用，不包含商标或品牌授权。**“Lumen”** 名称及官方应用图标/Logo 资产（包括 `app/Assets/`、`windows/assets/`、`assets/readme/lumen-logo.png` 等）仅限本仓库（`Surfire/Lumen`）的官方发行版使用。任何第三方分发、修改版或商业衍生版本均应使用独立的软件名称与图标，不得暗示由原作者官方出品或背书。

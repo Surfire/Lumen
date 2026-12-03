@@ -1,0 +1,5 @@
+# Repository Code Owners
+# All pull requests—especially changes to workflows, core search engine,
+# native macOS/Windows apps, and release packaging—require maintainer review.
+
+* @Surfire

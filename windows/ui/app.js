@@ -148,6 +148,7 @@
     pinnedSnippets: [],
     clipboardItems: [],
     inlinePreview: { type: "hidden" },
+    inlinePdfContinuousReady: false,
     currentPlaceholderPath: "",
     aiStream: null,
     scriptOutput: null,
@@ -1607,6 +1608,7 @@
         dom.previewFrame.hidden = false;
         if (currentIframeUrl !== pState.url) {
           currentIframeUrl = pState.url;
+          state.inlinePdfContinuousReady = false;
           dom.previewFrame.src = pState.url;
         }
       } else {
@@ -1620,6 +1622,7 @@
 
     if (currentIframeUrl) {
       currentIframeUrl = "";
+      state.inlinePdfContinuousReady = false;
       dom.previewFrame.removeAttribute("src");
     }
 
@@ -2581,7 +2584,14 @@
       const rawCur = Number(p.current_page);
       const cur = Number.isFinite(rawCur) && rawCur >= 1 ? Math.min(total, Math.floor(rawCur)) : 1;
       if (cur > 1) {
-        postToHost({ type: "preview_pdf_page", page: cur - 1 });
+        if (state.inlinePdfContinuousReady && dom.previewFrame && dom.previewFrame.contentWindow) {
+          dom.previewFrame.contentWindow.postMessage(
+            { type: "lumen-pdf-scroll-to", page: cur - 1 },
+            "*"
+          );
+        } else {
+          postToHost({ type: "preview_pdf_page", page: cur - 1 });
+        }
       }
     });
   }
@@ -2595,10 +2605,41 @@
       const rawCur = Number(p.current_page);
       const cur = Number.isFinite(rawCur) && rawCur >= 1 ? Math.min(total, Math.floor(rawCur)) : 1;
       if (cur < total) {
-        postToHost({ type: "preview_pdf_page", page: cur + 1 });
+        if (state.inlinePdfContinuousReady && dom.previewFrame && dom.previewFrame.contentWindow) {
+          dom.previewFrame.contentWindow.postMessage(
+            { type: "lumen-pdf-scroll-to", page: cur + 1 },
+            "*"
+          );
+        } else {
+          postToHost({ type: "preview_pdf_page", page: cur + 1 });
+        }
       }
     });
   }
+
+  window.addEventListener("message", (event) => {
+    if (!dom.previewFrame || event.source !== dom.previewFrame.contentWindow) return;
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "lumen-pdf-state") {
+      state.inlinePdfContinuousReady = true;
+      const p = state.inlinePreview;
+      if (!p || p.type !== "ready" || String(p.format || "").toLowerCase() !== "pdf") return;
+      const total = Number(msg.total) || Number(p.total_pages) || 0;
+      if (total <= 0) return;
+      const page = Math.max(1, Math.min(total, Math.floor(Number(msg.page) || 1)));
+      p.current_page = page;
+      p.total_pages = total;
+      if (dom.previewPagePrev) dom.previewPagePrev.disabled = page <= 1;
+      if (dom.previewPageNext) dom.previewPageNext.disabled = page >= total;
+      if (dom.previewPageIndicator) {
+        dom.previewPageIndicator.textContent = t(
+          `第 ${page} / ${total} 页`,
+          `Page ${page} / ${total}`
+        );
+      }
+    }
+  });
 
   dom.aiTargetLang.addEventListener("change", () => {
     const ai = state.aiStream;
@@ -3022,7 +3063,14 @@
           key === "PageDown" ? Math.min(total, cur + 1) : Math.max(1, cur - 1);
         e.preventDefault();
         if (target !== cur) {
-          postToHost({ type: "preview_pdf_page", page: target });
+          if (state.inlinePdfContinuousReady && dom.previewFrame && dom.previewFrame.contentWindow) {
+            dom.previewFrame.contentWindow.postMessage(
+              { type: "lumen-pdf-scroll-to", page: target },
+              "*"
+            );
+          } else {
+            postToHost({ type: "preview_pdf_page", page: target });
+          }
         }
         return;
       }

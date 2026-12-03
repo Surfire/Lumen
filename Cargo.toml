@@ -1,6 +1,6 @@
 [package]
 name = "lumen"
-version = "0.8.0-rc.8"
+version = "0.8.0-rc.9"
 edition = "2024"
 license = "MIT"
 description = "Local macOS file and document search"

@@ -165,7 +165,40 @@
   const pendingQueries = [];
   let toastTimer = null;
   let currentIframeUrl = "";
+  let iframePendingRevealUrl = "";
+  let iframeRevealTimer = null;
   let renderedRowLimit = INITIAL_RENDER_LIMIT;
+
+  function clearIframeRevealTimer() {
+    if (iframeRevealTimer) {
+      clearTimeout(iframeRevealTimer);
+      iframeRevealTimer = null;
+    }
+  }
+
+  function revealReadyIframe(url) {
+    if (!url || url !== currentIframeUrl) return;
+    clearIframeRevealTimer();
+    iframePendingRevealUrl = "";
+    if (state.inlinePreview && state.inlinePreview.type === "ready" && state.inlinePreview.url === url) {
+      dom.previewLoading.classList.remove("is-overlay");
+      dom.previewLoading.hidden = true;
+      dom.previewFrame.hidden = false;
+    }
+  }
+
+  if (dom.previewFrame) {
+    dom.previewFrame.addEventListener("load", () => {
+      if (iframePendingRevealUrl && currentIframeUrl === iframePendingRevealUrl) {
+        revealReadyIframe(iframePendingRevealUrl);
+      }
+    });
+    dom.previewFrame.addEventListener("error", () => {
+      if (iframePendingRevealUrl && currentIframeUrl === iframePendingRevealUrl) {
+        revealReadyIframe(iframePendingRevealUrl);
+      }
+    });
+  }
 
   const TARGET_LANG_ALIASES = {
     "zh-cn": "simplified_chinese",
@@ -1533,6 +1566,7 @@
     dom.previewCloseBtn.title = t("关闭内嵌预览 (Esc)", "Close Inline Preview (Esc)");
 
     dom.previewLoading.hidden = true;
+    dom.previewLoading.classList.remove("is-overlay");
     dom.previewFrame.hidden = true;
     dom.previewPlaceholder.hidden = true;
     dom.previewDownloading.hidden = true;
@@ -1609,7 +1643,19 @@
         if (currentIframeUrl !== pState.url) {
           currentIframeUrl = pState.url;
           state.inlinePdfContinuousReady = false;
+          iframePendingRevealUrl = pState.url;
+          clearIframeRevealTimer();
+          dom.previewLoading.classList.add("is-overlay");
+          dom.previewLoading.hidden = false;
+          dom.previewLoadingText.textContent = t("正在渲染预览…", "Rendering preview…");
+          dom.previewLoadingPath.textContent = pState.path || "";
           dom.previewFrame.src = pState.url;
+          iframeRevealTimer = setTimeout(() => {
+            revealReadyIframe(pState.url);
+          }, 600);
+        } else if (iframePendingRevealUrl === pState.url) {
+          dom.previewLoading.classList.add("is-overlay");
+          dom.previewLoading.hidden = false;
         }
       } else {
         dom.previewUnavailable.hidden = false;
@@ -1622,6 +1668,8 @@
 
     if (currentIframeUrl) {
       currentIframeUrl = "";
+      iframePendingRevealUrl = "";
+      clearIframeRevealTimer();
       state.inlinePdfContinuousReady = false;
       dom.previewFrame.removeAttribute("src");
     }

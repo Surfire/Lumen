@@ -967,6 +967,16 @@ kbd {
   gap: 8px;
 }
 
+.preview-state-card.is-overlay {
+  position: absolute;
+  inset: 0;
+  max-width: none;
+  margin: 0;
+  justify-content: center;
+  background: var(--surface);
+  z-index: 2;
+}
+
 .preview-placeholder-card {
   background: var(--surface-elevated);
   border: 1px solid var(--border);

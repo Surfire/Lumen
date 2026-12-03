@@ -255,7 +255,7 @@ final class LauncherSmoke {
         let bundle = Bundle.main.bundleURL.resolvingSymlinksInPath()
         let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
         guard (2...3).contains(args.count),
-              args.count == 2 || args[2] == "fail-after-swap" || args[2] == "relaunch-hook" || args[2] == "ad-hoc-fallback",
+              args.count == 2 || args[2] == "fail-after-swap" || args[2] == "relaunch-hook" || args[2] == "ad-hoc-fallback" || args[2] == "ad-hoc-in-place",
               bundle.path.hasPrefix(temp + "/"), bundle.lastPathComponent == "Lumen.app",
               bundle.deletingLastPathComponent().lastPathComponent == "Applications",
               let feed = URL(string: args[1]) else {
@@ -280,6 +280,15 @@ final class LauncherSmoke {
                     }
                     defer { defaults.removePersistentDomain(forName: suite) }
                     try await verifyUpdateSettingsFlow(updater: updater, defaults: defaults)
+                    exit(0)
+                }
+                if args.count == 3, args[2] == "ad-hoc-in-place" {
+                    let result = try await updater.checkForUpdates()
+                    guard result.installableInPlace, let release = result.release else {
+                        throw Failure("Ad-hoc community release did not allow in-place install")
+                    }
+                    let backup = try await updater.install(release)
+                    print("Installed ad-hoc \(release.version) (build \(release.build)); backup: \(backup.path)")
                     exit(0)
                 }
                 if args.count == 3, args[2] == "ad-hoc-fallback" {

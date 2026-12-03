@@ -158,7 +158,15 @@ final class LauncherUpdater: Sendable {
     private static let releasesAPI = URL(string: "https://api.github.com/repos/Surfire/Lumen/releases?per_page=10")!
     private static let manifestByteLimit = 256 * 1024
     private static let releasesByteLimit = 1024 * 1024
+    private static let bundleIdentifier = "io.github.surfire.lumen"
+    static let localSignerCommonName = "Lumen Local Signer"
     private static let validation = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+
+    private enum SigningMode {
+        case releaseSigned(SecRequirement, SecCertificate)
+        case localSigner(SecRequirement, SecCertificate)
+        case adHoc
+    }
 
     private struct GitHubReleaseEntry: Decodable {
         struct Asset: Decodable {
@@ -201,7 +209,27 @@ final class LauncherUpdater: Sendable {
     deinit { session.finishTasksAndInvalidate() }
 
     func isReleaseSigned() -> Bool {
-        (try? runningIdentity()) != nil
+        if case .releaseSigned = runningSigningMode() {
+            return true
+        }
+        return false
+    }
+
+    func isLocalSignerSigned() -> Bool {
+        if case .localSigner = runningSigningMode() {
+            return true
+        }
+        return false
+    }
+
+    private func isPinnedCommunityReleaseURL(_ url: URL) -> Bool {
+        guard transport.allows(url) else { return false }
+        if transport.loopbackOnly {
+            return true
+        }
+        return url.scheme?.lowercased() == "https"
+            && url.host?.lowercased() == "github.com"
+            && url.path.hasPrefix("/Surfire/Lumen/releases/")
     }
 
     func check(from url: URL? = nil, channel: UpdateChannel = .stable) async throws -> LumenRelease? {
@@ -229,7 +257,8 @@ final class LauncherUpdater: Sendable {
         if channel == .prerelease, feed == Self.feed {
             return try await checkForPrereleaseUpdates()
         }
-        if isReleaseSigned() {
+        switch runningSigningMode() {
+        case .releaseSigned:
             do {
                 let found = try await check(channel: channel)
                 return UpdateCheckResult(release: found, installableInPlace: true)
@@ -239,12 +268,23 @@ final class LauncherUpdater: Sendable {
                 }
                 return UpdateCheckResult(release: try await checkAdHoc(from: fallback, channel: channel), installableInPlace: false)
             }
+        case .localSigner, .adHoc:
+            let manifestURL = adHocFallbackFeed ?? (feed.pathExtension == "json" ? feed : Self.adHocFeed)
+            let found = try await checkAdHoc(from: manifestURL, channel: channel)
+            let canInstall = isPinnedCommunityReleaseURL(manifestURL)
+                && (found.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
+            return UpdateCheckResult(release: found, installableInPlace: canInstall)
         }
-        return UpdateCheckResult(release: try await checkAdHoc(channel: channel), installableInPlace: false)
     }
 
     private func checkForPrereleaseUpdates() async throws -> UpdateCheckResult {
-        let signed = isReleaseSigned()
+        let mode = runningSigningMode()
+        let isRelease: Bool
+        if case .releaseSigned = mode {
+            isRelease = true
+        } else {
+            isRelease = false
+        }
         let shortVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? "0.0.0"
         let headers = [
@@ -260,18 +300,23 @@ final class LauncherUpdater: Sendable {
         guard let manifestURL = Self.selectReleaseManifestURL(
             fromReleasesJSON: releasesData,
             channel: .prerelease,
-            preferSignedCMS: signed,
+            preferSignedCMS: isRelease,
             transport: transport
         ) else {
-            return UpdateCheckResult(release: nil, installableInPlace: signed)
+            return UpdateCheckResult(release: nil, installableInPlace: true)
         }
         let isSignedCMS = manifestURL.lastPathComponent == "lumen-update.json.cms"
-        if isSignedCMS && signed {
+        if isSignedCMS && isRelease {
             let found = try await check(from: manifestURL, channel: .prerelease)
             return UpdateCheckResult(release: found, installableInPlace: true)
         }
         let found = try await checkAdHoc(from: manifestURL, channel: .prerelease)
-        return UpdateCheckResult(release: found, installableInPlace: false)
+        if isRelease {
+            return UpdateCheckResult(release: found, installableInPlace: false)
+        }
+        let canInstall = isPinnedCommunityReleaseURL(manifestURL)
+            && (found.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
+        return UpdateCheckResult(release: found, installableInPlace: canInstall)
     }
 
     static func selectReleaseManifestURL(
@@ -336,14 +381,21 @@ final class LauncherUpdater: Sendable {
 
     @MainActor
     static func relaunchBundle(at bundleURL: URL) {
+        let targetPath: String
+        if let resolved = realpath(bundleURL.path, nil) {
+            targetPath = String(cString: resolved)
+            free(resolved)
+        } else {
+            targetPath = bundleURL.path
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = [
             "-c",
-            "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 50 ]; do /bin/sleep 0.1; i=$((i+1)); done; /usr/bin/open \"$2\"",
+            "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 80 ]; do /bin/sleep 0.1; i=$((i+1)); done; /usr/bin/open \"$2\"",
             "_",
             String(ProcessInfo.processInfo.processIdentifier),
-            bundleURL.path,
+            targetPath,
         ]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
@@ -353,6 +405,25 @@ final class LauncherUpdater: Sendable {
             NSApp.terminate(nil)
         } catch {
             // Preserve the running process if spawning the helper fails.
+        }
+    }
+
+    static func cleanupStaleBackups(for bundleURL: URL = Bundle.main.bundleURL) {
+        guard let resolved = realpath(bundleURL.path, nil) else { return }
+        defer { free(resolved) }
+        let destination = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+        let parent = destination.deletingLastPathComponent()
+        let prefix = ".\(destination.deletingPathExtension().lastPathComponent)-backup-"
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: parent,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else { return }
+        for item in items where item.lastPathComponent.hasPrefix(prefix) {
+            let values = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if values?.isDirectory == true && values?.isSymbolicLink == false {
+                try? FileManager.default.removeItem(at: item)
+            }
         }
     }
 
@@ -428,7 +499,16 @@ final class LauncherUpdater: Sendable {
     #endif
 
     private func installRelease(_ release: LumenRelease, afterVerify: () throws -> Void = {}) async throws -> URL {
-        let (requirement, _) = try runningIdentity()
+        let mode = runningSigningMode()
+        switch mode {
+        case .releaseSigned:
+            break
+        case .localSigner, .adHoc:
+            guard isPinnedCommunityReleaseURL(release.url) else {
+                throw UpdateError("In-app community updates must come from official GitHub Releases.")
+            }
+        }
+
         let archive = try await download(release.url)
         defer { try? FileManager.default.removeItem(at: archive) }
         guard try Self.digest(archive) == release.sha256.lowercased() else {
@@ -457,11 +537,26 @@ final class LauncherUpdater: Sendable {
         guard kind.isDirectory == true, kind.isSymbolicLink == false else {
             throw UpdateError("The archive must contain a Lumen.app directory.")
         }
-        try Self.verify(staged, requirement, release)
+        Self.clearQuarantine(at: staged)
+        switch mode {
+        case let .releaseSigned(requirement, _):
+            try Self.verify(staged, requirement, release)
+        case let .localSigner(requirement, _):
+            try Self.verifyCommunityBundle(staged, release)
+            try Self.resignWithLocalSigner(staged)
+            try Self.verify(staged, requirement, release)
+        case .adHoc:
+            try Self.verifyCommunityBundle(staged, release)
+        }
         try Self.swap(staged, destination)
         keepBackup = true
         do {
-            try Self.verify(destination, requirement, release)
+            switch mode {
+            case let .releaseSigned(requirement, _), let .localSigner(requirement, _):
+                try Self.verify(destination, requirement, release)
+            case .adHoc:
+                try Self.verifyCommunityBundle(destination, release)
+            }
             try afterVerify()
         } catch {
             do { try Self.swap(staged, destination) }
@@ -492,6 +587,18 @@ final class LauncherUpdater: Sendable {
             throw DownloadError.message("The update server did not return a download.")
         }
         return file
+    }
+
+    private func runningSigningMode() -> SigningMode {
+        guard let (requirement, certificate) = try? runningIdentity() else {
+            return .adHoc
+        }
+        var commonName: CFString?
+        if SecCertificateCopyCommonName(certificate, &commonName) == errSecSuccess,
+           (commonName as String?) == Self.localSignerCommonName {
+            return .localSigner(requirement, certificate)
+        }
+        return .releaseSigned(requirement, certificate)
     }
 
     private func runningIdentity() throws -> (SecRequirement, SecCertificate) {
@@ -545,6 +652,63 @@ final class LauncherUpdater: Sendable {
         guard info?["CFBundleShortVersionString"] as? String == release.version,
               info?["CFBundleVersion"] as? String == release.build else {
             throw UpdateError("The signed app version does not match the manifest.")
+        }
+    }
+
+    private static func verifyCommunityBundle(_ url: URL, _ release: LumenRelease) throws {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              SecStaticCodeCheckValidity(code, validation, nil) == errSecSuccess else {
+            throw UpdateError("The downloaded Lumen.app bundle failed macOS code-signature integrity verification.")
+        }
+        let info = try signingInfo(code)[kSecCodeInfoPList as String] as? [String: Any]
+        guard info?["CFBundleIdentifier"] as? String == bundleIdentifier,
+              info?["CFBundleShortVersionString"] as? String == release.version,
+              info?["CFBundleVersion"] as? String == release.build else {
+            throw UpdateError("The downloaded app bundle identifier or version does not match the manifest.")
+        }
+    }
+
+    private static func clearQuarantine(at url: URL) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        proc.arguments = ["-dr", "com.apple.quarantine", url.path]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+
+    private static func resignWithLocalSigner(_ bundleURL: URL) throws {
+        let resources = bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let helpers: [(URL, String)] = [
+            (resources.appendingPathComponent("lumen"), "\(bundleIdentifier).engine"),
+            (resources.appendingPathComponent("LumenPdfExtractor"), "\(bundleIdentifier).pdf"),
+            (resources.appendingPathComponent("LumenImageOcrExtractor"), "\(bundleIdentifier).image-ocr"),
+        ]
+        var targets: [(URL, String)] = helpers.filter { FileManager.default.fileExists(atPath: $0.0.path) }
+        targets.append((bundleURL, bundleIdentifier))
+        for (target, identifier) in targets {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            proc.arguments = [
+                "--force",
+                "--sign", localSignerCommonName,
+                "--timestamp=none",
+                "--identifier", identifier,
+                target.path,
+            ]
+            proc.standardInput = FileHandle.nullDevice
+            let errPipe = Pipe()
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = errPipe
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else {
+                let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                throw UpdateError("Local code re-signing failed for \(target.lastPathComponent): \(msg.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
         }
     }
 
@@ -636,6 +800,7 @@ final class UpdateSettings: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var backup: URL?
     @Published private(set) var canInstallInPlace: Bool
+    let isAdHocBuild: Bool
 
     private let defaults: UserDefaults
     private let updater: LauncherUpdater
@@ -651,7 +816,8 @@ final class UpdateSettings: ObservableObject {
         self.defaults = defaults
         self.updater = updater
         self.relaunch = relaunch
-        self.canInstallInPlace = updater.isReleaseSigned()
+        self.canInstallInPlace = true
+        self.isAdHocBuild = !updater.isReleaseSigned() && !updater.isLocalSignerSigned()
         self.autoCheckUpdates = defaults.object(forKey: Self.autoCheckKey) as? Bool ?? true
         if let rawChannel = defaults.string(forKey: Self.channelKey),
            let channel = UpdateChannel(rawValue: rawChannel) {

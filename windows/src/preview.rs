@@ -59,6 +59,7 @@ const MAX_DOCX_TOTAL_XML: u64 = 16 * 1024 * 1024;
 const MAX_DOCX_ATTACHMENTS: usize = 32;
 const MAX_DOCX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DOCX_TOTAL_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DOCX_PREVIEW_HTML_BYTES: usize = 512 * 1024;
 const MAX_HIGHLIGHT_MARKS: usize = 200;
 const MAX_REGISTRY_ENTRIES: usize = 256;
 // 512 KiB headroom above MAX_MEDIA_BYTES (64 MiB) so a max-size media asset and its HTML wrapper coexist.
@@ -155,6 +156,7 @@ pub struct PreviewResourceRegistry {
     order: VecDeque<String>,
     total_bytes: usize,
     active_pdf: Option<ActivePdfSession>,
+    cleared_active_pdf: bool,
 }
 
 impl PreviewResourceRegistry {
@@ -220,6 +222,7 @@ impl PreviewResourceRegistry {
             page_cache_order: VecDeque::new(),
             page_cache_bytes: 0,
         });
+        self.cleared_active_pdf = false;
         for (page, png_bytes) in initial_pages {
             self.cache_pdf_page(&doc_token, page, png_bytes);
         }
@@ -228,6 +231,23 @@ impl PreviewResourceRegistry {
     /// Drops any active lazy PDF session and cached page PNGs.
     pub fn clear_active_pdf(&mut self) {
         self.active_pdf = None;
+        self.cleared_active_pdf = true;
+    }
+
+    /// Merges a thread-local staged registry into `self` in insertion order while holding the lock briefly.
+    pub fn merge_from(&mut self, mut staged: PreviewResourceRegistry) {
+        for token in staged.order.drain(..) {
+            if let Some((mime, bytes)) = staged.entries.remove(&token) {
+                self.insert(token, mime, bytes);
+            }
+        }
+        if let Some(pdf_session) = staged.active_pdf.take() {
+            self.active_pdf = Some(pdf_session);
+            self.cleared_active_pdf = false;
+        } else if staged.cleared_active_pdf {
+            self.active_pdf = None;
+            self.cleared_active_pdf = true;
+        }
     }
 
     /// Looks up a rendered page in the active PDF session or returns its backing for off-lock render.
@@ -287,6 +307,7 @@ impl PreviewResourceRegistry {
         self.order.clear();
         self.total_bytes = 0;
         self.active_pdf = None;
+        self.cleared_active_pdf = true;
     }
 }
 
@@ -1236,6 +1257,36 @@ pub fn render_preview_with_options(
     locale: &str,
     engine: Option<&crate::engine::EngineHandle>,
 ) -> PreviewOutcome {
+    render_preview_with_options_cancellable(
+        path,
+        query,
+        registry,
+        sheet_index,
+        page,
+        locale,
+        engine,
+        None,
+    )
+    .unwrap_or_else(|| PreviewOutcome::Unavailable {
+        path: path.display().to_string(),
+        reason: String::new(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_preview_with_options_cancellable(
+    path: &Path,
+    query: Option<&str>,
+    registry: &mut PreviewResourceRegistry,
+    sheet_index: usize,
+    page: usize,
+    locale: &str,
+    engine: Option<&crate::engine::EngineHandle>,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Option<PreviewOutcome> {
+    if is_render_cancelled(cancel) {
+        return None;
+    }
     let path_str = path.display().to_string();
     let title = file_display_name(path);
     let ext = path
@@ -1244,7 +1295,7 @@ pub fn render_preview_with_options(
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let format = PreviewFormat::from_extension(&ext);
-    match format {
+    let outcome = match format {
         PreviewFormat::Pdf => render_pdf_preview(
             path, &title, &path_str, query, registry, page, locale, engine,
         ),
@@ -1254,7 +1305,9 @@ pub fn render_preview_with_options(
         PreviewFormat::Svg => render_svg_preview(path, &title, &path_str, locale, registry),
         PreviewFormat::Rtf => render_rtf_preview(path, &title, &path_str, query, locale, registry),
         PreviewFormat::Docx => {
-            render_docx_preview(path, &title, &path_str, query, locale, registry)
+            return render_docx_preview_cancellable(
+                path, &title, &path_str, query, locale, registry, cancel,
+            );
         }
         PreviewFormat::Xlsx => render_xlsx_preview(
             path,
@@ -1280,7 +1333,16 @@ pub fn render_preview_with_options(
         PreviewFormat::CodeOrText { is_code } => render_text_preview(
             path, &title, &path_str, &ext, is_code, query, locale, registry,
         ),
+    };
+    if is_render_cancelled(cancel) {
+        return None;
     }
+    Some(outcome)
+}
+
+#[inline]
+fn is_render_cancelled(cancel: Option<(&AtomicU64, u64)>) -> bool {
+    cancel.is_some_and(|(gen_atom, expected)| gen_atom.load(Ordering::Acquire) != expected)
 }
 
 /// Renders a localized, non-hydrating QuickLook preview package for `path`, supporting folders,
@@ -1294,33 +1356,82 @@ pub fn render_quicklook_preview_with_options(
     locale: &str,
     engine: Option<&crate::engine::EngineHandle>,
 ) -> PreviewOutcome {
+    render_quicklook_preview_with_options_cancellable(
+        path,
+        query,
+        registry,
+        sheet_index,
+        page,
+        locale,
+        engine,
+        None,
+    )
+    .unwrap_or_else(|| PreviewOutcome::Unavailable {
+        path: path.display().to_string(),
+        reason: String::new(),
+    })
+}
+
+/// Cancellable variant of [`render_quicklook_preview_with_options`]; returns `None` immediately
+/// when `cancel` indicates a newer preview generation has superseded this render.
+#[allow(clippy::too_many_arguments)]
+pub fn render_quicklook_preview_with_options_cancellable(
+    path: &Path,
+    query: Option<&str>,
+    registry: &mut PreviewResourceRegistry,
+    sheet_index: usize,
+    page: usize,
+    locale: &str,
+    engine: Option<&crate::engine::EngineHandle>,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Option<PreviewOutcome> {
+    if is_render_cancelled(cancel) {
+        return None;
+    }
     let path_str = path.display().to_string();
     let title = file_display_name(path);
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-        return render_folder_preview(path, &title, &path_str, query, locale, registry);
+        return Some(render_folder_preview(
+            path, &title, &path_str, query, locale, registry,
+        ));
     }
     if let Some(reason) = unsupported_quicklook_preview_reason_localized(path, locale) {
-        return PreviewOutcome::Unavailable {
+        return Some(PreviewOutcome::Unavailable {
             path: path_str,
             reason,
-        };
+        });
     }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    match ext.as_str() {
+    let outcome = match ext.as_str() {
         "pptx" => render_pptx_preview(path, &title, &path_str, query, locale, registry),
         "url" | "webloc" => {
             render_link_preview(path, &title, &path_str, &ext, query, locale, registry)
         }
         "zip" => render_zip_preview(path, &title, &path_str, query, locale, registry),
-        "mp4" | "mov" | "webm" | "mp3" | "wav" | "m4a" | "ogg" | "flac" => {
+        "mp4" | "m4v" | "mov" | "webm" | "mkv" | "mp3" | "wav" | "m4a" | "ogg" | "flac" => {
             render_media_preview(path, &title, &path_str, &ext, locale, registry)
         }
-        _ => render_preview_with_options(path, query, registry, sheet_index, page, locale, engine),
+        _ => {
+            return render_preview_with_options_cancellable(
+                path,
+                query,
+                registry,
+                sheet_index,
+                page,
+                locale,
+                engine,
+                cancel,
+            );
+        }
+    };
+    if is_render_cancelled(cancel) {
+        return None;
     }
+    Some(outcome)
 }
 
 /// Decodes an `.xlsx` workbook buffer via `lumen`'s C FFI (`lumen_preview_xlsx_json`).
@@ -2317,24 +2428,31 @@ fn render_xlsx_preview(
     )
 }
 
-fn render_docx_preview(
+fn render_docx_preview_cancellable(
     path: &Path,
     title: &str,
     path_str: &str,
     query: Option<&str>,
     locale: &str,
     registry: &mut PreviewResourceRegistry,
-) -> PreviewOutcome {
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Option<PreviewOutcome> {
+    if is_render_cancelled(cancel) {
+        return None;
+    }
     let is_zh = is_zh_locale(locale);
     let bytes = match read_bytes_or_outcome(path, path_str, MAX_ARCHIVE_BYTES, is_zh) {
         Ok(bytes) => bytes,
-        Err(outcome) => return *outcome,
+        Err(outcome) => return Some(*outcome),
     };
+    if is_render_cancelled(cancel) {
+        return None;
+    }
 
-    let body_inner = match extract_docx_html(&bytes, is_zh, registry) {
+    let body_inner = match extract_docx_html_cancellable(&bytes, is_zh, registry, cancel) {
         Ok(html) if !html.trim().is_empty() => html,
         Ok(_) => {
-            return PreviewOutcome::Unavailable {
+            return Some(PreviewOutcome::Unavailable {
                 path: path_str.to_string(),
                 reason: l10n(
                     is_zh,
@@ -2342,19 +2460,23 @@ fn render_docx_preview(
                     "DOCX document has no visible content",
                 )
                 .to_string(),
-            };
+            });
         }
+        Err(err) if err == "__cancelled__" => return None,
         Err(err) => {
-            return PreviewOutcome::Unavailable {
+            return Some(PreviewOutcome::Unavailable {
                 path: path_str.to_string(),
                 reason: if is_zh {
                     format!("无法解析 .docx 文档: {err}")
                 } else {
                     format!("Could not decode .docx archive: {err}")
                 },
-            };
+            });
         }
     };
+    if is_render_cancelled(cancel) {
+        return None;
+    }
 
     let wrapped_body = format!(
         "<div class=\"lumen-paper-stage\"><div class=\"lumen-paper-sheet\">{body_inner}</div></div>"
@@ -2362,7 +2484,7 @@ fn render_docx_preview(
     let needles = extract_query_needles(query);
     let match_count = count_html_text_matches(&wrapped_body, &needles);
 
-    wrap_and_register(
+    Some(wrap_and_register(
         path_str,
         title,
         "docx",
@@ -2378,7 +2500,7 @@ fn render_docx_preview(
         500,
         locale,
         registry,
-    )
+    ))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -6480,11 +6602,15 @@ fn emit_sanitized_svg_tag(
 
 // MARK: - DOCX Extraction
 
-fn extract_docx_html(
+fn extract_docx_html_cancellable(
     bytes: &[u8],
     is_zh: bool,
     registry: &mut PreviewResourceRegistry,
+    cancel: Option<(&AtomicU64, u64)>,
 ) -> Result<String, String> {
+    if is_render_cancelled(cancel) {
+        return Err("__cancelled__".to_string());
+    }
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("invalid zip: {e}"))?;
     if archive.len() > MAX_DOCX_ENTRIES {
@@ -6534,12 +6660,18 @@ fn extract_docx_html(
         &mut remaining_xml,
     )?
     .ok_or_else(|| format!("missing {main_part}"))?;
+    if is_render_cancelled(cancel) {
+        return Err("__cancelled__".to_string());
+    }
 
     let mut registered_media: HashMap<String, String> = HashMap::new();
     let mut att_count = 0usize;
     let mut att_total_bytes = 0usize;
 
     let mut register_media = |rel_id: &str| -> Option<String> {
+        if is_render_cancelled(cancel) {
+            return None;
+        }
         if let Some(existing) = registered_media.get(rel_id) {
             return Some(existing.clone());
         }
@@ -6570,7 +6702,9 @@ fn extract_docx_html(
         Some(url)
     };
 
-    render_word_xml_to_html(&doc_xml, is_zh, &mut register_media)
+    render_word_xml_to_html_cancellable(&doc_xml, is_zh, &mut register_media, &|| {
+        is_render_cancelled(cancel)
+    })
 }
 
 fn read_zip_bytes_optional<R: Read + std::io::Seek>(
@@ -6741,10 +6875,11 @@ struct RunStyle {
     strike: bool,
 }
 
-fn render_word_xml_to_html(
+fn render_word_xml_to_html_cancellable(
     xml: &str,
     is_zh: bool,
     register_media: &mut dyn FnMut(&str) -> Option<String>,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
     let mut reader = NsReader::from_str(xml);
     reader.config_mut().expand_empty_elements = true;
@@ -6759,6 +6894,11 @@ fn render_word_xml_to_html(
     let mut in_text = false;
     let mut in_list = false;
     let mut is_list_item = false;
+    let mut table_depth = 0usize;
+    let mut in_tr = false;
+    let mut in_tc = false;
+    let mut truncated = false;
+    let mut event_ticks = 0usize;
     let mut p_tag = String::from("p");
     let mut p_buf = String::new();
     let mut run_style = RunStyle::default();
@@ -6785,6 +6925,10 @@ fn render_word_xml_to_html(
     };
 
     loop {
+        event_ticks = event_ticks.wrapping_add(1);
+        if (event_ticks & 0xFF) == 0 && is_cancelled() {
+            return Err("__cancelled__".to_string());
+        }
         let (ns, event) = reader
             .read_resolved_event()
             .map_err(|e| format!("XML error: {e}"))?;
@@ -6815,10 +6959,17 @@ fn render_word_xml_to_html(
                                 out.push_str("</ul>");
                                 in_list = false;
                             }
+                            table_depth += 1;
                             out.push_str("<div class=\"lumen-table-wrap\"><table><tbody>");
                         }
-                        "tr" => out.push_str("<tr>"),
-                        "tc" => out.push_str("<td>"),
+                        "tr" => {
+                            in_tr = true;
+                            out.push_str("<tr>");
+                        }
+                        "tc" => {
+                            in_tc = true;
+                            out.push_str("<td>");
+                        }
                         "p" => {
                             in_paragraph = true;
                             p_tag = "p".to_string();
@@ -6922,16 +7073,27 @@ fn render_word_xml_to_html(
                                 out.push_str(&format!("<{p_tag}>{content}</{p_tag}>"));
                             }
                             in_paragraph = false;
+                            if out.len() >= MAX_DOCX_PREVIEW_HTML_BYTES {
+                                truncated = true;
+                                break;
+                            }
                         }
                         "tc" => {
                             if in_list {
                                 out.push_str("</ul>");
                                 in_list = false;
                             }
+                            in_tc = false;
                             out.push_str("</td>");
                         }
-                        "tr" => out.push_str("</tr>"),
-                        "tbl" => out.push_str("</tbody></table></div>"),
+                        "tr" => {
+                            in_tr = false;
+                            out.push_str("</tr>");
+                        }
+                        "tbl" => {
+                            table_depth = table_depth.saturating_sub(1);
+                            out.push_str("</tbody></table></div>");
+                        }
                         _ => {}
                     }
                 }
@@ -6964,6 +7126,23 @@ fn render_word_xml_to_html(
     }
     if in_list {
         out.push_str("</ul>");
+    }
+    if in_tc {
+        out.push_str("</td>");
+    }
+    if in_tr {
+        out.push_str("</tr>");
+    }
+    for _ in 0..table_depth {
+        out.push_str("</tbody></table></div>");
+    }
+    if truncated {
+        let note = l10n(
+            is_zh,
+            "文档较长，已展示前段内容，按 Enter 使用 Word 查看完整文档",
+            "Document is long; showing opening section. Press Enter to open in Word.",
+        );
+        out.push_str(&format!("<div class=\"lumen-truncated-note\">{note}</div>"));
     }
     Ok(out)
 }
@@ -11342,6 +11521,90 @@ mod tests {
         assert_eq!(
             reg.lookup_pdf_page_or_source("pdf-tok1", 18),
             PdfPageLookup::NotFound
+        );
+    }
+
+    #[test]
+    fn staged_registry_merge_and_cancellable_docx_truncation_work() {
+        let mut shared = PreviewResourceRegistry::new();
+        shared.set_active_pdf(
+            "pdf-old".to_string(),
+            PdfSourceBacking::Bytes(std::sync::Arc::new(b"%PDF-1.4".to_vec())),
+            2,
+            vec![(1, vec![1, 2, 3])],
+        );
+
+        // Merging a staged non-PDF registry transfers entries and clears stale active_pdf.
+        let mut staged = PreviewResourceRegistry::new();
+        let _ = wrap_and_register(
+            "C:\\doc.docx",
+            "doc.docx",
+            "docx",
+            "<p>hello</p>",
+            "lumen-mode-word",
+            "",
+            None,
+            None,
+            Vec::new(),
+            0,
+            0,
+            0,
+            500,
+            "zh-CN",
+            &mut staged,
+        );
+        shared.merge_from(staged);
+        assert_eq!(
+            shared.lookup_pdf_page_or_source("pdf-old", 1),
+            PdfPageLookup::NotFound
+        );
+        assert!(!shared.is_empty());
+
+        // Cancellable render aborts immediately when generation is superseded.
+        let temp = TempDirGuard::new("cancel-docx");
+        let txt_path = temp.0.join("sample.txt");
+        fs::write(&txt_path, "hello world").unwrap();
+        let render_gen = AtomicU64::new(5);
+        let mut staged2 = PreviewResourceRegistry::new();
+        assert!(
+            render_quicklook_preview_with_options_cancellable(
+                &txt_path,
+                None,
+                &mut staged2,
+                0,
+                0,
+                "zh-CN",
+                None,
+                Some((&render_gen, 4)),
+            )
+            .is_none()
+        );
+        assert!(staged2.is_empty());
+
+        // Long DOCX XML truncates cleanly at MAX_DOCX_PREVIEW_HTML_BYTES with balanced table tags.
+        let mut big_xml = String::from(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tr><w:tc>"#,
+        );
+        let chunk = "这是一段用于测试超长文档预览截断保护的段落内容。".repeat(20);
+        for _ in 0..800 {
+            big_xml.push_str("<w:p><w:r><w:t>");
+            big_xml.push_str(&chunk);
+            big_xml.push_str("</w:t></w:r></w:p>");
+        }
+        big_xml.push_str("</w:tc></w:tr></w:tbl></w:body></w:document>");
+        let mut no_media = |_: &str| -> Option<String> { None };
+        let html = render_word_xml_to_html_cancellable(&big_xml, true, &mut no_media, &|| false)
+            .expect("truncated docx html");
+        assert!(html.contains("lumen-truncated-note"));
+        assert!(html.contains("</tbody></table></div>"));
+        assert!(html.len() < MAX_DOCX_PREVIEW_HTML_BYTES + 16 * 1024);
+
+        // Mid-parse cancellation returns __cancelled__.
+        let cancelled =
+            render_word_xml_to_html_cancellable(&big_xml, true, &mut no_media, &|| true);
+        assert_eq!(
+            cancelled.as_deref().map_err(|s| s.as_str()),
+            Err("__cancelled__")
         );
     }
 

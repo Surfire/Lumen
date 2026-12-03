@@ -81,6 +81,18 @@ impl VirtualResponse {
         }
     }
 
+    fn ok_preview_cacheable(mime: &str, body: Vec<u8>) -> Self {
+        let len = body.len();
+        Self {
+            status: 200,
+            reason: "OK",
+            headers: format!(
+                "Content-Type: {mime}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=300\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *"
+            ),
+            body,
+        }
+    }
+
     fn range_not_satisfiable(total: usize) -> Self {
         Self {
             status: 416,
@@ -140,6 +152,48 @@ fn parse_single_byte_range(header: &str, total_len: usize) -> Option<ParsedByteR
         start,
         raw_end.min(total_len - 1),
     ))
+}
+
+/// Resolves a WebView2 request, including lazy per-page PDF rasterization outside the mutex.
+pub fn resolve_virtual_request_lazy(
+    uri: &str,
+    range_header: Option<&str>,
+    registry: &std::sync::Arc<std::sync::Mutex<PreviewResourceRegistry>>,
+) -> VirtualResponse {
+    if !is_allowed_webview_url(uri) {
+        return VirtualResponse::forbidden();
+    }
+    if let Some(subpath) = extract_origin_subpath(uri, PREVIEW_ORIGIN)
+        && !subpath.is_empty()
+        && !has_invalid_subpath(subpath)
+        && let Some((doc_token, page)) = crate::preview::parse_pdf_page_subpath(subpath)
+    {
+        let lookup = match registry.lock() {
+            Ok(guard) => guard.lookup_pdf_page_or_source(doc_token, page),
+            Err(_) => return VirtualResponse::forbidden(),
+        };
+        return match lookup {
+            crate::preview::PdfPageLookup::Hit(png_bytes) => {
+                VirtualResponse::ok_preview_cacheable("image/png", png_bytes)
+            }
+            crate::preview::PdfPageLookup::Miss(backing) => {
+                let Some(png_bytes) = crate::preview::render_pdf_page_from_backing(&backing, page)
+                else {
+                    return VirtualResponse::not_found();
+                };
+                if let Ok(mut guard) = registry.lock() {
+                    guard.cache_pdf_page(doc_token, page, png_bytes.clone());
+                }
+                VirtualResponse::ok_preview_cacheable("image/png", png_bytes)
+            }
+            crate::preview::PdfPageLookup::NotFound => VirtualResponse::not_found(),
+        };
+    }
+
+    match registry.lock() {
+        Ok(guard) => resolve_virtual_request_with_range(uri, range_header, &guard),
+        Err(_) => VirtualResponse::forbidden(),
+    }
 }
 
 /// Resolves a WebView2 request against `UI_ORIGIN` or `PREVIEW_ORIGIN`.
@@ -506,12 +560,8 @@ impl WebViewHost {
                     (!s.trim().is_empty()).then_some(s)
                 });
 
-                let response = match registry.lock() {
-                    Ok(guard) => {
-                        resolve_virtual_request_with_range(&uri, range_header.as_deref(), &guard)
-                    }
-                    Err(_) => VirtualResponse::forbidden(),
-                };
+                let response =
+                    resolve_virtual_request_lazy(&uri, range_header.as_deref(), &registry);
 
                 let body_opt = if response.body.is_empty() {
                     None
@@ -890,5 +940,52 @@ mod tests {
                 mode: None,
             }
         );
+    }
+
+    #[test]
+    fn lazy_virtual_gateway_serves_cached_pdf_pages_and_blocks_traversal() {
+        let mut reg = PreviewResourceRegistry::new();
+        reg.set_active_pdf(
+            "pdf-test1".to_string(),
+            crate::preview::PdfSourceBacking::Bytes(std::sync::Arc::new(b"%PDF-1.4".to_vec())),
+            5,
+            vec![(1, vec![0x89, 0x50, 0x4E, 0x47])],
+        );
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(reg));
+
+        let hit = resolve_virtual_request_lazy(
+            &format!("{PREVIEW_ORIGIN}/pdf-page/pdf-test1/1"),
+            None,
+            &shared,
+        );
+        assert_eq!(hit.status, 200);
+        assert_eq!(hit.body, vec![0x89, 0x50, 0x4E, 0x47]);
+        assert!(hit.headers.contains("Cache-Control: private, max-age=300"));
+        assert!(hit.headers.contains("Access-Control-Allow-Origin: *"));
+
+        let missing_tok = resolve_virtual_request_lazy(
+            &format!("{PREVIEW_ORIGIN}/pdf-page/wrong/1"),
+            None,
+            &shared,
+        );
+        assert_eq!(missing_tok.status, 404);
+
+        let oob_page = resolve_virtual_request_lazy(
+            &format!("{PREVIEW_ORIGIN}/pdf-page/pdf-test1/9"),
+            None,
+            &shared,
+        );
+        assert_eq!(oob_page.status, 404);
+
+        let traversal =
+            resolve_virtual_request_lazy(&format!("{PREVIEW_ORIGIN}/pdf-page/../1"), None, &shared);
+        assert_eq!(traversal.status, 404);
+
+        let external = resolve_virtual_request_lazy(
+            "https://evil.invalid/pdf-page/pdf-test1/1",
+            None,
+            &shared,
+        );
+        assert_eq!(external.status, 403);
     }
 }

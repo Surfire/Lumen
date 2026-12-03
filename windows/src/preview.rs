@@ -45,6 +45,8 @@ const MAX_ENCODED_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PDF_RENDER_DIM: u32 = 1600;
 #[cfg_attr(not(windows), allow(dead_code))]
 const MAX_RENDERED_PDF_PNG_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PDF_PAGE_CACHE_PAGES: usize = 16;
+const MAX_PDF_PAGE_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_RTF_DEPTH: usize = 256;
 
 const MAX_DELIMITED_ROWS: usize = 1500;
@@ -121,12 +123,38 @@ pub enum HydrationEvent {
     Failed(String),
 }
 
+/// Source backing for lazy per-page PDF rendering in the active preview session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PdfSourceBacking {
+    Bytes(std::sync::Arc<Vec<u8>>),
+    ResidentFile(PathBuf),
+}
+
+/// Lookup result for a lazy-rendered PDF page request (`PREVIEW_ORIGIN/pdf-page/<token>/<page>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PdfPageLookup {
+    Hit(Vec<u8>),
+    Miss(PdfSourceBacking),
+    NotFound,
+}
+
+#[derive(Clone, Debug)]
+struct ActivePdfSession {
+    doc_token: String,
+    source: PdfSourceBacking,
+    total_pages: usize,
+    page_cache: HashMap<usize, Vec<u8>>,
+    page_cache_order: VecDeque<usize>,
+    page_cache_bytes: usize,
+}
+
 /// In-memory registry serving token-scoped preview HTML/asset bytes over `PREVIEW_ORIGIN`.
 #[derive(Clone, Debug, Default)]
 pub struct PreviewResourceRegistry {
     entries: HashMap<String, (String, Vec<u8>)>,
     order: VecDeque<String>,
     total_bytes: usize,
+    active_pdf: Option<ActivePdfSession>,
 }
 
 impl PreviewResourceRegistry {
@@ -176,10 +204,136 @@ impl PreviewResourceRegistry {
             .map(|(mime, bytes)| (mime.as_str(), bytes.as_slice()))
     }
 
+    /// Registers (and replaces any prior) active lazy-rendered PDF session.
+    pub fn set_active_pdf(
+        &mut self,
+        doc_token: String,
+        source: PdfSourceBacking,
+        total_pages: usize,
+        initial_pages: Vec<(usize, Vec<u8>)>,
+    ) {
+        self.active_pdf = Some(ActivePdfSession {
+            doc_token: doc_token.clone(),
+            source,
+            total_pages,
+            page_cache: HashMap::new(),
+            page_cache_order: VecDeque::new(),
+            page_cache_bytes: 0,
+        });
+        for (page, png_bytes) in initial_pages {
+            self.cache_pdf_page(&doc_token, page, png_bytes);
+        }
+    }
+
+    /// Drops any active lazy PDF session and cached page PNGs.
+    pub fn clear_active_pdf(&mut self) {
+        self.active_pdf = None;
+    }
+
+    /// Looks up a rendered page in the active PDF session or returns its backing for off-lock render.
+    pub fn lookup_pdf_page_or_source(&self, doc_token: &str, page: usize) -> PdfPageLookup {
+        let Some(session) = self.active_pdf.as_ref() else {
+            return PdfPageLookup::NotFound;
+        };
+        if session.doc_token != doc_token || page == 0 || page > session.total_pages {
+            return PdfPageLookup::NotFound;
+        }
+        if let Some(bytes) = session.page_cache.get(&page) {
+            return PdfPageLookup::Hit(bytes.clone());
+        }
+        PdfPageLookup::Miss(session.source.clone())
+    }
+
+    /// Stores a newly rasterized page PNG into the active PDF LRU cache if `doc_token` is still current.
+    pub fn cache_pdf_page(&mut self, doc_token: &str, page: usize, png_bytes: Vec<u8>) {
+        let Some(session) = self.active_pdf.as_mut() else {
+            return;
+        };
+        if session.doc_token != doc_token || page == 0 || page > session.total_pages {
+            return;
+        }
+        if let Some(old) = session.page_cache.remove(&page) {
+            session.page_cache_bytes = session.page_cache_bytes.saturating_sub(old.len());
+            if let Some(pos) = session
+                .page_cache_order
+                .iter()
+                .position(|existing| *existing == page)
+            {
+                session.page_cache_order.remove(pos);
+            }
+        }
+        let incoming_len = png_bytes.len();
+        if incoming_len > MAX_PDF_PAGE_CACHE_BYTES {
+            return;
+        }
+        while !session.page_cache.is_empty()
+            && (session.page_cache.len() >= MAX_PDF_PAGE_CACHE_PAGES
+                || session.page_cache_bytes.saturating_add(incoming_len) > MAX_PDF_PAGE_CACHE_BYTES)
+        {
+            let Some(oldest_page) = session.page_cache_order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = session.page_cache.remove(&oldest_page) {
+                session.page_cache_bytes = session.page_cache_bytes.saturating_sub(evicted.len());
+            }
+        }
+        session.page_cache_bytes = session.page_cache_bytes.saturating_add(incoming_len);
+        session.page_cache_order.push_back(page);
+        session.page_cache.insert(page, png_bytes);
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
         self.total_bytes = 0;
+        self.active_pdf = None;
+    }
+}
+
+/// Parses `pdf-page/<doc_token>/<1-based-page>` subpaths under `PREVIEW_ORIGIN`.
+pub fn parse_pdf_page_subpath(subpath: &str) -> Option<(&str, usize)> {
+    let rest = subpath.strip_prefix("pdf-page/")?;
+    let (doc_token, page_str) = rest.split_once('/')?;
+    if doc_token.is_empty()
+        || doc_token.len() > 64
+        || page_str.contains('/')
+        || page_str.is_empty()
+        || !doc_token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let page: usize = page_str.parse().ok()?;
+    (page > 0).then_some((doc_token, page))
+}
+
+/// Rasterizes a single 1-based PDF page from a `PdfSourceBacking` off the registry mutex.
+pub fn render_pdf_page_from_backing(source: &PdfSourceBacking, page: usize) -> Option<Vec<u8>> {
+    if page == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let outcome = match source {
+            PdfSourceBacking::Bytes(bytes) => win_native::render_pdf_page_png(bytes, page, None),
+            PdfSourceBacking::ResidentFile(path) => {
+                if is_path_cloud_placeholder_or_disallowed(path) {
+                    PdfRenderOutcome::Unavailable
+                } else {
+                    win_native::render_pdf_file_page_png(path, page, None)
+                }
+            }
+        };
+        match outcome {
+            PdfRenderOutcome::Rendered { png_bytes, .. } => Some(png_bytes),
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (source, page);
+        None
     }
 }
 
@@ -2243,6 +2397,20 @@ enum PdfRenderOutcome {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PdfInitOutcome {
+    Ready {
+        total_pages: usize,
+        target_page: usize,
+        page_sizes: Vec<(u32, u32)>,
+        preloaded_pages: Vec<(usize, Vec<u8>)>,
+    },
+    PasswordProtected,
+    TooLarge,
+    Unavailable,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn resolve_pdf_target_page(
     requested_page: usize,
     matched_page: Option<usize>,
@@ -2297,6 +2465,78 @@ pub(crate) fn compute_pdf_render_dimensions(width: f32, height: f32, max_side: u
     (out_w, out_h)
 }
 
+pub(crate) fn build_continuous_pdf_markup(
+    doc_token: &str,
+    title: &str,
+    page_sizes: &[(u32, u32)],
+    target_page: usize,
+    preloaded_page_nums: &[usize],
+    excerpt_html: &str,
+    is_zh: bool,
+) -> (String, String, i32) {
+    let total_pages = page_sizes.len();
+    let clamped_target = target_page.clamp(1, total_pages.max(1));
+    let preloaded_set: HashSet<usize> = preloaded_page_nums.iter().copied().collect();
+    let (p1_w, p1_h) = page_sizes.first().copied().unwrap_or((850, 1100));
+    let mut extra_css = format!(
+        ".lumen-pdf-page-surface {{ aspect-ratio: {} / {}; }}\n",
+        p1_w.max(1),
+        p1_h.max(1)
+    );
+
+    let mut pages_html = String::with_capacity(total_pages.saturating_mul(220));
+    for (idx, &(pw, ph)) in page_sizes.iter().enumerate() {
+        let page_num = idx + 1;
+        let w = pw.max(1);
+        let h = ph.max(1);
+        if (w, h) != (p1_w.max(1), p1_h.max(1)) {
+            extra_css.push_str(&format!(
+                ".lumen-pdf-page-card[data-page=\"{page_num}\"] .lumen-pdf-page-surface {{ aspect-ratio: {w} / {h}; }}\n"
+            ));
+        }
+        let page_url = format!("{PREVIEW_ORIGIN}/pdf-page/{doc_token}/{page_num}");
+        let escaped_url = escape_html(&page_url);
+        let alt_text = escape_html(&format!("{title} - {page_num}"));
+        let is_preloaded = preloaded_set.contains(&page_num);
+        let surface_cls = if is_preloaded {
+            "lumen-pdf-page-surface"
+        } else {
+            "lumen-pdf-page-surface is-loading"
+        };
+        let img_tag = if is_preloaded {
+            format!(
+                "<img class=\"lumen-pdf-page-img\" src=\"{escaped_url}\" data-src=\"{escaped_url}\" alt=\"{alt_text}\" decoding=\"async\">"
+            )
+        } else {
+            format!(
+                "<img class=\"lumen-pdf-page-img is-pending\" data-src=\"{escaped_url}\" alt=\"{alt_text}\" decoding=\"async\">"
+            )
+        };
+        pages_html.push_str(&format!(
+            "<section class=\"lumen-pdf-page-card\" data-page=\"{page_num}\">\
+             <div class=\"{surface_cls}\">{img_tag}</div>\
+             <div class=\"lumen-pdf-page-footer\">{page_num} / {total_pages}</div>\
+             </section>"
+        ));
+    }
+
+    let zh_attr = if is_zh { "1" } else { "0" };
+    let body_html = format!(
+        "<div id=\"lumen-pdf-stream\" class=\"lumen-pdf-stream\" data-total=\"{total_pages}\" data-initial-page=\"{clamped_target}\" data-zh=\"{zh_attr}\">\
+         {excerpt_html}\
+         {pages_html}\
+         </div>"
+    );
+
+    let viewport_height = if total_pages <= 1 && p1_w > p1_h {
+        compute_image_viewport_height(p1_w, p1_h).max(520)
+    } else {
+        680
+    };
+
+    (body_html, extra_css, viewport_height)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_pdf_preview(
     path: &Path,
@@ -2308,6 +2548,7 @@ fn render_pdf_preview(
     locale: &str,
     engine: Option<&crate::engine::EngineHandle>,
 ) -> PreviewOutcome {
+    registry.clear_active_pdf();
     let is_zh = is_zh_locale(locale);
     let (header, total_len) = match verify_resident_header_only(path, 32) {
         ResidentRead::Header { bytes, total_len } => (bytes, total_len),
@@ -2342,10 +2583,18 @@ fn render_pdf_preview(
     };
 
     #[cfg(windows)]
-    let render_result = if total_len <= MAX_PDF_BYTES as u64 {
+    let (init_outcome, source_backing): (PdfInitOutcome, Option<PdfSourceBacking>) = if total_len
+        <= MAX_PDF_BYTES as u64
+    {
         match read_resident_bounded(path, MAX_PDF_BYTES) {
             ResidentRead::Bytes(pdf_bytes) => {
-                win_native::render_pdf_page_png(&pdf_bytes, page, matched_page)
+                let arc_bytes = std::sync::Arc::new(pdf_bytes);
+                let init = win_native::inspect_pdf_bytes_and_render_initial(
+                    &arc_bytes,
+                    page,
+                    matched_page,
+                );
+                (init, Some(PdfSourceBacking::Bytes(arc_bytes)))
             }
             ResidentRead::Placeholder { name, provider } => {
                 return PreviewOutcome::Placeholder {
@@ -2355,28 +2604,90 @@ fn render_pdf_preview(
                 };
             }
             ResidentRead::Header { .. } | ResidentRead::Unavailable(_) => {
-                PdfRenderOutcome::Unavailable
+                (PdfInitOutcome::Unavailable, None)
             }
         }
     } else if total_len <= MAX_LARGE_PDF_STREAM_BYTES as u64 {
         if is_path_cloud_placeholder_or_disallowed(path) {
-            PdfRenderOutcome::Unavailable
+            (PdfInitOutcome::Unavailable, None)
         } else {
-            win_native::render_pdf_file_page_png(path, page, matched_page)
+            let init = win_native::inspect_pdf_file_and_render_initial(path, page, matched_page);
+            (
+                init,
+                Some(PdfSourceBacking::ResidentFile(path.to_path_buf())),
+            )
         }
     } else {
-        PdfRenderOutcome::TooLarge
+        (PdfInitOutcome::TooLarge, None)
     };
 
     #[cfg(not(windows))]
-    let render_result = {
+    let (init_outcome, source_backing): (PdfInitOutcome, Option<PdfSourceBacking>) = {
         let _ = (page, matched_page);
-        PdfRenderOutcome::Unavailable
+        (PdfInitOutcome::Unavailable, None)
     };
 
     let needles = extract_query_needles(query);
     let mut active_set = false;
     let mut match_count = 0usize;
+
+    if let PdfInitOutcome::Ready {
+        total_pages,
+        target_page,
+        page_sizes,
+        preloaded_pages,
+    } = init_outcome
+    {
+        let doc_token = format!("pdf-{}", generate_random_hex(12));
+        let preloaded_nums: Vec<usize> = preloaded_pages.iter().map(|(p, _)| *p).collect();
+        if let Some(backing) = source_backing {
+            registry.set_active_pdf(doc_token.clone(), backing, total_pages, preloaded_pages);
+        }
+        let excerpt_html = if !needles.is_empty()
+            && let Some(text) = excerpt.as_deref()
+        {
+            let highlighted =
+                highlight_text_to_html(text, &needles, &mut match_count, &mut active_set);
+            let summary_label = l10n(is_zh, "匹配摘要", "Matched Excerpt");
+            format!(
+                "<details class=\"lumen-pdf-excerpt-box lumen-pdf-excerpt-box--canvas\"><summary>{summary_label}</summary><div class=\"lumen-pdf-excerpt\">{highlighted}</div></details>"
+            )
+        } else {
+            String::new()
+        };
+        let (body_html, extra_css, viewport_height) = build_continuous_pdf_markup(
+            &doc_token,
+            title,
+            &page_sizes,
+            target_page,
+            &preloaded_nums,
+            &excerpt_html,
+            is_zh,
+        );
+        return wrap_and_register(
+            path_str,
+            title,
+            "pdf",
+            &body_html,
+            "lumen-mode-pdf",
+            &extra_css,
+            query,
+            Some(match_count),
+            Vec::new(),
+            0,
+            total_pages,
+            target_page,
+            viewport_height,
+            locale,
+            registry,
+        );
+    }
+
+    let (password_locked, too_large) = match init_outcome {
+        PdfInitOutcome::PasswordProtected => (true, false),
+        PdfInitOutcome::TooLarge => (false, true),
+        PdfInitOutcome::Unavailable | PdfInitOutcome::Ready { .. } => (false, false),
+    };
 
     let size_label = format_byte_size(total_len);
     let version_badge = pdf_version
@@ -2384,58 +2695,10 @@ fn render_pdf_preview(
         .map(|v| format!("PDF {v}"))
         .unwrap_or_else(|| "PDF".to_string());
 
-    let (
-        total_pages,
-        current_page,
-        page_badge_html,
-        page_frame_html,
-        viewport_height,
-        password_locked,
-        too_large,
-    ) = match render_result {
-        PdfRenderOutcome::Rendered {
-            png_bytes,
-            width,
-            height,
-            current_page,
-            total_pages,
-        } => {
-            let img_token = format!("img-{}", generate_random_hex(12));
-            registry.insert(img_token.clone(), "image/png".to_string(), png_bytes);
-            let img_src = format!("{PREVIEW_ORIGIN}/preview/{img_token}");
-            let page_label = if is_zh {
-                format!("第 {current_page} / {total_pages} 页")
-            } else {
-                format!("Page {current_page} / {total_pages}")
-            };
-            let badge = format!("<span class=\"lumen-pdf-page-badge\">{page_label}</span>");
-            let frame = format!(
-                "<div class=\"lumen-pdf-page-frame\"><img class=\"lumen-image-fit lumen-pdf-page-img\" src=\"{}\" alt=\"{}\"></div>",
-                escape_html(&img_src),
-                escape_html(title)
-            );
-            let vh = compute_image_viewport_height(width, height).max(460);
-            (total_pages, current_page, badge, frame, vh, false, false)
-        }
-        PdfRenderOutcome::PasswordProtected => {
-            (0, 0, String::new(), String::new(), 460, true, false)
-        }
-        PdfRenderOutcome::TooLarge => (0, 0, String::new(), String::new(), 460, false, true),
-        PdfRenderOutcome::Unavailable => (0, 0, String::new(), String::new(), 460, false, false),
-    };
-
     let excerpt_html = if let Some(text) = excerpt.as_deref() {
         let highlighted = highlight_text_to_html(text, &needles, &mut match_count, &mut active_set);
-        if page_frame_html.is_empty() {
-            format!("<div class=\"lumen-pdf-excerpt\">{highlighted}</div>")
-        } else {
-            let summary_label = l10n(is_zh, "文本摘要", "Text Excerpt");
-            let open_attr = if !needles.is_empty() { " open" } else { "" };
-            format!(
-                "<details class=\"lumen-pdf-excerpt-box\"{open_attr}><summary>{summary_label}</summary><div class=\"lumen-pdf-excerpt\">{highlighted}</div></details>"
-            )
-        }
-    } else if page_frame_html.is_empty() {
+        format!("<div class=\"lumen-pdf-excerpt\">{highlighted}</div>")
+    } else {
         let note = if password_locked {
             l10n(
                 is_zh,
@@ -2456,11 +2719,9 @@ fn render_pdf_preview(
             )
         };
         format!("<div class=\"lumen-pdf-empty\">{note}</div>")
-    } else {
-        String::new()
     };
 
-    let password_banner = if password_locked && !excerpt_html.is_empty() && excerpt.is_some() {
+    let password_banner = if password_locked && excerpt.is_some() {
         let note = l10n(
             is_zh,
             "此 PDF 受密码保护，无法渲染页面图像，以下仅展示已索引文本摘要。",
@@ -2473,10 +2734,9 @@ fn render_pdf_preview(
 
     let body_html = format!(
         "<div class=\"lumen-paper-stage\"><div class=\"lumen-paper-sheet\">\
-        <div class=\"lumen-pdf-header\"><div class=\"lumen-pdf-badges\"><span class=\"lumen-remote-badge\">{version_badge}</span>{page_badge_html}</div>\
+        <div class=\"lumen-pdf-header\"><div class=\"lumen-pdf-badges\"><span class=\"lumen-remote-badge\">{version_badge}</span></div>\
         <span class=\"lumen-file-meta\">{size_label}</span></div>\
         <h2 class=\"lumen-pdf-title\">{}</h2>\
-        {page_frame_html}\
         {password_banner}\
         {excerpt_html}\
         </div></div>",
@@ -2494,9 +2754,9 @@ fn render_pdf_preview(
         Some(match_count),
         Vec::new(),
         0,
-        total_pages,
-        current_page,
-        viewport_height,
+        0,
+        0,
+        460,
         locale,
         registry,
     )
@@ -4506,8 +4766,9 @@ fn parse_exif_orientation(payload: &[u8]) -> Option<u16> {
 mod win_native {
     use super::{
         MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_PREVIEW_SIDE, MAX_PDF_RENDER_DIM,
-        MAX_RENDERED_PDF_PNG_BYTES, PdfRenderOutcome, compute_pdf_render_dimensions,
-        compute_scaled_dimensions, parse_image_dimensions, resolve_pdf_target_page,
+        MAX_RENDERED_PDF_PNG_BYTES, PdfInitOutcome, PdfRenderOutcome,
+        compute_pdf_render_dimensions, compute_scaled_dimensions, parse_image_dimensions,
+        resolve_pdf_target_page,
     };
     use std::path::Path;
     use std::ptr;
@@ -4632,38 +4893,157 @@ mod win_native {
         .unwrap_or(PdfRenderOutcome::Unavailable)
     }
 
-    fn render_pdf_page_inner(
+    pub(super) fn inspect_pdf_bytes_and_render_initial(
         pdf_bytes: &[u8],
         requested_page: usize,
         matched_page: Option<usize>,
-    ) -> PdfRenderOutcome {
-        let Ok(in_stream) = InMemoryRandomAccessStream::new() else {
-            return PdfRenderOutcome::Unavailable;
-        };
+    ) -> PdfInitOutcome {
+        if pdf_bytes.is_empty() || u32::try_from(pdf_bytes.len()).is_err() {
+            return PdfInitOutcome::Unavailable;
+        }
+        run_in_mta(|| {
+            let Some((in_stream, ras)) = open_mta_pdf_bytes_stream(pdf_bytes) else {
+                return PdfInitOutcome::Unavailable;
+            };
+            let outcome = inspect_pdf_from_stream(&ras, requested_page, matched_page);
+            let _ = in_stream.Close();
+            outcome
+        })
+        .unwrap_or(PdfInitOutcome::Unavailable)
+    }
+
+    pub(super) fn inspect_pdf_file_and_render_initial(
+        path: &Path,
+        requested_page: usize,
+        matched_page: Option<usize>,
+    ) -> PdfInitOutcome {
+        let wide = HSTRING::from(path.as_os_str());
+        run_in_mta(|| {
+            let Ok(stream) =
+                (unsafe { CreateRandomAccessStreamOnFile::<_, IRandomAccessStream>(&wide, 0) })
+            else {
+                return PdfInitOutcome::Unavailable;
+            };
+            let outcome = inspect_pdf_from_stream(&stream, requested_page, matched_page);
+            if let Ok(closable) = stream.cast::<IClosable>() {
+                let _ = closable.Close();
+            }
+            outcome
+        })
+        .unwrap_or(PdfInitOutcome::Unavailable)
+    }
+
+    fn open_mta_pdf_bytes_stream(
+        pdf_bytes: &[u8],
+    ) -> Option<(InMemoryRandomAccessStream, IRandomAccessStream)> {
+        let in_stream = InMemoryRandomAccessStream::new().ok()?;
         let Ok(writer) = DataWriter::CreateDataWriter(&in_stream) else {
             let _ = in_stream.Close();
-            return PdfRenderOutcome::Unavailable;
+            return None;
         };
         if writer.WriteBytes(pdf_bytes).is_err()
             || writer.StoreAsync().and_then(|op| op.join()).is_err()
         {
             let _ = writer.Close();
             let _ = in_stream.Close();
-            return PdfRenderOutcome::Unavailable;
+            return None;
         }
         let _ = writer.DetachStream();
         let _ = writer.Close();
         if in_stream.Seek(0).is_err() {
             let _ = in_stream.Close();
-            return PdfRenderOutcome::Unavailable;
+            return None;
         }
         let Ok(ras) = in_stream.cast::<IRandomAccessStream>() else {
             let _ = in_stream.Close();
+            return None;
+        };
+        Some((in_stream, ras))
+    }
+
+    fn render_pdf_page_inner(
+        pdf_bytes: &[u8],
+        requested_page: usize,
+        matched_page: Option<usize>,
+    ) -> PdfRenderOutcome {
+        let Some((in_stream, ras)) = open_mta_pdf_bytes_stream(pdf_bytes) else {
             return PdfRenderOutcome::Unavailable;
         };
         let outcome = render_pdf_from_stream(&ras, requested_page, matched_page);
         let _ = in_stream.Close();
         outcome
+    }
+
+    fn query_pdf_page_dims(doc: &PdfDocument, page_1based: usize) -> Option<(u32, u32)> {
+        let page = doc.GetPage((page_1based - 1) as u32).ok()?;
+        let size = page.Size().ok();
+        let _ = page.Close();
+        size.map(|sz| compute_pdf_render_dimensions(sz.Width, sz.Height, MAX_PDF_RENDER_DIM))
+    }
+
+    fn render_pdf_page_from_doc(
+        doc: &PdfDocument,
+        page_1based: usize,
+    ) -> Option<(Vec<u8>, u32, u32)> {
+        let page = doc.GetPage((page_1based - 1) as u32).ok()?;
+        let Ok(size) = page.Size() else {
+            let _ = page.Close();
+            return None;
+        };
+        let (render_w, render_h) =
+            compute_pdf_render_dimensions(size.Width, size.Height, MAX_PDF_RENDER_DIM);
+
+        let Ok(options) = PdfPageRenderOptions::new() else {
+            let _ = page.Close();
+            return None;
+        };
+        let _ = options.SetDestinationWidth(render_w);
+        let _ = options.SetDestinationHeight(render_h);
+        let _ = options.SetBitmapEncoderId(CLSID_WICPngEncoder);
+        let _ = options.SetIsIgnoringHighContrast(true);
+
+        let Ok(out_stream) = InMemoryRandomAccessStream::new() else {
+            let _ = page.Close();
+            return None;
+        };
+        let (png_bytes, out_w, out_h) = if page
+            .RenderWithOptionsToStreamAsync(&out_stream, &options)
+            .and_then(|op| op.join())
+            .is_ok()
+        {
+            let bytes = read_random_access_stream_bytes(&out_stream, MAX_RENDERED_PDF_PNG_BYTES);
+            let _ = out_stream.Close();
+            (bytes, render_w, render_h)
+        } else {
+            let _ = out_stream.Close();
+            let Ok(fallback_stream) = InMemoryRandomAccessStream::new() else {
+                let _ = page.Close();
+                return None;
+            };
+            if page
+                .RenderToStreamAsync(&fallback_stream)
+                .and_then(|op| op.join())
+                .is_err()
+            {
+                let _ = fallback_stream.Close();
+                let _ = page.Close();
+                return None;
+            }
+            let bytes =
+                read_random_access_stream_bytes(&fallback_stream, MAX_RENDERED_PDF_PNG_BYTES);
+            let _ = fallback_stream.Close();
+            let (w, h) = bytes
+                .as_deref()
+                .and_then(parse_image_dimensions)
+                .unwrap_or((render_w, render_h));
+            (bytes, w, h)
+        };
+        let _ = page.Close();
+
+        match png_bytes {
+            Some(bytes) if !bytes.is_empty() => Some((bytes, out_w, out_h)),
+            _ => None,
+        }
     }
 
     fn render_pdf_from_stream(
@@ -4691,72 +5071,86 @@ mod win_native {
         }
 
         let target_page = resolve_pdf_target_page(requested_page, matched_page, total_pages);
-        let Ok(page) = doc.GetPage((target_page - 1) as u32) else {
-            return PdfRenderOutcome::Unavailable;
-        };
-        let Ok(size) = page.Size() else {
-            let _ = page.Close();
-            return PdfRenderOutcome::Unavailable;
-        };
-        let (render_w, render_h) =
-            compute_pdf_render_dimensions(size.Width, size.Height, MAX_PDF_RENDER_DIM);
-
-        let Ok(options) = PdfPageRenderOptions::new() else {
-            let _ = page.Close();
-            return PdfRenderOutcome::Unavailable;
-        };
-        let _ = options.SetDestinationWidth(render_w);
-        let _ = options.SetDestinationHeight(render_h);
-        let _ = options.SetBitmapEncoderId(CLSID_WICPngEncoder);
-        let _ = options.SetIsIgnoringHighContrast(true);
-
-        let Ok(out_stream) = InMemoryRandomAccessStream::new() else {
-            let _ = page.Close();
-            return PdfRenderOutcome::Unavailable;
-        };
-        let (png_bytes, out_w, out_h) = if page
-            .RenderWithOptionsToStreamAsync(&out_stream, &options)
-            .and_then(|op| op.join())
-            .is_ok()
-        {
-            let bytes = read_random_access_stream_bytes(&out_stream, MAX_RENDERED_PDF_PNG_BYTES);
-            let _ = out_stream.Close();
-            (bytes, render_w, render_h)
-        } else {
-            let _ = out_stream.Close();
-            let Ok(fallback_stream) = InMemoryRandomAccessStream::new() else {
-                let _ = page.Close();
-                return PdfRenderOutcome::Unavailable;
-            };
-            if page
-                .RenderToStreamAsync(&fallback_stream)
-                .and_then(|op| op.join())
-                .is_err()
-            {
-                let _ = fallback_stream.Close();
-                let _ = page.Close();
-                return PdfRenderOutcome::Unavailable;
-            }
-            let bytes =
-                read_random_access_stream_bytes(&fallback_stream, MAX_RENDERED_PDF_PNG_BYTES);
-            let _ = fallback_stream.Close();
-            let (w, h) = bytes
-                .as_deref()
-                .and_then(parse_image_dimensions)
-                .unwrap_or((render_w, render_h));
-            (bytes, w, h)
-        };
-        let _ = page.Close();
-
-        match png_bytes {
-            Some(png_bytes) if !png_bytes.is_empty() => PdfRenderOutcome::Rendered {
+        match render_pdf_page_from_doc(&doc, target_page) {
+            Some((png_bytes, out_w, out_h)) => PdfRenderOutcome::Rendered {
                 png_bytes,
                 width: out_w,
                 height: out_h,
                 current_page: target_page,
                 total_pages,
             },
-            _ => PdfRenderOutcome::Unavailable,
+            None => PdfRenderOutcome::Unavailable,
+        }
+    }
+
+    fn inspect_pdf_from_stream(
+        in_stream: &IRandomAccessStream,
+        requested_page: usize,
+        matched_page: Option<usize>,
+    ) -> PdfInitOutcome {
+        let doc = match PdfDocument::LoadFromStreamAsync(in_stream).and_then(|op| op.join()) {
+            Ok(doc) => doc,
+            Err(err) => {
+                if err.code() == ERROR_WRONG_PASSWORD_HR {
+                    return PdfInitOutcome::PasswordProtected;
+                }
+                return PdfInitOutcome::Unavailable;
+            }
+        };
+        let total_pages = doc.PageCount().unwrap_or(0) as usize;
+        if total_pages == 0 {
+            let locked = doc.IsPasswordProtected().unwrap_or(false);
+            return if locked {
+                PdfInitOutcome::PasswordProtected
+            } else {
+                PdfInitOutcome::Unavailable
+            };
+        }
+
+        let target_page = resolve_pdf_target_page(requested_page, matched_page, total_pages);
+        let p1_dims = query_pdf_page_dims(&doc, 1).unwrap_or((850, 1100));
+        let mut page_sizes = vec![p1_dims; total_pages];
+        for page_num in 2..=total_pages.min(200) {
+            if let Some(dims) = query_pdf_page_dims(&doc, page_num) {
+                page_sizes[page_num - 1] = dims;
+            }
+        }
+        if target_page > 200 {
+            for extra in [target_page.saturating_sub(1), target_page, target_page + 1] {
+                if extra >= 1 && extra <= total_pages {
+                    if let Some(dims) = query_pdf_page_dims(&doc, extra) {
+                        page_sizes[extra - 1] = dims;
+                    }
+                }
+            }
+        }
+
+        let Some((target_png, target_w, target_h)) = render_pdf_page_from_doc(&doc, target_page)
+        else {
+            return PdfInitOutcome::Unavailable;
+        };
+        page_sizes[target_page - 1] = (target_w, target_h);
+        let mut preloaded_pages = vec![(target_page, target_png)];
+
+        let neighbor = if target_page < total_pages {
+            Some(target_page + 1)
+        } else if target_page > 1 {
+            Some(target_page - 1)
+        } else {
+            None
+        };
+        if let Some(adj_page) = neighbor
+            && let Some((adj_png, adj_w, adj_h)) = render_pdf_page_from_doc(&doc, adj_page)
+        {
+            page_sizes[adj_page - 1] = (adj_w, adj_h);
+            preloaded_pages.push((adj_page, adj_png));
+        }
+
+        PdfInitOutcome::Ready {
+            total_pages,
+            target_page,
+            page_sizes,
+            preloaded_pages,
         }
     }
 
@@ -8341,6 +8735,16 @@ fn wrap_and_register_with_media(
         format!("{extra_css}\n{css}")
     };
 
+    if !format.eq_ignore_ascii_case("pdf") {
+        registry.clear_active_pdf();
+    }
+
+    let pdf_script = if format.eq_ignore_ascii_case("pdf") && body_class == "lumen-mode-pdf" {
+        continuous_pdf_script()
+    } else {
+        ""
+    };
+
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="{html_lang}">
@@ -8552,6 +8956,7 @@ fn wrap_and_register_with_media(
 
   if (hits.length > 0) focusHit(0, false);
 }})();
+{pdf_script}
 </script>
 </body>
 </html>"#
@@ -8581,6 +8986,299 @@ fn wrap_and_register_with_media(
     })
 }
 
+fn continuous_pdf_script() -> &'static str {
+    r#"(function() {
+  const stream = document.getElementById('lumen-pdf-stream');
+  if (!stream) return;
+  const UI_ORIGIN = 'https://lumen-ui.invalid';
+  const totalPages = Math.max(1, Number(stream.getAttribute('data-total') || '1'));
+  const initialPage = Math.max(1, Math.min(totalPages, Number(stream.getAttribute('data-initial-page') || '1')));
+  const cards = Array.from(stream.querySelectorAll('.lumen-pdf-page-card'));
+  if (cards.length === 0) return;
+
+  let currentPage = initialPage;
+  let zoom = 1.0;
+  const MAX_CONCURRENT = 2;
+  const pending = new Set();
+  const inFlight = new Set();
+  const loaded = new Set();
+
+  function cardByPage(pageNum) {
+    return cards[pageNum - 1] || null;
+  }
+
+  function bindImageHandlers(card, img, surface, pageNum) {
+    if (img.dataset.bound === '1') return;
+    img.dataset.bound = '1';
+    img.addEventListener('load', () => {
+      inFlight.delete(pageNum);
+      loaded.add(pageNum);
+      img.classList.remove('is-pending');
+      if (surface) {
+        surface.classList.remove('is-loading');
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          surface.style.aspectRatio = img.naturalWidth + ' / ' + img.naturalHeight;
+        }
+      }
+      drainQueue();
+    });
+    img.addEventListener('error', () => {
+      inFlight.delete(pageNum);
+      if (surface) surface.classList.remove('is-loading');
+      drainQueue();
+    });
+  }
+
+  cards.forEach((card, idx) => {
+    const pageNum = idx + 1;
+    const img = card.querySelector('.lumen-pdf-page-img');
+    const surface = card.querySelector('.lumen-pdf-page-surface');
+    if (!img) return;
+    bindImageHandlers(card, img, surface, pageNum);
+    if (img.getAttribute('src')) {
+      if (img.complete && img.naturalWidth > 0) {
+        loaded.add(pageNum);
+        img.classList.remove('is-pending');
+        if (surface) surface.classList.remove('is-loading');
+      } else {
+        inFlight.add(pageNum);
+      }
+    }
+  });
+
+  function startLoad(pageNum) {
+    const card = cardByPage(pageNum);
+    if (!card) return;
+    const img = card.querySelector('.lumen-pdf-page-img');
+    const surface = card.querySelector('.lumen-pdf-page-surface');
+    if (!img) return;
+    const src = img.getAttribute('data-src');
+    if (!src) return;
+    if (img.getAttribute('src') === src && loaded.has(pageNum)) return;
+    inFlight.add(pageNum);
+    if (surface && !loaded.has(pageNum)) {
+      surface.classList.add('is-loading');
+    }
+    img.src = src;
+  }
+
+  function drainQueue() {
+    while (inFlight.size < MAX_CONCURRENT && pending.size > 0) {
+      let best = -1;
+      let bestDist = Infinity;
+      for (const p of pending) {
+        const d = Math.abs(p - currentPage);
+        if (d < bestDist) {
+          bestDist = d;
+          best = p;
+        }
+      }
+      if (best < 1) break;
+      pending.delete(best);
+      startLoad(best);
+    }
+  }
+
+  function enqueuePage(pageNum) {
+    if (pageNum < 1 || pageNum > totalPages) return;
+    if (loaded.has(pageNum) || inFlight.has(pageNum) || pending.has(pageNum)) return;
+    pending.add(pageNum);
+    drainQueue();
+  }
+
+  function pruneDistantPages(centerPage) {
+    if (totalPages <= 24) return;
+    for (const p of Array.from(loaded)) {
+      if (Math.abs(p - centerPage) <= 18) continue;
+      const card = cardByPage(p);
+      if (!card) continue;
+      const img = card.querySelector('.lumen-pdf-page-img');
+      const surface = card.querySelector('.lumen-pdf-page-surface');
+      if (!img) continue;
+      img.removeAttribute('src');
+      img.classList.add('is-pending');
+      if (surface) surface.classList.add('is-loading');
+      loaded.delete(p);
+    }
+  }
+
+  function ensureWindowLoaded(centerPage) {
+    for (let p = Math.max(1, centerPage - 1); p <= Math.min(totalPages, centerPage + 2); p++) {
+      enqueuePage(p);
+    }
+    pruneDistantPages(centerPage);
+  }
+
+  function notifyParent() {
+    try {
+      window.parent.postMessage(
+        {
+          type: 'lumen-pdf-state',
+          page: currentPage,
+          total: totalPages,
+          zoom: Math.round(zoom * 100)
+        },
+        UI_ORIGIN
+      );
+    } catch (_) {}
+  }
+
+  function detectCurrentPage() {
+    const mid = window.innerHeight * 0.42;
+    let bestPage = currentPage;
+    let bestDist = Infinity;
+    for (let i = 0; i < cards.length; i++) {
+      const rect = cards[i].getBoundingClientRect();
+      if (rect.top <= mid && rect.bottom >= mid) {
+        bestPage = i + 1;
+        break;
+      }
+      const dist = rect.top > mid ? rect.top - mid : mid - rect.bottom;
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestPage = i + 1;
+      }
+    }
+    if (bestPage !== currentPage) {
+      currentPage = bestPage;
+      ensureWindowLoaded(currentPage);
+      notifyParent();
+    }
+  }
+
+  function scrollToPage(pageNum, smooth) {
+    const clamped = Math.max(1, Math.min(totalPages, Number(pageNum) || 1));
+    const card = cardByPage(clamped);
+    if (!card) return;
+    currentPage = clamped;
+    ensureWindowLoaded(clamped);
+    notifyParent();
+    card.scrollIntoView({ block: 'start', inline: 'nearest', behavior: smooth ? 'smooth' : 'instant' });
+  }
+
+  function applyZoom(nextZoom) {
+    const clamped = Math.max(0.6, Math.min(2.5, Math.round(nextZoom * 100) / 100));
+    if (Math.abs(clamped - zoom) < 0.001) {
+      notifyParent();
+      return;
+    }
+    const maxBefore = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    const ratio = maxBefore > 0 ? window.scrollY / maxBefore : 0;
+    zoom = clamped;
+    stream.style.setProperty('--pdf-zoom', zoom.toFixed(2));
+    notifyParent();
+    requestAnimationFrame(() => {
+      const maxAfter = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+      if (maxAfter > 0 && ratio > 0) {
+        window.scrollTo({ top: Math.round(maxAfter * ratio), behavior: 'instant' });
+      }
+      detectCurrentPage();
+    });
+  }
+
+  if (typeof IntersectionObserver === 'function') {
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          const p = Number(entry.target.getAttribute('data-page') || '0');
+          if (p >= 1) enqueuePage(p);
+        });
+      },
+      { root: null, rootMargin: '1000px 0px', threshold: 0.01 }
+    );
+    cards.forEach((card) => observer.observe(card));
+  }
+
+  let scrollRaf = 0;
+  window.addEventListener(
+    'scroll',
+    () => {
+      if (scrollRaf) return;
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        detectCurrentPage();
+        ensureWindowLoaded(currentPage);
+      });
+    },
+    { passive: true }
+  );
+
+  window.addEventListener(
+    'wheel',
+    (e) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      applyZoom(zoom + (e.deltaY < 0 ? 0.15 : -0.15));
+    },
+    { passive: false }
+  );
+
+  window.addEventListener('keydown', (e) => {
+    const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : '';
+    const inEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    if (!inEditable && (e.key === 'Escape' || e.code === 'Space' || e.key === ' ')) {
+      e.preventDefault();
+      try {
+        window.parent.postMessage(
+          { type: 'lumen-preview-key', key: e.key, code: e.code },
+          UI_ORIGIN
+        );
+      } catch (_) {}
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !inEditable) {
+      if (e.key === '=' || e.key === '+') {
+        e.preventDefault();
+        applyZoom(zoom + 0.15);
+        return;
+      }
+      if (e.key === '-') {
+        e.preventDefault();
+        applyZoom(zoom - 0.15);
+        return;
+      }
+      if (e.key === '0') {
+        e.preventDefault();
+        applyZoom(1.0);
+        return;
+      }
+    }
+    if (!inEditable && totalPages > 1) {
+      if (e.key === 'PageUp' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        scrollToPage(Math.max(1, currentPage - 1), true);
+      } else if (e.key === 'PageDown' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        scrollToPage(Math.min(totalPages, currentPage + 1), true);
+      }
+    }
+  });
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window.parent || event.origin !== UI_ORIGIN) return;
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'lumen-pdf-scroll-to') {
+      scrollToPage(msg.page, true);
+    } else if (msg.type === 'lumen-pdf-zoom') {
+      if (msg.action === 'in') applyZoom(zoom + 0.15);
+      else if (msg.action === 'out') applyZoom(zoom - 0.15);
+      else if (msg.action === 'reset') applyZoom(1.0);
+    }
+  });
+
+  if (initialPage > 1) {
+    const initialCard = cardByPage(initialPage);
+    if (initialCard && typeof initialCard.scrollIntoView === 'function') {
+      initialCard.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' });
+    }
+  }
+  ensureWindowLoaded(currentPage);
+  notifyParent();
+})();"#
+}
+
 fn base_document_css() -> &'static str {
     r#":root {
   color-scheme: light dark;
@@ -8605,6 +9303,7 @@ fn base_document_css() -> &'static str {
   --table-stripe: #f8f9fb;
   --table-head: #f2f4f7;
   --paper-stage: #f2f3f5;
+  --pdf-stage: #e5e1d9;
   --shadow-paper: 0 1px 4px rgba(0, 0, 0, 0.08), 0 6px 20px rgba(0, 0, 0, 0.05);
   --tok-kw: #8250df;
   --tok-str: #0a3069;
@@ -8634,6 +9333,7 @@ fn base_document_css() -> &'static str {
     --table-stripe: #22252b;
     --table-head: #282b32;
     --paper-stage: #17181c;
+    --pdf-stage: #171614;
     --shadow-paper: 0 2px 10px rgba(0, 0, 0, 0.42);
     --tok-kw: #d2a8ff;
     --tok-str: #a5d6ff;
@@ -8774,12 +9474,72 @@ html, body {
   border: 1px solid var(--border-soft);
 }
 .lumen-pdf-page-img { max-height: 76vh; border-radius: 4px; }
+body.lumen-mode-pdf {
+  background: var(--pdf-stage);
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+}
+.lumen-pdf-stream {
+  width: 100%;
+  min-width: max-content;
+  min-height: 100vh;
+  box-sizing: border-box;
+  padding: 16px 16px 32px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 14px;
+}
+.lumen-pdf-page-card {
+  width: calc(min(100vw - 32px, 820px) * var(--pdf-zoom, 1));
+  margin-left: auto;
+  margin-right: auto;
+  flex: 0 0 auto;
+}
+.lumen-pdf-page-surface {
+  width: 100%;
+  background: #ffffff;
+  border-radius: 4px;
+  overflow: hidden;
+  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.24);
+  position: relative;
+}
+.lumen-pdf-page-surface.is-loading {
+  background: linear-gradient(110deg, #f3f2ef 25%, #ffffff 42%, #f3f2ef 60%);
+  background-size: 200% 100%;
+}
+.lumen-pdf-stream .lumen-pdf-page-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  border-radius: 0;
+  object-fit: contain;
+  transition: opacity 0.12s ease;
+}
+.lumen-pdf-stream .lumen-pdf-page-img.is-pending {
+  opacity: 0;
+}
+.lumen-pdf-page-footer {
+  margin-top: 5px;
+  text-align: center;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
 .lumen-pdf-excerpt-box {
   margin-top: 10px;
   padding: 10px 12px;
   border-radius: 8px;
   background: var(--surface-subtle);
   border: 1px solid var(--border-soft);
+}
+.lumen-pdf-excerpt-box--canvas {
+  width: calc(min(100vw - 32px, 820px) * var(--pdf-zoom, 1));
+  margin: 0 auto 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
 }
 .lumen-pdf-excerpt-box > summary {
   cursor: pointer;
@@ -10444,7 +11204,145 @@ mod tests {
         assert_eq!(payload.current_page, 1);
         assert_eq!(payload.total_pages, 2);
         let html = doc_html(&reg, &payload);
-        assert!(html.contains("<img class=\"lumen-image-fit lumen-pdf-page-img\""));
+        assert!(html.contains("id=\"lumen-pdf-stream\""));
+        assert!(html.contains("data-page=\"1\""));
+        assert!(html.contains("data-page=\"2\""));
+        assert!(html.contains("/pdf-page/"));
+        let page1_url = format!("{PREVIEW_ORIGIN}/pdf-page/{}", {
+            let needle = "/pdf-page/";
+            let start = html.find(needle).unwrap() + needle.len();
+            let tok_end = html[start..].find('/').unwrap();
+            format!("{}/1", &html[start..start + tok_end])
+        });
+        let page2_url = page1_url.replace("/1", "/2");
+        let page99_url = page1_url.replace("/1", "/99");
+        let reg_arc = std::sync::Arc::new(std::sync::Mutex::new(reg));
+        let p1 = crate::webview::resolve_virtual_request_lazy(&page1_url, None, &reg_arc);
+        assert_eq!(p1.status, 200);
+        assert!(p1.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let p2 = crate::webview::resolve_virtual_request_lazy(&page2_url, None, &reg_arc);
+        assert_eq!(p2.status, 200);
+        assert!(p2.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let p99 = crate::webview::resolve_virtual_request_lazy(&page99_url, None, &reg_arc);
+        assert_eq!(p99.status, 404);
+    }
+
+    #[test]
+    fn continuous_pdf_markup_preserves_csp_page_cards_and_lazy_urls() {
+        let (body_html, extra_css, viewport_h) = build_continuous_pdf_markup(
+            "pdf-abc123",
+            "Budget Report.pdf",
+            &[(850, 1100), (1100, 850), (850, 1100)],
+            2,
+            &[2, 3],
+            "",
+            true,
+        );
+        assert_eq!(viewport_h, 680);
+        assert!(body_html.contains("id=\"lumen-pdf-stream\""));
+        assert!(body_html.contains("data-total=\"3\""));
+        assert!(body_html.contains("data-initial-page=\"2\""));
+        assert!(!body_html.to_ascii_lowercase().contains(" style=\""));
+        assert!(body_html.contains("data-page=\"1\""));
+        assert!(body_html.contains("data-page=\"2\""));
+        assert!(body_html.contains("data-page=\"3\""));
+        assert!(body_html.contains(&format!(" src=\"{PREVIEW_ORIGIN}/pdf-page/pdf-abc123/2\"")));
+        assert!(!body_html.contains(&format!(" src=\"{PREVIEW_ORIGIN}/pdf-page/pdf-abc123/1\"")));
+        assert!(body_html.contains(&format!(
+            "data-src=\"{PREVIEW_ORIGIN}/pdf-page/pdf-abc123/1\""
+        )));
+        assert!(extra_css.contains(".lumen-pdf-page-surface { aspect-ratio: 850 / 1100; }"));
+        assert!(extra_css.contains(
+            ".lumen-pdf-page-card[data-page=\"2\"] .lumen-pdf-page-surface { aspect-ratio: 1100 / 850; }"
+        ));
+
+        let script = continuous_pdf_script();
+        assert!(script.contains("lumen-pdf-state"));
+        assert!(script.contains("lumen-pdf-scroll-to"));
+        assert!(script.contains("lumen-pdf-zoom"));
+        assert!(script.contains("lumen-preview-key"));
+
+        let (_, _, landscape_vh) = build_continuous_pdf_markup(
+            "pdf-land1",
+            "Invoice.pdf",
+            &[(1200, 800)],
+            1,
+            &[1],
+            "",
+            true,
+        );
+        assert!(landscape_vh >= 520);
+    }
+
+    #[test]
+    fn active_pdf_registry_parses_subpaths_and_enforces_lru_and_cleanup() {
+        assert_eq!(
+            parse_pdf_page_subpath("pdf-page/pdf-0123abcd/1"),
+            Some(("pdf-0123abcd", 1))
+        );
+        assert_eq!(parse_pdf_page_subpath("pdf-page/pdf-0123abcd/0"), None);
+        assert_eq!(parse_pdf_page_subpath("pdf-page/../1"), None);
+        assert_eq!(parse_pdf_page_subpath("pdf-page/bad/1/2"), None);
+        assert_eq!(parse_pdf_page_subpath("preview/img-1"), None);
+
+        let mut reg = PreviewResourceRegistry::new();
+        reg.set_active_pdf(
+            "pdf-tok1".to_string(),
+            PdfSourceBacking::Bytes(std::sync::Arc::new(b"%PDF-1.4".to_vec())),
+            20,
+            vec![(1, vec![1, 2, 3])],
+        );
+        assert_eq!(
+            reg.lookup_pdf_page_or_source("pdf-tok1", 1),
+            PdfPageLookup::Hit(vec![1, 2, 3])
+        );
+        assert!(matches!(
+            reg.lookup_pdf_page_or_source("pdf-tok1", 2),
+            PdfPageLookup::Miss(PdfSourceBacking::Bytes(_))
+        ));
+        assert_eq!(
+            reg.lookup_pdf_page_or_source("pdf-tok1", 21),
+            PdfPageLookup::NotFound
+        );
+        assert_eq!(
+            reg.lookup_pdf_page_or_source("other", 1),
+            PdfPageLookup::NotFound
+        );
+
+        for p in 2..=18 {
+            reg.cache_pdf_page("pdf-tok1", p, vec![p as u8; 64]);
+        }
+        assert!(matches!(
+            reg.lookup_pdf_page_or_source("pdf-tok1", 1),
+            PdfPageLookup::Miss(_)
+        ));
+        assert_eq!(
+            reg.lookup_pdf_page_or_source("pdf-tok1", 18),
+            PdfPageLookup::Hit(vec![18u8; 64])
+        );
+
+        // Registering a non-PDF document automatically clears the active PDF session.
+        let _ = wrap_and_register(
+            "C:\\note.txt",
+            "note.txt",
+            "txt",
+            "<pre>hi</pre>",
+            "lumen-mode-code",
+            "",
+            None,
+            None,
+            Vec::new(),
+            0,
+            0,
+            0,
+            400,
+            "en-US",
+            &mut reg,
+        );
+        assert_eq!(
+            reg.lookup_pdf_page_or_source("pdf-tok1", 18),
+            PdfPageLookup::NotFound
+        );
     }
 
     #[test]

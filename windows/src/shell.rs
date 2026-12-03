@@ -1312,7 +1312,7 @@ impl HostCore {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             app_build: option_env!("LUMEN_BUILD_NUMBER")
                 .or_else(|| option_env!("GITHUB_RUN_NUMBER"))
-                .unwrap_or("54")
+                .unwrap_or("55")
                 .to_string(),
             theme_mode: self.settings.theme_mode.clone(),
             dark_mode: self.effective_dark_mode(),
@@ -6360,10 +6360,14 @@ mod windows_host {
                 .or_else(|| self.main_hwnd())
                 .unwrap_or(floating_hwnd);
             let dpi = unsafe { GetDpiForWindow(anchor) }.max(96);
-            let logical_w = 820;
-            let logical_h = match &state {
-                PreviewUiState::Ready(payload) => (payload.viewport_height + 44).clamp(360, 760),
-                _ => 480,
+            let (logical_w, logical_h) = match &state {
+                PreviewUiState::Ready(payload) if payload.format.eq_ignore_ascii_case("pdf") => {
+                    (880, (payload.viewport_height + 44).clamp(520, 780))
+                }
+                PreviewUiState::Ready(payload) => {
+                    (820, (payload.viewport_height + 44).clamp(360, 760))
+                }
+                _ => (820, 480),
             };
             let work = window_monitor_work_area(anchor);
             let (x, y, w, h) = compute_panel_window_rect(work, (logical_w, logical_h), dpi);

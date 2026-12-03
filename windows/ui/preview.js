@@ -11,6 +11,9 @@
     pdfPrev: document.getElementById("ql-pdf-prev"),
     pdfIndicator: document.getElementById("ql-pdf-indicator"),
     pdfNext: document.getElementById("ql-pdf-next"),
+    pdfZoomOut: document.getElementById("ql-pdf-zoom-out"),
+    pdfZoomReset: document.getElementById("ql-pdf-zoom-reset"),
+    pdfZoomIn: document.getElementById("ql-pdf-zoom-in"),
     openBtn: document.getElementById("ql-open-btn"),
     openLabel: document.getElementById("ql-open-label"),
     closeBtn: document.getElementById("ql-close-btn"),
@@ -47,6 +50,10 @@
     fromExplorer: false,
     currentPath: "",
     currentIframeUrl: "",
+    pdfPage: 0,
+    pdfTotal: 0,
+    pdfZoom: 100,
+    pdfContinuousReady: false,
   };
 
   function isZh() {
@@ -110,20 +117,73 @@
       state.currentIframeUrl = "";
       dom.frame.removeAttribute("src");
     }
+    state.pdfPage = 0;
+    state.pdfTotal = 0;
+    state.pdfZoom = 100;
+    state.pdfContinuousReady = false;
   }
 
   function currentPdfInfo() {
     const p = state.preview;
     if (!p || p.type !== "ready") return null;
     if (String(p.format || "").toLowerCase() !== "pdf") return null;
-    const total = Number(p.total_pages) || 0;
+    const total = state.pdfTotal > 0 ? state.pdfTotal : Number(p.total_pages) || 0;
     if (total <= 0) return null;
-    const rawCur = Number(p.current_page);
+    const rawCur = state.pdfPage > 0 ? state.pdfPage : Number(p.current_page);
     const current =
       Number.isFinite(rawCur) && rawCur >= 1
         ? Math.min(total, Math.floor(rawCur))
         : 1;
     return { current, total };
+  }
+
+  function syncPdfHeader() {
+    const pdfInfo = currentPdfInfo();
+    if (!pdfInfo) {
+      dom.pdfNav.hidden = true;
+      return;
+    }
+    dom.pdfNav.hidden = false;
+    dom.pdfPrev.disabled = pdfInfo.current <= 1;
+    dom.pdfNext.disabled = pdfInfo.current >= pdfInfo.total;
+    dom.pdfPrev.title = t("上一页", "Previous page");
+    dom.pdfNext.title = t("下一页", "Next page");
+    dom.pdfIndicator.textContent = t(
+      `第 ${pdfInfo.current} / ${pdfInfo.total} 页`,
+      `Page ${pdfInfo.current} / ${pdfInfo.total}`
+    );
+    if (dom.pdfZoomReset) {
+      dom.pdfZoomReset.textContent = `${state.pdfZoom}%`;
+      dom.pdfZoomReset.title = t("重置缩放 (Ctrl+0)", "Reset zoom (Ctrl+0)");
+    }
+    if (dom.pdfZoomOut) {
+      dom.pdfZoomOut.title = t("缩小 (Ctrl+-)", "Zoom out (Ctrl+-)");
+      dom.pdfZoomOut.setAttribute("aria-label", t("缩小", "Zoom out"));
+    }
+    if (dom.pdfZoomIn) {
+      dom.pdfZoomIn.title = t("放大 (Ctrl+=)", "Zoom in (Ctrl+=)");
+      dom.pdfZoomIn.setAttribute("aria-label", t("放大", "Zoom in"));
+    }
+  }
+
+  function navigatePdfPage(targetPage) {
+    const info = currentPdfInfo();
+    if (!info) return;
+    const clamped = Math.max(1, Math.min(info.total, targetPage));
+    if (state.pdfContinuousReady && dom.frame.contentWindow) {
+      dom.frame.contentWindow.postMessage(
+        { type: "lumen-pdf-scroll-to", page: clamped },
+        "*"
+      );
+      return;
+    }
+    postToHost({ type: "preview_pdf_page", page: clamped });
+  }
+
+  function sendPdfZoom(action) {
+    if (state.pdfContinuousReady && dom.frame.contentWindow) {
+      dom.frame.contentWindow.postMessage({ type: "lumen-pdf-zoom", action }, "*");
+    }
   }
 
   function openCurrentExternally() {
@@ -192,23 +252,17 @@
         });
       }
 
-      const pdfInfo = currentPdfInfo();
-      if (pdfInfo) {
-        dom.pdfNav.hidden = false;
-        dom.pdfPrev.disabled = pdfInfo.current <= 1;
-        dom.pdfNext.disabled = pdfInfo.current >= pdfInfo.total;
-        dom.pdfPrev.title = t("上一页", "Previous page");
-        dom.pdfNext.title = t("下一页", "Next page");
-        dom.pdfIndicator.textContent = t(
-          `第 ${pdfInfo.current} / ${pdfInfo.total} 页`,
-          `Page ${pdfInfo.current} / ${pdfInfo.total}`
-        );
-      }
+      syncPdfHeader();
 
       if (isAllowedPreviewUrl(p.url)) {
         dom.frame.hidden = false;
         if (state.currentIframeUrl !== p.url) {
           state.currentIframeUrl = p.url;
+          state.pdfContinuousReady = false;
+          state.pdfZoom = 100;
+          state.pdfTotal = Number(p.total_pages) || 0;
+          state.pdfPage = Number(p.current_page) || 0;
+          syncPdfHeader();
           dom.frame.src = p.url;
         }
       } else {
@@ -294,16 +348,26 @@
   dom.pdfPrev.addEventListener("click", () => {
     const info = currentPdfInfo();
     if (info && info.current > 1) {
-      postToHost({ type: "preview_pdf_page", page: info.current - 1 });
+      navigatePdfPage(info.current - 1);
     }
   });
 
   dom.pdfNext.addEventListener("click", () => {
     const info = currentPdfInfo();
     if (info && info.current < info.total) {
-      postToHost({ type: "preview_pdf_page", page: info.current + 1 });
+      navigatePdfPage(info.current + 1);
     }
   });
+
+  if (dom.pdfZoomOut) {
+    dom.pdfZoomOut.addEventListener("click", () => sendPdfZoom("out"));
+  }
+  if (dom.pdfZoomReset) {
+    dom.pdfZoomReset.addEventListener("click", () => sendPdfZoom("reset"));
+  }
+  if (dom.pdfZoomIn) {
+    dom.pdfZoomIn.addEventListener("click", () => sendPdfZoom("in"));
+  }
 
   dom.openBtn.addEventListener("click", openCurrentExternally);
   dom.unavailableOpenBtn.addEventListener("click", openCurrentExternally);
@@ -362,12 +426,34 @@
 
     if (
       !inEditable &&
+      (e.ctrlKey || e.metaKey) &&
+      currentPdfInfo()
+    ) {
+      if (e.key === "=" || e.key === "+") {
+        e.preventDefault();
+        sendPdfZoom("in");
+        return;
+      }
+      if (e.key === "-") {
+        e.preventDefault();
+        sendPdfZoom("out");
+        return;
+      }
+      if (e.key === "0") {
+        e.preventDefault();
+        sendPdfZoom("reset");
+        return;
+      }
+    }
+
+    if (
+      !inEditable &&
       (e.key === "ArrowLeft" || e.key === "PageUp")
     ) {
       const info = currentPdfInfo();
       if (info && info.current > 1) {
         e.preventDefault();
-        postToHost({ type: "preview_pdf_page", page: info.current - 1 });
+        navigatePdfPage(info.current - 1);
       }
       return;
     }
@@ -379,7 +465,30 @@
       const info = currentPdfInfo();
       if (info && info.current < info.total) {
         e.preventDefault();
-        postToHost({ type: "preview_pdf_page", page: info.current + 1 });
+        navigatePdfPage(info.current + 1);
+      }
+    }
+  });
+
+  window.addEventListener("message", (event) => {
+    if (!dom.frame || event.source !== dom.frame.contentWindow) return;
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "lumen-pdf-state") {
+      state.pdfContinuousReady = true;
+      if (typeof msg.page === "number" && Number.isFinite(msg.page)) {
+        state.pdfPage = Math.max(1, Math.floor(msg.page));
+      }
+      if (typeof msg.total === "number" && Number.isFinite(msg.total)) {
+        state.pdfTotal = Math.max(1, Math.floor(msg.total));
+      }
+      if (typeof msg.zoom === "number" && Number.isFinite(msg.zoom)) {
+        state.pdfZoom = Math.max(60, Math.min(250, Math.round(msg.zoom)));
+      }
+      syncPdfHeader();
+    } else if (msg.type === "lumen-preview-key") {
+      if (msg.key === "Escape" || msg.code === "Space" || msg.key === " ") {
+        postToHost({ type: "close_floating_preview" });
       }
     }
   });

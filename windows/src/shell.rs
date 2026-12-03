@@ -5173,7 +5173,7 @@ mod windows_host {
     };
     use crate::hotkey::HotKeyRegistration;
     use crate::icons::load_embedded_app_icon;
-    use crate::preview::{hydrate_cloud_placeholder, render_quicklook_preview_with_options};
+    use crate::preview::hydrate_cloud_placeholder;
     use crate::protocol::{IndexStatusView, ScriptOutputView};
     use crate::quicklook::{
         QuickLookHook, resolve_quicklook_selected_path_for_tab,

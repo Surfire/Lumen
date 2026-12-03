@@ -287,7 +287,7 @@ fn evaluate_search_core(
     let active_scope = state.scope_stack.last().map(|c| c.path.as_str());
 
     if raw_trimmed.is_empty() && active_scope.is_none() {
-        return Vec::new();
+        return build_home_pinned_rows(services, options.cached_icons_only, is_zh);
     }
 
     if active_scope.is_none()
@@ -615,6 +615,48 @@ fn evaluate_search_core(
         out.push(row);
     }
     out
+}
+
+fn build_home_pinned_rows(
+    services: &SearchServicesOpt<'_>,
+    cached_icons_only: bool,
+    is_zh: bool,
+) -> Vec<ResultRow> {
+    let mut rows = Vec::new();
+    if let Some(snippets) = services.snippets {
+        for snip in snippets.pinned_views() {
+            rows.push(snippet_to_row(snip, &[], is_zh));
+        }
+    }
+    for folder in services
+        .settings
+        .quick_switch_folders
+        .iter()
+        .filter(|f| f.pinned)
+    {
+        let icon_data_uri = if cached_icons_only {
+            services
+                .file_icons
+                .cached_icon_for_path(&folder.path, true, false)
+        } else {
+            services.file_icons.icon_for_path(&folder.path, true, false)
+        };
+        rows.push(ResultRow {
+            id: format!("qs:{}", folder.path),
+            title: folder.name.clone(),
+            subtitle: folder.path.clone(),
+            path: Some(folder.path.clone()),
+            kind: ResultKind::QuickSwitchFolder,
+            availability: Some("local".to_string()),
+            category_badge: Some(if is_zh { "置顶目录" } else { "Pinned" }.to_string()),
+            icon_data_uri,
+            symbol: Some("folder".to_string()),
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        });
+    }
+    rows
 }
 
 fn parse_mode(mode: Option<&str>) -> Mode {
@@ -1164,7 +1206,7 @@ fn match_clipboard_command(
     };
     let terms: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
     let rows = store
-        .search(rest, 16)
+        .search(rest, 50)
         .into_iter()
         .map(|item| clipboard_item_to_row(item, &terms, is_zh))
         .collect();
@@ -3753,6 +3795,132 @@ mod tests {
             );
             assert_eq!(qa_rows.len(), 1);
             assert_eq!(qa_rows[0].kind, ResultKind::QuickAnswer);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_unscoped_query_returns_pinned_snippets_and_folders() {
+        use crate::protocol::QuickSwitchFolder;
+
+        let (root, _, engine) = setup_engine_fixture("home-pinned");
+        let apps = sample_apps();
+        let file_icons = FileIconCache::new();
+        let rates = CurrencyRateSnapshot::fallback();
+        let clipboard = ClipboardHistoryStore::load(root.join("clipboard.json"), 50).unwrap();
+        let bookmarks = BookmarkLibrary::with_sources(false, Vec::new());
+        let scripts = ScriptCatalog::scan(None);
+
+        let mut snippets =
+            SnippetLibrary::load(root.join("Snippets").join("snippets.json")).unwrap();
+        snippets
+            .upsert(None, "Pinned Snippet", "!pin", "hello pinned", true)
+            .unwrap();
+        snippets
+            .upsert(None, "Regular Snippet", "!reg", "hello regular", false)
+            .unwrap();
+
+        let pinned_dir = root.join("PinnedDocs");
+        let unpinned_dir = root.join("UnpinnedDocs");
+        fs::create_dir_all(&pinned_dir).unwrap();
+        fs::create_dir_all(&unpinned_dir).unwrap();
+
+        let settings = WinSettings {
+            quick_switch_folders: vec![
+                QuickSwitchFolder {
+                    name: "PinnedDocs".to_string(),
+                    path: pinned_dir.to_string_lossy().into_owned(),
+                    pinned: true,
+                },
+                QuickSwitchFolder {
+                    name: "UnpinnedDocs".to_string(),
+                    path: unpinned_dir.to_string_lossy().into_owned(),
+                    pinned: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("en"),
+        };
+
+        let rows = evaluate_search_with_services(&QueryState::default(), &services);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, ResultKind::Snippet);
+        assert_eq!(rows[0].title, "Pinned Snippet");
+        assert_eq!(rows[1].kind, ResultKind::QuickSwitchFolder);
+        assert_eq!(rows[1].title, "PinnedDocs");
+
+        // When neither pinned snippets nor pinned folders exist, empty query returns empty.
+        let empty_snippets =
+            SnippetLibrary::load(root.join("SnippetsEmpty").join("snippets.json")).unwrap();
+        let empty_settings = WinSettings::default();
+        let empty_services = SearchServices {
+            settings: &empty_settings,
+            snippets: &empty_snippets,
+            ..services
+        };
+        assert!(evaluate_search_with_services(&QueryState::default(), &empty_services).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clipboard_command_returns_up_to_50_results() {
+        let (root, _, engine) = setup_engine_fixture("clip-50");
+        let apps = sample_apps();
+        let file_icons = FileIconCache::new();
+        let settings = WinSettings {
+            clipboard_enabled: true,
+            ..Default::default()
+        };
+        let rates = CurrencyRateSnapshot::fallback();
+        let snippets = SnippetLibrary::load(root.join("Snippets").join("snippets.json")).unwrap();
+        let bookmarks = BookmarkLibrary::with_sources(false, Vec::new());
+        let scripts = ScriptCatalog::scan(None);
+
+        let mut clipboard = ClipboardHistoryStore::load(root.join("clipboard.json"), 60).unwrap();
+        for idx in 0..55 {
+            clipboard
+                .record_text_with_source(&format!("clip entry {idx}"), 1_700_000_000 + idx, None)
+                .unwrap();
+        }
+
+        let services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("en"),
+        };
+
+        for prefix in ["cb", "clip"] {
+            let rows = evaluate_search_with_services(
+                &QueryState {
+                    query: prefix.to_string(),
+                    ..Default::default()
+                },
+                &services,
+            );
+            assert_eq!(rows.len(), 50, "expected 50 clipboard rows for `{prefix}`");
         }
 
         let _ = fs::remove_dir_all(&root);

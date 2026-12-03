@@ -76,6 +76,16 @@ pub fn empty_recycle_bin() -> Result<RecycleBinOutcome> {
     windows_impl::empty_recycle_bin()
 }
 
+/// Copies a file or directory path to the Windows clipboard as `CF_HDROP` without hydrating cloud files.
+pub fn copy_file_to_clipboard(path: &std::path::Path) -> Result<()> {
+    windows_impl::copy_file_to_clipboard(path)
+}
+
+/// Opens the native Windows "Open With" dialog for `path`.
+pub fn open_with_dialog(path: &std::path::Path) -> Result<()> {
+    windows_impl::open_with_dialog(path)
+}
+
 fn is_folder_row(row: &ResultRow) -> bool {
     row.category_badge
         .as_deref()
@@ -147,6 +157,12 @@ pub fn build_context_actions_localized(
                     shortcut: None,
                     destructive: false,
                 });
+                items.push(ContextActionItem {
+                    id: "pin_folder".to_string(),
+                    label: t("固定目录", "Pin Folder"),
+                    shortcut: None,
+                    destructive: false,
+                });
             } else {
                 let preview_label = if row.availability.as_deref() == Some("placeholder") {
                     t("同步并预览", "Sync & Preview")
@@ -156,11 +172,35 @@ pub fn build_context_actions_localized(
                 items.push(ContextActionItem {
                     id: "preview".to_string(),
                     label: preview_label,
-                    shortcut: Some("Ctrl+Y".to_string()),
+                    shortcut: Some("Space".to_string()),
+                    destructive: false,
+                });
+                items.push(ContextActionItem {
+                    id: "open_with".to_string(),
+                    label: t("打开方式…", "Open With…"),
+                    shortcut: None,
+                    destructive: false,
+                });
+                items.push(ContextActionItem {
+                    id: "open_terminal_here".to_string(),
+                    label: t("在此处打开终端", "Open Terminal Here"),
+                    shortcut: None,
                     destructive: false,
                 });
             }
 
+            items.push(ContextActionItem {
+                id: "search_in_parent".to_string(),
+                label: t("在父目录中搜索", "Search in Parent Folder"),
+                shortcut: None,
+                destructive: false,
+            });
+            items.push(ContextActionItem {
+                id: "copy_file".to_string(),
+                label: t("复制文件", "Copy File"),
+                shortcut: None,
+                destructive: false,
+            });
             items.push(ContextActionItem {
                 id: "copy_path".to_string(),
                 label: t("复制路径", "Copy Path"),
@@ -256,12 +296,32 @@ pub fn build_context_actions_localized(
                 destructive: false,
             },
         ],
-        ResultKind::Snippet => vec![ContextActionItem {
-            id: "activate_snippet".to_string(),
-            label: t("使用短语", "Use Snippet"),
-            shortcut: Some("Enter".to_string()),
-            destructive: false,
-        }],
+        ResultKind::Snippet => vec![
+            ContextActionItem {
+                id: "activate_snippet".to_string(),
+                label: t("使用短语", "Use Snippet"),
+                shortcut: Some("Enter".to_string()),
+                destructive: false,
+            },
+            ContextActionItem {
+                id: "copy_snippet".to_string(),
+                label: t("复制短语", "Copy Snippet"),
+                shortcut: Some("Shift+Enter".to_string()),
+                destructive: false,
+            },
+            ContextActionItem {
+                id: "toggle_snippet_pin".to_string(),
+                label: t("置顶 / 取消置顶首页", "Pin / Unpin Home"),
+                shortcut: None,
+                destructive: false,
+            },
+            ContextActionItem {
+                id: "manage_snippets".to_string(),
+                label: t("管理常用短语…", "Manage Snippets…"),
+                shortcut: None,
+                destructive: false,
+            },
+        ],
         ResultKind::ClipboardItem => vec![
             ContextActionItem {
                 id: "paste_clipboard".to_string(),
@@ -270,10 +330,34 @@ pub fn build_context_actions_localized(
                 destructive: false,
             },
             ContextActionItem {
-                id: "copy_value".to_string(),
+                id: "copy_clipboard".to_string(),
                 label: t("复制", "Copy"),
+                shortcut: Some("Shift+Enter".to_string()),
+                destructive: false,
+            },
+            ContextActionItem {
+                id: "clipboard_save_snippet".to_string(),
+                label: t("保存为常用短语…", "Save as Snippet…"),
                 shortcut: None,
                 destructive: false,
+            },
+            ContextActionItem {
+                id: "clipboard_toggle_pin".to_string(),
+                label: t("置顶 / 取消置顶", "Pin / Unpin"),
+                shortcut: None,
+                destructive: false,
+            },
+            ContextActionItem {
+                id: "clipboard_delete".to_string(),
+                label: t("删除此条", "Delete Entry"),
+                shortcut: None,
+                destructive: true,
+            },
+            ContextActionItem {
+                id: "clipboard_clear".to_string(),
+                label: t("清空未置顶历史", "Clear Unpinned"),
+                shortcut: None,
+                destructive: true,
             },
         ],
         ResultKind::Dictionary => vec![ContextActionItem {
@@ -558,14 +642,21 @@ pub fn execute_action_localized(action_id: &str, path: &str, is_zh: bool) -> Res
                 path: trimmed.to_string(),
             })
         }
-        "open_terminal_here" => {
+        "open_terminal" | "open_terminal_here" => {
             validate_local_target(trimmed)?;
             Ok(ActionOutcome::DeferredShellAction {
-                action_id: "open_terminal_here".to_string(),
+                action_id: action_id.to_string(),
                 path: trimmed.to_string(),
             })
         }
-        "copy_path" | "copy_value" | "copy" => {
+        "copy_file" | "open_with" => {
+            validate_local_target(trimmed)?;
+            Ok(ActionOutcome::DeferredShellAction {
+                action_id: action_id.to_string(),
+                path: trimmed.to_string(),
+            })
+        }
+        "copy_path" | "copy_value" | "copy" | "copy_clipboard" => {
             if trimmed.is_empty() {
                 bail!("nothing to copy");
             }
@@ -637,9 +728,17 @@ pub fn perform_deferred_shell_action(action_id: &str, path: &str) -> Result<()> 
             validate_local_target(trimmed)?;
             windows_impl::reveal_in_explorer(trimmed)
         }
-        "open_terminal_here" => {
+        "open_terminal" | "open_terminal_here" => {
             validate_local_target(trimmed)?;
             windows_impl::open_terminal_here(trimmed)
+        }
+        "copy_file" => {
+            validate_local_target(trimmed)?;
+            windows_impl::copy_file_to_clipboard(std::path::Path::new(trimmed))
+        }
+        "open_with" => {
+            validate_local_target(trimmed)?;
+            windows_impl::open_with_dialog(std::path::Path::new(trimmed))
         }
         "system:lock" | "lock" => windows_impl::lock_workstation(),
         "system:sleep" | "sleep" => windows_impl::sleep_system(),
@@ -771,6 +870,14 @@ mod windows_impl {
     pub fn set_system_mute(_mute: bool) -> Result<()> {
         bail!("Audio mute control is only supported on Windows")
     }
+
+    pub fn copy_file_to_clipboard(_path: &std::path::Path) -> Result<()> {
+        bail!("Copying file to clipboard is only supported on Windows")
+    }
+
+    pub fn open_with_dialog(_path: &std::path::Path) -> Result<()> {
+        bail!("Open With dialog is only supported on Windows")
+    }
 }
 
 #[cfg(windows)]
@@ -778,7 +885,7 @@ mod windows_impl {
     use anyhow::{Context, Result, bail};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
-    use windows::Win32::Foundation::{S_FALSE, S_OK};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, POINT, S_FALSE, S_OK};
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
         IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
@@ -787,11 +894,17 @@ mod windows_impl {
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
         IBindCtx,
     };
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Ole::CF_HDROP;
     use windows::Win32::System::Power::SetSuspendState;
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
-        ILCreateFromPathW, ILFree, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-        SHEmptyRecycleBinW, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteExW,
+        DROPFILES, ILCreateFromPathW, ILFree, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHEmptyRecycleBinW,
+        SHOpenFolderAndSelectItems, SHOpenWithDialog, SHParseDisplayName, ShellExecuteExW,
     };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows_core::{BOOL, IUnknown, PCWSTR};
@@ -953,6 +1066,105 @@ mod windows_impl {
         unsafe { volume.SetMute(mute, core::ptr::null()) }
             .context("IAudioEndpointVolume::SetMute failed")
     }
+
+    struct ClipboardGuard;
+
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
+        if path.as_os_str().is_empty() {
+            bail!("missing file path for copy_file_to_clipboard");
+        }
+        // Encode path-only UTF-16 double-NUL payload; never open or read the file to avoid cloud hydration.
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            bail!("file path contains NUL byte");
+        }
+        wide.push(0);
+        wide.push(0);
+
+        let header_size = std::mem::size_of::<DROPFILES>();
+        let payload_bytes = wide.len() * std::mem::size_of::<u16>();
+        let total_bytes = header_size + payload_bytes;
+
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, total_bytes) }
+            .context("GlobalAlloc failed for CF_HDROP")?;
+        let ptr = unsafe { GlobalLock(hmem) };
+        if ptr.is_null() {
+            unsafe {
+                let _ = GlobalFree(Some(hmem));
+            }
+            bail!("GlobalLock failed for CF_HDROP");
+        }
+        let dropfiles = DROPFILES {
+            pFiles: header_size as u32,
+            pt: POINT::default(),
+            fNC: BOOL(0),
+            fWide: BOOL(1),
+        };
+        unsafe {
+            ptr.cast::<DROPFILES>().write(dropfiles);
+            std::ptr::copy_nonoverlapping(
+                wide.as_ptr(),
+                ptr.cast::<u8>().add(header_size).cast::<u16>(),
+                wide.len(),
+            );
+            let _ = GlobalUnlock(hmem);
+        }
+
+        if let Err(err) = unsafe { OpenClipboard(None) } {
+            unsafe {
+                let _ = GlobalFree(Some(hmem));
+            }
+            return Err(err).context("OpenClipboard failed");
+        }
+        let _clipboard = ClipboardGuard;
+
+        if let Err(err) = unsafe { EmptyClipboard() } {
+            unsafe {
+                let _ = GlobalFree(Some(hmem));
+            }
+            return Err(err).context("EmptyClipboard failed");
+        }
+
+        if let Err(err) = unsafe { SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0))) } {
+            unsafe {
+                let _ = GlobalFree(Some(hmem));
+            }
+            return Err(err).context("SetClipboardData(CF_HDROP) failed");
+        }
+        // OS owns `hmem` once SetClipboardData succeeds.
+        Ok(())
+    }
+
+    pub fn open_with_dialog(path: &Path) -> Result<()> {
+        if path.as_os_str().is_empty() {
+            bail!("missing file path for open_with_dialog");
+        }
+        let _co = CoInitGuard::apartment();
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let info = OPENASINFO {
+            pcszFile: PCWSTR::from_raw(wide.as_ptr()),
+            pcszClass: PCWSTR::null(),
+            oaifInFlags: OAIF_ALLOW_REGISTRATION | OAIF_EXEC,
+        };
+        const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+        match unsafe { SHOpenWithDialog(None, &info) } {
+            Ok(()) => Ok(()),
+            Err(err) if err.code().0 == HRESULT_ERROR_CANCELLED => Ok(()),
+            Err(err) => Err(err).context("SHOpenWithDialog failed"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -994,10 +1206,19 @@ mod tests {
         let open_first = build_context_actions(&file, DefaultFileAction::Open);
         assert_eq!(open_first[0].id, "open");
         assert_eq!(open_first[1].id, "reveal");
-        assert!(open_first.iter().any(|a| a.id == "preview"));
+        assert!(
+            open_first
+                .iter()
+                .any(|a| a.id == "preview" && a.shortcut.as_deref() == Some("Space"))
+        );
+        assert!(open_first.iter().any(|a| a.id == "open_with"));
+        assert!(open_first.iter().any(|a| a.id == "open_terminal_here"));
+        assert!(open_first.iter().any(|a| a.id == "search_in_parent"));
+        assert!(open_first.iter().any(|a| a.id == "copy_file"));
         assert!(open_first.iter().any(|a| a.id == "copy_path"));
         assert!(open_first.iter().any(|a| a.id == "copy_name"));
         assert!(!open_first.iter().any(|a| a.id == "scope_into"));
+        assert!(!open_first.iter().any(|a| a.id == "pin_folder"));
 
         let reveal_first = build_context_actions(&file, DefaultFileAction::Reveal);
         assert_eq!(reveal_first[0].id, "reveal");
@@ -1013,7 +1234,11 @@ mod tests {
         let folder_actions = build_context_actions(&folder, DefaultFileAction::Open);
         assert!(folder_actions.iter().any(|a| a.id == "scope_into"));
         assert!(folder_actions.iter().any(|a| a.id == "open_terminal_here"));
+        assert!(folder_actions.iter().any(|a| a.id == "pin_folder"));
+        assert!(folder_actions.iter().any(|a| a.id == "search_in_parent"));
+        assert!(folder_actions.iter().any(|a| a.id == "copy_file"));
         assert!(!folder_actions.iter().any(|a| a.id == "preview"));
+        assert!(!folder_actions.iter().any(|a| a.id == "open_with"));
 
         let uwp_app = row(
             ResultKind::App,
@@ -1165,10 +1390,22 @@ mod tests {
             execute_action("activate_snippet", "snip-1").unwrap(),
             ActionOutcome::ActivateSnippet("snip-1".to_string())
         );
-        assert!(
-            build_context_actions(&snippet, DefaultFileAction::Open)
+        let snip_ctx = build_context_actions(&snippet, DefaultFileAction::Open);
+        assert_eq!(
+            snip_ctx.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "activate_snippet",
+                "copy_snippet",
+                "toggle_snippet_pin",
+                "manage_snippets",
+            ]
+        );
+        assert_eq!(
+            snip_ctx
                 .iter()
-                .any(|a| a.id == "activate_snippet")
+                .find(|a| a.id == "copy_snippet")
+                .and_then(|a| a.shortcut.as_deref()),
+            Some("Shift+Enter")
         );
 
         let clip = row(
@@ -1186,8 +1423,38 @@ mod tests {
             }
         );
         let clip_ctx = build_context_actions(&clip, DefaultFileAction::Open);
-        assert!(clip_ctx.iter().any(|a| a.id == "paste_clipboard"));
-        assert!(clip_ctx.iter().any(|a| a.id == "copy_value"));
+        assert_eq!(
+            clip_ctx.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            vec![
+                "paste_clipboard",
+                "copy_clipboard",
+                "clipboard_save_snippet",
+                "clipboard_toggle_pin",
+                "clipboard_delete",
+                "clipboard_clear",
+            ]
+        );
+        assert_eq!(
+            clip_ctx
+                .iter()
+                .find(|a| a.id == "copy_clipboard")
+                .and_then(|a| a.shortcut.as_deref()),
+            Some("Shift+Enter")
+        );
+        assert!(
+            clip_ctx
+                .iter()
+                .find(|a| a.id == "clipboard_delete")
+                .unwrap()
+                .destructive
+        );
+        assert!(
+            clip_ctx
+                .iter()
+                .find(|a| a.id == "clipboard_clear")
+                .unwrap()
+                .destructive
+        );
 
         let bm = row(
             ResultKind::Bookmark,
@@ -1355,6 +1622,10 @@ mod tests {
                 "打开",
                 "在资源管理器中显示",
                 "内嵌预览",
+                "打开方式…",
+                "在此处打开终端",
+                "在父目录中搜索",
+                "复制文件",
                 "复制路径",
                 "复制名称"
             ]
@@ -1378,6 +1649,9 @@ mod tests {
         let folder_zh = build_context_actions_localized(&folder, DefaultFileAction::Open, true);
         assert!(folder_zh.iter().any(|i| i.label == "浏览文件夹"));
         assert!(folder_zh.iter().any(|i| i.label == "在此处打开终端"));
+        assert!(folder_zh.iter().any(|i| i.label == "固定目录"));
+        assert!(folder_zh.iter().any(|i| i.label == "在父目录中搜索"));
+        assert!(folder_zh.iter().any(|i| i.label == "复制文件"));
 
         let desktop_app = row(
             ResultKind::App,
@@ -1540,6 +1814,31 @@ mod tests {
             ActionOutcome::DeferredShellAction {
                 action_id: "open_terminal_here".to_string(),
                 path: r"C:\Users\alice\Documents".to_string(),
+            }
+        );
+        assert_eq!(
+            execute_action(
+                "open_terminal",
+                r"C:\Users\alice\Documents\Budget 2026.xlsx"
+            )
+            .unwrap(),
+            ActionOutcome::DeferredShellAction {
+                action_id: "open_terminal".to_string(),
+                path: r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string(),
+            }
+        );
+        assert_eq!(
+            execute_action("copy_file", r"C:\Users\alice\Documents\Budget 2026.xlsx").unwrap(),
+            ActionOutcome::DeferredShellAction {
+                action_id: "copy_file".to_string(),
+                path: r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string(),
+            }
+        );
+        assert_eq!(
+            execute_action("open_with", r"C:\Users\alice\Documents\Budget 2026.xlsx").unwrap(),
+            ActionOutcome::DeferredShellAction {
+                action_id: "open_with".to_string(),
+                path: r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string(),
             }
         );
         for sys_id in ["system:lock", "system:sleep", "system:mute"] {

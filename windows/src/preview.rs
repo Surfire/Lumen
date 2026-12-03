@@ -22,6 +22,14 @@ pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum resident PDF byte size loaded into WinRT in-memory stream (`64 MiB`).
 pub const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum resident media byte size served for QuickLook `<video>` / `<audio>` previews (`64 MiB`).
+pub const MAX_MEDIA_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum `.url` / `.webloc` shortcut file byte size (`64 KiB`).
+const MAX_LINK_FILE_BYTES: usize = 64 * 1024;
+const MAX_FOLDER_PREVIEW_ENTRIES: usize = 40;
+const MAX_ZIP_PREVIEW_ENTRIES: usize = 200;
+const MAX_PPTX_SLIDES: usize = 200;
+const MAX_PPTX_SLIDE_XML: u64 = 2 * 1024 * 1024;
 /// Maximum RTF byte size (`16 MiB`).
 const MAX_RTF_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum SVG byte size (`4 MiB`).
@@ -48,7 +56,8 @@ const MAX_DOCX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DOCX_TOTAL_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HIGHLIGHT_MARKS: usize = 200;
 const MAX_REGISTRY_ENTRIES: usize = 256;
-const MAX_REGISTRY_BYTES: usize = 64 * 1024 * 1024;
+// 512 KiB headroom above MAX_MEDIA_BYTES (64 MiB) so a max-size media asset and its HTML wrapper coexist.
+const MAX_REGISTRY_BYTES: usize = 64 * 1024 * 1024 + 512 * 1024;
 
 /// Win32 `FILE_ATTRIBUTE_REPARSE_POINT`.
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -728,7 +737,7 @@ pub fn render_placeholder_html_localized(
         "此文件当前仅保存在云端，未下载到本地。为避免自动触发流量下载，Lumen 不会读取其内容；按 Enter 可在默认应用中打开并按需同步。",
         "This file is stored in the cloud only and has not been downloaded locally. To avoid automatic downloads, Lumen will not read its contents; press Enter to open it in the default app and sync on demand.",
     );
-    let csp = build_csp_meta(nonce);
+    let csp = build_csp_meta(nonce, false);
     let css = base_document_css();
     let esc_name = escape_html(name);
     let esc_path = escape_html(path);
@@ -886,6 +895,64 @@ pub fn unsupported_preview_reason_localized(path: &Path, locale: &str) -> Option
     } else {
         format!("Preview is not supported for .{ext} files")
     })
+}
+
+/// Returns `Some(reason)` when `path` is not supported even by the expanded QuickLook renderer
+/// (checked passively without opening or hydrating cloud files).
+pub fn unsupported_quicklook_preview_reason_localized(path: &Path, locale: &str) -> Option<String> {
+    let is_zh = is_zh_locale(locale);
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ext.is_empty() {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if is_supported_extensionless_text_name(&name) {
+            return None;
+        }
+        return Some(
+            l10n(
+                is_zh,
+                "暂不支持预览此文件类型",
+                "Preview is not supported for this file type",
+            )
+            .to_string(),
+        );
+    }
+    if is_supported_preview_extension(&ext) || is_quicklook_extra_extension(&ext) {
+        return None;
+    }
+    Some(if is_zh {
+        format!("暂不支持预览 .{ext} 文件")
+    } else {
+        format!("Preview is not supported for .{ext} files")
+    })
+}
+
+fn is_quicklook_extra_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "pptx"
+            | "url"
+            | "webloc"
+            | "zip"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "ogg"
+            | "flac"
+    )
 }
 
 fn is_supported_extensionless_text_name(lower_name: &str) -> bool {
@@ -1054,6 +1121,46 @@ pub fn render_preview_with_options(
         PreviewFormat::CodeOrText { is_code } => render_text_preview(
             path, &title, &path_str, &ext, is_code, query, locale, registry,
         ),
+    }
+}
+
+/// Renders a localized, non-hydrating QuickLook preview package for `path`, supporting folders,
+/// `.zip`, `.pptx`, `.url`/`.webloc`, audio/video media, and all standard document/code formats.
+pub fn render_quicklook_preview_with_options(
+    path: &Path,
+    query: Option<&str>,
+    registry: &mut PreviewResourceRegistry,
+    sheet_index: usize,
+    page: usize,
+    locale: &str,
+    engine: Option<&crate::engine::EngineHandle>,
+) -> PreviewOutcome {
+    let path_str = path.display().to_string();
+    let title = file_display_name(path);
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return render_folder_preview(path, &title, &path_str, query, locale, registry);
+    }
+    if let Some(reason) = unsupported_quicklook_preview_reason_localized(path, locale) {
+        return PreviewOutcome::Unavailable {
+            path: path_str,
+            reason,
+        };
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pptx" => render_pptx_preview(path, &title, &path_str, query, locale, registry),
+        "url" | "webloc" => {
+            render_link_preview(path, &title, &path_str, &ext, query, locale, registry)
+        }
+        "zip" => render_zip_preview(path, &title, &path_str, query, locale, registry),
+        "mp4" | "mov" | "webm" | "mp3" | "wav" | "m4a" | "ogg" | "flac" => {
+            render_media_preview(path, &title, &path_str, &ext, locale, registry)
+        }
+        _ => render_preview_with_options(path, query, registry, sheet_index, page, locale, engine),
     }
 }
 
@@ -1617,13 +1724,19 @@ fn render_text_preview(
     );
 
     let body_html = if is_code {
-        let mut out = String::with_capacity(normalized.len() + lines.len() * 44);
+        let style = comment_style_for_ext(ext);
+        let is_rust = ext == "rs";
+        let mut in_block_comment = false;
+        let mut out = String::with_capacity(normalized.len() + lines.len() * 64);
         out.push_str(&header_html);
         out.push_str("<pre class=\"lumen-code-view\"><code>");
         for line in &lines {
             out.push_str("<span class=\"lumen-code-line\">");
-            out.push_str(&highlight_text_to_html(
+            out.push_str(&highlight_code_line_to_html(
                 line,
+                style,
+                is_rust,
+                &mut in_block_comment,
                 &needles,
                 &mut match_count,
                 &mut active_set,
@@ -2629,6 +2742,1392 @@ fn render_rtf_preview(
         480,
         locale,
         registry,
+    )
+}
+
+// MARK: - QuickLook Extended Renderers (Syntax, PPTX, Links, Folder, ZIP, Media)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyntaxKind {
+    Plain,
+    Keyword,
+    String,
+    Comment,
+    Number,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommentStyle {
+    SlashAndBlock,
+    Hash,
+    DoubleDash,
+    Semicolon,
+    None,
+}
+
+fn comment_style_for_ext(ext: &str) -> CommentStyle {
+    match ext {
+        "rs" | "swift" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "c" | "h" | "cc" | "cpp"
+        | "cxx" | "hpp" | "go" | "java" | "kt" | "kts" | "cs" | "php" | "css" | "scss" | "less"
+        | "jsonc" | "scala" | "groovy" | "dart" | "zig" | "proto" => CommentStyle::SlashAndBlock,
+        "py" | "sh" | "bash" | "zsh" | "rb" | "pl" | "pm" | "r" | "yaml" | "yml" | "toml"
+        | "ini" | "cfg" | "conf" | "ps1" | "nix" | "tf" | "tfvars" | "hcl" | "jl" | "nim"
+        | "cmake" | "gitignore" | "dockerignore" | "editorconfig" | "env" | "properties" => {
+            CommentStyle::Hash
+        }
+        "sql" | "lua" | "hs" | "elm" => CommentStyle::DoubleDash,
+        "clj" | "cljs" | "asm" => CommentStyle::Semicolon,
+        _ => CommentStyle::None,
+    }
+}
+
+fn is_syntax_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "fn" | "let"
+            | "mut"
+            | "const"
+            | "pub"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "for"
+            | "in"
+            | "while"
+            | "loop"
+            | "if"
+            | "else"
+            | "elif"
+            | "match"
+            | "return"
+            | "break"
+            | "continue"
+            | "async"
+            | "await"
+            | "use"
+            | "mod"
+            | "crate"
+            | "self"
+            | "Self"
+            | "super"
+            | "type"
+            | "where"
+            | "unsafe"
+            | "extern"
+            | "function"
+            | "var"
+            | "class"
+            | "interface"
+            | "export"
+            | "import"
+            | "from"
+            | "default"
+            | "switch"
+            | "case"
+            | "try"
+            | "catch"
+            | "finally"
+            | "throw"
+            | "new"
+            | "def"
+            | "except"
+            | "raise"
+            | "with"
+            | "as"
+            | "pass"
+            | "yield"
+            | "lambda"
+            | "None"
+            | "True"
+            | "False"
+            | "true"
+            | "false"
+            | "null"
+            | "nil"
+            | "undefined"
+            | "func"
+            | "package"
+            | "defer"
+            | "go"
+            | "chan"
+            | "select"
+            | "guard"
+            | "protocol"
+            | "extension"
+            | "private"
+            | "public"
+            | "internal"
+            | "static"
+            | "final"
+            | "void"
+            | "bool"
+            | "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "JOIN"
+            | "CREATE"
+            | "TABLE"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "NULL"
+    )
+}
+
+fn push_syntax_token(
+    tokens: &mut Vec<(usize, usize, SyntaxKind)>,
+    start: usize,
+    end: usize,
+    kind: SyntaxKind,
+) {
+    if start >= end {
+        return;
+    }
+    if kind == SyntaxKind::Plain
+        && let Some(last) = tokens.last_mut()
+        && last.2 == SyntaxKind::Plain
+        && last.1 == start
+    {
+        last.1 = end;
+        return;
+    }
+    tokens.push((start, end, kind));
+}
+
+fn scan_quoted_string(line: &str, start: usize, quote: u8) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    bytes.len()
+}
+
+fn rust_char_literal_end(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = start + 1;
+    if i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b'\\' {
+        i += 1;
+        if i >= bytes.len() {
+            return None;
+        }
+        i += line[i..].chars().next().map_or(1, char::len_utf8);
+        while i < bytes.len() && i - start <= 12 {
+            if bytes[i] == b'\'' {
+                return Some(i + 1);
+            }
+            if bytes[i].is_ascii_whitespace() {
+                return None;
+            }
+            i += line[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        None
+    } else {
+        let ch_len = line[i..].chars().next()?.len_utf8();
+        let after = i + ch_len;
+        (bytes.get(after) == Some(&b'\'')).then_some(after + 1)
+    }
+}
+
+fn tokenize_code_line(
+    line: &str,
+    style: CommentStyle,
+    is_rust: bool,
+    in_block_comment: &mut bool,
+) -> Vec<(usize, usize, SyntaxKind)> {
+    let bytes = line.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if *in_block_comment {
+            if let Some(rel) = line[i..].find("*/") {
+                let end = i + rel + 2;
+                push_syntax_token(&mut tokens, i, end, SyntaxKind::Comment);
+                *in_block_comment = false;
+                i = end;
+                continue;
+            }
+            push_syntax_token(&mut tokens, i, bytes.len(), SyntaxKind::Comment);
+            break;
+        }
+
+        if style == CommentStyle::SlashAndBlock {
+            if line[i..].starts_with("//") {
+                push_syntax_token(&mut tokens, i, bytes.len(), SyntaxKind::Comment);
+                break;
+            }
+            if line[i..].starts_with("/*") {
+                if let Some(rel) = line[i + 2..].find("*/") {
+                    let end = i + 2 + rel + 2;
+                    push_syntax_token(&mut tokens, i, end, SyntaxKind::Comment);
+                    i = end;
+                } else {
+                    push_syntax_token(&mut tokens, i, bytes.len(), SyntaxKind::Comment);
+                    *in_block_comment = true;
+                    break;
+                }
+                continue;
+            }
+        } else if (style == CommentStyle::Hash && bytes[i] == b'#')
+            || (style == CommentStyle::DoubleDash && line[i..].starts_with("--"))
+            || (style == CommentStyle::Semicolon && bytes[i] == b';')
+        {
+            push_syntax_token(&mut tokens, i, bytes.len(), SyntaxKind::Comment);
+            break;
+        }
+
+        if bytes[i] == b'"' || bytes[i] == b'`' {
+            let end = scan_quoted_string(line, i, bytes[i]);
+            push_syntax_token(&mut tokens, i, end, SyntaxKind::String);
+            i = end;
+            continue;
+        }
+
+        if bytes[i] == b'\'' {
+            if is_rust {
+                if let Some(end) = rust_char_literal_end(line, i) {
+                    push_syntax_token(&mut tokens, i, end, SyntaxKind::String);
+                    i = end;
+                    continue;
+                }
+            } else {
+                let end = scan_quoted_string(line, i, b'\'');
+                push_syntax_token(&mut tokens, i, end, SyntaxKind::String);
+                i = end;
+                continue;
+            }
+        }
+
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !prev_is_ident && bytes[i].is_ascii_digit() {
+            let mut end = i + 1;
+            if bytes[i] == b'0'
+                && matches!(
+                    bytes.get(end),
+                    Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+                )
+            {
+                end += 1;
+                while end < bytes.len() && (bytes[end].is_ascii_hexdigit() || bytes[end] == b'_') {
+                    end += 1;
+                }
+            } else {
+                while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'_') {
+                    end += 1;
+                }
+                if bytes.get(end) == Some(&b'.')
+                    && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)
+                {
+                    end += 1;
+                    while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'_') {
+                        end += 1;
+                    }
+                }
+                if matches!(bytes.get(end), Some(b'e' | b'E')) {
+                    let mut exp = end + 1;
+                    if matches!(bytes.get(exp), Some(b'+' | b'-')) {
+                        exp += 1;
+                    }
+                    if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
+                        end = exp;
+                        while end < bytes.len()
+                            && (bytes[end].is_ascii_digit() || bytes[end] == b'_')
+                        {
+                            end += 1;
+                        }
+                    }
+                }
+            }
+            push_syntax_token(&mut tokens, i, end, SyntaxKind::Number);
+            i = end;
+            continue;
+        }
+
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let mut end = i + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            let kind = if is_syntax_keyword(&line[i..end]) {
+                SyntaxKind::Keyword
+            } else {
+                SyntaxKind::Plain
+            };
+            push_syntax_token(&mut tokens, i, end, kind);
+            i = end;
+            continue;
+        }
+
+        let step = line[i..].chars().next().map_or(1, char::len_utf8);
+        push_syntax_token(&mut tokens, i, i + step, SyntaxKind::Plain);
+        i += step;
+    }
+
+    tokens
+}
+
+fn find_highlight_ranges(
+    text: &str,
+    needles: &[String],
+    remaining_marks: usize,
+) -> Vec<(usize, usize)> {
+    if needles.is_empty() || remaining_marks == 0 {
+        return Vec::new();
+    }
+    let lower = text.to_lowercase();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for needle in needles {
+        let nl = needle.to_lowercase();
+        if nl.is_empty() {
+            continue;
+        }
+        let mut pos = 0usize;
+        while let Some(rel) = lower[pos..].find(&nl) {
+            let start = pos + rel;
+            let end = start + nl.len();
+            if text.is_char_boundary(start)
+                && text.is_char_boundary(end)
+                && !ranges.iter().any(|&(s, e)| start < e && end > s)
+            {
+                ranges.push((start, end));
+            }
+            pos = end;
+        }
+    }
+    ranges.sort_by_key(|r| r.0);
+    if ranges.len() > remaining_marks {
+        ranges.truncate(remaining_marks);
+    }
+    ranges
+}
+
+fn emit_syntax_tokens_slice(
+    out: &mut String,
+    line: &str,
+    slice_start: usize,
+    slice_end: usize,
+    tokens: &[(usize, usize, SyntaxKind)],
+) {
+    if slice_start >= slice_end {
+        return;
+    }
+    for &(tok_s, tok_e, kind) in tokens {
+        if tok_e <= slice_start {
+            continue;
+        }
+        if tok_s >= slice_end {
+            break;
+        }
+        let s = tok_s.max(slice_start);
+        let e = tok_e.min(slice_end);
+        if s >= e {
+            continue;
+        }
+        let escaped = escape_html(&line[s..e]);
+        match kind {
+            SyntaxKind::Plain => out.push_str(&escaped),
+            SyntaxKind::Keyword => {
+                out.push_str("<span class=\"lumen-tok-kw\">");
+                out.push_str(&escaped);
+                out.push_str("</span>");
+            }
+            SyntaxKind::String => {
+                out.push_str("<span class=\"lumen-tok-str\">");
+                out.push_str(&escaped);
+                out.push_str("</span>");
+            }
+            SyntaxKind::Comment => {
+                out.push_str("<span class=\"lumen-tok-cmt\">");
+                out.push_str(&escaped);
+                out.push_str("</span>");
+            }
+            SyntaxKind::Number => {
+                out.push_str("<span class=\"lumen-tok-num\">");
+                out.push_str(&escaped);
+                out.push_str("</span>");
+            }
+        }
+    }
+}
+
+fn highlight_code_line_to_html(
+    line: &str,
+    style: CommentStyle,
+    is_rust: bool,
+    in_block_comment: &mut bool,
+    needles: &[String],
+    match_count: &mut usize,
+    active_set: &mut bool,
+) -> String {
+    let tokens = tokenize_code_line(line, style, is_rust, in_block_comment);
+    let remaining = MAX_HIGHLIGHT_MARKS.saturating_sub(*match_count);
+    let ranges = find_highlight_ranges(line, needles, remaining);
+    let mut out = String::with_capacity(line.len() + tokens.len() * 24 + ranges.len() * 32);
+
+    if ranges.is_empty() {
+        emit_syntax_tokens_slice(&mut out, line, 0, line.len(), &tokens);
+        return out;
+    }
+
+    let mut cursor = 0usize;
+    for (start, end) in ranges {
+        if *match_count >= MAX_HIGHLIGHT_MARKS {
+            break;
+        }
+        if start > cursor {
+            emit_syntax_tokens_slice(&mut out, line, cursor, start, &tokens);
+        }
+        let cls = if !*active_set {
+            *active_set = true;
+            "lumen-hit lumen-hit-active"
+        } else {
+            "lumen-hit"
+        };
+        out.push_str("<mark class=\"");
+        out.push_str(cls);
+        out.push_str("\">");
+        emit_syntax_tokens_slice(&mut out, line, start, end, &tokens);
+        out.push_str("</mark>");
+        *match_count += 1;
+        cursor = end;
+    }
+    if cursor < line.len() {
+        emit_syntax_tokens_slice(&mut out, line, cursor, line.len(), &tokens);
+    }
+    out
+}
+
+fn parse_pptx_slide_number(name: &str) -> Option<u32> {
+    let inner = name
+        .strip_prefix("ppt/slides/slide")?
+        .strip_suffix(".xml")?;
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    inner.parse::<u32>().ok()
+}
+
+fn push_xml_general_ref(
+    out: &mut String,
+    reference: quick_xml::events::BytesRef<'_>,
+) -> Result<(), String> {
+    if let Some(ch) = reference
+        .resolve_char_ref()
+        .map_err(|e| format!("invalid XML char ref: {e}"))?
+    {
+        out.push(ch);
+    } else {
+        let name = reference.into_inner();
+        if let Some(resolved) = resolve_xml_entity(&name) {
+            out.push_str(resolved);
+        }
+    }
+    Ok(())
+}
+
+fn extract_pptx_slide_paragraphs(xml: &str) -> Result<Vec<String>, String> {
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut depth = 0usize;
+    let mut in_paragraph = false;
+    let mut in_text = false;
+    let mut current_para = String::new();
+    let mut paragraphs = Vec::new();
+
+    loop {
+        let (_, event) = reader
+            .read_resolved_event()
+            .map_err(|e| format!("invalid slide xml: {e}"))?;
+        match event {
+            Event::Start(node) => {
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return Err("slide XML depth limit exceeded".to_string());
+                }
+                match node.local_name().as_ref() {
+                    "p" => {
+                        in_paragraph = true;
+                        current_para.clear();
+                    }
+                    "t" if in_paragraph => {
+                        in_text = true;
+                    }
+                    "br" if in_paragraph => {
+                        current_para.push('\n');
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(node) => {
+                depth = depth.saturating_sub(1);
+                match node.local_name().as_ref() {
+                    "t" => in_text = false,
+                    "p" => {
+                        in_paragraph = false;
+                        in_text = false;
+                        let trimmed = current_para.trim();
+                        if !trimmed.is_empty() {
+                            paragraphs.push(trimmed.to_string());
+                        }
+                        current_para.clear();
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(text) if in_text => {
+                current_para.push_str(&text.xml10_content());
+            }
+            Event::CData(text) if in_text => {
+                current_para.push_str(&text.xml10_content());
+            }
+            Event::GeneralRef(entity) if in_text => {
+                push_xml_general_ref(&mut current_para, entity)?;
+            }
+            Event::DocType(_) => return Err("XML DOCTYPE is not allowed".to_string()),
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(paragraphs)
+}
+
+fn render_pptx_preview(
+    path: &Path,
+    title: &str,
+    path_str: &str,
+    query: Option<&str>,
+    locale: &str,
+    registry: &mut PreviewResourceRegistry,
+) -> PreviewOutcome {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_ARCHIVE_BYTES, is_zh) {
+        Ok(bytes) => bytes,
+        Err(outcome) => return *outcome,
+    };
+
+    let mut archive = match ZipArchive::new(Cursor::new(&bytes)) {
+        Ok(a) => a,
+        Err(err) => {
+            return PreviewOutcome::Unavailable {
+                path: path_str.to_string(),
+                reason: if is_zh {
+                    format!("无法解析 .pptx 压缩包: {err}")
+                } else {
+                    format!("Could not decode .pptx archive: {err}")
+                },
+            };
+        }
+    };
+    if archive.len() > MAX_DOCX_ENTRIES {
+        return PreviewOutcome::Unavailable {
+            path: path_str.to_string(),
+            reason: l10n(
+                is_zh,
+                "PPTX 包含过多条目，无法安全预览",
+                "PPTX contains too many entries to preview safely",
+            )
+            .to_string(),
+        };
+    }
+
+    let mut slide_entries: Vec<(u32, String)> = (0..archive.len())
+        .filter_map(|idx| {
+            archive
+                .name_for_index(idx)
+                .and_then(|r| r.ok())
+                .map(|s| s.into_owned())
+        })
+        .filter_map(|name| parse_pptx_slide_number(&name).map(|num| (num, name)))
+        .collect();
+    slide_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let total_slides = slide_entries.len();
+    if total_slides == 0 {
+        return PreviewOutcome::Unavailable {
+            path: path_str.to_string(),
+            reason: l10n(
+                is_zh,
+                "PPTX 文档未包含可预览的幻灯片",
+                "PPTX document contains no slides to preview",
+            )
+            .to_string(),
+        };
+    }
+
+    let truncated = total_slides > MAX_PPTX_SLIDES;
+    let mut remaining_xml = MAX_DOCX_TOTAL_XML;
+    let mut slides_html = String::new();
+    for (num, entry_name) in slide_entries.into_iter().take(MAX_PPTX_SLIDES) {
+        let xml = match read_zip_utf8_optional(
+            &mut archive,
+            &entry_name,
+            MAX_PPTX_SLIDE_XML,
+            &mut remaining_xml,
+        ) {
+            Ok(Some(xml)) => xml,
+            Ok(None) => continue,
+            Err(err) => {
+                return PreviewOutcome::Unavailable {
+                    path: path_str.to_string(),
+                    reason: if is_zh {
+                        format!("无法读取幻灯片 {num}: {err}")
+                    } else {
+                        format!("Could not decode slide {num}: {err}")
+                    },
+                };
+            }
+        };
+        let paragraphs = match extract_pptx_slide_paragraphs(&xml) {
+            Ok(p) => p,
+            Err(err) => {
+                return PreviewOutcome::Unavailable {
+                    path: path_str.to_string(),
+                    reason: if is_zh {
+                        format!("无法解析幻灯片 {num}: {err}")
+                    } else {
+                        format!("Could not parse slide {num}: {err}")
+                    },
+                };
+            }
+        };
+        let slide_label = if is_zh {
+            format!("第 {num} 页")
+        } else {
+            format!("Slide {num}")
+        };
+        slides_html.push_str("<section class=\"lumen-pptx-slide\">");
+        slides_html.push_str("<div class=\"lumen-pptx-slide-head\">");
+        slides_html.push_str(&escape_html(&slide_label));
+        slides_html.push_str("</div><div class=\"lumen-pptx-slide-body\">");
+        if paragraphs.is_empty() {
+            slides_html.push_str("<p class=\"lumen-pptx-empty\">");
+            slides_html.push_str(l10n(
+                is_zh,
+                "（空白幻灯片或纯图形）",
+                "(Blank slide or visual-only content)",
+            ));
+            slides_html.push_str("</p>");
+        } else {
+            for para in paragraphs {
+                slides_html.push_str("<p>");
+                let escaped = escape_html(&para).replace('\n', "<br>");
+                slides_html.push_str(&escaped);
+                slides_html.push_str("</p>");
+            }
+        }
+        slides_html.push_str("</div></section>");
+    }
+
+    let truncation_note = if truncated {
+        let msg = if is_zh {
+            format!("仅显示前 {MAX_PPTX_SLIDES} 页幻灯片（共 {total_slides} 页）")
+        } else {
+            format!("Showing first {MAX_PPTX_SLIDES} of {total_slides} slides")
+        };
+        format!(
+            "<div class=\"lumen-truncated-note\">{}</div>",
+            escape_html(&msg)
+        )
+    } else {
+        String::new()
+    };
+
+    let slide_unit = l10n(is_zh, "页幻灯片", "slides");
+    let body_html = format!(
+        "<div class=\"lumen-file-header\"><span class=\"lumen-file-name\">{}</span><span class=\"lumen-file-meta\">PPTX · {total_slides} {slide_unit}</span></div>\
+        <div class=\"lumen-pptx-stage\">{slides_html}{truncation_note}</div>",
+        escape_html(title)
+    );
+
+    wrap_and_register(
+        path_str,
+        title,
+        "pptx",
+        &body_html,
+        "lumen-mode-word",
+        "",
+        query,
+        None,
+        Vec::new(),
+        0,
+        0,
+        0,
+        520,
+        locale,
+        registry,
+    )
+}
+
+fn validate_safe_http_url(raw: &str) -> Option<(String, String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    if trimmed.contains(['<', '>', '"', '\'']) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, after_scheme) = if let Some(rest) = lower.strip_prefix("https://") {
+        ("HTTPS", &trimmed[8..8 + rest.len()])
+    } else {
+        let rest = lower.strip_prefix("http://")?;
+        ("HTTP", &trimmed[7..7 + rest.len()])
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.starts_with(['.', ':']) || authority.contains('@') {
+        return None;
+    }
+    Some((
+        scheme.to_string(),
+        authority.to_string(),
+        trimmed.to_string(),
+    ))
+}
+
+fn parse_url_shortcut_fields(text: &str) -> (Option<String>, Option<String>) {
+    let mut in_internet_shortcut = false;
+    let mut url = None;
+    let mut title = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_internet_shortcut = line[1..line.len() - 1]
+                .trim()
+                .eq_ignore_ascii_case("internetshortcut");
+            continue;
+        }
+        if !in_internet_shortcut {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let k = key.trim();
+            let v = val.trim();
+            if k.eq_ignore_ascii_case("url") && url.is_none() && !v.is_empty() {
+                url = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("title") && title.is_none() && !v.is_empty() {
+                title = Some(v.to_string());
+            }
+        }
+    }
+    (url, title)
+}
+
+fn parse_webloc_plist_fields(xml: &str) -> Result<(Option<String>, Option<String>), String> {
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut current_key: Option<String> = None;
+    let mut in_key = false;
+    let mut in_string = false;
+    let mut buf = String::new();
+    let mut url = None;
+    let mut title = None;
+    let mut depth = 0usize;
+
+    loop {
+        let (_, event) = reader
+            .read_resolved_event()
+            .map_err(|e| format!("invalid .webloc plist: {e}"))?;
+        match event {
+            Event::Start(node) => {
+                depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return Err("plist XML depth limit exceeded".to_string());
+                }
+                match node.local_name().as_ref() {
+                    "key" => {
+                        in_key = true;
+                        buf.clear();
+                    }
+                    "string" => {
+                        in_string = true;
+                        buf.clear();
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(node) => {
+                depth = depth.saturating_sub(1);
+                match node.local_name().as_ref() {
+                    "key" => {
+                        in_key = false;
+                        current_key = Some(buf.trim().to_string());
+                        buf.clear();
+                    }
+                    "string" => {
+                        in_string = false;
+                        let val = buf.trim().to_string();
+                        if !val.is_empty() {
+                            if current_key.as_deref() == Some("URL") && url.is_none() {
+                                url = Some(val);
+                            } else if matches!(current_key.as_deref(), Some("Title" | "Name"))
+                                && title.is_none()
+                            {
+                                title = Some(val);
+                            }
+                        }
+                        current_key = None;
+                        buf.clear();
+                    }
+                    _ => {}
+                }
+            }
+            Event::Text(text) if in_key || in_string => {
+                buf.push_str(&text.xml10_content());
+            }
+            Event::CData(text) if in_key || in_string => {
+                buf.push_str(&text.xml10_content());
+            }
+            Event::GeneralRef(entity) if in_key || in_string => {
+                push_xml_general_ref(&mut buf, entity)?;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok((url, title))
+}
+
+fn render_link_preview(
+    path: &Path,
+    title: &str,
+    path_str: &str,
+    ext: &str,
+    query: Option<&str>,
+    locale: &str,
+    registry: &mut PreviewResourceRegistry,
+) -> PreviewOutcome {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_LINK_FILE_BYTES, is_zh) {
+        Ok(bytes) => bytes,
+        Err(outcome) => return *outcome,
+    };
+
+    let (raw_url, parsed_title) = if ext == "webloc" {
+        if bytes.starts_with(b"bplist00") {
+            return PreviewOutcome::Unavailable {
+                path: path_str.to_string(),
+                reason: l10n(
+                    is_zh,
+                    "暂不支持二进制 .webloc 快捷方式",
+                    "Binary .webloc property lists are not supported",
+                )
+                .to_string(),
+            };
+        }
+        let Some(text) = decode_html_text(&bytes) else {
+            return PreviewOutcome::Unavailable {
+                path: path_str.to_string(),
+                reason: l10n(
+                    is_zh,
+                    "无法解码 .webloc 文件",
+                    "Could not decode .webloc file",
+                )
+                .to_string(),
+            };
+        };
+        match parse_webloc_plist_fields(&text) {
+            Ok(fields) => fields,
+            Err(err) => {
+                return PreviewOutcome::Unavailable {
+                    path: path_str.to_string(),
+                    reason: if is_zh {
+                        format!("无法解析 .webloc 文件: {err}")
+                    } else {
+                        format!("Could not parse .webloc file: {err}")
+                    },
+                };
+            }
+        }
+    } else {
+        let Some(text) = decode_html_text(&bytes) else {
+            return PreviewOutcome::Unavailable {
+                path: path_str.to_string(),
+                reason: l10n(
+                    is_zh,
+                    "无法解码 .url 快捷方式",
+                    "Could not decode .url shortcut",
+                )
+                .to_string(),
+            };
+        };
+        parse_url_shortcut_fields(&text)
+    };
+
+    let Some((scheme, host, safe_url)) = raw_url.as_deref().and_then(validate_safe_http_url) else {
+        return PreviewOutcome::Unavailable {
+            path: path_str.to_string(),
+            reason: l10n(
+                is_zh,
+                "快捷方式未包含有效的 http/https 链接",
+                "Shortcut does not contain a valid http/https URL",
+            )
+            .to_string(),
+        };
+    };
+
+    let display_title = parsed_title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(title)
+                .to_string()
+        });
+    let offline_note = l10n(
+        is_zh,
+        "本地链接快捷方式 · 已禁用网络请求",
+        "Local link shortcut · Network fetching disabled",
+    );
+    let body_html = format!(
+        "<div class=\"lumen-file-header\"><span class=\"lumen-file-name\">{}</span><span class=\"lumen-file-meta\">{} · {}</span></div>\
+        <div class=\"lumen-link-stage\">\
+          <div class=\"lumen-link-card\">\
+            <div class=\"lumen-link-badges\">\
+              <span class=\"lumen-remote-badge\">{}</span>\
+              <span class=\"lumen-pdf-page-badge\">{}</span>\
+            </div>\
+            <h2 class=\"lumen-link-title\">{}</h2>\
+            <div class=\"lumen-link-url\">{}</div>\
+            <div class=\"lumen-link-note\">{}</div>\
+          </div>\
+        </div>",
+        escape_html(title),
+        escape_html(&ext.to_ascii_uppercase()),
+        escape_html(&scheme),
+        escape_html(&scheme),
+        escape_html(&host),
+        escape_html(&display_title),
+        escape_html(&safe_url),
+        escape_html(offline_note)
+    );
+
+    wrap_and_register(
+        path_str,
+        title,
+        ext,
+        &body_html,
+        "lumen-mode-link",
+        "",
+        query,
+        None,
+        Vec::new(),
+        0,
+        0,
+        0,
+        280,
+        locale,
+        registry,
+    )
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+fn render_folder_preview(
+    path: &Path,
+    title: &str,
+    path_str: &str,
+    query: Option<&str>,
+    locale: &str,
+    registry: &mut PreviewResourceRegistry,
+) -> PreviewOutcome {
+    let is_zh = is_zh_locale(locale);
+    let preflight = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            return PreviewOutcome::Unavailable {
+                path: path_str.to_string(),
+                reason: localize_resident_reason(format!("Cannot access file: {err}"), is_zh),
+            };
+        }
+    };
+    if preflight.file_type().is_symlink() {
+        return PreviewOutcome::Unavailable {
+            path: path_str.to_string(),
+            reason: l10n(
+                is_zh,
+                "不支持预览符号链接目录",
+                "Symlink directories are not previewed",
+            )
+            .to_string(),
+        };
+    }
+    if is_path_cloud_placeholder_or_disallowed(path) {
+        return PreviewOutcome::Unavailable {
+            path: path_str.to_string(),
+            reason: l10n(
+                is_zh,
+                "云端或受限目录无法本地枚举",
+                "Cloud-only or restricted directory cannot be listed locally",
+            )
+            .to_string(),
+        };
+    }
+    if !preflight.is_dir() {
+        return PreviewOutcome::Unavailable {
+            path: path_str.to_string(),
+            reason: l10n(is_zh, "目标不是有效文件夹", "Target is not a directory").to_string(),
+        };
+    }
+
+    let read_dir = match fs::read_dir(path) {
+        Ok(rd) => rd,
+        Err(err) => {
+            return PreviewOutcome::Unavailable {
+                path: path_str.to_string(),
+                reason: if is_zh {
+                    format!("无法读取文件夹内容: {err}")
+                } else {
+                    format!("Could not read directory: {err}")
+                },
+            };
+        }
+    };
+
+    struct FolderEntry {
+        name: String,
+        is_dir: bool,
+        size: Option<u64>,
+    }
+
+    let mut entries = Vec::new();
+    let mut total_count = 0usize;
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        total_count += 1;
+        // DirEntry::metadata() uses lstat / FindNextFileW metadata with zero child file reads.
+        let (is_dir, size) = match entry.metadata() {
+            Ok(meta) => {
+                let dir = meta.is_dir();
+                let sz = (!dir && meta.is_file()).then_some(meta.len());
+                (dir, sz)
+            }
+            Err(_) => (entry.file_type().is_ok_and(|ft| ft.is_dir()), None),
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entries.len() < 4096 {
+            entries.push(FolderEntry { name, is_dir, size });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let truncated = total_count > MAX_FOLDER_PREVIEW_ENTRIES;
+    entries.truncate(MAX_FOLDER_PREVIEW_ENTRIES);
+
+    let item_unit = l10n(is_zh, "项", "items");
+    let kind_folder = l10n(is_zh, "文件夹", "Folder");
+    let mut list_html = String::new();
+    if entries.is_empty() {
+        list_html.push_str("<div class=\"lumen-sheet-empty\">");
+        list_html.push_str(l10n(is_zh, "空文件夹", "Empty folder"));
+        list_html.push_str("</div>");
+    } else {
+        list_html.push_str("<div class=\"lumen-folder-list\">");
+        for item in &entries {
+            let badge = if item.is_dir {
+                kind_folder.to_string()
+            } else {
+                item.size.map(format_human_bytes).unwrap_or_default()
+            };
+            let kind_cls = if item.is_dir {
+                "lumen-folder-row is-dir"
+            } else {
+                "lumen-folder-row"
+            };
+            list_html.push_str(&format!(
+                "<div class=\"{kind_cls}\"><span class=\"lumen-folder-kind\">{}</span><span class=\"lumen-folder-name\">{}</span><span class=\"lumen-folder-meta\">{}</span></div>",
+                if item.is_dir { "DIR" } else { "FILE" },
+                escape_html(&item.name),
+                escape_html(&badge)
+            ));
+        }
+        list_html.push_str("</div>");
+    }
+
+    if truncated {
+        let note = if is_zh {
+            format!("仅显示前 {MAX_FOLDER_PREVIEW_ENTRIES} 项（共 {total_count} 项）")
+        } else {
+            format!("Showing first {MAX_FOLDER_PREVIEW_ENTRIES} of {total_count} items")
+        };
+        list_html.push_str(&format!(
+            "<div class=\"lumen-truncated-note\">{}</div>",
+            escape_html(&note)
+        ));
+    }
+
+    let body_html = format!(
+        "<div class=\"lumen-file-header\"><span class=\"lumen-file-name\">{}</span><span class=\"lumen-file-meta\">{} · {total_count} {item_unit}</span></div>{list_html}",
+        escape_html(title),
+        l10n(is_zh, "文件夹", "FOLDER")
+    );
+
+    wrap_and_register(
+        path_str,
+        title,
+        "folder",
+        &body_html,
+        "lumen-mode-folder",
+        "",
+        query,
+        None,
+        Vec::new(),
+        0,
+        0,
+        0,
+        420,
+        locale,
+        registry,
+    )
+}
+
+fn render_zip_preview(
+    path: &Path,
+    title: &str,
+    path_str: &str,
+    query: Option<&str>,
+    locale: &str,
+    registry: &mut PreviewResourceRegistry,
+) -> PreviewOutcome {
+    let is_zh = is_zh_locale(locale);
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_ARCHIVE_BYTES, is_zh) {
+        Ok(bytes) => bytes,
+        Err(outcome) => return *outcome,
+    };
+
+    let mut archive = match ZipArchive::new(Cursor::new(&bytes)) {
+        Ok(a) => a,
+        Err(err) => {
+            return PreviewOutcome::Unavailable {
+                path: path_str.to_string(),
+                reason: if is_zh {
+                    format!("无法读取 .zip 压缩包: {err}")
+                } else {
+                    format!("Could not read .zip archive: {err}")
+                },
+            };
+        }
+    };
+
+    let total_entries = archive.len();
+    let shown = total_entries.min(MAX_ZIP_PREVIEW_ENTRIES);
+    let mut rows_html = String::new();
+    for i in 0..shown {
+        let Ok(entry) = archive.by_index_raw(i) else {
+            continue;
+        };
+        let Ok(name) = entry.name().map(|s| s.into_owned()) else {
+            continue;
+        };
+        let is_dir = entry.is_dir();
+        let size_label = if is_dir {
+            l10n(is_zh, "目录", "Dir").to_string()
+        } else {
+            format_human_bytes(entry.size())
+        };
+        let comp_label = if is_dir {
+            "—".to_string()
+        } else {
+            format_human_bytes(entry.compressed_size())
+        };
+        rows_html.push_str(&format!(
+            "<tr><td class=\"lumen-row-num\">{}</td><td>{}</td><td class=\"lumen-num\">{}</td><td class=\"lumen-num\">{}</td></tr>",
+            i + 1,
+            escape_html(&name),
+            escape_html(&size_label),
+            escape_html(&comp_label)
+        ));
+    }
+
+    let entry_unit = l10n(is_zh, "项", "entries");
+    let col_name = l10n(is_zh, "条目路径", "Path");
+    let col_size = l10n(is_zh, "原始大小", "Size");
+    let col_comp = l10n(is_zh, "压缩后", "Compressed");
+    let table_html = if total_entries == 0 {
+        format!(
+            "<div class=\"lumen-sheet-empty\">{}</div>",
+            l10n(is_zh, "空压缩包", "Empty archive")
+        )
+    } else {
+        format!(
+            "<div class=\"lumen-sheet-wrap\"><table class=\"lumen-grid-table lumen-zip-table\">\
+            <thead><tr><th class=\"lumen-row-num\">#</th><th>{col_name}</th><th>{col_size}</th><th>{col_comp}</th></tr></thead>\
+            <tbody>{rows_html}</tbody></table></div>"
+        )
+    };
+    let truncation_note = if total_entries > MAX_ZIP_PREVIEW_ENTRIES {
+        let msg = if is_zh {
+            format!("仅显示前 {MAX_ZIP_PREVIEW_ENTRIES} 项（共 {total_entries} 项）")
+        } else {
+            format!("Showing first {MAX_ZIP_PREVIEW_ENTRIES} of {total_entries} entries")
+        };
+        format!(
+            "<div class=\"lumen-truncated-note\">{}</div>",
+            escape_html(&msg)
+        )
+    } else {
+        String::new()
+    };
+
+    let body_html = format!(
+        "<div class=\"lumen-file-header\"><span class=\"lumen-file-name\">{}</span><span class=\"lumen-file-meta\">ZIP · {total_entries} {entry_unit}</span></div>{table_html}{truncation_note}",
+        escape_html(title)
+    );
+
+    wrap_and_register(
+        path_str,
+        title,
+        "zip",
+        &body_html,
+        "lumen-mode-zip",
+        "",
+        query,
+        None,
+        Vec::new(),
+        0,
+        0,
+        0,
+        460,
+        locale,
+        registry,
+    )
+}
+
+fn media_mime_for_ext(ext: &str) -> Option<(&'static str, bool)> {
+    match ext {
+        "mp4" => Some(("video/mp4", true)),
+        "mov" => Some(("video/quicktime", true)),
+        "webm" => Some(("video/webm", true)),
+        "mp3" => Some(("audio/mpeg", false)),
+        "wav" => Some(("audio/wav", false)),
+        "m4a" => Some(("audio/mp4", false)),
+        "ogg" => Some(("audio/ogg", false)),
+        "flac" => Some(("audio/flac", false)),
+        _ => None,
+    }
+}
+
+fn render_media_preview(
+    path: &Path,
+    title: &str,
+    path_str: &str,
+    ext: &str,
+    locale: &str,
+    registry: &mut PreviewResourceRegistry,
+) -> PreviewOutcome {
+    let is_zh = is_zh_locale(locale);
+    let Some((mime, is_video)) = media_mime_for_ext(ext) else {
+        return PreviewOutcome::Unavailable {
+            path: path_str.to_string(),
+            reason: if is_zh {
+                format!("暂不支持预览 .{ext} 媒体文件")
+            } else {
+                format!("Unsupported media format: .{ext}")
+            },
+        };
+    };
+
+    let bytes = match read_bytes_or_outcome(path, path_str, MAX_MEDIA_BYTES, is_zh) {
+        Ok(bytes) => bytes,
+        Err(outcome) => return *outcome,
+    };
+    if bytes.is_empty() {
+        return PreviewOutcome::Unavailable {
+            path: path_str.to_string(),
+            reason: l10n(is_zh, "媒体文件为空", "Media file is empty").to_string(),
+        };
+    }
+
+    let size_label = format_human_bytes(bytes.len() as u64);
+    let media_token = generate_random_hex(12);
+    let media_key = format!("media/{media_token}");
+    registry.insert(media_key.clone(), mime.to_string(), bytes);
+    let media_url = format!("{PREVIEW_ORIGIN}/{media_key}");
+
+    let player_html = if is_video {
+        format!(
+            "<video class=\"lumen-media-player lumen-video-player\" controls preload=\"metadata\" src=\"{}\"></video>",
+            escape_html(&media_url)
+        )
+    } else {
+        format!(
+            "<div class=\"lumen-audio-card\">\
+              <div class=\"lumen-audio-title\">{}</div>\
+              <audio class=\"lumen-media-player lumen-audio-player\" controls preload=\"metadata\" src=\"{}\"></audio>\
+            </div>",
+            escape_html(title),
+            escape_html(&media_url)
+        )
+    };
+
+    let body_html = format!(
+        "<div class=\"lumen-media-stage\">{player_html}<div class=\"lumen-media-meta\">{} · {size_label}</div></div>",
+        escape_html(&ext.to_ascii_uppercase())
+    );
+
+    wrap_and_register_with_media(
+        path_str,
+        title,
+        ext,
+        &body_html,
+        "lumen-mode-media",
+        "",
+        None,
+        Some(0),
+        Vec::new(),
+        0,
+        0,
+        0,
+        if is_video { 480 } else { 240 },
+        locale,
+        registry,
+        true,
     )
 }
 
@@ -6681,10 +8180,16 @@ fn is_safe_html_id(id: &str) -> bool {
 
 // MARK: - Document Shell, Strict CSP & Highlight Helpers
 
-fn build_csp_meta(nonce: &str) -> String {
-    format!(
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src {PREVIEW_ORIGIN} data:; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none';\">"
-    )
+fn build_csp_meta(nonce: &str, allow_media_src: bool) -> String {
+    if allow_media_src {
+        format!(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src {PREVIEW_ORIGIN} data:; media-src {PREVIEW_ORIGIN}; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none';\">"
+        )
+    } else {
+        format!(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src {PREVIEW_ORIGIN} data:; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none';\">"
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6705,6 +8210,45 @@ fn wrap_and_register(
     locale: &str,
     registry: &mut PreviewResourceRegistry,
 ) -> PreviewOutcome {
+    wrap_and_register_with_media(
+        path_str,
+        title,
+        format,
+        body_html,
+        body_class,
+        extra_css,
+        query,
+        precomputed_matches,
+        sheet_names,
+        active_sheet,
+        total_pages,
+        current_page,
+        viewport_height,
+        locale,
+        registry,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_and_register_with_media(
+    path_str: &str,
+    title: &str,
+    format: &str,
+    body_html: &str,
+    body_class: &str,
+    extra_css: &str,
+    query: Option<&str>,
+    precomputed_matches: Option<usize>,
+    sheet_names: Vec<String>,
+    active_sheet: usize,
+    total_pages: usize,
+    current_page: usize,
+    viewport_height: i32,
+    locale: &str,
+    registry: &mut PreviewResourceRegistry,
+    allow_media_src: bool,
+) -> PreviewOutcome {
     let html_lang = if is_zh_locale(locale) { "zh-CN" } else { "en" };
     let nonce = generate_random_hex(16);
     let token = generate_random_hex(12);
@@ -6714,7 +8258,7 @@ fn wrap_and_register(
         .min(MAX_HIGHLIGHT_MARKS);
     let needles_json = encode_json_string_array(&needles);
 
-    let csp = build_csp_meta(&nonce);
+    let csp = build_csp_meta(&nonce, allow_media_src);
     let css = base_document_css();
     let combined_css = if extra_css.is_empty() {
         css.to_string()
@@ -6756,7 +8300,13 @@ fn wrap_and_register(
         el.classList.contains('lumen-file-header') ||
         el.classList.contains('lumen-pdf-header') ||
         el.classList.contains('lumen-pdf-page-badge') ||
-        el.classList.contains('lumen-image-meta')
+        el.classList.contains('lumen-image-meta') ||
+        el.classList.contains('lumen-pptx-slide-head') ||
+        el.classList.contains('lumen-folder-kind') ||
+        el.classList.contains('lumen-folder-meta') ||
+        el.classList.contains('lumen-link-badges') ||
+        el.classList.contains('lumen-link-note') ||
+        el.classList.contains('lumen-media-meta')
       )) return true;
       el = el.parentElement;
     }}
@@ -6981,6 +8531,10 @@ fn base_document_css() -> &'static str {
   --table-head: #f2f4f7;
   --paper-stage: #f2f3f5;
   --shadow-paper: 0 1px 4px rgba(0, 0, 0, 0.08), 0 6px 20px rgba(0, 0, 0, 0.05);
+  --tok-kw: #8250df;
+  --tok-str: #0a3069;
+  --tok-cmt: #6e7781;
+  --tok-num: #0550ae;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -7006,6 +8560,10 @@ fn base_document_css() -> &'static str {
     --table-head: #282b32;
     --paper-stage: #17181c;
     --shadow-paper: 0 2px 10px rgba(0, 0, 0, 0.42);
+    --tok-kw: #d2a8ff;
+    --tok-str: #a5d6ff;
+    --tok-cmt: #8b949e;
+    --tok-num: #79c0ff;
   }
 }
 * { box-sizing: border-box; }
@@ -7266,6 +8824,35 @@ html, body {
   border-radius: 6px;
 }
 .lumen-image-meta { font-size: 11.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.lumen-tok-kw { color: var(--tok-kw); font-weight: 550; }
+.lumen-tok-str { color: var(--tok-str); }
+.lumen-tok-cmt { color: var(--tok-cmt); font-style: italic; }
+.lumen-tok-num { color: var(--tok-num); }
+.lumen-pptx-stage { padding: 14px 16px 48px; display: flex; flex-direction: column; gap: 14px; }
+.lumen-pptx-slide { max-width: 780px; width: 100%; margin: 0 auto; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-paper); overflow: hidden; }
+.lumen-pptx-slide-head { padding: 7px 14px; font-size: 11.5px; font-weight: 600; color: var(--text-secondary); background: var(--table-head); border-bottom: 1px solid var(--border-soft); }
+.lumen-pptx-slide-body { padding: 14px 18px; font-size: 13.5px; line-height: 1.6; }
+.lumen-pptx-slide-body p { margin: 0 0 8px; }
+.lumen-pptx-slide-body p:last-child { margin-bottom: 0; }
+.lumen-pptx-empty { color: var(--text-secondary); font-style: italic; }
+.lumen-link-stage { min-height: calc(100vh - 44px); display: flex; align-items: center; justify-content: center; padding: 20px; background: var(--paper-stage); }
+.lumen-link-card { max-width: 620px; width: 100%; padding: 20px 22px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-paper); display: flex; flex-direction: column; gap: 10px; }
+.lumen-link-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.lumen-link-title { margin: 0; font-size: 16px; font-weight: 650; color: var(--text); }
+.lumen-link-url { padding: 9px 11px; border-radius: 7px; background: var(--surface-code); border: 1px solid var(--border-soft); font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; color: var(--accent); word-break: break-all; user-select: text; }
+.lumen-link-note { font-size: 11.5px; color: var(--text-secondary); }
+.lumen-folder-list { display: flex; flex-direction: column; padding: 6px 0 36px; }
+.lumen-folder-row { display: flex; align-items: center; gap: 10px; padding: 7px 14px; border-bottom: 1px solid var(--border-soft); font-size: 13px; }
+.lumen-folder-row.is-dir .lumen-folder-name { font-weight: 600; }
+.lumen-folder-kind { flex: 0 0 auto; font-family: "Cascadia Mono", Consolas, monospace; font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 4px; background: var(--badge-bg); border: 1px solid var(--badge-border); color: var(--badge-text); }
+.lumen-folder-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lumen-folder-meta { flex: 0 0 auto; font-size: 11.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.lumen-media-stage { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 18px; background: var(--paper-stage); }
+.lumen-video-player { max-width: 100%; max-height: calc(100vh - 68px); border-radius: 8px; background: #000000; box-shadow: var(--shadow-paper); }
+.lumen-audio-card { max-width: 540px; width: 100%; padding: 18px 20px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow-paper); display: flex; flex-direction: column; gap: 12px; }
+.lumen-audio-title { font-size: 14px; font-weight: 600; color: var(--text); word-break: break-word; }
+.lumen-audio-player { width: 100%; }
+.lumen-media-meta { font-size: 11.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 mark.lumen-hit { background: var(--hit-bg); color: var(--hit-text); padding: 0.04em 0.14em; border-radius: 3px; }
 mark.lumen-hit.lumen-hit-active { background: var(--hit-active-bg); color: var(--hit-active-text); box-shadow: 0 0 0 1.5px var(--hit-active-ring); }"#
 }
@@ -8693,5 +10280,279 @@ mod tests {
         let zh_html = doc_html(&reg, &pdf_zh);
         assert!(zh_html.contains("<html lang=\"zh-CN\">"));
         assert!(zh_html.contains("此 PDF 尚未提取正文摘要"));
+    }
+
+    #[test]
+    fn code_syntax_highlighting_preserves_search_marks_and_line_numbers() {
+        let temp = TempDirGuard::new("syntax-hl");
+        let rs_path = temp.0.join("sample.rs");
+        fs::write(
+            &rs_path,
+            "/* block\n   comment */\nfn greet<'a>(name: &'a str) -> i32 {\n    // greet user\n    let msg = \"hello \\\"world\\\"\";\n    let count = 42;\n    count\n}\n",
+        )
+        .unwrap();
+
+        let mut reg = PreviewResourceRegistry::new();
+        let PreviewOutcome::Ready(payload) =
+            render_preview_with_options(&rs_path, Some("count"), &mut reg, 0, 0, "en-US", None)
+        else {
+            panic!("expected ready code preview");
+        };
+        assert_eq!(payload.match_count, 2);
+        let html = doc_html(&reg, &payload);
+        assert!(html.contains("--tok-kw:"));
+        assert!(html.contains("--tok-str:"));
+        assert!(html.contains("--tok-cmt:"));
+        assert!(html.contains("--tok-num:"));
+        assert!(html.contains("counter(line)"));
+        assert!(html.contains("<span class=\"lumen-tok-kw\">fn</span>"));
+        assert!(html.contains("<span class=\"lumen-tok-cmt\">/* block</span>"));
+        assert!(html.contains("<span class=\"lumen-tok-cmt\">// greet user</span>"));
+        assert!(html.contains(
+            "<span class=\"lumen-tok-str\">&quot;hello \\&quot;world\\&quot;&quot;</span>"
+        ));
+        assert!(html.contains("<span class=\"lumen-tok-num\">42</span>"));
+        // Lifetime 'a must NOT consume the rest of the line as an unclosed string.
+        assert!(!html.contains("<span class=\"lumen-tok-str\">'a"));
+        assert!(html.contains("<mark class=\"lumen-hit lumen-hit-active\">count</mark>"));
+        assert!(html.contains("<mark class=\"lumen-hit\">count</mark>"));
+    }
+
+    #[test]
+    fn quicklook_pptx_sorts_slides_numerically_and_rejects_doctype() {
+        let temp = TempDirGuard::new("pptx-preview");
+        let pptx_path = temp.0.join("deck.pptx");
+        {
+            let file = fs::File::create(&pptx_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("ppt/slides/slide10.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Tenth Slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:sld>"#,
+            )
+            .unwrap();
+            zip.start_file("ppt/slides/slide2.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Second Slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:sld>"#,
+            )
+            .unwrap();
+            zip.start_file("ppt/slides/slide1.xml", opts).unwrap();
+            std::io::Write::write_all(
+                &mut zip,
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>First Slide &amp; Overview</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+</p:sld>"#,
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+
+        let mut reg = PreviewResourceRegistry::new();
+        let PreviewOutcome::Ready(payload) = render_quicklook_preview_with_options(
+            &pptx_path,
+            Some("Second"),
+            &mut reg,
+            0,
+            0,
+            "en-US",
+            None,
+        ) else {
+            panic!("expected ready pptx preview");
+        };
+        assert_eq!(payload.format, "pptx");
+        assert_eq!(payload.match_count, 1);
+        let html = doc_html(&reg, &payload);
+        let p1 = html.find("First Slide &amp; Overview").unwrap();
+        let p2 = html.find("Second Slide").unwrap();
+        let p10 = html.find("Tenth Slide").unwrap();
+        assert!(p1 < p2 && p2 < p10, "slides must be sorted numerically");
+        assert!(html.contains("Slide 2"));
+        assert!(html.contains("Slide 10"));
+
+        // Legacy unsupported_preview_reason still preserves Wave 1 compatibility for .pptx.
+        assert!(unsupported_preview_reason(&pptx_path).is_some());
+        assert!(unsupported_quicklook_preview_reason_localized(&pptx_path, "en-US").is_none());
+    }
+
+    #[test]
+    fn quicklook_url_and_webloc_parse_safely_and_reject_unsafe_schemes() {
+        let temp = TempDirGuard::new("link-preview");
+        let url_file = temp.0.join("Docs.url");
+        fs::write(
+            &url_file,
+            "[InternetShortcut]\r\nURL=https://example.com/docs?q=1\r\n",
+        )
+        .unwrap();
+
+        let webloc_file = temp.0.join("Bookmark.webloc");
+        fs::write(
+            &webloc_file,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>URL</key><string>https://rust-lang.org/</string></dict></plist>"#,
+        )
+        .unwrap();
+
+        let bad_url = temp.0.join("Evil.url");
+        fs::write(&bad_url, "[InternetShortcut]\nURL=javascript:alert(1)\n").unwrap();
+
+        let bin_webloc = temp.0.join("Bin.webloc");
+        fs::write(&bin_webloc, b"bplist00\x00\x01\x02").unwrap();
+
+        let mut reg = PreviewResourceRegistry::new();
+        let PreviewOutcome::Ready(url_p) =
+            render_quicklook_preview_with_options(&url_file, None, &mut reg, 0, 0, "en-US", None)
+        else {
+            panic!("expected ready .url preview");
+        };
+        assert_eq!(url_p.format, "url");
+        let url_html = doc_html(&reg, &url_p);
+        assert!(url_html.contains("example.com"));
+        assert!(url_html.contains("https://example.com/docs?q=1"));
+        assert!(url_html.contains("connect-src 'none'"));
+        assert!(!url_html.contains("<a href="));
+
+        let PreviewOutcome::Ready(webloc_p) = render_quicklook_preview_with_options(
+            &webloc_file,
+            None,
+            &mut reg,
+            0,
+            0,
+            "zh-CN",
+            None,
+        ) else {
+            panic!("expected ready .webloc preview");
+        };
+        assert_eq!(webloc_p.format, "webloc");
+        let webloc_html = doc_html(&reg, &webloc_p);
+        assert!(webloc_html.contains("https://rust-lang.org/"));
+        assert!(webloc_html.contains("已禁用网络请求"));
+
+        assert!(matches!(
+            render_quicklook_preview_with_options(&bad_url, None, &mut reg, 0, 0, "en-US", None),
+            PreviewOutcome::Unavailable { .. }
+        ));
+        assert!(matches!(
+            render_quicklook_preview_with_options(&bin_webloc, None, &mut reg, 0, 0, "en-US", None),
+            PreviewOutcome::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn quicklook_folder_zip_and_media_renderers_enforce_limits_and_sorting() {
+        let temp = TempDirGuard::new("folder-zip-media");
+
+        // 1. Folder preview: folders-first sorting & 40-entry cap without reading child contents.
+        let dir = temp.0.join("my.folder.v1");
+        fs::create_dir_all(dir.join("zebra_dir")).unwrap();
+        fs::create_dir_all(dir.join("alpha_dir")).unwrap();
+        for idx in 0..45 {
+            fs::write(dir.join(format!("file_{idx:02}.txt")), b"payload").unwrap();
+        }
+        let mut reg = PreviewResourceRegistry::new();
+        let PreviewOutcome::Ready(folder_p) =
+            render_quicklook_preview_with_options(&dir, None, &mut reg, 0, 0, "en-US", None)
+        else {
+            panic!("expected ready folder preview");
+        };
+        assert_eq!(folder_p.format, "folder");
+        let folder_html = doc_html(&reg, &folder_p);
+        let p_alpha_dir = folder_html.find("alpha_dir").unwrap();
+        let p_zebra_dir = folder_html.find("zebra_dir").unwrap();
+        let p_file00 = folder_html.find("file_00.txt").unwrap();
+        assert!(p_alpha_dir < p_zebra_dir && p_zebra_dir < p_file00);
+        assert!(folder_html.contains("Showing first 40 of 47 items"));
+        assert!(!folder_html.contains("file_44.txt"));
+
+        // 2. ZIP preview: up to 200 entries with truncation note.
+        let zip_path = temp.0.join("bundle.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for idx in 0..205 {
+                zip.start_file(format!("entry_{idx:03}.txt"), opts).unwrap();
+                std::io::Write::write_all(&mut zip, b"abc").unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let PreviewOutcome::Ready(zip_p) =
+            render_quicklook_preview_with_options(&zip_path, None, &mut reg, 0, 0, "en-US", None)
+        else {
+            panic!("expected ready zip preview");
+        };
+        assert_eq!(zip_p.format, "zip");
+        let zip_html = doc_html(&reg, &zip_p);
+        assert!(zip_html.contains("entry_000.txt"));
+        assert!(zip_html.contains("entry_199.txt"));
+        assert!(!zip_html.contains("entry_204.txt"));
+        assert!(zip_html.contains("Showing first 200 of 205 entries"));
+
+        // 3. Media preview: video/mp4 and audio/mpeg via PREVIEW_ORIGIN/media/<token>.
+        let mp4_path = temp.0.join("clip.mp4");
+        fs::write(
+            &mp4_path,
+            b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom",
+        )
+        .unwrap();
+        let PreviewOutcome::Ready(mp4_p) =
+            render_quicklook_preview_with_options(&mp4_path, None, &mut reg, 0, 0, "en-US", None)
+        else {
+            panic!("expected ready mp4 preview");
+        };
+        assert_eq!(mp4_p.format, "mp4");
+        let mp4_html = doc_html(&reg, &mp4_p);
+        assert!(mp4_html.contains("<video "));
+        assert!(mp4_html.contains("controls"));
+        assert!(mp4_html.contains(&format!("media-src {PREVIEW_ORIGIN};")));
+        let media_prefix = format!("src=\"{PREVIEW_ORIGIN}/media/");
+        let start = mp4_html.find(&media_prefix).expect("media url");
+        let tok = mp4_html[start + media_prefix.len()..]
+            .split('"')
+            .next()
+            .unwrap();
+        let (mime, media_bytes) = reg.get(&format!("media/{tok}")).expect("media in registry");
+        assert_eq!(mime, "video/mp4");
+        assert!(media_bytes.starts_with(b"\x00\x00\x00\x18ftyp"));
+
+        let mp3_path = temp.0.join("track.mp3");
+        fs::write(&mp3_path, b"ID3\x03\x00\x00\x00\x00\x00\x00").unwrap();
+        let PreviewOutcome::Ready(mp3_p) =
+            render_quicklook_preview_with_options(&mp3_path, None, &mut reg, 0, 0, "en-US", None)
+        else {
+            panic!("expected ready mp3 preview");
+        };
+        assert_eq!(mp3_p.format, "mp3");
+        let mp3_html = doc_html(&reg, &mp3_p);
+        assert!(mp3_html.contains("<audio "));
+        assert!(mp3_html.contains("controls"));
+
+        // 4. QuickLook extension support vs legacy Wave 1 extension support.
+        assert!(unsupported_quicklook_preview_reason_localized(&zip_path, "en-US").is_none());
+        assert!(unsupported_quicklook_preview_reason_localized(&mp4_path, "en-US").is_none());
+        assert!(unsupported_quicklook_preview_reason_localized(&dir, "en-US").is_none());
+        assert!(
+            unsupported_quicklook_preview_reason_localized(Path::new("disk.iso"), "en-US")
+                .is_some()
+        );
+        let iso_path = temp.0.join("disk.iso");
+        fs::write(&iso_path, b"not-for-text-preview").unwrap();
+        assert!(matches!(
+            render_quicklook_preview_with_options(&iso_path, None, &mut reg, 0, 0, "en-US", None),
+            PreviewOutcome::Unavailable { .. }
+        ));
+        assert!(unsupported_preview_reason(&mp4_path).is_some());
+        assert!(unsupported_preview_reason(&zip_path).is_some());
     }
 }

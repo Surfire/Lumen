@@ -11,7 +11,7 @@
 <body>
   <div id="settings-shell" class="settings-shell">
     <!-- Left Sidebar (210px Warm Editorial) -->
-    <aside class="settings-sidebar" aria-label="设置导航">
+    <aside class="settings-sidebar" aria-label="设置导航" data-aria-zh="设置导航" data-aria-en="Settings navigation">
       <div class="sidebar-brand">
         <img class="sidebar-logo" src="/lumen-icon.png" alt="Lumen" width="32" height="32" />
         <div class="sidebar-brand-text">
@@ -107,7 +107,7 @@
               <div class="split-grid">
                 <div class="well">
                   <div class="well-kicker" data-i18n-zh="外观主题" data-i18n-en="APPEARANCE">外观主题</div>
-                  <div id="theme-segmented" class="segmented" role="group" aria-label="外观主题">
+                  <div id="theme-segmented" class="segmented" role="group" aria-label="外观主题" data-aria-zh="外观主题" data-aria-en="Appearance theme">
                     <button type="button" class="seg-btn" data-theme="system" data-i18n-zh="跟随系统" data-i18n-en="System">跟随系统</button>
                     <button type="button" class="seg-btn" data-theme="light" data-i18n-zh="浅色" data-i18n-en="Light">浅色</button>
                     <button type="button" class="seg-btn" data-theme="dark" data-i18n-zh="深色" data-i18n-en="Dark">深色</button>
@@ -115,7 +115,7 @@
                 </div>
                 <div class="well">
                   <div class="well-kicker" data-i18n-zh="界面语言" data-i18n-en="LANGUAGE">界面语言</div>
-                  <select id="locale-select" class="field-select" aria-label="界面语言">
+                  <select id="locale-select" class="field-select" aria-label="界面语言" data-aria-zh="界面语言" data-aria-en="Interface language">
                     <option value="" data-i18n-zh="跟随系统" data-i18n-en="System">跟随系统</option>
                     <option value="zh-CN">简体中文</option>
                     <option value="en-US">English</option>
@@ -125,12 +125,23 @@
               <div class="well">
                 <div class="well-kicker" data-i18n-zh="文件默认动作" data-i18n-en="DEFAULT FILE ACTION">文件默认动作</div>
                 <div class="row-between">
-                  <div id="file-action-segmented" class="segmented" role="group" aria-label="文件默认动作">
+                  <div id="file-action-segmented" class="segmented" role="group" aria-label="文件默认动作" data-aria-zh="文件默认动作" data-aria-en="Default file action">
                     <button type="button" class="seg-btn" data-file-action="open" data-i18n-zh="直接打开" data-i18n-en="Open File">直接打开</button>
                     <button type="button" class="seg-btn" data-file-action="reveal" data-i18n-zh="在资源管理器中显示" data-i18n-en="Reveal in Explorer">在资源管理器中显示</button>
                   </div>
                 </div>
                 <p class="note" data-i18n-zh="按 Enter 执行默认动作，Ctrl+Enter 互换另一项；文件夹与应用始终直接打开。" data-i18n-en="Enter runs the default action and Ctrl+Enter swaps to the other. Folders and apps always open directly.">按 Enter 执行默认动作，Ctrl+Enter 互换另一项；文件夹与应用始终直接打开。</p>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="explorer-quicklook-toggle" class="row-label" data-i18n-zh="资源管理器与桌面空格快速预览" data-i18n-en="Explorer &amp; Desktop Spacebar QuickLook">资源管理器与桌面空格快速预览</label>
+                    <div class="row-sub" data-i18n-zh="仅在资源管理器或桌面选中文件列表时按空格触发，绝不在输入、重命名或搜索时误触。" data-i18n-en="Only triggers on Explorer or Desktop file lists; never interferes while typing, renaming, or searching.">仅在资源管理器或桌面选中文件列表时按空格触发，绝不在输入、重命名或搜索时误触。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="explorer-quicklook-toggle" type="checkbox" checked />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
               </div>
             </article>
 
@@ -229,9 +240,12 @@
             </header>
 
             <article class="card">
-              <div class="card-header">
+              <div class="card-header card-header--wrap">
                 <h2 class="card-title" data-i18n-zh="索引状态" data-i18n-en="Index Status">索引状态</h2>
-                <button id="index-reindex-btn" class="btn btn-secondary" type="button" data-i18n-zh="立即重建索引" data-i18n-en="Reindex Now">立即重建索引</button>
+                <div class="btn-row">
+                  <button id="index-semantic-badge" class="badge badge-btn" type="button" aria-label="切换至 AI 与语义模型设置" data-aria-zh="切换至 AI 与语义模型设置" data-aria-en="Open AI &amp; semantic model settings"></button>
+                  <button id="index-reindex-btn" class="btn btn-secondary" type="button" data-i18n-zh="立即重建索引" data-i18n-en="Reindex Now">立即重建索引</button>
+                </div>
               </div>
               <div class="well">
                 <div class="row-between">
@@ -242,6 +256,34 @@
                   <span id="index-total-pill" class="badge"></span>
                 </div>
                 <div id="index-status-msg" class="row-sub" hidden></div>
+              </div>
+              <div id="index-pipeline-progress" class="well pipeline-well" hidden>
+                <div class="row-between">
+                  <span class="well-kicker" data-i18n-zh="实时索引管线" data-i18n-en="LIVE INDEXING PIPELINE">实时索引管线</span>
+                  <button id="index-pause-resume-btn" class="btn btn-secondary btn-sm" type="button" data-i18n-zh="暂停索引" data-i18n-en="Pause Indexing">暂停索引</button>
+                </div>
+                <div id="pipeline-content-row" class="pipeline-row" hidden>
+                  <div class="row-between">
+                    <span class="pipeline-label" data-i18n-zh="正文提取" data-i18n-en="Content Extraction">正文提取</span>
+                    <span id="pipeline-content-text" class="pipeline-meta"></span>
+                  </div>
+                  <progress id="pipeline-content-bar" class="progress-bar" max="100" value="0"></progress>
+                  <div id="pipeline-content-err" class="alert-banner alert-err" hidden></div>
+                </div>
+                <div id="pipeline-semantic-row" class="pipeline-row" hidden>
+                  <div class="row-between">
+                    <span id="pipeline-semantic-label" class="pipeline-label" data-i18n-zh="语义向量" data-i18n-en="Semantic Vectors">语义向量</span>
+                    <span id="pipeline-semantic-text" class="pipeline-meta"></span>
+                  </div>
+                  <progress id="pipeline-semantic-bar" class="progress-bar" max="100" value="0"></progress>
+                  <div id="pipeline-semantic-err" class="alert-banner alert-err" hidden></div>
+                </div>
+                <div id="pipeline-image-row" class="pipeline-row" hidden>
+                  <div class="row-between">
+                    <span class="pipeline-label" data-i18n-zh="图像向量" data-i18n-en="Image Vectors">图像向量</span>
+                    <span id="pipeline-image-text" class="pipeline-meta"></span>
+                  </div>
+                </div>
               </div>
             </article>
 
@@ -289,6 +331,17 @@
                     <div id="ocr-languages-list" class="pill-row"></div>
                   </div>
                 </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="scope-enable-code-toggle" class="row-label" data-i18n-zh="包含源代码" data-i18n-en="Include Source Code">包含源代码</label>
+                    <div class="row-sub" data-i18n-zh="将常见源代码文件（.rs、.ts、.py、.swift 等）纳入正文全文索引。" data-i18n-en="Include common source code files (.rs, .ts, .py, .swift, etc.) in document content indexing.">将常见源代码文件（.rs、.ts、.py、.swift 等）纳入正文全文索引。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="scope-enable-code-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
               </div>
 
               <div class="folder-group">
@@ -297,7 +350,60 @@
                   <button id="add-scope-content-btn" class="btn btn-secondary" type="button" data-i18n-zh="+ 添加目录…" data-i18n-en="+ Add Folder…">+ 添加目录…</button>
                 </div>
                 <div id="scope-content-list" class="well list-stack"></div>
+                <div id="scope-preview-wrap" class="well scope-preview-well" hidden>
+                  <div class="row-between">
+                    <span class="well-kicker" data-i18n-zh="正文范围预览" data-i18n-en="CONTENT SCOPE PREVIEW">正文范围预览</span>
+                    <span id="scope-preview-total" class="badge"></span>
+                  </div>
+                  <div id="scope-preview-summary" class="scope-preview-summary"></div>
+                  <div id="scope-noise-wrap" class="scope-noise-wrap" hidden>
+                    <div class="row-sub" data-i18n-zh="点击一键排除噪音子目录：" data-i18n-en="One-click exclude noisy subfolders:">点击一键排除噪音子目录：</div>
+                    <div id="scope-noise-list" class="pill-row"></div>
+                  </div>
+                </div>
               </div>
+
+              <details id="scope-advanced-filters" class="disclosure">
+                <summary data-i18n-zh="高级过滤规则…" data-i18n-en="Advanced Filter Rules…">高级过滤规则…</summary>
+                <div class="disclosure-body">
+                  <div class="well form-stack">
+                    <div class="well-kicker" data-i18n-zh="正文文件类型" data-i18n-en="CONTENT CATEGORIES">正文文件类型</div>
+                    <div class="filter-checks-grid">
+                      <label class="check-row">
+                        <input id="scope-filter-pdf" type="checkbox" checked />
+                        <span data-i18n-zh="PDF 文档" data-i18n-en="PDF Documents">PDF 文档</span>
+                      </label>
+                      <label class="check-row">
+                        <input id="scope-filter-docx" type="checkbox" checked />
+                        <span data-i18n-zh="Office 文档 (DOCX/XLSX/PPTX)" data-i18n-en="Office (DOCX/XLSX/PPTX)">Office 文档 (DOCX/XLSX/PPTX)</span>
+                      </label>
+                      <label class="check-row">
+                        <input id="scope-filter-text" type="checkbox" checked />
+                        <span data-i18n-zh="纯文本与 Markdown" data-i18n-en="Plain Text &amp; Markdown">纯文本与 Markdown</span>
+                      </label>
+                      <label class="check-row">
+                        <input id="scope-filter-images" type="checkbox" checked />
+                        <span data-i18n-zh="图片文件" data-i18n-en="Images">图片文件</span>
+                      </label>
+                    </div>
+                    <div class="hairline"></div>
+                    <div class="split-grid">
+                      <div class="field-group">
+                        <label for="scope-allow-ext" class="field-label" data-i18n-zh="额外允许扩展名（逗号分隔）" data-i18n-en="Extra Allowed Extensions (comma-separated)">额外允许扩展名（逗号分隔）</label>
+                        <input id="scope-allow-ext" class="field-input" type="text" placeholder="org, tex, rst" />
+                      </div>
+                      <div class="field-group">
+                        <label for="scope-deny-ext" class="field-label" data-i18n-zh="排除扩展名（逗号分隔）" data-i18n-en="Excluded Extensions (comma-separated)">排除扩展名（逗号分隔）</label>
+                        <input id="scope-deny-ext" class="field-input" type="text" placeholder="log, tmp, map" />
+                      </div>
+                    </div>
+                    <div class="field-group">
+                      <label for="scope-deny-folders" class="field-label" data-i18n-zh="排除子目录名（逗号分隔）" data-i18n-en="Excluded Subfolder Names (comma-separated)">排除子目录名（逗号分隔）</label>
+                      <input id="scope-deny-folders" class="field-input" type="text" placeholder="node_modules, target, dist" />
+                    </div>
+                  </div>
+                </div>
+              </details>
 
               <div class="folder-group">
                 <div class="folder-group-header">
@@ -400,7 +506,7 @@
                     <label for="gemma-mirror-select" class="row-label" data-i18n-zh="模型下载镜像源" data-i18n-en="Download Mirror">模型下载镜像源</label>
                     <div class="row-sub" data-i18n-zh="下载受限时可切换至国内镜像，或导入离线模型文件。" data-i18n-en="Switch mirror if downloads are slow, or import local model files offline.">下载受限时可切换至国内镜像，或导入离线模型文件。</div>
                   </div>
-                  <select id="gemma-mirror-select" class="field-select" aria-label="模型下载镜像源">
+                  <select id="gemma-mirror-select" class="field-select" aria-label="模型下载镜像源" data-aria-zh="模型下载镜像源" data-aria-en="Model download mirror">
                     <option value="huggingface">HuggingFace</option>
                     <option value="hf_mirror" data-i18n-zh="HF-Mirror (国内镜像)" data-i18n-en="HF-Mirror (China Mirror)">HF-Mirror (国内镜像)</option>
                   </select>
@@ -435,7 +541,7 @@
                   <div class="well form-stack">
                     <div class="row-between">
                       <label for="embedding-backend-select" class="row-label" data-i18n-zh="文本向量后端" data-i18n-en="Embedding Backend">文本向量后端</label>
-                      <select id="embedding-backend-select" class="field-select" aria-label="文本向量后端">
+                      <select id="embedding-backend-select" class="field-select" aria-label="文本向量后端" data-aria-zh="文本向量后端" data-aria-en="Text embedding backend">
                         <option value="gemma" data-i18n-zh="内置 EmbeddingGemma 2（支持搜图）" data-i18n-en="Local EmbeddingGemma 2">内置 EmbeddingGemma 2（支持搜图）</option>
                         <option value="local_openai" data-i18n-zh="本地 OpenAI 兼容服务" data-i18n-en="Local OpenAI-Compatible">本地 OpenAI 兼容服务</option>
                       </select>
@@ -470,7 +576,7 @@
                     <div class="row-label" data-i18n-zh="默认翻译目标语言" data-i18n-en="Default Target Language">默认翻译目标语言</div>
                     <div class="row-sub" data-i18n-zh="当未在 tr 命令中显式指定目标语言时使用。" data-i18n-en="Used when no explicit target language is specified in tr.">当未在 tr 命令中显式指定目标语言时使用。</div>
                   </div>
-                  <select id="ai-default-target-lang" class="field-select" aria-label="默认翻译目标语言">
+                  <select id="ai-default-target-lang" class="field-select" aria-label="默认翻译目标语言" data-aria-zh="默认翻译目标语言" data-aria-en="Default translation target language">
                     <option value="simplified_chinese">简体中文 (zh-CN)</option>
                     <option value="traditional_chinese">繁體中文 (zh-TW)</option>
                     <option value="english">English</option>
@@ -716,19 +822,63 @@
             </header>
 
             <article class="card">
-              <div class="card-header">
-                <h2 class="card-title" data-i18n-zh="索引概览" data-i18n-en="Index Summary">索引概览</h2>
+              <div class="card-header card-header--wrap">
+                <div class="status-inline">
+                  <h2 class="card-title" data-i18n-zh="索引概览" data-i18n-en="Index Summary">索引概览</h2>
+                  <span id="about-index-state" class="badge"></span>
+                </div>
                 <button id="about-reindex-btn" class="btn btn-secondary" type="button" data-i18n-zh="立即重建索引" data-i18n-en="Reindex Now">立即重建索引</button>
+              </div>
+              <div class="metric-grid-4">
+                <div class="metric-card">
+                  <span class="metric-label" data-i18n-zh="索引项目" data-i18n-en="Indexed Items">索引项目</span>
+                  <span id="about-index-count" class="metric-card-value">0</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label" data-i18n-zh="已索引正文" data-i18n-en="Indexed Documents">已索引正文</span>
+                  <span id="about-docs-count" class="metric-card-value">0</span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label" data-i18n-zh="语义向量" data-i18n-en="Semantic Chunks">语义向量</span>
+                  <span id="about-semantic-count" class="metric-card-value">0</span>
+                  <span id="about-semantic-sub" class="metric-card-sub" hidden></span>
+                </div>
+                <div class="metric-card">
+                  <span class="metric-label" data-i18n-zh="仅在线文件" data-i18n-en="Online-Only Files">仅在线文件</span>
+                  <span id="about-placeholders-count" class="metric-card-value">0</span>
+                  <span id="about-images-sub" class="metric-card-sub" hidden></span>
+                </div>
+              </div>
+              <div id="about-warnings-well" class="well" hidden>
+                <div id="about-warn-unreadable-row" class="row-between" hidden>
+                  <span class="row-label" data-i18n-zh="无法访问" data-i18n-en="Unreadable">无法访问</span>
+                  <span id="about-warn-unreadable-val" class="badge badge-warn">0</span>
+                </div>
+                <div id="about-warn-unverified-row" class="row-between" hidden>
+                  <span class="row-label" data-i18n-zh="暂不可访问" data-i18n-en="Temporarily Unreachable">暂不可访问</span>
+                  <span id="about-warn-unverified-val" class="badge badge-warn">0</span>
+                </div>
+                <div id="about-warn-docs-row" class="row-between" hidden>
+                  <span class="row-label" data-i18n-zh="正文未读取" data-i18n-en="Documents Not Read">正文未读取</span>
+                  <span id="about-warn-docs-val" class="badge badge-warn">0</span>
+                </div>
               </div>
               <div class="well">
                 <div class="row-between">
-                  <span class="row-label" data-i18n-zh="运行状态" data-i18n-en="Status">运行状态</span>
-                  <span id="about-index-state" class="badge"></span>
+                  <div class="status-inline">
+                    <span class="row-label" data-i18n-zh="文件变更监听" data-i18n-en="File Watcher">文件变更监听</span>
+                    <span id="about-watcher-pill" class="badge"></span>
+                  </div>
+                  <button id="about-restart-watcher-btn" class="btn btn-secondary btn-sm" type="button" hidden data-i18n-zh="重新启动监听" data-i18n-en="Restart Watcher">重新启动监听</button>
                 </div>
-                <div class="hairline"></div>
-                <div class="row-between">
-                  <span class="row-label" data-i18n-zh="已索引条目" data-i18n-en="Total Indexed Items">已索引条目</span>
-                  <span id="about-index-count" class="mono-value">0</span>
+                <div id="about-watcher-error" class="alert-banner alert-err" hidden></div>
+                <div id="about-scan-progress-wrap" class="pipeline-row" hidden>
+                  <div class="hairline"></div>
+                  <div class="row-between">
+                    <span id="about-scan-phase" class="pipeline-label"></span>
+                    <span id="about-scan-meta" class="pipeline-meta"></span>
+                  </div>
+                  <progress id="about-scan-bar" class="progress-bar" max="100"></progress>
                 </div>
                 <div id="about-index-msg-wrap" hidden>
                   <div class="hairline"></div>
@@ -791,10 +941,17 @@
                     <label for="update-channel-select" class="row-label" data-i18n-zh="更新通道" data-i18n-en="Update Channel">更新通道</label>
                     <div class="row-sub" data-i18n-zh="仅接收正式发布版本，或提前体验 RC 测试版本。" data-i18n-en="Stay on GA releases or opt into RC/Beta test builds.">仅接收正式发布版本，或提前体验 RC 测试版本。</div>
                   </div>
-                  <select id="update-channel-select" class="field-select" aria-label="更新通道">
+                  <select id="update-channel-select" class="field-select" aria-label="更新通道" data-aria-zh="更新通道" data-aria-en="Update channel">
                     <option value="stable" data-i18n-zh="仅正式版" data-i18n-en="Stable Only">仅正式版</option>
                     <option value="prerelease" data-i18n-zh="包含测试版 (RC)" data-i18n-en="Include Pre-releases">包含测试版 (RC)</option>
                   </select>
+                </div>
+                <div id="update-last-check-row" hidden>
+                  <div class="hairline"></div>
+                  <div class="row-between">
+                    <span class="row-label" data-i18n-zh="上次检查时间" data-i18n-en="Last Checked">上次检查时间</span>
+                    <span id="update-last-check-val" class="row-sub"></span>
+                  </div>
                 </div>
                 <div id="update-notes-wrap" hidden>
                   <div class="hairline"></div>
@@ -850,7 +1007,7 @@
             </article>
 
             <div class="about-colophon-wrap">
-              <div id="about-colophon" class="about-colophon" aria-label="用爱和 Gemini 打造">
+              <div id="about-colophon" class="about-colophon" aria-label="用爱和 Gemini 打造" data-aria-zh="用爱和 Gemini 打造" data-aria-en="Built with love and Gemini">
                 <svg class="about-colophon-heart" viewBox="0 0 16 16" aria-hidden="true">
                   <path d="M8 13.7s-5.3-3.3-5.3-7.1A3.1 3.1 0 0 1 8 4.4a3.1 3.1 0 0 1 5.3 2.2c0 3.8-5.3 7.1-5.3 7.1Z" fill="currentColor" />
                 </svg>

@@ -1166,7 +1166,7 @@ pub fn preview_content_scope(
     } else {
         roots
             .iter()
-            .map(|root| absolute(root))
+            .map(|root| absolute(root).map(|p| crate::platform::filesystem_spelling(&p)))
             .collect::<Result<_>>()?
     };
     roots.retain(|root| !crate::is_volume_root(root));

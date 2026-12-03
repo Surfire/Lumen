@@ -108,6 +108,7 @@
     themeSegmented: document.getElementById("theme-segmented"),
     localeSelect: document.getElementById("locale-select"),
     fileActionSegmented: document.getElementById("file-action-segmented"),
+    explorerQuicklookToggle: document.getElementById("explorer-quicklook-toggle"),
     selectionEnabledToggle: document.getElementById("selection-enabled-toggle"),
     clipboardEnabledToggle: document.getElementById("clipboard-enabled-toggle"),
     clipboardLimitRange: document.getElementById("clipboard-limit-range"),
@@ -122,19 +123,47 @@
     currencyAutoToggle: document.getElementById("currency-auto-toggle"),
     currencyRefreshBtn: document.getElementById("currency-refresh-btn"),
     currencyUpdatedLabel: document.getElementById("currency-updated-label"),
+    indexSemanticBadge: document.getElementById("index-semantic-badge"),
     indexReindexBtn: document.getElementById("index-reindex-btn"),
     indexStatusDot: document.getElementById("index-status-dot"),
     indexStatusSummary: document.getElementById("index-status-summary"),
     indexTotalPill: document.getElementById("index-total-pill"),
     indexStatusMsg: document.getElementById("index-status-msg"),
+    indexPipelineProgress: document.getElementById("index-pipeline-progress"),
+    indexPauseResumeBtn: document.getElementById("index-pause-resume-btn"),
+    pipelineContentRow: document.getElementById("pipeline-content-row"),
+    pipelineContentText: document.getElementById("pipeline-content-text"),
+    pipelineContentBar: document.getElementById("pipeline-content-bar"),
+    pipelineContentErr: document.getElementById("pipeline-content-err"),
+    pipelineSemanticRow: document.getElementById("pipeline-semantic-row"),
+    pipelineSemanticLabel: document.getElementById("pipeline-semantic-label"),
+    pipelineSemanticText: document.getElementById("pipeline-semantic-text"),
+    pipelineSemanticBar: document.getElementById("pipeline-semantic-bar"),
+    pipelineSemanticErr: document.getElementById("pipeline-semantic-err"),
+    pipelineImageRow: document.getElementById("pipeline-image-row"),
+    pipelineImageText: document.getElementById("pipeline-image-text"),
     scopeDocumentsToggle: document.getElementById("scope-documents-toggle"),
     scopeEnableImagesToggle: document.getElementById("scope-enable-images-toggle"),
     scopeImageOcrToggle: document.getElementById("scope-image-ocr-toggle"),
+    scopeEnableCodeToggle: document.getElementById("scope-enable-code-toggle"),
     ocrLanguagesList: document.getElementById("ocr-languages-list"),
     addScopeContentBtn: document.getElementById("add-scope-content-btn"),
     addScopeAllowBtn: document.getElementById("add-scope-allow-btn"),
     addScopeDenyBtn: document.getElementById("add-scope-deny-btn"),
     scopeContentList: document.getElementById("scope-content-list"),
+    scopePreviewWrap: document.getElementById("scope-preview-wrap"),
+    scopePreviewTotal: document.getElementById("scope-preview-total"),
+    scopePreviewSummary: document.getElementById("scope-preview-summary"),
+    scopeNoiseWrap: document.getElementById("scope-noise-wrap"),
+    scopeNoiseList: document.getElementById("scope-noise-list"),
+    scopeAdvancedFilters: document.getElementById("scope-advanced-filters"),
+    scopeFilterPdf: document.getElementById("scope-filter-pdf"),
+    scopeFilterDocx: document.getElementById("scope-filter-docx"),
+    scopeFilterText: document.getElementById("scope-filter-text"),
+    scopeFilterImages: document.getElementById("scope-filter-images"),
+    scopeAllowExt: document.getElementById("scope-allow-ext"),
+    scopeDenyExt: document.getElementById("scope-deny-ext"),
+    scopeDenyFolders: document.getElementById("scope-deny-folders"),
     scopeAllowList: document.getElementById("scope-allow-list"),
     scopeDenyList: document.getElementById("scope-deny-list"),
     scopeRootsWrap: document.getElementById("scope-roots-wrap"),
@@ -217,6 +246,25 @@
     aboutReindexBtn: document.getElementById("about-reindex-btn"),
     aboutIndexState: document.getElementById("about-index-state"),
     aboutIndexCount: document.getElementById("about-index-count"),
+    aboutDocsCount: document.getElementById("about-docs-count"),
+    aboutSemanticCount: document.getElementById("about-semantic-count"),
+    aboutSemanticSub: document.getElementById("about-semantic-sub"),
+    aboutPlaceholdersCount: document.getElementById("about-placeholders-count"),
+    aboutImagesSub: document.getElementById("about-images-sub"),
+    aboutWarningsWell: document.getElementById("about-warnings-well"),
+    aboutWarnUnreadableRow: document.getElementById("about-warn-unreadable-row"),
+    aboutWarnUnreadableVal: document.getElementById("about-warn-unreadable-val"),
+    aboutWarnUnverifiedRow: document.getElementById("about-warn-unverified-row"),
+    aboutWarnUnverifiedVal: document.getElementById("about-warn-unverified-val"),
+    aboutWarnDocsRow: document.getElementById("about-warn-docs-row"),
+    aboutWarnDocsVal: document.getElementById("about-warn-docs-val"),
+    aboutWatcherPill: document.getElementById("about-watcher-pill"),
+    aboutRestartWatcherBtn: document.getElementById("about-restart-watcher-btn"),
+    aboutWatcherError: document.getElementById("about-watcher-error"),
+    aboutScanProgressWrap: document.getElementById("about-scan-progress-wrap"),
+    aboutScanPhase: document.getElementById("about-scan-phase"),
+    aboutScanMeta: document.getElementById("about-scan-meta"),
+    aboutScanBar: document.getElementById("about-scan-bar"),
     aboutIndexMsgWrap: document.getElementById("about-index-msg-wrap"),
     aboutIndexMsg: document.getElementById("about-index-msg"),
     diagnosisPickBtn: document.getElementById("diagnosis-pick-btn"),
@@ -230,6 +278,8 @@
     updateCurrentVersion: document.getElementById("update-current-version"),
     autoCheckUpdatesToggle: document.getElementById("auto-check-updates-toggle"),
     updateChannelSelect: document.getElementById("update-channel-select"),
+    updateLastCheckRow: document.getElementById("update-last-check-row"),
+    updateLastCheckVal: document.getElementById("update-last-check-val"),
     updateNotesWrap: document.getElementById("update-notes-wrap"),
     updateNotesBody: document.getElementById("update-notes-body"),
     updateShaWrap: document.getElementById("update-sha-wrap"),
@@ -252,6 +302,7 @@
   let activeTab = "general";
   let snapshot = {
     app_version: "1.0.0",
+    app_build: "",
     theme_mode: "system",
     dark_mode: null,
     locale: null,
@@ -269,7 +320,9 @@
     bookmarks_enabled: true,
     currency_auto_refresh: true,
     currency_updated_at: null,
+    explorer_quicklook_enabled: true,
     snippets: [],
+    pending_snippet_prefill: null,
     index_scope: {
       roots: [],
       allow: [],
@@ -278,7 +331,15 @@
       content_roots: [],
       image_ocr: false,
       enable_images: true,
+      enable_code: false,
+      enable_pdf: true,
+      enable_docx: true,
+      enable_text: true,
+      allow_extensions: [],
+      deny_extensions: [],
+      deny_folders: [],
     },
+    content_scope_preview: null,
     index_status: null,
     file_diagnosis: null,
     external_volumes: [],
@@ -288,6 +349,7 @@
     gemma_semantic_enabled: false,
     auto_check_updates: true,
     update_channel: "stable",
+    last_update_check_at: null,
     gemma_status: {
       vulkan_available: false,
       gpu_name: null,
@@ -339,6 +401,9 @@
   let localOpenAiDisclosureTouched = false;
   let clipboardDebounceTimer = null;
   let toastTimer = null;
+  let lastAppliedSnippetPrefill = null;
+  let scopePreviewDebounceTimer = null;
+  let lastScopePreviewRequestKey = "";
 
   function hasWebViewBridge() {
     return Boolean(
@@ -370,6 +435,41 @@
     );
   }
 
+  function normalizeExtensionToken(raw) {
+    return String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^\.+/, "")
+      .replace(/[^a-z0-9_+-]/g, "");
+  }
+
+  function parseExtensionList(raw) {
+    const out = [];
+    const seen = new Set();
+    for (const part of String(raw || "").split(/[,，;\s]+/)) {
+      const ext = normalizeExtensionToken(part);
+      if (ext && !seen.has(ext)) {
+        seen.add(ext);
+        out.push(ext);
+      }
+    }
+    return out;
+  }
+
+  function parseFolderNameList(raw) {
+    const out = [];
+    const seen = new Set();
+    for (const part of String(raw || "").split(/[,，;\n]+/)) {
+      const name = part.trim();
+      const key = name.toLowerCase();
+      if (name && !seen.has(key)) {
+        seen.add(key);
+        out.push(name);
+      }
+    }
+    return out;
+  }
+
   function cloneScope(scope) {
     const s = scope || {};
     return {
@@ -380,12 +480,73 @@
       content_roots: Array.isArray(s.content_roots) ? [...s.content_roots] : [],
       image_ocr: Boolean(s.image_ocr),
       enable_images: s.enable_images === undefined ? true : Boolean(s.enable_images),
+      enable_code: Boolean(s.enable_code),
+      enable_pdf: s.enable_pdf === undefined ? true : Boolean(s.enable_pdf),
+      enable_docx: s.enable_docx === undefined ? true : Boolean(s.enable_docx),
+      enable_text: s.enable_text === undefined ? true : Boolean(s.enable_text),
+      allow_extensions: Array.isArray(s.allow_extensions) ? [...s.allow_extensions] : [],
+      deny_extensions: Array.isArray(s.deny_extensions) ? [...s.deny_extensions] : [],
+      deny_folders: Array.isArray(s.deny_folders) ? [...s.deny_folders] : [],
     };
+  }
+
+  function requestContentScopePreview(force) {
+    if (!Array.isArray(scopeDraft.content_roots) || scopeDraft.content_roots.length === 0) {
+      lastScopePreviewRequestKey = "";
+      return;
+    }
+    const payload = cloneScope(scopeDraft);
+    const key = JSON.stringify([
+      payload.content_roots,
+      payload.enable_code,
+      payload.enable_pdf,
+      payload.enable_docx,
+      payload.enable_text,
+      payload.enable_images,
+      payload.allow_extensions,
+      payload.deny_extensions,
+      payload.deny_folders,
+    ]);
+    if (!force && key === lastScopePreviewRequestKey) return;
+    lastScopePreviewRequestKey = key;
+    postToHost({ type: "request_content_scope_preview", scope: payload });
+  }
+
+  function scheduleContentScopePreview(force) {
+    if (scopePreviewDebounceTimer) {
+      clearTimeout(scopePreviewDebounceTimer);
+    }
+    scopePreviewDebounceTimer = setTimeout(() => {
+      scopePreviewDebounceTimer = null;
+      requestContentScopePreview(force);
+    }, 240);
   }
 
   function normalizedAppVersion() {
     const raw = String(snapshot.app_version || "1.0.0").trim().replace(/^v/i, "");
     return raw || "1.0.0";
+  }
+
+  function formattedAppVersionWithBuild() {
+    const ver = normalizedAppVersion();
+    const build = String(snapshot.app_build || "").trim();
+    return /^\d+$/.test(build) ? `v${ver} (${build})` : `v${ver}`;
+  }
+
+  function formatDurationMs(rawMs) {
+    const ms = Number(rawMs);
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    const totalSec = Math.round(ms / 1000);
+    if (totalSec < 1) return t("< 1 秒", "< 1s");
+    if (totalSec < 60) return t(`${totalSec} 秒`, `${totalSec}s`);
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    if (mins < 60) {
+      return secs > 0 ? t(`${mins} 分 ${secs} 秒`, `${mins}m ${secs}s`) : t(`${mins} 分`, `${mins}m`);
+    }
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return t(`${hrs} 小时 ${remMins} 分`, `${hrs}h ${remMins}m`);
   }
 
   function normalizeTab(rawHash) {
@@ -425,6 +586,58 @@
         window.location.hash = tab;
       }
     }
+
+    if (tab === "index" && Array.isArray(scopeDraft.content_roots) && scopeDraft.content_roots.length > 0) {
+      requestContentScopePreview(false);
+    }
+  }
+
+  function switchTab(tabName) {
+    setActiveTab(tabName, true);
+  }
+
+  function applyLocale() {
+    dom.root.lang = isZh() ? "zh-CN" : "en";
+    document.title = t("Lumen 偏好设置", "Lumen Settings");
+    dom.sidebarHeading.textContent = t("偏好设置", "Preferences");
+
+    document.querySelectorAll("[data-i18n-zh]").forEach((el) => {
+      const zhVal = el.getAttribute("data-i18n-zh");
+      const enVal = el.getAttribute("data-i18n-en");
+      el.textContent = isZh() ? zhVal : enVal;
+    });
+
+    document.querySelectorAll("[data-aria-zh]").forEach((el) => {
+      const zhVal = el.getAttribute("data-aria-zh");
+      const enVal = el.getAttribute("data-aria-en");
+      el.setAttribute("aria-label", isZh() ? zhVal : enVal);
+    });
+
+    const verWithBuild = formattedAppVersionWithBuild();
+    const verPlain = verWithBuild.replace(/^v/i, "");
+    if (dom.sidebarVersion) {
+      dom.sidebarVersion.textContent = verWithBuild;
+    }
+    if (dom.aboutMeta) {
+      dom.aboutMeta.textContent = t(
+        `版本 ${verPlain} · Windows 原生搜索启动器 · MIT 许可证`,
+        `Version ${verPlain} · Native Windows Launcher · MIT License`
+      );
+    }
+
+    if (dom.aboutColophonSuffix) {
+      dom.aboutColophonSuffix.hidden = !isZh();
+    }
+    if (dom.aboutColophon) {
+      dom.aboutColophon.setAttribute("aria-label", t("用爱和 Gemini 打造", "Built with love and Gemini"));
+    }
+
+    dom.aiApikeyInput.placeholder = t("留空则保留已保存的密钥", "Leave blank to keep saved key");
+    dom.snippetTitleInput.placeholder = t("留空则取正文首行", "Optional; defaults to first line");
+    dom.snippetContentInput.placeholder = t(
+      "输入短语正文，点击上方变量按钮可插入动态占位符…",
+      "Enter snippet body. Click variable chips above to insert placeholders…"
+    );
   }
 
   function applyThemeAndLocale() {
@@ -448,40 +661,7 @@
       dom.root.classList.remove("dark", "theme-light");
     }
 
-    dom.root.lang = isZh() ? "zh-CN" : "en";
-    document.title = t("Lumen 偏好设置", "Lumen Settings");
-    dom.sidebarHeading.textContent = t("偏好设置", "Preferences");
-
-    document.querySelectorAll("[data-i18n-zh]").forEach((el) => {
-      const zhVal = el.getAttribute("data-i18n-zh");
-      const enVal = el.getAttribute("data-i18n-en");
-      el.textContent = isZh() ? zhVal : enVal;
-    });
-
-    const ver = normalizedAppVersion();
-    if (dom.sidebarVersion) {
-      dom.sidebarVersion.textContent = "v" + ver;
-    }
-    if (dom.aboutMeta) {
-      dom.aboutMeta.textContent = t(
-        `版本 ${ver} · Windows 原生搜索启动器 · MIT 许可证`,
-        `Version ${ver} · Native Windows Launcher · MIT License`
-      );
-    }
-
-    if (dom.aboutColophonSuffix) {
-      dom.aboutColophonSuffix.hidden = !isZh();
-    }
-    if (dom.aboutColophon) {
-      dom.aboutColophon.setAttribute("aria-label", t("用爱和 Gemini 打造", "Built with love and Gemini"));
-    }
-
-    dom.aiApikeyInput.placeholder = t("留空则保留已保存的密钥", "Leave blank to keep saved key");
-    dom.snippetTitleInput.placeholder = t("留空则取正文首行", "Optional; defaults to first line");
-    dom.snippetContentInput.placeholder = t(
-      "输入短语正文，点击上方变量按钮可插入动态占位符…",
-      "Enter snippet body. Click variable chips above to insert placeholders…"
-    );
+    applyLocale();
   }
 
   function showToast(message, isError) {
@@ -613,6 +793,10 @@
     dom.fileActionSegmented.querySelectorAll(".seg-btn").forEach((btn) => {
       btn.classList.toggle("is-active", btn.dataset.fileAction === activeFileAction);
     });
+
+    if (dom.explorerQuicklookToggle) {
+      dom.explorerQuicklookToggle.checked = snapshot.explorer_quicklook_enabled !== false;
+    }
 
     dom.selectionEnabledToggle.checked = Boolean(snapshot.selection_enabled);
     dom.clipboardEnabledToggle.checked = Boolean(snapshot.clipboard_enabled);
@@ -768,12 +952,29 @@
 
   function renderIndexStatusUI() {
     const idx = snapshot.index_status || { ready: true, indexing: false, total_items: 0, message: null };
-    const dotClass = idx.indexing ? "is-indexing" : idx.ready ? "" : "is-pending";
-    const summaryText = idx.indexing
-      ? t("正在建立索引…", "Indexing in progress…")
-      : idx.ready
-        ? t("索引已就绪", "Index ready")
-        : t("索引准备中", "Preparing index");
+    const contentCov = idx.content_coverage || null;
+    const semCov = idx.semantic_coverage || null;
+    const imgCov = idx.image_coverage || null;
+    const isPaused = Boolean(
+      idx.indexing_paused ||
+      (contentCov && contentCov.paused) ||
+      (semCov && semCov.paused)
+    );
+
+    const dotClass = isPaused
+      ? "is-pending"
+      : idx.indexing
+        ? "is-indexing"
+        : idx.ready
+          ? ""
+          : "is-pending";
+    const summaryText = isPaused
+      ? t("索引已暂停", "Indexing paused")
+      : idx.indexing
+        ? t("正在建立索引…", "Indexing in progress…")
+        : idx.ready
+          ? t("索引已就绪", "Index ready")
+          : t("索引准备中", "Preparing index");
 
     dom.sidebarStatusDot.className = "status-dot " + dotClass;
     dom.indexStatusDot.className = "status-dot " + dotClass;
@@ -788,9 +989,238 @@
       dom.indexStatusMsg.textContent = "";
     }
 
-    dom.aboutIndexState.className = "badge " + (idx.indexing ? "badge-warn" : idx.ready ? "badge-ok" : "");
+    // Clickable semantic engine status badge in #tab-index header
+    if (dom.indexSemanticBadge) {
+      const g = snapshot.gemma_status || {};
+      const backendLabel =
+        (semCov && semCov.backend_label) ||
+        (String(snapshot.embedding_backend || "gemma").toLowerCase() === "local_openai"
+          ? t("本地 OpenAI 向量", "Local OpenAI")
+          : "Gemma 2");
+      const semChunks = semCov ? Number(semCov.embedded_chunks) || 0 : Number(g.semantic_chunks) || 0;
+      let semCls = "badge badge-btn";
+      let semText = "";
+      if (semCov && semCov.error) {
+        semCls += " badge-err";
+        semText = t(`语义异常 · ${backendLabel}`, `Semantic Error · ${backendLabel}`);
+      } else if (semCov && semCov.running) {
+        semCls += " badge-warn";
+        semText = t(`语义索引中 · ${backendLabel}`, `Semantic Indexing · ${backendLabel}`);
+      } else if (snapshot.gemma_semantic_enabled || semChunks > 0) {
+        semCls += " badge-ok";
+        semText = `${backendLabel} · ${semChunks}`;
+      } else {
+        semText = t("语义引擎未启用 →", "Semantic Off →");
+      }
+      dom.indexSemanticBadge.className = semCls;
+      dom.indexSemanticBadge.textContent = semText;
+    }
+
+    // Live Indexing Pipeline Progress Well (#index-pipeline-progress)
+    if (dom.indexPipelineProgress) {
+      const showContent = Boolean(
+        contentCov &&
+        (contentCov.total > 0 || contentCov.running || contentCov.paused || contentCov.failed > 0 || contentCov.error)
+      );
+      const showSemantic = Boolean(
+        semCov &&
+        (semCov.documents_enabled || semCov.embedded_chunks > 0 || semCov.running || semCov.paused || semCov.error)
+      );
+      const showImage = Boolean(
+        imgCov &&
+        (imgCov.vectors > 0 || imgCov.vector_limit > 0 || imgCov.running || imgCov.pending || imgCov.limited)
+      );
+      const showPipeline = showContent || showSemantic || showImage || Boolean(idx.indexing) || isPaused;
+      dom.indexPipelineProgress.hidden = !showPipeline;
+
+      if (dom.indexPauseResumeBtn) {
+        dom.indexPauseResumeBtn.textContent = isPaused
+          ? t("继续索引", "Resume Indexing")
+          : t("暂停索引", "Pause Indexing");
+      }
+
+      if (dom.pipelineContentRow) {
+        dom.pipelineContentRow.hidden = !showContent;
+        if (showContent) {
+          const checked = Number(contentCov.checked) || 0;
+          const total = Number(contentCov.total) || 0;
+          const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((checked / total) * 100))) : 0;
+          dom.pipelineContentBar.value = pct;
+          const parts = [`${checked} / ${total}`];
+          if (contentCov.paused) parts.push(t("已暂停", "Paused"));
+          else if (contentCov.running) parts.push(`${pct}%`);
+          if (contentCov.failed > 0) {
+            parts.push(t(`失败 ${contentCov.failed}`, `${contentCov.failed} failed`));
+          }
+          dom.pipelineContentText.textContent = parts.join(" · ");
+          if (contentCov.error) {
+            dom.pipelineContentErr.hidden = false;
+            dom.pipelineContentErr.textContent = contentCov.error;
+          } else {
+            dom.pipelineContentErr.hidden = true;
+            dom.pipelineContentErr.textContent = "";
+          }
+        }
+      }
+
+      if (dom.pipelineSemanticRow) {
+        dom.pipelineSemanticRow.hidden = !showSemantic;
+        if (showSemantic) {
+          const embedded = Number(semCov.embedded_chunks) || 0;
+          const limit = Number(semCov.chunk_limit) || 0;
+          const pct = limit > 0 ? Math.max(0, Math.min(100, Math.round((embedded / limit) * 100))) : 0;
+          dom.pipelineSemanticBar.value = pct;
+          dom.pipelineSemanticLabel.textContent = semCov.backend_label
+            ? `${t("语义向量", "Semantic Vectors")} (${semCov.backend_label})`
+            : t("语义向量", "Semantic Vectors");
+          const parts = [limit > 0 ? `${embedded} / ${limit}` : String(embedded)];
+          if (semCov.paused) parts.push(t("已暂停", "Paused"));
+          else if (semCov.limited) parts.push(t("已达上限", "Limit reached"));
+          else if (semCov.running) parts.push(t("运行中", "Running"));
+          dom.pipelineSemanticText.textContent = parts.join(" · ");
+          if (semCov.error) {
+            dom.pipelineSemanticErr.hidden = false;
+            dom.pipelineSemanticErr.textContent = semCov.error;
+          } else {
+            dom.pipelineSemanticErr.hidden = true;
+            dom.pipelineSemanticErr.textContent = "";
+          }
+        }
+      }
+
+      if (dom.pipelineImageRow) {
+        dom.pipelineImageRow.hidden = !showImage;
+        if (showImage) {
+          const vecs = Number(imgCov.vectors) || 0;
+          const vLimit = Number(imgCov.vector_limit) || 0;
+          const parts = [vLimit > 0 ? `${vecs} / ${vLimit}` : String(vecs)];
+          if (imgCov.limited) parts.push(t("已达上限", "Limit reached"));
+          else if (imgCov.running) parts.push(t("运行中", "Running"));
+          else if (imgCov.pending) parts.push(t("等待中", "Pending"));
+          dom.pipelineImageText.textContent = parts.join(" · ");
+        }
+      }
+    }
+
+    // Status & About Tab: 4-Card Metric Grid, Warnings, Watcher, Scan Progress
+    dom.aboutIndexState.className = "badge " + (isPaused ? "badge-warn" : idx.indexing ? "badge-warn" : idx.ready ? "badge-ok" : "");
     dom.aboutIndexState.textContent = summaryText;
     dom.aboutIndexCount.textContent = String(idx.total_items || 0);
+
+    if (dom.aboutDocsCount) {
+      dom.aboutDocsCount.textContent = String(idx.documents || 0);
+    }
+    if (dom.aboutSemanticCount) {
+      const semCount = semCov
+        ? Number(semCov.embedded_chunks) || 0
+        : Number((snapshot.gemma_status && snapshot.gemma_status.semantic_chunks) || 0);
+      dom.aboutSemanticCount.textContent = String(semCount);
+    }
+    if (dom.aboutSemanticSub) {
+      const label = (semCov && semCov.backend_label) || "";
+      if (label) {
+        dom.aboutSemanticSub.hidden = false;
+        dom.aboutSemanticSub.textContent = label;
+      } else {
+        dom.aboutSemanticSub.hidden = true;
+        dom.aboutSemanticSub.textContent = "";
+      }
+    }
+    if (dom.aboutPlaceholdersCount) {
+      dom.aboutPlaceholdersCount.textContent = String(idx.placeholders || 0);
+    }
+    if (dom.aboutImagesSub) {
+      const imgCount = imgCov
+        ? Number(imgCov.vectors) || 0
+        : Number((snapshot.gemma_status && snapshot.gemma_status.image_vectors) || 0);
+      if (imgCount > 0 || (imgCov && imgCov.vector_limit > 0)) {
+        dom.aboutImagesSub.hidden = false;
+        dom.aboutImagesSub.textContent = t(`图像向量 ${imgCount}`, `${imgCount} image vectors`);
+      } else {
+        dom.aboutImagesSub.hidden = true;
+        dom.aboutImagesSub.textContent = "";
+      }
+    }
+
+    if (dom.aboutWarningsWell) {
+      const unreadable = Number(idx.entries_unreadable) || 0;
+      const unverified = Number(idx.unverified) || 0;
+      const docsNotRead = Number(idx.documents_not_read) || 0;
+      const anyWarn = unreadable > 0 || unverified > 0 || docsNotRead > 0;
+      dom.aboutWarningsWell.hidden = !anyWarn;
+      if (dom.aboutWarnUnreadableRow) {
+        dom.aboutWarnUnreadableRow.hidden = unreadable === 0;
+        dom.aboutWarnUnreadableVal.textContent = String(unreadable);
+      }
+      if (dom.aboutWarnUnverifiedRow) {
+        dom.aboutWarnUnverifiedRow.hidden = unverified === 0;
+        dom.aboutWarnUnverifiedVal.textContent = String(unverified);
+      }
+      if (dom.aboutWarnDocsRow) {
+        dom.aboutWarnDocsRow.hidden = docsNotRead === 0;
+        dom.aboutWarnDocsVal.textContent = String(docsNotRead);
+      }
+    }
+
+    if (dom.aboutWatcherPill) {
+      const ws = String(idx.watcher_state || "idle").toLowerCase();
+      let wCls = "badge";
+      let wText = t("空闲", "Idle");
+      if (ws === "watching") {
+        wCls = "badge badge-ok";
+        wText = t("监听中", "Watching");
+      } else if (ws === "scanning") {
+        wCls = "badge badge-warn";
+        wText = t("扫描中", "Scanning");
+      } else if (ws === "paused") {
+        wCls = "badge badge-warn";
+        wText = t("已暂停", "Paused");
+      } else if (ws === "failed" || ws === "error") {
+        wCls = "badge badge-err";
+        wText = t("监听异常", "Failed");
+      }
+      dom.aboutWatcherPill.className = wCls;
+      dom.aboutWatcherPill.textContent = wText;
+
+      if (dom.aboutRestartWatcherBtn) {
+        dom.aboutRestartWatcherBtn.hidden = !(ws === "failed" || ws === "error");
+      }
+      if (dom.aboutWatcherError) {
+        if (idx.watcher_error) {
+          dom.aboutWatcherError.hidden = false;
+          dom.aboutWatcherError.textContent = idx.watcher_error;
+        } else {
+          dom.aboutWatcherError.hidden = true;
+          dom.aboutWatcherError.textContent = "";
+        }
+      }
+    }
+
+    if (dom.aboutScanProgressWrap) {
+      const sp = idx.scan_progress || null;
+      if (sp) {
+        dom.aboutScanProgressWrap.hidden = false;
+        const phaseRaw = String(sp.phase || "").trim();
+        dom.aboutScanPhase.textContent = phaseRaw
+          ? t(`正在扫描：${phaseRaw}`, `Scanning: ${phaseRaw}`)
+          : t("正在扫描目录…", "Scanning folders…");
+        const processed = Number(sp.processed) || 0;
+        const total = typeof sp.total === "number" && Number.isFinite(sp.total) && sp.total > 0 ? sp.total : null;
+        const metaParts = [total !== null ? `${processed} / ${total}` : t(`已处理 ${processed}`, `${processed} processed`)];
+        if (typeof sp.eta_ms === "number" && Number.isFinite(sp.eta_ms)) {
+          metaParts.push(t(`预计剩余 ${formatDurationMs(sp.eta_ms)}`, `ETA ${formatDurationMs(sp.eta_ms)}`));
+        }
+        dom.aboutScanMeta.textContent = metaParts.join(" · ");
+        if (total !== null) {
+          dom.aboutScanBar.value = Math.max(0, Math.min(100, Math.round((processed / total) * 100)));
+        } else {
+          dom.aboutScanBar.removeAttribute("value");
+        }
+      } else {
+        dom.aboutScanProgressWrap.hidden = true;
+      }
+    }
+
     if (idx.message) {
       dom.aboutIndexMsgWrap.hidden = false;
       dom.aboutIndexMsg.textContent = idx.message;
@@ -823,6 +1253,9 @@
         scopeDraft[groupKey] = scopeDraft[groupKey].filter((item) => item !== p);
         scopeDirty = true;
         renderIndexTab();
+        if (groupKey === "content_roots") {
+          requestContentScopePreview(true);
+        }
       });
       row.appendChild(pathSpan);
       row.appendChild(removeBtn);
@@ -835,6 +1268,30 @@
     dom.scopeDocumentsToggle.checked = Boolean(scopeDraft.documents);
     dom.scopeEnableImagesToggle.checked = scopeDraft.enable_images !== false;
     dom.scopeImageOcrToggle.checked = Boolean(scopeDraft.image_ocr);
+    if (dom.scopeEnableCodeToggle) {
+      dom.scopeEnableCodeToggle.checked = Boolean(scopeDraft.enable_code);
+    }
+    if (dom.scopeFilterPdf) {
+      dom.scopeFilterPdf.checked = scopeDraft.enable_pdf !== false;
+    }
+    if (dom.scopeFilterDocx) {
+      dom.scopeFilterDocx.checked = scopeDraft.enable_docx !== false;
+    }
+    if (dom.scopeFilterText) {
+      dom.scopeFilterText.checked = scopeDraft.enable_text !== false;
+    }
+    if (dom.scopeFilterImages) {
+      dom.scopeFilterImages.checked = scopeDraft.enable_images !== false;
+    }
+    if (dom.scopeAllowExt && document.activeElement !== dom.scopeAllowExt) {
+      dom.scopeAllowExt.value = (scopeDraft.allow_extensions || []).join(", ");
+    }
+    if (dom.scopeDenyExt && document.activeElement !== dom.scopeDenyExt) {
+      dom.scopeDenyExt.value = (scopeDraft.deny_extensions || []).join(", ");
+    }
+    if (dom.scopeDenyFolders && document.activeElement !== dom.scopeDenyFolders) {
+      dom.scopeDenyFolders.value = (scopeDraft.deny_folders || []).join(", ");
+    }
 
     const ocr = snapshot.ocr_status || {};
     const ocrLangs = Array.isArray(ocr.languages) ? ocr.languages : [];
@@ -861,6 +1318,60 @@
       "content_roots",
       t("尚未选择内容索引目录。", "No content folders selected.")
     );
+
+    if (dom.scopePreviewWrap) {
+      const hasContentRoots = Array.isArray(scopeDraft.content_roots) && scopeDraft.content_roots.length > 0;
+      const preview = snapshot.content_scope_preview || null;
+      if (hasContentRoots && preview) {
+        dom.scopePreviewWrap.hidden = false;
+        const total = Number(preview.total_files) || 0;
+        dom.scopePreviewTotal.textContent = t(`共 ${total} 个文件`, `${total} files`);
+        dom.scopePreviewSummary.textContent =
+          `PDF ${Number(preview.pdf) || 0} · ` +
+          `Office ${Number(preview.docx) || 0} · ` +
+          `${t("文本", "Text")} ${Number(preview.text) || 0} · ` +
+          `${t("图片", "Images")} ${Number(preview.images) || 0} · ` +
+          `${t("代码", "Code")} ${Number(preview.code) || 0}`;
+
+        const subfolders = Array.isArray(preview.top_subfolders) ? preview.top_subfolders : [];
+        const deniedSet = new Set((scopeDraft.deny_folders || []).map((f) => String(f).trim().toLowerCase()));
+        const visibleSubfolders = subfolders.filter((sf) => {
+          const nm = String((sf && sf.name) || "").trim().toLowerCase();
+          return nm && !deniedSet.has(nm);
+        });
+        dom.scopeNoiseList.textContent = "";
+        if (visibleSubfolders.length > 0) {
+          dom.scopeNoiseWrap.hidden = false;
+          for (const sf of visibleSubfolders.slice(0, 10)) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "noise-pill" + (sf.suggested_noise ? " is-suggested" : "");
+            btn.textContent = `× ${sf.name} (${Number(sf.count) || 0})`;
+            btn.title = sf.noise_reason
+              ? `${sf.path || sf.name} — ${sf.noise_reason}`
+              : (sf.path || sf.name);
+            btn.addEventListener("click", () => {
+              const name = String(sf.name || "").trim();
+              if (!name) return;
+              const exists = (scopeDraft.deny_folders || []).some(
+                (item) => String(item).trim().toLowerCase() === name.toLowerCase()
+              );
+              if (!exists) {
+                scopeDraft.deny_folders = [...(scopeDraft.deny_folders || []), name];
+                scopeDirty = true;
+                renderIndexTab();
+                requestContentScopePreview(true);
+              }
+            });
+            dom.scopeNoiseList.appendChild(btn);
+          }
+        } else {
+          dom.scopeNoiseWrap.hidden = true;
+        }
+      } else {
+        dom.scopePreviewWrap.hidden = true;
+      }
+    }
     renderScopeFolderList(
       dom.scopeAllowList,
       scopeDraft.allow,
@@ -1078,8 +1589,16 @@
     setGemmaAssetBadge(dom.gemmaAssetProjector, Boolean(g.has_projector), t("图像投影器 555 MB", "Image Projector 555 MB"));
     setGemmaAssetBadge(dom.gemmaAssetRuntime, Boolean(g.has_runtime), "llama-server.exe");
 
-    dom.gemmaChunksCount.textContent = String(Number(g.semantic_chunks) || 0);
-    dom.gemmaImagesCount.textContent = String(Number(g.image_vectors) || 0);
+    const idxStatus = snapshot.index_status || {};
+    const semCov = idxStatus.semantic_coverage || null;
+    const imgCov = idxStatus.image_coverage || null;
+    const liveChunks = semCov ? Number(semCov.embedded_chunks) || 0 : Number(g.semantic_chunks) || 0;
+    const liveImages = imgCov ? Number(imgCov.vectors) || 0 : Number(g.image_vectors) || 0;
+    const chunkLimit = semCov ? Number(semCov.chunk_limit) || 0 : 0;
+    const vectorLimit = imgCov ? Number(imgCov.vector_limit) || 0 : 0;
+
+    dom.gemmaChunksCount.textContent = chunkLimit > 0 ? `${liveChunks} / ${chunkLimit}` : String(liveChunks);
+    dom.gemmaImagesCount.textContent = vectorLimit > 0 ? `${liveImages} / ${vectorLimit}` : String(liveImages);
     dom.gemmaHomeDir.textContent = g.home_dir || "%LOCALAPPDATA%\\Lumen\\Gemma2";
 
     const gemmaMirror = String(snapshot.gemma_mirror || "huggingface").toLowerCase() === "hf_mirror"
@@ -1118,23 +1637,46 @@
     }
 
     const downloading = Boolean(g.downloading);
-    const indexing = Boolean(g.indexing);
-    const hasPct = typeof g.download_progress_pct === "number" && Number.isFinite(g.download_progress_pct);
-    const pct = hasPct ? Math.max(0, Math.min(100, Math.round(g.download_progress_pct))) : null;
-    const statusText = g.status_message || (
-      downloading
-        ? t("正在下载并校验 Gemma 2 模型文件…", "Downloading and verifying Gemma 2 assets…")
-        : indexing
-          ? t("正在生成本地语义与图像向量索引…", "Building local semantic and image vectors…")
-          : ""
-    );
+    const semRunning = Boolean(semCov && (semCov.running || (semCov.pending && !semCov.paused)));
+    const imgRunning = Boolean(imgCov && imgCov.running);
+    const indexing = Boolean(g.indexing) || semRunning || imgRunning;
+    const hasDownloadPct = typeof g.download_progress_pct === "number" && Number.isFinite(g.download_progress_pct);
 
-    const showProgress = downloading || indexing || Boolean(statusText);
+    let pct = null;
+    if (downloading) {
+      pct = hasDownloadPct ? Math.max(0, Math.min(100, Math.round(g.download_progress_pct))) : null;
+    } else if ((semRunning || indexing || embeddingBackend === "local_openai") && chunkLimit > 0) {
+      pct = Math.max(0, Math.min(100, Math.round((liveChunks / chunkLimit) * 100)));
+    } else if (imgRunning && vectorLimit > 0) {
+      pct = Math.max(0, Math.min(100, Math.round((liveImages / vectorLimit) * 100)));
+    }
+
+    let statusText = g.status_message || "";
+    if (!statusText) {
+      if (downloading) {
+        statusText = t("正在下载并校验 Gemma 2 模型文件…", "Downloading and verifying Gemma 2 assets…");
+      } else if (semCov && semCov.error) {
+        statusText = semCov.error;
+      } else if (semRunning || indexing) {
+        const backendName = (semCov && semCov.backend_label) || (embeddingBackend === "local_openai" ? "Local OpenAI" : "Gemma 2");
+        statusText = chunkLimit > 0
+          ? t(`正在建立语义向量 (${backendName})：${liveChunks} / ${chunkLimit}`, `Building semantic vectors (${backendName}): ${liveChunks} / ${chunkLimit}`)
+          : t("正在生成本地语义与图像向量索引…", "Building local semantic and image vectors…");
+      } else if (semCov && semCov.paused) {
+        statusText = t("语义索引已暂停。", "Semantic indexing paused.");
+      } else if (embeddingBackend === "local_openai" && chunkLimit > 0) {
+        const backendName = (semCov && semCov.backend_label) || snapshot.local_openai_model || "Local OpenAI";
+        statusText = t(`本地 OpenAI 向量 (${backendName})：${liveChunks} / ${chunkLimit}`, `Local OpenAI (${backendName}): ${liveChunks} / ${chunkLimit}`);
+      }
+    }
+
+    const showBar = downloading || indexing || (embeddingBackend === "local_openai" && chunkLimit > 0 && liveChunks > 0);
+    const showProgress = showBar || Boolean(statusText);
     dom.gemmaProgressWrap.hidden = !showProgress;
     if (showProgress) {
       dom.gemmaStatusMsg.textContent = statusText;
-      dom.gemmaProgressBar.hidden = !(downloading || indexing);
-      if (pct !== null) {
+      dom.gemmaProgressBar.hidden = !showBar;
+      if (showBar && pct !== null) {
         dom.gemmaProgressBar.value = pct;
         dom.gemmaProgressPct.hidden = false;
         dom.gemmaProgressPct.textContent = `${pct}%`;
@@ -1569,6 +2111,7 @@
       case "outside_content_scope": return { text: t("不在正文目录内", "Outside content scope"), cls: "" };
       case "text_disabled": return { text: t("正文索引已关闭", "Document text off"), cls: "" };
       case "unsupported": return { text: t("文件类型不支持", "Unsupported type"), cls: "" };
+      case "pdf_helper_unconfigured": return { text: t("PDF 提取器未配置", "PDF helper unconfigured"), cls: "badge-warn" };
       case "pending_gemma": return { text: t("等待语义索引", "Pending semantic"), cls: "badge-warn" };
       case "gemma_limited": return { text: t("语义索引达上限", "Semantic limit reached"), cls: "badge-err" };
       case "gemma_skipped": return { text: t("语义索引已跳过", "Semantic skipped"), cls: "" };
@@ -1578,8 +2121,7 @@
   }
 
   function renderUpdatesSection() {
-    const ver = normalizedAppVersion();
-    dom.updateCurrentVersion.textContent = "v" + ver;
+    dom.updateCurrentVersion.textContent = formattedAppVersionWithBuild();
     if (dom.autoCheckUpdatesToggle) {
       dom.autoCheckUpdatesToggle.checked = Boolean(snapshot.auto_check_updates);
     }
@@ -1587,6 +2129,16 @@
       const ch = String(snapshot.update_channel || "stable").toLowerCase();
       dom.updateChannelSelect.value = ch === "prerelease" ? "prerelease" : "stable";
       dom.updateChannelSelect.setAttribute("aria-label", t("更新通道", "Update Channel"));
+    }
+    if (dom.updateLastCheckRow && dom.updateLastCheckVal) {
+      const lastTs = snapshot.last_update_check_at;
+      if (lastTs) {
+        dom.updateLastCheckRow.hidden = false;
+        dom.updateLastCheckVal.textContent = formatTimestamp(lastTs);
+      } else {
+        dom.updateLastCheckRow.hidden = true;
+        dom.updateLastCheckVal.textContent = "";
+      }
     }
 
     const upd = snapshot.update_status || {};
@@ -1728,6 +2280,29 @@
           scopeDraft = cloneScope(snapshot.index_scope);
         }
         renderAll();
+        const prefill = typeof snapshot.pending_snippet_prefill === "string"
+          ? snapshot.pending_snippet_prefill
+          : "";
+        if (prefill && prefill !== lastAppliedSnippetPrefill) {
+          lastAppliedSnippetPrefill = prefill;
+          resetSnippetForm();
+          dom.snippetContentInput.value = prefill;
+          updateSnippetPreview();
+          switchTab("snippets");
+          if (dom.snippetAliasInput) {
+            dom.snippetAliasInput.focus();
+          }
+        } else if (!prefill) {
+          lastAppliedSnippetPrefill = null;
+        }
+        if (
+          activeTab === "index" &&
+          Array.isArray(scopeDraft.content_roots) &&
+          scopeDraft.content_roots.length > 0 &&
+          !snapshot.content_scope_preview
+        ) {
+          requestContentScopePreview(false);
+        }
         break;
       }
 
@@ -1753,6 +2328,7 @@
             scopeDraft.content_roots.push(pickedPath);
             scopeDirty = true;
             renderIndexTab();
+            requestContentScopePreview(true);
           }
         } else if (target === "alias") {
           dom.aliasPathInput.value = pickedPath;
@@ -1956,6 +2532,15 @@
       postToHost({ type: "set_default_file_action", action: btn.dataset.fileAction });
     });
 
+    if (dom.explorerQuicklookToggle) {
+      dom.explorerQuicklookToggle.addEventListener("change", () => {
+        postToHost({
+          type: "set_explorer_quicklook_enabled",
+          enabled: dom.explorerQuicklookToggle.checked,
+        });
+      });
+    }
+
     dom.selectionEnabledToggle.addEventListener("change", () => {
       postToHost({ type: "set_selection_enabled", enabled: dom.selectionEnabledToggle.checked });
     });
@@ -2005,9 +2590,27 @@
     });
 
     // Index
+    if (dom.indexSemanticBadge) {
+      dom.indexSemanticBadge.addEventListener("click", () => {
+        switchTab("ai");
+      });
+    }
+
     dom.indexReindexBtn.addEventListener("click", () => {
       postToHost({ type: "trigger_reindex" });
     });
+
+    if (dom.indexPauseResumeBtn) {
+      dom.indexPauseResumeBtn.addEventListener("click", () => {
+        const idx = snapshot.index_status || {};
+        const isPaused = Boolean(
+          idx.indexing_paused ||
+          (idx.content_coverage && idx.content_coverage.paused) ||
+          (idx.semantic_coverage && idx.semantic_coverage.paused)
+        );
+        postToHost({ type: "set_indexing_paused", paused: !isPaused });
+      });
+    }
 
     dom.scopeDocumentsToggle.addEventListener("change", () => {
       scopeDraft.documents = dom.scopeDocumentsToggle.checked;
@@ -2019,6 +2622,7 @@
       scopeDraft.enable_images = dom.scopeEnableImagesToggle.checked;
       scopeDirty = true;
       renderIndexTab();
+      scheduleContentScopePreview(false);
     });
 
     dom.scopeImageOcrToggle.addEventListener("change", () => {
@@ -2026,6 +2630,90 @@
       scopeDirty = true;
       renderIndexTab();
     });
+
+    if (dom.scopeEnableCodeToggle) {
+      dom.scopeEnableCodeToggle.addEventListener("change", () => {
+        scopeDraft.enable_code = dom.scopeEnableCodeToggle.checked;
+        scopeDirty = true;
+        renderIndexTab();
+        scheduleContentScopePreview(false);
+      });
+    }
+
+    if (dom.scopeFilterPdf) {
+      dom.scopeFilterPdf.addEventListener("change", () => {
+        scopeDraft.enable_pdf = dom.scopeFilterPdf.checked;
+        scopeDirty = true;
+        renderIndexTab();
+        scheduleContentScopePreview(false);
+      });
+    }
+
+    if (dom.scopeFilterDocx) {
+      dom.scopeFilterDocx.addEventListener("change", () => {
+        scopeDraft.enable_docx = dom.scopeFilterDocx.checked;
+        scopeDirty = true;
+        renderIndexTab();
+        scheduleContentScopePreview(false);
+      });
+    }
+
+    if (dom.scopeFilterText) {
+      dom.scopeFilterText.addEventListener("change", () => {
+        scopeDraft.enable_text = dom.scopeFilterText.checked;
+        scopeDirty = true;
+        renderIndexTab();
+        scheduleContentScopePreview(false);
+      });
+    }
+
+    if (dom.scopeFilterImages) {
+      dom.scopeFilterImages.addEventListener("change", () => {
+        scopeDraft.enable_images = dom.scopeFilterImages.checked;
+        scopeDirty = true;
+        renderIndexTab();
+        scheduleContentScopePreview(false);
+      });
+    }
+
+    if (dom.scopeAllowExt) {
+      dom.scopeAllowExt.addEventListener("input", () => {
+        scopeDraft.allow_extensions = parseExtensionList(dom.scopeAllowExt.value);
+        scopeDirty = true;
+        dom.scopeDirtyPill.hidden = false;
+        dom.scopeRevertBtn.hidden = false;
+        scheduleContentScopePreview(false);
+      });
+      dom.scopeAllowExt.addEventListener("blur", () => {
+        dom.scopeAllowExt.value = (scopeDraft.allow_extensions || []).join(", ");
+      });
+    }
+
+    if (dom.scopeDenyExt) {
+      dom.scopeDenyExt.addEventListener("input", () => {
+        scopeDraft.deny_extensions = parseExtensionList(dom.scopeDenyExt.value);
+        scopeDirty = true;
+        dom.scopeDirtyPill.hidden = false;
+        dom.scopeRevertBtn.hidden = false;
+        scheduleContentScopePreview(false);
+      });
+      dom.scopeDenyExt.addEventListener("blur", () => {
+        dom.scopeDenyExt.value = (scopeDraft.deny_extensions || []).join(", ");
+      });
+    }
+
+    if (dom.scopeDenyFolders) {
+      dom.scopeDenyFolders.addEventListener("input", () => {
+        scopeDraft.deny_folders = parseFolderNameList(dom.scopeDenyFolders.value);
+        scopeDirty = true;
+        dom.scopeDirtyPill.hidden = false;
+        dom.scopeRevertBtn.hidden = false;
+        scheduleContentScopePreview(false);
+      });
+      dom.scopeDenyFolders.addEventListener("blur", () => {
+        dom.scopeDenyFolders.value = (scopeDraft.deny_folders || []).join(", ");
+      });
+    }
 
     dom.addScopeContentBtn.addEventListener("click", () => {
       postToHost({ type: "pick_folder_for", target: "scope_content" });
@@ -2041,9 +2729,19 @@
       scopeDraft = cloneScope(snapshot.index_scope);
       scopeDirty = false;
       renderIndexTab();
+      requestContentScopePreview(true);
     });
 
     dom.scopeApplyBtn.addEventListener("click", () => {
+      if (dom.scopeAllowExt) {
+        scopeDraft.allow_extensions = parseExtensionList(dom.scopeAllowExt.value);
+      }
+      if (dom.scopeDenyExt) {
+        scopeDraft.deny_extensions = parseExtensionList(dom.scopeDenyExt.value);
+      }
+      if (dom.scopeDenyFolders) {
+        scopeDraft.deny_folders = parseFolderNameList(dom.scopeDenyFolders.value);
+      }
       scopeDirty = false;
       postToHost({ type: "apply_index_scope", scope: cloneScope(scopeDraft) });
     });
@@ -2334,6 +3032,12 @@
     dom.aboutReindexBtn.addEventListener("click", () => {
       postToHost({ type: "trigger_reindex" });
     });
+
+    if (dom.aboutRestartWatcherBtn) {
+      dom.aboutRestartWatcherBtn.addEventListener("click", () => {
+        postToHost({ type: "restart_watcher" });
+      });
+    }
 
     dom.diagnosisPickBtn.addEventListener("click", () => {
       postToHost({ type: "pick_file_for_diagnosis" });

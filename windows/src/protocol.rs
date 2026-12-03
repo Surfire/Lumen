@@ -246,6 +246,27 @@ pub enum UiToHost {
     DownloadVerifiedUpdate,
     OpenReleasesPage,
     LaunchVerifiedUpdate,
+    SetExplorerQuicklookEnabled {
+        enabled: bool,
+    },
+    SetIndexingPaused {
+        paused: bool,
+    },
+    RestartWatcher,
+    RequestContentScopePreview {
+        scope: IndexScopeView,
+    },
+    SubmitScriptArgument {
+        script_id: String,
+        argument: String,
+    },
+    OpenSnippetsWithPrefill {
+        content: String,
+    },
+    OpenContextMenuAt {
+        index: usize,
+    },
+    FloatingPreviewReady,
 }
 
 /// Messages pushed from the native Rust host to the WebView2 UI.
@@ -273,9 +294,24 @@ pub enum HostToUi {
         pinned_snippets: Vec<SnippetItemView>,
         #[serde(default)]
         theme_mode: String,
+        #[serde(default)]
+        clipboard_items: Vec<ClipboardItemView>,
     },
     InlinePreviewUpdate {
         state: PreviewUiState,
+    },
+    FloatingPreviewUpdate {
+        state: PreviewUiState,
+        dark_mode: bool,
+        locale: String,
+        #[serde(default)]
+        from_explorer: bool,
+    },
+    ScriptArgumentPrompt {
+        script_id: String,
+        title: String,
+        alias: String,
+        placeholder: String,
     },
     SelectionUpdate {
         selected_index: usize,
@@ -382,13 +418,101 @@ pub struct HotKeyStatusView {
     pub conflict: Option<String>,
 }
 
+/// Live filesystem scan progress snapshot emitted by `ScanProgressReporter`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScanProgressView {
+    pub phase: String,
+    pub processed: u64,
+    pub total: Option<u64>,
+    pub elapsed_ms: u64,
+    pub eta_ms: Option<u64>,
+}
+
+/// Document content text-extraction pipeline coverage and status.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContentCoverageView {
+    pub checked: u64,
+    pub total: u64,
+    pub pending: u64,
+    pub running: bool,
+    pub paused: bool,
+    pub failed: u64,
+    pub error: Option<String>,
+}
+
+/// Semantic text embedding pipeline coverage and status.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SemanticCoverageView {
+    pub documents_enabled: bool,
+    pub embedded_chunks: u64,
+    pub chunk_limit: u64,
+    pub pending: bool,
+    pub limited: bool,
+    pub skipped_chunks: u64,
+    pub running: bool,
+    pub paused: bool,
+    pub backend_label: String,
+    pub error: Option<String>,
+}
+
+/// Multimodal image embedding pipeline coverage and status.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageCoverageView {
+    pub vectors: u64,
+    pub vector_limit: u64,
+    pub pending: bool,
+    pub limited: bool,
+    pub running: bool,
+}
+
+/// High-volume or noisy subfolder detected during content scope preview.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoiseSubfolderView {
+    pub name: String,
+    pub path: String,
+    pub count: u64,
+    pub suggested_noise: bool,
+    pub noise_reason: Option<String>,
+}
+
+/// Read-only filename-catalog preview for proposed document content scope rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContentScopePreviewView {
+    pub total_files: u64,
+    pub pdf: u64,
+    pub docx: u64,
+    pub text: u64,
+    pub images: u64,
+    pub code: u64,
+    pub top_subfolders: Vec<NoiseSubfolderView>,
+}
+
 /// Summary of local catalog readiness and indexing state.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IndexStatusView {
     pub ready: bool,
     pub indexing: bool,
     pub total_items: u64,
     pub message: Option<String>,
+    pub documents: u64,
+    pub placeholders: u64,
+    pub entries_unreadable: u64,
+    pub unverified: u64,
+    pub documents_not_read: u64,
+    pub watcher_state: String,
+    pub watcher_error: Option<String>,
+    pub indexing_paused: bool,
+    pub scan_progress: Option<ScanProgressView>,
+    pub content_coverage: Option<ContentCoverageView>,
+    pub semantic_coverage: Option<SemanticCoverageView>,
+    pub image_coverage: Option<ImageCoverageView>,
 }
 
 /// Lifecycle state for the inline or floating local document preview pane.
@@ -570,6 +694,20 @@ pub struct IndexScopeView {
     pub image_ocr: bool,
     #[serde(default = "default_true_flag")]
     pub enable_images: bool,
+    #[serde(default)]
+    pub enable_code: bool,
+    #[serde(default = "default_true_flag")]
+    pub enable_pdf: bool,
+    #[serde(default = "default_true_flag")]
+    pub enable_docx: bool,
+    #[serde(default = "default_true_flag")]
+    pub enable_text: bool,
+    #[serde(default)]
+    pub allow_extensions: Vec<String>,
+    #[serde(default)]
+    pub deny_extensions: Vec<String>,
+    #[serde(default)]
+    pub deny_folders: Vec<String>,
 }
 
 impl Default for IndexScopeView {
@@ -582,6 +720,13 @@ impl Default for IndexScopeView {
             content_roots: Vec::new(),
             image_ocr: false,
             enable_images: true,
+            enable_code: false,
+            enable_pdf: true,
+            enable_docx: true,
+            enable_text: true,
+            allow_extensions: Vec::new(),
+            deny_extensions: Vec::new(),
+            deny_folders: Vec::new(),
         }
     }
 }
@@ -651,10 +796,12 @@ pub struct UpdateStatusView {
 }
 
 /// Complete settings state snapshot pushed to the native Settings WebView2 window.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SettingsSnapshot {
     pub app_version: String,
+    #[serde(default)]
+    pub app_build: String,
     pub theme_mode: String,
     pub dark_mode: bool,
     pub locale: Option<String>,
@@ -672,8 +819,14 @@ pub struct SettingsSnapshot {
     pub bookmarks_enabled: bool,
     pub currency_auto_refresh: bool,
     pub currency_updated_at: Option<u64>,
+    #[serde(default = "default_true_flag")]
+    pub explorer_quicklook_enabled: bool,
     pub snippets: Vec<SnippetItemView>,
+    #[serde(default)]
+    pub pending_snippet_prefill: Option<String>,
     pub index_scope: IndexScopeView,
+    #[serde(default)]
+    pub content_scope_preview: Option<ContentScopePreviewView>,
     pub index_status: Option<IndexStatusView>,
     pub file_diagnosis: Option<FileDiagnosisView>,
     pub external_volumes: Vec<ExternalVolumeView>,
@@ -703,6 +856,63 @@ pub struct SettingsSnapshot {
     pub auto_check_updates: bool,
     pub update_channel: UpdateChannel,
     pub update_status: UpdateStatusView,
+    #[serde(default)]
+    pub last_update_check_at: Option<u64>,
+}
+
+impl Default for SettingsSnapshot {
+    fn default() -> Self {
+        Self {
+            app_version: String::new(),
+            app_build: String::new(),
+            theme_mode: String::new(),
+            dark_mode: false,
+            locale: None,
+            launch_at_login: false,
+            default_file_action: DefaultFileAction::default(),
+            hotkey_status: None,
+            hotkey_modifiers: 0,
+            hotkey_vk: 0,
+            folder_aliases: BTreeMap::new(),
+            quick_switch_folders: Vec::new(),
+            clipboard_enabled: false,
+            clipboard_limit: 0,
+            clipboard_items: Vec::new(),
+            selection_enabled: false,
+            bookmarks_enabled: false,
+            currency_auto_refresh: false,
+            currency_updated_at: None,
+            explorer_quicklook_enabled: true,
+            snippets: Vec::new(),
+            pending_snippet_prefill: None,
+            index_scope: IndexScopeView::default(),
+            content_scope_preview: None,
+            index_status: None,
+            file_diagnosis: None,
+            external_volumes: Vec::new(),
+            ai_providers: Vec::new(),
+            translation_target_lang: String::new(),
+            scripts_enabled: false,
+            scripts_folder: None,
+            scripts: Vec::new(),
+            data_dir: String::new(),
+            is_portable: false,
+            gemma_status: LocalGemmaStatusView::default(),
+            ocr_status: ImageOcrStatusView::default(),
+            mft_status: MftStatusView::default(),
+            mft_acceleration_enabled: false,
+            gemma_semantic_enabled: false,
+            embedding_backend: String::new(),
+            local_openai_url: String::new(),
+            local_openai_model: String::new(),
+            gemma_mirror: String::new(),
+            local_openai_test_result: None,
+            auto_check_updates: false,
+            update_channel: UpdateChannel::default(),
+            update_status: UpdateStatusView::default(),
+            last_update_check_at: None,
+        }
+    }
 }
 
 /// Rendered preview package metadata served over the isolated virtual origin.
@@ -937,6 +1147,7 @@ mod tests {
                     content_roots: vec![r"C:\Users\alice\Documents".to_string()],
                     image_ocr: true,
                     enable_images: false,
+                    ..IndexScopeView::default()
                 },
             },
             UiToHost::TriggerReindex,
@@ -1162,10 +1373,12 @@ mod tests {
                 indexing: false,
                 total_items: 4200,
                 message: None,
+                ..IndexStatusView::default()
             },
             captured_context: Some(captured_context),
             pinned_snippets: vec![snippet.clone()],
             theme_mode: "dark".to_string(),
+            clipboard_items: Vec::new(),
         };
 
         let preview_states = vec![
@@ -1212,6 +1425,7 @@ mod tests {
 
         let snapshot = SettingsSnapshot {
             app_version: "1.0.0".to_string(),
+            app_build: "50".to_string(),
             theme_mode: "system".to_string(),
             dark_mode: false,
             locale: Some("en-US".to_string()),
@@ -1261,12 +1475,15 @@ mod tests {
                 content_roots: vec![r"C:\Users\alice\Documents".to_string()],
                 image_ocr: true,
                 enable_images: true,
+                ..IndexScopeView::default()
             },
+            content_scope_preview: None,
             index_status: Some(IndexStatusView {
                 ready: true,
                 indexing: false,
                 total_items: 100,
                 message: None,
+                ..IndexStatusView::default()
             }),
             file_diagnosis: Some(FileDiagnosisView {
                 path: r"C:\Users\alice\notes.md".to_string(),
@@ -1359,6 +1576,9 @@ mod tests {
                 sha256_verified: false,
                 error: None,
             },
+            explorer_quicklook_enabled: true,
+            pending_snippet_prefill: None,
+            last_update_check_at: Some(1_760_000_300),
         };
 
         let mut messages = vec![
@@ -1634,5 +1854,94 @@ mod tests {
         let decoded: SettingsSnapshot =
             serde_json::from_str(&encoded).expect("decode SettingsSnapshot");
         assert_eq!(decoded, snapshot);
+    }
+
+    #[test]
+    fn wave_rc4_protocol_variants_and_defaults_roundtrip() {
+        let ui_msgs = vec![
+            UiToHost::SetExplorerQuicklookEnabled { enabled: false },
+            UiToHost::SetIndexingPaused { paused: true },
+            UiToHost::RestartWatcher,
+            UiToHost::RequestContentScopePreview {
+                scope: IndexScopeView {
+                    enable_code: true,
+                    enable_pdf: true,
+                    enable_docx: false,
+                    enable_text: true,
+                    allow_extensions: vec!["rs".to_string()],
+                    deny_extensions: vec!["log".to_string()],
+                    deny_folders: vec!["target".to_string()],
+                    ..IndexScopeView::default()
+                },
+            },
+            UiToHost::SubmitScriptArgument {
+                script_id: "script:deploy.ps1".to_string(),
+                argument: "staging".to_string(),
+            },
+            UiToHost::OpenSnippetsWithPrefill {
+                content: "SELECT * FROM users".to_string(),
+            },
+            UiToHost::OpenContextMenuAt { index: 2 },
+            UiToHost::FloatingPreviewReady,
+        ];
+        for msg in ui_msgs {
+            let json = serde_json::to_string(&msg).expect("encode rc4 UiToHost");
+            let decoded: UiToHost = serde_json::from_str(&json).expect("decode rc4 UiToHost");
+            assert_eq!(decoded, msg);
+        }
+
+        let host_msgs = vec![
+            HostToUi::FloatingPreviewUpdate {
+                state: PreviewUiState::Hidden,
+                dark_mode: true,
+                locale: "zh-CN".to_string(),
+                from_explorer: true,
+            },
+            HostToUi::ScriptArgumentPrompt {
+                script_id: "script:deploy.ps1".to_string(),
+                title: "Deploy".to_string(),
+                alias: "dep".to_string(),
+                placeholder: "Environment".to_string(),
+            },
+        ];
+        for msg in host_msgs {
+            let json = serde_json::to_string(&msg).expect("encode rc4 HostToUi");
+            let decoded: HostToUi = serde_json::from_str(&json).expect("decode rc4 HostToUi");
+            assert_eq!(decoded, msg);
+        }
+
+        let legacy_scope: IndexScopeView = serde_json::from_str(r#"{"documents":true}"#).unwrap();
+        assert!(legacy_scope.enable_pdf);
+        assert!(legacy_scope.enable_docx);
+        assert!(legacy_scope.enable_text);
+        assert!(legacy_scope.enable_images);
+        assert!(!legacy_scope.enable_code);
+
+        let legacy_snap: SettingsSnapshot = serde_json::from_str("{}").unwrap();
+        assert!(legacy_snap.explorer_quicklook_enabled);
+        assert_eq!(legacy_snap.content_scope_preview, None);
+        assert_eq!(legacy_snap.last_update_check_at, None);
+        assert_eq!(legacy_snap.pending_snippet_prefill, None);
+
+        let preview = ContentScopePreviewView {
+            total_files: 120,
+            pdf: 10,
+            docx: 5,
+            text: 40,
+            images: 30,
+            code: 35,
+            top_subfolders: vec![NoiseSubfolderView {
+                name: "node_modules".to_string(),
+                path: r"C:\proj\node_modules".to_string(),
+                count: 2500,
+                suggested_noise: true,
+                noise_reason: Some("noise_dir".to_string()),
+            }],
+        };
+        let encoded_preview = serde_json::to_string(&preview).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ContentScopePreviewView>(&encoded_preview).unwrap(),
+            preview
+        );
     }
 }

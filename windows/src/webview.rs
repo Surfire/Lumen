@@ -668,6 +668,15 @@ mod tests {
         assert_eq!(slash_ui.status, 200);
         assert_eq!(slash_ui.body, root_ui.body);
 
+        for shell_asset in ["preview.html", "preview.js", "preview.css"] {
+            let resp = resolve_virtual_request(&format!("{UI_ORIGIN}/{shell_asset}"), &registry);
+            assert_eq!(resp.status, 200, "expected 200 for {shell_asset}");
+            assert!(!resp.body.is_empty(), "expected body for {shell_asset}");
+            if shell_asset.ends_with(".html") {
+                assert!(resp.headers.contains("Content-Security-Policy:"));
+            }
+        }
+
         let doc_resp =
             resolve_virtual_request(&format!("{PREVIEW_ORIGIN}/doc/tok-1?sheet=0"), &registry);
         assert_eq!(doc_resp.status, 200);

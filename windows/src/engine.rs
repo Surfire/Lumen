@@ -1,10 +1,14 @@
 //! In-process handle to `lumen`'s persistent `SearchSession` and background indexer.
 
-use crate::protocol::{ExternalVolumeView, FileDiagnosisView, IndexScopeView, IndexStatusView};
+use crate::protocol::{
+    ContentCoverageView, ContentScopePreviewView, ExternalVolumeView, FileDiagnosisView,
+    ImageCoverageView, IndexScopeView, IndexStatusView, NoiseSubfolderView, ScanProgressView,
+    SemanticCoverageView,
+};
 use anyhow::Result;
 use lumen::{
-    DiagnoseReason, GemmaSearchSession, Hit, LocalOpenAiConfig, LocalOpenAiWorker, Mode, ScanStats,
-    Scope, SearchSession, SemanticSearchSession, scan,
+    DiagnoseReason, GemmaSearchSession, Hit, LocalOpenAiConfig, LocalOpenAiWorker, Mode, ScanPhase,
+    ScanProgressReporter, ScanStats, Scope, SearchSession, SemanticSearchSession,
 };
 use serde::Deserialize;
 use std::fs;
@@ -16,6 +20,7 @@ use std::time::{Duration, Instant};
 
 const GEMMA_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const WATCH_CONTENT_DRAIN_COOLDOWN: Duration = Duration::from_secs(2);
+const SCAN_PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Lifecycle notifications emitted by the background indexer / file watcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,11 +30,48 @@ pub enum EngineEvent {
     ReindexFailed,
 }
 
-#[derive(Debug, Default)]
+/// Runtime semantic embedding configuration mirrored from `WinSettings` into `EngineHandle`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmbeddingRuntimeConfig {
+    pub enabled: bool,
+    pub backend: String,
+    pub local_openai_url: String,
+    pub local_openai_model: String,
+}
+
+#[derive(Clone, Debug)]
 struct EngineRuntimeState {
     indexing: bool,
     message: Option<String>,
     watch_started: bool,
+    watcher_state: String,
+    watcher_error: Option<String>,
+    scan_progress: Option<ScanProgressView>,
+    content_running: bool,
+    content_failed: u64,
+    content_error: Option<String>,
+    semantic_running: bool,
+    semantic_error: Option<String>,
+    image_running: bool,
+}
+
+impl Default for EngineRuntimeState {
+    fn default() -> Self {
+        Self {
+            indexing: false,
+            message: None,
+            watch_started: false,
+            watcher_state: "idle".to_string(),
+            watcher_error: None,
+            scan_progress: None,
+            content_running: false,
+            content_failed: 0,
+            content_error: None,
+            semantic_running: false,
+            semantic_error: None,
+            image_running: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -60,6 +102,8 @@ pub struct EngineHandle {
     state: Arc<Mutex<EngineRuntimeState>>,
     cached_status_view: Arc<Mutex<Option<IndexStatusView>>>,
     reindexing: Arc<AtomicBool>,
+    indexing_paused: Arc<AtomicBool>,
+    embedding_config: Arc<Mutex<EmbeddingRuntimeConfig>>,
     write_lock: Arc<Mutex<()>>,
     watch_control: Arc<Mutex<WatchControl>>,
     content_drain: Arc<Mutex<ContentDrainControl>>,
@@ -88,7 +132,15 @@ impl EngineHandle {
         };
         #[cfg(test)]
         let initial_opens = usize::from(session.is_some());
-        let initial_status = Self::build_status_from_session(session.as_ref(), false, None);
+        let initial_rt = EngineRuntimeState::default();
+        let initial_embed_cfg = EmbeddingRuntimeConfig::default();
+        let initial_status = Self::build_status_from_session(
+            session.as_ref(),
+            Some(db_path),
+            &initial_rt,
+            false,
+            &initial_embed_cfg,
+        );
         Ok(Self {
             db_path: db_path.to_path_buf(),
             session: Arc::new(Mutex::new(session)),
@@ -98,14 +150,149 @@ impl EngineHandle {
             last_gemma_used: Arc::new(Mutex::new(None)),
             gemma_reaper_running: Arc::new(AtomicBool::new(false)),
             gemma_reaper_signal: Arc::new((Mutex::new(false), Condvar::new())),
-            state: Arc::new(Mutex::new(EngineRuntimeState::default())),
+            state: Arc::new(Mutex::new(initial_rt)),
             cached_status_view: Arc::new(Mutex::new(Some(initial_status))),
             reindexing: Arc::new(AtomicBool::new(false)),
+            indexing_paused: Arc::new(AtomicBool::new(false)),
+            embedding_config: Arc::new(Mutex::new(initial_embed_cfg)),
             write_lock: Arc::new(Mutex::new(())),
             watch_control: Arc::new(Mutex::new(WatchControl::default())),
             content_drain: Arc::new(Mutex::new(ContentDrainControl::default())),
             #[cfg(test)]
             session_open_count: Arc::new(std::sync::atomic::AtomicUsize::new(initial_opens)),
+        })
+    }
+
+    /// Updates the runtime semantic embedding configuration and triggers background indexing if enabled.
+    pub fn set_embedding_config(&self, cfg: EmbeddingRuntimeConfig) {
+        let normalized = EmbeddingRuntimeConfig {
+            enabled: cfg.enabled,
+            backend: crate::settings::normalize_embedding_backend(&cfg.backend).to_string(),
+            local_openai_url: cfg
+                .local_openai_url
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
+            local_openai_model: cfg.local_openai_model.trim().to_string(),
+        };
+        if let Ok(mut guard) = self.embedding_config.lock() {
+            *guard = normalized.clone();
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.semantic_error = None;
+        }
+        let _ = self.refresh_cached_status();
+        if normalized.enabled {
+            self.maybe_start_background_index_pipeline(self.current_notifier(), false);
+        }
+    }
+
+    fn current_embedding_config(&self) -> EmbeddingRuntimeConfig {
+        self.embedding_config
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn current_notifier(&self) -> Option<Arc<dyn Fn(EngineEvent) + Send + Sync>> {
+        self.watch_control
+            .lock()
+            .ok()
+            .and_then(|wc| wc.notifier.clone())
+    }
+
+    fn record_notifier(&self, notifier: &Arc<dyn Fn(EngineEvent) + Send + Sync>) {
+        if let Ok(mut wc) = self.watch_control.lock()
+            && wc.notifier.is_none()
+        {
+            wc.notifier = Some(Arc::clone(notifier));
+        }
+    }
+
+    /// Pauses or resumes background watching and content/semantic/image indexing pipelines.
+    pub fn set_indexing_paused(&self, paused: bool) {
+        let prev = self.indexing_paused.swap(paused, Ordering::AcqRel);
+        if paused {
+            self.pause_watcher();
+            if let Ok(mut st) = self.state.lock() {
+                st.watcher_state = "paused".to_string();
+                st.content_running = false;
+                st.semantic_running = false;
+                st.image_running = false;
+            }
+            let _ = self.refresh_cached_status();
+            if !prev && let Some(notifier) = self.current_notifier() {
+                notifier(EngineEvent::Updated);
+            }
+        } else {
+            if let Ok(mut st) = self.state.lock() {
+                st.watcher_state = if st.watch_started {
+                    "watching".to_string()
+                } else {
+                    "idle".to_string()
+                };
+                if st.watcher_error.as_deref() == Some("Paused") {
+                    st.watcher_error = None;
+                }
+            }
+            self.resume_watcher();
+            let _ = self.refresh_cached_status();
+            if let Some(notifier) = self.current_notifier() {
+                notifier(EngineEvent::Updated);
+            }
+            self.maybe_start_background_index_pipeline(self.current_notifier(), false);
+        }
+    }
+
+    /// Clears watcher errors, unpauses indexing, and restarts the background file watcher.
+    pub fn restart_watcher(&self) {
+        self.indexing_paused.store(false, Ordering::Release);
+        self.pause_watcher();
+        if let Ok(mut st) = self.state.lock() {
+            st.watcher_error = None;
+            st.watcher_state = if st.watch_started {
+                "watching".to_string()
+            } else {
+                "idle".to_string()
+            };
+        }
+        self.resume_watcher();
+        let _ = self.refresh_cached_status();
+        if let Some(notifier) = self.current_notifier() {
+            notifier(EngineEvent::Updated);
+        }
+        self.maybe_start_background_index_pipeline(self.current_notifier(), false);
+    }
+
+    /// Computes a read-only preview of what a proposed content scope would index.
+    pub fn preview_content_scope(&self, scope: &IndexScopeView) -> Result<ContentScopePreviewView> {
+        if !self.db_path.exists() {
+            return Ok(ContentScopePreviewView::default());
+        }
+        let roots = parse_scope_paths(&scope.content_roots);
+        if roots.is_empty() {
+            return Ok(ContentScopePreviewView::default());
+        }
+        let filter = content_filter_from_view(scope);
+        let preview = lumen::preview_content_scope(&self.db_path, roots, Some(filter))?;
+        Ok(ContentScopePreviewView {
+            total_files: preview.total_files,
+            pdf: preview.by_category.pdf,
+            docx: preview.by_category.docx,
+            text: preview.by_category.text,
+            images: preview.by_category.images,
+            code: preview.by_category.code,
+            top_subfolders: preview
+                .top_subfolders
+                .into_iter()
+                .map(|sub| NoiseSubfolderView {
+                    name: sub.name,
+                    path: sub.path,
+                    count: sub.count,
+                    suggested_noise: sub.suggested_noise,
+                    noise_reason: sub.noise_reason,
+                })
+                .collect(),
         })
     }
 
@@ -282,7 +469,7 @@ impl EngineHandle {
             documents,
             ..Scope::default()
         };
-        let stats_res = scan(&self.db_path, &scope);
+        let stats_res = lumen::scan(&self.db_path, &scope);
         if stats_res.is_ok() {
             let _ = self.reload()?;
             self.invalidate_slow_session();
@@ -414,8 +601,12 @@ impl EngineHandle {
         }
     }
 
-    /// Respawns the background watcher thread if `ensure_background_watch` was previously active.
+    /// Respawns the background watcher thread if `ensure_background_watch` was previously active
+    /// and background indexing is not currently paused.
     fn resume_watcher(&self) {
+        if self.indexing_paused.load(Ordering::Acquire) {
+            return;
+        }
         let watch_started = self
             .state
             .lock()
@@ -472,18 +663,267 @@ impl EngineHandle {
         }
     }
 
-    fn maybe_start_content_drain(
+    fn start_scan_progress_reporter(
+        &self,
+        notifier: Option<Arc<dyn Fn(EngineEvent) + Send + Sync>>,
+    ) -> Option<ScanProgressReporter> {
+        let handle = self.clone();
+        let last_notify = Mutex::new(Instant::now() - SCAN_PROGRESS_NOTIFY_INTERVAL);
+        let last_phase = Mutex::new(String::new());
+        ScanProgressReporter::start(move |progress| {
+            let phase_str = match progress.phase {
+                ScanPhase::Preparing => "preparing",
+                ScanPhase::Scanning => "scanning",
+                ScanPhase::Finalizing => "finalizing",
+                ScanPhase::Done => "done",
+            }
+            .to_string();
+            let view = ScanProgressView {
+                phase: phase_str.clone(),
+                processed: progress.entries,
+                total: progress.estimated_total,
+                elapsed_ms: u64::try_from(progress.elapsed_ms).unwrap_or(u64::MAX),
+                eta_ms: progress.eta_seconds.map(|s| s.saturating_mul(1000)),
+            };
+            if let Ok(mut st) = handle.state.lock() {
+                st.scan_progress = Some(view.clone());
+            }
+            if let Ok(mut cached) = handle.cached_status_view.lock()
+                && let Some(ref mut cached_view) = *cached
+            {
+                cached_view.scan_progress = Some(view);
+            }
+            let phase_changed = last_phase
+                .lock()
+                .map(|mut prev| {
+                    let changed = *prev != phase_str;
+                    if changed {
+                        *prev = phase_str;
+                    }
+                    changed
+                })
+                .unwrap_or(false);
+            let should_emit = phase_changed
+                || last_notify
+                    .lock()
+                    .map(|mut last| {
+                        if last.elapsed() >= SCAN_PROGRESS_NOTIFY_INTERVAL {
+                            *last = Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+            if should_emit && let Some(ref notify) = notifier {
+                notify(EngineEvent::Updated);
+            }
+            Ok(())
+        })
+        .ok()
+    }
+
+    fn emit_pipeline_update(&self, notifier: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>) {
+        let _ = self.refresh_cached_status();
+        if let Some(notify) = notifier {
+            notify(EngineEvent::Updated);
+        }
+    }
+
+    fn run_content_stage(
+        &self,
+        stop: &AtomicBool,
+        notifier: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>,
+    ) -> Result<()> {
+        if let Ok(mut st) = self.state.lock() {
+            st.content_running = true;
+            st.content_failed = 0;
+            st.content_error = None;
+        }
+        self.emit_pipeline_update(notifier);
+
+        let res = lumen::ContentBatch::stream(&self.db_path, 64, stop, |batch| {
+            if batch.skipped > 0
+                && let Ok(mut st) = self.state.lock()
+            {
+                st.content_failed = st.content_failed.saturating_add(batch.skipped as u64);
+            }
+            if batch.processed > 0 || batch.skipped > 0 {
+                self.emit_pipeline_update(notifier);
+            }
+            if self.reindexing.load(Ordering::Acquire)
+                || self.indexing_paused.load(Ordering::Acquire)
+            {
+                stop.store(true, Ordering::Release);
+            }
+            Ok(())
+        });
+
+        if let Ok(mut st) = self.state.lock() {
+            st.content_running = false;
+            if let Err(ref err) = res {
+                st.content_error = Some(err.to_string());
+            }
+        }
+        self.emit_pipeline_update(notifier);
+        res
+    }
+
+    fn run_local_openai_embed_stage(
+        &self,
+        cfg: &LocalOpenAiConfig,
+        stop: &AtomicBool,
+        notifier: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>,
+    ) -> Result<usize> {
+        if let Ok(mut st) = self.state.lock() {
+            st.semantic_running = true;
+            st.semantic_error = None;
+        }
+        self.emit_pipeline_update(notifier);
+
+        let mut semantic_indexed = 0usize;
+        let res = lumen::EmbedBatch::stream(
+            &self.db_path,
+            lumen::ModelBackend::LocalOpenAi(cfg),
+            64,
+            stop,
+            |batch| {
+                semantic_indexed = semantic_indexed.saturating_add(batch.new_embeddings);
+                if batch.new_embeddings > 0 || batch.skipped_chunks > 0 {
+                    self.emit_pipeline_update(notifier);
+                }
+                if self.reindexing.load(Ordering::Acquire)
+                    || self.indexing_paused.load(Ordering::Acquire)
+                {
+                    stop.store(true, Ordering::Release);
+                }
+                Ok(())
+            },
+        );
+
+        if semantic_indexed > 0
+            && let Ok(mut guard) = self.local_openai_session.lock()
+        {
+            *guard = None;
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.semantic_running = false;
+            if let Err(ref err) = res {
+                st.semantic_error = Some(err.to_string());
+            }
+        }
+        self.emit_pipeline_update(notifier);
+        res.map(|()| semantic_indexed)
+    }
+
+    fn run_gemma_embed_stage(
+        &self,
+        model: &lumen::GemmaModel,
+        stop: &AtomicBool,
+        notifier: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>,
+    ) -> Result<usize> {
+        if let Ok(mut st) = self.state.lock() {
+            st.semantic_running = true;
+            st.semantic_error = None;
+        }
+        self.emit_pipeline_update(notifier);
+
+        let mut semantic_indexed = 0usize;
+        let res = lumen::EmbedBatch::stream(
+            &self.db_path,
+            lumen::ModelBackend::Gemma(model),
+            64,
+            stop,
+            |batch| {
+                semantic_indexed = semantic_indexed.saturating_add(batch.new_embeddings);
+                if batch.new_embeddings > 0 || batch.skipped_chunks > 0 {
+                    self.emit_pipeline_update(notifier);
+                }
+                if self.reindexing.load(Ordering::Acquire)
+                    || self.indexing_paused.load(Ordering::Acquire)
+                {
+                    stop.store(true, Ordering::Release);
+                }
+                Ok(())
+            },
+        );
+
+        if let Ok(mut st) = self.state.lock() {
+            st.semantic_running = false;
+            if let Err(ref err) = res {
+                st.semantic_error = Some(err.to_string());
+            }
+        }
+        self.emit_pipeline_update(notifier);
+        res.map(|()| semantic_indexed)
+    }
+
+    fn run_image_embed_stage(
+        &self,
+        model: &lumen::GemmaModel,
+        projector: &Path,
+        stop: &AtomicBool,
+        notifier: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>,
+    ) -> Result<usize> {
+        if let Ok(mut st) = self.state.lock() {
+            st.image_running = true;
+        }
+        self.emit_pipeline_update(notifier);
+
+        let mut images_indexed = 0usize;
+        let res = lumen::ImageSearchSession::index_stream(
+            &self.db_path,
+            model,
+            projector,
+            None,
+            16,
+            stop,
+            |batch| {
+                images_indexed = images_indexed.saturating_add(batch.indexed);
+                if batch.indexed > 0 || batch.skipped > 0 {
+                    self.emit_pipeline_update(notifier);
+                }
+                if self.reindexing.load(Ordering::Acquire)
+                    || self.indexing_paused.load(Ordering::Acquire)
+                {
+                    stop.store(true, Ordering::Release);
+                }
+                Ok(())
+            },
+        );
+
+        if let Ok(mut st) = self.state.lock() {
+            st.image_running = false;
+        }
+        self.emit_pipeline_update(notifier);
+        res.map(|()| images_indexed)
+    }
+
+    /// Starts the unified, resumable background pipeline:
+    /// 1) `ContentBatch::stream` until pending == 0;
+    /// 2) `EmbedBatch::stream` (Gemma or Local OpenAI) when enabled;
+    /// 3) `ImageSearchSession::index_stream` when `enable_images` + projector available.
+    pub fn maybe_start_background_index_pipeline(
         &self,
         notifier: Option<Arc<dyn Fn(EngineEvent) + Send + Sync>>,
         throttle: bool,
     ) {
-        if !self.db_path.exists() || self.reindexing.load(Ordering::Acquire) {
+        if !self.db_path.exists()
+            || self.reindexing.load(Ordering::Acquire)
+            || self.indexing_paused.load(Ordering::Acquire)
+        {
             return;
         }
-        let has_docs = self
-            .saved_scope()
-            .is_some_and(|s| s.documents && s.content_roots.is_some());
-        if !has_docs {
+        let saved_scope = self.saved_scope();
+        let has_docs = saved_scope.as_ref().is_some_and(|s| {
+            s.documents && s.content_roots.as_ref().is_some_and(|r| !r.is_empty())
+        });
+        let has_image_scope = saved_scope.as_ref().is_some_and(|s| {
+            s.documents
+                && s.content_filter.enable_images
+                && s.content_roots.as_ref().is_some_and(|r| !r.is_empty())
+        });
+        if !has_docs && !has_image_scope {
             return;
         }
 
@@ -512,21 +952,93 @@ impl EngineHandle {
         if let Ok(join) = std::thread::Builder::new()
             .name("lumen-win-content-drain".to_string())
             .spawn(move || {
-                let _ = lumen::ContentBatch::stream(&handle.db_path, 64, &stop_worker, |batch| {
-                    if batch.processed > 0 {
-                        let _ = handle.refresh_cached_status();
-                        if let Some(ref notify) = notifier {
-                            notify(EngineEvent::Updated);
+                struct ClearPipelineFlags(EngineHandle);
+                impl Drop for ClearPipelineFlags {
+                    fn drop(&mut self) {
+                        if let Ok(mut st) = self.0.state.lock() {
+                            st.content_running = false;
+                            st.semantic_running = false;
+                            st.image_running = false;
                         }
                     }
-                    if batch.pending == 0
-                        || (batch.processed == 0 && batch.skipped == 0)
+                }
+                let _guard = ClearPipelineFlags(handle.clone());
+                let should_abort = || {
+                    stop_worker.load(Ordering::Acquire)
                         || handle.reindexing.load(Ordering::Acquire)
+                        || handle.indexing_paused.load(Ordering::Acquire)
+                };
+
+                if has_docs && !should_abort() {
+                    let _ = handle.run_content_stage(&stop_worker, notifier.as_ref());
+                }
+
+                let embed_cfg = handle.current_embedding_config();
+                if embed_cfg.enabled && has_docs && !should_abort() {
+                    if crate::settings::normalize_embedding_backend(&embed_cfg.backend)
+                        == "local_openai"
                     {
-                        stop_worker.store(true, Ordering::Release);
+                        let trimmed_model = embed_cfg.local_openai_model.trim();
+                        if !trimmed_model.is_empty()
+                            && lumen::validate_loopback_url(&embed_cfg.local_openai_url).is_ok()
+                        {
+                            let cfg = LocalOpenAiConfig {
+                                url: embed_cfg.local_openai_url.trim().to_string(),
+                                model: trimmed_model.to_string(),
+                            };
+                            let _ = handle.run_local_openai_embed_stage(
+                                &cfg,
+                                &stop_worker,
+                                notifier.as_ref(),
+                            );
+                        }
+                    } else if let Ok(model) =
+                        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
+                    {
+                        let st = model.install_status();
+                        if st.has_model && st.has_runtime {
+                            match model.inspect(false) {
+                                Ok(()) => {
+                                    let _ = handle.run_gemma_embed_stage(
+                                        &model,
+                                        &stop_worker,
+                                        notifier.as_ref(),
+                                    );
+                                }
+                                Err(err) => {
+                                    if let Ok(mut state) = handle.state.lock() {
+                                        state.semantic_error = Some(err.to_string());
+                                    }
+                                    handle.emit_pipeline_update(notifier.as_ref());
+                                }
+                            }
+                        }
                     }
-                    Ok(())
-                });
+                }
+
+                if has_image_scope
+                    && !should_abort()
+                    && let Ok(model) =
+                        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
+                {
+                    let st = model.install_status();
+                    if st.has_model
+                        && st.has_projector
+                        && st.has_runtime
+                        && model.inspect(false).is_ok()
+                    {
+                        let projector = model.home().join("mmproj-embeddinggemma-2-Q8_0.gguf");
+                        let _ = handle.run_image_embed_stage(
+                            &model,
+                            &projector,
+                            &stop_worker,
+                            notifier.as_ref(),
+                        );
+                    }
+                }
+
+                let _ = handle.reload();
+                handle.emit_pipeline_update(notifier.as_ref());
             })
         {
             cd.stop = Some(stop);
@@ -540,13 +1052,17 @@ impl EngineHandle {
         stop: Arc<AtomicBool>,
         notifier: Arc<dyn Fn(EngineEvent) + Send + Sync>,
     ) {
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || self.indexing_paused.load(Ordering::Acquire) {
             return;
         }
         if let Some(parent) = self.db_path.parent()
             && !parent.as_os_str().is_empty()
             && let Err(err) = fs::create_dir_all(parent)
         {
+            if let Ok(mut st) = self.state.lock() {
+                st.watcher_state = "error".to_string();
+                st.watcher_error = Some(format!("Failed to prepare index directory: {err}"));
+            }
             self.set_runtime_state(
                 false,
                 Some(format!("Failed to prepare index directory: {err}")),
@@ -557,18 +1073,34 @@ impl EngineHandle {
         }
 
         if !self.db_path.exists() {
+            if let Ok(mut st) = self.state.lock() {
+                st.watcher_state = "scanning".to_string();
+                st.watcher_error = None;
+            }
             self.set_runtime_state(true, Some("Indexing local files...".to_string()));
             notifier(EngineEvent::Updated);
             let initial_scope = Self::default_scope();
-            match scan(&self.db_path, &initial_scope) {
+            let progress = self.start_scan_progress_reporter(Some(Arc::clone(&notifier)));
+            let scan_res =
+                lumen::scan_with_progress(&self.db_path, &initial_scope, progress.as_ref());
+            drop(progress);
+            match scan_res {
                 Ok(_) => {
                     let _ = self.reload();
+                    if let Ok(mut st) = self.state.lock() {
+                        st.watcher_state = "watching".to_string();
+                        st.watcher_error = None;
+                    }
                     self.set_runtime_state(false, None);
                     let _ = self.refresh_cached_status();
                     notifier(EngineEvent::Ready);
                 }
                 Err(err) => {
                     if !stop.load(Ordering::Acquire) {
+                        if let Ok(mut st) = self.state.lock() {
+                            st.watcher_state = "error".to_string();
+                            st.watcher_error = Some(format!("Initial scan failed: {err}"));
+                        }
                         self.set_runtime_state(false, Some(format!("Initial scan failed: {err}")));
                         let _ = self.refresh_cached_status();
                         notifier(EngineEvent::ReindexFailed);
@@ -578,7 +1110,7 @@ impl EngineHandle {
             }
         }
 
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || self.indexing_paused.load(Ordering::Acquire) {
             return;
         }
 
@@ -588,11 +1120,16 @@ impl EngineHandle {
             Self::default_scope()
         };
 
+        if let Ok(mut st) = self.state.lock() {
+            st.watcher_state = "watching".to_string();
+            st.watcher_error = None;
+        }
+        let watch_progress = self.start_scan_progress_reporter(Some(Arc::clone(&notifier)));
         let stop_cb = Arc::clone(&stop);
         let result = lumen::watch_with_stop(
             &self.db_path,
             &watch_scope,
-            None,
+            watch_progress.as_ref(),
             true,
             Some(Arc::clone(&stop)),
             |event| {
@@ -607,27 +1144,47 @@ impl EngineHandle {
                     }
                     lumen::WatchEvent::Ready => {
                         let _ = self.reload();
+                        if let Ok(mut st) = self.state.lock() {
+                            st.watcher_state = "watching".to_string();
+                            st.watcher_error = None;
+                        }
                         self.set_runtime_state(false, None);
                         let _ = self.refresh_cached_status();
-                        self.maybe_start_content_drain(Some(Arc::clone(&notifier)), false);
+                        self.maybe_start_background_index_pipeline(
+                            Some(Arc::clone(&notifier)),
+                            false,
+                        );
                         notifier(EngineEvent::Ready);
                     }
                     lumen::WatchEvent::Updated => {
                         let _ = self.reload();
+                        if let Ok(mut st) = self.state.lock() {
+                            st.watcher_state = "watching".to_string();
+                            st.watcher_error = None;
+                        }
                         self.set_runtime_state(false, None);
                         let _ = self.refresh_cached_status();
-                        self.maybe_start_content_drain(Some(Arc::clone(&notifier)), true);
+                        self.maybe_start_background_index_pipeline(
+                            Some(Arc::clone(&notifier)),
+                            true,
+                        );
                         notifier(EngineEvent::Updated);
                     }
                 }
                 Ok(())
             },
         );
+        drop(watch_progress);
 
         if let Err(err) = result
             && !stop.load(Ordering::Acquire)
         {
-            self.set_runtime_state(false, Some(format!("Background watcher stopped: {err}")));
+            let msg = format!("Background watcher stopped: {err}");
+            if let Ok(mut st) = self.state.lock() {
+                st.watcher_state = "error".to_string();
+                st.watcher_error = Some(msg.clone());
+            }
+            self.set_runtime_state(false, Some(msg));
             let _ = self.refresh_cached_status();
             notifier(EngineEvent::ReindexFailed);
         }
@@ -656,6 +1213,7 @@ impl EngineHandle {
         let handle = self.clone();
         let reset = ResetFlag(Arc::clone(&self.reindexing));
         let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(on_event);
+        self.record_notifier(&notifier);
         let notifier_worker = Arc::clone(&notifier);
 
         if std::thread::Builder::new()
@@ -664,6 +1222,10 @@ impl EngineHandle {
                 let mut _reset = Some(reset);
                 let write_guard = handle.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 handle.pause_watcher();
+                if let Ok(mut st) = handle.state.lock() {
+                    st.watcher_state = "scanning".to_string();
+                    st.watcher_error = None;
+                }
                 handle.set_runtime_state(true, Some("Reindexing...".to_string()));
                 notifier_worker(EngineEvent::Updated);
 
@@ -671,6 +1233,10 @@ impl EngineHandle {
                     && !parent.as_os_str().is_empty()
                     && let Err(err) = fs::create_dir_all(parent)
                 {
+                    if let Ok(mut st) = handle.state.lock() {
+                        st.watcher_state = "error".to_string();
+                        st.watcher_error = Some(format!("Reindex failed: {err}"));
+                    }
                     handle.set_runtime_state(false, Some(format!("Reindex failed: {err}")));
                     let _ = handle.refresh_cached_status();
                     handle.resume_watcher();
@@ -681,32 +1247,46 @@ impl EngineHandle {
                 }
 
                 let scope = handle.saved_scope().unwrap_or_else(Self::default_scope);
-
-                let scan_res = scan(&handle.db_path, &scope);
-                let mut needs_more_content = false;
+                let progress =
+                    handle.start_scan_progress_reporter(Some(Arc::clone(&notifier_worker)));
+                let scan_res =
+                    lumen::scan_with_progress(&handle.db_path, &scope, progress.as_ref());
+                drop(progress);
                 if scan_res.is_ok() && scope.documents && scope.content_roots.is_some() {
-                    needs_more_content = lumen::index_content(&handle.db_path, 64)
-                        .is_ok_and(|batch| batch.pending > 0);
+                    let _ = lumen::index_content(&handle.db_path, 64);
                 }
                 match scan_res {
                     Ok(_) => {
                         let _ = handle.reload();
                         handle.invalidate_slow_session();
+                        if let Ok(mut st) = handle.state.lock() {
+                            st.watcher_state = if handle.indexing_paused.load(Ordering::Acquire) {
+                                "paused".to_string()
+                            } else if st.watch_started {
+                                "watching".to_string()
+                            } else {
+                                "idle".to_string()
+                            };
+                            st.watcher_error = None;
+                        }
                         handle.set_runtime_state(false, None);
                         let _ = handle.refresh_cached_status();
                         handle.resume_watcher();
                         drop(write_guard);
                         drop(_reset.take());
-                        if needs_more_content {
-                            handle.maybe_start_content_drain(
-                                Some(Arc::clone(&notifier_worker)),
-                                false,
-                            );
-                        }
+                        handle.maybe_start_background_index_pipeline(
+                            Some(Arc::clone(&notifier_worker)),
+                            false,
+                        );
                         notifier_worker(EngineEvent::Ready);
                     }
                     Err(err) => {
-                        handle.set_runtime_state(false, Some(format!("Reindex failed: {err}")));
+                        let msg = format!("Reindex failed: {err}");
+                        if let Ok(mut st) = handle.state.lock() {
+                            st.watcher_state = "error".to_string();
+                            st.watcher_error = Some(msg.clone());
+                        }
+                        handle.set_runtime_state(false, Some(msg));
                         let _ = handle.refresh_cached_status();
                         handle.resume_watcher();
                         drop(write_guard);
@@ -745,6 +1325,13 @@ impl EngineHandle {
                 .unwrap_or_default(),
             image_ocr: scope.image_ocr,
             enable_images: scope.content_filter.enable_images,
+            enable_code: scope.content_filter.enable_code,
+            enable_pdf: scope.content_filter.enable_pdf,
+            enable_docx: scope.content_filter.enable_docx,
+            enable_text: scope.content_filter.enable_text,
+            allow_extensions: scope.content_filter.allow_extensions,
+            deny_extensions: scope.content_filter.deny_extensions,
+            deny_folders: scope.content_filter.deny_folders,
         }
     }
 
@@ -788,11 +1375,7 @@ impl EngineHandle {
         } else {
             Some(content_vec.clone())
         };
-        let mut content_filter = self
-            .saved_scope()
-            .map(|prior| prior.content_filter)
-            .unwrap_or_default();
-        content_filter.enable_images = scope.enable_images;
+        let content_filter = content_filter_from_view(&scope);
         let image_ocr = documents && scope.image_ocr;
 
         let new_scope = Scope {
@@ -808,12 +1391,17 @@ impl EngineHandle {
 
         let handle = self.clone();
         let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(on_event);
+        self.record_notifier(&notifier);
         std::thread::Builder::new()
             .name("lumen-win-scope-reindex".to_string())
             .spawn(move || {
                 let mut _reset = Some(reset);
                 let write_guard = handle.write_lock.lock().unwrap_or_else(|e| e.into_inner());
                 handle.pause_watcher();
+                if let Ok(mut st) = handle.state.lock() {
+                    st.watcher_state = "scanning".to_string();
+                    st.watcher_error = None;
+                }
                 handle.set_runtime_state(true, Some("Applying index scope...".to_string()));
                 notifier(EngineEvent::Updated);
 
@@ -840,32 +1428,50 @@ impl EngineHandle {
                     )
                     .map(|_| ())
                 } else {
-                    lumen::scan_with_progress(&handle.db_path, &new_scope, None).map(|_| ())
+                    let progress = handle.start_scan_progress_reporter(Some(Arc::clone(&notifier)));
+                    let scan_res =
+                        lumen::scan_with_progress(&handle.db_path, &new_scope, progress.as_ref())
+                            .map(|_| ());
+                    drop(progress);
+                    scan_res
                 };
 
-                let mut needs_more_content = false;
                 if result.is_ok() && new_scope.documents && new_scope.content_roots.is_some() {
-                    needs_more_content = lumen::index_content(&handle.db_path, 64)
-                        .is_ok_and(|batch| batch.pending > 0);
+                    let _ = lumen::index_content(&handle.db_path, 64);
                 }
 
                 match result {
                     Ok(()) => {
                         let _ = handle.reload();
                         handle.invalidate_slow_session();
+                        if let Ok(mut st) = handle.state.lock() {
+                            st.watcher_state = if handle.indexing_paused.load(Ordering::Acquire) {
+                                "paused".to_string()
+                            } else if st.watch_started {
+                                "watching".to_string()
+                            } else {
+                                "idle".to_string()
+                            };
+                            st.watcher_error = None;
+                        }
                         handle.set_runtime_state(false, None);
                         let _ = handle.refresh_cached_status();
                         handle.resume_watcher();
                         drop(write_guard);
                         drop(_reset.take());
-                        if needs_more_content {
-                            handle.maybe_start_content_drain(Some(Arc::clone(&notifier)), false);
-                        }
+                        handle.maybe_start_background_index_pipeline(
+                            Some(Arc::clone(&notifier)),
+                            false,
+                        );
                         notifier(EngineEvent::Ready);
                     }
                     Err(err) => {
-                        handle
-                            .set_runtime_state(false, Some(format!("Scope update failed: {err}")));
+                        let msg = format!("Scope update failed: {err}");
+                        if let Ok(mut st) = handle.state.lock() {
+                            st.watcher_state = "error".to_string();
+                            st.watcher_error = Some(msg.clone());
+                        }
+                        handle.set_runtime_state(false, Some(msg));
                         let _ = handle.refresh_cached_status();
                         handle.resume_watcher();
                         drop(write_guard);
@@ -1129,11 +1735,20 @@ impl EngineHandle {
         if !self.db_path.exists() {
             return (0, 0);
         }
-        let semantic_chunks = lumen::open_read(&self.db_path)
-            .ok()
-            .and_then(|conn| lumen::gemma_coverage(&conn).ok())
-            .map(|cov| u64::try_from(cov.embedded_chunks.max(0)).unwrap_or(0))
-            .unwrap_or(0);
+        let embed_cfg = self.current_embedding_config();
+        let semantic_chunks =
+            if crate::settings::normalize_embedding_backend(&embed_cfg.backend) == "local_openai" {
+                self.local_openai_coverage_count(
+                    &embed_cfg.local_openai_url,
+                    &embed_cfg.local_openai_model,
+                )
+            } else {
+                lumen::open_read(&self.db_path)
+                    .ok()
+                    .and_then(|conn| lumen::gemma_coverage(&conn).ok())
+                    .map(|cov| u64::try_from(cov.embedded_chunks.max(0)).unwrap_or(0))
+                    .unwrap_or(0)
+            };
         let image_vectors = lumen::image_status(&self.db_path)
             .ok()
             .and_then(|st| serde_json::to_value(st).ok())
@@ -1459,10 +2074,12 @@ impl EngineHandle {
             !trimmed_model.is_empty(),
             "Local OpenAI embedding model must not be empty"
         );
+        self.stop_content_drain();
         let cfg = LocalOpenAiConfig {
             url: local_url.trim().to_string(),
             model: trimmed_model.to_string(),
         };
+        let notifier = self.current_notifier();
 
         let saved_scope = self.saved_scope();
         if saved_scope
@@ -1470,12 +2087,7 @@ impl EngineHandle {
             .is_some_and(|s| s.documents && s.content_roots.is_some())
         {
             let stop = AtomicBool::new(false);
-            let _ = lumen::ContentBatch::stream(&self.db_path, 64, &stop, |batch| {
-                if batch.pending == 0 || (batch.processed == 0 && batch.skipped == 0) {
-                    stop.store(true, Ordering::Release);
-                }
-                Ok(())
-            });
+            let _ = self.run_content_stage(&stop, notifier.as_ref());
         }
 
         let docs_enabled = lumen::open_read(&self.db_path)
@@ -1486,29 +2098,9 @@ impl EngineHandle {
             "Enable Document Indexing and select at least one content folder in Index settings first"
         );
 
-        let mut semantic_indexed = 0usize;
         let stop = AtomicBool::new(false);
-        let mut batches = 0usize;
-        lumen::EmbedBatch::stream(
-            &self.db_path,
-            lumen::ModelBackend::LocalOpenAi(&cfg),
-            64,
-            &stop,
-            |batch| {
-                semantic_indexed = semantic_indexed.saturating_add(batch.new_embeddings);
-                batches += 1;
-                if batches >= 64 || !batch.has_more {
-                    stop.store(true, Ordering::Release);
-                }
-                Ok(())
-            },
-        )?;
+        let semantic_indexed = self.run_local_openai_embed_stage(&cfg, &stop, notifier.as_ref())?;
 
-        if semantic_indexed > 0
-            && let Ok(mut guard) = self.local_openai_session.lock()
-        {
-            *guard = None;
-        }
         let _ = self.reload();
         let _ = self.refresh_cached_status();
         Ok((semantic_indexed, 0))
@@ -1520,8 +2112,10 @@ impl EngineHandle {
             self.db_path.exists(),
             "Index database has not been created yet"
         );
+        self.stop_content_drain();
         let model = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))?;
         model.inspect(false)?;
+        let notifier = self.current_notifier();
 
         let saved_scope = self.saved_scope();
         if saved_scope
@@ -1529,12 +2123,7 @@ impl EngineHandle {
             .is_some_and(|s| s.documents && s.content_roots.is_some())
         {
             let stop = AtomicBool::new(false);
-            let _ = lumen::ContentBatch::stream(&self.db_path, 64, &stop, |batch| {
-                if batch.pending == 0 || (batch.processed == 0 && batch.skipped == 0) {
-                    stop.store(true, Ordering::Release);
-                }
-                Ok(())
-            });
+            let _ = self.run_content_stage(&stop, notifier.as_ref());
         }
 
         let cov = lumen::open_read(&self.db_path).and_then(|conn| lumen::gemma_coverage(&conn))?;
@@ -1552,44 +2141,15 @@ impl EngineHandle {
         let mut semantic_indexed = 0usize;
         if cov.documents_enabled {
             let stop = AtomicBool::new(false);
-            let mut batches = 0usize;
-            lumen::EmbedBatch::stream(
-                &self.db_path,
-                lumen::ModelBackend::Gemma(&model),
-                64,
-                &stop,
-                |batch| {
-                    semantic_indexed = semantic_indexed.saturating_add(batch.new_embeddings);
-                    batches += 1;
-                    if batches >= 64 || !batch.has_more {
-                        stop.store(true, Ordering::Release);
-                    }
-                    Ok(())
-                },
-            )?;
+            semantic_indexed = self.run_gemma_embed_stage(&model, &stop, notifier.as_ref())?;
         }
 
         let mut images_indexed = 0usize;
         if status.has_projector && has_image_scope {
             let projector = model.home().join("mmproj-embeddinggemma-2-Q8_0.gguf");
             let stop = AtomicBool::new(false);
-            let mut batches = 0usize;
-            lumen::ImageSearchSession::index_stream(
-                &self.db_path,
-                &model,
-                &projector,
-                None,
-                16,
-                &stop,
-                |batch| {
-                    images_indexed = images_indexed.saturating_add(batch.indexed);
-                    batches += 1;
-                    if batches >= 64 || batch.limited || batch.next_after.is_none() {
-                        stop.store(true, Ordering::Release);
-                    }
-                    Ok(())
-                },
-            )?;
+            images_indexed =
+                self.run_image_embed_stage(&model, &projector, &stop, notifier.as_ref())?;
         }
 
         let _ = self.reload();
@@ -1599,32 +2159,150 @@ impl EngineHandle {
 
     fn build_status_from_session(
         session: Option<&SearchSession>,
-        indexing: bool,
-        runtime_message: Option<String>,
+        db_path: Option<&Path>,
+        rt: &EngineRuntimeState,
+        indexing_paused: bool,
+        embed_cfg: &EmbeddingRuntimeConfig,
     ) -> IndexStatusView {
-        match session {
-            Some(session) => match session.status(false) {
-                Ok(value) => {
-                    let total_items = value.get("items").and_then(|v| v.as_u64()).unwrap_or(0);
-                    IndexStatusView {
-                        ready: true,
-                        indexing,
-                        total_items,
-                        message: runtime_message,
-                    }
-                }
-                Err(err) => IndexStatusView {
-                    ready: false,
-                    indexing,
-                    total_items: 0,
-                    message: Some(err.to_string()),
-                },
-            },
-            None => IndexStatusView {
+        let local_openai_cfg = if crate::settings::normalize_embedding_backend(&embed_cfg.backend)
+            == "local_openai"
+            && !embed_cfg.local_openai_model.trim().is_empty()
+            && lumen::validate_loopback_url(&embed_cfg.local_openai_url).is_ok()
+        {
+            Some(LocalOpenAiConfig {
+                url: embed_cfg.local_openai_url.trim().to_string(),
+                model: embed_cfg.local_openai_model.trim().to_string(),
+            })
+        } else {
+            None
+        };
+
+        let status_res = if let (Some(local_cfg), Some(path)) = (local_openai_cfg, db_path)
+            && path.exists()
+        {
+            match lumen::open_read(path)
+                .and_then(|conn| lumen::status_with_local_openai(&conn, &local_cfg))
+            {
+                Ok(val) => Some(Ok(val)),
+                Err(_) => session.map(|s| s.status(false)),
+            }
+        } else {
+            session.map(|s| s.status(false))
+        };
+
+        let Some(status_res) = status_res else {
+            return IndexStatusView {
                 ready: false,
-                indexing,
+                indexing: rt.indexing,
                 total_items: 0,
-                message: runtime_message.or_else(|| Some("Index not built yet".to_string())),
+                message: rt
+                    .message
+                    .clone()
+                    .or_else(|| Some("Index not built yet".to_string())),
+                watcher_state: rt.watcher_state.clone(),
+                watcher_error: rt.watcher_error.clone(),
+                indexing_paused,
+                scan_progress: rt.scan_progress.clone(),
+                ..IndexStatusView::default()
+            };
+        };
+
+        match status_res {
+            Ok(value) => {
+                let u64_at = |obj: Option<&serde_json::Value>, key: &str| -> u64 {
+                    obj.and_then(|v| v.get(key))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                };
+                let bool_at = |obj: Option<&serde_json::Value>, key: &str| -> bool {
+                    obj.and_then(|v| v.get(key))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                };
+
+                let total_items = u64_at(Some(&value), "items");
+                let documents = u64_at(Some(&value), "documents");
+                let placeholders = u64_at(Some(&value), "placeholders");
+                let entries_unreadable = u64_at(Some(&value), "entries_unreadable");
+                let unverified = u64_at(Some(&value), "unverified");
+                let documents_not_read = u64_at(Some(&value), "documents_not_read");
+
+                let content_obj = value.get("content");
+                let content_coverage = Some(ContentCoverageView {
+                    checked: u64_at(content_obj, "checked"),
+                    total: u64_at(content_obj, "total"),
+                    pending: u64_at(content_obj, "pending"),
+                    running: rt.content_running,
+                    paused: indexing_paused,
+                    failed: rt.content_failed,
+                    error: rt.content_error.clone(),
+                });
+
+                let gemma_obj = value.get("gemma");
+                let backend_label =
+                    if crate::settings::normalize_embedding_backend(&embed_cfg.backend)
+                        == "local_openai"
+                    {
+                        let model = embed_cfg.local_openai_model.trim();
+                        if model.is_empty() {
+                            "Local OpenAI".to_string()
+                        } else {
+                            format!("Local OpenAI ({model})")
+                        }
+                    } else {
+                        "EmbeddingGemma 2".to_string()
+                    };
+                let semantic_coverage = Some(SemanticCoverageView {
+                    documents_enabled: bool_at(gemma_obj, "documents_enabled"),
+                    embedded_chunks: u64_at(gemma_obj, "embedded_chunks"),
+                    chunk_limit: u64_at(gemma_obj, "chunk_limit"),
+                    pending: bool_at(gemma_obj, "pending"),
+                    limited: bool_at(gemma_obj, "limited"),
+                    skipped_chunks: u64_at(gemma_obj, "skipped_chunks"),
+                    running: rt.semantic_running,
+                    paused: indexing_paused,
+                    backend_label,
+                    error: rt.semantic_error.clone(),
+                });
+
+                let images_obj = value.get("images");
+                let image_coverage = Some(ImageCoverageView {
+                    vectors: u64_at(images_obj, "vectors"),
+                    vector_limit: u64_at(images_obj, "vector_limit"),
+                    pending: bool_at(images_obj, "pending"),
+                    limited: bool_at(images_obj, "limited"),
+                    running: rt.image_running,
+                });
+
+                IndexStatusView {
+                    ready: true,
+                    indexing: rt.indexing,
+                    total_items,
+                    message: rt.message.clone(),
+                    documents,
+                    placeholders,
+                    entries_unreadable,
+                    unverified,
+                    documents_not_read,
+                    watcher_state: rt.watcher_state.clone(),
+                    watcher_error: rt.watcher_error.clone(),
+                    indexing_paused,
+                    scan_progress: rt.scan_progress.clone(),
+                    content_coverage,
+                    semantic_coverage,
+                    image_coverage,
+                }
+            }
+            Err(err) => IndexStatusView {
+                ready: false,
+                indexing: rt.indexing,
+                total_items: 0,
+                message: Some(err.to_string()),
+                watcher_state: rt.watcher_state.clone(),
+                watcher_error: rt.watcher_error.clone(),
+                indexing_paused,
+                scan_progress: rt.scan_progress.clone(),
+                ..IndexStatusView::default()
             },
         }
     }
@@ -1642,38 +2320,61 @@ impl EngineHandle {
 
     /// Queries SQLite once cleanly, updates the cached `IndexStatusView`, and returns it.
     pub fn refresh_cached_status(&self) -> IndexStatusView {
-        let (indexing, runtime_message) = match self.state.lock() {
-            Ok(st) => (st.indexing, st.message.clone()),
-            Err(_) => (false, None),
-        };
+        let rt = self.state.lock().map(|st| st.clone()).unwrap_or_default();
+        let indexing_paused = self.indexing_paused.load(Ordering::Acquire);
+        let embed_cfg = self.current_embedding_config();
 
         let view = match self.session.lock() {
             Ok(guard) => {
                 if let Some(session) = guard.as_ref() {
-                    Self::build_status_from_session(Some(session), indexing, runtime_message)
+                    Self::build_status_from_session(
+                        Some(session),
+                        Some(&self.db_path),
+                        &rt,
+                        indexing_paused,
+                        &embed_cfg,
+                    )
                 } else if self.db_path.exists() {
                     match SearchSession::open_with_names(&self.db_path, false) {
                         Ok(session) => Self::build_status_from_session(
                             Some(&session),
-                            indexing,
-                            runtime_message,
+                            Some(&self.db_path),
+                            &rt,
+                            indexing_paused,
+                            &embed_cfg,
                         ),
                         Err(err) => IndexStatusView {
                             ready: false,
-                            indexing,
+                            indexing: rt.indexing,
                             total_items: 0,
                             message: Some(err.to_string()),
+                            watcher_state: rt.watcher_state.clone(),
+                            watcher_error: rt.watcher_error.clone(),
+                            indexing_paused,
+                            scan_progress: rt.scan_progress.clone(),
+                            ..IndexStatusView::default()
                         },
                     }
                 } else {
-                    Self::build_status_from_session(None, indexing, runtime_message)
+                    Self::build_status_from_session(
+                        None,
+                        Some(&self.db_path),
+                        &rt,
+                        indexing_paused,
+                        &embed_cfg,
+                    )
                 }
             }
             Err(_) => IndexStatusView {
                 ready: false,
-                indexing,
+                indexing: rt.indexing,
                 total_items: 0,
                 message: Some("Search session unavailable".to_string()),
+                watcher_state: rt.watcher_state.clone(),
+                watcher_error: rt.watcher_error.clone(),
+                indexing_paused,
+                scan_progress: rt.scan_progress.clone(),
+                ..IndexStatusView::default()
             },
         };
 
@@ -1729,6 +2430,26 @@ fn parse_scope_paths(raw: &[String]) -> Vec<PathBuf> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .collect()
+}
+
+fn content_filter_from_view(scope: &IndexScopeView) -> lumen::ContentFilter {
+    let clean_list = |items: &[String]| -> Vec<String> {
+        items
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    lumen::ContentFilter {
+        enable_pdf: scope.enable_pdf,
+        enable_docx: scope.enable_docx,
+        enable_text: scope.enable_text,
+        enable_images: scope.enable_images,
+        enable_code: scope.enable_code,
+        allow_extensions: clean_list(&scope.allow_extensions),
+        deny_extensions: clean_list(&scope.deny_extensions),
+        deny_folders: clean_list(&scope.deny_folders),
+    }
 }
 
 fn normalize_volume_cmp(raw: &str) -> String {
@@ -1942,6 +2663,7 @@ mod tests {
                     content_roots: Vec::new(),
                     image_ocr: false,
                     enable_images: true,
+                    ..IndexScopeView::default()
                 },
                 move |event| {
                     let _ = tx.send(event);
@@ -2035,6 +2757,7 @@ mod tests {
                     content_roots: Vec::new(),
                     image_ocr: false,
                     enable_images: true,
+                    ..IndexScopeView::default()
                 },
                 move |event| {
                     let _ = tx.send(event);
@@ -2062,6 +2785,7 @@ mod tests {
                     content_roots: vec![docs.to_string_lossy().into_owned()],
                     image_ocr: false,
                     enable_images: false,
+                    ..IndexScopeView::default()
                 },
                 move |event| {
                     let _ = tx2.send(event);
@@ -2093,6 +2817,7 @@ mod tests {
                     content_roots: vec![docs.to_string_lossy().into_owned()],
                     image_ocr: true,
                     enable_images: true,
+                    ..IndexScopeView::default()
                 },
                 move |event| {
                     let _ = tx3.send(event);
@@ -2321,6 +3046,7 @@ mod tests {
                     content_roots: vec![docs.to_string_lossy().into_owned()],
                     image_ocr: false,
                     enable_images: false,
+                    ..IndexScopeView::default()
                 },
                 move |event| {
                     let _ = tx.send(event);
@@ -2576,6 +3302,7 @@ mod tests {
                     content_roots: vec![docs.to_string_lossy().into_owned()],
                     image_ocr: false,
                     enable_images: false,
+                    ..IndexScopeView::default()
                 },
                 move |evt| {
                     let _ = tx.send(evt);
@@ -2652,7 +3379,100 @@ mod tests {
                 .is_none()
         );
 
+        // set_embedding_config switches status/coverage reporting to active local_openai model.
+        engine.set_embedding_config(EmbeddingRuntimeConfig {
+            enabled: true,
+            backend: "local_openai".to_string(),
+            local_openai_url: url.clone(),
+            local_openai_model: model.to_string(),
+        });
+        assert_eq!(engine.gemma_coverage_counts().0, 2);
+        let status = engine.refresh_cached_status();
+        assert!(status.ready);
+        assert!(status.documents >= 2);
+        let semantic = status.semantic_coverage.expect("semantic_coverage");
+        assert!(semantic.documents_enabled);
+        assert_eq!(semantic.embedded_chunks, 2);
+        assert!(semantic.backend_label.contains("nomic-embed-text"));
+        assert!(status.content_coverage.is_some());
+        assert!(status.image_coverage.is_some());
+
         stop_server.store(true, Ordering::Release);
         let _ = server.join();
+    }
+
+    #[test]
+    fn rc4_content_filter_preview_pause_and_pipeline_work() {
+        let temp = make_temp_dir("rc4-filter-preview");
+        let root = temp.0.join("workspace");
+        let docs = root.join("docs");
+        let nm = docs.join("node_modules");
+        fs::create_dir_all(&nm).unwrap();
+        fs::write(docs.join("notes.txt"), "hello world").unwrap();
+        fs::write(docs.join("main.rs"), "fn main() {}").unwrap();
+        fs::write(nm.join("noise.js"), "console.log(1)").unwrap();
+
+        let db_path = temp.0.join("index.sqlite");
+        let engine = EngineHandle::open(&db_path).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let scope_view = IndexScopeView {
+            roots: vec![root.to_string_lossy().into_owned()],
+            allow: Vec::new(),
+            deny: Vec::new(),
+            documents: true,
+            content_roots: vec![docs.to_string_lossy().into_owned()],
+            image_ocr: false,
+            enable_images: true,
+            enable_code: true,
+            enable_pdf: false,
+            enable_docx: true,
+            enable_text: true,
+            allow_extensions: vec!["rs".to_string(), "txt".to_string()],
+            deny_extensions: vec!["tmp".to_string()],
+            deny_folders: vec!["secret_cache".to_string()],
+        };
+        engine
+            .apply_scope_and_reindex(scope_view.clone(), move |evt| {
+                let _ = tx.send(evt);
+            })
+            .unwrap();
+        while let Ok(evt) = rx.recv_timeout(Duration::from_secs(10)) {
+            if evt == EngineEvent::Ready {
+                break;
+            }
+            assert_ne!(evt, EngineEvent::ReindexFailed);
+        }
+
+        let persisted = engine.current_scope_view();
+        assert!(persisted.enable_code);
+        assert!(!persisted.enable_pdf);
+        assert!(persisted.enable_docx);
+        assert!(persisted.enable_text);
+        assert!(persisted.enable_images);
+        assert_eq!(persisted.allow_extensions, vec!["rs", "txt"]);
+        assert_eq!(persisted.deny_extensions, vec!["tmp"]);
+        assert_eq!(persisted.deny_folders, vec!["secret_cache"]);
+
+        let preview = engine
+            .preview_content_scope(&scope_view)
+            .expect("preview content scope");
+        assert!(preview.total_files >= 2);
+        assert!(preview.text >= 1);
+        assert!(preview.code >= 1);
+
+        let st_before = engine.refresh_cached_status();
+        assert!(st_before.scan_progress.is_some());
+        assert!(!st_before.indexing_paused);
+
+        engine.set_indexing_paused(true);
+        let st_paused = engine.status();
+        assert!(st_paused.indexing_paused);
+        assert_eq!(st_paused.watcher_state, "paused");
+
+        engine.set_indexing_paused(false);
+        assert!(!engine.status().indexing_paused);
+        engine.restart_watcher();
+        assert!(!engine.status().indexing_paused);
     }
 }

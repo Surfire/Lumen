@@ -4,7 +4,7 @@ use crate::clipboard::{bounded_non_empty_text, collapse_preview, truncate_utf8_b
 use crate::protocol::CapturedContextView;
 use anyhow::Result;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Maximum UTF-8 byte length captured for selected text or clipboard fallback (16 KiB).
 pub const MAX_SELECTION_TEXT_BYTES: usize = 16 * 1024;
@@ -379,6 +379,39 @@ pub(crate) fn value_pattern_covers_entire_field(
     matches!((selected, current_value), (Some(sel), Some(val)) if !sel.is_empty() && sel == val)
 }
 
+/// Queries the currently selected file paths on the Windows Desktop shell view without
+/// triggering cloud placeholder hydration (`SIGDN_FILESYSPATH` metadata only).
+pub fn query_desktop_selected_paths() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        win32::query_desktop_selected_paths()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Queries the currently selected file paths in an Explorer window (`target_hwnd`) without
+/// triggering cloud placeholder hydration (`SIGDN_FILESYSPATH` metadata only).
+pub fn query_explorer_selected_paths(target_hwnd: isize) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        win32::query_explorer_selected_paths_with_com(target_hwnd)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_hwnd;
+        Vec::new()
+    }
+}
+
 #[cfg(windows)]
 mod win32 {
     use super::*;
@@ -408,8 +441,9 @@ mod win32 {
         VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
     };
     use windows::Win32::UI::Shell::{
-        IShellBrowser, IShellItemArray, IShellWindows, IWebBrowserApp, SID_STopLevelBrowser,
-        SIGDN_FILESYSPATH, SVGIO_SELECTION, ShellWindows,
+        IShellBrowser, IShellItemArray, IShellView, IShellWindows, IWebBrowserApp,
+        SID_STopLevelBrowser, SIGDN_FILESYSPATH, SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH,
+        ShellWindows,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow,
@@ -959,7 +993,43 @@ mod win32 {
         })
     }
 
-    fn query_explorer_selected_paths(target_hwnd: isize) -> Vec<String> {
+    fn extract_shell_view_selected_paths(shell_view: &IShellView) -> Vec<String> {
+        let Ok(items) = (unsafe { shell_view.GetItemObject::<IShellItemArray>(SVGIO_SELECTION) })
+        else {
+            return Vec::new();
+        };
+        let Ok(item_count) = (unsafe { items.GetCount() }) else {
+            return Vec::new();
+        };
+
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        for i in 0..item_count {
+            if paths.len() >= MAX_SELECTED_FILES {
+                break;
+            }
+            let Ok(item) = (unsafe { items.GetItemAt(i) }) else {
+                continue;
+            };
+            // SIGDN_FILESYSPATH reads shell item path metadata only — zero cloud hydration.
+            let Ok(pwstr) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
+                continue;
+            };
+            let _guard = CoTaskPwstrGuard(pwstr);
+            if let Ok(path_str) = unsafe { pwstr.to_string() } {
+                let trimmed = path_str.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                    paths.push(trimmed.to_string());
+                }
+            }
+        }
+        paths
+    }
+
+    pub(super) fn query_explorer_selected_paths(target_hwnd: isize) -> Vec<String> {
+        if target_hwnd == 0 {
+            return Vec::new();
+        }
         let shell_windows: IShellWindows =
             match unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) } {
                 Ok(sw) => sw,
@@ -994,39 +1064,53 @@ mod win32 {
             let Ok(shell_view) = (unsafe { shell_browser.QueryActiveShellView() }) else {
                 return Vec::new();
             };
-            let Ok(items) =
-                (unsafe { shell_view.GetItemObject::<IShellItemArray>(SVGIO_SELECTION) })
-            else {
-                return Vec::new();
-            };
-            let Ok(item_count) = (unsafe { items.GetCount() }) else {
-                return Vec::new();
-            };
-
-            let mut seen = HashSet::new();
-            let mut paths = Vec::new();
-            for i in 0..item_count {
-                if paths.len() >= MAX_SELECTED_FILES {
-                    break;
-                }
-                let Ok(item) = (unsafe { items.GetItemAt(i) }) else {
-                    continue;
-                };
-                // SIGDN_FILESYSPATH reads shell item path metadata only — zero cloud hydration.
-                let Ok(pwstr) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
-                    continue;
-                };
-                let _guard = CoTaskPwstrGuard(pwstr);
-                if let Ok(path_str) = unsafe { pwstr.to_string() } {
-                    let trimmed = path_str.trim();
-                    if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
-                        paths.push(trimmed.to_string());
-                    }
-                }
-            }
-            return paths;
+            return extract_shell_view_selected_paths(&shell_view);
         }
         Vec::new()
+    }
+
+    pub(super) fn query_desktop_selected_paths() -> Vec<String> {
+        let Some(_com) = ComInitGuard::enter() else {
+            return Vec::new();
+        };
+        let shell_windows: IShellWindows =
+            match unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) } {
+                Ok(sw) => sw,
+                Err(_) => return Vec::new(),
+            };
+        let loc = VARIANT::default();
+        let loc_root = VARIANT::default();
+        let mut hwnd_out: i32 = 0;
+        let Ok(disp) = (unsafe {
+            shell_windows.FindWindowSW(
+                &loc,
+                &loc_root,
+                SWC_DESKTOP,
+                &mut hwnd_out,
+                SWFO_NEEDDISPATCH,
+            )
+        }) else {
+            return Vec::new();
+        };
+        let Ok(sp) = disp.cast::<IServiceProvider>() else {
+            return Vec::new();
+        };
+        let Ok(shell_browser) =
+            (unsafe { sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) })
+        else {
+            return Vec::new();
+        };
+        let Ok(shell_view) = (unsafe { shell_browser.QueryActiveShellView() }) else {
+            return Vec::new();
+        };
+        extract_shell_view_selected_paths(&shell_view)
+    }
+
+    pub(super) fn query_explorer_selected_paths_with_com(target_hwnd: isize) -> Vec<String> {
+        let Some(_com) = ComInitGuard::enter() else {
+            return Vec::new();
+        };
+        query_explorer_selected_paths(target_hwnd)
     }
 
     fn window_class_name(hwnd: HWND) -> String {
@@ -1522,5 +1606,13 @@ mod tests {
         );
         assert_eq!(blocked_initial, SelectionProbe::PasswordBlocked);
         assert_eq!((wake_calls, sleep_calls, probe_calls), (0, 0, 0));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn desktop_and_explorer_selection_queries_return_empty_on_non_windows() {
+        assert!(query_desktop_selected_paths().is_empty());
+        assert!(query_explorer_selected_paths(0).is_empty());
+        assert!(query_explorer_selected_paths(12345).is_empty());
     }
 }

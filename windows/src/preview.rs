@@ -22,6 +22,9 @@ pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum resident PDF byte size loaded into WinRT in-memory stream (`64 MiB`).
 pub const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum resident PDF byte size streamed directly from disk on Windows (`512 MiB`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const MAX_LARGE_PDF_STREAM_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum resident media byte size served for QuickLook `<video>` / `<audio>` previews (`64 MiB`).
 pub const MAX_MEDIA_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum `.url` / `.webloc` shortcut file byte size (`64 KiB`).
@@ -39,7 +42,7 @@ const MAX_IMAGE_PREVIEW_SIDE: u32 = 1200;
 #[cfg_attr(not(windows), allow(dead_code))]
 const MAX_ENCODED_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 #[cfg_attr(not(windows), allow(dead_code))]
-const MAX_PDF_RENDER_DIM: u32 = 1200;
+const MAX_PDF_RENDER_DIM: u32 = 1600;
 #[cfg_attr(not(windows), allow(dead_code))]
 const MAX_RENDERED_PDF_PNG_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RTF_DEPTH: usize = 256;
@@ -2235,6 +2238,7 @@ enum PdfRenderOutcome {
         total_pages: usize,
     },
     PasswordProtected,
+    TooLarge,
     Unavailable,
 }
 
@@ -2354,8 +2358,14 @@ fn render_pdf_preview(
                 PdfRenderOutcome::Unavailable
             }
         }
+    } else if total_len <= MAX_LARGE_PDF_STREAM_BYTES as u64 {
+        if is_path_cloud_placeholder_or_disallowed(path) {
+            PdfRenderOutcome::Unavailable
+        } else {
+            win_native::render_pdf_file_page_png(path, page, matched_page)
+        }
     } else {
-        PdfRenderOutcome::Unavailable
+        PdfRenderOutcome::TooLarge
     };
 
     #[cfg(not(windows))]
@@ -2381,6 +2391,7 @@ fn render_pdf_preview(
         page_frame_html,
         viewport_height,
         password_locked,
+        too_large,
     ) = match render_result {
         PdfRenderOutcome::Rendered {
             png_bytes,
@@ -2404,10 +2415,13 @@ fn render_pdf_preview(
                 escape_html(title)
             );
             let vh = compute_image_viewport_height(width, height).max(460);
-            (total_pages, current_page, badge, frame, vh, false)
+            (total_pages, current_page, badge, frame, vh, false, false)
         }
-        PdfRenderOutcome::PasswordProtected => (0, 0, String::new(), String::new(), 460, true),
-        PdfRenderOutcome::Unavailable => (0, 0, String::new(), String::new(), 460, false),
+        PdfRenderOutcome::PasswordProtected => {
+            (0, 0, String::new(), String::new(), 460, true, false)
+        }
+        PdfRenderOutcome::TooLarge => (0, 0, String::new(), String::new(), 460, false, true),
+        PdfRenderOutcome::Unavailable => (0, 0, String::new(), String::new(), 460, false, false),
     };
 
     let excerpt_html = if let Some(text) = excerpt.as_deref() {
@@ -2427,6 +2441,12 @@ fn render_pdf_preview(
                 is_zh,
                 "此 PDF 受密码保护，无法渲染页面内容。可按 Enter 使用系统默认 PDF 阅读器打开。",
                 "This PDF is password-protected and cannot be rendered inline. Press Enter to open it in your default PDF viewer.",
+            )
+        } else if too_large {
+            l10n(
+                is_zh,
+                "此 PDF 文件超过 512 MB 预览上限，无法渲染页面内容。可按 Enter 使用系统默认 PDF 阅读器打开。",
+                "This PDF exceeds the 512 MB preview limit and cannot be rendered inline. Press Enter to open it in your default PDF viewer.",
             )
         } else {
             l10n(
@@ -4487,36 +4507,42 @@ mod win_native {
     use super::{
         MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_PREVIEW_SIDE, MAX_PDF_RENDER_DIM,
         MAX_RENDERED_PDF_PNG_BYTES, PdfRenderOutcome, compute_pdf_render_dimensions,
-        compute_scaled_dimensions, resolve_pdf_target_page,
+        compute_scaled_dimensions, parse_image_dimensions, resolve_pdf_target_page,
     };
+    use std::path::Path;
     use std::ptr;
     use std::sync::Once;
     use windows::{
         Data::Pdf::{PdfDocument, PdfPageRenderOptions},
-        Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream},
+        Foundation::IClosable,
+        Storage::Streams::{
+            DataReader, DataWriter, IRandomAccessStream, InMemoryRandomAccessStream,
+        },
         Win32::{
             Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK},
             Graphics::Imaging::{
-                CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatGif,
-                GUID_ContainerFormatHeif, GUID_ContainerFormatIco, GUID_ContainerFormatJpeg,
-                GUID_ContainerFormatPng, GUID_ContainerFormatWebp, GUID_WICPixelFormat8bppGray,
-                GUID_WICPixelFormat16bppBGR555, GUID_WICPixelFormat16bppBGR565,
-                GUID_WICPixelFormat16bppGray, GUID_WICPixelFormat24bppBGR,
-                GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat32bppBGR,
-                GUID_WICPixelFormat32bppBGR101010, GUID_WICPixelFormat32bppBGRA,
-                GUID_WICPixelFormat32bppRGB, GUID_WICPixelFormatBlackWhite, IWICBitmapFrameEncode,
-                IWICBitmapSource, IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone,
-                WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
-                WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+                CLSID_WICImagingFactory, CLSID_WICPngEncoder, GUID_ContainerFormatBmp,
+                GUID_ContainerFormatGif, GUID_ContainerFormatHeif, GUID_ContainerFormatIco,
+                GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_ContainerFormatWebp,
+                GUID_WICPixelFormat8bppGray, GUID_WICPixelFormat16bppBGR555,
+                GUID_WICPixelFormat16bppBGR565, GUID_WICPixelFormat16bppGray,
+                GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat24bppRGB,
+                GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat32bppBGR101010,
+                GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppRGB,
+                GUID_WICPixelFormatBlackWhite, IWICBitmapFrameEncode, IWICBitmapSource,
+                IWICImagingFactory, IWICPalette, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
+                WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+                WICDecodeMetadataCacheOnDemand,
             },
             System::Com::StructuredStorage::IPropertyBag2,
             System::Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
                 CoInitializeEx, CoUninitialize, IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
             },
+            System::WinRT::CreateRandomAccessStreamOnFile,
             UI::Shell::SHCreateMemStream,
         },
-        core::{GUID, HRESULT, Interface},
+        core::{GUID, HRESULT, HSTRING, Interface},
     };
 
     const MAX_WIC_INPUT_PIXELS: u64 = 64_000_000;
@@ -4585,6 +4611,27 @@ mod win_native {
             .unwrap_or(PdfRenderOutcome::Unavailable)
     }
 
+    pub(super) fn render_pdf_file_page_png(
+        path: &Path,
+        requested_page: usize,
+        matched_page: Option<usize>,
+    ) -> PdfRenderOutcome {
+        let wide = HSTRING::from(path.as_os_str());
+        run_in_mta(|| {
+            let Ok(stream) =
+                (unsafe { CreateRandomAccessStreamOnFile::<_, IRandomAccessStream>(&wide, 0) })
+            else {
+                return PdfRenderOutcome::Unavailable;
+            };
+            let outcome = render_pdf_from_stream(&stream, requested_page, matched_page);
+            if let Ok(closable) = stream.cast::<IClosable>() {
+                let _ = closable.Close();
+            }
+            outcome
+        })
+        .unwrap_or(PdfRenderOutcome::Unavailable)
+    }
+
     fn render_pdf_page_inner(
         pdf_bytes: &[u8],
         requested_page: usize,
@@ -4610,11 +4657,23 @@ mod win_native {
             let _ = in_stream.Close();
             return PdfRenderOutcome::Unavailable;
         }
+        let Ok(ras) = in_stream.cast::<IRandomAccessStream>() else {
+            let _ = in_stream.Close();
+            return PdfRenderOutcome::Unavailable;
+        };
+        let outcome = render_pdf_from_stream(&ras, requested_page, matched_page);
+        let _ = in_stream.Close();
+        outcome
+    }
 
-        let doc = match PdfDocument::LoadFromStreamAsync(&in_stream).and_then(|op| op.join()) {
+    fn render_pdf_from_stream(
+        in_stream: &IRandomAccessStream,
+        requested_page: usize,
+        matched_page: Option<usize>,
+    ) -> PdfRenderOutcome {
+        let doc = match PdfDocument::LoadFromStreamAsync(in_stream).and_then(|op| op.join()) {
             Ok(doc) => doc,
             Err(err) => {
-                let _ = in_stream.Close();
                 if err.code() == ERROR_WRONG_PASSWORD_HR {
                     return PdfRenderOutcome::PasswordProtected;
                 }
@@ -4624,7 +4683,6 @@ mod win_native {
         let total_pages = doc.PageCount().unwrap_or(0) as usize;
         if total_pages == 0 {
             let locked = doc.IsPasswordProtected().unwrap_or(false);
-            let _ = in_stream.Close();
             return if locked {
                 PdfRenderOutcome::PasswordProtected
             } else {
@@ -4634,12 +4692,10 @@ mod win_native {
 
         let target_page = resolve_pdf_target_page(requested_page, matched_page, total_pages);
         let Ok(page) = doc.GetPage((target_page - 1) as u32) else {
-            let _ = in_stream.Close();
             return PdfRenderOutcome::Unavailable;
         };
         let Ok(size) = page.Size() else {
             let _ = page.Close();
-            let _ = in_stream.Close();
             return PdfRenderOutcome::Unavailable;
         };
         let (render_w, render_h) =
@@ -4647,40 +4703,56 @@ mod win_native {
 
         let Ok(options) = PdfPageRenderOptions::new() else {
             let _ = page.Close();
-            let _ = in_stream.Close();
             return PdfRenderOutcome::Unavailable;
         };
         let _ = options.SetDestinationWidth(render_w);
         let _ = options.SetDestinationHeight(render_h);
-        let _ = options.SetBitmapEncoderId(GUID_ContainerFormatPng);
+        let _ = options.SetBitmapEncoderId(CLSID_WICPngEncoder);
         let _ = options.SetIsIgnoringHighContrast(true);
 
         let Ok(out_stream) = InMemoryRandomAccessStream::new() else {
             let _ = page.Close();
-            let _ = in_stream.Close();
             return PdfRenderOutcome::Unavailable;
         };
-        if page
+        let (png_bytes, out_w, out_h) = if page
             .RenderWithOptionsToStreamAsync(&out_stream, &options)
             .and_then(|op| op.join())
-            .is_err()
+            .is_ok()
         {
+            let bytes = read_random_access_stream_bytes(&out_stream, MAX_RENDERED_PDF_PNG_BYTES);
             let _ = out_stream.Close();
-            let _ = page.Close();
-            let _ = in_stream.Close();
-            return PdfRenderOutcome::Unavailable;
-        }
-
-        let png_bytes = read_random_access_stream_bytes(&out_stream, MAX_RENDERED_PDF_PNG_BYTES);
-        let _ = out_stream.Close();
+            (bytes, render_w, render_h)
+        } else {
+            let _ = out_stream.Close();
+            let Ok(fallback_stream) = InMemoryRandomAccessStream::new() else {
+                let _ = page.Close();
+                return PdfRenderOutcome::Unavailable;
+            };
+            if page
+                .RenderToStreamAsync(&fallback_stream)
+                .and_then(|op| op.join())
+                .is_err()
+            {
+                let _ = fallback_stream.Close();
+                let _ = page.Close();
+                return PdfRenderOutcome::Unavailable;
+            }
+            let bytes =
+                read_random_access_stream_bytes(&fallback_stream, MAX_RENDERED_PDF_PNG_BYTES);
+            let _ = fallback_stream.Close();
+            let (w, h) = bytes
+                .as_deref()
+                .and_then(parse_image_dimensions)
+                .unwrap_or((render_w, render_h));
+            (bytes, w, h)
+        };
         let _ = page.Close();
-        let _ = in_stream.Close();
 
         match png_bytes {
             Some(png_bytes) if !png_bytes.is_empty() => PdfRenderOutcome::Rendered {
                 png_bytes,
-                width: render_w,
-                height: render_h,
+                width: out_w,
+                height: out_h,
                 current_page: target_page,
                 total_pages,
             },
@@ -10217,9 +10289,9 @@ mod tests {
         assert_eq!(compute_scaled_dimensions(800, 2400, 1200), (400, 1200));
         assert_eq!(compute_scaled_dimensions(800, 600, 1200), (800, 600));
 
-        let (rw, rh) = compute_pdf_render_dimensions(2400.0, 3200.0, 1200);
-        assert!(rw.max(rh) <= 1200);
-        assert_eq!((rw, rh), (900, 1200));
+        let (rw, rh) = compute_pdf_render_dimensions(2400.0, 3200.0, MAX_PDF_RENDER_DIM);
+        assert!(rw.max(rh) <= MAX_PDF_RENDER_DIM);
+        assert_eq!((rw, rh), (1200, 1600));
 
         // PDF page clamp & matched_page fallback.
         assert_eq!(resolve_pdf_target_page(0, None, 10), 1);
@@ -10283,6 +10355,96 @@ mod tests {
         let zh_html = doc_html(&reg, &pdf_zh);
         assert!(zh_html.contains("<html lang=\"zh-CN\">"));
         assert!(zh_html.contains("此 PDF 尚未提取正文摘要"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_pdf_renderer_outputs_valid_png_for_multipage_and_stream_paths() {
+        fn build_valid_two_page_pdf() -> Vec<u8> {
+            let objs = [
+                "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+                "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+                "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 360] >>\nendobj\n",
+                "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 360 240] >>\nendobj\n",
+            ];
+            let mut out = Vec::from(b"%PDF-1.4\n".as_slice());
+            let mut offsets = Vec::with_capacity(objs.len());
+            for obj in objs {
+                offsets.push(out.len());
+                out.extend_from_slice(obj.as_bytes());
+            }
+            let xref_pos = out.len();
+            out.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+            for off in offsets {
+                out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            out.extend_from_slice(
+                format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n")
+                    .as_bytes(),
+            );
+            out
+        }
+
+        let pdf_bytes = build_valid_two_page_pdf();
+        match win_native::render_pdf_page_png(&pdf_bytes, 1, None) {
+            PdfRenderOutcome::Rendered {
+                png_bytes,
+                width,
+                height,
+                current_page,
+                total_pages,
+            } => {
+                assert_eq!(current_page, 1);
+                assert_eq!(total_pages, 2);
+                assert!(height > width);
+                assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
+            other => panic!("expected Rendered page 1, got {other:?}"),
+        }
+
+        match win_native::render_pdf_page_png(&pdf_bytes, 2, None) {
+            PdfRenderOutcome::Rendered {
+                png_bytes,
+                width,
+                height,
+                current_page,
+                total_pages,
+            } => {
+                assert_eq!(current_page, 2);
+                assert_eq!(total_pages, 2);
+                assert!(width > height);
+                assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
+            other => panic!("expected Rendered page 2, got {other:?}"),
+        }
+
+        let temp = TempDirGuard::new("win-pdf-stream");
+        let pdf_path = temp.0.join("two-page.pdf");
+        fs::write(&pdf_path, &pdf_bytes).unwrap();
+        match win_native::render_pdf_file_page_png(&pdf_path, 2, None) {
+            PdfRenderOutcome::Rendered {
+                png_bytes,
+                current_page,
+                total_pages,
+                ..
+            } => {
+                assert_eq!(current_page, 2);
+                assert_eq!(total_pages, 2);
+                assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            }
+            other => panic!("expected Rendered stream page 2, got {other:?}"),
+        }
+
+        let mut reg = PreviewResourceRegistry::new();
+        let PreviewOutcome::Ready(payload) =
+            render_preview_with_options(&pdf_path, None, &mut reg, 0, 1, "zh-CN", None)
+        else {
+            panic!("expected ready multi-page PDF payload");
+        };
+        assert_eq!(payload.current_page, 1);
+        assert_eq!(payload.total_pages, 2);
+        let html = doc_html(&reg, &payload);
+        assert!(html.contains("<img class=\"lumen-image-fit lumen-pdf-page-img\""));
     }
 
     #[test]

@@ -2997,6 +2997,37 @@
       }
     }
 
+    // PDF inline preview pagination (PageUp / PageDown)
+    if (
+      (key === "PageDown" || key === "PageUp") &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      state.inlinePreview &&
+      state.inlinePreview.type === "ready" &&
+      String(state.inlinePreview.format || "").toLowerCase() === "pdf"
+    ) {
+      const total = Number(state.inlinePreview.total_pages) || 0;
+      if (total > 1) {
+        const rawCur = Number(state.inlinePreview.current_page);
+        const cur =
+          Number.isFinite(rawCur) && rawCur >= 1
+            ? Math.min(total, Math.floor(rawCur))
+            : 1;
+        const target =
+          key === "PageDown" ? Math.min(total, cur + 1) : Math.max(1, cur - 1);
+        e.preventDefault();
+        if (target !== cur) {
+          postToHost({ type: "preview_pdf_page", page: target });
+        }
+        return;
+      }
+    }
+
     // Selection navigation (ArrowUp / ArrowDown)
     if (key === "ArrowDown") {
       e.preventDefault();

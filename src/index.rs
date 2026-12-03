@@ -507,22 +507,17 @@ pub fn scan_with_progress(
     Ok(stats)
 }
 
-pub(super) fn scan_external(
-    catalog: &Path,
-    conn: &mut Connection,
-    boundary: crate::external::Boundary,
-    mut deny: Vec<PathBuf>,
-    progress: Option<&ScanProgressReporter>,
-) -> Result<ScanStats> {
-    #[cfg(target_os = "macos")]
-    let _io = platform::NoMaterialization::enter()?;
-    ensure!(
-        boundary.device().is_some(),
-        "external volume device is unverified"
-    );
-    let root = boundary.root().to_owned();
-    deny.extend(
-        [
+fn external_volume_default_denies(root: &Path, is_windows: bool) -> Vec<PathBuf> {
+    let names: &[&str] = if is_windows {
+        &[
+            "Windows",
+            "Recovery",
+            "PerfLogs",
+            "$Recycle.Bin",
+            "System Volume Information",
+        ]
+    } else {
+        &[
             "System",
             "Applications",
             "Library",
@@ -539,9 +534,25 @@ pub(super) fn scan_external(
             "Users/Shared",
             "Backups.backupdb",
         ]
-        .into_iter()
-        .map(|name| root.join(name)),
+    };
+    names.iter().map(|name| root.join(name)).collect()
+}
+
+pub(super) fn scan_external(
+    catalog: &Path,
+    conn: &mut Connection,
+    boundary: crate::external::Boundary,
+    mut deny: Vec<PathBuf>,
+    progress: Option<&ScanProgressReporter>,
+) -> Result<ScanStats> {
+    #[cfg(target_os = "macos")]
+    let _io = platform::NoMaterialization::enter()?;
+    ensure!(
+        boundary.device().is_some(),
+        "external volume device is unverified"
     );
+    let root = boundary.root().to_owned();
+    deny.extend(external_volume_default_denies(&root, cfg!(windows)));
     let scope = Scope {
         roots: vec![root.clone()],
         deny,
@@ -4016,5 +4027,19 @@ mod tests {
 
         fs::write(&file, b"modified longer content").unwrap();
         assert!(open_resident_document(&file, &meta).unwrap().is_none());
+    }
+
+    #[test]
+    fn external_volume_default_denies_preserve_windows_dev_folders() {
+        let win_denies = external_volume_default_denies(Path::new(r"D:\"), true);
+        assert!(
+            !win_denies.contains(&Path::new(r"D:\").join("dev")),
+            "Windows external drives must never deny D:\\dev: {win_denies:?}"
+        );
+        assert!(win_denies.contains(&Path::new(r"D:\").join("Windows")));
+        assert!(win_denies.contains(&Path::new(r"D:\").join("$Recycle.Bin")));
+
+        let mac_denies = external_volume_default_denies(Path::new("/Volumes/Ext"), false);
+        assert!(mac_denies.contains(&Path::new("/Volumes/Ext/dev").to_path_buf()));
     }
 }

@@ -80,6 +80,7 @@
     clipboardDetailImage: document.getElementById("clipboard-detail-image"),
     clipboardDetailFiles: document.getElementById("clipboard-detail-files"),
     clipboardCopyBtn: document.getElementById("clipboard-copy-btn"),
+    clipboardPreviewBtn: document.getElementById("clipboard-preview-btn"),
     clipboardSaveSnippetBtn: document.getElementById("clipboard-save-snippet-btn"),
     clipboardPinBtn: document.getElementById("clipboard-pin-btn"),
     clipboardDeleteBtn: document.getElementById("clipboard-delete-btn"),
@@ -298,7 +299,14 @@
     if (isInlinePreviewOpen()) return true;
     if (state.results.length === 0) return false;
     const selectedRow = state.results[state.selectedIndex];
-    return Boolean(selectedRow && (selectedRow.kind === "file" || selectedRow.has_preview));
+    if (!selectedRow) return false;
+    if (selectedRow.kind === "clipboard_item") {
+      return (
+        isClipboardImageBadge(selectedRow.category_badge) ||
+        isClipboardFilesBadge(selectedRow.category_badge)
+      );
+    }
+    return Boolean(selectedRow.kind === "file" || selectedRow.has_preview);
   }
 
   function isLocalQuickSwitchMode() {
@@ -1866,11 +1874,14 @@
 
     const imgUri = sanitizeIconUri(item.image_data_uri);
     const paths = Array.isArray(item.paths) ? item.paths.filter(Boolean) : [];
+    const isImageKind = kindLower.includes("img") || kindLower.includes("image");
+    const isFilesKind = paths.length > 0 || kindLower.includes("file");
     if (imgUri) {
       dom.clipboardDetailImageWrap.hidden = false;
       dom.clipboardDetailImage.src = imgUri;
       dom.clipboardDetailImage.alt = item.preview || t("剪贴板图片预览", "Clipboard image preview");
-    } else if (paths.length > 0) {
+    }
+    if (paths.length > 0) {
       dom.clipboardDetailFiles.hidden = false;
       for (const filePath of paths) {
         const li = document.createElement("li");
@@ -1887,9 +1898,11 @@
         li.appendChild(pathEl);
         dom.clipboardDetailFiles.appendChild(li);
       }
-    } else {
+    } else if (!imgUri) {
       dom.clipboardDetailText.hidden = false;
-      dom.clipboardDetailText.textContent = item.text || item.preview || "";
+      dom.clipboardDetailText.textContent = isImageKind
+        ? t("剪贴板图片已保存，按 Ctrl+Y 或点击下方「放大预览」查看完整图像。", "Clipboard image captured. Press Ctrl+Y or click Preview below for full view.")
+        : (item.text || item.preview || "");
     }
 
     const snippetContent =
@@ -1898,6 +1911,10 @@
       item.preview ||
       "";
     dom.clipboardCopyBtn.textContent = t("复制 (Shift+Enter)", "Copy (Shift+Enter)");
+    if (dom.clipboardPreviewBtn) {
+      dom.clipboardPreviewBtn.hidden = !(Boolean(imgUri) || isImageKind || isFilesKind);
+      dom.clipboardPreviewBtn.textContent = t("放大预览 (Ctrl+Y)", "Preview (Ctrl+Y)");
+    }
     dom.clipboardSaveSnippetBtn.textContent = t("存为短语…", "Save as Snippet…");
     dom.clipboardSaveSnippetBtn.disabled = !snippetContent.trim();
     dom.clipboardPinBtn.textContent = item.pinned
@@ -2007,7 +2024,11 @@
       return;
     }
 
-    if (idxStatus.indexing || (scan && (scan.processed > 0 || scan.phase))) {
+    const scanPhaseLower = scan ? String(scan.phase || "").trim().toLowerCase() : "";
+    const scanActive = Boolean(
+      scan && scanPhaseLower !== "done" && (scan.processed > 0 || scan.phase)
+    );
+    if (idxStatus.indexing || scanActive) {
       dom.statusDot.classList.add("is-indexing");
       if (scan) {
         const phaseLabel = formatScanPhase(scan.phase);
@@ -2690,6 +2711,12 @@
       const item = findSelectedClipboardItem();
       if (!item) return;
       postToHost({ type: "clipboard_action", action: "copy", id: item.id });
+    });
+  }
+
+  if (dom.clipboardPreviewBtn) {
+    dom.clipboardPreviewBtn.addEventListener("click", () => {
+      postToHost({ type: "toggle_inline_preview" });
     });
   }
 

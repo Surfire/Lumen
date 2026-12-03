@@ -262,6 +262,13 @@
                   <span class="well-kicker" data-i18n-zh="实时索引管线" data-i18n-en="LIVE INDEXING PIPELINE">实时索引管线</span>
                   <button id="index-pause-resume-btn" class="btn btn-secondary btn-sm" type="button" data-i18n-zh="暂停索引" data-i18n-en="Pause Indexing">暂停索引</button>
                 </div>
+                <div id="pipeline-scan-row" class="pipeline-row" hidden>
+                  <div class="row-between">
+                    <span id="pipeline-scan-label" class="pipeline-label" data-i18n-zh="文件扫描" data-i18n-en="File Scan">文件扫描</span>
+                    <span id="pipeline-scan-text" class="pipeline-meta"></span>
+                  </div>
+                  <progress id="pipeline-scan-bar" class="progress-bar" max="100"></progress>
+                </div>
                 <div id="pipeline-content-row" class="pipeline-row" hidden>
                   <div class="row-between">
                     <span class="pipeline-label" data-i18n-zh="正文提取" data-i18n-en="Content Extraction">正文提取</span>
@@ -344,6 +351,18 @@
                 </div>
               </div>
 
+              <div id="scope-roots-wrap" class="folder-group">
+                <div class="folder-group-header">
+                  <span class="folder-group-title" data-i18n-zh="索引目录（文件名扫描根目录）" data-i18n-en="Scan Roots (Filename Index)">索引目录（文件名扫描根目录）</span>
+                  <button id="add-scope-roots-btn" class="btn btn-secondary" type="button" data-i18n-zh="+ 添加目录…" data-i18n-en="+ Add Folder…">+ 添加目录…</button>
+                </div>
+                <div id="scope-roots-list" class="well list-stack"></div>
+                <div id="scope-local-drives-wrap" class="scope-noise-wrap" hidden>
+                  <div class="row-sub" data-i18n-zh="一键添加本机磁盘分区或目录：" data-i18n-en="Quick-add detected local fixed drives:">一键添加本机磁盘分区或目录：</div>
+                  <div id="scope-local-drives-list" class="pill-row"></div>
+                </div>
+              </div>
+
               <div class="folder-group">
                 <div class="folder-group-header">
                   <span class="folder-group-title" data-i18n-zh="内容目录" data-i18n-en="Content Folders">内容目录</span>
@@ -419,11 +438,6 @@
                   <button id="add-scope-deny-btn" class="btn btn-secondary" type="button" data-i18n-zh="+ 添加目录…" data-i18n-en="+ Add Folder…">+ 添加目录…</button>
                 </div>
                 <div id="scope-deny-list" class="well list-stack"></div>
-              </div>
-
-              <div id="scope-roots-wrap" class="well" hidden>
-                <div class="well-kicker" data-i18n-zh="当前生效扫描根目录" data-i18n-en="ACTIVE SCAN ROOTS">当前生效扫描根目录</div>
-                <div id="scope-roots-list" class="list-stack"></div>
               </div>
 
               <div class="apply-bar">

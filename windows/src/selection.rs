@@ -424,6 +424,7 @@ mod win32 {
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         CoUninitialize, IServiceProvider,
     };
+    use windows::Win32::System::Ole::IOleWindow;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
@@ -447,8 +448,9 @@ mod win32 {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow,
-        GetGUIThreadInfo, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-        OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, WM_GETOBJECT,
+        GetGUIThreadInfo, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsChild,
+        IsWindow, IsWindowVisible, OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+        SetForegroundWindow, WM_GETOBJECT,
     };
     use windows_core::{BSTR, Interface, PCWSTR, PWSTR, w};
 
@@ -1039,6 +1041,34 @@ mod win32 {
             return Vec::new();
         };
 
+        let target_window = HWND(target_hwnd as *mut core::ffi::c_void);
+        let mut active_tab: Option<HWND> = None;
+        let mut prev_tab: Option<HWND> = None;
+        while let Ok(tab) = unsafe {
+            FindWindowExW(
+                Some(target_window),
+                prev_tab,
+                w!("ShellTabWindowClass"),
+                PCWSTR::null(),
+            )
+        } {
+            if tab.0.is_null() {
+                break;
+            }
+            if unsafe { IsWindowVisible(tab).as_bool() } {
+                active_tab = Some(tab);
+                break;
+            }
+            if active_tab.is_none() {
+                active_tab = Some(tab);
+            }
+            prev_tab = Some(tab);
+        }
+        let active_defview = active_tab.and_then(|tab| {
+            unsafe { FindWindowExW(Some(tab), None, w!("SHELLDLL_DefView"), PCWSTR::null()) }.ok()
+        });
+        let mut fallback: Option<Vec<String>> = None;
+
         for idx in 0..count {
             let var = variant_i4(idx);
             let Ok(disp) = (unsafe { shell_windows.Item(&var) }) else {
@@ -1054,19 +1084,39 @@ mod win32 {
                 continue;
             }
             let Ok(sp) = browser.cast::<IServiceProvider>() else {
-                return Vec::new();
+                continue;
             };
             let Ok(shell_browser) =
                 (unsafe { sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) })
             else {
-                return Vec::new();
+                continue;
             };
+            let browser_tab_hwnd = shell_browser
+                .cast::<IOleWindow>()
+                .ok()
+                .and_then(|w| unsafe { w.GetWindow().ok() });
             let Ok(shell_view) = (unsafe { shell_browser.QueryActiveShellView() }) else {
-                return Vec::new();
+                continue;
             };
-            return extract_shell_view_selected_paths(&shell_view);
+            let view_hwnd = shell_view
+                .cast::<IOleWindow>()
+                .ok()
+                .and_then(|w| unsafe { w.GetWindow().ok() });
+            let paths = extract_shell_view_selected_paths(&shell_view);
+            let is_active_tab = active_tab.is_some_and(|tab| {
+                browser_tab_hwnd == Some(tab)
+                    || view_hwnd.is_some_and(|vh| unsafe { IsChild(tab, vh).as_bool() })
+            }) || active_defview.is_some_and(|dv| view_hwnd == Some(dv));
+            if is_active_tab {
+                return paths;
+            }
+            if fallback.is_none()
+                || (!paths.is_empty() && fallback.as_ref().is_some_and(Vec::is_empty))
+            {
+                fallback = Some(paths);
+            }
         }
-        Vec::new()
+        fallback.unwrap_or_default()
     }
 
     pub(super) fn query_desktop_selected_paths() -> Vec<String> {

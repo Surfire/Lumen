@@ -5,15 +5,15 @@
 <h1 align="center">Lumen</h1>
 
 <p align="center">
-  <strong>Mac 终于不用再羡慕 Everything 和 Listary 了 —— 还免费送你本地 AI。</strong><br>
-  把百万文件毫秒秒搜、打开/保存弹窗秒切目录、划词直接翻译、常用短语和离线搜图，塞进一个不用联网、零订阅的原生热键里。
+  <strong>macOS 与 Windows 统一原生极速搜索 —— 秒搜全盘、弹窗秒切，还免费送你本地 AI。</strong><br>
+  共享自研 Rust 毫秒级索引核，把百万文件秒搜、打开/保存弹窗秒切、Windows 资源管理器空格 QuickLook、连续滚动 PDF/Word 预览、划词翻译、永久短语与离线搜图，塞进一个零订阅的原生热键里。
 </p>
 
 <p align="center">
   <a href="https://github.com/Surfire/Lumen/releases/latest"><img src="https://img.shields.io/github/v/release/Surfire/Lumen?style=flat-square&color=e11d48&label=Release" alt="Latest Release"></a>
   <a href="https://github.com/Surfire/Lumen/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Lumen/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
-  <img src="https://img.shields.io/badge/Platform-Apple_Silicon_%7C_macOS_14%2B-1e293b?style=flat-square" alt="Platform">
-  <img src="https://img.shields.io/badge/Engine-Rust_%2B_AppKit%2FSwiftUI-0f172a?style=flat-square" alt="Stack">
+  <img src="https://img.shields.io/badge/Platform-macOS_14%2B_%7C_Windows_11%2F10_x64-1e293b?style=flat-square" alt="Platform">
+  <img src="https://img.shields.io/badge/Engine-Rust_%2B_AppKit%2FSwiftUI_%2B_Win32%2FWebView2-0f172a?style=flat-square" alt="Stack">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=flat-square" alt="MIT License"></a>
 </p>
 
@@ -67,27 +67,28 @@
 | 试着这样做 | 立即完成什么 |
 | :--- | :--- |
 | `xiangmu` / `xm` / `年报 复盘 pdf` | 中文全拼、首字母与常用应用缩写（`vsc` / `wx` / `ps`）瞬时命中；支持 `"精确短语"` 与真实扩展名过滤 |
-| 在「打开 / 保存」弹窗内呼出 Lumen | **Quick Switch**：置顶当前访达窗口目录，全盘搜目录回车直切弹窗路径，不覆盖保存文件名 |
-| 划词 / 选文件后直敲 `tr` 或 `qa` | 自动带入选中文本（支持原生、浏览器、Antigravity / VS Code）或 **60 秒内**新复制文本；`⌘↵` 原位替换，`⌘⇧⌫` 剥离 |
-| 选中文件夹按 `Tab` / `kh 报价` | 多层目录作用域下钻（带空格路径也稳）与项目别名限定检索；`⌘K` 支持复制真实文件、终端打开、打开方式 |
+| 在「打开 / 保存」弹窗内呼出 Lumen | **Quick Switch**：置顶当前访达 / 资源管理器窗口目录，全盘搜目录回车直切弹窗路径，不覆盖保存文件名 |
+| 划词 / 选文件后直敲 `tr` 或 `qa` | 自动带入选中文本（支持原生、Edge/Chrome、Antigravity / VS Code）或 **60 秒内**新复制文本；`⌘↵` / `Ctrl+↵` 原位替换，`⌘⇧⌫` 剥离 |
+| 选中文件夹按 `Tab` / `kh 报价` | 多层目录作用域下钻（带空格路径也稳）与项目别名限定检索；`⌘K` / `Ctrl+K` 支持复制真实文件、复制路径/名称、终端打开 |
+| Windows 资源管理器选中文件按 `空格` | **Windows 独有 QuickLook**（设置可开关）：类 macOS 空格秒看图片、视频流、代码、Office 与连续滚动 PDF |
 | 输入短语别名 `ribao` / `sig` | 独立常用短语库自动展开 `{{date}}`、`{{time}}`、`{{datetime}}`、`{{clipboard}}` 并一键粘贴 |
-| `win` / `cb` / `img 帆船` | 横竖屏自适应分屏与一键恢复、私密剪贴板即时预览、以及 100% 离线以文搜图 |
+| `win` / `cb` / `img 帆船` | 横竖屏自适应分屏与一键恢复、私密图文剪贴板即时预览、以及 100% 离线以文搜图 |
 
 <details>
-<summary>展开完整指令与快捷键速查表</summary>
+<summary>展开完整指令与快捷键速查表（macOS / Windows）</summary>
 
 | 指令 / 快捷键 | 用途说明 |
 | :--- | :--- |
-| **`⌘Y`** | 在搜索面板右侧打开 / 关闭**面板内嵌预览**（Markdown / Word / 多表 Excel / 代码 / PDF 匹配页高亮） |
-| **`空格`**（浏览列表时） | 打开 / 关闭按比例自适应缩放的**独立悬浮预览窗**（输入打字时空格正常上屏） |
-| **`⌘K`** | 打开右键上下文动作菜单（复制文件实体、在终端中打开、打开方式、在所在目录搜索、关联音视频） |
-| **`tr:en 文本`** / 划词后只输 **`tr`** | 输入框内流式翻译；`↩` 复制译文，可编辑选区完成后 **`⌘↵`** 一键原位替换原文 |
+| **`⌘Y` / `Ctrl+Y`** | 在搜索面板右侧打开 / 关闭**面板内嵌预览**（Markdown / 无锁防抖 Word / 多表 Excel / 代码 / 连续滚动或命中页高亮 PDF） |
+| **`空格`**（浏览列表 / Win 资源管理器） | 打开 / 关闭按比例自适应缩放的**独立悬浮预览窗**（Windows 支持在文件资源管理器直接按空格 QuickLook） |
+| **`⌘K` / `Ctrl+K`** | 打开右键上下文动作菜单（复制文件实体、复制路径/文件名、在终端中打开、打开方式、在所在目录搜索、关联音视频） |
+| **`tr:en 文本`** / 划词后只输 **`tr`** | 输入框内流式翻译；`↩` 复制译文，可编辑选区完成后 **`⌘↵` / `Ctrl+↵`** 一键原位替换原文 |
 | **`qa 问题`** / 划词后只输 **`qa`** | 本地或自定义大模型即时问答；随时按 `Esc` 中断 |
-| **`⌘⇧⌫`** / 点横幅 **`×`** | 保留搜索框已输指令，一键剥离附带的选中/剪贴板上下文且下次不再复活 |
+| **`⌘⇧⌫` / `Ctrl+Shift+Backspace`** | 保留搜索框已输指令，一键剥离附带的选中/剪贴板上下文且下次不再复活 |
 | **`img 关键词`** | 显式本地以文搜图与语义文档召回（主框输入高频词也会自动召回高相关本地图片） |
 | **`$100 to cny`** / `100美元换人民币` | 基于本地日更缓存的 0ms 汇率与单位换算（离线可用） |
-| **直接输中英文单词** | 无前缀调用 macOS 系统词典展示释义卡片（继续敲空格恢复普通搜索） |
-| **`?`** | 浏览全部内置效率指令、快速链接别名与分屏动作 |
+| **直接输中英文单词**（macOS） | 无前缀调用 macOS 系统词典展示释义卡片（继续敲空格恢复普通搜索） |
+| **`?`** | 浏览全部内置效率指令、快速链接别名与分屏动作（支持 `Tab` 快捷补全） |
 
 </details>
 
@@ -98,7 +99,8 @@
 ### 01 · 全盘百万文件秒搜，不用再求着 Spotlight 干活
 - **167 万实盘 ~1 ms 秒出结果**：自研 Rust 常驻引擎摆脱系统 `mds` 假死与漏搜。在 **1,667,692 条真实磁盘文件** 上仅占 **144.7 MiB** 内存，拼音首字母 **0.79 ms**、中文双字 **0.85–0.93 ms**，无结果查询 **1.75 ms** 立即排空，怎么打都不卡。
 - **天生懂中文与个人记忆**：开箱即用全拼、首字母与 `vsc` / `wx` / `ps` 等缩写黑话；仅以本地不可逆哈希记住你高频打开的对应偏好，常用工作文件优先置顶，老旧归档和备份目录自动靠后。
-- **看啥不用打开就能精读**：按 **`⌘Y`** 开面板内嵌预览，按 **`空格`** 弹自适应独立浮窗——离线秒开 Markdown（含本地插图与深浅图，外链零转圈）、Word/RTF、多工作表 Excel（自动跳到匹配 Sheet）、源码与 **PDF 命中页琥珀色高亮**；搜到 `.srt` / `.vtt` 字幕还能一键关联打开同目录音视频。
+- **看啥不用打开就能精读**：双端按 **`⌘Y` / `Ctrl+Y`** 开面板内嵌预览，按 **`空格`** 弹自适应独立浮窗——离线秒开 Markdown（含本地插图与深浅图，外链零转圈）、无锁防抖 Word/RTF（长文档高速连切零空白卡顿）、多工作表 Excel（自动跳到匹配 Sheet）、源码与 PDF（macOS 命中页琥珀色高亮 / Windows **连续滚动可缩放多页渲染**）；Windows 还额外内置**文件资源管理器空格 QuickLook**（支持图片、视频流、网页、Office 与 PDF，设置页可一键开关）。
+- **双端统一原生外壳，告别 Electron**：macOS 采用 `AppKit / SwiftUI` + `FSEvents`；Windows 11/10 采用 `Win32 + WebView2` + `ReadDirectoryChangesW`（支持多盘符与可选 NTFS MFT 加速、便携版 `portable.flag`）。
 
 ### 02 · 弹窗秒切 & Tab 钻取：终于不用一遍遍拖文件夹了
 - **文件弹窗秒切（Quick Switch）**：在 Chrome、Edge、微信、文本编辑的「打开 / 另存为」弹窗里呼出 Lumen，置顶访达开着的目录或全盘模糊直搜——回车立刻切入目标路径，另存为严格保留原文件名，不碰剪贴板，焦点离开就中止。
@@ -114,12 +116,12 @@
 - **短别名 + 动态变量**：输入 `ribao` / `sig` 等短别名实时展开右侧预览，支持空搜索框可选置顶及 `{{date}}`、`{{time}}`、`{{datetime}}`、`{{clipboard}}` 动态变量一键粘贴。
 
 ### 05 · 免费本地 AI & 以文搜图：断网也能问答、靠描述找截图
-- **内置 Gemma 2 + 本机 `oMLX` / `Ollama` 自由搭**：设置页一键下载校验内置 **Gemma 2** 文本与搜图模型（可选 HuggingFace 或 **HF-Mirror** 国内镜像），也可把文本语义和 `tr` / `qa` 问答接到本机回环上的 **oMLX / Ollama** 服务，并独立保留本地以文搜图。
+- **内置 Gemma 2 + 本机 `oMLX` / `Ollama` 自由搭**：设置页一键下载校验内置 **Gemma 2** 文本与搜图模型（支持 macOS Metal 与 Windows Vulkan/AVX2、HuggingFace 与 **HF-Mirror** 国内镜像及离线导入），也可把文本语义和 `tr` / `qa` 问答接到本机回环上的 **oMLX / Ollama** 服务，并独立保留本地以文搜图。
 - **记不清文件名也能找截图**：输 `img 关键词` 或自然语言描述直接搜局部图片画面或文字（高频词从主搜索框也能自动召回高相关图片）；机身变热或用电池时后台自动降速静音，默认跳过 `node_modules`、`target`、`venv` 等开发目录，同时主动保留 `Obsidian`、`Notes`、`Wiki` 个人知识库。
 
 ### 06 · 顺手又好用的日常效率套件：装这一个顶好几个插件
 - **横竖屏自适应分屏（`win`）**：自动感知屏幕方向与边界防重叠排版，排错了一键批量恢复原状。
-- **日常原生小工具一次齐备**：私密剪贴板历史预览（`cb`）、无前缀系统词典、基于本地日更缓存的 0ms 汇率与单位换算、Chrome/Edge/Arc/Brave/Safari 多浏览器书签、按需开启的通讯录/日历（一键入会）/提醒事项，以及带签名校验和回滚保护的 24 小时自动更新。
+- **日常原生小工具一次齐备**：私密图文剪贴板历史自动预览（`cb`）、无前缀系统词典（macOS）、基于本地日更缓存的 0ms 汇率与单位换算、Chrome/Edge/Arc/Brave/Safari 多浏览器书签、按需开启的通讯录/日历（一键入会）/提醒事项，以及支持**正式版 / 测试版双通道**与校验回滚保护的原位自动更新。
 
 ---
 
@@ -223,19 +225,30 @@ Lumen 把隐私克制与系统稳定性做成工程硬边界，而不是一纸�
 
 ## 快速安装与文档
 
-### 1. 直接下载（推荐）
+### 1. 直接下载（推荐 · macOS & Windows）
 
-适用环境：**Apple Silicon Mac（M1 及以上）** · **macOS 14 Sonoma 及更高版本**。
+#### macOS（Apple Silicon M1+ · macOS 14 Sonoma+）
 
 1. 前往 [GitHub Releases](https://github.com/Surfire/Lumen/releases/latest) 下载 **`Lumen-macos-arm64.dmg`**（或 `.zip`）。
 2. 将 **`Lumen.app`** 拖入 `/Applications`（可用 `shasum -a 256 -c SHA256SUMS.txt` 校验）。
 
-> **首次打开说明**：开源社区构建未使用付费 Apple 开发者公证账号。若系统提示“无法验证开发者”，在终端执行一次以下命令即可放行：
+> **首次打开与免重授权说明**：
+> - 若首次打开提示“无法验证开发者”，在终端执行一次：`xattr -dr com.apple.quarantine /Applications/Lumen.app`
+> - 支持在设置中直接**原位自动更新**（不产生双份 App，支持切换正式版/测试版通道）。若希望跨版本自动更新后**永久保留辅助功能与目录权限**，在终端运行一次：
 > ```sh
-> xattr -dr com.apple.quarantine /Applications/Lumen.app
+> sh scripts/setup-local-signing.sh /Applications/Lumen.app
 > ```
 
-### 2. Homebrew Cask
+#### Windows（Windows 11 / 10 x64 · 内置 Edge WebView2 Runtime）
+
+前往 [GitHub Releases](https://github.com/Surfire/Lumen/releases/latest) 下载以下任一产物（可用 `SHA256SUMS.txt` 校验）：
+
+- **安装版（推荐）**：`Lumen-<version>-win64-setup.exe` —— 每用户静默安装，**无需管理员/UAC 权限**，内置自动更新与正式版/测试版通道切换。
+- **便携版**：`Lumen-<version>-win64-portable.zip` —— 解压即用（内置 `portable.flag`），索引、配置与模型全部保存在程序目录 `data/` 下，不写系统注册表。
+
+> 默认全局热键为 `Alt+Space`（可在设置中修改）；Windows 独有的**资源管理器空格 QuickLook** 默认开启，也可在设置页一键开关。
+
+### 2. Homebrew Cask（macOS）
 
 ```sh
 brew install --cask --no-quarantine surfire/tap/lumen
@@ -252,14 +265,20 @@ brew install --cask --no-quarantine surfire/tap/lumen
 ### 4. 从源码编译安装
 
 ```sh
-# 1. 快速开发构建与试跑
+# macOS：1. 快速开发构建与试跑
 scripts/build-app.sh
 open target/Lumen.app
 
-# 2. 长期自用：固定本地签名证书安装（跨版本保留辅助功能与目录权限）
+# macOS：2. 一次性本地签名（跨版本原位自动更新保留辅助功能与目录权限）
+sh scripts/setup-local-signing.sh /Applications/Lumen.app
+
+# macOS：3. 从源码指定固定本地签名构建安装
 LUMEN_SIGN_IDENTITY="Lumen Local Code Signing" scripts/build-app.sh
 python3 scripts/install-app.py install target/Lumen.app
-open -a "$HOME/Applications/Lumen.app"
+
+# Windows (PowerShell)：构建与打包安装版 / 便携版
+cargo test --manifest-path windows/Cargo.toml --locked
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.ps1
 ```
 
 ### 5. 进阶文档与开发验证门禁

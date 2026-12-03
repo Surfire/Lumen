@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Lumen — macOS 毫秒全盘搜、弹窗秒切与免费本地 AI</title>
-  <meta name="description" content="Lumen 是专为 Apple Silicon macOS 打造的 MIT 开源极速启动器：167 万文件 ~1 ms 毫秒秒搜、文件弹窗 Quick Switch、划词翻译替换、永久常用短语与免费离线 AI。">
+  <title>Lumen — macOS &amp; Windows 毫秒全盘搜、弹窗秒切与免费本地 AI</title>
+  <meta name="description" content="Lumen 是专为 macOS（Apple Silicon）与 Windows 11/10 打造的 MIT 开源原生极速启动器：百万文件 ~1 ms 毫秒秒搜、文件弹窗 Quick Switch、资源管理器空格 QuickLook、连续滚动 PDF 与 Word 预览、划词翻译替换与免费离线 AI。">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" type="image/png" href="./assets/readme/lumen-logo.png">
   <link rel="stylesheet" href="./styles.css">
@@ -39,10 +39,10 @@
       </a>
 
       <nav class="site-nav" aria-label="Primary navigation">
+        <a href="#platforms" data-i18n="navPlatforms">双端原生</a>
         <a href="#demos" data-i18n="navDemos">实机演示</a>
         <a href="#pillars" data-i18n="navPillars">核心能力</a>
         <a href="#benchmarks" data-i18n="navBenchmarks">性能实测</a>
-        <a href="#coexist" data-i18n="navCoexist">生态共存</a>
         <a href="#privacy" data-i18n="navPrivacy">隐私底线</a>
       </nav>
 
@@ -78,20 +78,26 @@
           <div class="hero-meta">
             <img src="./assets/readme/lumen-logo.png" alt="Lumen icon" width="44" height="44" class="hero-logo">
             <div class="meta-text">
-              <span class="meta-badge" data-i18n="heroBadge">v0.7.2 · Apple Silicon · macOS 14+ · MIT 开源</span>
-              <span class="meta-stack" data-i18n="heroStack">Rust 引擎 + AppKit / SwiftUI 原生界面</span>
+              <span class="meta-badge" data-i18n="heroBadge">v0.8.0 · macOS 14+ &amp; Windows 11/10 · MIT 开源</span>
+              <span class="meta-stack" data-i18n="heroStack">Rust 共享内核 + macOS AppKit/SwiftUI &amp; Windows Win32/WebView2 原生外壳</span>
             </div>
           </div>
 
-          <h1 class="hero-title" data-i18n="heroTitle">Mac 终于不用再羡慕 Everything 和 Listary 了 —— 还免费送你本地 AI。</h1>
-          <p class="hero-subtitle" data-i18n="heroSubtitle">把 167 万文件 ~1 ms 秒搜、打开/保存弹窗秒切目录、划词直译与原位替换、永久常用短语以及离线多模态 AI，收进一个零订阅的原生热键里。</p>
+          <h1 class="hero-title" data-i18n="heroTitle">macOS 与 Windows 统一原生极速搜索 —— 还免费送你本地 AI。</h1>
+          <p class="hero-subtitle" data-i18n="heroSubtitle">共享自研 Rust 毫秒级索引核，一套热键打通 Apple Silicon macOS 与 Windows 11/10：百万文件 ~1 ms 秒搜、打开/保存弹窗秒切、资源管理器空格 QuickLook、连续滚动 PDF/Word 预览、划词直译与免费离线 AI。</p>
 
           <div class="hero-ctas">
             <a class="btn btn-primary" href="https://github.com/Surfire/Lumen/releases/latest/download/Lumen-macos-arm64.dmg">
               <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
               </svg>
-              <span data-i18n="ctaDownload">下载 Lumen-macos-arm64.dmg</span>
+              <span data-i18n="ctaDownloadMac">下载 macOS 版 (.dmg)</span>
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/Surfire/Lumen/releases" target="_blank" rel="noopener noreferrer">
+              <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
+              </svg>
+              <span data-i18n="ctaDownloadWin">下载 Windows 版 (安装版 / 便携版)</span>
             </a>
             <a class="btn btn-secondary" href="https://github.com/Surfire/Lumen" target="_blank" rel="noopener noreferrer">
               <span data-i18n="ctaRepo">查看 GitHub 源码</span>
@@ -99,8 +105,12 @@
           </div>
 
           <div class="brew-shell">
+            <div class="platform-tabs" role="tablist" aria-label="Install platform">
+              <button type="button" class="platform-tab is-active" id="tab-macos" role="tab" aria-selected="true" data-platform="macos">macOS 14+ (Apple Silicon)</button>
+              <button type="button" class="platform-tab" id="tab-windows" role="tab" aria-selected="false" data-platform="windows">Windows 11 / 10 (x64)</button>
+            </div>
             <div class="brew-row">
-              <span class="brew-prompt" aria-hidden="true">$</span>
+              <span class="brew-prompt" id="install-prompt" aria-hidden="true">$</span>
               <code id="brew-command">brew install --cask --no-quarantine surfire/tap/lumen</code>
               <button type="button" class="copy-btn" id="copy-brew-btn" aria-live="polite">
                 <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -110,7 +120,7 @@
                 <span id="copy-brew-label" data-i18n="copyBtn">复制命令</span>
               </button>
             </div>
-            <p class="brew-note" data-i18n="brewNote">适用于 Apple Silicon（M1 及以上）与 macOS 14 Sonoma+。社区版未付费公证；若直接下载 DMG 首次提示“无法验证开发者”，在终端执行一次 xattr -dr com.apple.quarantine "/Applications/Lumen.app" 即可。</p>
+            <p class="brew-note" id="install-note" data-i18n="brewNoteMac">适用于 Apple Silicon（M1 及以上）与 macOS 14 Sonoma+。支持 App 内原位自动更新（含正式版/测试版通道）；若希望更新后永久保留辅助功能与目录权限，可执行一次 scripts/setup-local-signing.sh。</p>
           </div>
         </div>
 
@@ -119,16 +129,45 @@
             src="./assets/readme/lumen-hero-zh.png"
             data-src-zh="./assets/readme/lumen-hero-zh.png"
             data-src-en="./assets/readme/lumen-hero-en.png"
-            alt="Lumen：macOS 原生极速检索、文件弹窗 Quick Switch、划词直通与本地 AI"
-            data-alt-zh="Lumen：macOS 原生极速检索、文件弹窗 Quick Switch、划词直通与本地 AI"
-            data-alt-en="Lumen for macOS: instant whole-disk search, Open/Save Quick Switch, selection pass-through, and local AI"
+            alt="Lumen：macOS 与 Windows 原生极速检索、文件弹窗 Quick Switch、划词直通与本地 AI"
+            data-alt-zh="Lumen：macOS 与 Windows 原生极速检索、文件弹窗 Quick Switch、划词直通与本地 AI"
+            data-alt-en="Lumen for macOS & Windows: instant whole-disk search, Open/Save Quick Switch, selection pass-through, and local AI"
             width="2400"
             height="860">
         </figure>
       </div>
     </section>
 
-    <section class="section section-alt" id="demos">
+    <section class="section section-alt" id="platforms">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="platformsTitle">v0.8.0 双端原生：macOS 与 Windows 一套肌肉记忆</h2>
+          <p data-i18n="platformsLead">共享同一套 Rust 内存索引核、拼音分词、离线全文/向量引擎与零云盘拉取安全边界，分别以原生系统壳贴合各自平台习惯。</p>
+        </div>
+
+        <div class="coexist-grid">
+          <article class="coexist-panel">
+            <div class="shortcut-row">
+              <span class="kbd-combo">⌘ Space / ⌥ Space</span>
+              <span class="role-tag" data-i18n="platMacTag">Apple Silicon · macOS 14+</span>
+            </div>
+            <h3 data-i18n="platMacTitle">macOS 原生 AppKit / SwiftUI 体验</h3>
+            <p data-i18n="platMacBody">FSEvents 实时增量监听、⌘Y 内嵌预览与空格自适应浮窗、PDF 命中页高亮、系统文件弹窗 Quick Switch、横竖屏自适应分屏，以及支持本地签名重签的原位自动更新（保留系统授权）。</p>
+          </article>
+
+          <article class="coexist-panel coexist-lumen">
+            <div class="shortcut-row">
+              <span class="kbd-combo kbd-accent">Alt+Space · Space QuickLook</span>
+              <span class="role-tag role-accent" data-i18n="platWinTag">Windows 11 / 10 · x64</span>
+            </div>
+            <h3 data-i18n="platWinTitle">Windows 原生 Win32 + WebView2 体验</h3>
+            <p data-i18n="platWinBody">告别 Electron 臃肿。支持资源管理器按空格即开类 macOS QuickLook（图/音视频流/代码/Office/PDF）、连续滚动可缩放 PDF、无锁防抖 Ctrl+Y 秒切 Word、NTFS 多盘与 MFT 加速、免 UAC 安装与便携版（portable.flag）。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="demos">
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="demosTitle">真实 macOS 录屏，所见即所得</h2>
@@ -138,7 +177,7 @@
         <div class="demo-grid">
           <article class="demo-item">
             <figure class="media-frame">
-              <img src="./assets/readme/demo-quick-switch.gif" alt="打开/保存弹窗 Quick Switch 秒切目标目录实机录屏" width="960" height="662">
+              <img src="./assets/readme/demo-quick-switch.gif" alt="打开/保存弹窗 Quick Switch 秒切目标目录实机录屏" data-alt-zh="打开/保存弹窗 Quick Switch 秒切目标目录实机录屏" data-alt-en="Real screen recording: Open/Save Dialog Quick Switch demo" width="960" height="662">
             </figure>
             <div class="demo-caption">
               <h3 data-i18n="demo1Title">打开 / 保存弹窗秒切（Quick Switch）</h3>
@@ -148,7 +187,7 @@
 
           <article class="demo-item">
             <figure class="media-frame">
-              <img src="./assets/readme/demo-selection-context.gif" alt="划词感知、即时翻译与 Command+Return 原位替换实机录屏" width="960" height="662">
+              <img src="./assets/readme/demo-selection-context.gif" alt="划词感知、即时翻译与 Command+Return 原位替换实机录屏" data-alt-zh="划词感知、即时翻译与 Command+Return 原位替换实机录屏" data-alt-en="Real screen recording: cross-app selection pass-through, translation, and in-place replace" width="960" height="662">
             </figure>
             <div class="demo-caption">
               <h3 data-i18n="demo2Title">划词直通 &amp; ⌘↵ 原位替换</h3>
@@ -159,7 +198,7 @@
       </div>
     </section>
 
-    <section class="section" id="pillars">
+    <section class="section section-alt" id="pillars">
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="pillarsTitle">三大核心支柱，把零散效率工具收进一个原生入口</h2>
@@ -217,7 +256,7 @@
       </div>
     </section>
 
-    <section class="section section-alt" id="benchmarks">
+    <section class="section" id="benchmarks">
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="benchTitle">可复现的实测性能，诚实标明内存边界</h2>
@@ -265,7 +304,7 @@
       </div>
     </section>
 
-    <section class="section" id="coexist">
+    <section class="section section-alt" id="coexist">
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="coexistTitle">不必二选一：与 Raycast / Alfred 和平共存</h2>
@@ -294,7 +333,7 @@
       </div>
     </section>
 
-    <section class="section section-alt" id="privacy">
+    <section class="section" id="privacy">
       <div class="container">
         <div class="section-head">
           <h2 data-i18n="privacyTitle">4 条写进工程边界的隐私与系统底线</h2>
@@ -303,9 +342,9 @@
 
         <div class="boundary-grid">
           <article class="boundary-item">
-            <div class="boundary-tag">SF_DATALESS · NoMaterialization</div>
+            <div class="boundary-tag">SF_DATALESS · OneDrive Placeholder</div>
             <h3 data-i18n="priv1Title">云盘占位文件零偷下载，NAS 不存密码</h3>
-            <p data-i18n="priv1Body">内核级禁用 dataless 物化。iCloud Drive / OneDrive “仅在线”文件仅索引元数据绝不静默拉取，仅当你主动按 ⌘Y 预览才展示可取消进度环；外置盘与 SMB/NFS/AFP/WebDAV 共享独立管理且不落盘凭据。</p>
+            <p data-i18n="priv1Body">macOS 经由 NoMaterialization + SF_DATALESS、Windows 经由 OneDrive Recall-On-Data-Access 标记双端严守边界。仅在线云文件只建元数据索引，绝不静默拉取；外置盘与网络共享独立管理且不落盘凭据。</p>
           </article>
 
           <article class="boundary-item">

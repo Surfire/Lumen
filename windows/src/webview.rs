@@ -58,21 +58,104 @@ impl VirtualResponse {
     }
 
     fn ok_preview(mime: &str, body: Vec<u8>) -> Self {
+        let len = body.len();
         Self {
             status: 200,
             reason: "OK",
             headers: format!(
-                "Content-Type: {mime}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *"
+                "Content-Type: {mime}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *"
             ),
             body,
         }
     }
+
+    fn partial_preview(mime: &str, body: Vec<u8>, start: usize, end: usize, total: usize) -> Self {
+        let len = body.len();
+        Self {
+            status: 206,
+            reason: "Partial Content",
+            headers: format!(
+                "Content-Type: {mime}\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *"
+            ),
+            body,
+        }
+    }
+
+    fn range_not_satisfiable(total: usize) -> Self {
+        Self {
+            status: 416,
+            reason: "Range Not Satisfiable",
+            headers: format!(
+                "Content-Type: text/plain; charset=utf-8\r\nContent-Range: bytes */{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store"
+            ),
+            body: Vec::new(),
+        }
+    }
+}
+
+enum ParsedByteRange {
+    Satisfiable(usize, usize),
+    Unsatisfiable,
+}
+
+fn parse_single_byte_range(header: &str, total_len: usize) -> Option<ParsedByteRange> {
+    let trimmed = header.trim();
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() && end_s.is_empty() {
+        return None;
+    }
+    if total_len == 0 {
+        return Some(ParsedByteRange::Unsatisfiable);
+    }
+    if start_s.is_empty() {
+        let suffix: usize = end_s.parse().ok()?;
+        if suffix == 0 {
+            return Some(ParsedByteRange::Unsatisfiable);
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some(ParsedByteRange::Satisfiable(start, total_len - 1));
+    }
+    let start: usize = start_s.parse().ok()?;
+    if start >= total_len {
+        return Some(ParsedByteRange::Unsatisfiable);
+    }
+    if end_s.is_empty() {
+        return Some(ParsedByteRange::Satisfiable(start, total_len - 1));
+    }
+    let raw_end: usize = end_s.parse().ok()?;
+    if raw_end < start {
+        return Some(ParsedByteRange::Unsatisfiable);
+    }
+    Some(ParsedByteRange::Satisfiable(
+        start,
+        raw_end.min(total_len - 1),
+    ))
 }
 
 /// Resolves a WebView2 request against `UI_ORIGIN` or `PREVIEW_ORIGIN`.
 /// Any other origin (`https://example.com`, `http://`, `ws://`, `file://`, etc.)
 /// is rejected with HTTP 403 and an empty response body.
 pub fn resolve_virtual_request(uri: &str, registry: &PreviewResourceRegistry) -> VirtualResponse {
+    resolve_virtual_request_with_range(uri, None, registry)
+}
+
+/// Resolves a WebView2 request with an optional HTTP `Range` header (`bytes=...`) so embedded
+/// `<video>` / `<audio>` players receive `206 Partial Content` slices reliably.
+pub fn resolve_virtual_request_with_range(
+    uri: &str,
+    range_header: Option<&str>,
+    registry: &PreviewResourceRegistry,
+) -> VirtualResponse {
     if !is_allowed_webview_url(uri) {
         return VirtualResponse::forbidden();
     }
@@ -107,7 +190,27 @@ pub fn resolve_virtual_request(uri: &str, registry: &PreviewResourceRegistry) ->
                 .and_then(|token| registry.get(token))
         });
         return match found {
-            Some((mime, bytes)) => VirtualResponse::ok_preview(mime, bytes.to_vec()),
+            Some((mime, bytes)) => {
+                if let Some(hdr) = range_header
+                    && let Some(parsed) = parse_single_byte_range(hdr, bytes.len())
+                {
+                    return match parsed {
+                        ParsedByteRange::Satisfiable(start, end) => {
+                            VirtualResponse::partial_preview(
+                                mime,
+                                bytes[start..=end].to_vec(),
+                                start,
+                                end,
+                                bytes.len(),
+                            )
+                        }
+                        ParsedByteRange::Unsatisfiable => {
+                            VirtualResponse::range_not_satisfiable(bytes.len())
+                        }
+                    };
+                }
+                VirtualResponse::ok_preview(mime, bytes.to_vec())
+            }
             None => VirtualResponse::not_found(),
         };
     }
@@ -396,9 +499,17 @@ impl WebViewHost {
                 let mut uri_pwstr = PWSTR::null();
                 unsafe { request.Uri(&mut uri_pwstr)? };
                 let uri = take_pwstr(uri_pwstr);
+                let range_header = unsafe { request.Headers() }.ok().and_then(|headers| {
+                    let mut val = PWSTR::null();
+                    unsafe { headers.GetHeader(w!("Range"), &mut val) }.ok()?;
+                    let s = take_pwstr(val);
+                    (!s.trim().is_empty()).then_some(s)
+                });
 
                 let response = match registry.lock() {
-                    Ok(guard) => resolve_virtual_request(&uri, &guard),
+                    Ok(guard) => {
+                        resolve_virtual_request_with_range(&uri, range_header.as_deref(), &guard)
+                    }
                     Err(_) => VirtualResponse::forbidden(),
                 };
 
@@ -691,11 +802,50 @@ mod tests {
         assert_eq!(res_resp.status, 200);
         assert_eq!(res_resp.body, vec![0x89, 0x50, 0x4E, 0x47]);
         assert!(res_resp.headers.contains("Access-Control-Allow-Origin: *"));
+        assert!(res_resp.headers.contains("Accept-Ranges: bytes"));
+        assert!(res_resp.headers.contains("Content-Length: 4"));
         assert!(
             res_resp
                 .headers
                 .contains("Cross-Origin-Resource-Policy: cross-origin")
         );
+
+        let partial = resolve_virtual_request_with_range(
+            &format!("{PREVIEW_ORIGIN}/res/img-1"),
+            Some("bytes=0-1"),
+            &registry,
+        );
+        assert_eq!(partial.status, 206);
+        assert_eq!(partial.body, vec![0x89, 0x50]);
+        assert!(partial.headers.contains("Content-Range: bytes 0-1/4"));
+        assert!(partial.headers.contains("Content-Length: 2"));
+
+        let open_ended = resolve_virtual_request_with_range(
+            &format!("{PREVIEW_ORIGIN}/res/img-1"),
+            Some("bytes=2-"),
+            &registry,
+        );
+        assert_eq!(open_ended.status, 206);
+        assert_eq!(open_ended.body, vec![0x4E, 0x47]);
+        assert!(open_ended.headers.contains("Content-Range: bytes 2-3/4"));
+
+        let suffix = resolve_virtual_request_with_range(
+            &format!("{PREVIEW_ORIGIN}/res/img-1"),
+            Some("bytes=-2"),
+            &registry,
+        );
+        assert_eq!(suffix.status, 206);
+        assert_eq!(suffix.body, vec![0x4E, 0x47]);
+        assert!(suffix.headers.contains("Content-Range: bytes 2-3/4"));
+
+        let oob = resolve_virtual_request_with_range(
+            &format!("{PREVIEW_ORIGIN}/res/img-1"),
+            Some("bytes=999-"),
+            &registry,
+        );
+        assert_eq!(oob.status, 416);
+        assert!(oob.body.is_empty());
+        assert!(oob.headers.contains("Content-Range: bytes */4"));
 
         let missing = resolve_virtual_request(&format!("{PREVIEW_ORIGIN}/doc/missing"), &registry);
         assert_eq!(missing.status, 404);

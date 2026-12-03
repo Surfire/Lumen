@@ -337,7 +337,7 @@
       return;
     }
 
-    if (e.code === "Space" && !inEditable) {
+    if ((e.code === "Space" || e.key === " ") && !inEditable) {
       e.preventDefault();
       postToHost({ type: "close_floating_preview" });
       return;

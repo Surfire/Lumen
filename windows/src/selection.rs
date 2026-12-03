@@ -398,16 +398,25 @@ pub fn query_desktop_selected_paths() -> Vec<PathBuf> {
 /// Queries the currently selected file paths in an Explorer window (`target_hwnd`) without
 /// triggering cloud placeholder hydration (`SIGDN_FILESYSPATH` metadata only).
 pub fn query_explorer_selected_paths(target_hwnd: isize) -> Vec<PathBuf> {
+    query_explorer_selected_paths_for_tab(target_hwnd, 0)
+}
+
+/// Queries the currently selected file paths in an Explorer window (`target_hwnd`), preferring the
+/// active `ShellTabWindowClass` tab (`active_tab_hwnd` if non-zero, else the focused tab).
+pub fn query_explorer_selected_paths_for_tab(
+    target_hwnd: isize,
+    active_tab_hwnd: isize,
+) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        win32::query_explorer_selected_paths_with_com(target_hwnd)
+        win32::query_explorer_selected_paths_with_com(target_hwnd, active_tab_hwnd)
             .into_iter()
             .map(PathBuf::from)
             .collect()
     }
     #[cfg(not(windows))]
     {
-        let _ = target_hwnd;
+        let _ = (target_hwnd, active_tab_hwnd);
         Vec::new()
     }
 }
@@ -447,10 +456,10 @@ mod win32 {
         ShellWindows,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowExW, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW, GetForegroundWindow,
-        GetGUIThreadInfo, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsChild,
-        IsWindow, IsWindowVisible, OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-        SetForegroundWindow, WM_GETOBJECT,
+        FindWindowExW, GA_PARENT, GA_ROOT, GUITHREADINFO, GetAncestor, GetClassNameW,
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsChild, IsWindow, IsWindowVisible, OBJID_CLIENT,
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetForegroundWindow, WM_GETOBJECT,
     };
     use windows_core::{BSTR, Interface, PCWSTR, PWSTR, w};
 
@@ -609,7 +618,7 @@ mod win32 {
             };
 
             if class_name == "CabinetWClass" || class_name == "ExploreWClass" {
-                let paths = query_explorer_selected_paths(target_hwnd);
+                let paths = query_explorer_selected_paths(target_hwnd, 0);
                 if !paths.is_empty() {
                     return SelectionProbe::Captured(CapturedContext::SelectedFiles {
                         paths,
@@ -1028,7 +1037,36 @@ mod win32 {
         paths
     }
 
-    pub(super) fn query_explorer_selected_paths(target_hwnd: isize) -> Vec<String> {
+    fn focused_shell_tab_in_window(target_window: HWND) -> Option<HWND> {
+        let mut gui = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetGUIThreadInfo(0, &mut gui) }.is_err() || gui.hwndFocus.is_invalid() {
+            return None;
+        }
+        if gui.hwndFocus != target_window
+            && !unsafe { IsChild(target_window, gui.hwndFocus).as_bool() }
+        {
+            return None;
+        }
+        let mut cur = gui.hwndFocus;
+        for _ in 0..12 {
+            if cur.is_invalid() || cur == target_window {
+                break;
+            }
+            if window_class_name(cur) == "ShellTabWindowClass" {
+                return Some(cur);
+            }
+            cur = unsafe { GetAncestor(cur, GA_PARENT) };
+        }
+        None
+    }
+
+    pub(super) fn query_explorer_selected_paths(
+        target_hwnd: isize,
+        active_tab_hwnd: isize,
+    ) -> Vec<String> {
         if target_hwnd == 0 {
             return Vec::new();
         }
@@ -1042,27 +1080,33 @@ mod win32 {
         };
 
         let target_window = HWND(target_hwnd as *mut core::ffi::c_void);
-        let mut active_tab: Option<HWND> = None;
-        let mut prev_tab: Option<HWND> = None;
-        while let Ok(tab) = unsafe {
-            FindWindowExW(
-                Some(target_window),
-                prev_tab,
-                w!("ShellTabWindowClass"),
-                PCWSTR::null(),
-            )
-        } {
-            if tab.0.is_null() {
-                break;
+        let explicit_tab = (active_tab_hwnd != 0)
+            .then_some(HWND(active_tab_hwnd as *mut core::ffi::c_void))
+            .filter(|h| unsafe { IsWindow(Some(*h)).as_bool() });
+        let mut active_tab: Option<HWND> =
+            explicit_tab.or_else(|| focused_shell_tab_in_window(target_window));
+        if active_tab.is_none() {
+            let mut prev_tab: Option<HWND> = None;
+            while let Ok(tab) = unsafe {
+                FindWindowExW(
+                    Some(target_window),
+                    prev_tab,
+                    w!("ShellTabWindowClass"),
+                    PCWSTR::null(),
+                )
+            } {
+                if tab.0.is_null() {
+                    break;
+                }
+                if unsafe { IsWindowVisible(tab).as_bool() } {
+                    active_tab = Some(tab);
+                    break;
+                }
+                if active_tab.is_none() {
+                    active_tab = Some(tab);
+                }
+                prev_tab = Some(tab);
             }
-            if unsafe { IsWindowVisible(tab).as_bool() } {
-                active_tab = Some(tab);
-                break;
-            }
-            if active_tab.is_none() {
-                active_tab = Some(tab);
-            }
-            prev_tab = Some(tab);
         }
         let active_defview = active_tab.and_then(|tab| {
             unsafe { FindWindowExW(Some(tab), None, w!("SHELLDLL_DefView"), PCWSTR::null()) }.ok()
@@ -1156,11 +1200,14 @@ mod win32 {
         extract_shell_view_selected_paths(&shell_view)
     }
 
-    pub(super) fn query_explorer_selected_paths_with_com(target_hwnd: isize) -> Vec<String> {
+    pub(super) fn query_explorer_selected_paths_with_com(
+        target_hwnd: isize,
+        active_tab_hwnd: isize,
+    ) -> Vec<String> {
         let Some(_com) = ComInitGuard::enter() else {
             return Vec::new();
         };
-        query_explorer_selected_paths(target_hwnd)
+        query_explorer_selected_paths(target_hwnd, active_tab_hwnd)
     }
 
     fn window_class_name(hwnd: HWND) -> String {
@@ -1664,5 +1711,7 @@ mod tests {
         assert!(query_desktop_selected_paths().is_empty());
         assert!(query_explorer_selected_paths(0).is_empty());
         assert!(query_explorer_selected_paths(12345).is_empty());
+        assert!(query_explorer_selected_paths_for_tab(0, 0).is_empty());
+        assert!(query_explorer_selected_paths_for_tab(12345, 67890).is_empty());
     }
 }

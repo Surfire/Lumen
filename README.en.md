@@ -5,15 +5,15 @@
 <h1 align="center">Lumen</h1>
 
 <p align="center">
-  <strong>Everything-speed whole-disk search meets Open/Save Quick Switch and free offline AI on macOS.</strong><br>
-  One native Rust + AppKit/SwiftUI hotkey replaces Spotlight lag—unifying ~1 ms search across 1.6M+ files, Open/Save folder jumping, cross-app translation, permanent Snippets, and local image/document AI with zero subscriptions.
+  <strong>Everything-speed whole-disk search, Open/Save Quick Switch, and free offline AI — now on macOS &amp; Windows.</strong><br>
+  One shared Rust index core wrapped in true native OS shells (AppKit/SwiftUI on macOS, Win32/WebView2 on Windows)—unifying ~1 ms search across 1.6M+ files, Open/Save folder jumping, Windows Explorer Space QuickLook, continuous PDF &amp; Word previews, cross-app translation, permanent Snippets, and local AI with zero subscriptions.
 </p>
 
 <p align="center">
   <a href="https://github.com/Surfire/Lumen/releases/latest"><img src="https://img.shields.io/github/v/release/Surfire/Lumen?style=flat-square&color=e11d48&label=Release" alt="Latest Release"></a>
   <a href="https://github.com/Surfire/Lumen/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Surfire/Lumen/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
-  <img src="https://img.shields.io/badge/Platform-Apple_Silicon_%7C_macOS_14%2B-1e293b?style=flat-square" alt="Platform">
-  <img src="https://img.shields.io/badge/Engine-Rust_%2B_AppKit%2FSwiftUI-0f172a?style=flat-square" alt="Stack">
+  <img src="https://img.shields.io/badge/Platform-macOS_14%2B_%7C_Windows_11%2F10_x64-1e293b?style=flat-square" alt="Platform">
+  <img src="https://img.shields.io/badge/Engine-Rust_%2B_AppKit%2FSwiftUI_%2B_Win32%2FWebView2-0f172a?style=flat-square" alt="Stack">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=flat-square" alt="MIT License"></a>
 </p>
 
@@ -67,27 +67,28 @@
 | Try doing this | What Lumen does immediately |
 | :--- | :--- |
 | Type `Q4 plan pdf`, `xiangmu`, or `vsc` | Multi-keyword search + extension filter, `"exact phrases"`, built-in Chinese pinyin/initials, and app abbreviations |
-| Summon Lumen inside an Open / Save dialog | **Quick Switch**: Pins active Finder folders and lets you fuzzy-jump to any folder without overwriting the Save filename |
-| Select text anywhere &amp; type `tr` or `qa` | Auto-attaches active selection (native / browser / Electron &amp; Antigravity) or **60s-fresh** clipboard text; `⌘↵` replaces in-place, `⌘⇧⌫` clears context |
-| Press `Tab` on a folder or type `kh quote` | Drill down multi-level folder breadcrumbs (space-safe) or filter by project alias; `⌘K` copies real files or opens in Terminal |
+| Summon Lumen inside an Open / Save dialog | **Quick Switch**: Pins active Finder / Explorer folders and lets you fuzzy-jump to any folder without overwriting the Save filename |
+| Select text anywhere &amp; type `tr` or `qa` | Auto-attaches active selection (native / Edge &amp; Chrome / Electron &amp; Antigravity) or **60s-fresh** clipboard text; `⌘↵` / `Ctrl+↵` replaces in-place, `⌘⇧⌫` clears context |
+| Press `Tab` on a folder or type `kh quote` | Drill down multi-level folder breadcrumbs (space-safe) or filter by project alias; `⌘K` / `Ctrl+K` copies real files, paths/names, or opens in Terminal |
+| Press `Space` in Windows File Explorer | **Windows-Exclusive QuickLook** (toggleable): macOS-style instant Space preview for images, streaming video, code, Office docs, and continuous PDFs |
 | Type a snippet alias (`ribao` / `sig`) | Dedicated permanent Snippets expand `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}` and paste instantly |
-| Type `win`, `cb`, or `img sailboat` | Orientation-aware window tiling with batch restore, private clipboard history with rich previews, and 100% offline image search |
+| Type `win`, `cb`, or `img sailboat` | Orientation-aware window tiling with batch restore, private image/file clipboard history with rich previews, and 100% offline image search |
 
 <details>
-<summary>Expand Full Command &amp; Shortcut Cheat Sheet</summary>
+<summary>Expand Full Command &amp; Shortcut Cheat Sheet (macOS / Windows)</summary>
 
 | Command / Shortcut | Action |
 | :--- | :--- |
-| **`⌘Y`** | Toggle **Inline Preview** inside the right pane (Markdown, Word/RTF, multi-sheet Excel tabs, code, matched-page PDF amber highlight) |
-| **`Space`** (while browsing results) | Toggle standalone **Floating Preview Window** auto-scaled to content crop boxes and aspect ratios |
-| **`⌘K`** | Open Context Actions menu (Copy File, Open in Terminal, Open With, Search in Folder, Linked Media from subtitles) |
-| **`tr:zh Text`** / bare **`tr`** with selection | Streaming inline translation; `↩` copies result, and **`⌘↵`** replaces editable frontmost text in place |
+| **`⌘Y` / `Ctrl+Y`** | Toggle **Inline Preview** inside the right pane (Markdown, lock-free Word/RTF, multi-sheet Excel tabs, code, continuous or matched-page PDF) |
+| **`Space`** (results / Win Explorer) | Toggle standalone **Floating Preview Window** auto-scaled to content aspect ratios (also triggers Windows Explorer QuickLook) |
+| **`⌘K` / `Ctrl+K`** | Open Context Actions menu (Copy File, Copy Path/Name, Open in Terminal, Open With, Search in Folder, Linked Media from subtitles) |
+| **`tr:zh Text`** / bare **`tr`** with selection | Streaming inline translation; `↩` copies result, and **`⌘↵` / `Ctrl+↵`** replaces editable frontmost text in place |
 | **`qa Question`** / bare **`qa`** with context | Prompt-only local or custom AI Q&amp;A; press `Esc` anytime to cancel immediately |
-| **`⌘⇧⌫`** / Click **`×`** on banner | Strip attached context while keeping typed text intact (marked handled so the same clipboard copy never resurrects) |
+| **`⌘⇧⌫` / `Ctrl+Shift+Backspace`** | Strip attached context while keeping typed text intact (marked handled so the same clipboard copy never resurrects) |
 | **`img query`** | Explicit cross-modal offline image &amp; semantic document search (top image matches also surface automatically from the main bar) |
 | **`$100 to cny`** / `50 eur in usd` | 0 ms cached FX currency conversion and unit math using daily-refreshed offline rates |
-| **Type a standalone word** | Prefix-free macOS System Dictionary definition summary (type a space to resume file search) |
-| **`?`** | Browse all built-in commands, quicklink aliases, and window tiling presets |
+| **Type a standalone word** (macOS) | Prefix-free macOS System Dictionary definition summary (type a space to resume file search) |
+| **`?`** | Browse all built-in commands, quicklink aliases, and window tiling presets (with `Tab` completion) |
 
 </details>
 
@@ -98,7 +99,8 @@
 ### 01 · Whole-Disk ~1 ms Lookup Without Fighting Spotlight
 - **Custom In-Memory Engine for 1.67M+ Files**: Say goodbye to Spotlight's `mds` stalls and missing hits. Across **1,667,692 real disk items**, lookups fit inside **144.7 MiB** of RAM—returning pinyin initials in **0.79 ms**, Chinese 2-char queries in **0.85–0.93 ms**, and clearing misses in **1.75 ms**.
 - **Built-In Pinyin & Private Local Affinity**: Full pinyin, initials, and shorthand aliases (`vsc`, `ps`, `wx`) work out of the box, paired with hashed local usage learning (zero plaintext paths stored) that ranks active projects above old archives.
-- **Inspect Any Format Before Opening It**: Press **`⌘Y`** for inline preview or **`Space`** for an adaptive floating window—rendering offline Markdown (local images &amp; light/dark media, never hanging on external badges), Word/RTF, multi-sheet Excel tabs, code, and **amber-highlighted PDF match pages**. Subtitle hits (`.srt`/`.vtt`) link straight to the sibling video/audio file.
+- **Inspect Any Format Before Opening It**: Press **`⌘Y` / `Ctrl+Y`** for inline preview or **`Space`** for an adaptive floating window—rendering offline Markdown (local images &amp; light/dark media, never hanging on external badges), lock-free cancellable Word/RTF (zero blank stalls on rapid switching), multi-sheet Excel tabs, code, and PDFs (amber-highlighted match pages on macOS, **continuous scrollable &amp; zoomable viewer** on Windows). Windows also brings **Explorer Space QuickLook** (images, streaming video, code, Office, PDF—toggleable in Settings).
+- **True Native Shells on Both OSes (Zero Electron)**: `AppKit / SwiftUI` + `FSEvents` on macOS 14+; `Win32 + WebView2` + `ReadDirectoryChangesW` (multi-drive + optional NTFS MFT acceleration + portable `portable.flag` mode) on Windows 11/10.
 
 ### 02 · Dialog Quick Switch & Tab Folder Scope: Stop Dragging Folders Around
 - **Open / Save Quick Switch**: Summon Lumen inside Chrome, Edge, WeChat, TextEdit, or any macOS file sheet to pin open Finder windows or search folders across your disk—switching paths instantly while keeping your Save filename intact and your clipboard untouched.
@@ -114,12 +116,12 @@
 - **Aliases, Live Previews & Dynamic Variables**: Trigger by short alias (`ribao`, `sig`), preview expanded output inline, optionally pin top snippets on an empty bar, and inject single-pass `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}` variables.
 
 ### 05 · Free Offline AI & Image Search: Work Disconnected, Search by Visual Memory
-- **1-Click Built-In Gemma 2 or Local `oMLX` / `Ollama`**: Download and checksum-verify **Gemma 2** text and image-search models right inside Settings (HuggingFace and **HF-Mirror** supported), or point semantic search and `tr`/`qa` to local `127.0.0.1` **oMLX / Ollama** endpoints while keeping local image search independent.
+- **1-Click Built-In Gemma 2 or Local `oMLX` / `Ollama`**: Download and checksum-verify **Gemma 2** text and image-search models right inside Settings (Metal on macOS, Vulkan/AVX2 on Windows, HuggingFace, **HF-Mirror**, and offline import supported), or point semantic search and `tr`/`qa` to local `127.0.0.1` **oMLX / Ollama** endpoints while keeping local image search independent.
 - **Find Screenshots by Description**: Run `img query` or natural queries directly from the main bar to retrieve matching local photos and screenshots; indexing automatically paces itself around Mac thermals and battery while skipping `node_modules`, `target`, and `venv` yet protecting `Obsidian`, `Notes`, and `Wiki`.
 
 ### 06 · Built-In Daily Utilities: One Native App Replaces Half a Dozen Plugins
 - **Orientation-Aware Window Tiling (`win`)**: Anti-overlap split layouts adapt automatically across landscape and portrait monitors, complete with one-click batch restore.
-- **Complete Everyday Kit**: Private clipboard history (`cb`), prefix-free macOS Dictionary, 0 ms cached FX &amp; unit math (`$100 to cny`), Chrome/Edge/Arc/Brave/Safari bookmarks, opt-in Contacts/Calendar (1-click join links)/Reminders, and signed 24-hour auto-updates with rollback.
+- **Complete Everyday Kit**: Private image/file clipboard history with instant previews (`cb`), prefix-free macOS Dictionary, 0 ms cached FX &amp; unit math (`$100 to cny`), Chrome/Edge/Arc/Brave/Safari bookmarks, opt-in Contacts/Calendar (1-click join links)/Reminders, and verified in-place auto-updates with **Stable / Prerelease channels** and rollback protection.
 
 ---
 
@@ -221,19 +223,30 @@
 
 ## Quick Install and Docs
 
-### 1. Direct Download (Recommended)
+### 1. Direct Download (Recommended · macOS &amp; Windows)
 
-Requires **Apple Silicon (M1 or newer)** and **macOS 14 Sonoma+**.
+#### macOS (Apple Silicon M1+ · macOS 14 Sonoma+)
 
 1. Download **`Lumen-macos-arm64.dmg`** (or `.zip`) from [GitHub Releases](https://github.com/Surfire/Lumen/releases/latest).
 2. Drag **`Lumen.app`** into `/Applications` (optionally verify via `shasum -a 256 -c SHA256SUMS.txt`).
 
-> **First-Launch Note**: Community builds do not carry a paid Apple Developer ID notarization. If Gatekeeper blocks first launch, run once in Terminal:
+> **First-Launch &amp; Permission Persistence Notes**:
+> - If Gatekeeper blocks first launch on a community build, run once in Terminal: `xattr -dr com.apple.quarantine /Applications/Lumen.app`
+> - Supports verified **in-place auto-updates** (no duplicate app copies, with Stable/Prerelease channel selection). To permanently preserve Accessibility and folder permissions across future in-app updates, run once:
 > ```sh
-> xattr -dr com.apple.quarantine /Applications/Lumen.app
+> sh scripts/setup-local-signing.sh /Applications/Lumen.app
 > ```
 
-### 2. Homebrew Cask
+#### Windows (Windows 11 / 10 x64 · Edge WebView2 Runtime)
+
+Download either package from [GitHub Releases](https://github.com/Surfire/Lumen/releases/latest) (verified against `SHA256SUMS.txt`):
+
+- **Per-User Installer (Recommended)**: `Lumen-<version>-win64-setup.exe` — installs with **zero UAC / admin prompt**, with built-in Stable/Prerelease auto-update checks.
+- **Portable Archive**: `Lumen-<version>-win64-portable.zip` — unzip and run anywhere (`portable.flag` keeps index, settings, and models inside local `data/`).
+
+> Default global hotkey is `Alt+Space` (configurable in Settings). Windows-exclusive **File Explorer Space QuickLook** is enabled by default and toggleable in Settings.
+
+### 2. Homebrew Cask (macOS)
 
 ```sh
 brew install --cask --no-quarantine surfire/tap/lumen
@@ -250,14 +263,20 @@ Upgrade with `brew upgrade --cask --no-quarantine surfire/tap/lumen` (pass `--za
 ### 4. Build from Source
 
 ```sh
-# 1. Quick development build & run
+# macOS: 1. Quick development build & run
 scripts/build-app.sh
 open target/Lumen.app
 
-# 2. Persistent local signing (preserves Accessibility & folder permissions across upgrades)
+# macOS: 2. One-time local signing (preserves Accessibility & folder permissions across in-app updates)
+sh scripts/setup-local-signing.sh /Applications/Lumen.app
+
+# macOS: 3. Source build with persistent local signing identity
 LUMEN_SIGN_IDENTITY="Lumen Local Code Signing" scripts/build-app.sh
 python3 scripts/install-app.py install target/Lumen.app
-open -a "$HOME/Applications/Lumen.app"
+
+# Windows (PowerShell): Run tests & package installer / portable ZIP
+cargo test --manifest-path windows/Cargo.toml --locked
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.ps1
 ```
 
 ### 5. Further Documentation & Verification Gates

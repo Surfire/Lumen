@@ -159,12 +159,16 @@ final class LauncherUpdater: Sendable {
     private static let manifestByteLimit = 256 * 1024
     private static let releasesByteLimit = 1024 * 1024
     private static let bundleIdentifier = "io.github.surfire.lumen"
-    static let localSignerCommonName = "Lumen Local Signer"
+    static let localSignerCommonName = "Lumen Local Code Signing"
+    static let localSignerCommonNames: Set<String> = [
+        "Lumen Local Code Signing",
+        "Lumen Local Signer",
+    ]
     private static let validation = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
 
     private enum SigningMode {
         case releaseSigned(SecRequirement, SecCertificate)
-        case localSigner(SecRequirement, SecCertificate)
+        case localSigner(SecRequirement, SecCertificate, String)
         case adHoc
     }
 
@@ -541,9 +545,9 @@ final class LauncherUpdater: Sendable {
         switch mode {
         case let .releaseSigned(requirement, _):
             try Self.verify(staged, requirement, release)
-        case let .localSigner(requirement, _):
+        case let .localSigner(requirement, _, signerName):
             try Self.verifyCommunityBundle(staged, release)
-            try Self.resignWithLocalSigner(staged)
+            try Self.resignWithLocalSigner(staged, identity: signerName)
             try Self.verify(staged, requirement, release)
         case .adHoc:
             try Self.verifyCommunityBundle(staged, release)
@@ -552,7 +556,7 @@ final class LauncherUpdater: Sendable {
         keepBackup = true
         do {
             switch mode {
-            case let .releaseSigned(requirement, _), let .localSigner(requirement, _):
+            case let .releaseSigned(requirement, _), let .localSigner(requirement, _, _):
                 try Self.verify(destination, requirement, release)
             case .adHoc:
                 try Self.verifyCommunityBundle(destination, release)
@@ -595,8 +599,9 @@ final class LauncherUpdater: Sendable {
         }
         var commonName: CFString?
         if SecCertificateCopyCommonName(certificate, &commonName) == errSecSuccess,
-           (commonName as String?) == Self.localSignerCommonName {
-            return .localSigner(requirement, certificate)
+           let name = commonName as String?,
+           Self.localSignerCommonNames.contains(name) {
+            return .localSigner(requirement, certificate, name)
         }
         return .releaseSigned(requirement, certificate)
     }
@@ -680,7 +685,7 @@ final class LauncherUpdater: Sendable {
         proc.waitUntilExit()
     }
 
-    private static func resignWithLocalSigner(_ bundleURL: URL) throws {
+    private static func resignWithLocalSigner(_ bundleURL: URL, identity: String = localSignerCommonName) throws {
         let resources = bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true)
         let helpers: [(URL, String)] = [
             (resources.appendingPathComponent("lumen"), "\(bundleIdentifier).engine"),
@@ -694,7 +699,7 @@ final class LauncherUpdater: Sendable {
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
             proc.arguments = [
                 "--force",
-                "--sign", localSignerCommonName,
+                "--sign", identity,
                 "--timestamp=none",
                 "--identifier", identifier,
                 target.path,

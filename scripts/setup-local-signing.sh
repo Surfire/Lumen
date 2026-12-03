@@ -1,10 +1,10 @@
 #!/bin/sh
-# One-time setup: create a reusable local Code Signing certificate ("Lumen Local Signer")
+# One-time setup: create a reusable local Code Signing certificate ("Lumen Local Code Signing")
 # in the current user's macOS login keychain and sign /Applications/Lumen.app so macOS TCC
-# preserves folder permissions across automatic in-place updates without an Apple Developer ID.
+# preserves folder and Accessibility permissions across automatic in-place updates without an Apple Developer ID.
 set -eu
 
-IDENTITY="Lumen Local Signer"
+IDENTITY="${LUMEN_SIGN_IDENTITY:-Lumen Local Code Signing}"
 APP_PATH="${1:-/Applications/Lumen.app}"
 LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
@@ -13,7 +13,7 @@ if [ ! -d "$APP_PATH" ]; then
     exit 1
 fi
 
-if ! /usr/bin/security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | grep -Fq "\"$IDENTITY\""; then
+if ! /usr/bin/security find-identity -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | grep -Fq "\"$IDENTITY\""; then
     echo "Creating local code-signing identity '$IDENTITY' in login keychain..."
     WORK=$(mktemp -d "${TMPDIR:-/tmp}/lumen-local-cert.XXXXXXXX")
     trap 'rm -rf "$WORK"' EXIT

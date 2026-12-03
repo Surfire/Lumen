@@ -1,6 +1,7 @@
 //! Typed JSON message contract and panel sizing geometry shared between the
 //! Win32 host and the WebView2 frontend.
 
+use crate::settings::UpdateChannel;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -44,6 +45,9 @@ pub enum UiToHost {
     RunContextAction {
         action_id: String,
         path: String,
+    },
+    RunQuickAction {
+        action_id: String,
     },
     PushFolderScope {
         path: String,
@@ -235,6 +239,9 @@ pub enum UiToHost {
     SetAutoCheckUpdates {
         enabled: bool,
     },
+    SetUpdateChannel {
+        channel: UpdateChannel,
+    },
     CheckForUpdates,
     DownloadVerifiedUpdate,
     OpenReleasesPage,
@@ -316,6 +323,7 @@ pub enum ResultKind {
     Translation,
     QuickAnswer,
     Settings,
+    CommandHint,
 }
 
 /// Unified result row serialized from the Rust search pipeline to the UI.
@@ -693,6 +701,7 @@ pub struct SettingsSnapshot {
     #[serde(default)]
     pub local_openai_test_result: Option<String>,
     pub auto_check_updates: bool,
+    pub update_channel: UpdateChannel,
     pub update_status: UpdateStatusView,
 }
 
@@ -837,6 +846,9 @@ mod tests {
             UiToHost::RunContextAction {
                 action_id: "reveal".to_string(),
                 path: r"C:\Users\alice\Documents\Budget 2026.xlsx".to_string(),
+            },
+            UiToHost::RunQuickAction {
+                action_id: "copy_name".to_string(),
             },
             UiToHost::PushFolderScope {
                 path: r"C:\Users\alice\Documents".to_string(),
@@ -1001,6 +1013,9 @@ mod tests {
             },
             UiToHost::ImportOfflineGemmaFile,
             UiToHost::SetAutoCheckUpdates { enabled: false },
+            UiToHost::SetUpdateChannel {
+                channel: UpdateChannel::Prerelease,
+            },
             UiToHost::CheckForUpdates,
             UiToHost::DownloadVerifiedUpdate,
             UiToHost::OpenReleasesPage,
@@ -1066,6 +1081,11 @@ mod tests {
         assert_eq!(legacy_snapshot.local_openai_model, "");
         assert_eq!(legacy_snapshot.gemma_mirror, "");
         assert_eq!(legacy_snapshot.local_openai_test_result, None);
+        assert_eq!(legacy_snapshot.update_channel, UpdateChannel::Stable);
+        assert_eq!(
+            serde_json::to_string(&ResultKind::CommandHint).unwrap(),
+            r#""command_hint""#
+        );
     }
 
     #[test]
@@ -1086,6 +1106,7 @@ mod tests {
             sample_row("13", ResultKind::Translation, false),
             sample_row("14", ResultKind::QuickAnswer, false),
             sample_row("15", ResultKind::Settings, false),
+            sample_row("16", ResultKind::CommandHint, false),
         ];
 
         let snippet = SnippetItemView {
@@ -1327,6 +1348,7 @@ mod tests {
             gemma_mirror: "huggingface".to_string(),
             local_openai_test_result: Some("Connected (768 dims)".to_string()),
             auto_check_updates: true,
+            update_channel: UpdateChannel::Prerelease,
             update_status: UpdateStatusView {
                 state: "available".to_string(),
                 latest_version: Some("1.0.1".to_string()),

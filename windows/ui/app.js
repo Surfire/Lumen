@@ -50,15 +50,40 @@
     aiSourceLine: document.getElementById("ai-source-line"),
     aiErrorBanner: document.getElementById("ai-error-banner"),
     aiOutputText: document.getElementById("ai-output-text"),
+    scriptArgCard: document.getElementById("script-arg-card"),
+    scriptArgBadge: document.getElementById("script-arg-badge"),
+    scriptArgTitle: document.getElementById("script-arg-title"),
+    scriptArgAlias: document.getElementById("script-arg-alias"),
+    scriptArgCloseBtn: document.getElementById("script-arg-close-btn"),
+    scriptArgInput: document.getElementById("script-arg-input"),
+    scriptArgHint: document.getElementById("script-arg-hint"),
+    scriptArgCancelBtn: document.getElementById("script-arg-cancel-btn"),
+    scriptArgSubmitBtn: document.getElementById("script-arg-submit-btn"),
     scriptOutputCard: document.getElementById("script-output-card"),
     scriptTitle: document.getElementById("script-title"),
     scriptExitBadge: document.getElementById("script-exit-badge"),
     scriptTruncatedBadge: document.getElementById("script-truncated-badge"),
     scriptCopyBtn: document.getElementById("script-copy-btn"),
     scriptCloseBtn: document.getElementById("script-close-btn"),
+    scriptMonoScroll: document.querySelector("#script-output-card .panel-mono-scroll"),
     scriptStdout: document.getElementById("script-stdout"),
     scriptStderr: document.getElementById("script-stderr"),
     scriptEmptyNote: document.getElementById("script-empty-note"),
+    clipboardDetailPane: document.getElementById("clipboard-detail-pane"),
+    clipboardDetailSource: document.getElementById("clipboard-detail-source"),
+    clipboardDetailPinned: document.getElementById("clipboard-detail-pinned"),
+    clipboardDetailAlias: document.getElementById("clipboard-detail-alias"),
+    clipboardDetailTime: document.getElementById("clipboard-detail-time"),
+    clipboardDetailBody: document.getElementById("clipboard-detail-body"),
+    clipboardDetailText: document.getElementById("clipboard-detail-text"),
+    clipboardDetailImageWrap: document.getElementById("clipboard-detail-image-wrap"),
+    clipboardDetailImage: document.getElementById("clipboard-detail-image"),
+    clipboardDetailFiles: document.getElementById("clipboard-detail-files"),
+    clipboardCopyBtn: document.getElementById("clipboard-copy-btn"),
+    clipboardSaveSnippetBtn: document.getElementById("clipboard-save-snippet-btn"),
+    clipboardPinBtn: document.getElementById("clipboard-pin-btn"),
+    clipboardDeleteBtn: document.getElementById("clipboard-delete-btn"),
+    clipboardClearUnpinnedBtn: document.getElementById("clipboard-clear-unpinned-btn"),
     previewPane: document.getElementById("preview-pane"),
     previewFormatBadge: document.getElementById("preview-format-badge"),
     previewTitle: document.getElementById("preview-title"),
@@ -120,10 +145,12 @@
     indexStatus: { ready: true, indexing: false, total_items: 0, message: null },
     capturedContext: null,
     pinnedSnippets: [],
+    clipboardItems: [],
     inlinePreview: { type: "hidden" },
     currentPlaceholderPath: "",
     aiStream: null,
     scriptOutput: null,
+    scriptArgPrompt: null,
     contextMenuOpen: false,
     contextItems: [],
     contextSelectedIndex: 0,
@@ -224,8 +251,50 @@
     return Boolean(state.scriptOutput);
   }
 
+  function isScriptArgPromptOpen() {
+    return Boolean(state.scriptArgPrompt);
+  }
+
+  function findSelectedClipboardItem() {
+    if (state.panelMode !== "clipboard" || state.results.length === 0) return null;
+    const row = state.results[state.selectedIndex];
+    if (!row) return null;
+    const items = state.clipboardItems || [];
+    const rawId = String(row.id || "");
+    const strippedId = rawId.replace(/^clip(board)?:/i, "");
+    const byId = items.find(
+      (it) =>
+        it &&
+        (it.id === rawId ||
+          it.id === strippedId ||
+          (row.path && it.id === row.path))
+    );
+    if (byId) return byId;
+    if (row.kind === "clipboard_item" && items[state.selectedIndex]) {
+      return items[state.selectedIndex];
+    }
+    return null;
+  }
+
+  function isClipboardSplitOpen() {
+    return (
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isInlinePreviewOpen() &&
+      Boolean(findSelectedClipboardItem())
+    );
+  }
+
   function hasSelectedPreviewableRow() {
-    if (isAiStreamOpen() || isScriptOutputOpen() || isContextMenuOpen()) return false;
+    if (
+      isAiStreamOpen() ||
+      isScriptOutputOpen() ||
+      isScriptArgPromptOpen() ||
+      isContextMenuOpen()
+    ) {
+      return false;
+    }
     if (isInlinePreviewOpen()) return true;
     if (state.results.length === 0) return false;
     const selectedRow = state.results[state.selectedIndex];
@@ -300,6 +369,17 @@
       dom.root.classList.remove("dark", "theme-light");
     }
     dom.root.lang = isZh() ? "zh-CN" : "en";
+  }
+
+  function applyLocale() {
+    dom.root.lang = isZh() ? "zh-CN" : "en";
+    const attr = isZh() ? "data-aria-zh" : "data-aria-en";
+    document.querySelectorAll("[data-aria-zh], [data-aria-en]").forEach((el) => {
+      const val = el.getAttribute(attr);
+      if (val) {
+        el.setAttribute("aria-label", val);
+      }
+    });
   }
 
   function createSvgElement(viewBox, paths) {
@@ -1054,9 +1134,11 @@
     const emptyQuery = dom.searchInput.value.trim() === "" && state.scopeStack.length === 0;
     const visible =
       emptyQuery &&
+      state.results.length === 0 &&
       !isLocalQuickSwitchMode() &&
       !isAiStreamOpen() &&
       !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
       Array.isArray(state.pinnedSnippets) &&
       state.pinnedSnippets.length > 0;
 
@@ -1222,8 +1304,20 @@
         state.selectedIndex = index;
         updateSelectedRowHighlight();
         renderHeaderControls();
+        renderClipboardDetailPane();
         postToHost({ type: "move_selection", delta });
       }
+    });
+
+    el.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      if (isQuickSwitchSynth) return;
+      state.navigatedSelection = true;
+      state.selectedIndex = index;
+      updateSelectedRowHighlight();
+      renderHeaderControls();
+      renderClipboardDetailPane();
+      postToHost({ type: "open_context_menu_at", index });
     });
 
     el.addEventListener("dblclick", () => {
@@ -1269,14 +1363,15 @@
   }
 
   function renderResults() {
-    const cardActive = isAiStreamOpen() || isScriptOutputOpen();
+    const cardActive = isAiStreamOpen() || isScriptOutputOpen() || isScriptArgPromptOpen();
     dom.resultsPane.hidden = cardActive;
     if (cardActive) {
-      dom.resultsPane.classList.remove("is-empty");
+      dom.resultsPane.classList.remove("is-empty", "is-split", "is-clipboard-split");
       if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
       return;
     }
     dom.resultsPane.classList.toggle("is-split", isInlinePreviewOpen());
+    dom.resultsPane.classList.toggle("is-clipboard-split", isClipboardSplitOpen());
     dom.resultsList.textContent = "";
 
     const localQuickSwitch = isLocalQuickSwitchMode();
@@ -1409,7 +1504,11 @@
   }
 
   function renderInlinePreview() {
-    const open = isInlinePreviewOpen() && !isAiStreamOpen() && !isScriptOutputOpen();
+    const open =
+      isInlinePreviewOpen() &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen();
     dom.previewPane.hidden = !open;
     if (!open) {
       if (currentIframeUrl) {
@@ -1681,6 +1780,133 @@
     dom.scriptCloseBtn.title = t("关闭 (Esc)", "Close (Esc)");
   }
 
+  function renderScriptArgPromptCard() {
+    if (!dom.scriptArgCard) return;
+    const prompt = state.scriptArgPrompt;
+    dom.scriptArgCard.hidden = !prompt;
+    if (!prompt) return;
+
+    dom.scriptArgBadge.textContent = t("脚本参数", "Script Argument");
+    dom.scriptArgTitle.textContent = prompt.title || prompt.script_id || t("运行脚本", "Run Script");
+    if (prompt.alias) {
+      dom.scriptArgAlias.hidden = false;
+      dom.scriptArgAlias.textContent = prompt.alias;
+    } else {
+      dom.scriptArgAlias.hidden = true;
+      dom.scriptArgAlias.textContent = "";
+    }
+    dom.scriptArgInput.placeholder =
+      prompt.placeholder || t("输入参数后按 Enter 运行…", "Enter argument and press Enter…");
+    dom.scriptArgHint.textContent = t("Enter 运行 · Esc 取消", "Enter to run · Esc to cancel");
+    dom.scriptArgCancelBtn.textContent = t("取消", "Cancel");
+    dom.scriptArgSubmitBtn.textContent = t("运行", "Run");
+    dom.scriptArgCloseBtn.title = t("取消 (Esc)", "Cancel (Esc)");
+  }
+
+  function formatClipboardTime(rawTs) {
+    const num = Number(rawTs);
+    if (!Number.isFinite(num) || num <= 0) return "";
+    const ms = num < 1e12 ? num * 1000 : num;
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return "";
+    const now = new Date();
+    const sameDay =
+      date.getFullYear() === now.getFullYear() &&
+      date.getMonth() === now.getMonth() &&
+      date.getDate() === now.getDate();
+    try {
+      const locale = isZh() ? "zh-CN" : "en-US";
+      if (sameDay) {
+        return date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      }
+      return date.toLocaleString(locale, {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch {
+      return date.toISOString().slice(0, 16).replace("T", " ");
+    }
+  }
+
+  function renderClipboardDetailPane() {
+    if (!dom.clipboardDetailPane) return;
+    const item = isClipboardSplitOpen() ? findSelectedClipboardItem() : null;
+    dom.clipboardDetailPane.hidden = !item;
+    if (dom.resultsPane) {
+      dom.resultsPane.classList.toggle("is-clipboard-split", Boolean(item));
+    }
+    if (!item) return;
+
+    const kindLower = String(item.kind || "").toLowerCase();
+    const fallbackSource = kindLower.includes("img") || kindLower.includes("image")
+      ? t("剪贴板图片", "Clipboard Image")
+      : kindLower.includes("file")
+      ? t("剪贴板文件", "Clipboard Files")
+      : t("剪贴板文本", "Clipboard Text");
+    dom.clipboardDetailSource.textContent = item.source_app || fallbackSource;
+    dom.clipboardDetailPinned.hidden = !item.pinned;
+    dom.clipboardDetailPinned.textContent = t("已置顶", "Pinned");
+
+    if (item.alias) {
+      dom.clipboardDetailAlias.hidden = false;
+      dom.clipboardDetailAlias.textContent = item.alias;
+    } else {
+      dom.clipboardDetailAlias.hidden = true;
+      dom.clipboardDetailAlias.textContent = "";
+    }
+
+    dom.clipboardDetailTime.textContent = formatClipboardTime(item.captured_at);
+
+    dom.clipboardDetailText.hidden = true;
+    dom.clipboardDetailImageWrap.hidden = true;
+    dom.clipboardDetailFiles.hidden = true;
+    dom.clipboardDetailFiles.textContent = "";
+
+    const imgUri = sanitizeIconUri(item.image_data_uri);
+    const paths = Array.isArray(item.paths) ? item.paths.filter(Boolean) : [];
+    if (imgUri) {
+      dom.clipboardDetailImageWrap.hidden = false;
+      dom.clipboardDetailImage.src = imgUri;
+      dom.clipboardDetailImage.alt = item.preview || t("剪贴板图片预览", "Clipboard image preview");
+    } else if (paths.length > 0) {
+      dom.clipboardDetailFiles.hidden = false;
+      for (const filePath of paths) {
+        const li = document.createElement("li");
+        li.className = "clipboard-detail-file-item";
+        const parts = String(filePath).split(/[\\/]/);
+        const nameEl = document.createElement("span");
+        nameEl.className = "clipboard-detail-file-name";
+        nameEl.textContent = parts[parts.length - 1] || String(filePath);
+        const pathEl = document.createElement("span");
+        pathEl.className = "clipboard-detail-file-path";
+        pathEl.textContent = String(filePath);
+        pathEl.title = String(filePath);
+        li.appendChild(nameEl);
+        li.appendChild(pathEl);
+        dom.clipboardDetailFiles.appendChild(li);
+      }
+    } else {
+      dom.clipboardDetailText.hidden = false;
+      dom.clipboardDetailText.textContent = item.text || item.preview || "";
+    }
+
+    const snippetContent =
+      item.text ||
+      (paths.length > 0 ? paths.join("\n") : "") ||
+      item.preview ||
+      "";
+    dom.clipboardCopyBtn.textContent = t("复制 (Shift+Enter)", "Copy (Shift+Enter)");
+    dom.clipboardSaveSnippetBtn.textContent = t("存为短语…", "Save as Snippet…");
+    dom.clipboardSaveSnippetBtn.disabled = !snippetContent.trim();
+    dom.clipboardPinBtn.textContent = item.pinned
+      ? t("取消置顶", "Unpin")
+      : t("置顶", "Pin");
+    dom.clipboardDeleteBtn.textContent = t("删除", "Delete");
+    dom.clipboardClearUnpinnedBtn.textContent = t("清空未置顶", "Clear Unpinned");
+  }
+
   function currentContextTargetPath() {
     const selected = state.results[state.selectedIndex];
     if (selected && selected.path) return selected.path;
@@ -1735,23 +1961,146 @@
     }
   }
 
-  function renderFooter() {
+  function formatEta(etaMs) {
+    const ms = Number(etaMs);
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    const totalSec = Math.max(1, Math.round(ms / 1000));
+    if (totalSec < 60) {
+      return isZh() ? `剩余 ${totalSec}s` : `ETA ${totalSec}s`;
+    }
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return isZh()
+      ? `剩余 ${mins}m${secs > 0 ? ` ${secs}s` : ""}`
+      : `ETA ${mins}m${secs > 0 ? ` ${secs}s` : ""}`;
+  }
+
+  function formatScanPhase(phase) {
+    const raw = String(phase || "").trim();
+    const norm = raw.toLowerCase();
+    if (!norm || norm === "scan" || norm === "scanning") return t("扫描中", "Scanning");
+    if (norm === "walk" || norm === "walking") return t("遍历中", "Walking");
+    if (norm === "commit" || norm === "committing" || norm === "write" || norm === "writing") {
+      return t("写入索引", "Committing");
+    }
+    if (norm === "mft" || norm === "ntfs") return t("MFT 扫描", "MFT Scan");
+    return raw;
+  }
+
+  function renderIndexStatus() {
     const idxStatus = state.indexStatus || {};
     dom.statusDot.classList.remove("is-indexing", "is-pending");
+    dom.statusText.title = "";
 
-    if (idxStatus.indexing) {
-      dom.statusDot.classList.add("is-indexing");
+    const scan = idxStatus.scan_progress || null;
+    const content = idxStatus.content_coverage || null;
+    const semantic = idxStatus.semantic_coverage || null;
+    const image = idxStatus.image_coverage || null;
+    const watcherState = String(idxStatus.watcher_state || "").toLowerCase();
+
+    if (idxStatus.indexing_paused) {
+      dom.statusDot.classList.add("is-pending");
       const countPart = idxStatus.total_items > 0 ? ` · ${idxStatus.total_items}` : "";
-      dom.statusText.textContent = idxStatus.message || t(`索引中${countPart}`, `Indexing${countPart}`);
-    } else if (idxStatus.ready) {
+      const text = t(`索引已暂停${countPart}`, `Indexing paused${countPart}`);
+      dom.statusText.textContent = text;
+      dom.statusText.title = text;
+      return;
+    }
+
+    if (idxStatus.indexing || (scan && (scan.processed > 0 || scan.phase))) {
+      dom.statusDot.classList.add("is-indexing");
+      if (scan) {
+        const phaseLabel = formatScanPhase(scan.phase);
+        const processed = Number(scan.processed) || 0;
+        const total = Number(scan.total) || 0;
+        const countPart = total > 0 ? ` ${processed}/${total}` : processed > 0 ? ` ${processed}` : "";
+        const etaPart = formatEta(scan.eta_ms);
+        const text = etaPart ? `${phaseLabel}${countPart} · ${etaPart}` : `${phaseLabel}${countPart}`;
+        dom.statusText.textContent = text;
+        dom.statusText.title = text;
+      } else {
+        const countPart = idxStatus.total_items > 0 ? ` · ${idxStatus.total_items}` : "";
+        const text = idxStatus.message || t(`索引中${countPart}`, `Indexing${countPart}`);
+        dom.statusText.textContent = text;
+        dom.statusText.title = text;
+      }
+      return;
+    }
+
+    const activeParts = [];
+    const contentActive = Boolean(
+      content && !content.paused && (content.running || (Number(content.pending) || 0) > 0)
+    );
+    if (contentActive) {
+      const checked = Number(content.checked) || 0;
+      const total = Number(content.total) || 0;
+      activeParts.push(
+        total > 0
+          ? t(`正文 ${checked}/${total}`, `Content ${checked}/${total}`)
+          : t(`正文 ${checked}`, `Content ${checked}`)
+      );
+    }
+
+    const semanticActive = Boolean(
+      semantic &&
+      !semantic.paused &&
+      (semantic.running || (semantic.documents_enabled && semantic.pending))
+    );
+    if (semanticActive) {
+      const embedded = Number(semantic.embedded_chunks) || 0;
+      const limit = Number(semantic.chunk_limit) || 0;
+      activeParts.push(
+        limit > 0
+          ? t(`语义 ${embedded}/${limit}`, `Semantic ${embedded}/${limit}`)
+          : t(`语义 ${embedded}`, `Semantic ${embedded}`)
+      );
+    }
+
+    const imageActive = Boolean(image && (image.running || image.pending));
+    if (imageActive) {
+      const vectors = Number(image.vectors) || 0;
+      const limit = Number(image.vector_limit) || 0;
+      activeParts.push(
+        limit > 0
+          ? t(`图片 ${vectors}/${limit}`, `Images ${vectors}/${limit}`)
+          : t(`图片 ${vectors}`, `Images ${vectors}`)
+      );
+    }
+
+    if (activeParts.length > 0) {
+      dom.statusDot.classList.add("is-indexing");
+      const text = activeParts.join(" · ");
+      dom.statusText.textContent = text;
+      dom.statusText.title = text;
+      return;
+    }
+
+    if (watcherState === "error" || watcherState === "degraded") {
+      dom.statusDot.classList.add("is-pending");
+      const countPart = idxStatus.total_items > 0 ? ` · ${idxStatus.total_items}` : "";
+      const text = t(`监控异常${countPart}`, `Watcher issue${countPart}`);
+      dom.statusText.textContent = text;
+      dom.statusText.title = idxStatus.watcher_error || text;
+      return;
+    }
+
+    if (idxStatus.ready) {
       const countText = idxStatus.total_items > 0
         ? t(`已就绪 · ${idxStatus.total_items} 项`, `Ready · ${idxStatus.total_items} items`)
         : t("已就绪", "Ready");
-      dom.statusText.textContent = idxStatus.message || countText;
+      const text = idxStatus.message || countText;
+      dom.statusText.textContent = text;
+      dom.statusText.title = text;
     } else {
       dom.statusDot.classList.add("is-pending");
-      dom.statusText.textContent = idxStatus.message || t("准备索引…", "Preparing index…");
+      const text = idxStatus.message || t("准备索引…", "Preparing index…");
+      dom.statusText.textContent = text;
+      dom.statusText.title = text;
     }
+  }
+
+  function renderFooter() {
+    renderIndexStatus();
 
     const pairs = isZh()
       ? [
@@ -1844,13 +2193,16 @@
 
   function renderAll() {
     applyTheme();
+    applyLocale();
     renderQuickSwitchBanner();
     renderScopeChips();
     renderHeaderControls();
     renderContextStrip();
     renderPinnedSnippets();
     renderResults();
+    renderClipboardDetailPane();
     renderAiStreamCard();
+    renderScriptArgPromptCard();
     renderScriptOutputCard();
     renderInlinePreview();
     renderContextMenu();
@@ -1898,6 +2250,7 @@
         state.indexStatus = msg.index_status || state.indexStatus;
         state.capturedContext = msg.captured_context || null;
         state.pinnedSnippets = Array.isArray(msg.pinned_snippets) ? msg.pinned_snippets : [];
+        state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
         if (state.overlay.type !== "context_menu") {
           state.contextMenuOpen = false;
         }
@@ -1913,6 +2266,7 @@
         state.selectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
         updateSelectedRowHighlight();
         renderHeaderControls();
+        renderClipboardDetailPane();
         break;
       }
 
@@ -1923,7 +2277,31 @@
       case "inline_preview_update":
         state.inlinePreview = msg.state || { type: "hidden" };
         renderInlinePreview();
+        renderClipboardDetailPane();
         break;
+
+      case "script_argument_prompt": {
+        state.scriptArgPrompt = {
+          script_id: String(msg.script_id || ""),
+          title: String(msg.title || ""),
+          alias: String(msg.alias || ""),
+          placeholder: String(msg.placeholder || ""),
+        };
+        state.aiStream = null;
+        state.scriptOutput = null;
+        renderAiStreamCard();
+        renderScriptOutputCard();
+        renderScriptArgPromptCard();
+        renderPinnedSnippets();
+        renderResults();
+        renderClipboardDetailPane();
+        renderInlinePreview();
+        if (dom.scriptArgInput) {
+          dom.scriptArgInput.value = "";
+          dom.scriptArgInput.focus();
+        }
+        break;
+      }
 
       case "ai_stream_update": {
         const statusLower = String(msg.status || "").toLowerCase();
@@ -1932,11 +2310,14 @@
         } else {
           state.aiStream = msg;
           state.scriptOutput = null;
+          state.scriptArgPrompt = null;
         }
         renderAiStreamCard();
+        renderScriptArgPromptCard();
         renderScriptOutputCard();
         renderPinnedSnippets();
         renderResults();
+        renderClipboardDetailPane();
         renderInlinePreview();
         break;
       }
@@ -1944,10 +2325,13 @@
       case "script_output":
         state.scriptOutput = msg;
         state.aiStream = null;
+        state.scriptArgPrompt = null;
         renderAiStreamCard();
+        renderScriptArgPromptCard();
         renderScriptOutputCard();
         renderPinnedSnippets();
         renderResults();
+        renderClipboardDetailPane();
         renderInlinePreview();
         break;
 
@@ -2001,6 +2385,7 @@
     renderAiStreamCard();
     renderPinnedSnippets();
     renderResults();
+    renderClipboardDetailPane();
     renderInlinePreview();
     postToHost({ type: "dismiss_card" });
   }
@@ -2010,13 +2395,46 @@
     renderScriptOutputCard();
     renderPinnedSnippets();
     renderResults();
+    renderClipboardDetailPane();
     renderInlinePreview();
     postToHost({ type: "dismiss_card" });
+  }
+
+  function closeScriptArgPrompt() {
+    state.scriptArgPrompt = null;
+    if (dom.scriptArgInput) {
+      dom.scriptArgInput.value = "";
+    }
+    renderScriptArgPromptCard();
+    renderPinnedSnippets();
+    renderResults();
+    renderClipboardDetailPane();
+    renderInlinePreview();
+    if (dom.searchInput) {
+      dom.searchInput.focus();
+    }
+  }
+
+  function submitScriptArgPrompt() {
+    const prompt = state.scriptArgPrompt;
+    if (!prompt || !prompt.script_id) return;
+    const argument = dom.scriptArgInput ? dom.scriptArgInput.value : "";
+    const scriptId = prompt.script_id;
+    closeScriptArgPrompt();
+    postToHost({
+      type: "submit_script_argument",
+      script_id: scriptId,
+      argument,
+    });
   }
 
   function handleEscape() {
     if (isContextMenuOpen()) {
       postToHost({ type: "toggle_context_menu" });
+      return;
+    }
+    if (isScriptArgPromptOpen()) {
+      closeScriptArgPrompt();
       return;
     }
     if (isAiStreamOpen()) {
@@ -2226,6 +2644,88 @@
     dom.searchInput.focus();
   });
 
+  if (dom.scriptArgInput) {
+    dom.scriptArgInput.addEventListener("compositionstart", () => {
+      isComposing = true;
+      postToHost({ type: "ime_composition", active: true });
+    });
+    dom.scriptArgInput.addEventListener("compositionend", () => {
+      isComposing = false;
+      postToHost({ type: "ime_composition", active: false });
+    });
+    dom.scriptArgInput.addEventListener("keydown", (e) => {
+      if (isImeActive(e)) return;
+      if (e.key === "Enter" && !e.altKey && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        submitScriptArgPrompt();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeScriptArgPrompt();
+      }
+    });
+  }
+
+  if (dom.scriptArgSubmitBtn) {
+    dom.scriptArgSubmitBtn.addEventListener("click", () => {
+      submitScriptArgPrompt();
+    });
+  }
+
+  if (dom.scriptArgCancelBtn) {
+    dom.scriptArgCancelBtn.addEventListener("click", () => {
+      closeScriptArgPrompt();
+    });
+  }
+
+  if (dom.scriptArgCloseBtn) {
+    dom.scriptArgCloseBtn.addEventListener("click", () => {
+      closeScriptArgPrompt();
+    });
+  }
+
+  if (dom.clipboardCopyBtn) {
+    dom.clipboardCopyBtn.addEventListener("click", () => {
+      const item = findSelectedClipboardItem();
+      if (!item) return;
+      postToHost({ type: "clipboard_action", action: "copy", id: item.id });
+    });
+  }
+
+  if (dom.clipboardSaveSnippetBtn) {
+    dom.clipboardSaveSnippetBtn.addEventListener("click", () => {
+      const item = findSelectedClipboardItem();
+      if (!item) return;
+      const paths = Array.isArray(item.paths) ? item.paths.filter(Boolean) : [];
+      const content = item.text || (paths.length > 0 ? paths.join("\n") : "") || item.preview || "";
+      if (!content.trim()) return;
+      postToHost({ type: "open_snippets_with_prefill", content });
+    });
+  }
+
+  if (dom.clipboardPinBtn) {
+    dom.clipboardPinBtn.addEventListener("click", () => {
+      const item = findSelectedClipboardItem();
+      if (!item) return;
+      postToHost({ type: "clipboard_action", action: "toggle_pin", id: item.id });
+    });
+  }
+
+  if (dom.clipboardDeleteBtn) {
+    dom.clipboardDeleteBtn.addEventListener("click", () => {
+      const item = findSelectedClipboardItem();
+      if (!item) return;
+      postToHost({ type: "clipboard_action", action: "delete", id: item.id });
+    });
+  }
+
+  if (dom.clipboardClearUnpinnedBtn) {
+    dom.clipboardClearUnpinnedBtn.addEventListener("click", () => {
+      postToHost({ type: "clipboard_action", action: "clear_unpinned", id: null });
+    });
+  }
+
   dom.openSettingsBtn.addEventListener("click", () => {
     postToHost({ type: "open_settings", tab: null });
   });
@@ -2301,6 +2801,80 @@
         return;
       }
       return;
+    }
+
+    // Script argument inline prompt card keyboard guard
+    if (isScriptArgPromptOpen()) {
+      if (key === "Escape") {
+        e.preventDefault();
+        closeScriptArgPrompt();
+        return;
+      }
+      if (key === "Enter" && !e.altKey && !e.metaKey && !e.ctrlKey && document.activeElement === dom.scriptArgInput) {
+        e.preventDefault();
+        submitScriptArgPrompt();
+        return;
+      }
+      return;
+    }
+
+    // AI / Translation card & Script output card keyboard shortcuts and scrolling
+    if (isAiStreamOpen() && dom.aiStreamCard && !dom.aiStreamCard.hidden) {
+      if (key === "PageDown" || key === "PageUp") {
+        if (dom.aiOutputText) {
+          e.preventDefault();
+          const step = Math.max(120, Math.floor(dom.aiOutputText.clientHeight * 0.85));
+          dom.aiOutputText.scrollTop += key === "PageDown" ? step : -step;
+        }
+        return;
+      }
+      const ai = state.aiStream;
+      const statusLower = String((ai && ai.status) || "").toLowerCase();
+      const isStreaming = statusLower === "streaming" || statusLower === "loading";
+      const hasOutput = Boolean(ai && ai.output && ai.output.length > 0);
+      if (
+        key === "Enter" &&
+        e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        ai &&
+        ai.can_replace &&
+        hasOutput &&
+        !isStreaming
+      ) {
+        e.preventDefault();
+        postToHost({ type: "apply_ai_result", action: "replace", text: ai.output });
+        return;
+      }
+      if (key === "Enter" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        if (!isInteractiveFormControlFocused()) {
+          e.preventDefault();
+          if (hasOutput && !isStreaming) {
+            postToHost({ type: "apply_ai_result", action: "copy", text: ai.output });
+          }
+          return;
+        }
+        if (document.activeElement === dom.searchInput) {
+          e.preventDefault();
+          return;
+        }
+      }
+    }
+
+    if (isScriptOutputOpen() && dom.scriptOutputCard && !dom.scriptOutputCard.hidden) {
+      if (key === "PageDown" || key === "PageUp") {
+        if (dom.scriptMonoScroll) {
+          e.preventDefault();
+          const step = Math.max(120, Math.floor(dom.scriptMonoScroll.clientHeight * 0.85));
+          dom.scriptMonoScroll.scrollTop += key === "PageDown" ? step : -step;
+        }
+        return;
+      }
+      if (key === "Enter" && !e.altKey && !e.metaKey && (!isInteractiveFormControlFocused() || document.activeElement === dom.searchInput)) {
+        e.preventDefault();
+        return;
+      }
     }
 
     // Quick copy name (Ctrl+Shift+C) / copy path (Ctrl+Alt+C)
@@ -2410,8 +2984,40 @@
       return;
     }
 
+    // Shift+Enter quick-copy for clipboard items and snippets
+    if (
+      key === "Enter" &&
+      e.shiftKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      (!isInteractiveFormControlFocused() || inputFocused)
+    ) {
+      const selectedRow = state.results[state.selectedIndex];
+      if (selectedRow && (selectedRow.kind === "clipboard_item" || selectedRow.kind === "snippet")) {
+        e.preventDefault();
+        postToHost({
+          type: "run_context_action",
+          action_id: selectedRow.kind === "clipboard_item" ? "copy_clipboard" : "copy_snippet",
+          path: selectedRow.path || selectedRow.id,
+        });
+        return;
+      }
+    }
+
     // Activate selected row (Enter / Ctrl+Enter)
-    if (key === "Enter" && !e.altKey && !e.metaKey && (!isInteractiveFormControlFocused() || inputFocused)) {
+    if (
+      key === "Enter" &&
+      !e.altKey &&
+      !e.metaKey &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      (!isInteractiveFormControlFocused() || inputFocused)
+    ) {
       e.preventDefault();
       if (state.results.length > 0) {
         postToHost({
@@ -2483,6 +3089,10 @@
   });
 
   window.addEventListener("focus", () => {
+    if (isScriptArgPromptOpen() && dom.scriptArgInput) {
+      dom.scriptArgInput.focus();
+      return;
+    }
     if (
       dom.searchInput &&
       !isContextMenuOpen() &&

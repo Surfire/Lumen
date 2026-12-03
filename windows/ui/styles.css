@@ -457,6 +457,11 @@ kbd {
   max-width: 430px;
 }
 
+.results-pane.is-clipboard-split {
+  flex: 0 0 48%;
+  max-width: 360px;
+}
+
 .results-pane::-webkit-scrollbar,
 .context-overlay::-webkit-scrollbar {
   width: 6px;
@@ -1631,4 +1636,204 @@ kbd {
   font-size: 12px;
   color: var(--muted);
   padding: 6px 2px;
+}
+
+.panel-btn--danger {
+  color: var(--danger);
+  border-color: rgba(185, 28, 28, 0.24);
+}
+
+.panel-btn--danger:hover {
+  background: var(--danger-bg);
+}
+
+/* Script Argument Inline Prompt Card */
+.panel-card--compact {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  width: calc(100% - 16px);
+  max-height: calc(100% - 16px);
+}
+
+.script-arg-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.script-arg-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  outline: none;
+}
+
+.script-arg-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.script-arg-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.script-arg-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.script-arg-buttons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Clipboard History Split Detail Pane */
+.clipboard-detail-pane {
+  flex: 1 1 52%;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+}
+
+.clipboard-detail-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-elevated);
+  min-width: 0;
+}
+
+.clipboard-detail-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.clipboard-detail-source {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clipboard-detail-time {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.clipboard-detail-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.clipboard-detail-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.clipboard-detail-body::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 3px;
+}
+
+.clipboard-detail-text {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.clipboard-detail-image-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.clipboard-detail-image {
+  max-width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.clipboard-detail-files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.clipboard-detail-file-item {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.clipboard-detail-file-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clipboard-detail-file-path {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clipboard-detail-actions {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-elevated);
 }

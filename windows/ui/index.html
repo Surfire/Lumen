@@ -21,7 +21,7 @@
         <span id="quick-switch-kind" class="quick-switch-kind"></span>
       </div>
       <div id="quick-switch-pills" class="quick-switch-pills" role="list"></div>
-      <button id="quick-switch-dismiss" class="icon-btn icon-btn--sm" type="button" title="关闭快速切换" aria-label="关闭快速切换">
+      <button id="quick-switch-dismiss" class="icon-btn icon-btn--sm" type="button" title="关闭快速切换" aria-label="关闭快速切换" data-aria-zh="关闭快速切换" data-aria-en="Dismiss Quick Switch">
         <svg viewBox="0 0 16 16" aria-hidden="true">
           <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
         </svg>
@@ -37,7 +37,7 @@
         </svg>
       </div>
 
-      <div id="scope-chips" class="scope-chips" role="navigation" aria-label="目录范围" hidden></div>
+      <div id="scope-chips" class="scope-chips" role="navigation" aria-label="目录范围" data-aria-zh="目录范围" data-aria-en="Folder Scope" hidden></div>
 
       <input
         id="search-input"
@@ -48,6 +48,8 @@
         spellcheck="false"
         placeholder="搜索文件、应用、命令或计算式…"
         aria-label="搜索"
+        data-aria-zh="搜索"
+        data-aria-en="Search"
       />
 
       <div class="header-actions">
@@ -59,7 +61,7 @@
           <span id="hotkey-conflict-text"></span>
         </span>
 
-        <button id="clear-query-btn" class="icon-btn" type="button" title="清除输入" aria-label="清除输入" hidden>
+        <button id="clear-query-btn" class="icon-btn" type="button" title="清除输入" aria-label="清除输入" data-aria-zh="清除输入" data-aria-en="Clear Query" hidden>
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <circle cx="8" cy="8" r="6" fill="currentColor" opacity="0.16"/>
             <path d="M5.6 5.6l4.8 4.8m0-4.8l-4.8 4.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
@@ -88,7 +90,7 @@
       <div class="context-strip-actions">
         <button id="context-tr-btn" class="context-action-btn" type="button" hidden>翻译 tr</button>
         <button id="context-qa-btn" class="context-action-btn" type="button" hidden>问答 qa</button>
-        <button id="context-clear-btn" class="icon-btn icon-btn--sm" type="button" title="移除上下文 (Ctrl+Shift+Backspace)" aria-label="移除上下文">
+        <button id="context-clear-btn" class="icon-btn icon-btn--sm" type="button" title="移除上下文 (Ctrl+Shift+Backspace)" aria-label="移除上下文" data-aria-zh="移除上下文" data-aria-en="Strip Context">
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
           </svg>
@@ -97,14 +99,14 @@
     </div>
 
     <!-- Pinned Snippets Shelf -->
-    <div id="pinned-snippets" class="pinned-snippets" aria-label="置顶短语" hidden>
+    <div id="pinned-snippets" class="pinned-snippets" aria-label="置顶短语" data-aria-zh="置顶短语" data-aria-en="Pinned Snippets" hidden>
       <span id="pinned-snippets-label" class="pinned-snippets-label"></span>
       <div id="pinned-snippets-list" class="pinned-snippets-list" role="list"></div>
     </div>
 
     <!-- Main Body -->
     <main id="main-body" class="main-body">
-      <section id="results-pane" class="results-pane" aria-label="搜索结果">
+      <section id="results-pane" class="results-pane" aria-label="搜索结果" data-aria-zh="搜索结果" data-aria-en="Search Results">
         <div id="results-list" class="results-list" role="listbox" tabindex="0"></div>
         <div id="empty-state" class="empty-state" hidden>
           <div id="empty-state-title" class="empty-state-title"></div>
@@ -113,7 +115,7 @@
       </section>
 
       <!-- Streaming AI Translation / Q&A Card -->
-      <section id="ai-stream-card" class="panel-card" aria-label="AI 助手输出" hidden>
+      <section id="ai-stream-card" class="panel-card" aria-label="AI 助手输出" data-aria-zh="AI 助手输出" data-aria-en="AI Assistant Output" hidden>
         <div class="panel-card-header">
           <div class="panel-card-title-wrap">
             <span id="ai-mode-badge" class="panel-mode-badge"></span>
@@ -121,7 +123,7 @@
             <span id="ai-status-pill" class="panel-status-pill"></span>
           </div>
           <div class="panel-card-controls">
-            <select id="ai-target-lang" class="panel-select" aria-label="目标语言" hidden>
+            <select id="ai-target-lang" class="panel-select" aria-label="目标语言" data-aria-zh="目标语言" data-aria-en="Target Language" hidden>
               <option value="simplified_chinese">简体中文</option>
               <option value="traditional_chinese">繁體中文</option>
               <option value="english">English</option>
@@ -139,7 +141,7 @@
             <button id="ai-retry-btn" class="panel-btn" type="button" hidden>重试</button>
             <button id="ai-replace-btn" class="panel-btn panel-btn--primary" type="button" hidden>替换原文本</button>
             <button id="ai-copy-btn" class="panel-btn" type="button" hidden>复制</button>
-            <button id="ai-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭 (Esc)" aria-label="关闭">
+            <button id="ai-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭 (Esc)" aria-label="关闭" data-aria-zh="关闭" data-aria-en="Close">
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
               </svg>
@@ -151,8 +153,46 @@
         <div id="ai-output-text" class="panel-output-text"></div>
       </section>
 
+      <!-- Script Argument Inline Prompt Card -->
+      <section id="script-arg-card" class="panel-card panel-card--compact" aria-label="脚本参数输入" data-aria-zh="脚本参数输入" data-aria-en="Script Argument Prompt" hidden>
+        <div class="panel-card-header">
+          <div class="panel-card-title-wrap">
+            <span id="script-arg-badge" class="panel-mode-badge">脚本参数</span>
+            <span id="script-arg-title" class="panel-card-title"></span>
+            <span id="script-arg-alias" class="panel-meta-pill" hidden></span>
+          </div>
+          <div class="panel-card-controls">
+            <button id="script-arg-close-btn" class="icon-btn icon-btn--sm" type="button" title="取消 (Esc)" aria-label="关闭" data-aria-zh="关闭" data-aria-en="Close">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="script-arg-body">
+          <input
+            id="script-arg-input"
+            class="script-arg-input"
+            type="text"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            aria-label="脚本参数"
+            data-aria-zh="脚本参数"
+            data-aria-en="Script Argument"
+          />
+          <div class="script-arg-actions">
+            <span id="script-arg-hint" class="script-arg-hint">Enter 运行 · Esc 取消</span>
+            <div class="script-arg-buttons">
+              <button id="script-arg-cancel-btn" class="panel-btn" type="button">取消</button>
+              <button id="script-arg-submit-btn" class="panel-btn panel-btn--primary" type="button">运行</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- Script Output Card -->
-      <section id="script-output-card" class="panel-card" aria-label="脚本输出" hidden>
+      <section id="script-output-card" class="panel-card" aria-label="脚本输出" data-aria-zh="脚本输出" data-aria-en="Script Output" hidden>
         <div class="panel-card-header">
           <div class="panel-card-title-wrap">
             <span id="script-title" class="panel-card-title"></span>
@@ -161,7 +201,7 @@
           </div>
           <div class="panel-card-controls">
             <button id="script-copy-btn" class="panel-btn" type="button">复制输出</button>
-            <button id="script-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭 (Esc)" aria-label="关闭">
+            <button id="script-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭 (Esc)" aria-label="关闭" data-aria-zh="关闭" data-aria-en="Close">
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
               </svg>
@@ -175,8 +215,34 @@
         </div>
       </section>
 
+      <!-- Clipboard History Split Detail Pane -->
+      <aside id="clipboard-detail-pane" class="clipboard-detail-pane" aria-label="剪贴板详情" data-aria-zh="剪贴板详情" data-aria-en="Clipboard Details" hidden>
+        <div class="clipboard-detail-header">
+          <div class="clipboard-detail-meta">
+            <span id="clipboard-detail-source" class="clipboard-detail-source"></span>
+            <span id="clipboard-detail-pinned" class="panel-mode-badge" hidden>已置顶</span>
+            <span id="clipboard-detail-alias" class="panel-meta-pill" hidden></span>
+          </div>
+          <span id="clipboard-detail-time" class="clipboard-detail-time"></span>
+        </div>
+        <div id="clipboard-detail-body" class="clipboard-detail-body">
+          <pre id="clipboard-detail-text" class="clipboard-detail-text" hidden></pre>
+          <div id="clipboard-detail-image-wrap" class="clipboard-detail-image-wrap" hidden>
+            <img id="clipboard-detail-image" class="clipboard-detail-image" alt="" />
+          </div>
+          <ul id="clipboard-detail-files" class="clipboard-detail-files" hidden></ul>
+        </div>
+        <div class="clipboard-detail-actions">
+          <button id="clipboard-copy-btn" class="panel-btn panel-btn--primary" type="button">复制 (Shift+Enter)</button>
+          <button id="clipboard-save-snippet-btn" class="panel-btn" type="button">存为短语…</button>
+          <button id="clipboard-pin-btn" class="panel-btn" type="button">置顶</button>
+          <button id="clipboard-delete-btn" class="panel-btn panel-btn--danger" type="button">删除</button>
+          <button id="clipboard-clear-unpinned-btn" class="panel-btn" type="button">清空未置顶</button>
+        </div>
+      </aside>
+
       <!-- Right Inline Preview Split Pane -->
-      <aside id="preview-pane" class="preview-pane" aria-label="内嵌预览" hidden>
+      <aside id="preview-pane" class="preview-pane" aria-label="内嵌预览" data-aria-zh="内嵌预览" data-aria-en="Inline Preview" hidden>
         <div class="preview-header">
           <div class="preview-title-wrap">
             <span id="preview-format-badge" class="preview-format-badge" hidden></span>
@@ -191,7 +257,7 @@
               <span id="preview-popout-label">独立预览</span>
               <kbd>Space</kbd>
             </button>
-            <button id="preview-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭内嵌预览 (Esc)" aria-label="关闭内嵌预览">
+            <button id="preview-close-btn" class="icon-btn icon-btn--sm" type="button" title="关闭内嵌预览 (Esc)" aria-label="关闭内嵌预览" data-aria-zh="关闭内嵌预览" data-aria-en="Close Inline Preview">
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
               </svg>
@@ -199,7 +265,7 @@
           </div>
         </div>
 
-        <div id="preview-sheets" class="preview-sheets" role="tablist" aria-label="工作表" hidden></div>
+        <div id="preview-sheets" class="preview-sheets" role="tablist" aria-label="工作表" data-aria-zh="工作表" data-aria-en="Sheets" hidden></div>
 
         <div id="preview-pages" class="preview-pages" role="navigation" hidden>
           <button id="preview-page-prev" class="preview-page-btn" type="button">
@@ -268,7 +334,7 @@
       </aside>
 
       <!-- Context Menu Overlay (Ctrl+K / Alt+Enter) -->
-      <section id="context-overlay" class="context-overlay" role="menu" aria-label="上下文动作" hidden>
+      <section id="context-overlay" class="context-overlay" role="menu" aria-label="上下文动作" data-aria-zh="上下文动作" data-aria-en="Context Actions" hidden>
         <div id="context-list" class="context-list"></div>
       </section>
     </main>
@@ -296,7 +362,7 @@
           <span class="legend-sep">·</span>
           <span class="legend-item"><kbd>Ctrl+K</kbd><span>动作</span></span>
         </div>
-        <button id="open-settings-btn" class="footer-settings-btn" type="button" title="设置 (Ctrl+,)" aria-label="设置 (Ctrl+,)">
+        <button id="open-settings-btn" class="footer-settings-btn" type="button" title="设置 (Ctrl+,)" aria-label="设置 (Ctrl+,)" data-aria-zh="设置 (Ctrl+,)" data-aria-en="Settings (Ctrl+,)">
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M8 2.4l1.1 1.6 1.9-.3.5 1.8 1.7.9-.7 1.8.7 1.8-1.7.9-.5 1.8-1.9-.3L8 13.6l-1.1-1.6-1.9.3-.5-1.8-1.7-.9.7-1.8-.7-1.8 1.7-.9.5-1.8 1.9.3L8 2.4Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
             <circle cx="8" cy="8" r="1.9" fill="none" stroke="currentColor" stroke-width="1.2"/>

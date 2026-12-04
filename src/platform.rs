@@ -1388,6 +1388,7 @@ pub struct FastInfo {
     pub directory: bool,
     pub dataless: bool,
     pub mtime: i64,
+    pub size_bytes: i64,
 }
 type Children = Vec<(std::ffi::OsString, Option<FastInfo>)>;
 
@@ -1417,13 +1418,14 @@ pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
     const ERROR: u32 = 0x2000_0000;
     const RETURNED: u32 = 0x8000_0000;
     const DATALESS: u32 = 0x4000_0000;
+    const FILE_DATALENGTH: u32 = 0x0000_0200;
     let mut a = AttrList {
         bitmapcount: 5,
         reserved: 0,
         common: RETURNED | NAME | KIND | MODTIME | FLAGS | ERROR,
         vol: 0,
         dir: 0,
-        file: 0,
+        file: FILE_DATALENGTH,
         fork: 0,
     };
     let fd = fs::OpenOptions::new()
@@ -1465,6 +1467,7 @@ pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
             let r = bytes.get(base..base + len)?;
             base += len;
             let fields = u32at(r, 4)?;
+            let file_fields = u32at(r, 16)?;
             if fields & ERROR != 0 && u32at(r, 24)? != 0 {
                 return None;
             }
@@ -1490,12 +1493,26 @@ pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
                     // Emit VSYMLINK (VLNK) with None so Walk::visit handles 1-level symlinks.
                     None
                 } else if matches!(kind, 1 | 2) {
+                    let dataless = u32at(r, i + 28)? & DATALESS != 0;
+                    let size_bytes = if kind == 1 && !dataless && file_fields & FILE_DATALENGTH != 0
+                    {
+                        r.get(i + 32..i + 40)
+                            .and_then(|s| s.try_into().ok())
+                            .map(i64::from_ne_bytes)
+                            .filter(|&v| v >= 0)
+                            .unwrap_or(-1)
+                    } else if kind == 2 {
+                        0
+                    } else {
+                        -1
+                    };
                     Some(FastInfo {
                         directory: kind == 2,
                         // Darwin packs attributes on 4-byte boundaries; MODTIME
                         // is a timespec between the object type and flags.
                         mtime: i64::from_ne_bytes(r.get(i + 12..i + 20)?.try_into().ok()?),
-                        dataless: u32at(r, i + 28)? & DATALESS != 0,
+                        dataless,
+                        size_bytes,
                     })
                 } else {
                     continue;

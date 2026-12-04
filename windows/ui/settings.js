@@ -109,6 +109,10 @@
     localeSelect: document.getElementById("locale-select"),
     fileActionSegmented: document.getElementById("file-action-segmented"),
     explorerQuicklookToggle: document.getElementById("explorer-quicklook-toggle"),
+    showRecentFilesToggle: document.getElementById("show-recent-files-toggle"),
+    migrationImportBtn: document.getElementById("migration-import-btn"),
+    migrationExportBtn: document.getElementById("migration-export-btn"),
+    migrationImportBundleBtn: document.getElementById("migration-import-bundle-btn"),
     selectionEnabledToggle: document.getElementById("selection-enabled-toggle"),
     clipboardEnabledToggle: document.getElementById("clipboard-enabled-toggle"),
     clipboardLimitRange: document.getElementById("clipboard-limit-range"),
@@ -829,6 +833,9 @@
 
     if (dom.explorerQuicklookToggle) {
       dom.explorerQuicklookToggle.checked = snapshot.explorer_quicklook_enabled !== false;
+    }
+    if (dom.showRecentFilesToggle) {
+      dom.showRecentFilesToggle.checked = Boolean(snapshot.show_recent_files);
     }
 
     dom.selectionEnabledToggle.checked = Boolean(snapshot.selection_enabled);
@@ -2688,6 +2695,29 @@
           type: "set_explorer_quicklook_enabled",
           enabled: dom.explorerQuicklookToggle.checked,
         });
+      });
+    }
+    if (dom.showRecentFilesToggle) {
+      dom.showRecentFilesToggle.addEventListener("change", () => {
+        postToHost({
+          type: "set_show_recent_files",
+          enabled: dom.showRecentFilesToggle.checked,
+        });
+      });
+    }
+    if (dom.migrationImportBtn) {
+      dom.migrationImportBtn.addEventListener("click", () => {
+        postToHost({ type: "import_migration", path: null });
+      });
+    }
+    if (dom.migrationImportBundleBtn) {
+      dom.migrationImportBundleBtn.addEventListener("click", () => {
+        postToHost({ type: "import_migration", path: null });
+      });
+    }
+    if (dom.migrationExportBtn) {
+      dom.migrationExportBtn.addEventListener("click", () => {
+        postToHost({ type: "export_config_bundle", path: null });
       });
     }
 

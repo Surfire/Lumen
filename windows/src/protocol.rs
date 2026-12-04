@@ -108,6 +108,17 @@ pub enum UiToHost {
         #[serde(default)]
         locale: Option<String>,
     },
+    SetShowRecentFiles {
+        enabled: bool,
+    },
+    ImportMigration {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    ExportConfigBundle {
+        #[serde(default)]
+        path: Option<String>,
+    },
     SetLaunchAtLogin {
         enabled: bool,
     },
@@ -828,6 +839,8 @@ pub struct SettingsSnapshot {
     pub currency_updated_at: Option<u64>,
     #[serde(default = "default_true_flag")]
     pub explorer_quicklook_enabled: bool,
+    #[serde(default)]
+    pub show_recent_files: bool,
     pub snippets: Vec<SnippetItemView>,
     #[serde(default)]
     pub pending_snippet_prefill: Option<String>,
@@ -890,6 +903,7 @@ impl Default for SettingsSnapshot {
             currency_auto_refresh: false,
             currency_updated_at: None,
             explorer_quicklook_enabled: true,
+            show_recent_files: false,
             snippets: Vec::new(),
             pending_snippet_prefill: None,
             index_scope: IndexScopeView::default(),
@@ -1584,6 +1598,7 @@ mod tests {
                 error: None,
             },
             explorer_quicklook_enabled: true,
+            show_recent_files: false,
             pending_snippet_prefill: None,
             last_update_check_at: Some(1_760_000_300),
         };

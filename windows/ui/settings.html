@@ -149,6 +149,17 @@
                     <span class="switch-slider"></span>
                   </label>
                 </div>
+                <div class="hairline"></div>
+                <div class="row-between">
+                  <div>
+                    <label for="show-recent-files-toggle" class="row-label" data-i18n="search.recent_toggle_title">空白面板显示最近文件</label>
+                    <div class="row-sub" data-i18n="search.recent_toggle_desc">打开空白搜索框时，在置顶短语下方展示最近修改或下载的 5 个本地文件（纯内存零磁盘扫描）。</div>
+                  </div>
+                  <label class="switch">
+                    <input id="show-recent-files-toggle" type="checkbox" />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
               </div>
             </article>
 
@@ -233,6 +244,20 @@
                       <span class="switch-slider"></span>
                     </label>
                   </div>
+                </div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n="migration.section_title">迁移与配置同步</h2>
+                <p class="card-sub" data-i18n="migration.section_desc">一键从 Alfred / Raycast 导入短语、快捷链接与脚本命令，或导出跨平台 Lumen 配置包在 macOS 与 Windows 间同步（不含 API Key 与本地文件索引）。</p>
+              </div>
+              <div class="well">
+                <div class="btn-row">
+                  <button id="migration-import-btn" class="btn btn-secondary" type="button" data-i18n="migration.import_raycast">导入 Raycast / Alfred…</button>
+                  <button id="migration-export-btn" class="btn btn-secondary" type="button" data-i18n="migration.export_bundle">导出 Lumen 配置包…</button>
+                  <button id="migration-import-bundle-btn" class="btn btn-secondary" type="button" data-i18n="migration.import_bundle">导入 Lumen 配置包…</button>
                 </div>
               </div>
             </article>

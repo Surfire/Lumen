@@ -30,6 +30,7 @@ char *lumen_session_search_json(LumenSessionHandle *handle, const char *request_
 char *lumen_session_validate_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_session_status_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_session_excerpt_json(LumenSessionHandle *handle, const char *request_json);
+char *lumen_session_recent_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_preview_xlsx_json(const uint8_t *bytes, size_t len);
 
 /* Stateless read-only JSON RPC. database_path must be nonempty NUL-terminated UTF-8 for

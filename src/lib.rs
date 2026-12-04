@@ -12,6 +12,7 @@ mod image_search;
 mod index;
 mod legacy_office;
 pub mod local_openai;
+pub mod migrate;
 mod model;
 mod name_fast;
 #[cfg(windows)]
@@ -867,7 +868,10 @@ fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Optio
     conn.pragma_update(None, "cache_size", -16_000)?;
     match catalog_schema(&conn)? {
         (DATABASE_APPLICATION_ID, SCHEMA_VERSION) => {
-            if !name_fast::has_mtime(&conn)? || !name_fast::has_generation_buckets(&conn)? {
+            if !name_fast::has_mtime(&conn)?
+                || !name_fast::has_generation_buckets(&conn)?
+                || !name_fast::has_item_size(&conn)?
+            {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let added_mtime = if !name_fast::has_mtime(&tx)? {
                     tx.execute_batch(
@@ -877,7 +881,13 @@ fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Optio
                 } else {
                     false
                 };
-                if added_mtime || !name_fast::has_generation_buckets(&tx)? {
+                let added_size = if !name_fast::has_item_size(&tx)? {
+                    name_fast::ensure_item_size_schema(&tx)?;
+                    true
+                } else {
+                    false
+                };
+                if added_mtime || added_size || !name_fast::has_generation_buckets(&tx)? {
                     name_fast::install_generation(&tx)?;
                     tx.commit()?;
                 }
@@ -956,6 +966,7 @@ fn migrate_catalog(conn: &mut Connection) -> Result<()> {
     if !name_fast::has_mtime(&tx)? {
         tx.execute_batch("ALTER TABLE item ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0;")?;
     }
+    name_fast::ensure_item_size_schema(&tx)?;
     name_fast::install_generation(&tx)?;
     if !uninitialized {
         // Retain the user's scope settings, but require a policy pass and a
@@ -1367,6 +1378,14 @@ impl SearchSession {
                 .as_deref()
                 .and_then(|text| excerpt_window(text, query, snippet, max_chars)))
         })
+    }
+
+    pub fn recent_files(&mut self, limit: usize) -> Result<Vec<Hit>> {
+        if let Some(names) = self.names.as_mut() {
+            names.recent_files(&self.conn, limit)
+        } else {
+            name_fast::recent_files_sql(&self.conn, limit)
+        }
     }
 
     pub fn search(&mut self, query: &str, mode: Mode, limit: usize) -> Result<Vec<Hit>> {

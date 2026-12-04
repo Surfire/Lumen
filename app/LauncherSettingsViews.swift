@@ -535,6 +535,25 @@ struct LauncherSettings: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(SettingsTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    Divider().overlay(SettingsTheme.hairline)
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.tr("search.recent_toggle_title"))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(SettingsTheme.textPrimary)
+                            Text(model.tr("search.recent_toggle_desc"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SettingsTheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Toggle(model.tr("search.recent_toggle_title"), isOn: Binding(
+                            get: { model.showRecentFiles },
+                            set: { model.set(\.showRecentFiles, to: $0) }
+                        ))
+                        .labelsHidden()
+                        .accessibilityIdentifier("settings.show-recent-files")
+                    }
                 }
             }
         }
@@ -550,6 +569,8 @@ struct LauncherSettings: View {
             currencyStore: model.currencyStore,
             personalDataStore: model.personalDataStore
         )
+
+        MigrationSettingsCard(model: model)
     }
 
     private var startupWell: some View {

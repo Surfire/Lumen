@@ -608,6 +608,7 @@ enum ServeOperation {
     #[default]
     Search,
     Validate,
+    Recent,
 }
 
 #[derive(Deserialize)]
@@ -792,6 +793,15 @@ fn serve(
                             id: q.id,
                             valid: session.validate(&hits),
                         }))
+                    })(),
+                    ServeOperation::Recent => (|| -> Result<ServeReply> {
+                        let hits = search_checked(
+                            q.limit.unwrap_or(5).clamp(1, 50),
+                            q.check_access.unwrap_or(check_access),
+                            50,
+                            |limit| session.recent_files(limit),
+                        )?;
+                        Ok(ServeReply::Search(SearchReply { id: q.id, hits }))
                     })(),
                 };
                 match result {

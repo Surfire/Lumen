@@ -78,6 +78,7 @@ enum Operation {
     Validate,
     Status,
     Excerpt,
+    Recent,
 }
 
 #[derive(Deserialize)]
@@ -322,6 +323,15 @@ unsafe fn request(
                     )?,
                 })
             }
+            Operation::Recent => {
+                let hits = search_checked(
+                    q.limit.unwrap_or(5).clamp(1, 50),
+                    q.check_access.unwrap_or(false),
+                    50,
+                    |fetch| session.recent_files(fetch),
+                )?;
+                Ok(Reply::Search { id: q.id, hits })
+            }
         }
     })
 }
@@ -356,6 +366,14 @@ pub unsafe extern "C" fn lumen_session_excerpt_json(
     json: *const c_char,
 ) -> *mut c_char {
     unsafe { request(handle, json, Operation::Excerpt) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_session_recent_json(
+    handle: *mut LumenSessionHandle,
+    json: *const c_char,
+) -> *mut c_char {
+    unsafe { request(handle, json, Operation::Recent) }
 }
 
 #[unsafe(no_mangle)]
@@ -408,6 +426,10 @@ pub unsafe extern "C" fn lumen_rpc_json(
             "image_status" => {
                 let db = require_nonempty_path(db, "empty database path")?;
                 serde_json::to_value(crate::image_status(db)?)?
+            }
+            "migrate_import" => {
+                let path = q.path.context("migrate_import requires path")?;
+                serde_json::to_value(crate::migrate::import_auto(&path)?)?
             }
             other => bail!("unsupported rpc operation: {other}"),
         };

@@ -1184,6 +1184,7 @@ enum Pending {
         directory: bool,
         availability: &'static str,
         mtime: i64,
+        size_bytes: i64,
         legacy: Option<Box<LegacyDocument>>,
         content: Option<crate::content::Observation>,
     },
@@ -1698,6 +1699,19 @@ fn visit_entry(
         }
         // Do not accumulate extracted document bodies in a metadata batch.
         out.flush_document = legacy.is_some();
+        let size_bytes = if directory {
+            0
+        } else if availability != "local" {
+            -1
+        } else {
+            match (&metadata, &symlink_entry) {
+                (Some(meta), _) => i64::try_from(meta.len()).unwrap_or(i64::MAX),
+                (None, Some((_, resolved))) => {
+                    i64::try_from(resolved.metadata.len()).unwrap_or(i64::MAX)
+                }
+                (None, None) => cached.as_ref().expect("bulk file metadata").size_bytes,
+            }
+        };
         pending.push(Pending::Item {
             path: path.clone(),
             directory,
@@ -1707,6 +1721,7 @@ fn visit_entry(
                 (None, Some((_, resolved))) => mtime_seconds(&resolved.metadata),
                 (None, None) => cached.as_ref().expect("bulk file metadata").mtime,
             },
+            size_bytes,
             legacy,
             content,
         });
@@ -2201,6 +2216,10 @@ impl<'a> Walk<'a> {
                     "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path,mtime)
                      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING",
                 )?;
+                let mut size_stmt = tx.prepare_cached(
+                    "INSERT INTO item_size(id,bytes) VALUES(?1,?2)
+                     ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes WHERE item_size.bytes<>excluded.bytes",
+                )?;
                 let mut mark_unverified: Option<rusqlite::CachedStatement<'_>> = None;
                 for entry in &pending {
                     match entry {
@@ -2222,6 +2241,7 @@ impl<'a> Walk<'a> {
                             directory,
                             availability,
                             mtime,
+                            size_bytes,
                             ..
                         } => {
                             let path_text = path.to_str().expect("checked UTF-8 path");
@@ -2230,7 +2250,7 @@ impl<'a> Walk<'a> {
                                 .and_then(|name| name.to_str())
                                 .unwrap_or(path_text);
                             let kind = if *directory { "directory" } else { "file" };
-                            if insert_item_with_stmt(
+                            if let Some(id) = insert_item_with_stmt(
                                 &tx,
                                 &mut insert_stmt,
                                 None,
@@ -2242,9 +2262,10 @@ impl<'a> Walk<'a> {
                                 kind,
                                 availability,
                                 *mtime,
-                            )?
-                            .is_some()
-                            {
+                            )? {
+                                if !*directory && *size_bytes >= 0 {
+                                    size_stmt.execute(params![id, *size_bytes])?;
+                                }
                                 self.stats.items += 1;
                             }
                         }
@@ -2260,6 +2281,12 @@ impl<'a> Walk<'a> {
             {
                 let mut update_stmt =
                     tx.prepare_cached("UPDATE item SET kind=?,availability=?,mtime=? WHERE id=?")?;
+                let mut size_stmt = tx.prepare_cached(
+                    "INSERT INTO item_size(id,bytes) VALUES(?1,?2)
+                     ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes WHERE item_size.bytes<>excluded.bytes",
+                )?;
+                let mut delete_size_stmt =
+                    tx.prepare_cached("DELETE FROM item_size WHERE id=?1")?;
                 let mut insert_stmt = tx.prepare_cached(
                     "INSERT INTO item(path,display,kind,availability,name,full,initials,searchable_path,mtime)
                      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING",
@@ -2303,6 +2330,7 @@ impl<'a> Walk<'a> {
                             directory,
                             availability,
                             mtime,
+                            size_bytes,
                             legacy,
                             content,
                         } => {
@@ -2444,6 +2472,13 @@ impl<'a> Walk<'a> {
                                 self.stats.items += u64::from(first);
                                 (id, first)
                             };
+                            if !*directory && *size_bytes >= 0 {
+                                if size_stmt.execute(params![id, *size_bytes])? != 0 {
+                                    self.changed = true;
+                                }
+                            } else if *directory || *availability != "local" {
+                                let _ = delete_size_stmt.execute([id])?;
+                            }
                             if first {
                                 if let Some(document) = legacy {
                                     apply_document_in_tx(

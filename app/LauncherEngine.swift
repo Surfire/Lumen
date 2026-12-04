@@ -561,6 +561,38 @@ final class LauncherEngine {
         submit(query, mode: mode, limit: mode == "text" ? 24 : 60, to: \.connection, command: ["serve"], complete: complete)
     }
 
+    func recentFiles(limit: Int = 5, complete: @escaping (Result<[SearchHit], SearchFailure>) -> Void) {
+        if let core {
+            nextID &+= 1
+            let request = SearchRequest(
+                id: nextID,
+                limit: limit,
+                check_access: checksCachedHitAccess,
+                op: "recent"
+            )
+            core.enqueue(request) { result in
+                complete(result.flatMap { reply in
+                    guard let hits = reply.hits else { return .failure(SearchFailure("Invalid response from lumen core")) }
+                    return .success(hits)
+                })
+            }
+            return
+        }
+        nextID &+= 1
+        let request = SearchRequest(id: nextID, limit: limit, check_access: checksCachedHitAccess, op: "recent")
+        submit(request, to: \.connection, command: ["serve"], idleTimeout: nil) { result in
+            complete(result.flatMap { reply in
+                guard let hits = reply.hits else { return .failure(SearchFailure("Invalid response from lumen")) }
+                return .success(hits)
+            })
+        }
+    }
+
+    func migrateImport(path: URL, complete: @escaping @MainActor (EngineResponse) -> Void) {
+        nextID &+= 1
+        enqueueCoreRPC(RpcRequest(id: nextID, op: "migrate_import", path: path.path), requiresDatabase: false, complete: complete)
+    }
+
     // nil means the server explicitly rejected the validation operation as unsupported.
     func validate(_ hits: [SearchHit], explicit: Bool = false,
                   complete: @escaping (Result<[Bool]?, SearchFailure>) -> Void) {
@@ -1164,8 +1196,12 @@ final class CoreSearchWorker: @unchecked Sendable {
     func request(_ request: SearchRequest) throws -> SearchReply {
         guard let handle = open() else { throw SearchFailure("no usable index; run lumen index first") }
         let reply: SearchReply = try CoreFFI.decodeReply(request) { json in
-            request.op == "validate" ? lumen_session_validate_json(handle, json)
-                                     : lumen_session_search_json(handle, json)
+            if request.op == "validate" {
+                return lumen_session_validate_json(handle, json)
+            } else if request.op == "recent" {
+                return lumen_session_recent_json(handle, json)
+            }
+            return lumen_session_search_json(handle, json)
         }
         guard reply.id == request.id || reply.id == nil && reply.error != nil else {
             throw SearchFailure("Invalid response from lumen core")

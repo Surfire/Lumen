@@ -440,6 +440,41 @@ pub(crate) fn scan_pool_chunk(
     }
 }
 
+pub(crate) const SIZE_UNKNOWN: u16 = u16::MAX;
+
+/// Encodes non-negative file byte lengths into a monotonic 16-bit floating-point
+/// code (exact for 0..=2047 B, <0.1% quantization error up to 16 EiB, 2 bytes/row).
+#[inline]
+pub(crate) fn encode_size_u16(bytes: i64) -> u16 {
+    if bytes < 0 {
+        return SIZE_UNKNOWN;
+    }
+    let b = bytes as u64;
+    if b < 1024 {
+        return b as u16;
+    }
+    let msb = 63 - b.leading_zeros();
+    let shift = msb - 10;
+    let exp = (shift + 1).min(62);
+    let mant = ((b >> shift) & 0x3FF) as u16;
+    ((exp as u16) << 10) | mant
+}
+
+/// Decodes a 16-bit size code into its approximate byte length (bucket lower bound).
+#[inline]
+pub(crate) fn decode_size_u16(code: u16) -> Option<u64> {
+    if code == SIZE_UNKNOWN {
+        return None;
+    }
+    if code < 1024 {
+        return Some(u64::from(code));
+    }
+    let exp = u32::from(code >> 10);
+    let shift = exp - 1;
+    let sig = u64::from(1024 | (code & 0x3FF));
+    Some(sig.checked_shl(shift).unwrap_or(u64::MAX))
+}
+
 #[derive(Default)]
 pub(crate) struct NameIndex {
     pub(crate) names: Pool,
@@ -450,6 +485,7 @@ pub(crate) struct NameIndex {
     pub(crate) flags: Vec<u8>,
     pub(crate) kinds: Vec<Kind>,
     pub(crate) mtime: Vec<u32>,
+    pub(crate) size_codes: Vec<u16>,
     pub(crate) parent_paths: Pool,
     pub(crate) parent_folded: Pool,
     pub(crate) parent_flags: Vec<u8>,
@@ -541,10 +577,19 @@ impl NameIndex {
         let mut index = Self::default();
         let mut intern = HashMap::<Box<str>, u32>::new();
         let mut used_bytes = 0usize;
-        let mtime = if super::has_mtime(&tx)? { "mtime" } else { "0" };
+        let mtime = if super::has_mtime(&tx)? {
+            "i.mtime"
+        } else {
+            "0"
+        };
+        let (size_col, size_join) = if super::has_item_size(&tx)? {
+            ("coalesce(s.bytes,-1)", "LEFT JOIN item_size s ON s.id=i.id")
+        } else {
+            ("-1", "")
+        };
         let mut stmt = tx.prepare(&format!(
-            "SELECT path,display,kind,availability,name,full,initials,searchable_path,{mtime}
-             FROM item WHERE availability<>'unverified' ORDER BY id"
+            "SELECT i.path,i.display,i.kind,i.availability,i.name,i.full,i.initials,i.searchable_path,{mtime},{size_col}
+             FROM item i {size_join} WHERE i.availability<>'unverified' ORDER BY i.id"
         ))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -565,6 +610,7 @@ impl NameIndex {
             let initials = row.get_ref(6)?.as_str()?;
             let folded = row.get_ref(7)?.as_str()?;
             let mtime: i64 = row.get(8)?;
+            let size_bytes: i64 = row.get(9)?;
             // In a Lumen catalog the two spellings share a parent boundary.
             // Fall back for unfamiliar rows instead of changing their paths.
             let (Some(parent), Some(folded_parent)) =
@@ -618,7 +664,8 @@ impl NameIndex {
             } else {
                 0
             };
-            let fixed_row_bytes = size_of::<u32>() * 4 + size_of::<u8>() + size_of::<Kind>();
+            let fixed_row_bytes =
+                size_of::<u32>() * 4 + size_of::<u16>() + size_of::<u8>() + size_of::<Kind>();
             let Some(next_used) = used_bytes
                 .checked_add(new_parent_bytes)
                 .and_then(|n| n.checked_add(name.len()))
@@ -739,6 +786,7 @@ impl NameIndex {
             push(&mut index.flags, flags);
             push(&mut index.kinds, item_kind);
             push(&mut index.mtime, mtime.clamp(0, i64::from(u32::MAX)) as u32);
+            push(&mut index.size_codes, encode_size_u16(size_bytes));
             if index.capacity_bytes() > effective_budget {
                 return Ok(None);
             }
@@ -750,6 +798,7 @@ impl NameIndex {
         index.flags.shrink_to_fit();
         index.kinds.shrink_to_fit();
         index.mtime.shrink_to_fit();
+        index.size_codes.shrink_to_fit();
         index.parent_paths.shrink_to_fit();
         index.parent_folded.shrink_to_fit();
         index.parent_flags.shrink_to_fit();
@@ -763,6 +812,7 @@ impl NameIndex {
             + capacity_bytes(&self.flags)
             + capacity_bytes(&self.kinds)
             + capacity_bytes(&self.mtime)
+            + capacity_bytes(&self.size_codes)
             + self.parent_paths.capacity_bytes()
             + self.parent_folded.capacity_bytes()
             + capacity_bytes(&self.parent_flags)
@@ -871,6 +921,14 @@ impl NameIndex {
             if t.kind.is_some_and(|wanted| wanted != kind)
                 || t.suffix.as_ref().is_some_and(|suffix| {
                     flags & DIRECTORY != 0 || name.len() <= suffix.len() || !name.ends_with(suffix)
+                })
+                || t.modified.is_some_and(|range| {
+                    self.mtime[id] == 0 || !range.matches(i64::from(self.mtime[id]))
+                })
+                || t.size.is_some_and(|range| {
+                    flags & DIRECTORY != 0
+                        || decode_size_u16(self.size_codes[id])
+                            .is_none_or(|bytes| !range.matches(bytes))
                 })
             {
                 return;
@@ -1100,6 +1158,68 @@ impl NameIndex {
             });
         }
         Self::finish_hits(merged, &self.flags)
+    }
+
+    /// Returns up to `limit` most recently modified local user-area files directly from RAM.
+    pub(crate) fn recent_files(&self, limit: usize) -> Vec<Hit> {
+        if limit == 0 || self.flags.is_empty() {
+            return Vec::new();
+        }
+        let mut heap = BinaryHeap::<Ranked<'_>>::with_capacity(limit);
+        for id in 0..self.flags.len() {
+            let flags = self.flags[id];
+            if flags & (DIRECTORY | NOISE | PLACEHOLDER) != 0 {
+                continue;
+            }
+            let mtime = self.mtime[id];
+            if mtime == 0 {
+                continue;
+            }
+            let prefix = rank_prefix(0, 0, 0, flags, mtime, self.kinds[id]);
+            if heap.peek().is_some_and(|top| {
+                heap.len() == limit
+                    && prefix
+                        > (
+                            top.score.0,
+                            top.score.1,
+                            top.score.2,
+                            top.score.3,
+                            top.score.4,
+                            top.score.5,
+                            top.score.6,
+                            top.score.7,
+                        )
+            }) {
+                continue;
+            }
+            let name = self.names.get(id);
+            let (display, _, _) = self.extras(id);
+            let display = if display.is_empty() { name } else { display };
+            let ranked = Ranked {
+                score: (
+                    prefix.0,
+                    prefix.1,
+                    prefix.2,
+                    prefix.3,
+                    prefix.4,
+                    prefix.5,
+                    prefix.6,
+                    prefix.7,
+                    display.chars().count(),
+                ),
+                parent: self.parent_paths.get(self.parent_ids[id] as usize),
+                display,
+                id,
+            };
+            if heap.len() < limit {
+                heap.push(ranked);
+            } else if let Some(mut top) = heap.peek_mut()
+                && ranked < *top
+            {
+                *top = ranked;
+            }
+        }
+        Self::finish_hits(heap, &self.flags)
     }
 }
 

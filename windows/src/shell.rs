@@ -267,6 +267,8 @@ pub enum HostEffect {
     },
     PickFolderFor(String),
     PickFileForDiagnosis,
+    PickMigrationImport,
+    PickMigrationExport,
     TriggerReindex,
     ApplyIndexScope(IndexScopeView),
     RequestContentScopePreview(IndexScopeView),
@@ -1342,6 +1344,7 @@ impl HostCore {
             currency_auto_refresh: self.settings.currency_auto_refresh,
             currency_updated_at: self.currency_store.updated_at(),
             explorer_quicklook_enabled: self.settings.explorer_quicklook_enabled,
+            show_recent_files: self.settings.show_recent_files,
             snippets: self.snippets.all_views(),
             pending_snippet_prefill: self.pending_snippet_prefill.clone(),
             index_scope: self.engine.cached_scope_view(),
@@ -1628,6 +1631,26 @@ impl HostCore {
                     self.t("已更新界面语言", "Updated display language"),
                 ));
                 effects
+            }
+            UiToHost::SetShowRecentFiles { enabled } => {
+                self.settings.show_recent_files = enabled;
+                let mut effects = self.persist_settings();
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::ImportMigration { path } => {
+                match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                    Some(raw_path) => self.apply_migration_from_path(Path::new(raw_path)),
+                    None => vec![HostEffect::PickMigrationImport],
+                }
+            }
+            UiToHost::ExportConfigBundle { path } => {
+                match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                    Some(raw_path) => self.export_config_bundle_to_path(Path::new(raw_path)),
+                    None => vec![HostEffect::PickMigrationExport],
+                }
             }
             UiToHost::SetLaunchAtLogin { enabled } => match set_launch_at_login_background(enabled)
             {
@@ -3762,6 +3785,43 @@ impl HostCore {
             },
         );
 
+        if self.settings.show_recent_files
+            && self.active_dialog.is_none()
+            && self.query.trim().is_empty()
+            && self.scope_stack.is_empty()
+        {
+            for hit in self.engine.recent_files(5) {
+                if rows
+                    .iter()
+                    .any(|r| r.path.as_deref() == Some(hit.path.as_str()))
+                {
+                    continue;
+                }
+                let icon_data_uri = if cached_icons_only {
+                    self.file_icons
+                        .cached_icon_for_path(&hit.path, false, false)
+                } else {
+                    self.file_icons.icon_for_path(&hit.path, false, false)
+                };
+                rows.push(ResultRow {
+                    id: format!("recent:{}", hit.path),
+                    title: hit.name.clone(),
+                    subtitle: hit.path.clone(),
+                    path: Some(hit.path.clone()),
+                    kind: ResultKind::File,
+                    availability: Some(hit.availability.clone()),
+                    category_badge: Some(
+                        crate::i18n::t(&self.locale, "search.recent_section").to_string(),
+                    ),
+                    icon_data_uri,
+                    symbol: Some("doc".to_string()),
+                    snippet: None,
+                    has_preview: true,
+                    highlight_ranges: Vec::new(),
+                });
+            }
+        }
+
         if self.active_dialog.is_some()
             && self.query.trim().is_empty()
             && self.scope_stack.is_empty()
@@ -3818,6 +3878,161 @@ impl HostCore {
             self.selected_index = 0;
         } else if self.selected_index >= self.results.len() {
             self.selected_index = self.results.len() - 1;
+        }
+    }
+
+    fn apply_migration_from_path(&mut self, path: &Path) -> Vec<HostEffect> {
+        let mut bundle = match lumen::migrate::import_auto(path) {
+            Ok(b) => b,
+            Err(err) => {
+                let msg = crate::i18n::t_fmt(
+                    &self.locale,
+                    "migration.error_invalid",
+                    &[("reason", &err.to_string())],
+                );
+                return vec![toast_error(msg)];
+            }
+        };
+        let _ = bundle.dedupe();
+        let mut imported_snips = 0usize;
+        let mut imported_aliases = 0usize;
+        let mut imported_scripts = 0usize;
+        let mut skipped = 0usize;
+
+        for snip in &bundle.snippets {
+            let alias = if snip.keyword.trim().is_empty() {
+                let cleaned: String = snip
+                    .title
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(16)
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if cleaned.is_empty() {
+                    format!("snip{}", imported_snips + 1)
+                } else {
+                    cleaned
+                }
+            } else {
+                snip.keyword.trim().to_string()
+            };
+            if self
+                .snippets
+                .upsert(None, &snip.title, &alias, &snip.content, snip.pinned)
+                .is_ok()
+            {
+                imported_snips += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+
+        for folder in &bundle.folder_aliases {
+            let alias = folder.alias.trim().to_ascii_lowercase();
+            let p = PathBuf::from(&folder.path);
+            if !alias.is_empty() && !self.settings.folder_aliases.contains_key(&alias) && p.exists()
+            {
+                self.settings.folder_aliases.insert(alias, p);
+                imported_aliases += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+
+        if !bundle.scripts.is_empty()
+            && let Some(scripts_dir) = self.settings.scripts_folder.as_ref()
+            && scripts_dir.is_dir()
+        {
+            for sc in &bundle.scripts {
+                let target = scripts_dir.join(&sc.filename);
+                if target.exists() {
+                    skipped += 1;
+                    continue;
+                }
+                if std::fs::write(&target, &sc.content).is_ok() {
+                    imported_scripts += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+        } else {
+            skipped += bundle.scripts.len();
+        }
+        skipped += bundle.quicklinks.len();
+
+        let mut effects = self.persist_settings();
+        self.refresh_results();
+        effects.push(self.state_update_effect());
+        effects.push(self.settings_snapshot_effect());
+        let summary = crate::i18n::t_fmt(
+            &self.locale,
+            "migration.summary",
+            &[
+                ("snippets", &imported_snips.to_string()),
+                ("quicklinks", "0"),
+                ("aliases", &imported_aliases.to_string()),
+                ("scripts", &imported_scripts.to_string()),
+                ("skipped", &skipped.to_string()),
+            ],
+        );
+        effects.push(toast_info(summary));
+        effects
+    }
+
+    fn export_config_bundle_to_path(&self, target: &Path) -> Vec<HostEffect> {
+        let out_path = if target.is_dir() {
+            target.join("lumen-config-bundle.json")
+        } else {
+            target.to_path_buf()
+        };
+        let bundle = lumen::migrate::LumenConfigBundle {
+            schema_version: lumen::migrate::BUNDLE_SCHEMA_VERSION,
+            source: "lumen-windows".to_string(),
+            snippets: self
+                .snippets
+                .all_views()
+                .into_iter()
+                .map(|s| lumen::migrate::MigratedSnippet {
+                    title: s.title,
+                    keyword: s.alias,
+                    content: s.content,
+                    pinned: s.pinned_to_home,
+                })
+                .collect(),
+            quicklinks: Vec::new(),
+            folder_aliases: self
+                .settings
+                .folder_aliases
+                .iter()
+                .map(|(alias, p)| lumen::migrate::MigratedFolderAlias {
+                    alias: alias.clone(),
+                    path: p.to_string_lossy().into_owned(),
+                })
+                .collect(),
+            scripts: Vec::new(),
+            warnings: Vec::new(),
+        };
+        match bundle
+            .to_pretty_json()
+            .and_then(|json| crate::security::write_private_atomic(&out_path, json.as_bytes()))
+        {
+            Ok(()) => {
+                let path_str = out_path.to_string_lossy().into_owned();
+                let msg = crate::i18n::t_fmt(
+                    &self.locale,
+                    "migration.export_success",
+                    &[("path", &path_str)],
+                );
+                vec![toast_info(msg)]
+            }
+            Err(err) => {
+                let msg = crate::i18n::t_fmt(
+                    &self.locale,
+                    "migration.error_invalid",
+                    &[("reason", &err.to_string())],
+                );
+                vec![toast_error(msg)]
+            }
         }
     }
 
@@ -8360,6 +8575,38 @@ mod windows_host {
                             SettingsWindow::pick_file_dialog(self.settings_window.hwnd(), title)
                         {
                             self.spawn_diagnose_file(path);
+                        }
+                    }
+                    HostEffect::PickMigrationImport => {
+                        let locale = self.core.borrow().locale().to_string();
+                        let title = crate::i18n::t(&locale, "migration.section_title");
+                        if let Some(path) =
+                            SettingsWindow::pick_file_dialog(self.settings_window.hwnd(), title)
+                        {
+                            let follow = self.core.borrow_mut().handle_ui_message(
+                                UiToHost::ImportMigration {
+                                    path: Some(path.to_string_lossy().into_owned()),
+                                },
+                            );
+                            self.dispatch_effects(follow);
+                        }
+                    }
+                    HostEffect::PickMigrationExport => {
+                        let locale = self.core.borrow().locale().to_string();
+                        let title = crate::i18n::t(&locale, "migration.export_bundle");
+                        if let Some(dir) =
+                            SettingsWindow::pick_folder_dialog(self.settings_window.hwnd(), title)
+                        {
+                            let follow = self.core.borrow_mut().handle_ui_message(
+                                UiToHost::ExportConfigBundle {
+                                    path: Some(
+                                        dir.join("lumen-config-bundle.json")
+                                            .to_string_lossy()
+                                            .into_owned(),
+                                    ),
+                                },
+                            );
+                            self.dispatch_effects(follow);
                         }
                     }
                     HostEffect::TriggerReindex => {

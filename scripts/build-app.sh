@@ -44,7 +44,7 @@ xcrun swiftc -O -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGE
     -Xlinker -dead_strip -Xlinker -dead_strip_dylibs \
     -framework DiskArbitration -framework IOKit -framework WebKit -framework Contacts -framework EventKit \
     $SMOKE_FLAG \
-    app/LumenApp.swift app/LumenI18n.swift app/LauncherUpdater.swift app/LauncherEngine.swift app/LauncherHotKey.swift app/LauncherModel.swift \
+    app/LumenApp.swift app/LumenI18n.swift app/LauncherMigration.swift app/LauncherUpdater.swift app/LauncherEngine.swift app/LauncherHotKey.swift app/LauncherModel.swift \
     app/WindowAccess.swift app/WindowManagement.swift \
     app/FileDialogBridge.swift app/SelectionContextBridge.swift \
     app/LauncherViews.swift app/SettingsDesignSystem.swift app/LocalEmbeddingSettings.swift app/LauncherSettingsViews.swift app/LauncherHighlight.swift app/LauncherActions.swift app/LauncherSystemActions.swift app/LauncherFileQuery.swift app/LauncherPreview.swift app/LauncherShortcuts.swift app/SnippetLibrary.swift app/LauncherCalculation.swift app/LauncherCurrencyRates.swift app/LauncherBookmarks.swift app/LauncherPersonalData.swift $SMOKE_SOURCE \

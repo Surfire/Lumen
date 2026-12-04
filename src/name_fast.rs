@@ -16,6 +16,7 @@ mod soa;
 pub(crate) use soa::{
     DIRECTORY, HAS_EXTRA, INSTALLED_APP, MAX_INDEX_BYTES, NameIndex as SoaNameIndex, PLACEHOLDER,
     PROVIDER, Pool, contains_path, find_bytes, fold_sigma, rank_prefix, scan_pool_chunk,
+    slash_path_leaf_tier,
 };
 use soa::{NameIndex, default_index_budget};
 #[cfg(test)]

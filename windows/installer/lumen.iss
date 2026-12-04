@@ -1,10 +1,10 @@
 ; Lumen for Windows - Inno Setup 6 Installer Script
 ; Per-user, zero-UAC by default ({localappdata}\Programs\Lumen).
 ; Override defaults via ISCC /D flags, e.g.:
-;   ISCC.exe /DMyAppVersion=0.8.0-rc.9 /DMySourceExe=..\target\release\lumen-win.exe /DMyOutputDir=..\dist lumen.iss
+;   ISCC.exe /DMyAppVersion=0.8.0-rc.10 /DMySourceExe=..\target\release\lumen-win.exe /DMyOutputDir=..\dist lumen.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.8.0-rc.9"
+  #define MyAppVersion "0.8.0-rc.10"
 #endif
 
 #ifndef MySourceExe

@@ -1039,7 +1039,10 @@ mod live {
         assert_eq!(serve.names("卫健委 .PpTx 成都", "name"), names);
         let rank = serve.hits("成都 卫健委 .pptx", "name");
         assert_eq!(rank[0]["matched_by"], "name");
-        assert_eq!(rank[2]["matched_by"], "path");
+        // Folder-disambiguated filename hit (`成都/卫健委通知.pptx`) still ranks below
+        // all-in-filename hits (`rank[0..2]`), but is classified as `"name"` so it
+        // outranks body-text snippets instead of falling into weak path filler.
+        assert_eq!(rank[2]["matched_by"], "name");
         assert_eq!(
             serve.names("\"成都 卫健委\" pptx", "name"),
             ["成都 卫健委.PPTX"]

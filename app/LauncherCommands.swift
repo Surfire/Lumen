@@ -22,7 +22,15 @@ enum PanelOverlay: Equatable {
     case localQuickLook
     case contextMenu(count: Int)
     case inlinePreview(SearchHit)
+    case inlinePreviewStandby(title: String)
     case none
+
+    var isInlinePreview: Bool {
+        switch self {
+        case .inlinePreview, .inlinePreviewStandby: return true
+        case .localQuickLook, .contextMenu, .none: return false
+        }
+    }
 }
 
 struct PanelState: Equatable {
@@ -68,6 +76,33 @@ struct PanelState: Equatable {
                   selected == hit,
                   model.containsCurrentFile(hit) {
             overlay = .inlinePreview(hit)
+        } else if mode == .search,
+                  inlinePreview.isPinned,
+                  !model.visibleResults.isEmpty {
+            if case .file(let selected) = model.selectedResult,
+               model.containsCurrentFile(selected),
+               LauncherInlinePreview.kind(selected) != nil,
+               selected.isResident || selected.isPlaceholder {
+                overlay = .inlinePreview(selected)
+            } else {
+                let title: String = {
+                    switch model.selectedResult {
+                    case .file(let hit): return hit.name
+                    case .action(let action): return action.title(chinese: model.zh)
+                    case .shortcut(let shortcut): return shortcut.title
+                    case .snippet(let snippet): return snippet.title
+                    case .bookmark(let bookmark): return bookmark.title.isEmpty ? bookmark.domain : bookmark.title
+                    case .finderFolder(let folder): return folder.name
+                    case .calculation(let calc): return calc.display
+                    case .dictionary(let dict): return dict.word
+                    case .contact(let contact): return contact.fullName
+                    case .calendarEvent(let event): return event.title
+                    case .reminder(let reminder): return reminder.title
+                    case .none: return ""
+                    }
+                }()
+                overlay = .inlinePreviewStandby(title: title)
+            }
         } else {
             overlay = .none
         }
@@ -102,7 +137,7 @@ enum PanelGeometry {
         hasContextBanner: Bool = false
     ) -> CGSize {
         let width: CGFloat
-        if case .inlinePreview = state.overlay { width = previewWidth }
+        if state.overlay.isInlinePreview { width = previewWidth }
         else { width = defaultWidth }
 
         let shell = headerHeight + footerHeight
@@ -139,7 +174,7 @@ enum PanelGeometry {
                 let visibleHeight = rows.prefix(maximumVisibleRows).reduce(CGFloat(0)) { total, row in
                     total + rowHeight(for: row)
                 }
-                if case .inlinePreview = state.overlay {
+                if state.overlay.isInlinePreview {
                     bodyHeight = max(visibleHeight, inlinePreviewMinimumHeight)
                 } else {
                     bodyHeight = visibleHeight

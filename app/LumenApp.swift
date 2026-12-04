@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     let windowManagement: WindowManagement
     let scriptCatalog: LauncherScriptCatalog
     let inlinePreview: LauncherInlinePreview
+    private var inlinePreviewFollowTask: Task<Void, Never>?
     let imageSearch: LauncherImageSearch
     let clipboard: ClipboardManager
     private var literalCommand: String?
@@ -164,6 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return true
         }
         panel.onAnswerPage = { [weak self] delta in self?.commands.pageAnswer(delta) ?? false }
+        panel.onNavigate = { [weak self] nav in self?.handleListNavigation(nav) ?? false }
         panel.onSettings = { [weak self] in self?.showSearchSettings() }
         panel.onCommandReturn = { [weak self] in self?.replaceTranslationSelectionIfAvailable() ?? false }
         panel.onDismissContext = { [weak self] in
@@ -206,7 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     self.revealPathInFinder(path)
                 }
             default:
-                break
+                if action == .preview { _ = self.closeInlinePreview() }
             }
         }
         let content = SearchBackdrop()
@@ -778,7 +780,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.browsing = false
         localPreview?.close()
         translation.setCommand(nil)
-        inlinePreview.close()
+        resetInlinePreview(clearPin: true)
         commands.closeDefinition()
         if commands.visibleExecution != nil { commands.cancelExecution() }
         commands.update(.search, raw: "", catalog: catalog)
@@ -872,7 +874,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         if priorRaw != text || previousCommand != next {
             contextActions.close()
-            inlinePreview.close()
+            resetInlinePreview(clearPin: true)
         }
         if previousCommand != next, case .window = next {
             activeDisplayIsPortrait = windowManagement.activeDisplayIsPortrait(for: windowManagement.targetPID)
@@ -953,6 +955,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         switch commandSelector {
         case #selector(NSResponder.moveUp(_:)): moveCurrentSelection(-1)
         case #selector(NSResponder.moveDown(_:)): moveCurrentSelection(1)
+        case #selector(NSResponder.scrollPageUp(_:)), #selector(NSResponder.pageUp(_:)):
+            _ = handleListNavigation(.page(-1))
+        case #selector(NSResponder.scrollPageDown(_:)), #selector(NSResponder.pageDown(_:)):
+            _ = handleListNavigation(.page(1))
+        case #selector(NSResponder.scrollToBeginningOfDocument(_:)),
+             #selector(NSResponder.moveToBeginningOfDocument(_:)):
+            _ = handleListNavigation(.home)
+        case #selector(NSResponder.scrollToEndOfDocument(_:)),
+             #selector(NSResponder.moveToEndOfDocument(_:)):
+            _ = handleListNavigation(.end)
         case #selector(NSResponder.moveLeft(_:)), #selector(NSResponder.moveRight(_:)):
             panel.browsing = false
             return false
@@ -1093,29 +1105,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if doubleClick { open(result) }
     }
 
-    private func moveCurrentSelection(_ delta: Int) {
+    private static let listPageStep = 8
+
+    @discardableResult
+    private func handleListNavigation(_ nav: PanelListNavigation) -> Bool {
+        let delta: Int
+        switch nav {
+        case .step(let d): delta = d
+        case .page(let pages): delta = pages * Self.listPageStep
+        case .home: delta = -1_000_000
+        case .end: delta = 1_000_000
+        }
         let state = panelState
         switch (state.mode, state.overlay) {
         case (.scriptOutput, _), (.translation, _), (.imageSetup, _), (.definition, _):
-            return
+            return false
         case (.commandCard, _):
-            if commands.resolution == .discovery { commands.move(delta) }
+            guard commands.resolution == .discovery, !commands.entries.isEmpty else { return false }
+            commands.move(delta)
+            return true
         case (.clipboard, .contextMenu), (.search, .contextMenu):
+            guard !contextActions.items.isEmpty else { return false }
             contextActions.move(delta)
+            return true
         case (.clipboard, _):
+            guard !commands.clipboardRows.isEmpty else { return false }
             panel.browsing = true
             commands.moveClipboard(delta)
+            return true
         case (.window, _):
+            guard !commands.windowRows.isEmpty else { return false }
             commands.moveWindowSelection(delta)
+            return true
         case (.search, _):
+            guard !model.visibleResults.isEmpty else { return false }
             panel.browsing = true
             model.moveSelection(delta)
             updatePresentation()
+            return true
         }
     }
 
+    private func moveCurrentSelection(_ delta: Int) {
+        _ = handleListNavigation(.step(delta))
+    }
+
+    @discardableResult
+    private func resetInlinePreview(clearPin: Bool) -> Bool {
+        inlinePreviewFollowTask?.cancel()
+        inlinePreviewFollowTask = nil
+        return inlinePreview.close(clearPin: clearPin)
+    }
+
     @discardableResult func closeInlinePreview() -> Bool {
-        guard inlinePreview.close() else { return false }
+        let hadPin = inlinePreview.isPinned
+        let closed = resetInlinePreview(clearPin: true)
+        guard closed || hadPin else { return false }
         updatePresentation()
         return true
     }
@@ -1140,7 +1185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             contextActions.close()
             updatePresentation()
             return
-        case .inlinePreview:
+        case .inlinePreview, .inlinePreviewStandby:
             closeInlinePreview()
             return
         case .none:
@@ -1532,7 +1577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         case .dictionary(let dict):
             guard searchPresented, model.visibleResults.contains(result) else { return }
             contextActions.close()
-            inlinePreview.close()
+            resetInlinePreview(clearPin: true)
             commands.lookupDefinition(dict.word) { @Sendable _ in dict.fullText }
             updatePresentation()
         case .bookmark(let bookmark):
@@ -1713,7 +1758,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
               searchText == commands.raw, (panel.firstResponder as? NSTextView)?.hasMarkedText() != true,
               commands.executableMatches.contains(where: { $0.action.destination == .executable(command) }) else { return }
         contextActions.close()
-        inlinePreview.close()
+        resetInlinePreview(clearPin: true)
         let defaultArg = SelectionContextBridge.defaultExecutableArgument(for: model.activeContext)
         if withInputFile {
             commands.prompt(command, placeholder: model.t("本机文件的绝对路径", "Absolute path to a local file"), required: true)
@@ -1796,7 +1841,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard searchPresented, current, !actionInFlight else { return }
         if case .system(.define(let word)) = action.destination {
             contextActions.close()
-            inlinePreview.close()
+            resetInlinePreview(clearPin: true)
             commands.lookupDefinition(word, fetcher: model.definitionLookup)
             updatePresentation()
             return
@@ -2113,22 +2158,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func refreshInlinePreview() {
-        guard let previewed = inlinePreview.hit else { return }
+        let previewed = inlinePreview.hit
+        guard previewed != nil || inlinePreview.isPinned else { return }
         guard commands.visibleExecution == nil, commands.definition == nil, !model.scopePending else {
-            inlinePreview.close()
+            resetInlinePreview(clearPin: true)
             return
         }
         let selected = model.selectedResult
         if case .file(let hit) = selected, model.containsCurrentFile(hit) {
+            if let previewed, previewed.path == hit.path, previewed.kind == hit.kind,
+               previewed.snippet == hit.snippet, previewed.document_stamp == hit.document_stamp,
+               previewed.pdf_page == hit.pdf_page {
+                inlinePreview.retainPreview(for: hit)
+                if case .ready(let item, _) = inlinePreview.state, item.kind == .windowHandoff {
+                    resetInlinePreview(clearPin: false)
+                    do { try showLocalPreview(hit, at: item.url) }
+                    catch { model.previewFailed() }
+                }
+                return
+            }
+            if inlinePreview.isPinned {
+                // Cancel any active cloud hydration immediately when moving away from a placeholder.
+                if case .downloading = inlinePreview.state {
+                    _ = inlinePreview.close(clearPin: false)
+                }
+                inlinePreviewFollowTask?.cancel()
+                inlinePreviewFollowTask = nil
+                guard let kind = LauncherInlinePreview.kind(hit),
+                      hit.isResident || hit.isPlaceholder else {
+                    _ = inlinePreview.close(clearPin: false)
+                    return
+                }
+                let query = model.query
+                if hit.isPlaceholder && !hit.isResident {
+                    // Transition immediately to non-hydrating unavailable state so the pane
+                    // neither flashes the prior local file nor races an immediate explicit Cmd+Y.
+                    inlinePreview.show(hit, kind: kind, allowCloudDownload: false, query: query)
+                    updatePresentation()
+                    return
+                }
+                let targetID = hit.id
+                inlinePreviewFollowTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(60))
+                    guard !Task.isCancelled, let self, self.searchPresented,
+                          self.inlinePreview.isPinned, !self.model.scopePending,
+                          case .file(let current) = self.model.selectedResult,
+                          current.id == targetID,
+                          self.model.containsCurrentFile(current),
+                          let currentKind = LauncherInlinePreview.kind(current),
+                          current.isResident || current.isPlaceholder else { return }
+                    // Follow-selection never silently materializes cloud-only placeholders.
+                    self.inlinePreview.show(current, kind: currentKind, allowCloudDownload: false, query: query)
+                    self.updatePresentation()
+                }
+                return
+            }
             inlinePreview.retainPreview(for: hit)
             if case .ready(let item, _) = inlinePreview.state, item.kind == .windowHandoff {
-                inlinePreview.close()
+                resetInlinePreview(clearPin: false)
                 do { try showLocalPreview(hit, at: item.url) }
                 catch { model.previewFailed() }
             }
-        } else if !(selected == nil && previewed.isCloudReference && model.searching &&
-                    model.selectedID == previewed.id && model.hits.contains(previewed)) {
-            inlinePreview.close()
+        } else if !(selected == nil && previewed?.isCloudReference == true && model.searching &&
+                    model.selectedID == previewed?.id && previewed.map(model.hits.contains) == true) {
+            inlinePreviewFollowTask?.cancel()
+            inlinePreviewFollowTask = nil
+            _ = inlinePreview.close(clearPin: model.hits.isEmpty)
         }
         // Hydration itself can trigger a watch refresh. If the selected row is
         // unchanged, wait for its refreshed metadata instead of cancelling sync.
@@ -2145,6 +2240,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func togglePreview(_ hit: SearchHit, native: Bool = false, allowCloudDownload: Bool = false) {
         if localPreview != nil { closeLocalPreview(); return }
+        // When pinned inline preview paused on a cloud-only file without hydrating, an explicit
+        // Cmd+Y upgrades that item to download and preview instead of closing the pane.
+        if !native, allowCloudDownload,
+           let kind = LauncherInlinePreview.kind(hit) {
+            let needsCloudUpgrade: Bool = {
+                if case .unavailable(let item, .notLocal) = inlinePreview.state, item.id == hit.path {
+                    return true
+                }
+                if inlinePreview.isPinned, hit.isPlaceholder, !hit.isResident {
+                    if inlinePreview.hit?.path != hit.path { return true }
+                    if case .loading(let item) = inlinePreview.state, item.id == hit.path { return true }
+                }
+                return false
+            }()
+            if needsCloudUpgrade {
+                inlinePreviewFollowTask?.cancel()
+                inlinePreviewFollowTask = nil
+                inlinePreview.isPinned = true
+                _ = inlinePreview.close(clearPin: false)
+                inlinePreview.show(hit, kind: kind, allowCloudDownload: true, query: model.query)
+                updatePresentation()
+                return
+            }
+        }
         if closeInlinePreview() { return }
         previewFile(hit, forceWindow: native, allowCloudDownload: allowCloudDownload)
     }
@@ -2155,8 +2274,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard let kind = LauncherInlinePreview.kind(hit) else { return }
             guard hit.isResident || hit.isPlaceholder else { return }
             model.set(\.selectedID, to: hit.id)
-            if inlinePreview.hit == hit { inlinePreview.close() }
-            else { inlinePreview.show(hit, kind: kind, allowCloudDownload: allowCloudDownload, query: model.query) }
+            inlinePreviewFollowTask?.cancel()
+            inlinePreviewFollowTask = nil
+            if inlinePreview.hit == hit {
+                _ = resetInlinePreview(clearPin: true)
+            } else {
+                inlinePreview.isPinned = true
+                inlinePreview.show(hit, kind: kind, allowCloudDownload: allowCloudDownload, query: model.query)
+            }
             updatePresentation()
             return
         }
@@ -2903,6 +3028,13 @@ final class SearchBackdrop: NSView {
     }
 }
 
+enum PanelListNavigation {
+    case step(Int)
+    case page(Int)
+    case home
+    case end
+}
+
 @MainActor
 final class SearchPanel: NSPanel {
     var browsing = false
@@ -2913,6 +3045,7 @@ final class SearchPanel: NSPanel {
     var onContextActions: (() -> Void)?
     var onClipboardActions: (() -> Bool)?
     var onAnswerPage: ((Int) -> Bool)?
+    var onNavigate: ((PanelListNavigation) -> Bool)?
     var onSettings: (() -> Void)?
     var onCommandReturn: (() -> Bool)?
     var onDismissContext: (() -> Bool)?
@@ -2958,8 +3091,12 @@ final class SearchPanel: NSPanel {
            (firstResponder as? NSTextView)?.hasMarkedText() != true {
             if event.keyCode == kVK_Space, browsing, event.isARepeat || onSpace?() == true { return }
             if event.keyCode == kVK_Escape { onCancel?(); return }
-            if event.keyCode == kVK_PageDown, onAnswerPage?(1) == true { return }
-            if event.keyCode == kVK_PageUp, onAnswerPage?(-1) == true { return }
+            if event.keyCode == kVK_DownArrow, onNavigate?(.step(1)) == true { return }
+            if event.keyCode == kVK_UpArrow, onNavigate?(.step(-1)) == true { return }
+            if event.keyCode == kVK_PageDown, onAnswerPage?(1) == true || onNavigate?(.page(1)) == true { return }
+            if event.keyCode == kVK_PageUp, onAnswerPage?(-1) == true || onNavigate?(.page(-1)) == true { return }
+            if event.keyCode == kVK_Home, onNavigate?(.home) == true { return }
+            if event.keyCode == kVK_End, onNavigate?(.end) == true { return }
         }
         super.sendEvent(event)
     }

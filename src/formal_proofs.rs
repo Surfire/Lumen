@@ -1328,7 +1328,7 @@ fn oracle_name_search(
 ) -> Vec<Hit> {
     use crate::name_fast::{
         DIRECTORY, HAS_EXTRA, INSTALLED_APP, PLACEHOLDER, PROVIDER, contains_path, fold_sigma,
-        rank_prefix,
+        rank_prefix, slash_path_leaf_tier,
     };
 
     if terms.is_some_and(|t| t.conflicting || t.is_empty()) || index.flags.is_empty() || limit == 0
@@ -1357,18 +1357,18 @@ fn oracle_name_search(
             continue;
         }
         let (disp_extra, full, initials) = index.extras(id);
-        let mut score_opt = Some((0_u8, 0_u16));
+        let mut score_opt = Some((0_u8, if words.is_empty() { 0_u8 } else { u8::MAX }, 0_u16));
         for &w in &words {
             let fts_sigma = (terms.is_none() && w.contains(['σ', 'ς']) && w.chars().count() >= 3)
                 .then(|| fold_sigma(w));
-            let tier = if name == w
+            let pair = if name == w
                 || (flags & INSTALLED_APP != 0 && name.strip_suffix(".app") == Some(w))
             {
-                Some(0)
+                Some((0, 0))
             } else if name.starts_with(w) {
-                Some(1)
+                Some((1, 1))
             } else if name.contains(w) {
-                Some(2)
+                Some((2, 2))
             } else if flags & HAS_EXTRA != 0
                 && (full.contains(w)
                     || initials.contains(w)
@@ -1377,21 +1377,27 @@ fn oracle_name_search(
                             && leg.phrases.iter().all(|ph| name.contains(ph))
                     }))
             {
-                Some(3)
+                Some((3, 3))
             } else if fts_sigma.as_deref().is_some_and(|fw| {
                 fold_sigma(name).contains(fw)
                     || (flags & HAS_EXTRA != 0
                         && (fold_sigma(full).contains(fw) || fold_sigma(initials).contains(fw)))
-                    || contains_path(&fold_sigma(p_folded), &fold_sigma(name), fw)
-            }) || contains_path(p_folded, name, w)
+            }) {
+                Some((4, 4))
+            } else if let Some(pair) = slash_path_leaf_tier(p_folded, name, w) {
+                Some(pair)
+            } else if fts_sigma
+                .as_deref()
+                .is_some_and(|fw| contains_path(&fold_sigma(p_folded), &fold_sigma(name), fw))
+                || contains_path(p_folded, name, w)
             {
-                Some(4)
+                Some((4, 4))
             } else {
                 None
             };
-            match (score_opt, tier) {
-                (Some((worst, sum)), Some(t)) => {
-                    score_opt = Some((worst.max(t), sum + u16::from(t)));
+            match (score_opt, pair) {
+                (Some((worst, best, sum)), Some((t, lt))) => {
+                    score_opt = Some((worst.max(t), best.min(lt), sum + u16::from(t)));
                 }
                 _ => {
                     score_opt = None;
@@ -1399,7 +1405,7 @@ fn oracle_name_search(
                 }
             }
         }
-        let Some((worst, sum)) = score_opt else {
+        let Some((worst, best, sum)) = score_opt else {
             continue;
         };
         let display = if disp_extra.is_empty() {
@@ -1407,11 +1413,21 @@ fn oracle_name_search(
         } else {
             disp_extra
         };
-        let rp = rank_prefix(worst, sum, flags, index.mtime[id], kind);
+        let rp = rank_prefix(worst, best, sum, flags, index.mtime[id], kind);
         let parent_raw = index.parent_paths.get(pid);
         let full_path = format!("{parent_raw}{display}");
         ranked.push((
-            (rp.0, rp.1, rp.2, rp.3, rp.4, rp.5, display.chars().count()),
+            (
+                rp.0,
+                rp.1,
+                rp.2,
+                rp.3,
+                rp.4,
+                rp.5,
+                rp.6,
+                rp.7,
+                display.chars().count(),
+            ),
             full_path,
             id,
             display,
@@ -1441,10 +1457,12 @@ fn oracle_name_search(
                 _ => "local",
             }
             .to_owned(),
-            matched_by: match score.0 {
-                4 => "path",
-                3 => "pinyin",
-                _ => "name",
+            matched_by: if score.0 {
+                "path"
+            } else if score.1 == 3 || score.2 == 3 {
+                "pinyin"
+            } else {
+                "name"
             }
             .to_owned(),
             snippet: None,

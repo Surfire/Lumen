@@ -4033,11 +4033,31 @@ final class LauncherSmoke {
         }
         try check(!app.inlinePreview.isOpen, "a query change retained the prior preview")
         try key(kVK_ANSI_Y, "y", in: app, throughPanel: true, flags: [.command])
-        try key(kVK_DownArrow, "\u{f701}", in: app)
+        let pinnedPreviewFrame = app.panel.frame
+        try check(pinnedPreviewFrame.width == PanelGeometry.previewWidth,
+                  "Cmd+Y did not widen panel before selection switch")
+        try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true)
+        try check(app.panel.frame == pinnedPreviewFrame,
+                  "panel bounced in size/origin during persistent Cmd+Y selection switch")
         guard let selectedImage = model.selectedHit?.path else { throw Failure("image navigation lost selection") }
-        try check(!app.inlinePreview.isOpen, "rapid selection did not close the previous image preview")
-        try key(kVK_ANSI_Y, "y", in: app, throughPanel: true, flags: [.command])
-        try await until("explicit preview did not show the newly selected image") {
+        try await until("persistent Cmd+Y inline preview did not automatically follow selection to the second image") {
+            if case .ready(let selection, let preview) = app.inlinePreview.state,
+               case .image? = preview.visual { return selection.id == selectedImage }
+            return false
+        }
+        try check(app.panel.frame == pinnedPreviewFrame,
+                  "panel frame changed after persistent Cmd+Y loaded the second image")
+        try key(kVK_End, "\u{f72b}", in: app, throughPanel: true)
+        try check(model.selectedHit?.path == model.hits.last?.path, "End key did not jump to the last row")
+        try key(kVK_Home, "\u{f729}", in: app, throughPanel: true)
+        try check(model.selectedHit?.path == model.hits.first?.path, "Home key did not jump to the first row")
+        try key(kVK_PageDown, "\u{f72d}", in: app, throughPanel: true)
+        try check(model.selectedHit?.path == model.hits.last?.path, "PageDown did not page down the result list")
+        try key(kVK_PageUp, "\u{f72c}", in: app, throughPanel: true)
+        try check(model.selectedHit?.path == model.hits.first?.path, "PageUp did not page up the result list")
+        // Navigate back to the second image so the optional capture matches the second fixture.
+        try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true)
+        try await until("persistent Cmd+Y inline preview did not refresh back to the second image") {
             if case .ready(let selection, let preview) = app.inlinePreview.state,
                case .image? = preview.visual { return selection.id == selectedImage }
             return false
@@ -4046,6 +4066,8 @@ final class LauncherSmoke {
             try capture("lumen-inline-image.png", appearance: .darkAqua, window: app.panel)
             app.panel.appearance = nil
         }
+        try key(kVK_ANSI_Y, "y", in: app, throughPanel: true, flags: [.command])
+        try check(!app.inlinePreview.isOpen, "second Cmd+Y did not close persistent inline preview")
 
         try type("code-preview-fixture", into: app)
         try await until("name-only code fixture became selectable") {
@@ -4163,9 +4185,20 @@ final class LauncherSmoke {
             try check(model.selectedHit?.path != placeholder.path, "arrow key did not move off the placeholder")
         }
         let step = placeholderIndex > residentIndex ? (kVK_DownArrow, "\u{f701}") : (kVK_UpArrow, "\u{f700}")
+        let residentPreviewFrame = app.panel.frame
         for _ in 0..<abs(placeholderIndex - residentIndex) { try key(step.0, step.1, in: app) }
-        try check(model.selectedHit?.path == placeholder.path && app.inlinePreview.state == .closed && previewDownloadsStarted == 0,
-                  "selection change opened a preview or requested a download")
+        try check(model.selectedHit?.path == placeholder.path && previewDownloadsStarted == 0,
+                  "selection change moved off placeholder or requested a cloud download")
+        try check(app.panel.frame == residentPreviewFrame,
+                  "panel bounced when moving from resident file to cloud placeholder")
+        try await until("selection change on cloud placeholder did not settle in non-hydrating unavailable state") {
+            if case .unavailable(let item, .notLocal) = app.inlinePreview.state {
+                return item.url == placeholder
+            }
+            return false
+        }
+        try check(previewDownloadsStarted == 0 && app.inlinePreview.image == nil,
+                  "selection change on cloud placeholder requested a download or kept prior image")
         var sawIndeterminate = false
         let observation = app.inlinePreview.$state.sink { state in
             if case .downloading(let item, nil) = state, item.url == placeholder { sawIndeterminate = true }
@@ -4184,8 +4217,10 @@ final class LauncherSmoke {
                   "preview did not show indeterminate progress before the percentage")
         try moveOffPlaceholder()
         try await until("selection change did not cancel cloud sync") { self.previewDownloadsCancelled == 1 }
-        try check(app.inlinePreview.state == .closed && previewDownloadsStarted == 1,
-                  "selection change started another preview or download")
+        try check(previewDownloadsStarted == 1,
+                  "selection change started another cloud download")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(app.inlinePreview.state == .closed, "Escape did not close persistent preview after leaving placeholder")
         try await startDownload()
         try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
         try await until("Escape did not cancel cloud sync") { self.previewDownloadsCancelled == 2 }
@@ -7253,7 +7288,8 @@ final class LauncherSmoke {
         try check(model.activeScopedDirectory == nil && app.searchPresented,
                   "Escape did not exit DirectoryScope while keeping search open")
 
-        // 2. Unified selection: clicking/selecting a script row immediately closes an open file inline preview and restores 680pt width.
+        // 2. Unified selection: clicking/selecting a script row immediately closes an open file inline preview
+        //    without losing the pinned preview width (standby mode prevents panel bounce), and Escape restores 680pt.
         let imageFixture = corpus.appendingPathComponent("phase2-shared-preview.png")
         try Data(Self.minimalPNG()).write(to: imageFixture)
         let imagePath = IndexScope.folderPath(imageFixture)
@@ -7284,8 +7320,14 @@ final class LauncherSmoke {
         }
         // Simulate clicking the script row through the unified selection source.
         model.selectedID = scriptAction.id
-        try await until("selecting a script row closed stale file inline preview and restored 680pt width") {
+        try await until("selecting a script row closed stale file inline preview without bouncing width") {
             !app.inlinePreview.isOpen && model.selectedHit == nil &&
+                app.panelState.overlay == .inlinePreviewStandby(title: scriptAction.title(chinese: model.zh)) &&
+                app.panel.frame.width == PanelGeometry.previewWidth
+        }
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try await until("Escape closed standby inline preview and restored 680pt width") {
+            !app.inlinePreview.isOpen && !app.inlinePreview.isPinned &&
                 app.panelState.overlay == .none && app.panel.frame.width == PanelGeometry.defaultWidth
         }
         try type("", into: app)

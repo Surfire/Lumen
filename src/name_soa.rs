@@ -96,18 +96,22 @@ fn is_installed_app_dir(parent: &Path, home: Option<&Path>) -> bool {
 #[inline]
 pub(crate) fn rank_prefix(
     worst: u8,
+    best: u8,
     sum: u16,
     flags: u8,
     mtime: u32,
     kind: Kind,
-) -> (u8, u16, bool, bool, Reverse<u32>, u8) {
+) -> (bool, u8, u8, u16, bool, bool, Reverse<u32>, u8) {
     let installed_app = flags & INSTALLED_APP != 0 && flags & NOISE == 0;
     // Installed apps under /Applications, /System/Applications, or ~/Applications
     // share top priority with the user's home area and outrank non-app matches
     // at the same lexical tier even when their bundle mtime is older.
     let deprioritized = (flags & NOISE != 0) || (!installed_app && flags & USER_AREA == 0);
+    let path_only = best >= 4;
     (
+        path_only,
         worst,
+        best,
         sum,
         deprioritized,
         !installed_app,
@@ -352,11 +356,12 @@ impl Word<'_> {
     }
 }
 
-// Worst tier and total tier come first, keeping match quality ahead of
+// Path-only separation, worst tier, best filename tier, and total tier come first,
+// keeping filename+path disambiguated matches ahead of pure parent-path filler,
 // cleanliness, recency, and kind. Width and lexical path stabilize ties.
 #[derive(Eq, PartialEq)]
 struct Ranked<'a> {
-    score: (u8, u16, bool, bool, Reverse<u32>, u8, usize),
+    score: (bool, u8, u8, u16, bool, bool, Reverse<u32>, u8, usize),
     parent: &'a str,
     display: &'a str,
     id: usize,
@@ -712,10 +717,12 @@ impl NameIndex {
                         _ => "local",
                     }
                     .to_owned(),
-                    matched_by: match row.score.0 {
-                        4 => "path",
-                        3 => "pinyin",
-                        _ => "name",
+                    matched_by: if row.score.0 {
+                        "path"
+                    } else if row.score.1 == 3 || row.score.2 == 3 {
+                        "pinyin"
+                    } else {
+                        "name"
                     }
                     .to_owned(),
                     snippet: None,
@@ -762,23 +769,27 @@ impl NameIndex {
             }
         }
         let mut worst = 0;
+        let mut best = if ctx.words.is_empty() { 0 } else { u8::MAX };
         let mut sum = 0;
         for (i, word) in ctx.words.iter().enumerate() {
-            let tier = if let Some((seed, tier)) = seed_tier
+            let (tier, leaf_tier) = if let Some((seed, tier)) = seed_tier
                 && seed == i
             {
-                tier
+                (tier, tier)
             } else if let Some(tier) = self.name_tier(id, word) {
-                tier
+                (tier, tier)
+            } else if let Some((pt, lt)) = slash_path_leaf_tier(parent_folded, name, word.text) {
+                (pt, lt)
             } else if word.matches_path(parent_folded, name) {
-                4
+                (4, 4)
             } else {
                 return;
             };
             worst = worst.max(tier);
+            best = best.min(leaf_tier);
             sum += u16::from(tier);
         }
-        let prefix = rank_prefix(worst, sum, flags, self.mtime[id], kind);
+        let prefix = rank_prefix(worst, best, sum, flags, self.mtime[id], kind);
         if heap.peek().is_some_and(|top| {
             heap.len() == ctx.limit
                 && prefix
@@ -789,6 +800,8 @@ impl NameIndex {
                         top.score.3,
                         top.score.4,
                         top.score.5,
+                        top.score.6,
+                        top.score.7,
                     )
         }) {
             return;
@@ -803,6 +816,8 @@ impl NameIndex {
                 prefix.3,
                 prefix.4,
                 prefix.5,
+                prefix.6,
+                prefix.7,
                 display.chars().count(),
             ),
             parent: self.parent_paths.get(parent_id),
@@ -932,8 +947,12 @@ impl NameIndex {
                 heap
             });
 
-            // Tier-4 parent-path fallback only needed if fewer than `limit` non-path matches were found.
-            if !(merged.len() == limit && merged.peek().is_some_and(|top| top.score.0 < 4)) {
+            // Tier-4 parent-path fallback only needed if fewer than `limit` all-name matches were found.
+            if !(merged.len() == limit
+                && merged
+                    .peek()
+                    .is_some_and(|top| !top.score.0 && top.score.1 < 4))
+            {
                 let parent_word_hit: Vec<bool> = (0..num_parents)
                     .map(|p| find_bytes(self.parent_folded_str(p).as_bytes(), needle).is_some())
                     .collect();
@@ -1133,6 +1152,63 @@ pub(crate) fn contains_path(parent: &str, name: &str, word: &str) -> bool {
     contains_path_with_sep(parent, name, word, cfg!(windows))
 }
 
+fn parent_ends_with_dir(parent: &str, dir_part: &str, windows_sep: bool) -> bool {
+    let trimmed = dir_part.trim_end_matches(|c| c == '/' || (windows_sep && c == '\\'));
+    if trimmed.is_empty() {
+        return true;
+    }
+    let parent_trimmed = parent.trim_end_matches(|c| c == '/' || (windows_sep && c == '\\'));
+    let pbytes = parent_trimmed.as_bytes();
+    let dbytes = trimmed.as_bytes();
+    if pbytes.len() < dbytes.len() {
+        return false;
+    }
+    let start = pbytes.len() - dbytes.len();
+    let matched = if windows_sep {
+        path_bytes_eq(&pbytes[start..], dbytes)
+    } else {
+        &pbytes[start..] == dbytes
+    };
+    if !matched {
+        return false;
+    }
+    start == 0 || matches!(pbytes[start - 1], b'/' | b'\\')
+}
+
+/// Evaluates slash-separated path queries (e.g. `assets/readme/social-preview.png`)
+/// returning `(path_tier, leaf_tier)` when the trailing directory suffix matches
+/// `parent` and the trailing basename segment matches `name`.
+pub(crate) fn slash_path_leaf_tier_with_sep(
+    parent: &str,
+    name: &str,
+    word: &str,
+    windows_sep: bool,
+) -> Option<(u8, u8)> {
+    let sep_idx = word.rfind(|c| c == '/' || (windows_sep && c == '\\'))?;
+    let dir_part = &word[..sep_idx];
+    let leaf_part = &word[sep_idx + 1..];
+    if leaf_part.is_empty() {
+        return None;
+    }
+    let leaf_tier = if name == leaf_part {
+        0
+    } else if name.starts_with(leaf_part) {
+        1
+    } else if find_bytes(name.as_bytes(), leaf_part.as_bytes()).is_some() {
+        2
+    } else {
+        return None;
+    };
+    if parent_ends_with_dir(parent, dir_part, windows_sep) {
+        return Some((2, leaf_tier));
+    }
+    None
+}
+
+pub(crate) fn slash_path_leaf_tier(parent: &str, name: &str, word: &str) -> Option<(u8, u8)> {
+    slash_path_leaf_tier_with_sep(parent, name, word, cfg!(windows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,17 +1260,21 @@ mod tests {
                 continue;
             }
             let mut worst = 0;
+            let mut best = if words.is_empty() { 0 } else { u8::MAX };
             let mut sum = 0;
             let mut matched = true;
             for word in &words {
-                let Some(tier) = index
+                let Some((tier, leaf_tier)) = index
                     .name_tier(id, word)
-                    .or_else(|| word.matches_path(parent_folded, name).then_some(4))
+                    .map(|t| (t, t))
+                    .or_else(|| slash_path_leaf_tier(parent_folded, name, word.text))
+                    .or_else(|| word.matches_path(parent_folded, name).then_some((4, 4)))
                 else {
                     matched = false;
                     break;
                 };
                 worst = worst.max(tier);
+                best = best.min(leaf_tier);
                 sum += u16::from(tier);
             }
             if !matched {
@@ -1202,7 +1282,7 @@ mod tests {
             }
             let (display, _, _) = index.extras(id);
             let display = if display.is_empty() { name } else { display };
-            let prefix = rank_prefix(worst, sum, flags, index.mtime[id], kind);
+            let prefix = rank_prefix(worst, best, sum, flags, index.mtime[id], kind);
             let ranked = Ranked {
                 score: (
                     prefix.0,
@@ -1211,6 +1291,8 @@ mod tests {
                     prefix.3,
                     prefix.4,
                     prefix.5,
+                    prefix.6,
+                    prefix.7,
                     display.chars().count(),
                 ),
                 parent: index.parent_paths.get(parent_id),
@@ -1744,6 +1826,108 @@ mod tests {
             "Start Menu subfolder must not receive INSTALLED_APP boost: {:?}",
             acc_hits.iter().map(|h| &h.path).collect::<Vec<_>>()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_term_and_slash_path_filename_matches_outrank_path_only_and_sort_by_mtime() {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-soa-slash-rank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.sqlite");
+        let (writer, _) = crate::open_write(&db, false).unwrap();
+        let rows = [
+            (
+                "/Users/demo/worktrees/Lumen/older_branch/assets/readme/social-preview.png",
+                "social-preview.png",
+                "file",
+                1_700_000_100_i64,
+            ),
+            (
+                "/Users/demo/worktrees/Lumen/active_branch/assets/readme/social-preview.png",
+                "social-preview.png",
+                "file",
+                1_700_000_900_i64,
+            ),
+            (
+                "/Users/demo/worktrees/Lumen/active_branch/assets/readme/social-preview.png.bak",
+                "social-preview.png.bak",
+                "file",
+                1_700_000_950_i64,
+            ),
+            (
+                "/Users/demo/worktrees/Lumen/Cargo.toml",
+                "Cargo.toml",
+                "file",
+                1_700_000_999_i64,
+            ),
+        ];
+        for (path, display, kind, mtime) in rows {
+            writer
+                .execute(
+                    "INSERT INTO item VALUES(NULL,?1,?2,?3,'local',?4,'','',?5,?6)",
+                    rusqlite::params![
+                        path,
+                        display,
+                        kind,
+                        crate::norm(display),
+                        crate::norm(path),
+                        mtime
+                    ],
+                )
+                .unwrap();
+        }
+        drop(writer);
+        let (_, soa) = NameIndex::load(&db, &AtomicBool::new(false), 64 << 20)
+            .unwrap()
+            .unwrap();
+
+        let multi_q = crate::norm("lumen social-preview.png");
+        let multi_terms = Terms::parse(&multi_q).unwrap();
+        let multi_hits = soa.search(&multi_q, Some(&multi_terms), 10);
+        assert_eq!(multi_hits.len(), 3);
+        assert_eq!(multi_hits[0].matched_by, "name");
+        assert!(
+            multi_hits[0]
+                .path
+                .contains("active_branch/assets/readme/social-preview.png")
+                && multi_hits[0].name == "social-preview.png"
+        );
+        assert!(
+            multi_hits[1]
+                .path
+                .contains("older_branch/assets/readme/social-preview.png")
+        );
+        assert_eq!(multi_hits[2].name, "social-preview.png.bak");
+
+        let slash_q = crate::norm("assets/readme/social-preview.png");
+        let slash_hits = soa.search(&slash_q, Terms::parse(&slash_q).as_ref(), 10);
+        assert_eq!(slash_hits.len(), 3);
+        assert_eq!(slash_hits[0].matched_by, "name");
+        assert!(
+            slash_hits[0]
+                .path
+                .contains("active_branch/assets/readme/social-preview.png")
+                && slash_hits[0].name == "social-preview.png"
+        );
+
+        let slash_sub_q = crate::norm("assets/readme/preview.png");
+        let slash_sub_hits = soa.search(&slash_sub_q, Terms::parse(&slash_sub_q).as_ref(), 10);
+        assert_eq!(slash_sub_hits.len(), 3);
+        assert_eq!(slash_sub_hits[0].matched_by, "name");
+        assert!(
+            slash_sub_hits[0]
+                .path
+                .contains("active_branch/assets/readme/social-preview.png")
+        );
+
+        // Pure parent-only match (`lumen` -> `Lumen/Cargo.toml`) stays classified as weak `path`.
+        let pure_path = soa.search("lumen", None, 10);
+        let cargo = pure_path.iter().find(|h| h.name == "Cargo.toml").unwrap();
+        assert_eq!(cargo.matched_by, "path");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

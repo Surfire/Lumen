@@ -1011,11 +1011,19 @@ def social_preview_html(*, logo_uri: str, screenshot_uri: str) -> str:
   .wordmark {{
     font-size: 40px; font-weight: 800; letter-spacing: -0.025em; color: #F8FAFC;
   }}
+  .os-tags {{
+    display: inline-flex; align-items: center; gap: 8px;
+  }}
   .os-tag {{
     padding: 5px 13px; border-radius: 999px;
     background: rgba(225, 29, 72, 0.16);
     border: 1px solid rgba(251, 113, 133, 0.45);
     color: #FDA4AF; font-size: 13.5px; font-weight: 700; letter-spacing: 0.02em;
+  }}
+  .os-tag-win {{
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #7DD3FC;
   }}
   .tagline {{
     margin-top: 26px;
@@ -1075,17 +1083,20 @@ def social_preview_html(*, logo_uri: str, screenshot_uri: str) -> str:
     <div class="brand-row">
       <img src="{logo_uri}" alt="Lumen Logo">
       <span class="wordmark">Lumen</span>
-      <span class="os-tag">macOS</span>
+      <div class="os-tags">
+        <span class="os-tag">macOS</span>
+        <span class="os-tag os-tag-win">Windows</span>
+      </div>
     </div>
     <h1 class="tagline">
       Millisecond Whole-Disk Search
       <span class="accent">Quick Switch · Free Local AI</span>
     </h1>
-    <p class="subline">Apple Silicon Native · Zero Telemetry · Zero Subscriptions</p>
+    <p class="subline">Native Rust Core · Zero Telemetry · Zero Subscriptions</p>
     <div class="metrics">
       <div class="metric-pill"><span class="dot" style="background:#FB7185"></span>~1 ms / 1.67M files</div>
       <div class="metric-pill"><span class="dot" style="background:#38BDF8"></span>~145 MiB RAM</div>
-      <div class="metric-pill"><span class="dot" style="background:#A78BFA"></span>9 MB Rust + Swift</div>
+      <div class="metric-pill"><span class="dot" style="background:#A78BFA"></span>Rust + Swift / Win32</div>
       <div class="metric-pill"><span class="dot" style="background:#34D399"></span>MIT Open Source</div>
     </div>
   </section>
@@ -1124,6 +1135,12 @@ def optimize_pngs(paths: list[Path], max_bytes: int = 750 * 1024) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Capture genuine offscreen Lumen.app README & OG preview assets.")
     parser.add_argument("--keep-tmp", action="store_true", help="Keep temporary capture workspace for inspection")
+    parser.add_argument(
+        "--only",
+        choices=["all", "social-preview"],
+        default="all",
+        help="Render all README assets or only social-preview.png",
+    )
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -1233,6 +1250,8 @@ def main() -> int:
                 },
             ]
         }
+        if args.only == "social-preview":
+            manifest["scenarios"] = [s for s in manifest["scenarios"] if s["name"] == "hero-en"]
         manifest_path = work_dir / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -1263,73 +1282,79 @@ def main() -> int:
         logo_uri = data_uri(repo_root / "assets/readme/lumen-logo.png")
         readme_assets = repo_root / "assets/readme"
 
-        cards = [
-            (
-                "search-dark.html",
-                readme_assets / "search-dark.png",
-                2200,
-                1320,
-                search_card_html(
-                    dark=True,
-                    title="全格式统一视觉预览 · PDF 匹配页高亮直达（实机截图）",
-                    subtitle="⌘Y 面板内嵌预览 · 空格 独立悬浮窗 · Markdown / Word / Excel / 代码离线渲染",
-                    badge="⌘Y 内嵌预览 · 空格 独立浮窗",
-                    screenshot_uri=data_uri(raw_dir / "raw-search-dark.png"),
-                ),
-            ),
-            (
-                "search-light.html",
-                readme_assets / "search-light.png",
-                2200,
-                1320,
-                search_card_html(
-                    dark=False,
-                    title="Tab 目录作用域 &amp; 多工作表 Excel 离线预览（实机截图）",
-                    subtitle="浅色模式自适应 · Tab 锁定目录面包屑下钻 · 多工作表自动切换与实时高亮",
-                    badge="Tab 目录作用域 · ⌘Y 多表预览",
-                    screenshot_uri=data_uri(raw_dir / "raw-search-light.png"),
-                ),
-            ),
-            (
-                "lumen-hero-zh.html",
-                readme_assets / "lumen-hero-zh.png",
-                2400,
-                860,
-                hero_html(
-                    lang_badge="macOS 原生 · Apple Silicon · Rust + AppKit/SwiftUI",
-                    headline_line1="秒搜百万文件，",
-                    headline_line2="掌管效率工作流。",
-                    subtitle="全盘毫秒检索、文件弹窗秒切、划词直通与离线本地 AI，都在一个快捷键里。",
-                    pills=[
-                        ("⚡", "~1 ms / 167 万文件"),
-                        ("📁", "Quick Switch 弹窗秒切"),
-                        ("✨", "划词直通 · 离线 AI"),
-                    ],
-                    caption="Lumen.app 实机截图 · 全拼毫秒检索 &amp; Markdown 离线插图预览",
-                    logo_uri=logo_uri,
-                    screenshot_uri=data_uri(raw_dir / "raw-hero-zh.png"),
-                ),
-            ),
-            (
-                "lumen-hero-en.html",
-                readme_assets / "lumen-hero-en.png",
-                2400,
-                860,
-                hero_html(
-                    lang_badge="Native macOS · Apple Silicon · Rust + AppKit/SwiftUI",
-                    headline_line1="Search Millions in 1 ms.",
-                    headline_line2="Run Native Workflows.",
-                    subtitle="Instant whole-disk lookup, Open/Save Quick Switch, selection pass-through, and private offline AI—behind one shortcut.",
-                    pills=[
-                        ("⚡", "~1 ms / 1.67M Files"),
-                        ("📁", "Dialog Quick Switch"),
-                        ("✨", "Selection &amp; Local AI"),
-                    ],
-                    caption="Genuine Lumen.app Capture · Matched-Page PDF Highlight",
-                    logo_uri=logo_uri,
-                    screenshot_uri=data_uri(raw_dir / "raw-hero-en.png"),
-                ),
-            ),
+        cards = []
+        if args.only == "all":
+            cards.extend(
+                [
+                    (
+                        "search-dark.html",
+                        readme_assets / "search-dark.png",
+                        2200,
+                        1320,
+                        search_card_html(
+                            dark=True,
+                            title="全格式统一视觉预览 · PDF 匹配页高亮直达（实机截图）",
+                            subtitle="⌘Y 面板内嵌预览 · 空格 独立悬浮窗 · Markdown / Word / Excel / 代码离线渲染",
+                            badge="⌘Y 内嵌预览 · 空格 独立浮窗",
+                            screenshot_uri=data_uri(raw_dir / "raw-search-dark.png"),
+                        ),
+                    ),
+                    (
+                        "search-light.html",
+                        readme_assets / "search-light.png",
+                        2200,
+                        1320,
+                        search_card_html(
+                            dark=False,
+                            title="Tab 目录作用域 &amp; 多工作表 Excel 离线预览（实机截图）",
+                            subtitle="浅色模式自适应 · Tab 锁定目录面包屑下钻 · 多工作表自动切换与实时高亮",
+                            badge="Tab 目录作用域 · ⌘Y 多表预览",
+                            screenshot_uri=data_uri(raw_dir / "raw-search-light.png"),
+                        ),
+                    ),
+                    (
+                        "lumen-hero-zh.html",
+                        readme_assets / "lumen-hero-zh.png",
+                        2400,
+                        860,
+                        hero_html(
+                            lang_badge="macOS 原生 · Apple Silicon · Rust + AppKit/SwiftUI",
+                            headline_line1="秒搜百万文件，",
+                            headline_line2="掌管效率工作流。",
+                            subtitle="全盘毫秒检索、文件弹窗秒切、划词直通与离线本地 AI，都在一个快捷键里。",
+                            pills=[
+                                ("⚡", "~1 ms / 167 万文件"),
+                                ("📁", "Quick Switch 弹窗秒切"),
+                                ("✨", "划词直通 · 离线 AI"),
+                            ],
+                            caption="Lumen.app 实机截图 · 全拼毫秒检索 &amp; Markdown 离线插图预览",
+                            logo_uri=logo_uri,
+                            screenshot_uri=data_uri(raw_dir / "raw-hero-zh.png"),
+                        ),
+                    ),
+                    (
+                        "lumen-hero-en.html",
+                        readme_assets / "lumen-hero-en.png",
+                        2400,
+                        860,
+                        hero_html(
+                            lang_badge="Native macOS · Apple Silicon · Rust + AppKit/SwiftUI",
+                            headline_line1="Search Millions in 1 ms.",
+                            headline_line2="Run Native Workflows.",
+                            subtitle="Instant whole-disk lookup, Open/Save Quick Switch, selection pass-through, and private offline AI—behind one shortcut.",
+                            pills=[
+                                ("⚡", "~1 ms / 1.67M Files"),
+                                ("📁", "Dialog Quick Switch"),
+                                ("✨", "Selection &amp; Local AI"),
+                            ],
+                            caption="Genuine Lumen.app Capture · Matched-Page PDF Highlight",
+                            logo_uri=logo_uri,
+                            screenshot_uri=data_uri(raw_dir / "raw-hero-en.png"),
+                        ),
+                    ),
+                ]
+            )
+        cards.append(
             (
                 "social-preview.html",
                 readme_assets / "social-preview.png",
@@ -1339,8 +1364,8 @@ def main() -> int:
                     logo_uri=logo_uri,
                     screenshot_uri=data_uri(raw_dir / "raw-hero-en.png"),
                 ),
-            ),
-        ]
+            )
+        )
 
         batch_jobs = []
         out_paths = []

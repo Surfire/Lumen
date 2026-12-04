@@ -14,6 +14,7 @@ final class LauncherInlinePreview: ObservableObject {
 
     @Published private(set) var state: InlinePreviewState = .closed
     @Published private(set) var hit: SearchHit?
+    @Published var isPinned = false
     private(set) var image: NSImage?
     weak var activeWebContainer: DocumentWebPreviewContainer?
     var onQuickLookReady: (() -> Void)?
@@ -90,7 +91,8 @@ final class LauncherInlinePreview: ObservableObject {
         }
     }
 
-    @discardableResult func close() -> Bool {
+    @discardableResult func close(clearPin: Bool = true) -> Bool {
+        if clearPin { isPinned = false }
         guard hit != nil else { return false }
         hit = nil
         activeWebContainer = nil

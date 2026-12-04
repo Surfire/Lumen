@@ -20,6 +20,7 @@
 <p align="center">
   <strong>English</strong> ·
   <a href="README.md">简体中文</a> ·
+  <a href="https://github.com/Surfire/Lumen/wiki">Wiki Docs</a> ·
   <a href="https://surfire.github.io/Lumen/">Website</a> ·
   <a href="https://github.com/Surfire/Lumen/discussions">Discussions</a>
 </p>
@@ -282,7 +283,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.
 ### 5. Further Documentation & Verification Gates
 
 - **Site & Community**: [Landing Page](https://surfire.github.io/Lumen/) · [GitHub Discussions](https://github.com/Surfire/Lumen/discussions) · [Contributing Guide](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
-- **User Guides**: [Offline Semantics](docs/offline-gemma.md) · [Multimodal Image Search](docs/offline-image-search.md) · [Translation & Q&A Providers](docs/TRANSLATION.md) · [Upgrading & Rollback](docs/UPGRADING.md)
+- **User Guides**: [Full User Wiki](https://github.com/Surfire/Lumen/wiki) ([in-repo source](wiki/Home.md)) · [Offline Semantics](docs/offline-gemma.md) · [Multimodal Image Search](docs/offline-image-search.md) · [Translation & Q&A Providers](docs/TRANSLATION.md) · [Upgrading & Rollback](docs/UPGRADING.md)
 - **Engineering & Benchmarks**: [Architecture](docs/ARCHITECTURE.md) · [Benchmark Protocol](docs/BENCHMARK.md) · [Compatibility](docs/COMPATIBILITY.md) · [Releasing Guide](docs/RELEASING.md) · [Changelog](CHANGELOG.md) · [Third-Party Licenses](THIRD_PARTY.md)
 
 <details>

@@ -116,13 +116,20 @@ struct SearchWindow: View {
                                        chinese: model.zh, copy: copyDefinition, close: closeDefinition)
             case (.search, .contextMenu):
                 contextRows
-            case (.search, .inlinePreview(let hit)):
+            case (.search, .inlinePreview), (.search, .inlinePreviewStandby):
                 HStack(spacing: 0) {
                     results
                     Divider()
                     VStack(alignment: .leading, spacing: 7) {
                         HStack(spacing: 6) {
-                            Text(hit.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                            let previewTitle: String = {
+                                switch state.overlay {
+                                case .inlinePreview(let hit): return hit.name
+                                case .inlinePreviewStandby(let title): return title
+                                default: return ""
+                                }
+                            }()
+                            Text(previewTitle).font(.headline).lineLimit(1).truncationMode(.middle)
                             Spacer(minLength: 2)
                             Button(action: closeInlinePreview) {
                                 Image(systemName: "xmark.circle")
@@ -130,14 +137,23 @@ struct SearchWindow: View {
                             .buttonStyle(.borderless)
                             .accessibilityLabel(model.t("关闭预览", "Close Preview"))
                         }
-                        MacInlinePreviewView(
-                            state: inlinePreview.state,
-                            image: inlinePreview.image,
-                            language: model.zh ? .simplifiedChinese : .english,
-                            onWebContainerReady: { [weak inlinePreview] container in
-                                inlinePreview?.activeWebContainer = container
-                            }
-                        )
+                        if case .inlinePreview = state.overlay {
+                            MacInlinePreviewView(
+                                state: inlinePreview.state,
+                                image: inlinePreview.image,
+                                language: model.zh ? .simplifiedChinese : .english,
+                                onWebContainerReady: { [weak inlinePreview] container in
+                                    inlinePreview?.activeWebContainer = container
+                                }
+                            )
+                        } else {
+                            Spacer(minLength: 0)
+                            Text(model.t("此条目不支持内嵌预览", "Inline preview is not available for this item."))
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                            Spacer(minLength: 0)
+                        }
                     }
                     .padding(12)
                     .frame(width: 410)
@@ -366,7 +382,7 @@ struct SearchWindow: View {
     }
 
     private func escapeHintLabel(overlay: PanelOverlay) -> String {
-        if case .inlinePreview = overlay { return model.t("关闭预览", "Close Preview") }
+        if overlay.isInlinePreview { return model.t("关闭预览", "Close Preview") }
         if case .contextMenu = overlay { return model.t("关闭操作", "Close Actions") }
         if model.activeScopedDirectory != nil && model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return model.t("退出目录", "Exit Folder")

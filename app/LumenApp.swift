@@ -55,7 +55,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     let windowManagement: WindowManagement
     let scriptCatalog: LauncherScriptCatalog
     let inlinePreview: LauncherInlinePreview
-    private var inlinePreviewPinned = false
     private var inlinePreviewFollowTask: Task<Void, Never>?
     let imageSearch: LauncherImageSearch
     let clipboard: ClipboardManager
@@ -209,7 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     self.revealPathInFinder(path)
                 }
             default:
-                break
+                if action == .preview { _ = self.closeInlinePreview() }
             }
         }
         let content = SearchBackdrop()
@@ -1155,12 +1154,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func resetInlinePreview(clearPin: Bool) -> Bool {
         inlinePreviewFollowTask?.cancel()
         inlinePreviewFollowTask = nil
-        if clearPin { inlinePreviewPinned = false }
-        return inlinePreview.close()
+        return inlinePreview.close(clearPin: clearPin)
     }
 
     @discardableResult func closeInlinePreview() -> Bool {
-        let hadPin = inlinePreviewPinned
+        let hadPin = inlinePreview.isPinned
         let closed = resetInlinePreview(clearPin: true)
         guard closed || hadPin else { return false }
         updatePresentation()
@@ -1187,7 +1185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             contextActions.close()
             updatePresentation()
             return
-        case .inlinePreview:
+        case .inlinePreview, .inlinePreviewStandby:
             closeInlinePreview()
             return
         case .none:
@@ -2161,7 +2159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func refreshInlinePreview() {
         let previewed = inlinePreview.hit
-        guard previewed != nil || inlinePreviewPinned else { return }
+        guard previewed != nil || inlinePreview.isPinned else { return }
         guard commands.visibleExecution == nil, commands.definition == nil, !model.scopePending else {
             resetInlinePreview(clearPin: true)
             return
@@ -2179,24 +2177,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 }
                 return
             }
-            if inlinePreviewPinned {
+            if inlinePreview.isPinned {
                 // Cancel any active cloud hydration immediately when moving away from a placeholder.
                 if case .downloading = inlinePreview.state {
-                    _ = inlinePreview.close()
+                    _ = inlinePreview.close(clearPin: false)
                 }
                 inlinePreviewFollowTask?.cancel()
                 inlinePreviewFollowTask = nil
-                guard LauncherInlinePreview.kind(hit) != nil,
+                guard let kind = LauncherInlinePreview.kind(hit),
                       hit.isResident || hit.isPlaceholder else {
-                    _ = inlinePreview.close()
+                    _ = inlinePreview.close(clearPin: false)
+                    return
+                }
+                let query = model.query
+                if hit.isPlaceholder && !hit.isResident {
+                    // Transition immediately to non-hydrating unavailable state so the pane
+                    // neither flashes the prior local file nor races an immediate explicit Cmd+Y.
+                    inlinePreview.show(hit, kind: kind, allowCloudDownload: false, query: query)
+                    updatePresentation()
                     return
                 }
                 let targetID = hit.id
-                let query = model.query
                 inlinePreviewFollowTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(60))
                     guard !Task.isCancelled, let self, self.searchPresented,
-                          self.inlinePreviewPinned, !self.model.scopePending,
+                          self.inlinePreview.isPinned, !self.model.scopePending,
                           case .file(let current) = self.model.selectedResult,
                           current.id == targetID,
                           self.model.containsCurrentFile(current),
@@ -2218,8 +2223,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     model.selectedID == previewed?.id && previewed.map(model.hits.contains) == true) {
             inlinePreviewFollowTask?.cancel()
             inlinePreviewFollowTask = nil
-            _ = inlinePreview.close()
-            if model.hits.isEmpty { inlinePreviewPinned = false }
+            _ = inlinePreview.close(clearPin: model.hits.isEmpty)
         }
         // Hydration itself can trigger a watch refresh. If the selected row is
         // unchanged, wait for its refreshed metadata instead of cancelling sync.
@@ -2239,19 +2243,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         // When pinned inline preview paused on a cloud-only file without hydrating, an explicit
         // Cmd+Y upgrades that item to download and preview instead of closing the pane.
         if !native, allowCloudDownload,
-           case .unavailable(let item, .notLocal) = inlinePreview.state,
-           item.id == hit.path,
            let kind = LauncherInlinePreview.kind(hit) {
-            inlinePreviewFollowTask?.cancel()
-            inlinePreviewFollowTask = nil
-            inlinePreviewPinned = true
-            _ = inlinePreview.close()
-            inlinePreview.show(hit, kind: kind, allowCloudDownload: true, query: model.query)
-            updatePresentation()
-            return
+            let needsCloudUpgrade: Bool = {
+                if case .unavailable(let item, .notLocal) = inlinePreview.state, item.id == hit.path {
+                    return true
+                }
+                if inlinePreview.isPinned, hit.isPlaceholder, !hit.isResident {
+                    if inlinePreview.hit?.path != hit.path { return true }
+                    if case .loading(let item) = inlinePreview.state, item.id == hit.path { return true }
+                }
+                return false
+            }()
+            if needsCloudUpgrade {
+                inlinePreviewFollowTask?.cancel()
+                inlinePreviewFollowTask = nil
+                inlinePreview.isPinned = true
+                _ = inlinePreview.close(clearPin: false)
+                inlinePreview.show(hit, kind: kind, allowCloudDownload: true, query: model.query)
+                updatePresentation()
+                return
+            }
         }
         if closeInlinePreview() { return }
-        if !native { inlinePreviewPinned = true }
         previewFile(hit, forceWindow: native, allowCloudDownload: allowCloudDownload)
     }
 
@@ -2266,7 +2279,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if inlinePreview.hit == hit {
                 _ = resetInlinePreview(clearPin: true)
             } else {
-                inlinePreviewPinned = true
+                inlinePreview.isPinned = true
                 inlinePreview.show(hit, kind: kind, allowCloudDownload: allowCloudDownload, query: model.query)
             }
             updatePresentation()

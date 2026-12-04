@@ -127,6 +127,16 @@ final class L10n {
         }
     }
 
+    static func pick(_ zh: String, _ en: String, chinese: Bool) -> String {
+        let target = current
+        switch target {
+        case .en, .zhHans:
+            return chinese ? zh : en
+        default:
+            return pick(zh, en, locale: target)
+        }
+    }
+
     private static func localesDirectory() -> URL? {
         if let res = Bundle.main.resourceURL?.appendingPathComponent("locales", isDirectory: true),
            FileManager.default.fileExists(atPath: res.appendingPathComponent("en.json").path) {

@@ -532,7 +532,7 @@ struct LauncherCommandOutputCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en) }
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
 }
 
 @MainActor
@@ -577,7 +577,7 @@ struct LauncherDefinitionCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en) }
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
 }
 
 @MainActor
@@ -790,7 +790,7 @@ struct LauncherCommandCard: View {
         }
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en) }
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
 }
 
 // A native non-editable text view preserves wrapping and text selection.

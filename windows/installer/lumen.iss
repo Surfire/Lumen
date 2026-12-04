@@ -1,4 +1,4 @@
-; Lumen for Windows - Inno Setup 6 Installer Script
+﻿; Lumen for Windows - Inno Setup 6.5+ Installer Script
 ; Per-user, zero-UAC by default ({localappdata}\Programs\Lumen).
 ; Override defaults via ISCC /D flags, e.g.:
 ;   ISCC.exe /DMyAppVersion=0.8.0 /DMySourceExe=..\target\release\lumen-win.exe /DMyOutputDir=..\dist lumen.iss
@@ -39,17 +39,76 @@ OutputBaseFilename=Lumen-{#MyAppVersion}-win64-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+LanguageDetectionMethod=uilanguage
+ShowLanguageDialog=no
 AppMutex=Local\LumenWinLauncher
 CloseApplications=yes
 CloseApplicationsFilter=lumen-win.exe
 RestartApplications=yes
 
 [Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
+; First entry ("en") is the automatic fallback when Windows UI language is outside the 8 supported locales.
+Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "zh_Hans"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "zh_Hant"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
+Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
+Name: "ko"; MessagesFile: "compiler:Languages\Korean.isl"
+Name: "fr"; MessagesFile: "compiler:Languages\French.isl"
+Name: "de"; MessagesFile: "compiler:Languages\German.isl"
+Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
+
+[CustomMessages]
+en.StartupGroup=Startup:
+en.LaunchOnLogin=Launch Lumen automatically when signing in to Windows
+en.UninstallLumen=Uninstall Lumen
+en.WebView2MissingLine1=Microsoft Edge WebView2 Evergreen Runtime was not detected on this system.
+en.WebView2MissingLine2=Lumen uses WebView2 to display its search launcher and Settings UI. Installation will proceed normally, and you can install the runtime afterwards from Microsoft or via:
+
+zh_Hans.StartupGroup=启动项：
+zh_Hans.LaunchOnLogin=登录 Windows 时自动启动 Lumen
+zh_Hans.UninstallLumen=卸载 Lumen
+zh_Hans.WebView2MissingLine1=未检测到 Microsoft Edge WebView2 Evergreen 运行时。
+zh_Hans.WebView2MissingLine2=Lumen 需要 WebView2 运行时来显示搜索启动器与设置界面。安装将继续进行，完成后你可从微软官网安装，或运行以下命令安装：
+
+zh_Hant.StartupGroup=啟動項目：
+zh_Hant.LaunchOnLogin=登入 Windows 時自動啟動 Lumen
+zh_Hant.UninstallLumen=解除安裝 Lumen
+zh_Hant.WebView2MissingLine1=未偵測到 Microsoft Edge WebView2 Evergreen 執行階段。
+zh_Hant.WebView2MissingLine2=Lumen 需要 WebView2 執行階段以顯示搜尋啟動器與設定介面。安裝將繼續進行，完成後你可從 Microsoft 官網安裝，或執行下列指令安裝：
+
+ja.StartupGroup=スタートアップ:
+ja.LaunchOnLogin=Windows にサインインするときに Lumen を自動起動する
+ja.UninstallLumen=Lumen をアンインストール
+ja.WebView2MissingLine1=このシステムで Microsoft Edge WebView2 Evergreen ランタイムが検出されませんでした。
+ja.WebView2MissingLine2=Lumen は検索ランチャーと設定画面の表示に WebView2 を使用します。インストールは通常どおり続行されます。完了後、Microsoft の公式サイトまたは次のコマンドからランタイムをインストールしてください:
+
+ko.StartupGroup=시작 프로그램:
+ko.LaunchOnLogin=Windows에 로그인할 때 Lumen 자동 실행
+ko.UninstallLumen=Lumen 제거
+ko.WebView2MissingLine1=이 시스템에서 Microsoft Edge WebView2 Evergreen 런타임이 감지되지 않았습니다.
+ko.WebView2MissingLine2=Lumen은 검색 런처와 설정 UI를 표시하기 위해 WebView2를 사용합니다. 설치는 정상적으로 계속되며, 설치 후 Microsoft 공식 사이트 또는 다음 명령으로 런타임을 설치할 수 있습니다:
+
+fr.StartupGroup=Démarrage :
+fr.LaunchOnLogin=Lancer Lumen automatiquement à la connexion Windows
+fr.UninstallLumen=Désinstaller Lumen
+fr.WebView2MissingLine1=Microsoft Edge WebView2 Evergreen Runtime n'a pas été détecté sur ce système.
+fr.WebView2MissingLine2=Lumen utilise WebView2 pour afficher son lanceur de recherche et ses paramètres. L'installation va se poursuivre normalement et vous pourrez installer le runtime ensuite depuis Microsoft ou via :
+
+de.StartupGroup=Autostart:
+de.LaunchOnLogin=Lumen automatisch bei der Windows-Anmeldung starten
+de.UninstallLumen=Lumen deinstallieren
+de.WebView2MissingLine1=Microsoft Edge WebView2 Evergreen Runtime wurde auf diesem System nicht gefunden.
+de.WebView2MissingLine2=Lumen verwendet WebView2 für die Anzeige des Such-Launchers und der Einstellungen. Die Installation wird normal fortgesetzt; die Runtime kann anschließend von Microsoft oder per Befehl installiert werden:
+
+es.StartupGroup=Inicio:
+es.LaunchOnLogin=Iniciar Lumen automáticamente al iniciar sesión en Windows
+es.UninstallLumen=Desinstalar Lumen
+es.WebView2MissingLine1=No se detectó Microsoft Edge WebView2 Evergreen Runtime en este sistema.
+es.WebView2MissingLine2=Lumen utiliza WebView2 para mostrar su lanzador de búsqueda y la configuración. La instalación continuará con normalidad y podrás instalar el runtime después desde Microsoft o mediante:
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "launchonlogin"; Description: "Launch Lumen automatically when signing in to Windows"; GroupDescription: "Startup:"; Flags: checkedonce
+Name: "launchonlogin"; Description: "{cm:LaunchOnLogin}"; GroupDescription: "{cm:StartupGroup}"; Flags: checkedonce
 
 [Files]
 Source: "{#MySourceExe}"; DestDir: "{app}"; DestName: "lumen-win.exe"; Flags: ignoreversion
@@ -57,7 +116,7 @@ Source: "..\..\scripts\gemma-assets.json"; DestDir: "{app}"; DestName: "gemma-as
 
 [Icons]
 Name: "{group}\Lumen"; Filename: "{app}\lumen-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\lumen-win.exe"
-Name: "{group}\Uninstall Lumen"; Filename: "{uninstallexe}"
+Name: "{group}\{cm:UninstallLumen}"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\Lumen"; Filename: "{app}\lumen-win.exe"; WorkingDir: "{app}"; IconFilename: "{app}\lumen-win.exe"; Tasks: desktopicon
 
 [Registry]
@@ -121,9 +180,8 @@ begin
   if (not WizardSilent()) and (not IsWebView2Installed()) then
   begin
     SuppressibleMsgBox(
-      'Microsoft Edge WebView2 Evergreen Runtime was not detected on this system.' + #13#10 + #13#10 +
-      'Lumen uses WebView2 to display its search launcher and Settings UI. Installation will proceed normally, ' +
-      'and you can install the runtime afterwards from Microsoft or via:' + #13#10 +
+      CustomMessage('WebView2MissingLine1') + #13#10 + #13#10 +
+      CustomMessage('WebView2MissingLine2') + #13#10 +
       '  winget install Microsoft.EdgeWebView2Runtime',
       mbInformation,
       MB_OK,

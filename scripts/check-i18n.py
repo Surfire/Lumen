@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Verify Lumen localization integrity across installer, Winget manifests, and app catalogs."""
+import json
+from pathlib import Path
+import re
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SUPPORTED_LOCALES = ("en", "zh-Hans", "zh-Hant", "ja", "ko", "fr", "de", "es")
+ISS_LANGUAGES = ("en", "zh_Hans", "zh_Hant", "ja", "ko", "fr", "de", "es")
+ISS_CUSTOM_KEYS = (
+    "StartupGroup",
+    "LaunchOnLogin",
+    "UninstallLumen",
+    "WebView2MissingLine1",
+    "WebView2MissingLine2",
+)
+WINGET_LOCALES = ("en-US", "zh-CN", "zh-TW", "ja-JP", "ko-KR", "fr-FR", "de-DE", "es-ES")
+PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+
+
+def check_inno_installer(errors: list[str]) -> None:
+    iss_path = REPO_ROOT / "windows" / "installer" / "lumen.iss"
+    raw = iss_path.read_bytes()
+    if not raw.startswith(b"\xef\xbb\xbf"):
+        errors.append(f"{iss_path.relative_to(REPO_ROOT)}: must start with UTF-8 BOM for Inno Setup 6 Unicode messages")
+    text = raw.decode("utf-8-sig")
+
+    if "LanguageDetectionMethod=uilanguage" not in text:
+        errors.append("lumen.iss: missing LanguageDetectionMethod=uilanguage")
+    if "ShowLanguageDialog=no" not in text:
+        errors.append("lumen.iss: missing ShowLanguageDialog=no")
+
+    lang_matches = re.findall(r'^Name:\s*"([^"]+)";\s*MessagesFile:', text, flags=re.MULTILINE)
+    if tuple(lang_matches) != ISS_LANGUAGES:
+        errors.append(f"lumen.iss: [Languages] expected {ISS_LANGUAGES}, got {tuple(lang_matches)}")
+
+    custom_entries = set(
+        re.findall(r"^([a-zA-Z_]+)\.([A-Za-z0-9_]+)=", text, flags=re.MULTILINE)
+    )
+    for lang in ISS_LANGUAGES:
+        for key in ISS_CUSTOM_KEYS:
+            if (lang, key) not in custom_entries:
+                errors.append(f"lumen.iss: missing [CustomMessages] entry {lang}.{key}")
+
+    if 'Description: "Launch Lumen' in text or 'Name: "{group}\\Uninstall Lumen"' in text:
+        errors.append("lumen.iss: found unlocalized hardcoded task/icon string")
+    if "Microsoft Edge WebView2 Evergreen Runtime was not detected" in text.split("[Code]", 1)[-1]:
+        errors.append("lumen.iss: [Code] section still contains hardcoded WebView2 message")
+
+
+def check_winget_manifests(errors: list[str]) -> None:
+    base = REPO_ROOT / "windows" / "installer" / "winget" / "manifests" / "l" / "Lumen" / "Lumen"
+    versions = sorted(p for p in base.iterdir() if p.is_dir())
+    if not versions:
+        errors.append("winget: no manifest version directory found")
+        return
+    latest = versions[-1]
+    installer_yaml = (latest / "Lumen.Lumen.installer.yaml").read_text(encoding="utf-8")
+    if re.search(r"InstallerSha256:\s*0{64}", installer_yaml):
+        errors.append(f"winget: {latest.name}/Lumen.Lumen.installer.yaml has placeholder all-zero SHA-256")
+    for locale in WINGET_LOCALES:
+        path = latest / f"Lumen.Lumen.locale.{locale}.yaml"
+        if not path.is_file():
+            errors.append(f"winget: missing locale manifest {path.relative_to(REPO_ROOT)}")
+            continue
+        content = path.read_text(encoding="utf-8")
+        if f"PackageLocale: {locale}" not in content:
+            errors.append(f"winget: {path.name} does not declare PackageLocale: {locale}")
+        if f"PackageVersion: {latest.name}" not in content:
+            errors.append(f"winget: {path.name} does not match PackageVersion: {latest.name}")
+
+
+def check_locale_catalogs(errors: list[str]) -> None:
+    locales_dir = REPO_ROOT / "locales"
+    if not locales_dir.is_dir():
+        return
+    en_path = locales_dir / "en.json"
+    if not en_path.is_file():
+        errors.append("locales: missing canonical locales/en.json")
+        return
+    en_data = json.loads(en_path.read_text(encoding="utf-8"))
+    if not isinstance(en_data, dict) or not en_data:
+        errors.append("locales/en.json: must be a non-empty JSON object")
+        return
+    en_keys = set(en_data.keys())
+    en_placeholders = {k: sorted(PLACEHOLDER_RE.findall(str(v))) for k, v in en_data.items()}
+
+    for locale in SUPPORTED_LOCALES:
+        path = locales_dir / f"{locale}.json"
+        if not path.is_file():
+            errors.append(f"locales: missing {path.relative_to(REPO_ROOT)}")
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            errors.append(f"locales/{locale}.json: must be a JSON object")
+            continue
+        keys = set(data.keys())
+        missing = sorted(en_keys - keys)
+        extra = sorted(keys - en_keys)
+        if missing:
+            errors.append(f"locales/{locale}.json: missing {len(missing)} key(s): {', '.join(missing[:8])}")
+        if extra:
+            errors.append(f"locales/{locale}.json: {len(extra)} unknown key(s): {', '.join(extra[:8])}")
+        for key in sorted(en_keys & keys):
+            val = data[key]
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"locales/{locale}.json: key '{key}' must be a non-empty string")
+                continue
+            got = sorted(PLACEHOLDER_RE.findall(val))
+            if got != en_placeholders[key]:
+                errors.append(
+                    f"locales/{locale}.json: placeholder mismatch for '{key}': expected {en_placeholders[key]}, got {got}"
+                )
+
+    # Scan Swift, Rust (Windows), and WebView2 UI code for static key references.
+    used_keys: set[str] = set()
+    scan_specs = [
+        (REPO_ROOT / "app", "*.swift", re.compile(r'L10n\.t\(\s*"([^"]+)"')),
+        (REPO_ROOT / "windows" / "src", "*.rs", re.compile(r'i18n::t(?:_fmt)?\([^,]+,\s*"([^"]+)"')),
+        (REPO_ROOT / "windows" / "ui", "*.html", re.compile(r'data-i18n(?:-(?:aria|title|placeholder))?="([^"]+)"')),
+        (REPO_ROOT / "windows" / "ui", "*.js", re.compile(r'\btKey\(\s*"([^"]+)"')),
+    ]
+    for root, glob_pat, regex in scan_specs:
+        if not root.is_dir():
+            continue
+        for file_path in sorted(root.glob(glob_pat)):
+            text = file_path.read_text(encoding="utf-8")
+            for match in regex.finditer(text):
+                key = match.group(1)
+                used_keys.add(key)
+                if key not in en_keys:
+                    errors.append(f"{file_path.relative_to(REPO_ROOT)}: references unknown i18n key '{key}'")
+
+
+def main() -> int:
+    errors: list[str] = []
+    check_inno_installer(errors)
+    check_winget_manifests(errors)
+    check_locale_catalogs(errors)
+    if errors:
+        print("i18n verification FAILED:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    print("i18n verification OK (installer + Winget" + (" + 8 locale catalogs" if (REPO_ROOT / "locales").is_dir() else "") + ")")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

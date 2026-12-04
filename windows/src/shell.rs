@@ -33,8 +33,9 @@ use crate::protocol::{
     ContentScopePreviewView, ContextActionItem, ExternalVolumeView, FileDiagnosisView,
     FileDialogBanner, HostToUi, HotKeyStatusView, ImageOcrStatusView, IndexScopeView,
     LocalGemmaStatusView, MftStatusView, MftVolumeView, OverlayState, PanelGeometry,
-    PreviewUiState, QuickSwitchFolder, ResultKind, ResultRow, ScopeBreadcrumb, ScriptOutputView,
-    SettingsSnapshot, TranslationProviderView, TranslationStateView, UiToHost, UpdateStatusView,
+    PreviewUiState, QuickSwitchFolder, RagCitationView, ResultKind, ResultRow, ScopeBreadcrumb,
+    ScriptOutputView, SettingsSnapshot, TranslationProviderView, TranslationStateView, UiToHost,
+    UpdateStatusView,
 };
 use crate::quick_switch::{
     DialogAdapter, DialogContext, DialogKind, SwitchOutcome, open_explorer_folders,
@@ -50,6 +51,8 @@ use crate::selection::{
 };
 use crate::settings::{UpdateChannel, WinSettings, get_launch_at_login};
 use crate::snippets::{SnippetLibrary, expand_template_now};
+#[cfg(windows)]
+use crate::translation::stream_prompt_grounded;
 use crate::translation::{stream_prompt, validate_endpoint};
 use crate::updater::{
     UpdateCheckOutcome, WindowsReleaseManifest, is_newer_version, localize_updater_error,
@@ -223,6 +226,9 @@ pub enum HostEffect {
         mode: String,
         text: String,
         target_lang: String,
+        grounded_context: Option<String>,
+        citations: Vec<RagCitationView>,
+        rag_notice: Option<String>,
         provider: TranslationProviderView,
         api_key: Option<String>,
         can_replace: bool,
@@ -1563,6 +1569,11 @@ impl HostCore {
             }
             UiToHost::PreviewSheetSelect { index } => self.handle_preview_sheet_select(index),
             UiToHost::PreviewPdfPage { page } => self.handle_preview_pdf_page(page),
+            UiToHost::OpenCitationPreview {
+                path,
+                query,
+                pdf_page,
+            } => self.handle_open_citation_preview(path, query, pdf_page),
             UiToHost::HydrateAndPreview { path, floating } => {
                 if floating {
                     self.open_floating_preview_for_path(path, true)
@@ -3589,6 +3600,53 @@ impl HostCore {
         ]
     }
 
+    fn handle_open_citation_preview(
+        &mut self,
+        path: String,
+        query: String,
+        pdf_page: Option<u32>,
+    ) -> Vec<HostEffect> {
+        self.preview_sheet_index = 0;
+        self.preview_pdf_page = pdf_page.map(|p| p.max(1) as usize).unwrap_or(0);
+        if let Some(reason) =
+            unsupported_quicklook_preview_reason_localized(Path::new(&path), &self.locale)
+        {
+            self.cancel_preview_render();
+            let state = PreviewUiState::Unavailable {
+                path: path.clone(),
+                reason,
+            };
+            self.overlay = OverlayState::InlinePreview { path };
+            self.preview_state = state.clone();
+            return vec![
+                HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state }),
+                self.state_update_effect(),
+                HostEffect::ResizePanel,
+            ];
+        }
+        let generation = self.next_preview_render_gen();
+        let loading = PreviewUiState::Loading { path: path.clone() };
+        self.overlay = OverlayState::InlinePreview { path: path.clone() };
+        self.preview_state = loading.clone();
+        let query_opt = (!query.trim().is_empty()).then(|| query.trim().to_string());
+        vec![
+            HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { state: loading }),
+            HostEffect::StartPreviewRender {
+                generation,
+                path,
+                query: query_opt,
+                sheet_index: 0,
+                page: self.preview_pdf_page,
+                locale: self.locale.clone(),
+                floating: false,
+                allow_cloud_download: false,
+                debounce_ms: 0,
+            },
+            self.state_update_effect(),
+            HostEffect::ResizePanel,
+        ]
+    }
+
     fn open_inline_preview_for_path(
         &mut self,
         path: String,
@@ -4466,6 +4524,8 @@ impl HostCore {
                     provider_name: None,
                     model: None,
                     can_replace: false,
+                    citations: Vec::new(),
+                    rag_notice: None,
                 })),
                 HostEffect::ResizePanel,
             ];
@@ -4496,12 +4556,65 @@ impl HostCore {
             active: true,
         };
 
+        let (grounded_context, citations, rag_notice) = if !is_tr {
+            let scope_dir = self.scope_stack.last().map(|s| PathBuf::from(&s.path));
+            let selected_files: Vec<PathBuf> = match self.captured_context.as_ref() {
+                Some(CapturedContext::SelectedFiles { paths, .. }) => {
+                    paths.iter().map(PathBuf::from).collect()
+                }
+                _ => Vec::new(),
+            };
+            if scope_dir.is_some() || !selected_files.is_empty() {
+                let conn = lumen::open_read(self.engine.db_path()).ok();
+                let req = lumen::rag::RagRequest {
+                    query: resolved_text.clone(),
+                    scope_dir,
+                    files: selected_files,
+                    ..Default::default()
+                };
+                match lumen::rag::retrieve(conn.as_ref(), &req) {
+                    Ok(ctx) if !ctx.citations.is_empty() => {
+                        let count_str = ctx.citations.len().to_string();
+                        let mut notice = crate::i18n::t_fmt(
+                            &self.locale,
+                            "rag.sources_header",
+                            &[("count", count_str.as_str())],
+                        );
+                        if ctx.truncated {
+                            notice.push_str(" · ");
+                            notice.push_str(crate::i18n::t(&self.locale, "rag.excerpt_truncated"));
+                        }
+                        let views = ctx
+                            .citations
+                            .into_iter()
+                            .map(|c| RagCitationView {
+                                index: c.index,
+                                path: c.path,
+                                name: c.name,
+                                pdf_page: c.pdf_page,
+                                excerpt: c.excerpt,
+                            })
+                            .collect();
+                        (Some(ctx.prompt_context), views, Some(notice))
+                    }
+                    _ => (None, Vec::new(), None),
+                }
+            } else {
+                (None, Vec::new(), None)
+            }
+        } else {
+            (None, Vec::new(), None)
+        };
+
         vec![
             HostEffect::StartAiPrompt {
                 generation,
                 mode,
                 text: resolved_text,
                 target_lang: resolved_lang,
+                grounded_context,
+                citations,
+                rag_notice,
                 provider: provider_view,
                 api_key,
                 can_replace,
@@ -5552,6 +5665,9 @@ mod windows_host {
         mode: String,
         text: String,
         target_lang: String,
+        grounded_context: Option<String>,
+        citations: Vec<RagCitationView>,
+        rag_notice: Option<String>,
         provider: TranslationProviderView,
         api_key: Option<String>,
         can_replace: bool,
@@ -7319,6 +7435,9 @@ mod windows_host {
                 mode,
                 text,
                 target_lang,
+                grounded_context,
+                citations,
+                rag_notice,
                 provider,
                 api_key,
                 can_replace,
@@ -7329,15 +7448,18 @@ mod windows_host {
             let _ = std::thread::Builder::new()
                 .name("lumen-win-ai".to_string())
                 .spawn(move || {
-                    let res = stream_prompt(
+                    let res = stream_prompt_grounded(
                         &mode,
                         &text,
                         &target_lang,
+                        grounded_context.as_deref(),
                         &provider,
                         api_key.as_deref(),
                         &cancel,
                         |mut state| {
                             state.can_replace = can_replace && state.status == "done";
+                            state.citations = citations.clone();
+                            state.rag_notice = rag_notice.clone();
                             let _ = tx.send(AiStreamMsg { generation, state });
                             post_wakeup(hwnd_raw, WM_APP_AI_EVENT);
                         },
@@ -7360,6 +7482,8 @@ mod windows_host {
                                 provider_name: Some(provider.name),
                                 model: Some(provider.model),
                                 can_replace: false,
+                                citations,
+                                rag_notice,
                             },
                         });
                         post_wakeup(hwnd_raw, WM_APP_AI_EVENT);
@@ -8491,6 +8615,9 @@ mod windows_host {
                         mode,
                         text,
                         target_lang,
+                        grounded_context,
+                        citations,
+                        rag_notice,
                         provider,
                         api_key,
                         can_replace,
@@ -8501,6 +8628,9 @@ mod windows_host {
                             mode,
                             text,
                             target_lang,
+                            grounded_context,
+                            citations,
+                            rag_notice,
                             provider,
                             api_key,
                             can_replace,
@@ -13724,6 +13854,127 @@ mod tests {
             non_file_effs
                 .iter()
                 .any(|e| matches!(e, HostEffect::ResizePanel))
+        );
+    }
+
+    #[test]
+    fn m5_rag_scoped_qa_emits_citations_and_citation_preview_jumps_to_pdf_page() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let project = temp.0.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let pdf_path = project.join("manual.pdf");
+        std::fs::write(&pdf_path, b"%PDF-1.4\n").unwrap();
+        let pdf_str = pdf_path.to_string_lossy().into_owned();
+        let pdf_norm = pdf_str.to_lowercase();
+
+        let mut core = make_host_core(&temp.0);
+        let db_path = core.engine.db_path().to_path_buf();
+        let _ = lumen::scan(
+            &db_path,
+            &lumen::Scope {
+                roots: vec![project.clone()],
+                ..Default::default()
+            },
+        );
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        let p1 = "Overview page.\n";
+        let p2 = "Warranty page: battery replacement is covered for 24 months.\n";
+        let full = format!("{p1}{p2}");
+        let full_norm = full.to_lowercase();
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                 VALUES(999,?1,'manual.pdf','file','local','manual.pdf','','',?2,500)",
+                rusqlite::params![pdf_str, pdf_norm],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO document(id,body,normalized) VALUES(999,?1,?2)",
+                rusqlite::params![full, full_norm],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO content_fts(rowid,body) VALUES(999,?1)",
+                rusqlite::params![full_norm],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "CREATE TABLE IF NOT EXISTS pdf_page(document_id INTEGER NOT NULL, page INTEGER NOT NULL, start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, PRIMARY KEY(document_id, page))",
+                [],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO pdf_page VALUES(999,1,0,?1),(999,2,?1,?2)",
+                rusqlite::params![p1.len() as u32, full.len() as u32],
+            )
+            .unwrap();
+        drop(writer);
+
+        core.settings
+            .ai_providers
+            .push(crate::settings::AiProviderConfig {
+                id: "local-test".to_string(),
+                name: "Local Test".to_string(),
+                base_url: "http://127.0.0.1:8000/v1".to_string(),
+                model: "qwen3".to_string(),
+            });
+        core.settings.active_ai_provider_id = Some("local-test".to_string());
+        core.scope_stack.push(ScopeBreadcrumb {
+            path: project.to_string_lossy().into_owned(),
+            name: "project".to_string(),
+        });
+
+        let effs = core.handle_ui_message(UiToHost::RunAiPrompt {
+            mode: "qa".to_string(),
+            text: "How long is battery replacement warranty?".to_string(),
+            target_lang: None,
+        });
+        let found = effs.iter().find_map(|e| match e {
+            HostEffect::StartAiPrompt {
+                grounded_context,
+                citations,
+                rag_notice,
+                ..
+            } => Some((
+                grounded_context.clone(),
+                citations.clone(),
+                rag_notice.clone(),
+            )),
+            _ => None,
+        });
+        let (grounded, citations, notice) = found.expect("must emit StartAiPrompt");
+        assert!(
+            grounded
+                .as_deref()
+                .unwrap_or("")
+                .contains("[1] manual.pdf (P.2)")
+        );
+        assert_eq!(citations.len(), 1);
+        assert_eq!(citations[0].pdf_page, Some(2));
+        assert!(notice.is_some());
+
+        let preview_effs = core.handle_ui_message(UiToHost::OpenCitationPreview {
+            path: citations[0].path.clone(),
+            query: "battery replacement".to_string(),
+            pdf_page: citations[0].pdf_page,
+        });
+        assert!(preview_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::StartPreviewRender {
+                path,
+                page: 2,
+                floating: false,
+                allow_cloud_download: false,
+                ..
+            } if *path == pdf_str
+        )));
+        assert!(
+            core.ai_card_open,
+            "AI card remains open beside citation inline preview"
         );
     }
 }

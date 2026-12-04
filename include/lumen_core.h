@@ -42,6 +42,8 @@ char *lumen_preview_xlsx_json(const uint8_t *bytes, size_t len);
  *   - {"id":u64,"op":"openai_models","url":str}
  *   - {"id":u64,"op":"volumes"}
  *   - {"id":u64,"op":"image_status"}
+ *   - {"id":u64,"op":"migrate_import","path":str}
+ *   - {"id":u64,"op":"rag_retrieve","query":str,"scope_dir"?:str,"files"?:[str],"max_excerpts"?:usize,"max_total_bytes"?:usize}
  * Replies carry {"id":u64,"result":<op_json>} or {"id"?:u64,"error":str}.
  * Free every reply with lumen_string_free. */
 char *lumen_rpc_json(const char *database_path, const char *request_json);

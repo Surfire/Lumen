@@ -70,6 +70,10 @@ struct PanelState: Equatable {
             overlay = .localQuickLook
         } else if contextActions.isOpen, mode == .search || mode == .clipboard {
             overlay = .contextMenu(count: contextActions.items.count)
+        } else if mode == .commandCard,
+                  let hit = inlinePreview.hit,
+                  commands.ragCitations.contains(where: { $0.path == hit.path }) {
+            overlay = .inlinePreview(hit)
         } else if mode == .search,
                   let hit = inlinePreview.hit,
                   case .file(let selected) = model.selectedResult,
@@ -151,8 +155,10 @@ enum PanelGeometry {
             bodyHeight = execution.command.mode == .fullOutput && execution.hasOutput ? 316 : 100
         case .translation:
             bodyHeight = 138
-        case .imageSetup, .commandCard:
+        case .imageSetup:
             bodyHeight = 162
+        case .commandCard:
+            bodyHeight = state.overlay.isInlinePreview ? inlinePreviewMinimumHeight : 162
         case .definition:
             bodyHeight = 220
         case .clipboard:
@@ -199,6 +205,10 @@ final class LauncherCommands: ObservableObject {
     @Published private(set) var copied = false
     @Published private(set) var webFailed = false
     @Published private(set) var answerPage = 0
+    @Published private(set) var ragCitations: [RagCitationPayload] = []
+    @Published private(set) var ragSkippedCloud = 0
+    @Published private(set) var ragTruncated = false
+    @Published private(set) var ragQuery = ""
     @Published private(set) var executableMatches: [ActionMatch] = []
     @Published private(set) var execution: CommandExecution?
     @Published var executionArgument = ""
@@ -414,10 +424,21 @@ final class LauncherCommands: ObservableObject {
         return true
     }
 
+    func setRagContext(_ payload: RagContextPayload?, query: String) {
+        ragQuery = query
+        ragCitations = payload?.citations ?? []
+        ragSkippedCloud = payload?.skipped_cloud ?? 0
+        ragTruncated = payload?.truncated ?? false
+    }
+
     func invalidateAnswer() {
         if answer != .idle { request.invalidate() }
         if copied { copied = false }
         if answerPage != 0 { answerPage = 0 }
+        if !ragCitations.isEmpty { ragCitations = [] }
+        if ragSkippedCloud != 0 { ragSkippedCloud = 0 }
+        if ragTruncated { ragTruncated = false }
+        if !ragQuery.isEmpty { ragQuery = "" }
     }
     func noteCopied() { copied = true }
     func recordWebFailure() { webFailed = true }
@@ -567,6 +588,7 @@ struct LauncherCommandCard: View {
     let activate: () -> Void
     let openSettings: () -> Void
     var contextBadge: String? = nil
+    var onOpenCitation: ((RagCitationPayload) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -595,6 +617,52 @@ struct LauncherCommandCard: View {
                 if !commands.answerText.isEmpty {
                     LauncherScrollableText(text: commands.answerText, label: t("模型回答", "Model Answer"),
                                            identifier: "qa-answer-scroll", page: commands.answerPage)
+                    if !commands.ragCitations.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(L10n.t("rag.sources_header", ["count": "\(commands.ragCitations.count)"]))
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                if commands.ragTruncated {
+                                    Text("· " + L10n.t("rag.excerpt_truncated"))
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(commands.ragCitations) { citation in
+                                        Button {
+                                            onOpenCitation?(citation)
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Text("[\(citation.index)]")
+                                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                                Text(citation.name)
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                if let page = citation.pdf_page {
+                                                    Text("· " + L10n.t("rag.page_label", ["page": "\(page)"]))
+                                                        .font(.system(size: 10.5))
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(L10n.t("rag.citation_open_hint"))
+                                        .accessibilityIdentifier("rag-citation-\(citation.index)")
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
                 } else {
                     Text(message).font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

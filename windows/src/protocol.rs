@@ -89,6 +89,13 @@ pub enum UiToHost {
     PreviewPdfPage {
         page: usize,
     },
+    OpenCitationPreview {
+        path: String,
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        pdf_page: Option<u32>,
+    },
     HydrateAndPreview {
         path: String,
         #[serde(default)]
@@ -644,6 +651,18 @@ pub struct TranslationProviderView {
     pub active: bool,
 }
 
+/// Numbered local document citation attached to a grounded `qa` response.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RagCitationView {
+    pub index: usize,
+    pub path: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf_page: Option<u32>,
+    pub excerpt: String,
+}
+
 /// Live translation or quick-answer streaming state pushed to the UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -657,6 +676,9 @@ pub struct TranslationStateView {
     pub provider_name: Option<String>,
     pub model: Option<String>,
     pub can_replace: bool,
+    pub citations: Vec<RagCitationView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rag_notice: Option<String>,
 }
 
 /// Discovered user script entry exposed to launcher search and settings.
@@ -1640,6 +1662,14 @@ mod tests {
                 provider_name: Some("oMLX".to_string()),
                 model: Some("qwen3".to_string()),
                 can_replace: true,
+                citations: vec![RagCitationView {
+                    index: 1,
+                    path: r"C:\Docs\contract.pdf".to_string(),
+                    name: "contract.pdf".to_string(),
+                    pdf_page: Some(12),
+                    excerpt: "Penalty clause: 2% weekly.".to_string(),
+                }],
+                rag_notice: Some("Referenced local excerpts (1 snippets)".to_string()),
             }),
             HostToUi::ScriptOutput(ScriptOutputView {
                 script_id: "script:clean.ps1".to_string(),
@@ -1799,6 +1829,19 @@ mod tests {
         let pdf_page: UiToHost = serde_json::from_str(r#"{"type":"preview_pdf_page","page":3}"#)
             .expect("decode preview_pdf_page");
         assert_eq!(pdf_page, UiToHost::PreviewPdfPage { page: 3 });
+
+        let citation_preview: UiToHost = serde_json::from_str(
+            r#"{"type":"open_citation_preview","path":"C:\\Docs\\manual.pdf","query":"warranty","pdf_page":2}"#,
+        )
+        .expect("decode open_citation_preview");
+        assert_eq!(
+            citation_preview,
+            UiToHost::OpenCitationPreview {
+                path: r"C:\Docs\manual.pdf".to_string(),
+                query: "warranty".to_string(),
+                pdf_page: Some(2),
+            }
+        );
 
         let patched = HostToUi::IconsPatched {
             icons: vec![(

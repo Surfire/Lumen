@@ -1,6 +1,23 @@
 import Darwin
 import Foundation
 
+struct RagCitationPayload: Decodable, Equatable, Identifiable, Sendable {
+    let index: Int
+    let path: String
+    let name: String
+    let pdf_page: Int?
+    let excerpt: String
+    let matched_by: String
+    var id: String { "\(index):\(path):\(pdf_page ?? 0)" }
+}
+
+struct RagContextPayload: Decodable, Equatable, Sendable {
+    let citations: [RagCitationPayload]
+    let prompt_context: String
+    let skipped_cloud: Int
+    let truncated: Bool
+}
+
 struct SearchHit: Decodable, Equatable, Identifiable {
     let path: String
     let name: String
@@ -878,6 +895,32 @@ final class LauncherEngine {
         return run(["image-status"], complete: complete)
     }
 
+    func retrieveRagContext(query: String, scopeDir: String?, files: [String],
+                            complete: @escaping @MainActor (RagContextPayload?) -> Void) {
+        guard usesCoreLibrary else {
+            complete(nil)
+            return
+        }
+        nextID &+= 1
+        let hasDB = FileManager.default.fileExists(atPath: database.path)
+        enqueueCoreRPC(
+            RpcRequest(
+                id: nextID,
+                op: "rag_retrieve",
+                query: query,
+                scope_dir: scopeDir,
+                files: files.isEmpty ? nil : files
+            ),
+            requiresDatabase: hasDB
+        ) { response in
+            guard response.succeeded else {
+                complete(nil)
+                return
+            }
+            complete(try? JSONDecoder().decode(RagContextPayload.self, from: response.output))
+        }
+    }
+
     private func enqueueCoreRPC(_ request: RpcRequest, requiresDatabase: Bool,
                                 complete: @escaping @MainActor (EngineResponse) -> Void) {
         let dbPath = requiresDatabase ? database.path : nil
@@ -1087,6 +1130,10 @@ private struct RpcRequest: Encodable {
     var openai_url: String? = nil
     var openai_model: String? = nil
     var url: String? = nil
+    var query: String? = nil
+    var scope_dir: String? = nil
+    var files: [String]? = nil
+    var max_excerpts: Int? = nil
 }
 
 private enum CoreFFI {

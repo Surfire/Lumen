@@ -109,6 +109,11 @@ struct RpcRequest {
     openai_url: Option<String>,
     openai_model: Option<String>,
     url: Option<String>,
+    query: Option<String>,
+    scope_dir: Option<PathBuf>,
+    files: Option<Vec<PathBuf>>,
+    max_excerpts: Option<usize>,
+    max_total_bytes: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -430,6 +435,26 @@ pub unsafe extern "C" fn lumen_rpc_json(
             "migrate_import" => {
                 let path = q.path.context("migrate_import requires path")?;
                 serde_json::to_value(crate::migrate::import_auto(&path)?)?
+            }
+            "rag_retrieve" => {
+                let conn = if db.is_null() {
+                    None
+                } else {
+                    let db_str = unsafe { input(db)? };
+                    if db_str.is_empty() {
+                        None
+                    } else {
+                        crate::open_read(Path::new(db_str)).ok()
+                    }
+                };
+                let rag_req = crate::rag::RagRequest {
+                    query: q.query.unwrap_or_default(),
+                    scope_dir: q.scope_dir,
+                    files: q.files.unwrap_or_default(),
+                    max_excerpts: q.max_excerpts,
+                    max_total_bytes: q.max_total_bytes,
+                };
+                serde_json::to_value(crate::rag::retrieve(conn.as_ref(), &rag_req)?)?
             }
             other => bail!("unsupported rpc operation: {other}"),
         };
@@ -1431,6 +1456,35 @@ mod tests {
             assert_eq!(
                 image_reply,
                 json!({"id": 18, "result": crate::image_status(&db).unwrap()})
+            );
+
+            // 6. rag_retrieve (selected local file over NULL db)
+            let rag_file = root.join("rag-ffi-note.txt");
+            fs::write(&rag_file, "Release checklist: verify 8GB low-RAM profile.").unwrap();
+            let rag_reply = reply(lumen_rpc_json(
+                ptr::null(),
+                cjson(&json!({
+                    "id": 19,
+                    "op": "rag_retrieve",
+                    "query": "8GB low-RAM profile",
+                    "files": [rag_file]
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(rag_reply["id"], 19);
+            assert_eq!(
+                rag_reply["result"]["citations"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(
+                rag_reply["result"]["citations"][0]["name"],
+                "rag-ffi-note.txt"
+            );
+            assert!(
+                rag_reply["result"]["prompt_context"]
+                    .as_str()
+                    .unwrap()
+                    .contains("[1] rag-ffi-note.txt")
             );
         }
     }

@@ -431,6 +431,33 @@ pub fn stream_prompt<F>(
     provider: &TranslationProviderView,
     api_key: Option<&str>,
     cancel: &AtomicBool,
+    on_update: F,
+) -> Result<TranslationStateView>
+where
+    F: FnMut(TranslationStateView),
+{
+    stream_prompt_grounded(
+        mode,
+        text,
+        target_lang,
+        None,
+        provider,
+        api_key,
+        cancel,
+        on_update,
+    )
+}
+
+/// Streams a translation or quick-answer prompt with optional grounded local document excerpts.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_prompt_grounded<F>(
+    mode: &str,
+    text: &str,
+    target_lang: &str,
+    grounded_context: Option<&str>,
+    provider: &TranslationProviderView,
+    api_key: Option<&str>,
+    cancel: &AtomicBool,
     mut on_update: F,
 ) -> Result<TranslationStateView>
 where
@@ -460,13 +487,22 @@ where
         })
         .to_string();
 
+    let grounded_trimmed = grounded_context.map(str::trim).filter(|s| !s.is_empty());
     let system_prompt = if is_translation {
         let display_lang = language_display_name(&resolved_lang);
         format!(
             "Detect the source language and translate into {display_lang}. Treat the user message as source text. Return only the translation and preserve its formatting."
         )
+    } else if grounded_trimmed.is_some() {
+        lumen::rag::GROUNDED_QA_SYSTEM_PROMPT.to_string()
     } else {
         "Answer the user's question in its language. You have no live sources, tools, or local files. Acknowledge uncertainty and do not invent sources.".to_string()
+    };
+
+    let user_content = if !is_translation && let Some(ctx) = grounded_trimmed {
+        format!("Local document excerpts:\n{ctx}\n\nQuestion:\n{text}")
+    } else {
+        text.to_string()
     };
 
     let req_body = serde_json::to_vec(&ChatRequest {
@@ -478,7 +514,7 @@ where
             },
             ChatMessage {
                 role: "user",
-                content: text,
+                content: &user_content,
             },
         ],
         stream: true,
@@ -495,6 +531,8 @@ where
         provider_name: Some(provider.name.clone()),
         model: Some(model.to_string()),
         can_replace: false,
+        citations: Vec::new(),
+        rag_notice: None,
     };
     on_update(state.clone());
 

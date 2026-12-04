@@ -23,6 +23,7 @@ mod pinyin;
 mod platform;
 mod progress;
 mod query;
+pub mod rag;
 mod scope_paths;
 mod semantic;
 mod vector;

@@ -133,11 +133,11 @@ final class TranslationPanelModel: ObservableObject {
     var provider: TranslationProvider? { providers.first { $0.id == selected } }
     typealias StreamingAnswer = @MainActor (String, @escaping TranslationClient.Delta) async throws -> String
 
-    func answerWithSavedProvider() -> StreamingAnswer? {
+    func answerWithSavedProvider(groundedContext: String? = nil) -> StreamingAnswer? {
         guard let provider, TranslationClient.isValidModel(provider.model),
               (try? TranslationEndpoint(provider.endpoint)) != nil else { return nil }
         return { [client] question, onDelta in
-            try await client.answer(question, provider: provider, onDelta: onDelta)
+            try await client.answer(question, groundedContext: groundedContext, provider: provider, onDelta: onDelta)
         }
     }
 

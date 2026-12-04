@@ -441,10 +441,25 @@ struct TranslationClient: Sendable {
     }
 
     func answer(_ question: String, provider: TranslationProvider, onDelta: Delta? = nil) async throws -> String {
+        try await answer(question, groundedContext: nil, provider: provider, onDelta: onDelta)
+    }
+
+    func answer(_ question: String, groundedContext: String?, provider: TranslationProvider,
+                onDelta: Delta? = nil) async throws -> String {
         guard Self.isValidInput(question), Self.isValidModel(provider.model) else { throw TranslationFailure.invalidInput }
+        let trimmedContext = groundedContext?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let systemPrompt: String
+        let userContent: String
+        if !trimmedContext.isEmpty {
+            systemPrompt = "Answer the user's question in the same language as the question using ONLY the numbered local document excerpts provided below. Cite every factual claim inline with [1], [2], etc. matching the excerpt numbers. If the excerpts do not contain enough information, clearly say so without inventing facts."
+            userContent = "Local document excerpts:\n\(trimmedContext)\n\nQuestion:\n\(question)"
+        } else {
+            systemPrompt = "Answer the user's question in its language. You have no live sources, tools, or local files. Acknowledge uncertainty and do not invent sources."
+            userContent = question
+        }
         let body = try JSONEncoder().encode(CompletionRequest(model: provider.model, messages: [
-            .init(role: "system", content: "Answer the user's question in its language. You have no live sources, tools, or local files. Acknowledge uncertainty and do not invent sources."),
-            .init(role: "user", content: question)
+            .init(role: "system", content: systemPrompt),
+            .init(role: "user", content: userContent)
         ]))
         return try await complete(provider, body: body, onDelta: onDelta)
     }

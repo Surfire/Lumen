@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.8.0（build 58）
+
+- **Windows 11 / 10 原生客户端上线（`Win32 + WebView2`，零 Electron）**：完整对齐 macOS 核心工作流——共享纯 Rust SoA 全盘/拼音秒搜核、`ReadDirectoryChangesW` 多盘符增量监听与可选 NTFS MFT 扫描加速、打开/保存弹窗 Quick Switch、划词直通与 `Ctrl+↵` 原位替换、独立永久常用短语库、私密图文剪贴板历史、比例分屏、`img` 本地以文搜图与本地 Gemma 2 / `oMLX` / `Ollama` 接入；提供免 UAC 每用户安装版（`setup.exe`）与不写注册表便携版（`portable.zip` + `portable.flag`）。
+- **Windows 文件资源管理器空格 QuickLook 与流畅办公/PDF 预览**：在 Windows 资源管理器选中文件按 `空格` 即可触发自适应浮窗 QuickLook（支持图片、流式音视频、源码高亮、Office、Markdown 与 PDF，设置页可一键开关）；内置预览及悬浮预览全面升级为连续滚动可缩放 PDF（带搜索页/命中高亮）与无锁防抖可取消 Word/RTF 预览（高速连切不再长时间空白卡顿）。
+- **目录 + 文件名协同检索、全键盘列表导航与 macOS `⌘Y` 持续零抖动预览**：拆分全路径查询中叶子文件名与全词联合评分等级，解决类似 `lumen social-preview.png` 与 `assets/readme/social-preview.png` 混合目录词+文件名命中排名落后于正文的问题（并按最近修改时间加权平局）；双端补全 `PgUp` / `PgDn` / `Home` / `End` 列表导航与 macOS 上下键/IME 焦点隔离；macOS 持续 `⌘Y` 预览模式升级为按 Selection 自动跟随且通过固定态/待机态统一容器锁住面板宽度（`860pt`），消除切换文件或经过非预览行时的尺寸跳动，并严格保留云端 `SF_DATALESS` 零隐式物化边界。
+- **macOS 原位自动更新（支持 Stable / Prerelease 通道）与辅助功能署名统一**：下载新版后支持单实例原位升级替换、避免双份 `Lumen.app` 冲突，并在启用 `scripts/setup-local-signing.sh` 统一本地证书（`Lumen Local Code Signing`）后跨版本自动保留辅助功能（智能分屏 / Quick Switch / 划词）与目录权限；同步升级中英文 `README`、官网与社交卡片资产。
+
 ## 0.7.2（build 47）
 
 - **默认免配置索引 Coding Harness 产物与主流 IM 接收文件（`scope_policy_v6`）及显式隐藏目录支持**：默认名索引 Codex、Antigravity、Claude Code、Orca、DSH 等 14 类开发代理工具的精准产物子目录，以及微信 4.x/3.x、企业微信、QQ、钉钉、飞书的接收文件目录；支持手动将非敏感隐藏目录或 `~/Library` 子目录加入检索/正文范围并立即触发增量扫描；全链路硬阻断 `.ssh`/`.aws`/VCS/缓存、`db_storage` 与隐藏/Library 路径内的敏感凭据文件（`auth.json`、`oauth_creds.json`、`mcp-oauth-tokens*` 等）；已有索引升级后执行一次性 `v6` 增量补扫，保留既有正文与向量。

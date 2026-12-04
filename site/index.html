@@ -170,8 +170,64 @@
     <section class="section" id="demos">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="demosTitle">真实 macOS 录屏，所见即所得</h2>
-          <p data-i18n="demosLead">不靠概念渲染图。下面两段均来自真实桌面环境录制，展示文件弹窗秒切与跨应用划词替换。</p>
+          <h2 data-i18n="demosTitle">官方发布短片与真实桌面录屏</h2>
+          <p data-i18n="demosLead">先看 30 秒极速概览与 60 秒全特性对比评测，再看未经剪辑的真实桌面录屏演示（macOS 与 Windows 保持一致的键盘心智模型）。</p>
+        </div>
+
+        <div class="film-grid">
+          <article class="demo-item film-item">
+            <figure class="media-frame film-frame">
+              <video
+                id="film-launch"
+                controls
+                playsinline
+                preload="metadata"
+                poster="./assets/video/poster-launch-zh.jpg"
+                data-poster-zh="./assets/video/poster-launch-zh.jpg"
+                data-poster-en="./assets/video/poster-launch-en.jpg"
+                src="./assets/video/lumen-v0.8-launch-zh-16x9.mp4"
+                data-src-zh="./assets/video/lumen-v0.8-launch-zh-16x9.mp4"
+                data-src-en="./assets/video/lumen-v0.8-launch-en-16x9.mp4"
+                aria-label="Lumen v0.8.0 30 秒发布快览短片"
+                data-alt-zh="Lumen v0.8.0 30 秒发布快览短片"
+                data-alt-en="Lumen v0.8.0 30-second launch film">
+              </video>
+            </figure>
+            <div class="demo-caption">
+              <div class="film-head">
+                <span class="film-badge" data-i18n="film1Badge">30s · 发布快览</span>
+                <h3 data-i18n="film1Title">一键，全到位：v0.8.0 双端发布短片</h3>
+              </div>
+              <p data-i18n="film1Desc">30 秒速览百万文件 ~1 ms 秒搜、离线以文搜图、智能比例分屏（win 21）、145 MB 轻量常驻与 MIT 免费开源。</p>
+            </div>
+          </article>
+
+          <article class="demo-item film-item">
+            <figure class="media-frame film-frame">
+              <video
+                id="film-deepdive"
+                controls
+                playsinline
+                preload="metadata"
+                poster="./assets/video/poster-deepdive-zh.jpg"
+                data-poster-zh="./assets/video/poster-deepdive-zh.jpg"
+                data-poster-en="./assets/video/poster-deepdive-en.jpg"
+                src="./assets/video/lumen-v0.8-deepdive-zh-16x9.mp4"
+                data-src-zh="./assets/video/lumen-v0.8-deepdive-zh-16x9.mp4"
+                data-src-en="./assets/video/lumen-v0.8-deepdive-en-16x9.mp4"
+                aria-label="Lumen v0.8.0 60 秒全特性与竞品对比评测"
+                data-alt-zh="Lumen v0.8.0 60 秒全特性与竞品对比评测"
+                data-alt-en="Lumen v0.8.0 60-second deep dive and benchmark comparison">
+              </video>
+            </figure>
+            <div class="demo-caption">
+              <div class="film-head">
+                <span class="film-badge" data-i18n="film2Badge">60s · 深度评测</span>
+                <h3 data-i18n="film2Title">全特性演示 · Spotlight 对比 · 品类账单</h3>
+              </div>
+              <p data-i18n="film2Desc">完整拆解 PDF 命中页琥珀高亮、弹窗 Quick Switch、划词 tr 原位替换、永久短语库、实测 6 倍 p95 对比与隐私安全边界。</p>
+            </div>
+          </article>
         </div>
 
         <div class="demo-grid">
@@ -373,7 +429,7 @@
     <div class="container footer-inner">
       <div class="footer-brand">
         <img src="./assets/readme/lumen-logo.png" alt="Lumen" width="24" height="24">
-        <span>Lumen · MIT License</span>
+        <span data-i18n="footerBrand">Lumen v0.8.0 · MIT 开源 · 用 ♥ 与 Gemini 打造</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/Surfire/Lumen" target="_blank" rel="noopener noreferrer">GitHub</a>

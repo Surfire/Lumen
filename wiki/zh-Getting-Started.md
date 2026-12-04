@@ -1,0 +1,115 @@
+> [← 返回首页](Home) · [English Version](en-Getting-Started)
+
+# 快速安装与 1 分钟上手
+
+本指南涵盖 **macOS** 与 **Windows** 双平台的安装方式、首次启动配置、快捷键接管以及自动更新说明，适用于 **Lumen v0.8.0**。
+
+---
+
+## 一、系统要求
+
+| 平台 | 最低要求 | 架构与运行栈 |
+| :--- | :--- | :--- |
+| **macOS** | **macOS 14 Sonoma** 及以上 | Apple Silicon（M1 及以上）· Rust 核心 + 原生 AppKit / SwiftUI |
+| **Windows** | **Windows 10（1809+） / Windows 11** | x64 · Rust 核心 + 原生 Win32 / Edge WebView2 Evergreen Runtime |
+
+---
+
+## 二、安装方式
+
+### 1. macOS 安装
+
+#### 方式 A：直接下载 DMG / ZIP（推荐）
+1. 前往 [GitHub Releases](https://github.com/Surfire/Lumen/releases/latest) 下载 **`Lumen-macos-arm64.dmg`**（或 `.zip`）。
+2. 可选：使用同页的 `SHA256SUMS.txt` 校验完整性：
+   ```sh
+   shasum -a 256 -c SHA256SUMS.txt
+   ```
+3. 打开镜像，将 **`Lumen.app`** 拖入 `/Applications`（或 `~/Applications`）。
+
+> **首次打开放行说明**：开源社区构建未使用付费 Apple Developer ID 公证。若系统提示“无法验证开发者”或“已损坏”，在终端执行一次以下命令解除隔离标记即可：
+> ```sh
+> xattr -dr com.apple.quarantine /Applications/Lumen.app
+> ```
+
+#### 方式 B：Homebrew Cask
+```sh
+brew install --cask --no-quarantine surfire/tap/lumen
+```
+- 后续升级：`brew upgrade --cask --no-quarantine surfire/tap/lumen`
+- 完全卸载（含清理本地索引与偏好设置）：`brew uninstall --cask --zap surfire/tap/lumen`
+
+---
+
+### 2. Windows 安装
+
+前往 [GitHub Releases](https://github.com/Surfire/Lumen/releases/latest) 下载以下任一版本：
+
+#### 方式 A：安装版（推荐）
+- 文件名：`Lumen-<version>-win64-setup.exe`
+- **免 UAC / 无需管理员权限**：采用每用户安装，默认安装至 `%LOCALAPPDATA%\Programs\Lumen`。
+- 支持可选桌面快捷方式与登录自动启动（写入当前用户 `HKCU\...\Run` 后台静默启动）。
+- 数据、索引与配置存放在 `%LOCALAPPDATA%\Lumen`。
+- 如系统未安装 Microsoft Edge WebView2 Runtime，安装向导会给出提示，也可通过终端安装：
+  ```powershell
+  winget install Microsoft.EdgeWebView2Runtime
+  ```
+
+#### 方式 B：绿色便携版（Portable）
+- 文件名：`Lumen-<version>-win64-portable.zip`
+- 解压至任意本地目录后直接运行 `lumen-win.exe`，**不写注册表**。
+- 压缩包内置 `portable.flag` 标记文件（亦识别 `lumen.portable`），存在该标记时，索引数据库、设置、短语、剪贴板历史、脚本与本地模型会全部保存在程序同级的 `data\` 目录下。
+
+---
+
+## 三、推荐的 3 步首次配置（约 1 分钟）
+
+### 第 1 步：确认或修改全局呼出快捷键
+- **macOS 默认快捷键**：`⌥Space`（Option + 空格）
+- **Windows 默认快捷键**：`Alt+Space`
+
+如果你想在 macOS 上用 Lumen 接管系统的 `⌘Space`：
+1. 打开 macOS **系统设置 → 键盘 → 键盘快捷键 → 聚焦（Spotlight）**，取消勾选「显示聚焦搜索」。
+2. 打开 Lumen 设置（`⌘,`）→ **通用 → 全局快捷键**，点击「录制…」并按下 `⌘Space`。
+3. Lumen 直接向系统注册热键验证是否真实可用，不会提前硬编码封禁 `⌘Space`。
+
+> 在 Windows 远程桌面（RDP）或快捷键被其他工具占用时，可在 **设置（`Ctrl+,`）→ 通用** 改用 `Ctrl+Space` 或 `Alt+Q`。
+
+### 第 2 步：按需授予系统权限（macOS）
+Lumen 遵循**最小权限原则**，核心文件搜索、文档预览、常用短语、系统词典与汇率计算**无需额外权限**即可使用。仅在以下进阶场景按需授权：
+- **辅助功能（Accessibility）**：用于 **Quick Switch 文件弹窗秒切**、**跨应用划词与原位替换**、**智能分屏 `win`**、**常用短语自动粘贴**与锁屏操作。在 **系统设置 → 隐私与安全性 → 辅助功能** 勾选 Lumen 即可。
+- **通讯录 / 日历 / 提醒事项**：默认全部关闭、不主动弹窗；如需搜索，可在 **设置 → 通用 → 搜索来源与汇率** 中按需开启。
+
+### 第 3 步：熟悉首次索引与快捷能力
+- 首次启动后，Lumen 会在后台建立本地文件名索引，通常数秒至数十秒完成，期间即可边建边搜。
+- 想立即体验高频能力，可以打开 Lumen 试试下面几条：
+  - 输入文件拼音首字母（如 `xm`）或关键词 + 格式（如 `年报 pdf`）
+  - 选中任意文件按 **`⌘Y`**（Windows 为 **`Ctrl+Y`**）内嵌预览，或按 **`空格`** 弹出独立预览窗
+  - 输入 **`?`** 浏览全部内置命令
+  - 输入 **`$100 to cny`** 或 **`100美元换人民币`** 体验 0ms 汇率换算
+  - 前往 **设置 → 常用短语** 添加 1 条日报或邮件签名模板；前往 **设置 → AI 与模型** 按需开启本地 Gemma 2 或接入本机 `oMLX` / `Ollama`
+
+---
+
+## 四、自动更新与跨版本免重授权
+
+### 1. 自动更新与通道切换
+- 在 **设置 → 状态与关于** 中可手动检查更新，支持 24 小时自动检测。
+- 支持选择更新通道：
+  - **仅正式版（Stable）**：适合日常稳定使用
+  - **包含测试版（Prerelease / RC / Beta）**：提前体验新特性
+- **macOS**：支持原位自动替换升级并重启，避免出现双份 `Lumen.app`。
+- **Windows**：自动下载安装包并校验精确体积与 SHA-256 后拉起升级。
+
+### 2. macOS 跨版本永久保留「辅助功能」权限
+开源社区下载的临时签名（ad-hoc）包在每次更新后，macOS 可能会要求重新勾选辅助功能与目录权限。只需在终端运行一次仓库内的本地签名脚本，为本机创建并应用固定证书 `Lumen Local Code Signing`：
+
+```sh
+sh scripts/setup-local-signing.sh /Applications/Lumen.app
+```
+
+配置一次后，后续自动更新或从源码更新（配合 `LUMEN_SIGN_IDENTITY="Lumen Local Code Signing"`）将复用同一代码签名身份，无需再反复重授辅助功能权限。
+
+---
+
+**下一步推荐阅读**：[全盘检索、拼音与目录作用域 →](zh-Search-and-Scope)

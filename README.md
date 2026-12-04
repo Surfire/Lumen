@@ -20,6 +20,7 @@
 <p align="center">
   <strong>简体中文</strong> ·
   <a href="README.en.md">English</a> ·
+  <a href="https://github.com/Surfire/Lumen/wiki">使用指南 Wiki</a> ·
   <a href="https://surfire.github.io/Lumen/">官网主页</a> ·
   <a href="https://github.com/Surfire/Lumen/discussions">社区讨论 Discussions</a>
 </p>
@@ -284,7 +285,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-win-installer.
 ### 5. 进阶文档与开发验证门禁
 
 - **主页与开源协作**：[Lumen 官网主页](https://surfire.github.io/Lumen/) · [社区讨论 Discussions](https://github.com/Surfire/Lumen/discussions) · [贡献指南 CONTRIBUTING](CONTRIBUTING.md) · [安全策略 SECURITY](SECURITY.md)
-- **使用与配置**：[离线语义配置](docs/offline-gemma.md) · [多模态以文搜图](docs/offline-image-search.md) · [翻译与问答配置](docs/TRANSLATION.md) · [升级与回滚](docs/UPGRADING.md)
+- **使用与配置**：[完整使用指南 Wiki](https://github.com/Surfire/Lumen/wiki)（[仓库源码](wiki/Home.md)） · [离线语义配置](docs/offline-gemma.md) · [多模态以文搜图](docs/offline-image-search.md) · [翻译与问答配置](docs/TRANSLATION.md) · [升级与回滚](docs/UPGRADING.md)
 - **架构与基准**：[系统架构设计](docs/ARCHITECTURE.md) · [性能基准协议](docs/BENCHMARK.md) · [兼容性说明](docs/COMPATIBILITY.md) · [发布指南](docs/RELEASING.md) · [更新日志](CHANGELOG.md) · [第三方许可](THIRD_PARTY.md)
 
 <details>

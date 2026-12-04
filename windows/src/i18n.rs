@@ -63,6 +63,32 @@ impl AppLocale {
         }
     }
 
+    pub const fn html_lang(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::ZhHans => "zh-CN",
+            Self::ZhHant => "zh-TW",
+            Self::Ja => "ja",
+            Self::Ko => "ko",
+            Self::Fr => "fr",
+            Self::De => "de",
+            Self::Es => "es",
+        }
+    }
+
+    pub const fn bcp47_region(self) -> &'static str {
+        match self {
+            Self::En => "en-US",
+            Self::ZhHans => "zh-CN",
+            Self::ZhHant => "zh-Hant",
+            Self::Ja => "ja",
+            Self::Ko => "ko",
+            Self::Fr => "fr",
+            Self::De => "de",
+            Self::Es => "es",
+        }
+    }
+
     pub const fn native_name(self) -> &'static str {
         match self {
             Self::En => "English",

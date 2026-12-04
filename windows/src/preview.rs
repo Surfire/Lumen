@@ -903,7 +903,7 @@ pub fn render_placeholder_html_localized(
     nonce: &str,
     locale: &str,
 ) -> String {
-    let html_lang = crate::i18n::AppLocale::from_locale_str(locale).code();
+    let html_lang = crate::i18n::AppLocale::from_locale_str(locale).html_lang();
     let pill_suffix = crate::i18n::pick(
         locale,
         "仅云端占位 · 零下载",

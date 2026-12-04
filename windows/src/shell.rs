@@ -1629,10 +1629,13 @@ impl HostCore {
             UiToHost::SetLocale { locale } => {
                 let clean = crate::i18n::normalize_setting(locale.as_deref());
                 self.settings.locale = clean.clone();
-                self.locale =
+                self.locale = if clean.is_none() && !self.system_locale.trim().is_empty() {
+                    self.system_locale.clone()
+                } else {
                     crate::i18n::AppLocale::resolve(clean.as_deref(), &self.system_locale)
-                        .code()
-                        .to_string();
+                        .bcp47_region()
+                        .to_string()
+                };
                 let mut effects = self.persist_settings();
                 self.refresh_results();
                 effects.push(HostEffect::UpdateLocale(self.is_zh()));

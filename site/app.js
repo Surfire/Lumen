@@ -28,12 +28,18 @@
       platformsLead: "共享同一套 Rust 内存索引核、拼音分词、离线全文/向量引擎与零云盘拉取安全边界，分别以原生系统壳贴合各自平台习惯。",
       platMacTag: "Apple Silicon · macOS 14+",
       platMacTitle: "macOS 原生 AppKit / SwiftUI 体验",
-      platMacBody: "FSEvents 实时增量监听、⌘Y 内嵌预览与空格自适应浮窗、PDF 命中页高亮、系统文件弹窗 Quick Switch、横竖屏自适应分屏，以及支持本地签名重签的原位自动更新（保留系统授权）。",
+      platMacBody: "FSEvents 实时增量监听、⌘Y 持续零抖动内嵌预览与空格自适应浮窗、目录+文件名加权排序、PgUp/PgDn/Home/End 全键盘导航、PDF 命中页高亮、系统文件弹窗 Quick Switch、横竖屏自适应分屏，以及支持本地签名重签的原位自动更新（保留系统授权）。",
       platWinTag: "Windows 11 / 10 · x64",
       platWinTitle: "Windows 原生 Win32 + WebView2 体验",
-      platWinBody: "告别 Electron 臃肿。支持资源管理器按空格即开类 macOS QuickLook（图/音视频流/代码/Office/PDF）、连续滚动可缩放 PDF、无锁防抖 Ctrl+Y 秒切 Word、NTFS 多盘与 MFT 加速、免 UAC 安装与便携版（portable.flag）。",
-      demosTitle: "真实桌面录屏，所见即所得",
-      demosLead: "不靠概念渲染图。下面两段来自真实桌面环境录制，展示文件弹窗秒切与跨应用划词替换（macOS 与 Windows 保持一致的键盘心智模型）。",
+      platWinBody: "告别 Electron 臃肿。支持资源管理器按空格即开类 macOS QuickLook（图/音视频流/代码/Office/PDF）、连续滚动可缩放 PDF、无锁防抖 Ctrl+Y 秒切 Word、PgUp/PgDn/Home/End 列表导航、NTFS 多盘与 MFT 加速、免 UAC 安装与便携版（portable.flag）。",
+      demosTitle: "官方发布短片与真实桌面录屏",
+      demosLead: "先看 30 秒极速概览与 60 秒全特性对比评测，再看未经剪辑的真实桌面录屏演示（macOS 与 Windows 保持一致的键盘心智模型）。",
+      film1Badge: "30s · 发布快览",
+      film1Title: "一键，全到位：v0.8.0 双端发布短片",
+      film1Desc: "30 秒速览百万文件 ~1 ms 秒搜、离线以文搜图、智能比例分屏（win 21）、145 MB 轻量常驻与 MIT 免费开源。",
+      film2Badge: "60s · 深度评测",
+      film2Title: "全特性演示 · Spotlight 对比 · 品类账单",
+      film2Desc: "完整拆解 PDF 命中页琥珀高亮、弹窗 Quick Switch、划词 tr 原位替换、永久短语库、实测 6 倍 p95 对比与隐私安全边界。",
       demo1Title: "打开 / 保存弹窗秒切（Quick Switch）",
       demo1Desc: "在 Chrome、Edge、微信等系统文件弹窗里呼出 Lumen，置顶访达/资源管理器开着的路径或全盘模糊搜目录，回车直切弹窗路径——另存为严格保留原文件名，零剪贴板污染。",
       demo2Title: "划词直通 & ⌘↵ / Ctrl+↵ 原位替换",
@@ -78,6 +84,7 @@
       priv4Tag: "最小权限 · 按需授权",
       priv4Title: "核心搜索开箱即用，隐私能力默认关闭",
       priv4Body: "全盘检索、文件预览、常用短语、词典与汇率无需额外弹窗；Windows 无需管理员/UAC 即可安装，macOS 通讯录、日历与提醒事项默认全关且零主动 TCC 弹窗。",
+      footerBrand: "Lumen v0.8.0 · MIT 开源 · 用 ♥ 与 Gemini 打造",
       footReleases: "下载 Releases",
       footDiscussions: "社区讨论 Discussions",
       footContributing: "贡献指南",
@@ -114,12 +121,18 @@
       platformsLead: "Both platforms share the exact same Rust in-memory index core, pinyin tokenizer, offline document/vector engine, and zero-hydration cloud guardrails—wrapped in true native OS shells.",
       platMacTag: "Apple Silicon · macOS 14+",
       platMacTitle: "Native macOS AppKit / SwiftUI",
-      platMacBody: "Live FSEvents indexing, ⌘Y inline & Space adaptive floating previews, amber-highlighted PDF jumps, Open/Save Quick Switch, orientation-aware tiling, and verified in-place auto-updates with local-signer TCC preservation.",
+      platMacBody: "Live FSEvents indexing, pinned zero-bounce ⌘Y inline & Space adaptive floating previews, path+filename smart ranking, PgUp/PgDn/Home/End navigation, amber-highlighted PDF jumps, Open/Save Quick Switch, orientation-aware tiling, and verified in-place auto-updates with local-signer TCC preservation.",
       platWinTag: "Windows 11 / 10 · x64",
       platWinTitle: "Native Windows Win32 + WebView2",
-      platWinBody: "Zero Electron bloat. Brings macOS-style Space QuickLook to Windows Explorer (images, streaming video, code, Office, PDF), continuous scrollable/zoomable PDF, lock-free rapid Ctrl+Y Word switching, multi-drive NTFS & optional MFT acceleration, zero-UAC setup, and portable mode.",
-      demosTitle: "Real desktop recordings, zero mockups",
-      demosLead: "Captured live on desktop showing Open/Save Quick Switch and cross-app selection replacement—with aligned keyboard muscle memory across macOS and Windows.",
+      platWinBody: "Zero Electron bloat. Brings macOS-style Space QuickLook to Windows Explorer (images, streaming video, code, Office, PDF), continuous scrollable/zoomable PDF, lock-free rapid Ctrl+Y Word switching, PgUp/PgDn/Home/End navigation, multi-drive NTFS & optional MFT acceleration, zero-UAC setup, and portable mode.",
+      demosTitle: "Release films & real desktop captures",
+      demosLead: "Watch the 30-second launch film and 60-second benchmark deep dive, followed by unedited desktop recordings—with aligned keyboard muscle memory across macOS and Windows.",
+      film1Badge: "30s · Launch Film",
+      film1Title: "Everything, in place: v0.8.0 Launch Film",
+      film1Desc: "30-second tour of ~1 ms whole-disk search across 1.67M files, offline visual AI search, proportional tiling (win 21), 145 MB RAM footprint, and MIT open source.",
+      film2Badge: "60s · Deep Dive",
+      film2Title: "Full Workflows · Spotlight Benchmark · Category Ledger",
+      film2Desc: "Complete walkthrough of amber-highlighted PDFs, Open/Save Quick Switch, in-place translation, permanent Snippets, verified 6× faster p95 benchmarks, and hard privacy boundaries.",
       demo1Title: "Open / Save Dialog Quick Switch",
       demo1Desc: "Summon Lumen inside Chrome, Edge, WeChat, or any system file dialog to pin active Finder/Explorer folders or fuzzy-jump across disks—preserving Save-As filenames with zero clipboard pollution.",
       demo2Title: "Selection Pass-Through & ⌘↵ / Ctrl+↵ Replace",
@@ -164,6 +177,7 @@
       priv4Tag: "Minimal Permissions · Opt-In",
       priv4Title: "Instant file search; privacy integrations off by default",
       priv4Body: "Search, previews, Snippets, Dictionary, and FX math work immediately with zero permission prompts. Windows installs per-user with zero UAC; macOS Contacts/Calendar/Reminders ship off by default.",
+      footerBrand: "Lumen v0.8.0 · MIT License · Built with ♥ and Gemini",
       footReleases: "Releases",
       footDiscussions: "Discussions",
       footContributing: "Contributing",
@@ -240,12 +254,28 @@
       }
     });
 
-    document.querySelectorAll("[data-src-zh][data-src-en]").forEach(function (img) {
+    document.querySelectorAll("img[data-src-zh][data-src-en]").forEach(function (img) {
       img.setAttribute("src", lang === "zh" ? img.dataset.srcZh : img.dataset.srcEn);
     });
 
-    document.querySelectorAll("[data-alt-zh][data-alt-en]").forEach(function (img) {
-      img.setAttribute("alt", lang === "zh" ? img.dataset.altZh : img.dataset.altEn);
+    document.querySelectorAll("video[data-src-zh][data-src-en]").forEach(function (video) {
+      var nextSrc = lang === "zh" ? video.dataset.srcZh : video.dataset.srcEn;
+      var nextPoster = lang === "zh" ? video.dataset.posterZh : video.dataset.posterEn;
+      if (nextPoster) video.setAttribute("poster", nextPoster);
+      if (video.getAttribute("src") !== nextSrc) {
+        video.pause();
+        video.setAttribute("src", nextSrc);
+        video.load();
+      }
+    });
+
+    document.querySelectorAll("[data-alt-zh][data-alt-en]").forEach(function (el) {
+      var altText = lang === "zh" ? el.dataset.altZh : el.dataset.altEn;
+      if (el.tagName === "VIDEO") {
+        el.setAttribute("aria-label", altText);
+      } else {
+        el.setAttribute("alt", altText);
+      }
     });
 
     if (langToggleLabel) langToggleLabel.textContent = dict.langToggleLabel;

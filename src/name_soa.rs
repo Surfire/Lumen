@@ -13,15 +13,20 @@ use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
+pub(crate) const LOW_RAM_INDEX_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const MAX_INDEX_BYTES: usize = 256 * 1024 * 1024;
 const HIGH_RAM_INDEX_BYTES: usize = 512 * 1024 * 1024;
 
-pub(super) fn default_index_budget() -> usize {
-    if crate::platform::physical_memory_bytes() >= 64 * 1024 * 1024 * 1024 {
-        HIGH_RAM_INDEX_BYTES
-    } else {
-        MAX_INDEX_BYTES
+pub(crate) fn index_budget_for_memory(ram_bytes: u64) -> usize {
+    match crate::platform::memory_tier_for_bytes(ram_bytes) {
+        crate::platform::MemoryTier::Low => LOW_RAM_INDEX_BYTES,
+        crate::platform::MemoryTier::Balanced => MAX_INDEX_BYTES,
+        crate::platform::MemoryTier::High => HIGH_RAM_INDEX_BYTES,
     }
+}
+
+pub(super) fn default_index_budget() -> usize {
+    index_budget_for_memory(crate::platform::effective_memory_bytes())
 }
 
 fn path_has_noise_or_backup_segment(path: &Path) -> bool {
@@ -272,7 +277,123 @@ pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_bytes_avx2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::*;
+
+    let nlen = needle.len();
+    let last = haystack.len() - nlen;
+    let first_byte = needle[0];
+    let tail_byte = needle[nlen - 1];
+    let ptr = haystack.as_ptr();
+    let mut i = 0;
+
+    if i + nlen + 31 <= haystack.len() {
+        let first = _mm256_set1_epi8(first_byte as i8);
+        let tail = _mm256_set1_epi8(tail_byte as i8);
+        while i + nlen + 31 <= haystack.len() {
+            // SAFETY: loop bound guarantees 32 readable bytes at both `i` and `i + nlen - 1`.
+            let a = unsafe { _mm256_loadu_si256(ptr.add(i).cast()) };
+            let b = if nlen == 1 {
+                a
+            } else {
+                unsafe { _mm256_loadu_si256(ptr.add(i + nlen - 1).cast()) }
+            };
+            let matched = _mm256_and_si256(_mm256_cmpeq_epi8(a, first), _mm256_cmpeq_epi8(b, tail));
+            let mut mask = _mm256_movemask_epi8(matched) as u32;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                let p = i + bit;
+                if nlen <= 2 || haystack[p + 1..p + nlen - 1] == needle[1..nlen - 1] {
+                    return Some(p);
+                }
+                mask &= mask - 1;
+            }
+            i += 32;
+        }
+    }
+
+    while i <= last {
+        if haystack[i] == first_byte
+            && haystack[i + nlen - 1] == tail_byte
+            && (nlen <= 2 || haystack[i + 1..i + nlen - 1] == needle[1..nlen - 1])
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn find_bytes_sse2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::*;
+
+    let nlen = needle.len();
+    let last = haystack.len() - nlen;
+    let first_byte = needle[0];
+    let tail_byte = needle[nlen - 1];
+    let ptr = haystack.as_ptr();
+    let mut i = 0;
+
+    if i + nlen + 15 <= haystack.len() {
+        let first = _mm_set1_epi8(first_byte as i8);
+        let tail = _mm_set1_epi8(tail_byte as i8);
+        while i + nlen + 15 <= haystack.len() {
+            // SAFETY: loop bound guarantees 16 readable bytes at both `i` and `i + nlen - 1`.
+            let a = unsafe { _mm_loadu_si128(ptr.add(i).cast()) };
+            let b = if nlen == 1 {
+                a
+            } else {
+                unsafe { _mm_loadu_si128(ptr.add(i + nlen - 1).cast()) }
+            };
+            let matched = _mm_and_si128(_mm_cmpeq_epi8(a, first), _mm_cmpeq_epi8(b, tail));
+            let mut mask = _mm_movemask_epi8(matched) as u32;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                let p = i + bit;
+                if nlen <= 2 || haystack[p + 1..p + nlen - 1] == needle[1..nlen - 1] {
+                    return Some(p);
+                }
+                mask &= mask - 1;
+            }
+            i += 16;
+        }
+    }
+
+    while i <= last {
+        if haystack[i] == first_byte
+            && haystack[i + nlen - 1] == tail_byte
+            && (nlen <= 2 || haystack[i + 1..i + nlen - 1] == needle[1..nlen - 1])
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime feature check confirmed AVX2 support.
+        unsafe { find_bytes_avx2(haystack, needle) }
+    } else {
+        // SAFETY: SSE2 is guaranteed on all x86_64 targets.
+        unsafe { find_bytes_sse2(haystack, needle) }
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline]
 pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
@@ -1448,6 +1569,32 @@ mod tests {
             find_bytes(b"0123456789abcdef_almost_but_not", b"absent"),
             None
         );
+        // Verify all offsets across 16-byte (NEON/SSE2) and 32-byte (AVX2) SIMD lanes.
+        for len in 1..=96 {
+            let mut buf = vec![b'a'; len];
+            for needle_len in [1usize, 2, 3, 7, 16, 32] {
+                if needle_len > len {
+                    continue;
+                }
+                for pos in [0, (len / 3).min(len - needle_len), len - needle_len] {
+                    buf.fill(b'a');
+                    for (j, slot) in buf[pos..pos + needle_len].iter_mut().enumerate() {
+                        *slot = b'b' + (j as u8 % 20);
+                    }
+                    let needle = buf[pos..pos + needle_len].to_vec();
+                    let expected = buf.windows(needle_len).position(|w| w == needle.as_slice());
+                    assert_eq!(
+                        find_bytes(&buf, &needle),
+                        expected,
+                        "len={len} needle_len={needle_len} pos={pos}"
+                    );
+                }
+            }
+        }
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(index_budget_for_memory(8 * GIB), LOW_RAM_INDEX_BYTES);
+        assert_eq!(index_budget_for_memory(16 * GIB), MAX_INDEX_BYTES);
+        assert_eq!(index_budget_for_memory(64 * GIB), HIGH_RAM_INDEX_BYTES);
 
         let large_db = dir.join("large.sqlite");
         let (large_writer, _) = crate::open_write(&large_db, false).unwrap();

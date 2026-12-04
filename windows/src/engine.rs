@@ -19,6 +19,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const GEMMA_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const LOW_RAM_GEMMA_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+fn adaptive_gemma_idle_timeout() -> Duration {
+    match lumen::memory_tier() {
+        lumen::MemoryTier::Low => LOW_RAM_GEMMA_IDLE_TIMEOUT,
+        lumen::MemoryTier::Balanced | lumen::MemoryTier::High => GEMMA_IDLE_TIMEOUT,
+    }
+}
 const WATCH_CONTENT_DRAIN_COOLDOWN: Duration = Duration::from_secs(2);
 const SCAN_PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -436,9 +444,9 @@ impl EngineHandle {
         }
     }
 
-    /// Drops `gemma_session` if it has been inactive for at least 5 minutes.
+    /// Drops `gemma_session` if it has been inactive past the hardware-adaptive idle timeout.
     pub fn evict_idle_gemma_session(&self) -> bool {
-        self.evict_idle_gemma_session_after(GEMMA_IDLE_TIMEOUT)
+        self.evict_idle_gemma_session_after(adaptive_gemma_idle_timeout())
     }
 
     fn evict_idle_gemma_session_after(&self, max_idle: Duration) -> bool {
@@ -512,7 +520,7 @@ impl EngineHandle {
                     if stop_now {
                         break;
                     }
-                    let _ = handle.evict_idle_gemma_session_after(GEMMA_IDLE_TIMEOUT);
+                    let _ = handle.evict_idle_gemma_session_after(adaptive_gemma_idle_timeout());
                     let still_warm = handle
                         .gemma_session
                         .lock()

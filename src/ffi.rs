@@ -541,6 +541,33 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_semantic_trim_idle(
+    handle: *mut LumenSemanticHandle,
+    max_idle_secs: u64,
+) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let handle = unsafe { &mut *handle };
+        let Some(session) = handle.session.as_mut() else {
+            return 0;
+        };
+        let ttl = if max_idle_secs == 0 {
+            crate::platform::idle_matrix_ttl()
+        } else {
+            std::time::Duration::from_secs(max_idle_secs)
+        };
+        let evicted = match session {
+            OpenedSemantic::Gemma(gemma) => gemma.evict_idle(ttl),
+            OpenedSemantic::Image(img) => img.session.evict_idle(ttl),
+        };
+        i32::from(evicted)
+    }));
+    result.unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn lumen_session_close(handle: *mut LumenSessionHandle) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(handle) })));

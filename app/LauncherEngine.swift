@@ -887,10 +887,18 @@ final class LauncherEngine {
         )
     }
 
+    private static var adaptiveSemanticIdleSeconds: TimeInterval {
+        ProcessInfo.processInfo.physicalMemory <= 10 * 1024 * 1024 * 1024 ? 120 : 300
+    }
+
     private func enqueueCoreSemantic(query: String, mode: String, limit: Int,
                                      complete: @escaping SearchCompletion) {
         let lane = semanticLane ?? {
-            let created = CoreSemanticLane(label: "lumen.core.semantic", config: semanticConfig(), idleTimeout: 300)
+            let created = CoreSemanticLane(
+                label: "lumen.core.semantic",
+                config: semanticConfig(),
+                idleTimeout: Self.adaptiveSemanticIdleSeconds
+            )
             semanticLane = created
             return created
         }()
@@ -1427,6 +1435,11 @@ final class CoreSemanticWorker: @unchecked Sendable {
             }
         }
         return handle
+    }
+
+    func trimIdle(maxIdleSeconds: UInt64 = 0) -> Bool {
+        guard let handle else { return false }
+        return lumen_semantic_trim_idle(handle, maxIdleSeconds) == 1
     }
 
     func close() {

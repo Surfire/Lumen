@@ -327,6 +327,67 @@ fn dataless(_: &fs::Metadata) -> bool {
 }
 
 const DEFAULT_PHYSICAL_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Coarse hardware RAM tier used to scale in-memory index and vector budgets
+/// automatically without exposing low-level tuning knobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryTier {
+    /// <= 10 GiB physical RAM (8 GiB MacBook Air / 8 GiB Windows laptops).
+    Low,
+    /// > 10 GiB and < 64 GiB physical RAM (16 / 24 / 32 / 48 GiB hosts).
+    Balanced,
+    /// >= 64 GiB physical RAM (workstations / high-RAM laptops).
+    High,
+}
+
+impl MemoryTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+        }
+    }
+}
+
+pub fn memory_tier_for_bytes(ram_bytes: u64) -> MemoryTier {
+    if ram_bytes <= 10 * GIB {
+        MemoryTier::Low
+    } else if ram_bytes < 64 * GIB {
+        MemoryTier::Balanced
+    } else {
+        MemoryTier::High
+    }
+}
+
+/// Optional benchmark/test RAM override (`LUMEN_RAM_TIER_GIB`, integer 4..=256)
+/// so multi-tier memory budgets can be benchmarked reproducibly on any host.
+pub(crate) fn effective_memory_bytes() -> u64 {
+    if let Ok(raw) = std::env::var("LUMEN_RAM_TIER_GIB")
+        && let Ok(gib) = raw.trim().parse::<u64>()
+        && (4..=256).contains(&gib)
+    {
+        return gib * GIB;
+    }
+    physical_memory_bytes()
+}
+
+pub fn memory_tier() -> MemoryTier {
+    memory_tier_for_bytes(effective_memory_bytes())
+}
+
+pub fn idle_matrix_ttl_for_memory(ram_bytes: u64) -> std::time::Duration {
+    match memory_tier_for_bytes(ram_bytes) {
+        MemoryTier::Low => std::time::Duration::from_secs(300),
+        MemoryTier::Balanced => std::time::Duration::from_secs(900),
+        MemoryTier::High => std::time::Duration::from_secs(1800),
+    }
+}
+
+pub fn idle_matrix_ttl() -> std::time::Duration {
+    idle_matrix_ttl_for_memory(effective_memory_bytes())
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn physical_memory_bytes() -> u64 {

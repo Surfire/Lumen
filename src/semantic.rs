@@ -21,6 +21,9 @@ use std::{
 const CHUNK_CHARS: usize = 480;
 const EARLIEST_BREAK: usize = 300;
 const MAX_DOCUMENT_CHUNKS: usize = 128;
+const LOW_RAM_MIN_TEXT_VECTOR_BYTES: u64 = 32 * 1024 * 1024;
+const LOW_RAM_MAX_TEXT_VECTOR_BYTES: u64 = 64 * 1024 * 1024;
+const BALANCED_MAX_TEXT_VECTOR_BYTES: u64 = 512 * 1024 * 1024;
 const MIN_TEXT_VECTOR_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TEXT_VECTOR_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_BATCH: usize = 1000;
@@ -1753,6 +1756,30 @@ impl GemmaSearchSession {
         })
     }
 
+    pub fn release_cached_matrices(&mut self) -> bool {
+        let mut released = self.matrix.clear();
+        if let Some(images) = self.images.as_mut() {
+            released |= images.clear();
+        }
+        released
+    }
+
+    pub fn evict_idle(&mut self, max_idle: Duration) -> bool {
+        let mut evicted = self.matrix.evict_if_idle(max_idle);
+        if let Some(images) = self.images.as_mut() {
+            evicted |= images.evict_if_idle(max_idle);
+        }
+        evicted
+    }
+
+    pub fn cached_matrix_bytes(&self) -> usize {
+        self.matrix.approx_bytes()
+            + self
+                .images
+                .as_ref()
+                .map_or(0, crate::vector::MatrixCache::approx_bytes)
+    }
+
     pub fn search(&mut self, query: &str, limit: usize) -> Result<Vec<Hit>> {
         let query = query.trim();
         if query.is_empty() || query.len() > 512 || !crate::query_allows_semantic(query) {
@@ -1911,13 +1938,23 @@ pub(crate) fn vector_limit_for_memory(dimensions: i64, ram_bytes: u64) -> i64 {
     if dimensions <= 0 {
         return 0;
     }
-    let budget = (ram_bytes / 40).clamp(MIN_TEXT_VECTOR_BYTES, MAX_TEXT_VECTOR_BYTES);
+    let budget = match crate::platform::memory_tier_for_bytes(ram_bytes) {
+        crate::platform::MemoryTier::Low => {
+            (ram_bytes / 128).clamp(LOW_RAM_MIN_TEXT_VECTOR_BYTES, LOW_RAM_MAX_TEXT_VECTOR_BYTES)
+        }
+        crate::platform::MemoryTier::Balanced => {
+            (ram_bytes / 48).clamp(MIN_TEXT_VECTOR_BYTES, BALANCED_MAX_TEXT_VECTOR_BYTES)
+        }
+        crate::platform::MemoryTier::High => {
+            (ram_bytes / 40).clamp(MIN_TEXT_VECTOR_BYTES, MAX_TEXT_VECTOR_BYTES)
+        }
+    };
     let bytes_per_vec = (dimensions as u64).saturating_mul(2).max(16);
     (budget / bytes_per_vec) as i64
 }
 
 fn vector_limit(dimensions: i64) -> i64 {
-    vector_limit_for_memory(dimensions, crate::platform::physical_memory_bytes())
+    vector_limit_for_memory(dimensions, crate::platform::effective_memory_bytes())
 }
 
 pub(super) fn add_status(conn: &Connection, status: &mut serde_json::Value) -> Result<()> {
@@ -1941,6 +1978,7 @@ pub(super) fn add_status(conn: &Connection, status: &mut serde_json::Value) -> R
     status["embeddings"] = documents.into();
     status["embedded_chunks"] = chunks.into();
     status["embedding_chunk_limit"] = limit.into();
+    status["memory_tier"] = crate::platform::memory_tier().as_str().into();
     status["gemma"] = serde_json::to_value(gemma_coverage(conn)?)?;
     Ok(())
 }
@@ -3223,23 +3261,27 @@ mod tests {
         assert_eq!(vector_limit_for_memory(-768, 16 * GIB), 0);
         assert_eq!(
             vector_limit_for_memory(512, 2 * GIB),
-            (MIN_TEXT_VECTOR_BYTES / (512 * 2)) as i64
+            (LOW_RAM_MIN_TEXT_VECTOR_BYTES / (512 * 2)) as i64
         );
         assert_eq!(
             vector_limit_for_memory(512, 8 * GIB),
-            ((8 * GIB / 40) / (512 * 2)) as i64
+            (LOW_RAM_MAX_TEXT_VECTOR_BYTES / (512 * 2)) as i64
         );
         assert_eq!(
             vector_limit_for_memory(768, 8 * GIB),
-            ((8 * GIB / 40) / (768 * 2)) as i64
+            (LOW_RAM_MAX_TEXT_VECTOR_BYTES / (768 * 2)) as i64
         );
         assert_eq!(
             vector_limit_for_memory(768, 16 * GIB),
-            ((16 * GIB / 40) / (768 * 2)) as i64
+            ((16 * GIB / 48) / (768 * 2)) as i64
         );
         assert_eq!(
             vector_limit_for_memory(4096, 16 * GIB),
-            ((16 * GIB / 40) / (4096 * 2)) as i64
+            ((16 * GIB / 48) / (4096 * 2)) as i64
+        );
+        assert_eq!(
+            vector_limit_for_memory(768, 32 * GIB),
+            (BALANCED_MAX_TEXT_VECTOR_BYTES / (768 * 2)) as i64
         );
         assert_eq!(
             vector_limit_for_memory(768, 64 * GIB),
@@ -3253,7 +3295,7 @@ mod tests {
             vector_limit_for_memory(768, 64 * GIB),
             vector_limit_for_memory(768, 128 * GIB)
         );
-        assert!(vector_limit(768) >= (MIN_TEXT_VECTOR_BYTES / (768 * 2)) as i64);
+        assert!(vector_limit(768) >= (LOW_RAM_MIN_TEXT_VECTOR_BYTES / (768 * 2)) as i64);
     }
 
     #[test]

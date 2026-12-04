@@ -60,6 +60,10 @@ LumenSemanticHandle *lumen_semantic_open_json(const char *database_path, const c
  * Free every reply with lumen_string_free. */
 char *lumen_semantic_search_json(LumenSemanticHandle *handle, const char *request_json);
 
+/* Release cached vector matrices if idle for at least max_idle_secs (0 uses the
+ * hardware-adaptive idle TTL). Returns 1 if evicted, 0 if untouched, -1 on error. */
+int32_t lumen_semantic_trim_idle(LumenSemanticHandle *handle, uint64_t max_idle_secs);
+
 /* NULL is a no-op. Release each non-NULL handle and reply exactly once. */
 void lumen_session_close(LumenSessionHandle *handle);
 void lumen_semantic_close(LumenSemanticHandle *handle);

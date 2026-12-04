@@ -194,6 +194,12 @@ final class Launcher: ObservableObject {
     @Published var language: String {
         didSet {
             guard language != oldValue else { return }
+            let normalized = LumenLocale.normalizeSetting(language)
+            if normalized != language {
+                language = normalized
+                return
+            }
+            L10n.setSetting(language)
             defaults?.set(language, forKey: "language")
             if hasQuery && !isImageSearch {
                 let evaluated = (activeScopedDirectory == nil && activeAliasFolder == nil)
@@ -337,8 +343,12 @@ final class Launcher: ObservableObject {
     private var loadingApplications = false
     private var applicationsLoadedAt: ContinuousClock.Instant?
 
+    var resolvedLocale: LumenLocale {
+        LumenLocale.resolve(setting: language)
+    }
+
     var zh: Bool {
-        language == "zh" || (language == "system" && Locale.preferredLanguages.first?.hasPrefix("zh") == true)
+        resolvedLocale == .zhHans
     }
 
     var settingsScope: IndexScope { (!scopePending ? savedScope : nil) ?? scope }
@@ -536,7 +546,9 @@ final class Launcher: ObservableObject {
                                        scope: initialScope,
                                        contentPaused: defaults?.bool(forKey: "contentIndexingPaused") ?? false,
                                        embeddingPaused: defaults?.bool(forKey: "gemmaIndexingPaused") ?? false)
-        language = locale ?? defaults?.string(forKey: "language") ?? "system"
+        let initialLanguage = LumenLocale.normalizeSetting(locale ?? defaults?.string(forKey: "language") ?? "system")
+        language = initialLanguage
+        L10n.setSetting(initialLanguage)
         appearanceMode = defaults?.string(forKey: "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
         fileDefaultAction = defaults?.string(forKey: "fileDefaultAction").flatMap(FileDefaultAction.init(rawValue:)) ?? .open
         indexStatus.onScopeChanged = { [weak self] nextScope in
@@ -716,7 +728,13 @@ final class Launcher: ObservableObject {
         watchRetryTask = nil
     }
 
-    func t(_ chinese: String, _ english: String) -> String { zh ? chinese : english }
+    func t(_ chinese: String, _ english: String) -> String {
+        L10n.pick(chinese, english, locale: resolvedLocale)
+    }
+
+    func tr(_ key: String, _ args: [String: String] = [:]) -> String {
+        L10n.t(key, locale: resolvedLocale, args)
+    }
 
     func title(for notice: LauncherNotice) -> String {
         switch notice.problem {

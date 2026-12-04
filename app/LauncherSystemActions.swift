@@ -10,7 +10,7 @@ enum LauncherSystemActions {
     }
 
     static func perform(_ operation: Operation, chinese: Bool, completion: @escaping (Bool) -> Void) {
-        func t(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+        func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en) }
         switch operation {
         case .lock:
             // The system's lock-screen shortcut, delivered by macOS (requires Accessibility approval).

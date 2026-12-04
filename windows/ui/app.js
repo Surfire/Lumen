@@ -256,11 +256,21 @@
   }
 
   function isZh() {
+    if (window.LumenI18n) {
+      return window.LumenI18n.resolveLocale(state.locale) === "zh-Hans";
+    }
     return /^zh/i.test(state.locale || "zh-CN");
   }
 
   function t(zhText, enText) {
+    if (window.LumenI18n) {
+      return window.LumenI18n.t(zhText, enText);
+    }
     return isZh() ? zhText : enText;
+  }
+
+  function tKey(key, vars) {
+    return window.LumenI18n ? window.LumenI18n.tKey(key, vars) : key;
   }
 
   function isImeActive(e) {
@@ -413,7 +423,22 @@
     dom.root.lang = isZh() ? "zh-CN" : "en";
   }
 
+  let lastAppliedLocaleTag = "";
+
   function applyLocale() {
+    const raw = state.locale || navigator.language || "en";
+    if (window.LumenI18n) {
+      const resolved = window.LumenI18n.resolveLocale(raw);
+      dom.root.lang = resolved;
+      if (lastAppliedLocaleTag !== resolved) {
+        lastAppliedLocaleTag = resolved;
+        window.LumenI18n.setLocale(raw, () => {
+          renderAll();
+        });
+      }
+      window.LumenI18n.applyToDocument(document);
+      return;
+    }
     dom.root.lang = isZh() ? "zh-CN" : "en";
     const attr = isZh() ? "data-aria-zh" : "data-aria-en";
     document.querySelectorAll("[data-aria-zh], [data-aria-en]").forEach((el) => {

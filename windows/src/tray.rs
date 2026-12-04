@@ -11,9 +11,19 @@ pub const CMD_TRAY_CHECK_UPDATES: u16 = 1006;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayMenuState {
     pub zh: bool,
+    pub locale: Option<String>,
     pub status_line: String,
     pub detail_line: Option<String>,
     pub update_available_version: Option<String>,
+}
+
+impl TrayMenuState {
+    pub fn effective_locale(&self) -> &str {
+        self.locale
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(if self.zh { "zh-Hans" } else { "en" })
+    }
 }
 
 /// Controller for the Windows notification-area tray icon and menu.
@@ -341,7 +351,8 @@ enum TrayMenuEntry {
 
 #[cfg(any(windows, test))]
 fn build_tray_menu_items(state: &TrayMenuState) -> Vec<TrayMenuEntry> {
-    let t = |zh: &str, en: &str| if state.zh { zh } else { en }.to_string();
+    let locale = state.effective_locale();
+    let t = |zh: &str, en: &str| crate::i18n::pick(locale, zh, en).to_string();
     let mut items = vec![TrayMenuEntry::Item {
         id: 0,
         label: state.status_line.clone(),
@@ -447,6 +458,7 @@ mod tests {
     fn tray_menu_state_renders_status_detail_and_localized_actions() {
         let zh_state = TrayMenuState {
             zh: true,
+            locale: Some("zh-Hans".to_string()),
             status_line: "索引就绪 · 1,234 项".to_string(),
             detail_line: Some("最近更新：刚刚".to_string()),
             update_available_version: Some("0.8.1".to_string()),
@@ -502,6 +514,7 @@ mod tests {
 
         let en_state = TrayMenuState {
             zh: false,
+            locale: Some("en".to_string()),
             status_line: "Index Ready".to_string(),
             detail_line: None,
             update_available_version: None,
@@ -548,6 +561,23 @@ mod tests {
                     enabled: true,
                 },
             ]
+        );
+
+        let ja_state = TrayMenuState {
+            zh: false,
+            locale: Some("ja".to_string()),
+            status_line: "Index Ready".to_string(),
+            detail_line: None,
+            update_available_version: None,
+        };
+        let ja_items = build_tray_menu_items(&ja_state);
+        assert!(
+            ja_items.iter().any(|it| matches!(
+                it,
+                TrayMenuEntry::Item { id, label, .. }
+                    if *id == CMD_TRAY_REINDEX && label != "Reindex Now" && !label.is_empty()
+            )),
+            "Japanese tray menu should localize Reindex Now: {ja_items:?}"
         );
     }
 

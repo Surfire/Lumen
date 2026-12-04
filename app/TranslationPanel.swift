@@ -95,7 +95,7 @@ struct TranslationResultCard: View {
         return t("按回车发送至 \(provider.name)。", "Press Return to send to \(provider.name).")
     }
 
-    private func t(_ cn: String, _ en: String) -> String { chinese ? cn : en }
+    private func t(_ cn: String, _ en: String) -> String { L10n.pick(cn, en) }
 }
 
 @MainActor
@@ -292,7 +292,7 @@ struct TranslationSettingsView: View {
         }
     }
 
-    private func t(_ cn: String, _ en: String) -> String { chinese ? cn : en }
+    private func t(_ cn: String, _ en: String) -> String { L10n.pick(cn, en) }
 }
 
 // Keep TranslationPanel self-contained so smoke-translation.py builds without SettingsDesignSystem.swift.

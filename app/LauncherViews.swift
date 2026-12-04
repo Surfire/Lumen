@@ -1033,7 +1033,7 @@ extension Launcher {
     private func durationText(_ seconds: TimeInterval) -> String {
         Duration.seconds(seconds.rounded()).formatted(.units(allowed: [.hours, .minutes, .seconds],
                                                             width: .abbreviated, maximumUnitCount: 2)
-            .locale(zh ? Locale(identifier: "zh-Hans") : Locale(identifier: "en")))
+            .locale(L10n.current.foundationLocale))
     }
 }
 

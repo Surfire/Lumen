@@ -147,7 +147,7 @@ struct ClipboardHistoryView: View {
         if event?.type == .leftMouseUp, event?.clickCount == 2 { copy() }
     }
 
-    private func t(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en) }
 }
 
 private struct ClipboardAliasBadge: View {
@@ -328,7 +328,7 @@ private struct ClipboardItemPreview: View {
         }.value
     }
 
-    private func t(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en) }
 }
 
 @MainActor
@@ -389,7 +389,7 @@ struct ClipboardSettingsView: View {
         }
     }
 
-    private func t(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en) }
 }
 
 @MainActor
@@ -418,5 +418,5 @@ private struct ClipboardClearButton: View {
             }
     }
 
-    private func t(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en) }
 }

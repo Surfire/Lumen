@@ -692,8 +692,12 @@ impl HostCore {
         self.system_dark_mode = dark_mode;
     }
 
+    pub fn locale(&self) -> &str {
+        &self.locale
+    }
+
     pub fn is_zh(&self) -> bool {
-        self.locale.to_ascii_lowercase().starts_with("zh")
+        crate::i18n::AppLocale::from_locale_str(&self.locale) == crate::i18n::AppLocale::ZhHans
     }
 
     pub fn set_ime_composing(&mut self, active: bool) {
@@ -780,7 +784,7 @@ impl HostCore {
     }
 
     fn t<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
-        if self.is_zh() { zh } else { en }
+        crate::i18n::pick(&self.locale, zh, en)
     }
 
     fn next_search_gen(&self) -> u64 {
@@ -1609,13 +1613,12 @@ impl HostCore {
                 effects
             }
             UiToHost::SetLocale { locale } => {
-                let clean = locale
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+                let clean = crate::i18n::normalize_setting(locale.as_deref());
                 self.settings.locale = clean.clone();
-                self.locale = clean.unwrap_or_else(|| self.system_locale.clone());
+                self.locale =
+                    crate::i18n::AppLocale::resolve(clean.as_deref(), &self.system_locale)
+                        .code()
+                        .to_string();
                 let mut effects = self.persist_settings();
                 self.refresh_results();
                 effects.push(HostEffect::UpdateLocale(self.is_zh()));
@@ -4934,6 +4937,7 @@ fn build_tray_menu_state(
 
     crate::tray::TrayMenuState {
         zh,
+        locale: Some(if zh { "zh-Hans" } else { "en" }.to_string()),
         status_line,
         detail_line,
         update_available_version,
@@ -8987,7 +8991,10 @@ mod windows_host {
                 let tray_state = {
                     let core = runtime.core.borrow();
                     let idx_status = core.engine().cached_status();
-                    build_tray_menu_state(core.is_zh(), &idx_status, core.update_status())
+                    let mut st =
+                        build_tray_menu_state(core.is_zh(), &idx_status, core.update_status());
+                    st.locale = Some(core.locale().to_string());
+                    st
                 };
                 runtime
                     .tray

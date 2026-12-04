@@ -500,15 +500,20 @@ struct LauncherSettings: View {
 
                 LumenSettingsWell(padding: 12) {
                     VStack(alignment: .leading, spacing: 8) {
-                        wellKicker(model.t("界面语言", "LANGUAGE"))
-                        Picker(model.t("界面语言", "Interface Language"),
-                               selection: Binding(get: { model.language }, set: { model.set(\.language, to: $0) })) {
-                            Text(model.t("跟随系统", "System")).tag("system")
-                            Text("简体中文").tag("zh")
-                            Text("English").tag("en")
+                        wellKicker(model.tr("settings.language.title").uppercased())
+                        Picker(model.tr("settings.language.title"),
+                               selection: Binding(
+                                   get: { LumenLocale.normalizeSetting(model.language) },
+                                   set: { model.set(\.language, to: $0) }
+                               )) {
+                            Text(model.tr("settings.language.system")).tag("system")
+                            ForEach(LumenLocale.allCases) { loc in
+                                Text(loc.nativeName).tag(loc.rawValue)
+                            }
                         }
                         .labelsHidden()
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("settings.language")
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)

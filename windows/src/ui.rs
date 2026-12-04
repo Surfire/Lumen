@@ -2,6 +2,7 @@
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
+const I18N_JS: &str = include_str!("../ui/i18n.js");
 const APP_JS: &str = include_str!("../ui/app.js");
 const SETTINGS_HTML: &str = include_str!("../ui/settings.html");
 const SETTINGS_CSS: &str = include_str!("../ui/settings.css");
@@ -25,6 +26,7 @@ pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     match normalized {
         "" | "index.html" => Some(("text/html; charset=utf-8", INDEX_HTML.as_bytes())),
         "styles.css" => Some(("text/css; charset=utf-8", STYLES_CSS.as_bytes())),
+        "i18n.js" => Some(("text/javascript; charset=utf-8", I18N_JS.as_bytes())),
         "app.js" => Some(("text/javascript; charset=utf-8", APP_JS.as_bytes())),
         "settings.html" => Some(("text/html; charset=utf-8", SETTINGS_HTML.as_bytes())),
         "settings.css" => Some(("text/css; charset=utf-8", SETTINGS_CSS.as_bytes())),
@@ -33,6 +35,11 @@ pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "preview.css" => Some(("text/css; charset=utf-8", PREVIEW_CSS.as_bytes())),
         "preview.js" => Some(("text/javascript; charset=utf-8", PREVIEW_JS.as_bytes())),
         "lumen-icon.png" => Some(("image/png", LUMEN_ICON_PNG)),
+        rest if rest.starts_with("locales/") => {
+            let filename = rest.trim_start_matches("locales/");
+            crate::i18n::serve_locale_json(filename)
+                .map(|bytes| ("application/json; charset=utf-8", bytes))
+        }
         _ => None,
     }
 }

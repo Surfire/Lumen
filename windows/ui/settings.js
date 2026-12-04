@@ -427,12 +427,22 @@
   }
 
   function isZh() {
-    const loc = snapshot.locale || navigator.language || "zh-CN";
+    const loc = snapshot.locale || navigator.language || "en";
+    if (window.LumenI18n) {
+      return window.LumenI18n.resolveLocale(loc) === "zh-Hans";
+    }
     return /^zh/i.test(loc);
   }
 
   function t(zhText, enText) {
+    if (window.LumenI18n) {
+      return window.LumenI18n.t(zhText, enText);
+    }
     return isZh() ? zhText : enText;
+  }
+
+  function tKey(key, vars) {
+    return window.LumenI18n ? window.LumenI18n.tKey(key, vars) : key;
   }
 
   function isImeActive(e) {
@@ -603,22 +613,36 @@
     setActiveTab(tabName, true);
   }
 
+  let lastSettingsLocaleTag = "";
+
   function applyLocale() {
-    dom.root.lang = isZh() ? "zh-CN" : "en";
+    const raw = snapshot.locale || navigator.language || "en";
+    if (window.LumenI18n) {
+      const resolved = window.LumenI18n.resolveLocale(raw);
+      dom.root.lang = resolved;
+      if (lastSettingsLocaleTag !== resolved) {
+        lastSettingsLocaleTag = resolved;
+        window.LumenI18n.setLocale(raw, () => {
+          applyLocale();
+          renderSnapshot();
+        });
+      }
+      window.LumenI18n.applyToDocument(document);
+    } else {
+      dom.root.lang = isZh() ? "zh-CN" : "en";
+      document.querySelectorAll("[data-i18n-zh]").forEach((el) => {
+        const zhVal = el.getAttribute("data-i18n-zh");
+        const enVal = el.getAttribute("data-i18n-en");
+        el.textContent = isZh() ? zhVal : enVal;
+      });
+      document.querySelectorAll("[data-aria-zh]").forEach((el) => {
+        const zhVal = el.getAttribute("data-aria-zh");
+        const enVal = el.getAttribute("data-aria-en");
+        el.setAttribute("aria-label", isZh() ? zhVal : enVal);
+      });
+    }
     document.title = t("Lumen 偏好设置", "Lumen Settings");
     dom.sidebarHeading.textContent = t("偏好设置", "Preferences");
-
-    document.querySelectorAll("[data-i18n-zh]").forEach((el) => {
-      const zhVal = el.getAttribute("data-i18n-zh");
-      const enVal = el.getAttribute("data-i18n-en");
-      el.textContent = isZh() ? zhVal : enVal;
-    });
-
-    document.querySelectorAll("[data-aria-zh]").forEach((el) => {
-      const zhVal = el.getAttribute("data-aria-zh");
-      const enVal = el.getAttribute("data-aria-en");
-      el.setAttribute("aria-label", isZh() ? zhVal : enVal);
-    });
 
     const verWithBuild = formattedAppVersionWithBuild();
     const verPlain = verWithBuild.replace(/^v/i, "");
@@ -794,7 +818,9 @@
       btn.classList.toggle("is-active", btn.dataset.theme === activeTheme);
     });
 
-    dom.localeSelect.value = snapshot.locale || "";
+    dom.localeSelect.value =
+      (window.LumenI18n && snapshot.locale && window.LumenI18n.parseTag(snapshot.locale)) ||
+      "";
 
     const activeFileAction = String(snapshot.default_file_action || "open").toLowerCase();
     dom.fileActionSegmented.querySelectorAll(".seg-btn").forEach((btn) => {

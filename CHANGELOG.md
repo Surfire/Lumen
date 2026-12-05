@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.9.0-rc.1（build 59）
+
+- **零云端回源本地文件 RAG 问答与可点击引用内嵌预览跳转**：在 `Tab` 深入目录作用域或选中本地文件时执行 `qa <问题>`，共享纯 Rust 检索模块 `src/rag.rs` 仅召回本地已索引正文（FTS5 + 中文双字）或显式选中的本地驻留文件，严守 `SF_DATALESS` / 云端占位符零隐式物化边界并按硬件内存档位动态限额（低配 8 KiB / 标准 12 KiB）；回答卡片底部展示可点击 `[1] 文件名 · P.12` 引用胶囊，点击直接在侧栏内嵌预览跳转到对应 PDF 页码并高亮（macOS 与 Windows 双端同步上线）。
+- **低内存三档硬件预算、闲置向量缓存自动回收与 `x86_64` SIMD 加速**：新增 `Low (<= 10 GiB)` / `Balanced` / `High` 三档硬件自适应预算（8 GB 档位 `NameSoA` 上限 128 MiB、文本向量 64 MiB、图像向量 32 MiB、语义服务闲置 120s 自动卸载 `MatrixCache`），并为 `x86_64` 补齐运行时探测 AVX2/SSE2 `find_bytes` 与 AVX2+F16C+FMA `dot_f16_f32` SIMD 内核；实测 `8gb` 低配档 50 万文件热态常驻仅 **70.1 MiB**、中位延迟 **0.36 ms**（详见 `benchmarks/v0.9-matrix.md`）。
+- **macOS & Windows 统一 8 语国际化与 Windows 8 语安装器（Issue #26）**：建立单一事实源 `locales/*.json`（覆盖 English、简体中文、繁體中文、日本語、한국어、Français、Deutsch、Español 共 8 语 × 1,037 key，零回退）与 CI 词表完整性门禁 `scripts/check-i18n.py`，全量接入 macOS 原生界面、Windows 原生托盘与 WebView2 界面；Windows Inno Setup 安装器按系统 UI 语言自动匹配 8 语向导（无前置弹窗，英文兜底）并同步补齐 8 语 Winget 清单。
+- **亚毫秒级结构化搜索过滤（`modified:` / `size:`）、可选最近文件与一键迁移导入**：零额外 `stat` 系统调用采集文件大小（`item_size` 伴生表 + `NameSoA` 2 字节对数编码），支持 `modified:today/week/7d/YYYY-MM-DD` 与 `size:>50mb/<100kb/1mb..10mb` 内存态过滤（10 万文件实测 p50 **0.28–0.42 ms**）；新增默认关闭的空面板 Top-5 纯内存最近文件开关；新增共享迁移引擎 `src/migrate.rs`，支持一键导入 Alfred `.alfredsnippets`/Web Searches、Raycast Snippets/Quicklinks/Script Commands，以及无密钥跨平台 `LumenConfigBundle` 导入/导出。
+
 ## 0.8.0（build 58）
 
 - **Windows 11 / 10 原生客户端上线（`Win32 + WebView2`，零 Electron）**：完整对齐 macOS 核心工作流——共享纯 Rust SoA 全盘/拼音秒搜核、`ReadDirectoryChangesW` 多盘符增量监听与可选 NTFS MFT 扫描加速、打开/保存弹窗 Quick Switch、划词直通与 `Ctrl+↵` 原位替换、独立永久常用短语库、私密图文剪贴板历史、比例分屏、`img` 本地以文搜图与本地 Gemma 2 / `oMLX` / `Ollama` 接入；提供免 UAC 每用户安装版（`setup.exe`）与不写注册表便携版（`portable.zip` + `portable.flag`）。

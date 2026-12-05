@@ -232,24 +232,41 @@ jobs:
           Invoke-Checked @('cargo', 'test', '--locked')
           Invoke-Checked @('cargo', 'test', '--manifest-path', 'windows/Cargo.toml', '--locked')
 
-      - name: Ensure Inno Setup 6
+      - name: Ensure Inno Setup 6.5+ (with official CJK languages)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $found = Get-Command iscc -ErrorAction SilentlyContinue
-          if (-not $found) {
+          function Find-Iscc {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
             $candidates = @(
               (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
               'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
               'C:\Program Files\Inno Setup 6\ISCC.exe'
             )
-            $found = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            return ($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1)
           }
-          if (-not $found) {
-            Write-Host 'Installing Inno Setup 6 via Chocolatey...'
-            choco install innosetup -y --no-progress
+          function Test-IsccCjkLanguages([string]$IsccPath) {
+            if ([string]::IsNullOrWhiteSpace($IsccPath)) { return $false }
+            $langDir = Join-Path (Split-Path -Parent $IsccPath) 'Languages'
+            foreach ($isl in @('ChineseSimplified.isl', 'ChineseTraditional.isl', 'Japanese.isl', 'Korean.isl', 'French.isl', 'German.isl', 'Spanish.isl')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $langDir $isl) -PathType Leaf)) {
+                return $false
+              }
+            }
+            return $true
+          }
+          $found = Find-Iscc
+          if (-not (Test-IsccCjkLanguages $found)) {
+            Write-Host 'Installing/upgrading Inno Setup 6.5+ via Chocolatey...'
+            choco upgrade innosetup -y --no-progress
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $found = Find-Iscc
+            if (-not (Test-IsccCjkLanguages $found)) {
+              throw "Inno Setup at '$found' is missing required Inno Setup 6.5+ official language files."
+            }
           }
+          Write-Host "Using Inno Setup compiler: $found"
 
       - name: Package Windows release artifacts
         shell: pwsh

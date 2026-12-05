@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "0.8.0"
+version = "0.9.0-rc.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -309,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-win"
-version = "0.8.0"
+version = "0.9.0-rc.1"
 dependencies = [
  "anyhow",
  "lumen",

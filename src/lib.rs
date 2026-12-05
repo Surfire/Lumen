@@ -49,7 +49,7 @@ pub use local_openai::{
 };
 pub use model::{Model, ModelBackend};
 pub(crate) use name_fast::bucket_generation;
-pub use platform::{MemoryTier, idle_matrix_ttl, memory_tier};
+pub use platform::{MemoryTier, effective_memory_gib, idle_matrix_ttl, memory_tier};
 pub use progress::{ScanPhase, ScanProgress, ScanProgressReporter};
 pub use query::allows_semantic as query_allows_semantic;
 pub(crate) use scope_paths::{

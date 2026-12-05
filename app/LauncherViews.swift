@@ -37,6 +37,7 @@ struct SearchWindow: View {
     let dismissContext: () -> Void
     let replaceTranslationSelection: () -> Void
     var openCitation: (RagCitationPayload) -> Void = { _ in }
+    var applyFilterHint: (String) -> Void = { _ in }
 
     static let headerHeight: CGFloat = PanelGeometry.headerHeight
     static let footerHeight: CGFloat = PanelGeometry.footerHeight
@@ -62,6 +63,12 @@ struct SearchWindow: View {
             if let context = model.activeContext {
                 SelectionContextBanner(context: context, chinese: model.zh, dismiss: dismissContext)
                     .frame(height: SelectionContextBanner.launcherHeight)
+            }
+            if state.mode == .search,
+               case .none = state.overlay,
+               let hints = QueryFilterHints.suggestions(for: model.query), !hints.isEmpty {
+                QueryFilterHintBar(hints: hints, apply: applyFilterHint)
+                    .frame(height: QueryFilterHintBar.launcherHeight)
             }
             switch (state.mode, state.overlay) {
             case (.scriptOutput(let execution), _):
@@ -395,8 +402,8 @@ struct SearchWindow: View {
         Spacer(minLength: 8)
         if !showsResults {
             Label(model.t("筛选", "Filters"), systemImage: "line.3.horizontal.decrease")
-                .help(model.t("kind:folder、ext:pdf 或 path:\"/Users/…/My Files/\"；也可直接输入绝对路径。",
-                              "Try kind:folder, ext:pdf, or path:\"/Users/…/My Files/\". You can also type an absolute path."))
+                .help(model.t("size:>10mb (s:)、modified:today (m:)、kind:folder 或 ext:pdf；输入 s / m 可触发快捷补全。",
+                              "Try size:>10mb (s:), modified:today (m:), kind:folder, or ext:pdf. Type s or m for filter completion."))
                 .accessibilityIdentifier("query-filter-hints")
         }
         if !model.canSearch {
@@ -1266,5 +1273,153 @@ struct WindowAccessibilityBanner: View {
         .padding(.horizontal, 12)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("window-accessibility-banner")
+    }
+}
+
+struct QueryFilterHint: Identifiable, Equatable {
+    let code: String
+    let desc: String
+    let replacement: String
+    let primary: Bool
+    var id: String { code + "|" + replacement }
+}
+
+enum QueryFilterHints {
+    static func suggestions(for raw: String) -> [QueryFilterHint]? {
+        guard !raw.isEmpty, raw.last?.isWhitespace == false else { return nil }
+        let lastSpace = raw.lastIndex(where: \.isWhitespace)
+        let prefixBase = lastSpace.map { String(raw[...$0]) } ?? ""
+        let token = lastSpace.map { String(raw[raw.index(after: $0)...]) } ?? raw
+        let lower = token.lowercased()
+        guard !lower.isEmpty else { return nil }
+
+        let sizeLabel = "\(L10n.t("filter.hint_size")) (s:)"
+        let modLabel = "\(L10n.t("filter.hint_modified")) (m:)"
+        let kindLabel = L10n.t("filter.hint_kind")
+        let extLabel = L10n.t("filter.hint_ext")
+
+        switch lower {
+        case "s", "si", "siz", "size", "sz":
+            return [
+                QueryFilterHint(code: "size:", desc: sizeLabel, replacement: "\(prefixBase)size:", primary: true),
+                QueryFilterHint(code: "size:>10mb", desc: "", replacement: "\(prefixBase)size:>10mb ", primary: false),
+                QueryFilterHint(code: "size:>100mb", desc: "", replacement: "\(prefixBase)size:>100mb ", primary: false),
+                QueryFilterHint(code: "size:<1mb", desc: "", replacement: "\(prefixBase)size:<1mb ", primary: false),
+            ]
+        case "m", "mo", "mod", "modi", "modif", "modifi", "modifie", "modified", "mt", "mti", "mtim", "mtime":
+            return [
+                QueryFilterHint(code: "modified:", desc: modLabel, replacement: "\(prefixBase)modified:", primary: true),
+                QueryFilterHint(code: "modified:today", desc: "", replacement: "\(prefixBase)modified:today ", primary: false),
+                QueryFilterHint(code: "modified:week", desc: "", replacement: "\(prefixBase)modified:week ", primary: false),
+                QueryFilterHint(code: "modified:7d", desc: "", replacement: "\(prefixBase)modified:7d ", primary: false),
+                QueryFilterHint(code: "modified:30d", desc: "", replacement: "\(prefixBase)modified:30d ", primary: false),
+            ]
+        case "k", "ki", "kin", "kind":
+            return [
+                QueryFilterHint(code: "kind:", desc: kindLabel, replacement: "\(prefixBase)kind:", primary: true),
+                QueryFilterHint(code: "kind:folder", desc: "", replacement: "\(prefixBase)kind:folder ", primary: false),
+                QueryFilterHint(code: "kind:doc", desc: "", replacement: "\(prefixBase)kind:doc ", primary: false),
+                QueryFilterHint(code: "kind:image", desc: "", replacement: "\(prefixBase)kind:image ", primary: false),
+                QueryFilterHint(code: "kind:code", desc: "", replacement: "\(prefixBase)kind:code ", primary: false),
+            ]
+        case "e", "ex", "ext":
+            return [
+                QueryFilterHint(code: "ext:", desc: extLabel, replacement: "\(prefixBase)ext:", primary: true),
+                QueryFilterHint(code: "ext:pdf", desc: "", replacement: "\(prefixBase)ext:pdf ", primary: false),
+                QueryFilterHint(code: "ext:md", desc: "", replacement: "\(prefixBase)ext:md ", primary: false),
+                QueryFilterHint(code: "ext:docx", desc: "", replacement: "\(prefixBase)ext:docx ", primary: false),
+                QueryFilterHint(code: "ext:xlsx", desc: "", replacement: "\(prefixBase)ext:xlsx ", primary: false),
+            ]
+        default:
+            break
+        }
+
+        guard let colon = lower.firstIndex(of: ":"), colon > lower.startIndex else { return nil }
+        let key = String(lower[..<colon])
+        let val = String(lower[lower.index(after: colon)...])
+        let rawPrefix = String(token[...token.index(token.startIndex, offsetBy: lower.distance(from: lower.startIndex, to: colon))])
+        let presets: [String]
+        switch key {
+        case "size", "sz", "s":
+            presets = [">10mb", ">100mb", "<1mb", "1mb..50mb"]
+        case "modified", "mtime", "date", "mod", "m":
+            presets = ["today", "yesterday", "week", "7d", "30d"]
+        case "kind":
+            presets = ["folder", "doc", "image", "video", "code", "archive"]
+        case "ext":
+            presets = ["pdf", "md", "docx", "xlsx", "png"]
+        default:
+            return nil
+        }
+        let matches = presets.filter { $0.hasPrefix(val) && $0 != val }
+        guard !matches.isEmpty else { return nil }
+        return matches.enumerated().map { idx, preset in
+            QueryFilterHint(
+                code: "\(rawPrefix)\(preset)",
+                desc: "",
+                replacement: "\(prefixBase)\(rawPrefix)\(preset) ",
+                primary: idx == 0
+            )
+        }
+    }
+}
+
+struct QueryFilterHintBar: View {
+    static let launcherHeight: CGFloat = 30
+    let hints: [QueryFilterHint]
+    let apply: (String) -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(L10n.t("filter.hint_label"))
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(Array(hints.enumerated()), id: \.element.id) { idx, hint in
+                        Button {
+                            apply(hint.replacement)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(verbatim: hint.code)
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Color.accentColor)
+                                if !hint.desc.isEmpty {
+                                    Text(verbatim: hint.desc)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                if idx == 0 {
+                                    Text(verbatim: "Tab")
+                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule().fill(hint.primary ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05))
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    hint.primary ? Color.accentColor.opacity(0.32) : Color.primary.opacity(0.10),
+                                    lineWidth: 0.75
+                                )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.primary.opacity(0.035))
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("query-filter-hint-bar")
     }
 }

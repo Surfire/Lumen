@@ -271,7 +271,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             dismissFileDialog: { [weak self] in self?.dismissFileDialogQuickSwitch() },
             dismissContext: { [weak self] in self?.dismissSelectionContext() },
             replaceTranslationSelection: { [weak self] in _ = self?.replaceTranslationSelectionIfAvailable() },
-            openCitation: { [weak self] citation in self?.openCitationPreview(citation) }
+            openCitation: { [weak self] citation in self?.openCitationPreview(citation) },
+            applyFilterHint: { [weak self] replacement in self?.applyFilterHintCompletion(replacement) }
         ))
         results.translatesAutoresizingMaskIntoConstraints = false
         results.sizingOptions = []
@@ -1045,6 +1046,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
+    private func applyFilterHintCompletion(_ replacement: String) {
+        panel.browsing = false
+        if let editor = searchField.currentEditor() as? NSTextView {
+            editor.string = replacement
+            editor.setSelectedRange(NSRange(location: replacement.utf16.count, length: 0))
+        }
+        searchField.stringValue = replacement
+        literalCommand = nil
+        searchFieldAction()
+        updatePresentation()
+        focusSearch()
+        if let editor = searchField.currentEditor() as? NSTextView {
+            editor.setSelectedRange(NSRange(location: replacement.utf16.count, length: 0))
+        }
+    }
+
     private func handleTabCompletion(in textView: NSTextView) {
         let state = panelState
         if state.mode == .commandCard, commands.resolution == .discovery,
@@ -1087,6 +1104,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if panel.browsing, let folder = selectedFolder {
             enterDirectoryScope(folder, in: textView)
             return
+        }
+        if state.mode == .search,
+           !panel.browsing,
+           let hints = QueryFilterHints.suggestions(for: raw),
+           let first = hints.first {
+            let trailing = raw.split(whereSeparator: \.isWhitespace).last.map(String.init)?.lowercased() ?? ""
+            let isExplicit = trailing.contains(":") || raw.contains(where: \.isWhitespace) || trailing.count >= 2 || selectedFolder == nil
+            let isExactCommand = !raw.contains(where: \.isWhitespace) && catalog.entries.contains(where: { $0.keyword != "?" && $0.keyword == trailing })
+            if isExplicit && !isExactCommand {
+                textView.insertText(first.replacement,
+                                    replacementRange: NSRange(location: 0, length: raw.utf16.count))
+                return
+            }
         }
         if !raw.isEmpty, !raw.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "\\" }) {
             let lower = raw.lowercased()
@@ -2934,13 +2964,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let geometryRows = state.mode == .window
             ? commands.windowRows.map(LauncherResult.action)
             : model.visibleResults
+        let hasFilterHintBar = state.mode == .search
+            && state.overlay == .none
+            && !(QueryFilterHints.suggestions(for: model.query)?.isEmpty ?? true)
         let target = PanelGeometry.size(
             for: state,
             rows: geometryRows,
             showsResults: model.showsResults,
             needsAccessibility: windowManagement.issue == .permissionRequired,
             hasFileDialogBanner: model.activeFileDialog != nil,
-            hasContextBanner: model.activeContext != nil
+            hasContextBanner: model.activeContext != nil,
+            hasFilterHintBar: hasFilterHintBar
         )
         var frame = panel.frame
         let widthDelta = target.width - frame.width

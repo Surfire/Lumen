@@ -138,7 +138,8 @@ enum PanelGeometry {
         showsResults: Bool,
         needsAccessibility: Bool = false,
         hasFileDialogBanner: Bool = false,
-        hasContextBanner: Bool = false
+        hasContextBanner: Bool = false,
+        hasFilterHintBar: Bool = false
     ) -> CGSize {
         let width: CGFloat
         if state.overlay.isInlinePreview { width = previewWidth }
@@ -148,6 +149,7 @@ enum PanelGeometry {
             + (needsAccessibility ? WindowAccessibilityBanner.launcherHeight : 0)
             + (hasFileDialogBanner ? FileDialogBanner.launcherHeight : 0)
             + (hasContextBanner ? SelectionContextBanner.launcherHeight : 0)
+            + (hasFilterHintBar ? QueryFilterHintBar.launcherHeight : 0)
 
         let bodyHeight: CGFloat
         switch state.mode {

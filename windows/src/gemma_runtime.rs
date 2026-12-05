@@ -90,6 +90,27 @@ pub fn compute_recommended_backend(vulkan_available: bool, has_gpu: bool) -> Str
     }
 }
 
+/// Classifies whether local EmbeddingGemma 2 semantic & image search is recommended on this host:
+/// - `"recommended"`: discrete Vulkan GPU (>= 3.5 GiB dedicated VRAM) and >= 12 GiB RAM.
+/// - `"caution"`: Vulkan GPU with 1–3.5 GiB dedicated VRAM and >= 12 GiB RAM.
+/// - `"not_recommended"`: CPU-only, low-VRAM integrated GPU (< 1 GiB dedicated), or <= 10 GiB RAM.
+pub fn classify_hardware_advice(
+    vulkan_available: bool,
+    vram_mb: u64,
+    total_ram_gb: u64,
+) -> &'static str {
+    if total_ram_gb < 12 || !vulkan_available {
+        return "not_recommended";
+    }
+    if vram_mb >= 3_584 {
+        "recommended"
+    } else if vram_mb >= 1_024 {
+        "caution"
+    } else {
+        "not_recommended"
+    }
+}
+
 /// Probes local Windows GPU/Vulkan/AVX2 capabilities (returns deterministic stub on non-Windows).
 pub fn detect_hardware_capability() -> HardwareCapability {
     #[cfg(windows)]
@@ -2473,5 +2494,21 @@ mod tests {
         assert!(home.join("runtime").join("runtime-manifest.json").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_hardware_advice_tiers_discrete_igpu_and_low_ram() {
+        // 16 GB discrete GPU + 64 GB RAM -> recommended
+        assert_eq!(classify_hardware_advice(true, 16_384, 64), "recommended");
+        // 4 GB discrete GPU (DXGI ~3960 MB) + 16 GB RAM -> recommended
+        assert_eq!(classify_hardware_advice(true, 3_960, 16), "recommended");
+        // 2 GB Vulkan GPU + 16 GB RAM -> caution
+        assert_eq!(classify_hardware_advice(true, 2_048, 16), "caution");
+        // Integrated GPU (128 MB dedicated VRAM) + 16 GB RAM -> not_recommended
+        assert_eq!(classify_hardware_advice(true, 128, 16), "not_recommended");
+        // 8 GB RAM host even with GPU -> not_recommended
+        assert_eq!(classify_hardware_advice(true, 8_192, 8), "not_recommended");
+        // CPU-only host -> not_recommended
+        assert_eq!(classify_hardware_advice(false, 0, 32), "not_recommended");
     }
 }

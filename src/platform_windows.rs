@@ -385,9 +385,24 @@ pub(crate) fn handle_identity(file: &File) -> io::Result<FileIdentity> {
     query_handle_identity(file.as_raw_handle())
 }
 
+#[cfg(test)]
 pub(super) fn directory_id(path: &Path) -> Option<(u64, u128)> {
     let id = file_identity(path).ok()?;
     id.is_directory().then_some((id.volume_serial, id.file_id))
+}
+
+/// Validates a directory in one kernel open and returns its deduplication ID when
+/// safe to descend (regular local directory, not a reparse point or cloud placeholder).
+/// Returns `Ok(None)` when the entry should be skipped without recording a scan gap.
+pub(super) fn inspect_directory_for_walk(path: &Path) -> io::Result<Option<(u64, u128)>> {
+    let id = file_identity(path)?;
+    if !id.is_directory()
+        || super::is_windows_reparse_point(id.file_attributes)
+        || super::dataless_win_attributes(id.file_attributes)
+    {
+        return Ok(None);
+    }
+    Ok(Some((id.volume_serial, id.file_id)))
 }
 
 pub(super) fn volume_serial(path: &Path) -> Option<u64> {
@@ -462,7 +477,8 @@ fn enumerate_dir_entries(
     }
 }
 
-pub(super) fn bulk_children(path: &Path, _scratch: &mut Vec<u64>) -> Option<super::Children> {
+#[cfg(test)]
+pub(super) fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<super::Children> {
     let handle = open_metadata_handle(path).ok()?;
     let id = query_handle_identity(handle.0).ok()?;
     if !id.is_directory()
@@ -471,6 +487,15 @@ pub(super) fn bulk_children(path: &Path, _scratch: &mut Vec<u64>) -> Option<supe
     {
         return None;
     }
+    bulk_children_verified(path, scratch)
+}
+
+/// Enumerates children of a directory already validated by `inspect_directory_for_walk`,
+/// avoiding a redundant `CreateFileW` + `GetFileInformationByHandleEx` open per folder.
+pub(super) fn bulk_children_verified(
+    path: &Path,
+    _scratch: &mut Vec<u64>,
+) -> Option<super::Children> {
     let mut children = Vec::new();
     enumerate_dir_entries(
         path,

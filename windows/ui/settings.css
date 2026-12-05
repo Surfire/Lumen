@@ -946,6 +946,35 @@ kbd {
   gap: 10px;
 }
 
+.advice-banner {
+  padding: 9px 12px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.5;
+  border: 1px solid var(--border);
+  background: var(--well);
+  color: var(--text-secondary);
+}
+
+.advice-banner--ok {
+  background: var(--green-bg);
+  border-color: transparent;
+  color: var(--green);
+}
+
+.advice-banner--warn {
+  background: var(--amber-bg);
+  border-color: transparent;
+  color: var(--amber);
+}
+
+.confirm-inline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-color: var(--accent);
+}
+
 /* Phase 4: Pills, OCR, Gemma 2, MFT & Updates */
 .pill-row {
   display: flex;

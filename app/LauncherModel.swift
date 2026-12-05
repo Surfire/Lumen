@@ -768,9 +768,8 @@ final class Launcher: ObservableObject {
         }
     }
 
-    func importMigrationFile(at url: URL, complete: @escaping @MainActor (Result<MigrationApplyReport, Error>) -> Void) {
-        engine.migrateImport(path: url) { [weak self] response in
-            guard let self else { return }
+    func parseMigrationFile(at url: URL, complete: @escaping @MainActor (Result<LumenConfigBundlePayload, Error>) -> Void) {
+        engine.migrateImport(path: url) { response in
             guard response.exitStatus == 0 else {
                 let msg = String(data: response.errors, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Import failed"
                 complete(.failure(SearchFailure(msg)))
@@ -778,10 +777,26 @@ final class Launcher: ObservableObject {
             }
             do {
                 let bundle = try JSONDecoder().decode(LumenConfigBundlePayload.self, from: response.output)
-                let report = LauncherMigration.applyBundle(bundle, to: self)
-                self.rebuildVisibleResults()
-                complete(.success(report))
+                complete(.success(bundle))
             } catch {
+                complete(.failure(error))
+            }
+        }
+    }
+
+    func applyMigrationBundle(_ bundle: LumenConfigBundlePayload) -> MigrationApplyReport {
+        let report = LauncherMigration.applyBundle(bundle, to: self)
+        rebuildVisibleResults()
+        return report
+    }
+
+    func importMigrationFile(at url: URL, complete: @escaping @MainActor (Result<MigrationApplyReport, Error>) -> Void) {
+        parseMigrationFile(at: url) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let bundle):
+                complete(.success(self.applyMigrationBundle(bundle)))
+            case .failure(let error):
                 complete(.failure(error))
             }
         }

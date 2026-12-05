@@ -565,7 +565,10 @@ struct GemmaAssetSettings: View {
     @ObservedObject var launcher: Launcher
     @ObservedObject var assets: GemmaAssetManager
     var scope: Scope = .all
+    var showAdvancedDisclosure: Bool = true
     let installed: (GemmaComponent) -> Void
+
+    @State private var showAdvanced = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -616,17 +619,13 @@ struct GemmaAssetSettings: View {
                 }
             }
 
-            HStack(spacing: 10) {
-                mirrorSelector
-                Spacer(minLength: 8)
-                Button(launcher.t("从本地导入…", "Import Local Files…")) {
-                    assets.importLocalFiles { ok in
-                        if ok { installed(scope == .imageOnly ? .image : .text) }
-                    }
+            if showAdvancedDisclosure {
+                DisclosureGroup(launcher.tr("gemma.advanced_short"), isExpanded: $showAdvanced) {
+                    GemmaAdvancedControls(launcher: launcher, assets: assets, scope: scope, installed: installed)
+                        .padding(.top, 8)
                 }
-                .buttonStyle(LumenSecondaryButtonStyle())
-                .disabled(assets.busy || assets.manifest == nil)
-                .accessibilityIdentifier("settings.gemma.import")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(SettingsTheme.textSecondary)
             }
 
             if assets.phase == .unrecognizedImport {
@@ -641,6 +640,85 @@ struct GemmaAssetSettings: View {
                     .foregroundStyle(SettingsTheme.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    private var phaseLabel: String {
+        switch assets.phase {
+        case .verifying: return launcher.t("正在校验 SHA-256…", "Verifying SHA-256…")
+        case .installing: return launcher.t("正在安装…", "Installing…")
+        default: return launcher.t("正在准备…", "Preparing…")
+        }
+    }
+
+    private func confirmAndInstall(_ component: GemmaComponent, bytes: Int64) {
+        let sizeText = "~\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))"
+        let sourceLabel = assets.mirror == .hfMirror
+            ? launcher.tr("gemma.source_hf_mirror")
+            : "Hugging Face"
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = launcher.tr("gemma.confirm_download_title")
+        alert.informativeText = launcher.tr("gemma.confirm_download_body", [
+            "size": sizeText,
+            "source": sourceLabel,
+        ])
+        alert.addButton(withTitle: launcher.tr("gemma.confirm_download_btn"))
+        alert.addButton(withTitle: launcher.t("取消", "Cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        assets.install(component) { ok in if ok { installed(component) } }
+    }
+
+    private func row(_ title: String, bytes: Int64, ready: Bool, component: GemmaComponent, identifier: String) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(SettingsTheme.textPrimary)
+                Text("~\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(SettingsTheme.textTertiary)
+            }
+            Spacer(minLength: 8)
+            if ready {
+                LumenStatusPill(text: launcher.t("已安装", "Installed"), color: SettingsTheme.green)
+            } else {
+                Button(launcher.tr("gemma.one_click_setup")) {
+                    confirmAndInstall(component, bytes: bytes)
+                }
+                .buttonStyle(LumenPrimaryButtonStyle())
+                .disabled(assets.busy || assets.manifest == nil)
+                .accessibilityIdentifier(identifier)
+            }
+        }
+    }
+}
+
+/// Mirror override and offline import controls tucked inside collapsed Advanced disclosure sections.
+struct GemmaAdvancedControls: View {
+    @ObservedObject var launcher: Launcher
+    @ObservedObject var assets: GemmaAssetManager
+    var scope: GemmaAssetSettings.Scope = .all
+    let installed: (GemmaComponent) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                mirrorSelector
+                Spacer(minLength: 8)
+                Button(launcher.t("从本地导入…", "Import Local Files…")) {
+                    assets.importLocalFiles { ok in
+                        if ok { installed(scope == .imageOnly ? .image : .text) }
+                    }
+                }
+                .buttonStyle(LumenSecondaryButtonStyle())
+                .disabled(assets.busy || assets.manifest == nil)
+                .accessibilityIdentifier("settings.gemma.import")
+            }
+            Text(launcher.tr("gemma.mirror_auto_desc"))
+                .font(.system(size: 11))
+                .foregroundStyle(SettingsTheme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -671,37 +749,5 @@ struct GemmaAssetSettings: View {
                 .fill(SettingsTheme.wellBackground)
         )
         .disabled(assets.busy)
-    }
-
-    private var phaseLabel: String {
-        switch assets.phase {
-        case .verifying: return launcher.t("正在校验 SHA-256…", "Verifying SHA-256…")
-        case .installing: return launcher.t("正在安装…", "Installing…")
-        default: return launcher.t("正在准备…", "Preparing…")
-        }
-    }
-
-    private func row(_ title: String, bytes: Int64, ready: Bool, component: GemmaComponent, identifier: String) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(SettingsTheme.textPrimary)
-                Text("~\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))")
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(SettingsTheme.textTertiary)
-            }
-            Spacer(minLength: 8)
-            if ready {
-                LumenStatusPill(text: launcher.t("已安装", "Installed"), color: SettingsTheme.green)
-            } else {
-                Button(launcher.t("下载", "Download")) {
-                    assets.install(component) { ok in if ok { installed(component) } }
-                }
-                .buttonStyle(LumenSecondaryButtonStyle())
-                .disabled(assets.busy || assets.manifest == nil)
-                .accessibilityIdentifier(identifier)
-            }
-        }
     }
 }

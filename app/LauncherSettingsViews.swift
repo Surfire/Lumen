@@ -1060,14 +1060,39 @@ struct LauncherSettings: View {
                 }
             }
         ) {
-            GemmaAssetSettings(launcher: model, assets: GemmaAssetManager.shared, scope: .imageOnly) { _ in
+            GemmaAssetSettings(
+                launcher: model,
+                assets: GemmaAssetManager.shared,
+                scope: .imageOnly,
+                showAdvancedDisclosure: false
+            ) { _ in
                 model.verifyLocalModel()
                 images.adoptInstalledProjector()
                 model.refreshCoverageAfterImageBuild()
             }
 
             LumenSettingsWell(padding: 10) {
-                VStack(alignment: .leading, spacing: 8) {
+                LumenSettingsRow(
+                    label: model.t("已索引图像向量", "Indexed Images"),
+                    value: images.building
+                        ? model.t("已处理 \(images.checked) 张", "Prepared \(images.checked)")
+                        : model.t("\(vectors.formatted()) 张", "\(vectors.formatted()) images"),
+                    statusColor: vectors > 0 ? SettingsTheme.green : SettingsTheme.textSecondary
+                )
+            }
+
+            DisclosureGroup(model.tr("gemma.advanced_short")) {
+                VStack(alignment: .leading, spacing: 10) {
+                    GemmaAdvancedControls(
+                        launcher: model,
+                        assets: GemmaAssetManager.shared,
+                        scope: .imageOnly
+                    ) { _ in
+                        model.verifyLocalModel()
+                        images.adoptInstalledProjector()
+                        model.refreshCoverageAfterImageBuild()
+                    }
+                    LumenSettingsHairline()
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(model.t("自定义视觉投影模型 (.gguf)", "Custom Image Projector (.gguf)"))
@@ -1084,16 +1109,11 @@ struct LauncherSettings: View {
                             .buttonStyle(LumenSecondaryButtonStyle())
                             .disabled(images.building)
                     }
-                    LumenSettingsHairline()
-                    LumenSettingsRow(
-                        label: model.t("已索引图像向量", "Indexed Images"),
-                        value: images.building
-                            ? model.t("已处理 \(images.checked) 张", "Prepared \(images.checked)")
-                            : model.t("\(vectors.formatted()) 张", "\(vectors.formatted()) images"),
-                        statusColor: vectors > 0 ? SettingsTheme.green : SettingsTheme.textSecondary
-                    )
                 }
+                .padding(.top, 8)
             }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(SettingsTheme.textSecondary)
 
             if images.failed {
                 Text(model.t("图像索引失败。请检查目录和图像模型后重试。",

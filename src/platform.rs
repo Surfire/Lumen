@@ -271,9 +271,13 @@ pub(crate) use windows::{
 pub(crate) fn open_no_recall(path: &Path) -> io::Result<File> {
     windows::open_no_recall(path)
 }
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn directory_id(path: &Path) -> Option<(u64, u128)> {
     windows::directory_id(path)
+}
+#[cfg(windows)]
+pub(crate) fn inspect_windows_directory(path: &Path) -> io::Result<Option<(u64, u128)>> {
+    windows::inspect_directory_for_walk(path)
 }
 pub(crate) fn volume_serial(path: &Path) -> Option<u64> {
     #[cfg(windows)]
@@ -375,6 +379,11 @@ pub(crate) fn effective_memory_bytes() -> u64 {
 
 pub fn memory_tier() -> MemoryTier {
     memory_tier_for_bytes(effective_memory_bytes())
+}
+
+/// Returns effective physical RAM rounded to the nearest GiB (respecting `LUMEN_RAM_TIER_GIB`).
+pub fn effective_memory_gib() -> u64 {
+    effective_memory_bytes().saturating_add(GIB / 2) / GIB
 }
 
 pub fn idle_matrix_ttl_for_memory(ram_bytes: u64) -> std::time::Duration {
@@ -1525,9 +1534,19 @@ pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
     windows::bulk_children(path, scratch)
+}
+
+#[cfg(windows)]
+pub(crate) fn bulk_children_verified(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
+    windows::bulk_children_verified(path, scratch)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn bulk_children_verified(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
+    bulk_children(path, scratch)
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]

@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.9.0-rc.2（build 60）
+
+- **Windows 扫描提速与默认自动启用 NTFS MFT 加速**：在 `src/index.rs` 与 `src/platform_windows.rs` 合并目录去重与遍历前的重复 `CreateFileW` / `GetFileInformationByHandleEx` 句柄打开（每目录内核打开次数减半），在 Balanced / High 档位将 Windows 扫描并发上限提升至 8 线程（`8gb` 低配档保持 4 线程），并取消独立的 MFT 加速开关、改为默认自动启用（仍坚持零 UAC 弹窗并在普通权限下静默回退至优化后的并行 `FindFirstFileExW`）。
+- **结构化过滤简写（`s:` / `m:`）与代码补全式自动提示条（macOS & Windows 双端）**：支持 `s:` / `sz:`（`size:` 简写）与 `m:` / `mod:`（`modified:` 简写）并严格避让 Windows 盘符路径（`S:\` / `M:\`）；在搜索框输入 `s`、`m`、`k`、`e` 或 `size:` / `modified:` 等前缀时（支持位于关键词之后如 `report s`），即时浮现紧凑可点击且支持 `Tab` 补全的快捷筛选条。
+- **一键迁移文案简化与导入前预览确认弹窗（macOS & Windows 双端）**：精简「迁移与配置同步」卡片说明与按钮文案（合并 macOS 重复的 Alfred/Raycast 入口），选择文件后先解析并弹出原生确认框展示将导入的短语、快捷链接、目录别名与脚本条目数，用户确认后再执行导入。
+- **双端本地 Embedding 模型配置简化、自动按地区选源与 Windows 硬件智能推荐**：Windows 补齐基于系统地区/GeoID 的自动选源（中国大陆默认 `HF-Mirror`，其他地区默认 `Hugging Face`，与 macOS 对齐）；双端新增下载前确认提示、下载校验完成后自动配置并启用；将镜像源切换、离线导入与 `Ollama / oMLX` 收纳入折叠「高级配置」；Windows 新增基于独立显存与内存档位的硬件建议横幅（独显 ≥4 GB + 内存 ≥12 GB 推荐开启，核显/低内存建议保持关闭）。
+- **修复 Windows WebView2 严格 CSP 下多语言加载与排版细节（PR #32）**：通过编译期同源 `/locales/<lang>.js` 脚本在严守 `connect-src 'none'` 的前提下彻底修复非中/英语种切换，并补全 8 语底栏、剪贴板计数、汇率更新时间及迁移卡片排版。
+
 ## 0.9.0-rc.1（build 59）
 
 - **零云端回源本地文件 RAG 问答与可点击引用内嵌预览跳转**：在 `Tab` 深入目录作用域或选中本地文件时执行 `qa <问题>`，共享纯 Rust 检索模块 `src/rag.rs` 仅召回本地已索引正文（FTS5 + 中文双字）或显式选中的本地驻留文件，严守 `SF_DATALESS` / 云端占位符零隐式物化边界并按硬件内存档位动态限额（低配 8 KiB / 标准 12 KiB）；回答卡片底部展示可点击 `[1] 文件名 · P.12` 引用胶囊，点击直接在侧栏内嵌预览跳转到对应 PDF 页码并高亮（macOS 与 Windows 双端同步上线）。

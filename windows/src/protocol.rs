@@ -790,6 +790,12 @@ pub struct LocalGemmaStatusView {
     pub indexing: bool,
     pub download_progress_pct: Option<u8>,
     pub status_message: Option<String>,
+    #[serde(default)]
+    pub hardware_advice: String,
+    #[serde(default)]
+    pub total_ram_gb: u64,
+    #[serde(default)]
+    pub effective_mirror: String,
 }
 
 /// Offline `Windows.Media.Ocr` availability and installed recognizer languages.
@@ -1583,6 +1589,9 @@ mod tests {
                 indexing: false,
                 download_progress_pct: None,
                 status_message: None,
+                hardware_advice: "recommended".to_string(),
+                total_ram_gb: 32,
+                effective_mirror: "huggingface".to_string(),
             },
             ocr_status: ImageOcrStatusView {
                 available: true,

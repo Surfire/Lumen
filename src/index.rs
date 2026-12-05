@@ -1534,6 +1534,10 @@ fn visit_entry(
         Some(platform::FastInfo {
             directory: false, ..
         }) => None,
+        #[cfg(windows)]
+        Some(platform::FastInfo {
+            directory: true, ..
+        }) if coverage.external.is_none() => None,
         _ => match fs::symlink_metadata(&path) {
             Ok(m)
                 if (m.is_file() || m.is_dir())
@@ -1606,10 +1610,10 @@ fn visit_entry(
             resolved.metadata.is_dir(),
             symlink_availability(platform::availability(&path, link_meta), resolved),
         ),
-        (None, None) => (
-            false,
-            platform::classify(&path, cached.as_ref().unwrap().dataless),
-        ),
+        (None, None) => {
+            let fast = cached.as_ref().unwrap();
+            (fast.directory, platform::classify(&path, fast.dataless))
+        }
     };
     if availability == "placeholder" {
         stats.placeholders += 1;
@@ -1736,6 +1740,7 @@ fn visit_entry(
     if !descend {
         return Ok(out);
     }
+    #[cfg(not(windows))]
     debug_assert!(metadata.is_some());
     #[cfg(unix)]
     {
@@ -1747,15 +1752,20 @@ fn visit_entry(
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        let meta = metadata.expect("directory metadata was read");
-        if platform::is_windows_reparse_point(meta.file_attributes()) {
+        if let Some(meta) = metadata.as_ref()
+            && platform::is_windows_reparse_point(meta.file_attributes())
+        {
             return Ok(out);
         }
-        let Some(dir_id) = platform::directory_id(&path) else {
-            stats.entries_unreadable += 1;
-            pending.push(Pending::Gap(path));
-            out.pushed_gap = true;
-            return Ok(out);
+        let dir_id = match platform::inspect_windows_directory(&path) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(out),
+            Err(_) => {
+                stats.entries_unreadable += 1;
+                pending.push(Pending::Gap(path));
+                out.pushed_gap = true;
+                return Ok(out);
+            }
         };
         if !deduper.insert(dir_id) && !is_root {
             return Ok(out);
@@ -1764,7 +1774,7 @@ fn visit_entry(
     #[cfg(not(any(unix, windows)))]
     let _ = deduper;
     if coverage.external.is_none()
-        && let Some(children) = platform::bulk_children(&path, scratch)
+        && let Some(children) = platform::bulk_children_verified(&path, scratch)
     {
         stats.bulk_directories += 1;
         *readable_roots += usize::from(is_root);
@@ -1808,10 +1818,18 @@ fn visit_entry(
 }
 
 fn walk_workers() -> usize {
+    #[cfg(windows)]
+    let max_workers = if matches!(platform::memory_tier(), platform::MemoryTier::Low) {
+        4
+    } else {
+        8
+    };
+    #[cfg(not(windows))]
+    let max_workers = 4;
     std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(2)
-        .clamp(2, 4)
+        .clamp(2, max_workers)
 }
 
 struct WorkQueueState {

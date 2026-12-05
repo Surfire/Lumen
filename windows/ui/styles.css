@@ -1445,6 +1445,85 @@ kbd {
   text-overflow: ellipsis;
 }
 
+/* Structured Filter Autocomplete Bar */
+.filter-hints-strip {
+  flex: 0 0 32px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 14px;
+  background: var(--banner-bg);
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.filter-hints-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.filter-hints-list {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.filter-hints-list::-webkit-scrollbar {
+  display: none;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.filter-chip:hover,
+.filter-chip--primary {
+  background: var(--row-active);
+  border-color: var(--row-active-border);
+}
+
+.filter-chip-code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--accent);
+}
+
+.filter-chip-desc {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.filter-chip-kbd {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--border);
+  color: var(--muted);
+}
+
 /* Streaming AI & Script Output Cards */
 .panel-card {
   flex: 1 1 auto;

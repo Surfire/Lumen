@@ -273,10 +273,15 @@ fn parse_iso_date_epoch(raw: &str) -> Option<i64> {
 }
 
 pub(super) fn parse_modified_filter_at(word: &str, now_epoch: i64) -> Option<NumRange<i64>> {
+    if is_windows_drive_prefix(word) {
+        return None;
+    }
     let raw = word
         .strip_prefix("modified:")
         .or_else(|| word.strip_prefix("mtime:"))
-        .or_else(|| word.strip_prefix("date:"))?;
+        .or_else(|| word.strip_prefix("date:"))
+        .or_else(|| word.strip_prefix("mod:"))
+        .or_else(|| word.strip_prefix("m:"))?;
     if raw.is_empty() {
         return None;
     }
@@ -407,7 +412,13 @@ fn parse_byte_size(raw: &str) -> Option<u64> {
 }
 
 pub(super) fn parse_size_filter(word: &str) -> Option<NumRange<u64>> {
-    let raw = word.strip_prefix("size:")?;
+    if is_windows_drive_prefix(word) {
+        return None;
+    }
+    let raw = word
+        .strip_prefix("size:")
+        .or_else(|| word.strip_prefix("sz:"))
+        .or_else(|| word.strip_prefix("s:"))?;
     if raw.is_empty() {
         return None;
     }
@@ -459,7 +470,6 @@ pub(super) fn parse_size_filter(word: &str) -> Option<NumRange<u64>> {
     })
 }
 
-#[cfg(any(windows, test))]
 fn is_windows_drive_prefix(word: &str) -> bool {
     let bytes = word.as_bytes();
     bytes.len() >= 3
@@ -1351,6 +1361,27 @@ mod tests {
 
         let t_conflict = Terms::parse_at("size:>10mb size:<1mb", now).unwrap();
         assert!(t_conflict.conflicting);
+
+        // Shorthand prefixes (`s:`, `sz:`, `m:`, `mod:`) parse identically while
+        // rejecting non-filter words and Windows drive paths (`S:\...`, `M:\...`).
+        let t_short = Terms::parse_at("report s:>10mb sz:<=100mb m:7d", now).unwrap();
+        assert_eq!(t_short.words, vec!["report"]);
+        assert_eq!(t_short.size, t_range.size);
+        assert_eq!(t_short.modified, t_range.modified);
+        let t_mod_week = Terms::parse_at("mod:week", now).unwrap();
+        assert_eq!(
+            t_mod_week.modified,
+            Some(NumRange {
+                min: Some(now - 7 * 86_400),
+                max: None
+            })
+        );
+        let t_not_filter = Terms::parse_at("s:hello m:world", now).unwrap();
+        assert!(t_not_filter.size.is_none());
+        assert!(t_not_filter.modified.is_none());
+        assert_eq!(t_not_filter.words, vec!["s:hello", "m:world"]);
+        assert!(parse_size_filter(r"s:\data\file.txt").is_none());
+        assert!(parse_modified_filter_at(r"m:\work\today", now).is_none());
 
         // Real filesystem scan -> verifies size_bytes capture + SQL & SoA modified/size filters + recent_files.
         let dir = std::env::temp_dir().join(format!("lumen-filter-test-{}", std::process::id()));

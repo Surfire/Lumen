@@ -2289,6 +2289,155 @@ struct ParsedFileQuery {
     kinds: Vec<String>,
     paths: Vec<String>,
     extensions: Vec<String>,
+    structured: Vec<String>,
+}
+
+/// Returns `true` when the trailing search token should display inline structured-filter
+/// autocomplete chips (`size:`, `modified:`, `kind:`, `ext:`).
+pub fn has_query_filter_hints(raw: &str) -> bool {
+    if raw.is_empty() || raw.ends_with(char::is_whitespace) {
+        return false;
+    }
+    let trimmed = raw.trim_start();
+    // Never show file filter chips while inside a dedicated command mode.
+    let first_lower = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if trimmed.contains(char::is_whitespace)
+        && matches!(
+            first_lower.as_str(),
+            "tr" | "qa"
+                | "?"
+                | "cb"
+                | "clip"
+                | "sn"
+                | "win"
+                | "img"
+                | "bm"
+                | "g"
+                | "bd"
+                | "zh"
+                | "gh"
+                | "wiki"
+                | "map"
+                | "译"
+                | "翻译"
+                | "问"
+        )
+    {
+        return false;
+    }
+    let token = raw.split_whitespace().last().unwrap_or("");
+    let lower = token.to_ascii_lowercase();
+    if lower.len() >= 3
+        && lower.as_bytes()[0].is_ascii_alphabetic()
+        && lower.as_bytes()[1] == b':'
+        && matches!(lower.as_bytes()[2], b'\\' | b'/')
+    {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "s" | "si"
+            | "siz"
+            | "size"
+            | "sz"
+            | "m"
+            | "mo"
+            | "mod"
+            | "modi"
+            | "modif"
+            | "modifi"
+            | "modifie"
+            | "modified"
+            | "mt"
+            | "mti"
+            | "mtim"
+            | "mtime"
+            | "k"
+            | "ki"
+            | "kin"
+            | "kind"
+            | "e"
+            | "ex"
+            | "ext"
+    ) {
+        return true;
+    }
+    if let Some(val) = lower
+        .strip_prefix("size:")
+        .or_else(|| lower.strip_prefix("sz:"))
+        .or_else(|| lower.strip_prefix("s:"))
+    {
+        return val.is_empty()
+            || [">10mb", ">100mb", "<1mb", "1mb..50mb"]
+                .iter()
+                .any(|p| p.starts_with(val) && *p != val);
+    }
+    if let Some(val) = lower
+        .strip_prefix("modified:")
+        .or_else(|| lower.strip_prefix("mtime:"))
+        .or_else(|| lower.strip_prefix("date:"))
+        .or_else(|| lower.strip_prefix("mod:"))
+        .or_else(|| lower.strip_prefix("m:"))
+    {
+        return val.is_empty()
+            || ["today", "yesterday", "week", "7d", "30d"]
+                .iter()
+                .any(|p| p.starts_with(val) && *p != val);
+    }
+    if let Some(val) = lower.strip_prefix("kind:") {
+        return val.is_empty()
+            || ["folder", "doc", "image", "video", "code", "archive"]
+                .iter()
+                .any(|p| p.starts_with(val) && *p != val);
+    }
+    if let Some(val) = lower.strip_prefix("ext:") {
+        return val.is_empty()
+            || ["pdf", "md", "docx", "xlsx", "png"]
+                .iter()
+                .any(|p| p.starts_with(val) && *p != val);
+    }
+    false
+}
+
+fn is_structured_filter_token(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return false;
+    }
+    if let Some(raw) = lower
+        .strip_prefix("size:")
+        .or_else(|| lower.strip_prefix("sz:"))
+        .or_else(|| lower.strip_prefix("s:"))
+    {
+        return !raw.is_empty()
+            && raw
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || matches!(c, '>' | '<' | '=' | '.'));
+    }
+    if let Some(raw) = lower
+        .strip_prefix("modified:")
+        .or_else(|| lower.strip_prefix("mtime:"))
+        .or_else(|| lower.strip_prefix("date:"))
+        .or_else(|| lower.strip_prefix("mod:"))
+        .or_else(|| lower.strip_prefix("m:"))
+    {
+        return matches!(raw, "today" | "yesterday" | "week" | "month")
+            || (!raw.is_empty()
+                && raw
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || matches!(c, '>' | '<' | '.')));
+    }
+    false
 }
 
 impl ParsedFileQuery {
@@ -2337,6 +2486,8 @@ impl ParsedFileQuery {
                 } else {
                     words.push(token);
                 }
+            } else if is_structured_filter_token(&lower) {
+                parsed.structured.push(lower);
             } else {
                 words.push(token);
             }
@@ -2346,7 +2497,10 @@ impl ParsedFileQuery {
     }
 
     fn is_filtered(&self) -> bool {
-        !self.kinds.is_empty() || !self.paths.is_empty() || !self.extensions.is_empty()
+        !self.kinds.is_empty()
+            || !self.paths.is_empty()
+            || !self.extensions.is_empty()
+            || !self.structured.is_empty()
     }
 
     fn single_kind(&self) -> Option<&str> {
@@ -2362,6 +2516,7 @@ impl ParsedFileQuery {
         let mut tokens: Vec<String> = self.paths.iter().map(|p| format_engine_path(p)).collect();
         tokens.extend(self.kinds.iter().map(|k| format!("kind:{k}")));
         tokens.extend(self.extensions.iter().cloned());
+        tokens.extend(self.structured.iter().cloned());
         if !self.words.is_empty() {
             tokens.push(self.words.clone());
         }
@@ -3924,5 +4079,26 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parsed_file_query_and_filter_hints_support_shorthands() {
+        let parsed = ParsedFileQuery::parse("report s:>10mb m:today", None);
+        assert!(parsed.is_filtered());
+        assert_eq!(parsed.words, "report");
+        assert_eq!(parsed.structured, vec!["s:>10mb", "m:today"]);
+        assert_eq!(parsed.engine_query(), "s:>10mb m:today report");
+
+        let drive = ParsedFileQuery::parse(r"S:\Work\notes.md", None);
+        assert!(drive.structured.is_empty());
+        assert_eq!(drive.paths, vec![r"S:\Work\notes.md"]);
+
+        assert!(has_query_filter_hints("s"));
+        assert!(has_query_filter_hints("m"));
+        assert!(has_query_filter_hints("report s:"));
+        assert!(has_query_filter_hints("report m:t"));
+        assert!(!has_query_filter_hints("m:today"));
+        assert!(!has_query_filter_hints("tr m"));
+        assert!(!has_query_filter_hints(r"S:\Work"));
     }
 }

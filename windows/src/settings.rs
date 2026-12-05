@@ -57,7 +57,7 @@ fn default_local_openai_url() -> String {
 }
 
 fn default_gemma_mirror() -> String {
-    "huggingface".to_string()
+    "auto".to_string()
 }
 
 /// Normalizes an embedding backend identifier (`"local_openai"` or `"gemma"`).
@@ -68,11 +68,64 @@ pub fn normalize_embedding_backend(raw: &str) -> &'static str {
     }
 }
 
-/// Normalizes a Gemma download mirror identifier (`"hf_mirror"` or `"huggingface"`).
+/// Pure helper deciding whether a Windows GeoID (`45` = China mainland) or BCP-47 locale
+/// should default to the China HF-Mirror (`"hf_mirror"`).
+pub fn is_china_mirror_region(geo_id: i32, locale_name: &str) -> bool {
+    const GEOID_CHINA: i32 = 45;
+    if geo_id == GEOID_CHINA {
+        return true;
+    }
+    let lower = locale_name.trim().to_ascii_lowercase();
+    lower == "zh-cn" || lower.ends_with("-cn")
+}
+
+/// Detects whether the current host region is mainland China for automatic mirror selection.
+pub fn detect_china_region() -> bool {
+    #[cfg(windows)]
+    {
+        const GEOCLASS_NATION: u32 = 16;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserGeoID(geo_class: u32) -> i32;
+            fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+        }
+        let geo_id = unsafe { GetUserGeoID(GEOCLASS_NATION) };
+        let mut buf = [0u16; 85];
+        let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        let locale = if len > 1 {
+            String::from_utf16_lossy(&buf[..(len as usize - 1)])
+        } else {
+            String::new()
+        };
+        is_china_mirror_region(geo_id, &locale)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Normalizes a Gemma download mirror identifier (`"auto"`, `"hf_mirror"`, or `"huggingface"`).
 pub fn normalize_gemma_mirror(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "hf_mirror" => "hf_mirror",
-        _ => "huggingface",
+        "huggingface" => "huggingface",
+        _ => "auto",
+    }
+}
+
+/// Resolves `"auto"` into `"hf_mirror"` (China) or `"huggingface"` (elsewhere).
+pub fn resolve_effective_gemma_mirror(raw: &str) -> &'static str {
+    match normalize_gemma_mirror(raw) {
+        "hf_mirror" => "hf_mirror",
+        "huggingface" => "huggingface",
+        _ => {
+            if detect_china_region() {
+                "hf_mirror"
+            } else {
+                "huggingface"
+            }
+        }
     }
 }
 
@@ -107,7 +160,7 @@ pub struct WinSettings {
     pub active_ai_provider_id: Option<String>,
     #[serde(default = "default_translation_target_lang")]
     pub translation_target_lang: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub mft_acceleration_enabled: bool,
     #[serde(default)]
     pub gemma_semantic_enabled: bool,
@@ -148,7 +201,7 @@ impl Default for WinSettings {
             ai_providers: Vec::new(),
             active_ai_provider_id: None,
             translation_target_lang: default_translation_target_lang(),
-            mft_acceleration_enabled: false,
+            mft_acceleration_enabled: true,
             gemma_semantic_enabled: false,
             embedding_backend: default_embedding_backend(),
             local_openai_url: default_local_openai_url(),
@@ -226,9 +279,15 @@ impl WinSettings {
         normalize_embedding_backend(raw)
     }
 
-    /// Normalizes a Gemma download mirror identifier (`"hf_mirror"` or `"huggingface"`).
+    /// Normalizes a Gemma download mirror identifier (`"auto"`, `"hf_mirror"`, or `"huggingface"`).
     pub fn normalize_gemma_mirror(raw: &str) -> &'static str {
         normalize_gemma_mirror(raw)
+    }
+
+    /// Resolves the active download mirror (`"hf_mirror"` or `"huggingface"`), applying
+    /// automatic region detection when `gemma_mirror` is `"auto"`.
+    pub fn effective_gemma_mirror(&self) -> &'static str {
+        resolve_effective_gemma_mirror(&self.gemma_mirror)
     }
 
     /// Updates semantic embedding backend, loopback Local OpenAI endpoint/model, and Gemma mirror.
@@ -688,7 +747,7 @@ mod tests {
         assert!(loaded.currency_auto_refresh);
         assert!(loaded.scripts_enabled);
         assert_eq!(loaded.translation_target_lang, "zh-CN");
-        assert!(!loaded.mft_acceleration_enabled);
+        assert!(loaded.mft_acceleration_enabled);
         assert!(!loaded.gemma_semantic_enabled);
         assert!(loaded.auto_check_updates);
         assert!(!WinSettings::default_path().as_os_str().is_empty());
@@ -776,7 +835,7 @@ mod tests {
         assert!(loaded.currency_auto_refresh);
         assert!(loaded.scripts_enabled);
         assert_eq!(loaded.translation_target_lang, "zh-CN");
-        assert!(!loaded.mft_acceleration_enabled);
+        assert!(loaded.mft_acceleration_enabled);
         assert!(!loaded.gemma_semantic_enabled);
         assert!(loaded.auto_check_updates);
 
@@ -890,7 +949,7 @@ mod tests {
         assert_eq!(loaded.embedding_backend, "gemma");
         assert_eq!(loaded.local_openai_url, "http://127.0.0.1:11434/v1");
         assert_eq!(loaded.local_openai_model, "");
-        assert_eq!(loaded.gemma_mirror, "huggingface");
+        assert_eq!(loaded.gemma_mirror, "auto");
 
         assert_eq!(normalize_embedding_backend("local_openai"), "local_openai");
         assert_eq!(
@@ -903,7 +962,13 @@ mod tests {
             WinSettings::normalize_gemma_mirror(" HF_MIRROR "),
             "hf_mirror"
         );
-        assert_eq!(normalize_gemma_mirror("other"), "huggingface");
+        assert_eq!(normalize_gemma_mirror("huggingface"), "huggingface");
+        assert_eq!(normalize_gemma_mirror("other"), "auto");
+        assert!(is_china_mirror_region(45, "en-US"));
+        assert!(is_china_mirror_region(0, "zh-CN"));
+        assert!(is_china_mirror_region(0, "zh-Hans-CN"));
+        assert!(!is_china_mirror_region(244, "en-US"));
+        assert!(!is_china_mirror_region(237, "zh-TW"));
 
         let mut updated = loaded;
         updated.set_embedding_config(
@@ -930,7 +995,7 @@ mod tests {
         assert_eq!(normalized.embedding_backend, "gemma");
         assert_eq!(normalized.local_openai_url, "http://127.0.0.1:11434/v1");
         assert_eq!(normalized.local_openai_model, "bge-m3");
-        assert_eq!(normalized.gemma_mirror, "huggingface");
+        assert_eq!(normalized.gemma_mirror, "auto");
 
         let _ = fs::remove_dir_all(&dir);
     }

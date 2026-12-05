@@ -48,9 +48,11 @@ RestartApplications=yes
 
 [Languages]
 ; First entry ("en") is the automatic fallback when Windows UI language is outside the 8 supported locales.
+; ChineseSimplified.isl and ChineseTraditional.isl are vendored from jrsoftware/issrc (is-6_7_1)
+; so Inno Setup 6.7.x compiles cleanly offline across CI and local Windows builds.
 Name: "en"; MessagesFile: "compiler:Default.isl"
-Name: "zh_Hans"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-Name: "zh_Hant"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
+Name: "zh_Hans"; MessagesFile: "languages\ChineseSimplified.isl"
+Name: "zh_Hant"; MessagesFile: "languages\ChineseTraditional.isl"
 Name: "ja"; MessagesFile: "compiler:Languages\Japanese.isl"
 Name: "ko"; MessagesFile: "compiler:Languages\Korean.isl"
 Name: "fr"; MessagesFile: "compiler:Languages\French.isl"

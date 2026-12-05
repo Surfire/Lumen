@@ -31,9 +31,18 @@ def check_inno_installer(errors: list[str]) -> None:
     if "ShowLanguageDialog=no" not in text:
         errors.append("lumen.iss: missing ShowLanguageDialog=no")
 
-    lang_matches = re.findall(r'^Name:\s*"([^"]+)";\s*MessagesFile:', text, flags=re.MULTILINE)
-    if tuple(lang_matches) != ISS_LANGUAGES:
-        errors.append(f"lumen.iss: [Languages] expected {ISS_LANGUAGES}, got {tuple(lang_matches)}")
+    lang_matches = re.findall(r'^Name:\s*"([^"]+)";\s*MessagesFile:\s*"([^"]+)"', text, flags=re.MULTILINE)
+    lang_names = tuple(name for name, _ in lang_matches)
+    if lang_names != ISS_LANGUAGES:
+        errors.append(f"lumen.iss: [Languages] expected {ISS_LANGUAGES}, got {lang_names}")
+    for name, msg_file in lang_matches:
+        if not msg_file.lower().startswith("compiler:"):
+            rel = msg_file.replace("\\", "/")
+            isl_path = iss_path.parent / rel
+            if not isl_path.is_file():
+                errors.append(f"lumen.iss: missing local MessagesFile for {name}: {isl_path.relative_to(REPO_ROOT)}")
+            elif not isl_path.read_bytes().startswith(b"\xef\xbb\xbf"):
+                errors.append(f"{isl_path.relative_to(REPO_ROOT)}: must start with UTF-8 BOM for Inno Setup 6 Unicode messages")
 
     custom_entries = set(
         re.findall(r"^([a-zA-Z_]+)\.([A-Za-z0-9_]+)=", text, flags=re.MULTILINE)

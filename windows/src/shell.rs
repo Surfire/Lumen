@@ -8721,7 +8721,7 @@ mod windows_host {
                                     path: Some(path.to_string_lossy().into_owned()),
                                 },
                             );
-                            self.dispatch_effects(follow);
+                            self.execute_effects(follow);
                         }
                     }
                     HostEffect::PickMigrationExport => {
@@ -8739,7 +8739,7 @@ mod windows_host {
                                     ),
                                 },
                             );
-                            self.dispatch_effects(follow);
+                            self.execute_effects(follow);
                         }
                     }
                     HostEffect::TriggerReindex => {

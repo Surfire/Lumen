@@ -6348,10 +6348,11 @@ mod windows_host {
 
         fn open_settings_window(&self, tab: Option<&str>) {
             self.hide_panel();
-            let (dark_mode, locale, registry) = {
+            let (dark_mode, is_zh, locale, registry) = {
                 let core = self.core.borrow();
                 (
                     core.effective_dark_mode(),
+                    core.is_zh(),
                     core.locale().to_string(),
                     core.preview_registry(),
                 )

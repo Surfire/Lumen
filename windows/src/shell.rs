@@ -4625,7 +4625,23 @@ impl HostCore {
                             .collect();
                         (Some(ctx.prompt_context), views, Some(notice))
                     }
-                    _ => (None, Vec::new(), None),
+                    Ok(ctx) => {
+                        let empty_notice = if ctx.skipped_cloud > 0 {
+                            crate::i18n::t_fmt(
+                                &self.locale,
+                                "rag.no_local_sources_cloud",
+                                &[("count", &ctx.skipped_cloud.to_string())],
+                            )
+                        } else {
+                            crate::i18n::t(&self.locale, "rag.no_local_sources").to_string()
+                        };
+                        (None, Vec::new(), Some(empty_notice))
+                    }
+                    Err(_) => (
+                        None,
+                        Vec::new(),
+                        Some(crate::i18n::t(&self.locale, "rag.no_local_sources").to_string()),
+                    ),
                 }
             } else {
                 (None, Vec::new(), None)
@@ -14090,6 +14106,116 @@ mod tests {
         assert!(
             core.ai_card_open,
             "AI card remains open beside citation inline preview"
+        );
+
+        // End-to-end UI flow: push_folder_scope -> query_changed("qa ...") -> activate(0)
+        // must route to `ai:qa`, skip Lane 2 file search, and retrieve local files even in
+        // an UNINDEXED folder with a summary question.
+        let unindexed = temp.0.join("notes-unindexed");
+        fs::create_dir_all(&unindexed).unwrap();
+        fs::write(
+            unindexed.join("plan.md"),
+            "Sprint 9 goal: ship zero-hydration folder RAG Q&A on Windows and macOS.",
+        )
+        .unwrap();
+        core.ai_card_open = false;
+        core.overlay = OverlayState::None;
+        core.scope_stack.clear();
+        let _ = core.handle_ui_message(UiToHost::PushFolderScope {
+            path: unindexed.to_string_lossy().into_owned(),
+            name: "notes-unindexed".to_string(),
+        });
+        let scope_stack = core.scope_stack.clone();
+        let _ = core.handle_ui_message(UiToHost::QueryChanged {
+            query: "qa ".to_string(),
+            scope_stack: scope_stack.clone(),
+            mode: None,
+        });
+        assert_eq!(core.results.len(), 1);
+        assert_eq!(core.results[0].id, "ai:qa");
+        assert!(
+            core.results[0].title.contains("notes-unindexed"),
+            "scoped bare qa title should mention folder name: {:?}",
+            core.results[0].title
+        );
+
+        let _ = core.handle_ui_message(UiToHost::QueryChanged {
+            query: "qa 总结一下这个目录的核心内容".to_string(),
+            scope_stack: scope_stack.clone(),
+            mode: None,
+        });
+        assert_eq!(core.results.len(), 1);
+        assert_eq!(core.results[0].id, "ai:qa");
+        assert!(
+            crate::search::plan_lane2_query(
+                &crate::search::QueryState {
+                    query: "qa 总结一下这个目录的核心内容".to_string(),
+                    scope_stack,
+                    mode: None,
+                },
+                &core.settings,
+                None
+            )
+            .is_none(),
+            "Lane 2 file search must not run for folder-scoped qa queries"
+        );
+
+        let activate_effs = core.handle_ui_message(UiToHost::Activate {
+            index: 0,
+            alternate: false,
+        });
+        let (unidx_grounded, unidx_cites) = activate_effs
+            .iter()
+            .find_map(|e| match e {
+                HostEffect::StartAiPrompt {
+                    grounded_context,
+                    citations,
+                    ..
+                } => Some((grounded_context.clone(), citations.clone())),
+                _ => None,
+            })
+            .expect("activating scoped ai:qa row must emit StartAiPrompt");
+        assert_eq!(unidx_cites.len(), 1);
+        assert_eq!(unidx_cites[0].name, "plan.md");
+        assert!(
+            unidx_grounded
+                .as_deref()
+                .unwrap_or("")
+                .contains("zero-hydration folder RAG")
+        );
+
+        // Empty folder yields an explicit rag_notice rather than silent fallback.
+        let empty_dir = temp.0.join("empty-rag-dir");
+        fs::create_dir_all(&empty_dir).unwrap();
+        core.ai_card_open = false;
+        core.scope_stack.clear();
+        let _ = core.handle_ui_message(UiToHost::PushFolderScope {
+            path: empty_dir.to_string_lossy().into_owned(),
+            name: "empty-rag-dir".to_string(),
+        });
+        let empty_effs = core.handle_ui_message(UiToHost::RunAiPrompt {
+            mode: "qa".to_string(),
+            text: "总结一下".to_string(),
+            target_lang: None,
+        });
+        let empty_notice = empty_effs.iter().find_map(|e| match e {
+            HostEffect::StartAiPrompt {
+                grounded_context,
+                citations,
+                rag_notice,
+                ..
+            } => {
+                assert!(grounded_context.is_none());
+                assert!(citations.is_empty());
+                rag_notice.clone()
+            }
+            _ => None,
+        });
+        assert!(
+            empty_notice
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "empty folder RAG must surface an explicit notice"
         );
     }
 }

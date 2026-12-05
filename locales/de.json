@@ -1061,5 +1061,9 @@
   "gemma.mirror_auto_desc": "Wählt automatisch HF-Mirror in Festlandchina und Hugging Face in allen anderen Regionen.",
   "gemma.advice_recommended": "Empfohlen · {gpu} GPU erkannt für schnelle lokale Semantik- und Bildsuche.",
   "gemma.advice_caution": "Optional · {gpu} erkannt; Indizierung kann langsamer sein. Datei- und Volltextsuche brauchen kein Modell.",
-  "gemma.advice_not_recommended": "Aus empfohlen · Keine >=4 GB dedizierte GPU (oder {ram} GB RAM); Datei- & Textsuche bleiben blitzschnell."
+  "gemma.advice_not_recommended": "Aus empfohlen · Keine >=4 GB dedizierte GPU (oder {ram} GB RAM); Datei- & Textsuche bleiben blitzschnell.",
+  "rag.no_local_sources": "Keine lesbaren lokalen Dokumente in diesem Bereich gefunden (Markdown, Text, Code, Office und PDF). Ohne lokalen Kontext beantwortet.",
+  "rag.no_local_sources_cloud": "Keine lesbaren lokalen Dokumente gefunden ({count} reine Cloud-Dateien ohne Download übersprungen). Ohne lokalen Kontext beantwortet.",
+  "rag.scoped_ready_hint": "Enter drücken, um lokale Dokumente in diesem Bereich zu durchsuchen und Auszüge an {destination} zu senden.",
+  "rag.scoped_prompt_hint": "Frage nach qa eingeben, um lokale Dokumente in diesem Bereich abzufragen (z. B. Kernpunkte zusammenfassen)."
 }

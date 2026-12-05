@@ -1840,7 +1840,8 @@
     dom.aiOutputText.textContent = ai.output || (isBusy ? t("正在等待模型响应…", "Waiting for model response…") : "");
     if (dom.aiCitationsBar && dom.aiCitationsHeader && dom.aiCitationsList) {
       const citations = Array.isArray(ai.citations) ? ai.citations : [];
-      if (citations.length > 0) {
+      const hasNotice = typeof ai.rag_notice === "string" && ai.rag_notice.trim().length > 0;
+      if (citations.length > 0 || hasNotice) {
         dom.aiCitationsBar.hidden = false;
         dom.aiCitationsHeader.textContent =
           ai.rag_notice ||
@@ -1848,6 +1849,7 @@
             ? window.LumenI18n.t("rag.sources_header", { count: String(citations.length) })
             : `Local sources (${citations.length})`);
         dom.aiCitationsList.textContent = "";
+        dom.aiCitationsList.hidden = citations.length === 0;
         const hint = window.LumenI18n
           ? window.LumenI18n.t("rag.citation_open_hint")
           : "Click to open inline preview";
@@ -1862,7 +1864,7 @@
               : "";
           btn.textContent = `[${c.index}] ${c.name || ""}${pageSuffix}`;
           btn.addEventListener("click", () => {
-            send({
+            postToHost({
               type: "open_citation_preview",
               path: c.path,
               query: ai.source_text || "",
@@ -2727,16 +2729,16 @@
       closeScriptArgPrompt();
       return;
     }
+    if (isInlinePreviewOpen()) {
+      postToHost({ type: "close_inline_preview" });
+      return;
+    }
     if (isAiStreamOpen()) {
       closeAiCard();
       return;
     }
     if (isScriptOutputOpen()) {
       closeScriptCard();
-      return;
-    }
-    if (isInlinePreviewOpen()) {
-      postToHost({ type: "close_inline_preview" });
       return;
     }
     if (state.scopeStack.length > 0) {

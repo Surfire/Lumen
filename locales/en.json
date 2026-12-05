@@ -1061,5 +1061,9 @@
   "gemma.mirror_auto_desc": "Automatically uses HF-Mirror in mainland China and Hugging Face elsewhere.",
   "gemma.advice_recommended": "Recommended · Detected {gpu} GPU for smooth local semantic and image search.",
   "gemma.advice_caution": "Optional · Detected {gpu}; background indexing may be slower. Filename & text search need no model.",
-  "gemma.advice_not_recommended": "Recommended Off · No >=4 GB discrete GPU (or {ram} GB RAM); filename & full-text search stay ultra-fast without it."
+  "gemma.advice_not_recommended": "Recommended Off · No >=4 GB discrete GPU (or {ram} GB RAM); filename & full-text search stay ultra-fast without it.",
+  "rag.no_local_sources": "No readable local documents found in this scope (supports Markdown, text, code, Office, and PDF). Answered without local excerpts.",
+  "rag.no_local_sources_cloud": "No readable local documents found ({count} cloud-only files skipped without downloading). Answered without local excerpts.",
+  "rag.scoped_ready_hint": "Press Return to search local documents in this scope and send grounded excerpts to {destination}.",
+  "rag.scoped_prompt_hint": "Type a question after qa to ask about local documents in this scope (e.g. summarize key points)."
 }

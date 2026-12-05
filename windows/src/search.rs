@@ -203,6 +203,10 @@ pub(crate) fn plan_lane2_query(
         return None;
     }
 
+    if is_qa_command(raw_trimmed) {
+        return None;
+    }
+
     if active_scope.is_none() && !raw_trimmed.starts_with('@') {
         if let Some(sub) = split_command_prefix(raw_trimmed, &["img", "图"]) {
             if !sub.is_empty() && lumen::query_allows_semantic(sub) {
@@ -296,6 +300,17 @@ fn evaluate_search_core(
         return rows;
     }
 
+    // Folder-scoped & global `qa` / `问` / `? <question>` command works both inside and outside folder scopes.
+    if let Some(row) = match_qa_command(
+        raw_trimmed,
+        services.settings,
+        services.captured_context,
+        active_scope,
+        is_zh,
+    ) {
+        return vec![row];
+    }
+
     // 1. Explicit unscoped command prefixes (unless starting with `@` folder alias syntax).
     if active_scope.is_none() && !raw_trimmed.starts_with('@') {
         if let Some(quicklink) = match_web_quicklink(raw_trimmed, services.captured_context, is_zh)
@@ -317,14 +332,6 @@ fn evaluate_search_core(
             return rows;
         }
         if let Some(row) = match_translation_command(
-            raw_trimmed,
-            services.settings,
-            services.captured_context,
-            is_zh,
-        ) {
-            return vec![row];
-        }
-        if let Some(row) = match_qa_command(
             raw_trimmed,
             services.settings,
             services.captured_context,
@@ -1932,11 +1939,20 @@ fn match_qa_command(
     raw: &str,
     settings: &WinSettings,
     captured_context: Option<&CapturedContext>,
+    active_scope: Option<&str>,
     is_zh: bool,
 ) -> Option<ResultRow> {
     if !is_qa_command(raw) {
         return None;
     }
+    let scope_name = active_scope.map(|p| {
+        std::path::Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(p)
+            .to_string()
+    });
     let (parsed_text, _) =
         translation::parse_ai_query(raw, false, &settings.translation_target_lang);
     let selected_text = match captured_context {
@@ -1950,14 +1966,18 @@ fn match_qa_command(
     let mut from_context = false;
     let mut with_selection = false;
     let (display_text, resolved_prompt) = if !parsed_text.is_empty() {
-        if let Some(sel) = selected_text {
+        if let Some(sel) = selected_text
+            && scope_name.is_none()
+        {
             with_selection = true;
             let combined = format!("{parsed_text}\n\n---\n{sel}");
             (parsed_text, combined)
         } else {
             (parsed_text.clone(), parsed_text)
         }
-    } else if let Some(ctx_text) = captured_context.and_then(|c| c.text_payload()) {
+    } else if scope_name.is_none()
+        && let Some(ctx_text) = captured_context.and_then(|c| c.text_payload())
+    {
         from_context = true;
         let trimmed = ctx_text.trim().to_string();
         (trimmed.clone(), trimmed)
@@ -1972,7 +1992,13 @@ fn match_qa_command(
         } else {
             format!("Ask AI: {preview}")
         };
-        let subtitle = if from_context {
+        let subtitle = if let Some(folder) = scope_name.as_deref() {
+            if is_zh {
+                format!("检索「{folder}」本地文档 · 按 Enter 获取带引用回答")
+            } else {
+                format!("Search local docs in “{folder}” · Press Enter for cited answer")
+            }
+        } else if from_context {
             if is_zh {
                 "使用当前捕获文本提问 · 按 Enter 生成回答".to_string()
             } else {
@@ -1991,12 +2017,25 @@ fn match_qa_command(
         };
         (title, subtitle)
     } else {
-        let title = if is_zh {
+        let title = if let Some(folder) = scope_name.as_deref() {
+            if is_zh {
+                format!("向「{folder}」文档提问…")
+            } else {
+                format!("Ask about “{folder}”…")
+            }
+        } else if is_zh {
             "AI 问答…".to_string()
         } else {
             "Ask AI…".to_string()
         };
-        let subtitle = if is_zh {
+        let subtitle = if scope_name.is_some() {
+            if is_zh {
+                "输入问题后按 Enter，检索此目录内的本地文档并附带引用来源".to_string()
+            } else {
+                "Type a question and press Enter to query local documents with citations"
+                    .to_string()
+            }
+        } else if is_zh {
             "输入问题（或先选中/复制文本后按快捷键）".to_string()
         } else {
             "Type a question (or select/copy text first)".to_string()

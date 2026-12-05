@@ -1013,13 +1013,15 @@ final class Launcher: ObservableObject {
         if canSearch && !closed { engine.warmNameSearch() }
     }
 
-    func clear() {
+    func clear(preserveDirectoryScope: Bool = false) {
         if isImageSearch {
             imageProjector = nil
             set(\.isImageSearch, to: false)
             engine.closeImages()
         }
-        scopedDirectories = []
+        if !preserveDirectoryScope {
+            scopedDirectories = []
+        }
         set(\.activeAliasFolder, to: nil)
         set(\.query, to: "")
         set(\.calculation, to: nil)

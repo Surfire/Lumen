@@ -31,7 +31,7 @@ struct LumenApp {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate {
     let model: Launcher
-    private let engine: LauncherEngine
+    let engine: LauncherEngine
     #if LUMEN_SMOKE
     let smoke: LauncherSmoke?
     #endif
@@ -857,9 +857,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             ? catalog.resolve(text, isExistingTranslation: { _ in translationCommand != nil })
             : .search
         var next: LumenCommandResolution
+        let isScopedQuestion: Bool
+        if case .question = resolvedCandidate {
+            isScopedQuestion = true
+        } else if case .missingArgument(let id) = resolvedCandidate, id == "qa" {
+            isScopedQuestion = true
+        } else {
+            isScopedQuestion = false
+        }
         if !inDirectoryScope {
             next = resolvedCandidate
-        } else if case .question = resolvedCandidate {
+        } else if isScopedQuestion {
             next = resolvedCandidate
         } else {
             next = .search
@@ -914,7 +922,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         } else if next == .search {
             model.setQuery(text)
         } else if previousCommand == .search || model.isImageSearch {
-            model.clear()
+            model.clear(preserveDirectoryScope: isScopedQuestion)
         }
         if panelState != previousState || priorRaw != text || previousCommand != next {
             updatePresentation()
@@ -948,7 +956,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     let expectedRaw = commands.raw
                     engine.retrieveRagContext(query: question, scopeDir: scopeDir, files: selectedFiles) { [weak self] rag in
                         guard let self, self.searchPresented, self.commands.raw == expectedRaw else { return }
-                        self.commands.setRagContext(rag, query: question)
+                        let emptyNotice: String?
+                        if rag?.citations.isEmpty != false {
+                            let skipped = rag?.skipped_cloud ?? 0
+                            emptyNotice = skipped > 0
+                                ? L10n.t("rag.no_local_sources_cloud", ["count": "\(skipped)"])
+                                : L10n.t("rag.no_local_sources")
+                        } else {
+                            emptyNotice = nil
+                        }
+                        self.commands.setRagContext(rag, query: question, emptyNotice: emptyNotice)
                         let grounded = rag?.prompt_context.isEmpty == false ? rag?.prompt_context : nil
                         guard let ask = self.translation.answerWithSavedProvider(groundedContext: grounded) else { return }
                         self.commands.submit(question, using: ask)
@@ -2967,6 +2984,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let hasFilterHintBar = state.mode == .search
             && state.overlay == .none
             && !(QueryFilterHints.suggestions(for: model.query)?.isEmpty ?? true)
+        let hasExpandedCommandCard = state.mode == .commandCard
+            && (commands.answer != .idle || !commands.ragCitations.isEmpty || commands.ragEmptyNotice != nil)
         let target = PanelGeometry.size(
             for: state,
             rows: geometryRows,
@@ -2974,7 +2993,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             needsAccessibility: windowManagement.issue == .permissionRequired,
             hasFileDialogBanner: model.activeFileDialog != nil,
             hasContextBanner: model.activeContext != nil,
-            hasFilterHintBar: hasFilterHintBar
+            hasFilterHintBar: hasFilterHintBar,
+            hasExpandedCommandCard: hasExpandedCommandCard
         )
         var frame = panel.frame
         let widthDelta = target.width - frame.width

@@ -1061,5 +1061,9 @@
   "gemma.mirror_auto_desc": "預設依系統地區自動選擇（中國大陸使用 HF-Mirror，其他地區使用 Hugging Face）。",
   "gemma.advice_recommended": "建議開啟 · 偵測到 {gpu} 獨立顯示卡，可流暢執行本地語意與以圖搜圖。",
   "gemma.advice_caution": "視需求開啟 · 偵測到 {gpu}，背景建立索引可能較慢；日常檔名與全文搜尋無需此模型。",
-  "gemma.advice_not_recommended": "建議保持關閉 · 未偵測到 ≥4 GB 獨立顯示卡（或記憶體 {ram} GB 偏小），檔名與全文搜尋無需此模型。"
+  "gemma.advice_not_recommended": "建議保持關閉 · 未偵測到 ≥4 GB 獨立顯示卡（或記憶體 {ram} GB 偏小），檔名與全文搜尋無需此模型。",
+  "rag.no_local_sources": "此範圍未找到可讀取的本地文件（支援 Markdown、純文字、程式碼、Office 與 PDF），本次未附加本地內容。",
+  "rag.no_local_sources_cloud": "此範圍未找到可讀取的本地文件（已略過 {count} 個僅雲端檔案，不觸發下載），本次未附加本地內容。",
+  "rag.scoped_ready_hint": "按 Enter 將檢索目前範圍內的本地文件，並將相關片段隨問題傳送至 {destination}。",
+  "rag.scoped_prompt_hint": "在 qa 後輸入問題，即可根據目前範圍內的本地文件回答（例如：總結核心重點）。"
 }

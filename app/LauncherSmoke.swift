@@ -7284,6 +7284,31 @@ final class LauncherSmoke {
         try await until("DirectoryScope did not list indexed child inside Phase2TabFolder") {
             model.hits.contains { $0.path == childPath }
         }
+        // 1b. Folder-scoped RAG Q&A must preserve DirectoryScope across `qa ` and `qa <question>`,
+        //     retrieve unindexed/summary local excerpts via FFI, and keep scope after first Escape.
+        let normalizedTabScope = LauncherFileQuery.normalizedDirectoryScope(folderPath)
+        try type("qa ", into: app)
+        try check(model.activeScopedDirectory == normalizedTabScope &&
+                  app.commands.resolution == .missingArgument(commandID: "qa"),
+                  "typing 'qa ' inside DirectoryScope lost folder scope or failed to show qa prompt (scope: \(String(describing: model.activeScopedDirectory)), res: \(app.commands.resolution))")
+        try type("qa 总结一下这个文件夹", into: app)
+        try check(model.activeScopedDirectory == normalizedTabScope &&
+                  app.commands.resolution == .question("总结一下这个文件夹"),
+                  "typing 'qa <question>' inside DirectoryScope lost folder scope (scope: \(String(describing: model.activeScopedDirectory)), res: \(app.commands.resolution))")
+        let ragPayload: RagContextPayload? = await withCheckedContinuation { cont in
+            app.engine.retrieveRagContext(query: "总结一下这个文件夹", scopeDir: normalizedTabScope, files: []) { payload in
+                cont.resume(returning: payload)
+            }
+        }
+        try check(ragPayload?.citations.count == 1 &&
+                  ragPayload?.citations.first?.name == "phase2-tab-child.txt" &&
+                  (ragPayload?.prompt_context.contains("Phase 2 scoped child") == true),
+                  "folder RAG retrieve failed for unindexed summary query: \(String(describing: ragPayload))")
+        // First Escape clears the qa query text while preserving DirectoryScope.
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(model.activeScopedDirectory == normalizedTabScope && field.string.isEmpty,
+                  "first Escape from scoped qa did not preserve DirectoryScope (scope: \(String(describing: model.activeScopedDirectory)), field: \(field.string.debugDescription))")
+        // Second Escape exits DirectoryScope cleanly while keeping search open.
         try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
         try check(model.activeScopedDirectory == nil && app.searchPresented,
                   "Escape did not exit DirectoryScope while keeping search open")

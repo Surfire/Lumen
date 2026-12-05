@@ -1061,5 +1061,9 @@
   "gemma.mirror_auto_desc": "地域に応じて自動選択します（中国本土は HF-Mirror、その他は Hugging Face）。",
   "gemma.advice_recommended": "オンを推奨 · {gpu} GPU を検出しました。ローカル意味検索と画像検索が快適に動作します。",
   "gemma.advice_caution": "任意 · {gpu} を検出。索引作成が遅くなる場合があります（ファイル名・本文検索はモデル不要）。",
-  "gemma.advice_not_recommended": "オフを推奨 · 4 GB 以上の専用 GPU 未検出（またはメモリ {ram} GB）。モデルなしでも高速検索できます。"
+  "gemma.advice_not_recommended": "オフを推奨 · 4 GB 以上の専用 GPU 未検出（またはメモリ {ram} GB）。モデルなしでも高速検索できます。",
+  "rag.no_local_sources": "この範囲に読み取り可能なローカル文書が見つかりませんでした（Markdown、テキスト、コード、Office、PDF 対応）。ローカル引用なしで回答しました。",
+  "rag.no_local_sources_cloud": "読み取り可能なローカル文書が見つかりませんでした（クラウド専用ファイル {count} 件をダウンロードせずスキップ）。ローカル引用なしで回答しました。",
+  "rag.scoped_ready_hint": "Return を押すとこの範囲のローカル文書を検索し、抜粋と質問を {destination} に送信します。",
+  "rag.scoped_prompt_hint": "qa の後に質問を入力すると、この範囲のローカル文書に基づいて回答します（例：要点を要約）。"
 }

@@ -17,7 +17,6 @@ mod model;
 mod name_fast;
 #[cfg(windows)]
 mod ocr_windows;
-#[cfg(any(windows, test))]
 mod pdf_text;
 mod pinyin;
 mod platform;

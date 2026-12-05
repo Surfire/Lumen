@@ -51,14 +51,87 @@ def summary(values):
             "max_ms": round(values[-1], 3)}
 
 
+def host_cpu_name():
+    system = platform.system()
+    if system == "Darwin":
+        return subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
+    if system == "Windows":
+        return os.environ.get("PROCESSOR_IDENTIFIER") or platform.processor() or "Windows x64"
+    return platform.processor() or platform.machine()
+
+
+def host_memory_bytes():
+    system = platform.system()
+    if system == "Darwin":
+        return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"]))
+    if system == "Windows":
+        import ctypes
+
+        class MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = MemoryStatusEx()
+        st.dwLength = ctypes.sizeof(MemoryStatusEx)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return int(st.ullTotalPhys)
+    if Path("/proc/meminfo").is_file():
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) * 1024
+    return 0
+
+
 def rss_kib(pid):
+    system = platform.system()
+    if system == "Windows":
+        import ctypes
+
+        class ProcessMemoryCounters(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            raise RuntimeError(f"OpenProcess failed for pid={pid}")
+        try:
+            counters = ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(ProcessMemoryCounters)
+            if not ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                raise RuntimeError(f"GetProcessMemoryInfo failed for pid={pid}")
+            return int(counters.WorkingSetSize // 1024)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
     return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip())
 
 
+PROFILE_RAM_GIB = {"8gb": "8", "16gb": "16", "64gb": "64"}
+
+
 class Session:
-    def __init__(self, argv):
+    def __init__(self, argv, env=None):
         self.process = subprocess.Popen(argv + ["serve"], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, text=True, bufsize=1)
+                                        stdout=subprocess.PIPE, text=True, bufsize=1, env=env)
         self.counter = 0
 
     def query(self, text, expected=None):
@@ -109,6 +182,11 @@ def benchmark(ns, work):
     for path, timestamp in zip(controls, [946684800, 1735689600]):
         path.touch()
         os.utime(path, (timestamp, timestamp))
+    env = os.environ.copy()
+    if ns.profile in PROFILE_RAM_GIB:
+        env["LUMEN_RAM_TIER_GIB"] = PROFILE_RAM_GIB[ns.profile]
+    else:
+        env.pop("LUMEN_RAM_TIER_GIB", None)
     binary = ns.bin.resolve()
     argv = [str(binary), "--db", str(work / "index.sqlite")]
     scan_command = argv + ["index", "--root", str(root), "--separate-content"]
@@ -116,13 +194,14 @@ def benchmark(ns, work):
         scan_result = json.loads((work / "scan.json").read_text())
     else:
         start = time.perf_counter()
-        scan = json.loads(subprocess.check_output(scan_command))
+        scan = json.loads(subprocess.check_output(scan_command, env=env))
         scan_result = {"scan_wall_ms": round((time.perf_counter() - start) * 1000, 2),
                        "scan": scan}
         (work / "scan.json").write_text(json.dumps(scan_result))
     result = {"platform": platform.platform(), "machine": platform.machine(),
-              "cpu": subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
-              "memory_bytes": int(subprocess.check_output(["sysctl", "-n", "hw.memsize"])),
+              "cpu": host_cpu_name(),
+              "memory_bytes": host_memory_bytes(),
+              "ram_profile": ns.profile,
               "git_head": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
               "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
               "files": ns.entries, "readiness_control_files": 2,
@@ -143,7 +222,7 @@ def benchmark(ns, work):
             ("multiword", f"{latin:07d} report", latin),
         ]:
             workloads[kind].append((text, root / relative_name(i)))
-    session = Session(argv)
+    session = Session(argv, env=env)
     try:
         start = time.perf_counter()
         session.query(*workloads["name"][0])
@@ -209,7 +288,7 @@ def benchmark(ns, work):
                 for i in range(100, 200):
                     (root / relative_name(ns.entries - 1 - i)).unlink()
                 started.set()
-                update["scan"] = json.loads(subprocess.check_output(scan_command))
+                update["scan"] = json.loads(subprocess.check_output(scan_command, env=env))
                 update["wall_ms"] = round((time.perf_counter() - start) * 1000, 2)
             except BaseException as error:
                 update["error"] = repr(error)
@@ -264,6 +343,8 @@ def main():
     ap.add_argument("--prepare-only", action="store_true")
     ap.add_argument("--scan-only", action="store_true")
     ap.add_argument("--reuse-index", action="store_true", help="reuse scan.json and index from --scan-only")
+    ap.add_argument("--profile", choices=("native", "8gb", "16gb", "64gb"), default="native",
+                    help="simulate low/balanced/high RAM memory tier via LUMEN_RAM_TIER_GIB")
     ap.add_argument("--repeats", type=int, default=20)
     ns = ap.parse_args()
     if ns.repeats < 1:
@@ -273,7 +354,8 @@ def main():
         work.mkdir(parents=True, exist_ok=True)
         result = benchmark(ns, work)
     else:
-        with tempfile.TemporaryDirectory(prefix="lumen-bench-", dir="/tmp") as tmp:
+        tmp_parent = "/tmp" if platform.system() != "Windows" else None
+        with tempfile.TemporaryDirectory(prefix="lumen-bench-", dir=tmp_parent) as tmp:
             result = benchmark(ns, Path(tmp).resolve())
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

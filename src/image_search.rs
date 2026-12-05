@@ -24,6 +24,7 @@ use std::{
 
 pub const MODEL_ID: &str = "gemma2/image/imageio512-v1/q8_0/b11457/retrieval/768/l2/0531309472a6bc6f4b146c3736eee7795ec9db1903c25490d3c937490cef6dd8";
 const MIN_IMAGE_VECTOR_BYTES: u64 = 32 * 1024 * 1024;
+const BALANCED_MAX_IMAGE_VECTOR_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_IMAGE_VECTOR_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BATCH: usize = 16;
 const DECODE_CONCURRENCY: usize = 4;
@@ -59,12 +60,20 @@ pub(crate) const SCHEMA: &str = "
 ";
 
 pub(crate) fn image_limit_for_memory(ram_bytes: u64) -> i64 {
-    let budget = (ram_bytes / 100).clamp(MIN_IMAGE_VECTOR_BYTES, MAX_IMAGE_VECTOR_BYTES);
+    let budget = match crate::platform::memory_tier_for_bytes(ram_bytes) {
+        crate::platform::MemoryTier::Low => MIN_IMAGE_VECTOR_BYTES,
+        crate::platform::MemoryTier::Balanced => {
+            (ram_bytes / 100).clamp(MIN_IMAGE_VECTOR_BYTES, BALANCED_MAX_IMAGE_VECTOR_BYTES)
+        }
+        crate::platform::MemoryTier::High => {
+            (ram_bytes / 100).clamp(MIN_IMAGE_VECTOR_BYTES, MAX_IMAGE_VECTOR_BYTES)
+        }
+    };
     (budget / ((DIMENSIONS as u64) * 2)) as i64
 }
 
 pub fn image_limit() -> i64 {
-    image_limit_for_memory(crate::platform::physical_memory_bytes())
+    image_limit_for_memory(crate::platform::effective_memory_bytes())
 }
 
 fn has_mtime_index(conn: &Connection) -> Result<bool> {
@@ -1198,6 +1207,18 @@ impl<'a> ImageSearchSession<'a> {
         })
     }
 
+    pub fn release_cached_matrices(&mut self) -> bool {
+        self.matrix.clear()
+    }
+
+    pub fn evict_idle(&mut self, max_idle: Duration) -> bool {
+        self.matrix.evict_if_idle(max_idle)
+    }
+
+    pub fn cached_matrix_bytes(&self) -> usize {
+        self.matrix.approx_bytes()
+    }
+
     pub fn search(&mut self, text: &str, limit: usize) -> Result<Vec<Hit>> {
         self.search_candidates(text, limit.min(20))
     }
@@ -1900,11 +1921,15 @@ mod tests {
         );
         assert_eq!(
             image_limit_for_memory(8 * GIB),
-            ((8 * GIB / 100) / BYTES_PER_VEC) as i64
+            (MIN_IMAGE_VECTOR_BYTES / BYTES_PER_VEC) as i64
         );
         assert_eq!(
             image_limit_for_memory(16 * GIB),
             ((16 * GIB / 100) / BYTES_PER_VEC) as i64
+        );
+        assert_eq!(
+            image_limit_for_memory(32 * GIB),
+            (BALANCED_MAX_IMAGE_VECTOR_BYTES / BYTES_PER_VEC) as i64
         );
         assert_eq!(
             image_limit_for_memory(64 * GIB),

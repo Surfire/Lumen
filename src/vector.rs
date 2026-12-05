@@ -152,7 +152,97 @@ fn dot_f16_f32(row: &[u16], query: &[f32]) -> f32 {
     sum
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c,fma")]
+unsafe fn dot_f16_f32_avx2_f16c_fma(row: &[u16], query: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let (row_chunks, row_tail) = row.as_chunks::<16>();
+    let (query_chunks, query_tail) = query.as_chunks::<16>();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+
+    for (r, q) in row_chunks.iter().zip(query_chunks) {
+        let rp = r.as_ptr();
+        let qp = q.as_ptr();
+        // SAFETY: `as_chunks::<16>` guarantees 16 valid elements in both `r` and `q`.
+        let h0 = unsafe { _mm_loadu_si128(rp.cast()) };
+        let h1 = unsafe { _mm_loadu_si128(rp.add(8).cast()) };
+        let a0 = _mm256_cvtph_ps(h0);
+        let a1 = _mm256_cvtph_ps(h1);
+        let q0 = unsafe { _mm256_loadu_ps(qp) };
+        let q1 = unsafe { _mm256_loadu_ps(qp.add(8)) };
+        acc0 = _mm256_fmadd_ps(a0, q0, acc0);
+        acc1 = _mm256_fmadd_ps(a1, q1, acc1);
+    }
+
+    let sum256 = _mm256_add_ps(acc0, acc1);
+    let hi128 = _mm256_extractf128_ps::<1>(sum256);
+    let lo128 = _mm256_castps256_ps128(sum256);
+    let sum128 = _mm_add_ps(lo128, hi128);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let hi64 = _mm_movehl_ps(shuf, sums);
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(sums, hi64));
+
+    for (&bits, &q) in row_tail.iter().zip(query_tail) {
+        sum += from_half(bits) * q;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn dot_f16_f32_avx_f16c(row: &[u16], query: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+
+    let (row_chunks, row_tail) = row.as_chunks::<8>();
+    let (query_chunks, query_tail) = query.as_chunks::<8>();
+    let mut acc = _mm256_setzero_ps();
+
+    for (r, q) in row_chunks.iter().zip(query_chunks) {
+        // SAFETY: `as_chunks::<8>` guarantees 8 valid elements in both `r` and `q`.
+        let h = unsafe { _mm_loadu_si128(r.as_ptr().cast()) };
+        let a = _mm256_cvtph_ps(h);
+        let qv = unsafe { _mm256_loadu_ps(q.as_ptr()) };
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(a, qv));
+    }
+
+    let hi128 = _mm256_extractf128_ps::<1>(acc);
+    let lo128 = _mm256_castps256_ps128(acc);
+    let sum128 = _mm_add_ps(lo128, hi128);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let hi64 = _mm_movehl_ps(shuf, sums);
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(sums, hi64));
+
+    for (&bits, &q) in row_tail.iter().zip(query_tail) {
+        sum += from_half(bits) * q;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn dot_f16_f32(row: &[u16], query: &[f32]) -> f32 {
+    assert_eq!(row.len(), query.len());
+    if std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("f16c")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: runtime feature check confirmed AVX2 + F16C + FMA support.
+        unsafe { dot_f16_f32_avx2_f16c_fma(row, query) }
+    } else if std::arch::is_x86_feature_detected!("avx")
+        && std::arch::is_x86_feature_detected!("f16c")
+    {
+        // SAFETY: runtime feature check confirmed AVX + F16C support.
+        unsafe { dot_f16_f32_avx_f16c(row, query) }
+    } else {
+        dot_f16_f32_scalar(row, query)
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline]
 fn dot_f16_f32(row: &[u16], query: &[f32]) -> f32 {
     dot_f16_f32_scalar(row, query)
@@ -171,6 +261,11 @@ impl<T> Matrix<T> {
             values: Vec::new(),
             rows: Vec::new(),
         }
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        self.values.capacity() * std::mem::size_of::<u16>()
+            + self.rows.capacity() * std::mem::size_of::<T>()
     }
 
     pub fn push(&mut self, row: T, bytes: &[u8]) -> bool {
@@ -223,10 +318,16 @@ impl<T> Matrix<T> {
     }
 }
 
+struct CachedMatrix<T> {
+    version: i64,
+    matrix: Matrix<T>,
+    last_used: std::time::Instant,
+}
+
 /// Owned by one search connection, with the model fixed by its loader. Read
 /// data_version inside the ranking transaction before other catalog reads so
 /// matrix rows, scope rules and hit metadata all belong to the same snapshot.
-pub(super) struct MatrixCache<T>(Option<(i64, Matrix<T>)>);
+pub(super) struct MatrixCache<T>(Option<CachedMatrix<T>>);
 
 impl<T> Default for MatrixCache<T> {
     fn default() -> Self {
@@ -242,12 +343,18 @@ impl<T> MatrixCache<T> {
         load: impl FnOnce(&Connection) -> Result<Matrix<T>>,
     ) -> Result<&Matrix<T>> {
         debug_assert!(!snapshot.is_autocommit());
-        if self.0.as_ref().is_none_or(|(saved, _)| *saved != version) {
+        if self.0.as_ref().is_none_or(|saved| saved.version != version) {
             // Drop the old matrix before allocating its replacement.
             self.0 = None;
-            self.0 = Some((version, load(snapshot)?));
+            self.0 = Some(CachedMatrix {
+                version,
+                matrix: load(snapshot)?,
+                last_used: std::time::Instant::now(),
+            });
+        } else if let Some(saved) = self.0.as_mut() {
+            saved.last_used = std::time::Instant::now();
         }
-        Ok(&self.0.as_ref().expect("loaded matrix").1)
+        Ok(&self.0.as_ref().expect("loaded matrix").matrix)
     }
 
     pub fn get_for_bucket(
@@ -258,6 +365,34 @@ impl<T> MatrixCache<T> {
     ) -> Result<&Matrix<T>> {
         let version = crate::bucket_generation(snapshot, bucket_key)?;
         self.get_with_version(snapshot, version, load)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_loaded(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |saved| saved.matrix.approx_bytes())
+    }
+
+    pub fn clear(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+
+    pub fn evict_if_idle(&mut self, max_idle: std::time::Duration) -> bool {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|saved| saved.last_used.elapsed() >= max_idle)
+        {
+            self.0 = None;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -614,5 +749,42 @@ mod tests {
                 "row={row_idx}: got={got} expected={expected}"
             );
         }
+    }
+
+    #[test]
+    fn matrix_cache_tracks_bytes_and_evicts_when_idle() {
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-vector-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.sqlite");
+        let (writer, _) = crate::open_write(&db, false).unwrap();
+        let reader = crate::open_read(&db).unwrap();
+        let mut cache = MatrixCache::<usize>::default();
+        assert!(!cache.is_loaded());
+        assert_eq!(cache.approx_bytes(), 0);
+        assert!(!cache.evict_if_idle(std::time::Duration::ZERO));
+
+        let tx = reader.unchecked_transaction().unwrap();
+        let _ = cache
+            .get_for_bucket(&tx, "vec_generation", |_| {
+                let mut m = Matrix::new(16);
+                let row = [0.25_f32; 16];
+                assert!(m.push(1, &pack(&row)));
+                Ok(m)
+            })
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(cache.is_loaded());
+        assert!(cache.approx_bytes() >= 32);
+        assert!(!cache.evict_if_idle(std::time::Duration::from_secs(3600)));
+        assert!(cache.is_loaded());
+        assert!(cache.evict_if_idle(std::time::Duration::ZERO));
+        assert!(!cache.is_loaded());
+        assert_eq!(cache.approx_bytes(), 0);
+
+        drop((reader, writer));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

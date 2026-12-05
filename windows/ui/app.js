@@ -50,6 +50,9 @@
     aiSourceLine: document.getElementById("ai-source-line"),
     aiErrorBanner: document.getElementById("ai-error-banner"),
     aiOutputText: document.getElementById("ai-output-text"),
+    aiCitationsBar: document.getElementById("ai-citations-bar"),
+    aiCitationsHeader: document.getElementById("ai-citations-header"),
+    aiCitationsList: document.getElementById("ai-citations-list"),
     scriptArgCard: document.getElementById("script-arg-card"),
     scriptArgBadge: document.getElementById("script-arg-badge"),
     scriptArgTitle: document.getElementById("script-arg-title"),
@@ -256,11 +259,21 @@
   }
 
   function isZh() {
+    if (window.LumenI18n) {
+      return window.LumenI18n.resolveLocale(state.locale) === "zh-Hans";
+    }
     return /^zh/i.test(state.locale || "zh-CN");
   }
 
   function t(zhText, enText) {
+    if (window.LumenI18n) {
+      return window.LumenI18n.t(zhText, enText);
+    }
     return isZh() ? zhText : enText;
+  }
+
+  function tKey(key, vars) {
+    return window.LumenI18n ? window.LumenI18n.tKey(key, vars) : key;
   }
 
   function isImeActive(e) {
@@ -413,7 +426,22 @@
     dom.root.lang = isZh() ? "zh-CN" : "en";
   }
 
+  let lastAppliedLocaleTag = "";
+
   function applyLocale() {
+    const raw = state.locale || navigator.language || "en";
+    if (window.LumenI18n) {
+      const resolved = window.LumenI18n.resolveLocale(raw);
+      dom.root.lang = resolved;
+      if (lastAppliedLocaleTag !== resolved) {
+        lastAppliedLocaleTag = resolved;
+        window.LumenI18n.setLocale(raw, () => {
+          renderAll();
+        });
+      }
+      window.LumenI18n.applyToDocument(document);
+      return;
+    }
     dom.root.lang = isZh() ? "zh-CN" : "en";
     const attr = isZh() ? "data-aria-zh" : "data-aria-en";
     document.querySelectorAll("[data-aria-zh], [data-aria-en]").forEach((el) => {
@@ -1546,9 +1574,12 @@
   }
 
   function renderInlinePreview() {
+    const aiHasCitations = Boolean(
+      state.aiStream && Array.isArray(state.aiStream.citations) && state.aiStream.citations.length > 0
+    );
     const open =
       isInlinePreviewOpen() &&
-      !isAiStreamOpen() &&
+      (!isAiStreamOpen() || aiHasCitations) &&
       !isScriptOutputOpen() &&
       !isScriptArgPromptOpen();
     dom.previewPane.hidden = !open;
@@ -1804,6 +1835,44 @@
     }
 
     dom.aiOutputText.textContent = ai.output || (isBusy ? t("正在等待模型响应…", "Waiting for model response…") : "");
+    if (dom.aiCitationsBar && dom.aiCitationsHeader && dom.aiCitationsList) {
+      const citations = Array.isArray(ai.citations) ? ai.citations : [];
+      if (citations.length > 0) {
+        dom.aiCitationsBar.hidden = false;
+        dom.aiCitationsHeader.textContent =
+          ai.rag_notice ||
+          (window.LumenI18n
+            ? window.LumenI18n.t("rag.sources_header", { count: String(citations.length) })
+            : `Local sources (${citations.length})`);
+        dom.aiCitationsList.textContent = "";
+        const hint = window.LumenI18n
+          ? window.LumenI18n.t("rag.citation_open_hint")
+          : "Click to open inline preview";
+        for (const c of citations) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ai-citation-pill";
+          btn.title = `${hint}\n${c.path || ""}`;
+          const pageSuffix =
+            typeof c.pdf_page === "number" && c.pdf_page > 0
+              ? ` · ${window.LumenI18n ? window.LumenI18n.t("rag.page_label", { page: String(c.pdf_page) }) : `P.${c.pdf_page}`}`
+              : "";
+          btn.textContent = `[${c.index}] ${c.name || ""}${pageSuffix}`;
+          btn.addEventListener("click", () => {
+            send({
+              type: "open_citation_preview",
+              path: c.path,
+              query: ai.source_text || "",
+              pdf_page: typeof c.pdf_page === "number" ? c.pdf_page : null,
+            });
+          });
+          dom.aiCitationsList.appendChild(btn);
+        }
+      } else {
+        dom.aiCitationsBar.hidden = true;
+        dom.aiCitationsList.textContent = "";
+      }
+    }
     dom.aiCloseBtn.title = t("关闭 (Esc)", "Close (Esc)");
   }
 

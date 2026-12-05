@@ -327,6 +327,67 @@ fn dataless(_: &fs::Metadata) -> bool {
 }
 
 const DEFAULT_PHYSICAL_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Coarse hardware RAM tier used to scale in-memory index and vector budgets
+/// automatically without exposing low-level tuning knobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryTier {
+    /// <= 10 GiB physical RAM (8 GiB MacBook Air / 8 GiB Windows laptops).
+    Low,
+    /// > 10 GiB and < 64 GiB physical RAM (16 / 24 / 32 / 48 GiB hosts).
+    Balanced,
+    /// >= 64 GiB physical RAM (workstations / high-RAM laptops).
+    High,
+}
+
+impl MemoryTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+        }
+    }
+}
+
+pub fn memory_tier_for_bytes(ram_bytes: u64) -> MemoryTier {
+    if ram_bytes <= 10 * GIB {
+        MemoryTier::Low
+    } else if ram_bytes < 64 * GIB {
+        MemoryTier::Balanced
+    } else {
+        MemoryTier::High
+    }
+}
+
+/// Optional benchmark/test RAM override (`LUMEN_RAM_TIER_GIB`, integer 4..=256)
+/// so multi-tier memory budgets can be benchmarked reproducibly on any host.
+pub(crate) fn effective_memory_bytes() -> u64 {
+    if let Ok(raw) = std::env::var("LUMEN_RAM_TIER_GIB")
+        && let Ok(gib) = raw.trim().parse::<u64>()
+        && (4..=256).contains(&gib)
+    {
+        return gib * GIB;
+    }
+    physical_memory_bytes()
+}
+
+pub fn memory_tier() -> MemoryTier {
+    memory_tier_for_bytes(effective_memory_bytes())
+}
+
+pub fn idle_matrix_ttl_for_memory(ram_bytes: u64) -> std::time::Duration {
+    match memory_tier_for_bytes(ram_bytes) {
+        MemoryTier::Low => std::time::Duration::from_secs(300),
+        MemoryTier::Balanced => std::time::Duration::from_secs(900),
+        MemoryTier::High => std::time::Duration::from_secs(1800),
+    }
+}
+
+pub fn idle_matrix_ttl() -> std::time::Duration {
+    idle_matrix_ttl_for_memory(effective_memory_bytes())
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn physical_memory_bytes() -> u64 {
@@ -1327,6 +1388,7 @@ pub struct FastInfo {
     pub directory: bool,
     pub dataless: bool,
     pub mtime: i64,
+    pub size_bytes: i64,
 }
 type Children = Vec<(std::ffi::OsString, Option<FastInfo>)>;
 
@@ -1356,13 +1418,14 @@ pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
     const ERROR: u32 = 0x2000_0000;
     const RETURNED: u32 = 0x8000_0000;
     const DATALESS: u32 = 0x4000_0000;
+    const FILE_DATALENGTH: u32 = 0x0000_0200;
     let mut a = AttrList {
         bitmapcount: 5,
         reserved: 0,
         common: RETURNED | NAME | KIND | MODTIME | FLAGS | ERROR,
         vol: 0,
         dir: 0,
-        file: 0,
+        file: FILE_DATALENGTH,
         fork: 0,
     };
     let fd = fs::OpenOptions::new()
@@ -1404,6 +1467,7 @@ pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
             let r = bytes.get(base..base + len)?;
             base += len;
             let fields = u32at(r, 4)?;
+            let file_fields = u32at(r, 16)?;
             if fields & ERROR != 0 && u32at(r, 24)? != 0 {
                 return None;
             }
@@ -1429,12 +1493,26 @@ pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
                     // Emit VSYMLINK (VLNK) with None so Walk::visit handles 1-level symlinks.
                     None
                 } else if matches!(kind, 1 | 2) {
+                    let dataless = u32at(r, i + 28)? & DATALESS != 0;
+                    let size_bytes = if kind == 1 && !dataless && file_fields & FILE_DATALENGTH != 0
+                    {
+                        r.get(i + 32..i + 40)
+                            .and_then(|s| s.try_into().ok())
+                            .map(i64::from_ne_bytes)
+                            .filter(|&v| v >= 0)
+                            .unwrap_or(-1)
+                    } else if kind == 2 {
+                        0
+                    } else {
+                        -1
+                    };
                     Some(FastInfo {
                         directory: kind == 2,
                         // Darwin packs attributes on 4-byte boundaries; MODTIME
                         // is a timespec between the object type and flags.
                         mtime: i64::from_ne_bytes(r.get(i + 12..i + 20)?.try_into().ok()?),
-                        dataless: u32at(r, i + 28)? & DATALESS != 0,
+                        dataless,
+                        size_bytes,
                     })
                 } else {
                     continue;

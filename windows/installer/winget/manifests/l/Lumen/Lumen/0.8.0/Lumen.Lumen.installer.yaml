@@ -20,6 +20,6 @@ Commands:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/Surfire/Lumen/releases/download/v0.8.0/Lumen-0.8.0-win64-setup.exe
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSha256: C84CD4616693AFEAD8E064F75C1D3DDF9439008AC2FE7E08265D61253C261447
 ManifestType: installer
 ManifestVersion: 1.6.0

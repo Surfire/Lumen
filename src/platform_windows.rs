@@ -483,10 +483,22 @@ pub(super) fn bulk_children(path: &Path, _scratch: &mut Vec<u64>) -> Option<supe
             } else {
                 let ticks = (u64::from(entry.ft_last_write_time.dw_high_date_time) << 32)
                     | u64::from(entry.ft_last_write_time.dw_low_date_time);
+                let directory = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+                let dataless = super::dataless_win_attributes(attrs);
+                let size_bytes = if directory {
+                    0
+                } else if dataless {
+                    -1
+                } else {
+                    let raw = (u64::from(entry.n_file_size_high) << 32)
+                        | u64::from(entry.n_file_size_low);
+                    i64::try_from(raw).unwrap_or(i64::MAX)
+                };
                 Some(super::FastInfo {
-                    directory: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
-                    dataless: super::dataless_win_attributes(attrs),
+                    directory,
+                    dataless,
                     mtime: crate::index::win_filetime_to_unix(ticks).0,
+                    size_bytes,
                 })
             };
             children.push((name, info));

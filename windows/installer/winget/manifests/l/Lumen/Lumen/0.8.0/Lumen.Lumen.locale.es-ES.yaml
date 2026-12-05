@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+
+PackageIdentifier: Lumen.Lumen
+PackageVersion: 0.8.0
+PackageLocale: es-ES
+Publisher: Lumen
+PublisherUrl: https://github.com/Surfire/Lumen
+PublisherSupportUrl: https://github.com/Surfire/Lumen/issues
+Author: Surfire
+PackageName: Lumen
+PackageUrl: https://github.com/Surfire/Lumen
+License: MIT
+LicenseUrl: https://github.com/Surfire/Lumen/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Surfire
+ShortDescription: Lanzador nativo en Rust para búsqueda instantánea de archivos y documentos con Quick Switch, traducción de selección, fragmentos e IA local.
+Description: |-
+  Lumen es un lanzador nativo para Windows de código abierto y sin suscripciones, impulsado por un motor de búsqueda en Rust y una interfaz ligera con WebView2.
+  Incluye búsqueda instantánea en todo el disco, cambio rápido Quick Switch en diálogos Abrir/Guardar, traducción y preguntas sobre texto seleccionado, biblioteca de fragmentos, historial del portapapeles, gestión de ventanas y búsqueda local de texto e imágenes con Gemma 2, protegiendo estrictamente los archivos solo en la nube de OneDrive contra descargas accidentales.
+Tags:
+  - busqueda
+  - lanzador
+  - productividad
+  - ia-local
+  - ocr
+  - portapapeles
+  - utilidades
+ReleaseNotesUrl: https://github.com/Surfire/Lumen/releases/tag/v0.8.0
+ManifestType: locale
+ManifestVersion: 1.6.0

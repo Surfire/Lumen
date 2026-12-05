@@ -11,6 +11,7 @@ pub mod engine;
 pub mod frecency;
 pub mod gemma_runtime;
 pub mod hotkey;
+pub mod i18n;
 pub mod icons;
 pub mod mft;
 pub mod paths;

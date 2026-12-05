@@ -41,6 +41,23 @@ pub(super) fn has_mtime(conn: &Connection) -> Result<bool> {
     )?)
 }
 
+pub(super) fn has_item_size(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='item_size')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn ensure_item_size_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS item_size(id INTEGER PRIMARY KEY, bytes INTEGER NOT NULL);
+         CREATE TRIGGER IF NOT EXISTS item_size_deleted AFTER DELETE ON item
+         BEGIN DELETE FROM item_size WHERE id=old.id; END;",
+    )?;
+    Ok(())
+}
+
 fn advance_bucket_sql(key: &str) -> String {
     format!(
         "INSERT INTO info(key,value) VALUES('{key}',1)
@@ -109,6 +126,9 @@ pub(super) fn install_generation(conn: &Connection) -> Result<()> {
          INSERT OR IGNORE INTO info(key,value) VALUES('name_generation',0),('doc_generation',0),('vec_generation',0),('img_generation',0);
          CREATE TRIGGER IF NOT EXISTS item_name_generation_insert AFTER INSERT ON item BEGIN {adv_name} END;
          CREATE TRIGGER IF NOT EXISTS item_name_generation_delete AFTER DELETE ON item BEGIN {adv_name} END;
+         CREATE TRIGGER IF NOT EXISTS item_size_name_generation_insert AFTER INSERT ON item_size BEGIN {adv_name} END;
+         CREATE TRIGGER IF NOT EXISTS item_size_name_generation_update AFTER UPDATE OF bytes ON item_size
+         WHEN old.bytes IS NOT new.bytes BEGIN {adv_name} END;
          DROP TRIGGER IF EXISTS item_name_generation_update;
          CREATE TRIGGER item_name_generation_update AFTER UPDATE ON item
          WHEN (old.id,old.path,old.display,old.kind,old.availability,old.name,old.full,old.initials,old.searchable_path,old.mtime)
@@ -195,6 +215,20 @@ const ORDERED_PREFIX: &str = "
     )
     SELECT i.path,i.display,i.kind,i.availability
     FROM matches m JOIN item i ON i.id=m.id ORDER BY m.rank,m.width,m.path";
+
+pub(super) fn recent_files_sql(conn: &Connection, limit: usize) -> Result<Vec<Hit>> {
+    let limit = limit.clamp(1, 50);
+    if !has_mtime(conn)? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT path,display,kind,availability FROM item
+         WHERE kind='file' AND availability='local' AND mtime>0
+         ORDER BY mtime DESC, path ASC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([limit as i64], |row| row_hit(row, "recent"))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
 
 fn prefix_end(query: &str) -> Option<String> {
     let (end, ch) = query.char_indices().rfind(|&(_, c)| c != char::MAX)?;
@@ -477,6 +511,30 @@ impl NameFast {
             fast.start(generation);
         }
         fast
+    }
+
+    pub(super) fn recent_files(&mut self, conn: &Connection, limit: usize) -> Result<Vec<Hit>> {
+        let limit = limit.clamp(1, 50);
+        let generation = name_generation(conn)?;
+        if let Some(build) = &self.build
+            && build.worker.is_finished()
+        {
+            let build = self.build.take().unwrap();
+            let _building = self.building_generation.take();
+            if let Ok(Ok(Some((built_gen, index)))) = build.worker.join() {
+                self.build_delay = OVER_BUDGET_DELAY;
+                let previous = self.index.replace(index);
+                drop_off_hot_path(previous);
+                self.loaded_generation = Some(built_gen);
+            }
+        }
+        if let Some(current_gen) = generation
+            && self.loaded_generation == Some(current_gen)
+            && let Some(index) = self.index.as_ref()
+        {
+            return Ok(index.recent_files(limit));
+        }
+        recent_files_sql(conn, limit)
     }
 
     pub(super) fn search(

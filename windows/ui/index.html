@@ -6,6 +6,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https://lumen-local.invalid data:; style-src 'self'; script-src 'self'; frame-src https://lumen-local.invalid; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />
   <title>Lumen</title>
   <link rel="stylesheet" href="styles.css" />
+  <script defer src="i18n.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -151,6 +152,10 @@
         <div id="ai-source-line" class="panel-source-line" hidden></div>
         <div id="ai-error-banner" class="panel-error-banner" hidden></div>
         <div id="ai-output-text" class="panel-output-text"></div>
+        <div id="ai-citations-bar" class="ai-citations-bar" hidden>
+          <div id="ai-citations-header" class="ai-citations-header"></div>
+          <div id="ai-citations-list" class="ai-citations-list"></div>
+        </div>
       </section>
 
       <!-- Script Argument Inline Prompt Card -->

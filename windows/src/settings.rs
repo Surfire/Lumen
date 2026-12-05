@@ -125,6 +125,8 @@ pub struct WinSettings {
     pub update_channel: UpdateChannel,
     #[serde(default = "default_true")]
     pub explorer_quicklook_enabled: bool,
+    #[serde(default)]
+    pub show_recent_files: bool,
 }
 
 impl Default for WinSettings {
@@ -155,6 +157,7 @@ impl Default for WinSettings {
             auto_check_updates: true,
             update_channel: UpdateChannel::Stable,
             explorer_quicklook_enabled: true,
+            show_recent_files: false,
         }
     }
 }

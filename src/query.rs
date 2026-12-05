@@ -4,12 +4,40 @@ use crate::{
 };
 use rusqlite::{Connection, params};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct NumRange<T> {
+    pub min: Option<T>,
+    pub max: Option<T>,
+}
+
+impl<T: Ord + Copy> NumRange<T> {
+    fn intersect(self, other: Self) -> (Self, bool) {
+        let min = match (self.min, other.min) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let max = match (self.max, other.max) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let conflicting = matches!((min, max), (Some(lo), Some(hi)) if lo > hi);
+        (Self { min, max }, conflicting)
+    }
+
+    #[inline]
+    pub(super) fn matches(self, value: T) -> bool {
+        self.min.is_none_or(|lo| value >= lo) && self.max.is_none_or(|hi| value <= hi)
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Terms {
     pub words: Vec<String>,
     pub suffix: Option<String>,
     pub kind: Option<Kind>,
     pub paths: Vec<String>,
+    pub modified: Option<NumRange<i64>>,
+    pub size: Option<NumRange<u64>>,
     pub conflicting: bool,
     quoted: bool,
 }
@@ -17,12 +45,19 @@ pub(super) struct Terms {
 impl Terms {
     /// The single unquoted token path retains its existing ranking and fast indexes.
     pub(super) fn parse(query: &str) -> Option<Self> {
+        let now_epoch = current_unix_secs();
+        Self::parse_at(query, now_epoch)
+    }
+
+    pub(super) fn parse_at(query: &str, now_epoch: i64) -> Option<Self> {
         if !query
             .chars()
             .any(|c| c.is_whitespace() || quote(c) || c == '/' || (cfg!(windows) && c == '\\'))
             && explicit_extension(query).is_none()
             && Kind::parse(query).is_none()
             && path_prefix(query).is_none()
+            && parse_modified_filter_at(query, now_epoch).is_none()
+            && parse_size_filter(query).is_none()
             && pinyin::legacy(query).is_none()
         {
             return None;
@@ -64,6 +99,8 @@ impl Terms {
             *quoted
                 || (Kind::parse(word).is_none()
                     && path_prefix(word).is_none()
+                    && parse_modified_filter_at(word, now_epoch).is_none()
+                    && parse_size_filter(word).is_none()
                     && explicit_extension(word).is_none()
                     && !common_extension(word))
         });
@@ -74,6 +111,26 @@ impl Terms {
             }
             if !quoted && let Some(path) = path_prefix(&word) {
                 terms.paths.push(path);
+                continue;
+            }
+            if !quoted && let Some(range) = parse_modified_filter_at(&word, now_epoch) {
+                if let Some(prev) = terms.modified {
+                    let (merged, conflict) = prev.intersect(range);
+                    terms.modified = Some(merged);
+                    terms.conflicting |= conflict;
+                } else {
+                    terms.modified = Some(range);
+                }
+                continue;
+            }
+            if !quoted && let Some(range) = parse_size_filter(&word) {
+                if let Some(prev) = terms.size {
+                    let (merged, conflict) = prev.intersect(range);
+                    terms.size = Some(merged);
+                    terms.conflicting |= conflict;
+                } else {
+                    terms.size = Some(range);
+                }
                 continue;
             }
             let ext = if quoted {
@@ -102,17 +159,36 @@ impl Terms {
             && self.suffix.is_none()
             && self.kind.is_none()
             && self.paths.is_empty()
+            && self.modified.is_none()
+            && self.size.is_none()
     }
 
     pub(super) fn permits_semantic(&self) -> bool {
-        self.suffix.is_none() && self.kind.is_none() && self.paths.is_empty() && !self.quoted
+        self.suffix.is_none()
+            && self.kind.is_none()
+            && self.paths.is_empty()
+            && self.modified.is_none()
+            && self.size.is_none()
+            && !self.quoted
     }
 
+    #[cfg(test)]
     fn filters(&self) -> String {
-        self.filters_sql(cfg!(windows))
+        self.filters_sql_with_caps(cfg!(windows), true, true)
     }
 
-    fn filters_sql(&self, windows_sep: bool) -> String {
+    fn filters_for_conn(&self, conn: &Connection, windows_sep: bool) -> Result<String> {
+        let has_mtime = self.modified.is_none() || name_fast::has_mtime(conn)?;
+        let has_size = self.size.is_none() || name_fast::has_item_size(conn)?;
+        Ok(self.filters_sql_with_caps(windows_sep, has_mtime, has_size))
+    }
+
+    fn filters_sql_with_caps(
+        &self,
+        windows_sep: bool,
+        has_mtime: bool,
+        has_item_size: bool,
+    ) -> String {
         let mut sql = self.kind.map_or_else(String::new, Kind::sql_filter);
         if !self.paths.is_empty() {
             if windows_sep {
@@ -132,8 +208,255 @@ impl Terms {
                 );
             }
         }
+        if let Some(modified) = self.modified {
+            if has_mtime {
+                sql.push_str(" AND i.mtime>0");
+                if let Some(lo) = modified.min {
+                    sql.push_str(&format!(" AND i.mtime>={lo}"));
+                }
+                if let Some(hi) = modified.max {
+                    sql.push_str(&format!(" AND i.mtime<={hi}"));
+                }
+            } else {
+                sql.push_str(" AND 0");
+            }
+        }
+        if let Some(size) = self.size {
+            if has_item_size {
+                sql.push_str(
+                    " AND i.kind='file' AND EXISTS (SELECT 1 FROM item_size s WHERE s.id=i.id",
+                );
+                if let Some(lo) = size.min {
+                    let lo_i = i64::try_from(lo).unwrap_or(i64::MAX);
+                    sql.push_str(&format!(" AND s.bytes>={lo_i}"));
+                }
+                if let Some(hi) = size.max {
+                    let hi_i = i64::try_from(hi).unwrap_or(i64::MAX);
+                    sql.push_str(&format!(" AND s.bytes<={hi_i}"));
+                }
+                sql.push(')');
+            } else {
+                sql.push_str(" AND 0");
+            }
+        }
         sql
     }
+}
+
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Howard Hinnant's civil-to-days formula (UTC midnight epoch seconds).
+fn parse_iso_date_epoch(raw: &str) -> Option<i64> {
+    let mut parts = raw.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some()
+        || !(1970..=2100).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+    {
+        return None;
+    }
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u32;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + i64::from(doe) - 719_468;
+    Some(days * 86_400)
+}
+
+pub(super) fn parse_modified_filter_at(word: &str, now_epoch: i64) -> Option<NumRange<i64>> {
+    let raw = word
+        .strip_prefix("modified:")
+        .or_else(|| word.strip_prefix("mtime:"))
+        .or_else(|| word.strip_prefix("date:"))?;
+    if raw.is_empty() {
+        return None;
+    }
+    let start_of_today = now_epoch.div_euclid(86_400) * 86_400;
+    match raw {
+        "today" => {
+            return Some(NumRange {
+                min: Some(start_of_today),
+                max: None,
+            });
+        }
+        "yesterday" => {
+            return Some(NumRange {
+                min: Some(start_of_today - 86_400),
+                max: Some(start_of_today - 1),
+            });
+        }
+        "week" => {
+            return Some(NumRange {
+                min: Some(now_epoch.saturating_sub(7 * 86_400)),
+                max: None,
+            });
+        }
+        "month" => {
+            return Some(NumRange {
+                min: Some(now_epoch.saturating_sub(30 * 86_400)),
+                max: None,
+            });
+        }
+        _ => {}
+    }
+    if let Some((left, right)) = raw.split_once("..") {
+        let min = if left.is_empty() {
+            None
+        } else {
+            Some(parse_iso_date_epoch(left)?)
+        };
+        let max = if right.is_empty() {
+            None
+        } else {
+            Some(parse_iso_date_epoch(right)?.saturating_add(86_399))
+        };
+        if min.is_none() && max.is_none() {
+            return None;
+        }
+        return Some(NumRange { min, max });
+    }
+    if let Some(rest) = raw.strip_prefix(">=") {
+        return Some(NumRange {
+            min: Some(parse_iso_date_epoch(rest)?),
+            max: None,
+        });
+    }
+    if let Some(rest) = raw.strip_prefix("<=") {
+        return Some(NumRange {
+            min: None,
+            max: Some(parse_iso_date_epoch(rest)?.saturating_add(86_399)),
+        });
+    }
+    if let Some(rest) = raw.strip_prefix('>') {
+        return Some(NumRange {
+            min: Some(parse_iso_date_epoch(rest)?.saturating_add(86_400)),
+            max: None,
+        });
+    }
+    if let Some(rest) = raw.strip_prefix('<') {
+        return Some(NumRange {
+            min: None,
+            max: Some(parse_iso_date_epoch(rest)?.saturating_sub(1)),
+        });
+    }
+    if let Some(day_start) = parse_iso_date_epoch(raw) {
+        return Some(NumRange {
+            min: Some(day_start),
+            max: Some(day_start.saturating_add(86_399)),
+        });
+    }
+    // Relative window: e.g. 24h, 7d, 2w, 3m, 1y
+    let unit = raw.as_bytes().last().copied()?;
+    let count: i64 = raw[..raw.len() - 1].parse().ok()?;
+    if count <= 0 || count > 10_000 {
+        return None;
+    }
+    let unit_secs: i64 = match unit {
+        b'h' => 3_600,
+        b'd' => 86_400,
+        b'w' => 7 * 86_400,
+        b'm' => 30 * 86_400,
+        b'y' => 365 * 86_400,
+        _ => return None,
+    };
+    Some(NumRange {
+        min: Some(now_epoch.saturating_sub(count.saturating_mul(unit_secs))),
+        max: None,
+    })
+}
+
+fn parse_byte_size(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(trimmed.len());
+    let num_str = &trimmed[..split];
+    let unit_str = trimmed[split..].trim();
+    if num_str.is_empty() || num_str == "." {
+        return None;
+    }
+    let val: f64 = num_str.parse().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let mult: f64 = match unit_str {
+        "" | "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    let bytes = (val * mult).round();
+    if !bytes.is_finite() || bytes < 0.0 || bytes > (u64::MAX as f64) {
+        return None;
+    }
+    Some(bytes as u64)
+}
+
+pub(super) fn parse_size_filter(word: &str) -> Option<NumRange<u64>> {
+    let raw = word.strip_prefix("size:")?;
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some((left, right)) = raw.split_once("..") {
+        let min = if left.is_empty() {
+            None
+        } else {
+            Some(parse_byte_size(left)?)
+        };
+        let max = if right.is_empty() {
+            None
+        } else {
+            Some(parse_byte_size(right)?)
+        };
+        if min.is_none() && max.is_none() {
+            return None;
+        }
+        return Some(NumRange { min, max });
+    }
+    if let Some(rest) = raw.strip_prefix(">=") {
+        return Some(NumRange {
+            min: Some(parse_byte_size(rest)?),
+            max: None,
+        });
+    }
+    if let Some(rest) = raw.strip_prefix("<=") {
+        return Some(NumRange {
+            min: None,
+            max: Some(parse_byte_size(rest)?),
+        });
+    }
+    if let Some(rest) = raw.strip_prefix('>') {
+        return Some(NumRange {
+            min: Some(parse_byte_size(rest)?.saturating_add(1)),
+            max: None,
+        });
+    }
+    if let Some(rest) = raw.strip_prefix('<') {
+        let bound = parse_byte_size(rest)?;
+        return Some(NumRange {
+            min: None,
+            max: Some(bound.saturating_sub(1)),
+        });
+    }
+    let exact = parse_byte_size(raw.strip_prefix('=').unwrap_or(raw))?;
+    Some(NumRange {
+        min: Some(exact),
+        max: Some(exact),
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -600,7 +923,7 @@ fn find_names_with_sep(
     } else {
         ""
     };
-    let filters = terms.filters_sql(windows_sep);
+    let filters = terms.filters_for_conn(conn, windows_sep)?;
     let paths = serde_json::to_string(&terms.paths)?;
     let sql = format!(
         "SELECT i.path,i.display,i.kind,i.availability,
@@ -644,7 +967,7 @@ fn find_text(conn: &Connection, terms: &Terms, words: &str, limit: usize) -> Res
             "rank,i.path",
         )
     };
-    let filters = terms.filters();
+    let filters = terms.filters_for_conn(conn, cfg!(windows))?;
     let paths = serde_json::to_string(&terms.paths)?;
     let sql = format!(
         "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
@@ -998,5 +1321,70 @@ mod tests {
                 " AND i.kind='directory' AND i.name GLOB '*.app'"
             );
         }
+    }
+
+    #[test]
+    fn modified_and_size_filters_parse_and_filter_sql_and_soa_consistently() -> Result<()> {
+        let now = parse_iso_date_epoch("2026-12-04").unwrap() + 12 * 3600;
+        let t_today = Terms::parse_at("modified:today", now).unwrap();
+        assert!(t_today.words.is_empty());
+        assert!(!t_today.is_empty());
+        assert!(!t_today.permits_semantic());
+        assert_eq!(
+            t_today.modified,
+            Some(NumRange {
+                min: Some(parse_iso_date_epoch("2026-12-04").unwrap()),
+                max: None
+            })
+        );
+
+        let t_range = Terms::parse_at("report size:>10mb size:<=100mb modified:7d", now).unwrap();
+        assert_eq!(t_range.words, vec!["report"]);
+        assert_eq!(
+            t_range.size,
+            Some(NumRange {
+                min: Some(10 * 1024 * 1024 + 1),
+                max: Some(100 * 1024 * 1024)
+            })
+        );
+        assert!(!t_range.conflicting);
+
+        let t_conflict = Terms::parse_at("size:>10mb size:<1mb", now).unwrap();
+        assert!(t_conflict.conflicting);
+
+        // Real filesystem scan -> verifies size_bytes capture + SQL & SoA modified/size filters + recent_files.
+        let dir = std::env::temp_dir().join(format!("lumen-filter-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("files");
+        std::fs::create_dir_all(&root)?;
+        let small = root.join("small.txt");
+        let large = root.join("large.bin");
+        std::fs::write(&small, b"tiny")?;
+        std::fs::write(&large, vec![b'x'; 256 * 1024])?;
+
+        let db = dir.join("index.sqlite");
+        let scope = crate::Scope {
+            roots: vec![root.clone()],
+            ..Default::default()
+        };
+        let _ = crate::scan(&db, &scope)?;
+        let mut session = crate::SearchSession::open(&db)?;
+        let big_hits = session.search("size:>100kb", Mode::Name, 10)?;
+        assert_eq!(big_hits.len(), 1);
+        assert_eq!(big_hits[0].name, "large.bin");
+
+        let small_hits = session.search("size:<1kb", Mode::Name, 10)?;
+        assert_eq!(small_hits.len(), 1);
+        assert_eq!(small_hits[0].name, "small.txt");
+
+        let today_hits = session.search("modified:24h", Mode::Name, 10)?;
+        assert!(today_hits.iter().any(|h| h.name == "large.bin"));
+        assert!(today_hits.iter().any(|h| h.name == "small.txt"));
+
+        let recent = session.recent_files(5)?;
+        assert!(!recent.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

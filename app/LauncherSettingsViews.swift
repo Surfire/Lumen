@@ -500,15 +500,20 @@ struct LauncherSettings: View {
 
                 LumenSettingsWell(padding: 12) {
                     VStack(alignment: .leading, spacing: 8) {
-                        wellKicker(model.t("界面语言", "LANGUAGE"))
-                        Picker(model.t("界面语言", "Interface Language"),
-                               selection: Binding(get: { model.language }, set: { model.set(\.language, to: $0) })) {
-                            Text(model.t("跟随系统", "System")).tag("system")
-                            Text("简体中文").tag("zh")
-                            Text("English").tag("en")
+                        wellKicker(model.tr("settings.language.title").uppercased())
+                        Picker(model.tr("settings.language.title"),
+                               selection: Binding(
+                                   get: { LumenLocale.normalizeSetting(model.language) },
+                                   set: { model.set(\.language, to: $0) }
+                               )) {
+                            Text(model.tr("settings.language.system")).tag("system")
+                            ForEach(LumenLocale.allCases) { loc in
+                                Text(loc.nativeName).tag(loc.rawValue)
+                            }
                         }
                         .labelsHidden()
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("settings.language")
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -530,6 +535,25 @@ struct LauncherSettings: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(SettingsTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    Divider().overlay(SettingsTheme.hairline)
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.tr("search.recent_toggle_title"))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(SettingsTheme.textPrimary)
+                            Text(model.tr("search.recent_toggle_desc"))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SettingsTheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Toggle(model.tr("search.recent_toggle_title"), isOn: Binding(
+                            get: { model.showRecentFiles },
+                            set: { model.set(\.showRecentFiles, to: $0) }
+                        ))
+                        .labelsHidden()
+                        .accessibilityIdentifier("settings.show-recent-files")
+                    }
                 }
             }
         }
@@ -545,6 +569,8 @@ struct LauncherSettings: View {
             currencyStore: model.currencyStore,
             personalDataStore: model.personalDataStore
         )
+
+        MigrationSettingsCard(model: model)
     }
 
     private var startupWell: some View {

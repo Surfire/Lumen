@@ -36,6 +36,7 @@ struct SearchWindow: View {
     let dismissFileDialog: () -> Void
     let dismissContext: () -> Void
     let replaceTranslationSelection: () -> Void
+    var openCitation: (RagCitationPayload) -> Void = { _ in }
 
     static let headerHeight: CGFloat = PanelGeometry.headerHeight
     static let footerHeight: CGFloat = PanelGeometry.footerHeight
@@ -100,6 +101,20 @@ struct SearchWindow: View {
                                      onOpenPreview: previewClipboard, onOpenSnippets: openSnippets)
             case (.window, _):
                 windowRowsView
+            case (.commandCard, .inlinePreview):
+                HStack(spacing: 0) {
+                    LauncherCommandCard(
+                        commands: commands,
+                        provider: translation,
+                        chinese: model.zh,
+                        activate: activateCommand,
+                        openSettings: showSettings,
+                        contextBadge: commandContextBadge,
+                        onOpenCitation: openCitation
+                    )
+                    Divider()
+                    inlinePreviewColumn(for: state)
+                }
             case (.commandCard, _):
                 LauncherCommandCard(
                     commands: commands,
@@ -107,9 +122,8 @@ struct SearchWindow: View {
                     chinese: model.zh,
                     activate: activateCommand,
                     openSettings: showSettings,
-                    contextBadge: model.activeContext?.textPayload != nil
-                        ? model.activeContext?.badgeTitle(chinese: model.zh)
-                        : nil
+                    contextBadge: commandContextBadge,
+                    onOpenCitation: openCitation
                 )
             case (.definition(let word, let text, let loading), _):
                 LauncherDefinitionCard(commands: commands, word: word, text: text, loading: loading,
@@ -120,43 +134,7 @@ struct SearchWindow: View {
                 HStack(spacing: 0) {
                     results
                     Divider()
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack(spacing: 6) {
-                            let previewTitle: String = {
-                                switch state.overlay {
-                                case .inlinePreview(let hit): return hit.name
-                                case .inlinePreviewStandby(let title): return title
-                                default: return ""
-                                }
-                            }()
-                            Text(previewTitle).font(.headline).lineLimit(1).truncationMode(.middle)
-                            Spacer(minLength: 2)
-                            Button(action: closeInlinePreview) {
-                                Image(systemName: "xmark.circle")
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(model.t("关闭预览", "Close Preview"))
-                        }
-                        if case .inlinePreview = state.overlay {
-                            MacInlinePreviewView(
-                                state: inlinePreview.state,
-                                image: inlinePreview.image,
-                                language: model.zh ? .simplifiedChinese : .english,
-                                onWebContainerReady: { [weak inlinePreview] container in
-                                    inlinePreview?.activeWebContainer = container
-                                }
-                            )
-                        } else {
-                            Spacer(minLength: 0)
-                            Text(model.t("此条目不支持内嵌预览", "Inline preview is not available for this item."))
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                            Spacer(minLength: 0)
-                        }
-                    }
-                    .padding(12)
-                    .frame(width: 410)
+                    inlinePreviewColumn(for: state)
                 }
             case (.search, .localQuickLook), (.search, .none):
                 if showsResults {
@@ -177,6 +155,61 @@ struct SearchWindow: View {
             footer(for: state)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    }
+
+    private var commandContextBadge: String? {
+        if let scope = model.activeScopedDirectory {
+            let folderName = (scope as NSString).lastPathComponent
+            return L10n.t("rag.scope_prefix", ["scope": folderName.isEmpty ? scope : folderName])
+        }
+        if let files = model.activeContext?.filePaths, !files.isEmpty {
+            return L10n.t("rag.selected_files_prefix", ["count": "\(files.count)"])
+        }
+        if model.activeContext?.textPayload != nil {
+            return model.activeContext?.badgeTitle(chinese: model.zh)
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func inlinePreviewColumn(for state: PanelState) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                let previewTitle: String = {
+                    switch state.overlay {
+                    case .inlinePreview(let hit): return hit.name
+                    case .inlinePreviewStandby(let title): return title
+                    default: return ""
+                    }
+                }()
+                Text(previewTitle).font(.headline).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 2)
+                Button(action: closeInlinePreview) {
+                    Image(systemName: "xmark.circle")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(model.t("关闭预览", "Close Preview"))
+            }
+            if case .inlinePreview = state.overlay {
+                MacInlinePreviewView(
+                    state: inlinePreview.state,
+                    image: inlinePreview.image,
+                    language: model.zh ? .simplifiedChinese : .english,
+                    onWebContainerReady: { [weak inlinePreview] container in
+                        inlinePreview?.activeWebContainer = container
+                    }
+                )
+            } else {
+                Spacer(minLength: 0)
+                Text(model.t("此条目不支持内嵌预览", "Inline preview is not available for this item."))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(12)
+        .frame(width: 410)
     }
 
     private func footer(for state: PanelState) -> some View {
@@ -1033,7 +1066,7 @@ extension Launcher {
     private func durationText(_ seconds: TimeInterval) -> String {
         Duration.seconds(seconds.rounded()).formatted(.units(allowed: [.hours, .minutes, .seconds],
                                                             width: .abbreviated, maximumUnitCount: 2)
-            .locale(zh ? Locale(identifier: "zh-Hans") : Locale(identifier: "en")))
+            .locale(L10n.current.foundationLocale))
     }
 }
 

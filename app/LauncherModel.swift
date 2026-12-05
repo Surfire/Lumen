@@ -194,6 +194,12 @@ final class Launcher: ObservableObject {
     @Published var language: String {
         didSet {
             guard language != oldValue else { return }
+            let normalized = LumenLocale.normalizeSetting(language)
+            if normalized != language {
+                language = normalized
+                return
+            }
+            L10n.setSetting(language)
             defaults?.set(language, forKey: "language")
             if hasQuery && !isImageSearch {
                 let evaluated = (activeScopedDirectory == nil && activeAliasFolder == nil)
@@ -209,6 +215,20 @@ final class Launcher: ObservableObject {
     @Published var appearanceMode: AppearanceMode
     @Published var fileDefaultAction: FileDefaultAction
     @Published var textEmbeddingBackend: TextEmbeddingBackendConfig
+    @Published var showRecentFiles: Bool {
+        didSet {
+            guard showRecentFiles != oldValue else { return }
+            defaults?.set(showRecentFiles, forKey: "showRecentFiles")
+            if showRecentFiles {
+                refreshRecentFiles()
+            } else {
+                recentFiles = []
+                rebuildVisibleResults()
+                reconcileSelection()
+            }
+        }
+    }
+    private var recentFiles: [SearchHit] = []
 
     func setAppearanceMode(_ mode: AppearanceMode) {
         guard appearanceMode != mode else { return }
@@ -337,8 +357,12 @@ final class Launcher: ObservableObject {
     private var loadingApplications = false
     private var applicationsLoadedAt: ContinuousClock.Instant?
 
+    var resolvedLocale: LumenLocale {
+        LumenLocale.resolve(setting: language)
+    }
+
     var zh: Bool {
-        language == "zh" || (language == "system" && Locale.preferredLanguages.first?.hasPrefix("zh") == true)
+        resolvedLocale == .zhHans
     }
 
     var settingsScope: IndexScope { (!scopePending ? savedScope : nil) ?? scope }
@@ -416,9 +440,11 @@ final class Launcher: ObservableObject {
     private func computeVisibleResults() -> [LauncherResult] {
         guard hasQuery else {
             let finder = activeFileDialog != nil ? openFinderFolders.map(LauncherResult.finderFolder) : []
+            let recents = (activeFileDialog == nil && showRecentFiles) ? recentFiles.map(LauncherResult.file) : []
             return finder
                 + shortcuts.home.map(LauncherResult.shortcut)
                 + snippets.homeItems.map(LauncherResult.snippet)
+                + recents
         }
         if isImageSearch || activeScopedDirectory != nil || activeAliasFolder != nil {
             return hits.map(LauncherResult.file)
@@ -536,9 +562,12 @@ final class Launcher: ObservableObject {
                                        scope: initialScope,
                                        contentPaused: defaults?.bool(forKey: "contentIndexingPaused") ?? false,
                                        embeddingPaused: defaults?.bool(forKey: "gemmaIndexingPaused") ?? false)
-        language = locale ?? defaults?.string(forKey: "language") ?? "system"
+        let initialLanguage = LumenLocale.normalizeSetting(locale ?? defaults?.string(forKey: "language") ?? "system")
+        language = initialLanguage
+        L10n.setSetting(initialLanguage)
         appearanceMode = defaults?.string(forKey: "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
         fileDefaultAction = defaults?.string(forKey: "fileDefaultAction").flatMap(FileDefaultAction.init(rawValue:)) ?? .open
+        showRecentFiles = defaults?.bool(forKey: "showRecentFiles") ?? false
         indexStatus.onScopeChanged = { [weak self] nextScope in
             guard let self, !self.closed else { return }
             self.pauseEmbeddings()
@@ -651,6 +680,7 @@ final class Launcher: ObservableObject {
         isSearchPresented = presented
         if presented {
             refreshSourcesOnOpen()
+            refreshRecentFiles()
         } else {
             cancelSilentRefresh()
         }
@@ -716,7 +746,46 @@ final class Launcher: ObservableObject {
         watchRetryTask = nil
     }
 
-    func t(_ chinese: String, _ english: String) -> String { zh ? chinese : english }
+    func t(_ chinese: String, _ english: String) -> String {
+        L10n.pick(chinese, english, locale: resolvedLocale)
+    }
+
+    func tr(_ key: String, _ args: [String: String] = [:]) -> String {
+        L10n.t(key, locale: resolvedLocale, args)
+    }
+
+    func refreshRecentFiles() {
+        guard !closed, showRecentFiles, canSearch else { return }
+        engine.recentFiles(limit: 5) { [weak self] result in
+            guard let self, !self.closed, self.showRecentFiles else { return }
+            if case .success(let hits) = result {
+                self.recentFiles = hits
+                if !self.hasQuery {
+                    self.rebuildVisibleResults()
+                    self.reconcileSelection()
+                }
+            }
+        }
+    }
+
+    func importMigrationFile(at url: URL, complete: @escaping @MainActor (Result<MigrationApplyReport, Error>) -> Void) {
+        engine.migrateImport(path: url) { [weak self] response in
+            guard let self else { return }
+            guard response.exitStatus == 0 else {
+                let msg = String(data: response.errors, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Import failed"
+                complete(.failure(SearchFailure(msg)))
+                return
+            }
+            do {
+                let bundle = try JSONDecoder().decode(LumenConfigBundlePayload.self, from: response.output)
+                let report = LauncherMigration.applyBundle(bundle, to: self)
+                self.rebuildVisibleResults()
+                complete(.success(report))
+            } catch {
+                complete(.failure(error))
+            }
+        }
+    }
 
     func title(for notice: LauncherNotice) -> String {
         switch notice.problem {

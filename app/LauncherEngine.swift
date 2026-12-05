@@ -1,6 +1,23 @@
 import Darwin
 import Foundation
 
+struct RagCitationPayload: Decodable, Equatable, Identifiable, Sendable {
+    let index: Int
+    let path: String
+    let name: String
+    let pdf_page: Int?
+    let excerpt: String
+    let matched_by: String
+    var id: String { "\(index):\(path):\(pdf_page ?? 0)" }
+}
+
+struct RagContextPayload: Decodable, Equatable, Sendable {
+    let citations: [RagCitationPayload]
+    let prompt_context: String
+    let skipped_cloud: Int
+    let truncated: Bool
+}
+
 struct SearchHit: Decodable, Equatable, Identifiable {
     let path: String
     let name: String
@@ -561,6 +578,38 @@ final class LauncherEngine {
         submit(query, mode: mode, limit: mode == "text" ? 24 : 60, to: \.connection, command: ["serve"], complete: complete)
     }
 
+    func recentFiles(limit: Int = 5, complete: @escaping (Result<[SearchHit], SearchFailure>) -> Void) {
+        if let core {
+            nextID &+= 1
+            let request = SearchRequest(
+                id: nextID,
+                limit: limit,
+                check_access: checksCachedHitAccess,
+                op: "recent"
+            )
+            core.enqueue(request) { result in
+                complete(result.flatMap { reply in
+                    guard let hits = reply.hits else { return .failure(SearchFailure("Invalid response from lumen core")) }
+                    return .success(hits)
+                })
+            }
+            return
+        }
+        nextID &+= 1
+        let request = SearchRequest(id: nextID, limit: limit, check_access: checksCachedHitAccess, op: "recent")
+        submit(request, to: \.connection, command: ["serve"], idleTimeout: nil) { result in
+            complete(result.flatMap { reply in
+                guard let hits = reply.hits else { return .failure(SearchFailure("Invalid response from lumen")) }
+                return .success(hits)
+            })
+        }
+    }
+
+    func migrateImport(path: URL, complete: @escaping @MainActor (EngineResponse) -> Void) {
+        nextID &+= 1
+        enqueueCoreRPC(RpcRequest(id: nextID, op: "migrate_import", path: path.path), requiresDatabase: false, complete: complete)
+    }
+
     // nil means the server explicitly rejected the validation operation as unsupported.
     func validate(_ hits: [SearchHit], explicit: Bool = false,
                   complete: @escaping (Result<[Bool]?, SearchFailure>) -> Void) {
@@ -846,6 +895,32 @@ final class LauncherEngine {
         return run(["image-status"], complete: complete)
     }
 
+    func retrieveRagContext(query: String, scopeDir: String?, files: [String],
+                            complete: @escaping @MainActor (RagContextPayload?) -> Void) {
+        guard usesCoreLibrary else {
+            complete(nil)
+            return
+        }
+        nextID &+= 1
+        let hasDB = FileManager.default.fileExists(atPath: database.path)
+        enqueueCoreRPC(
+            RpcRequest(
+                id: nextID,
+                op: "rag_retrieve",
+                query: query,
+                scope_dir: scopeDir,
+                files: files.isEmpty ? nil : files
+            ),
+            requiresDatabase: hasDB
+        ) { response in
+            guard response.succeeded else {
+                complete(nil)
+                return
+            }
+            complete(try? JSONDecoder().decode(RagContextPayload.self, from: response.output))
+        }
+    }
+
     private func enqueueCoreRPC(_ request: RpcRequest, requiresDatabase: Bool,
                                 complete: @escaping @MainActor (EngineResponse) -> Void) {
         let dbPath = requiresDatabase ? database.path : nil
@@ -887,10 +962,18 @@ final class LauncherEngine {
         )
     }
 
+    private static var adaptiveSemanticIdleSeconds: TimeInterval {
+        ProcessInfo.processInfo.physicalMemory <= 10 * 1024 * 1024 * 1024 ? 120 : 300
+    }
+
     private func enqueueCoreSemantic(query: String, mode: String, limit: Int,
                                      complete: @escaping SearchCompletion) {
         let lane = semanticLane ?? {
-            let created = CoreSemanticLane(label: "lumen.core.semantic", config: semanticConfig(), idleTimeout: 300)
+            let created = CoreSemanticLane(
+                label: "lumen.core.semantic",
+                config: semanticConfig(),
+                idleTimeout: Self.adaptiveSemanticIdleSeconds
+            )
             semanticLane = created
             return created
         }()
@@ -1047,6 +1130,10 @@ private struct RpcRequest: Encodable {
     var openai_url: String? = nil
     var openai_model: String? = nil
     var url: String? = nil
+    var query: String? = nil
+    var scope_dir: String? = nil
+    var files: [String]? = nil
+    var max_excerpts: Int? = nil
 }
 
 private enum CoreFFI {
@@ -1156,8 +1243,12 @@ final class CoreSearchWorker: @unchecked Sendable {
     func request(_ request: SearchRequest) throws -> SearchReply {
         guard let handle = open() else { throw SearchFailure("no usable index; run lumen index first") }
         let reply: SearchReply = try CoreFFI.decodeReply(request) { json in
-            request.op == "validate" ? lumen_session_validate_json(handle, json)
-                                     : lumen_session_search_json(handle, json)
+            if request.op == "validate" {
+                return lumen_session_validate_json(handle, json)
+            } else if request.op == "recent" {
+                return lumen_session_recent_json(handle, json)
+            }
+            return lumen_session_search_json(handle, json)
         }
         guard reply.id == request.id || reply.id == nil && reply.error != nil else {
             throw SearchFailure("Invalid response from lumen core")
@@ -1427,6 +1518,11 @@ final class CoreSemanticWorker: @unchecked Sendable {
             }
         }
         return handle
+    }
+
+    func trimIdle(maxIdleSeconds: UInt64 = 0) -> Bool {
+        guard let handle else { return false }
+        return lumen_semantic_trim_idle(handle, maxIdleSeconds) == 1
     }
 
     func close() {

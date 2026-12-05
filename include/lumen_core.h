@@ -30,6 +30,7 @@ char *lumen_session_search_json(LumenSessionHandle *handle, const char *request_
 char *lumen_session_validate_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_session_status_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_session_excerpt_json(LumenSessionHandle *handle, const char *request_json);
+char *lumen_session_recent_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_preview_xlsx_json(const uint8_t *bytes, size_t len);
 
 /* Stateless read-only JSON RPC. database_path must be nonempty NUL-terminated UTF-8 for
@@ -41,6 +42,8 @@ char *lumen_preview_xlsx_json(const uint8_t *bytes, size_t len);
  *   - {"id":u64,"op":"openai_models","url":str}
  *   - {"id":u64,"op":"volumes"}
  *   - {"id":u64,"op":"image_status"}
+ *   - {"id":u64,"op":"migrate_import","path":str}
+ *   - {"id":u64,"op":"rag_retrieve","query":str,"scope_dir"?:str,"files"?:[str],"max_excerpts"?:usize,"max_total_bytes"?:usize}
  * Replies carry {"id":u64,"result":<op_json>} or {"id"?:u64,"error":str}.
  * Free every reply with lumen_string_free. */
 char *lumen_rpc_json(const char *database_path, const char *request_json);
@@ -59,6 +62,10 @@ LumenSemanticHandle *lumen_semantic_open_json(const char *database_path, const c
  * Replies carry {"id":u64,"hits":[...]} or {"id"?:u64,"error":str}.
  * Free every reply with lumen_string_free. */
 char *lumen_semantic_search_json(LumenSemanticHandle *handle, const char *request_json);
+
+/* Release cached vector matrices if idle for at least max_idle_secs (0 uses the
+ * hardware-adaptive idle TTL). Returns 1 if evicted, 0 if untouched, -1 on error. */
+int32_t lumen_semantic_trim_idle(LumenSemanticHandle *handle, uint64_t max_idle_secs);
 
 /* NULL is a no-op. Release each non-NULL handle and reply exactly once. */
 void lumen_session_close(LumenSessionHandle *handle);

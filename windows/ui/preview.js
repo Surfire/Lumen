@@ -57,10 +57,16 @@
   };
 
   function isZh() {
+    if (window.LumenI18n) {
+      return window.LumenI18n.resolveLocale(state.locale) === "zh-Hans";
+    }
     return String(state.locale || "").toLowerCase().startsWith("zh");
   }
 
   function t(zh, en) {
+    if (window.LumenI18n) {
+      return window.LumenI18n.t(zh, en);
+    }
     return isZh() ? zh : en;
   }
 
@@ -101,7 +107,13 @@
   function applyLocale(locale) {
     if (typeof locale === "string" && locale.trim()) {
       state.locale = locale.trim();
-      document.documentElement.lang = isZh() ? "zh-CN" : "en";
+      if (window.LumenI18n) {
+        window.LumenI18n.setLocale(state.locale, () => {
+          renderPreview();
+        });
+      } else {
+        document.documentElement.lang = isZh() ? "zh-CN" : "en";
+      }
     }
   }
 

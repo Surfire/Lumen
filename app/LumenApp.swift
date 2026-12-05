@@ -270,7 +270,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             },
             dismissFileDialog: { [weak self] in self?.dismissFileDialogQuickSwitch() },
             dismissContext: { [weak self] in self?.dismissSelectionContext() },
-            replaceTranslationSelection: { [weak self] in _ = self?.replaceTranslationSelectionIfAvailable() }
+            replaceTranslationSelection: { [weak self] in _ = self?.replaceTranslationSelectionIfAvailable() },
+            openCitation: { [weak self] citation in self?.openCitationPreview(citation) }
         ))
         results.translatesAutoresizingMaskIntoConstraints = false
         results.sizingOptions = []
@@ -851,8 +852,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let translationCommand = parsedTranslation.map {
             SelectionContextBridge.resolvedTranslation($0, with: model.activeContext)
         }
-        var next: LumenCommandResolution = (!inDirectoryScope && literalCommand == nil)
-            ? catalog.resolve(text, isExistingTranslation: { _ in translationCommand != nil }) : .search
+        let resolvedCandidate: LumenCommandResolution = literalCommand == nil
+            ? catalog.resolve(text, isExistingTranslation: { _ in translationCommand != nil })
+            : .search
+        var next: LumenCommandResolution
+        if !inDirectoryScope {
+            next = resolvedCandidate
+        } else if case .question = resolvedCandidate {
+            next = resolvedCandidate
+        } else {
+            next = .search
+        }
         if !inDirectoryScope && literalCommand == nil {
             switch next {
             case .missingArgument(let commandID) where commandID == "qa":
@@ -929,9 +939,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         case .question(let question):
             if case .answer(let output) = commands.answer {
                 if ClipboardManager.writeInternalString(output, to: targetPasteboard) { commands.noteCopied() }
-            } else if commands.answer != .loading, let ask = translation.answerWithSavedProvider() {
+            } else if commands.answer != .loading, translation.answerWithSavedProvider() != nil {
                 selectionContextBridge.markClipboardContextHandled(for: model.activeContext, pasteboard: selectionContextPasteboard)
-                commands.submit(question, using: ask)
+                let scopeDir = model.activeScopedDirectory
+                let selectedFiles = model.activeContext?.filePaths ?? []
+                if scopeDir != nil || !selectedFiles.isEmpty {
+                    let expectedRaw = commands.raw
+                    engine.retrieveRagContext(query: question, scopeDir: scopeDir, files: selectedFiles) { [weak self] rag in
+                        guard let self, self.searchPresented, self.commands.raw == expectedRaw else { return }
+                        self.commands.setRagContext(rag, query: question)
+                        let grounded = rag?.prompt_context.isEmpty == false ? rag?.prompt_context : nil
+                        guard let ask = self.translation.answerWithSavedProvider(groundedContext: grounded) else { return }
+                        self.commands.submit(question, using: ask)
+                    }
+                } else if let ask = translation.answerWithSavedProvider() {
+                    commands.setRagContext(nil, query: question)
+                    commands.submit(question, using: ask)
+                }
             }
         case .web(_, _, let url):
             #if LUMEN_SMOKE
@@ -2164,6 +2188,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             resetInlinePreview(clearPin: true)
             return
         }
+        if let previewed, commands.showsCard,
+           commands.ragCitations.contains(where: { $0.path == previewed.path }) {
+            inlinePreview.retainPreview(for: previewed)
+            return
+        }
         let selected = model.selectedResult
         if case .file(let hit) = selected, model.containsCurrentFile(hit) {
             if let previewed, previewed.path == hit.path, previewed.kind == hit.kind,
@@ -2227,6 +2256,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         // Hydration itself can trigger a watch refresh. If the selected row is
         // unchanged, wait for its refreshed metadata instead of cancelling sync.
+    }
+
+    private func openCitationPreview(_ citation: RagCitationPayload) {
+        guard searchPresented else { return }
+        let hit = SearchHit(
+            path: citation.path,
+            name: citation.name,
+            kind: "file",
+            availability: "local",
+            matched_by: citation.matched_by,
+            snippet: citation.excerpt,
+            document_stamp: nil,
+            pdf_page: citation.pdf_page
+        )
+        guard let kind = LauncherInlinePreview.kind(hit) else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: citation.path))
+            return
+        }
+        inlinePreviewFollowTask?.cancel()
+        inlinePreviewFollowTask = nil
+        inlinePreview.isPinned = false
+        inlinePreview.show(hit, kind: kind, allowCloudDownload: false, query: commands.ragQuery)
+        updatePresentation()
     }
 
     private func closeLocalPreview() {

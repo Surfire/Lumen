@@ -78,6 +78,7 @@ enum Operation {
     Validate,
     Status,
     Excerpt,
+    Recent,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +109,11 @@ struct RpcRequest {
     openai_url: Option<String>,
     openai_model: Option<String>,
     url: Option<String>,
+    query: Option<String>,
+    scope_dir: Option<PathBuf>,
+    files: Option<Vec<PathBuf>>,
+    max_excerpts: Option<usize>,
+    max_total_bytes: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -322,6 +328,15 @@ unsafe fn request(
                     )?,
                 })
             }
+            Operation::Recent => {
+                let hits = search_checked(
+                    q.limit.unwrap_or(5).clamp(1, 50),
+                    q.check_access.unwrap_or(false),
+                    50,
+                    |fetch| session.recent_files(fetch),
+                )?;
+                Ok(Reply::Search { id: q.id, hits })
+            }
         }
     })
 }
@@ -356,6 +371,14 @@ pub unsafe extern "C" fn lumen_session_excerpt_json(
     json: *const c_char,
 ) -> *mut c_char {
     unsafe { request(handle, json, Operation::Excerpt) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_session_recent_json(
+    handle: *mut LumenSessionHandle,
+    json: *const c_char,
+) -> *mut c_char {
+    unsafe { request(handle, json, Operation::Recent) }
 }
 
 #[unsafe(no_mangle)]
@@ -408,6 +431,30 @@ pub unsafe extern "C" fn lumen_rpc_json(
             "image_status" => {
                 let db = require_nonempty_path(db, "empty database path")?;
                 serde_json::to_value(crate::image_status(db)?)?
+            }
+            "migrate_import" => {
+                let path = q.path.context("migrate_import requires path")?;
+                serde_json::to_value(crate::migrate::import_auto(&path)?)?
+            }
+            "rag_retrieve" => {
+                let conn = if db.is_null() {
+                    None
+                } else {
+                    let db_str = unsafe { input(db)? };
+                    if db_str.is_empty() {
+                        None
+                    } else {
+                        crate::open_read(Path::new(db_str)).ok()
+                    }
+                };
+                let rag_req = crate::rag::RagRequest {
+                    query: q.query.unwrap_or_default(),
+                    scope_dir: q.scope_dir,
+                    files: q.files.unwrap_or_default(),
+                    max_excerpts: q.max_excerpts,
+                    max_total_bytes: q.max_total_bytes,
+                };
+                serde_json::to_value(crate::rag::retrieve(conn.as_ref(), &rag_req)?)?
             }
             other => bail!("unsupported rpc operation: {other}"),
         };
@@ -538,6 +585,33 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
             }
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_semantic_trim_idle(
+    handle: *mut LumenSemanticHandle,
+    max_idle_secs: u64,
+) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let handle = unsafe { &mut *handle };
+        let Some(session) = handle.session.as_mut() else {
+            return 0;
+        };
+        let ttl = if max_idle_secs == 0 {
+            crate::platform::idle_matrix_ttl()
+        } else {
+            std::time::Duration::from_secs(max_idle_secs)
+        };
+        let evicted = match session {
+            OpenedSemantic::Gemma(gemma) => gemma.evict_idle(ttl),
+            OpenedSemantic::Image(img) => img.session.evict_idle(ttl),
+        };
+        i32::from(evicted)
+    }));
+    result.unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]
@@ -1382,6 +1456,35 @@ mod tests {
             assert_eq!(
                 image_reply,
                 json!({"id": 18, "result": crate::image_status(&db).unwrap()})
+            );
+
+            // 6. rag_retrieve (selected local file over NULL db)
+            let rag_file = root.join("rag-ffi-note.txt");
+            fs::write(&rag_file, "Release checklist: verify 8GB low-RAM profile.").unwrap();
+            let rag_reply = reply(lumen_rpc_json(
+                ptr::null(),
+                cjson(&json!({
+                    "id": 19,
+                    "op": "rag_retrieve",
+                    "query": "8GB low-RAM profile",
+                    "files": [rag_file]
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(rag_reply["id"], 19);
+            assert_eq!(
+                rag_reply["result"]["citations"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(
+                rag_reply["result"]["citations"][0]["name"],
+                "rag-ffi-note.txt"
+            );
+            assert!(
+                rag_reply["result"]["prompt_context"]
+                    .as_str()
+                    .unwrap()
+                    .contains("[1] rag-ffi-note.txt")
             );
         }
     }

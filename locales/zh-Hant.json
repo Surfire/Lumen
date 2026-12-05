@@ -1039,5 +1039,6 @@
   "footer.scope": "進目錄",
   "footer.float": "浮窗",
   "clipboard.recorded_count": "目前已記錄 {count} 筆",
-  "index.ready_count": "已就緒 · {count} 項"
+  "index.ready_count": "已就緒 · {count} 項",
+  "currency.last_updated": "最後更新：{time}"
 }

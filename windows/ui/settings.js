@@ -802,7 +802,8 @@
     if (!rawTs) return t("内置基准汇率", "Built-in baseline rates");
     const ms = rawTs > 1e12 ? rawTs : rawTs * 1000;
     try {
-      return new Date(ms).toLocaleString(isZh() ? "zh-CN" : "en-US", {
+      const dateLocale = (dom.root && dom.root.lang) || (isZh() ? "zh-CN" : "en-US");
+      return new Date(ms).toLocaleString(dateLocale, {
         month: "short",
         day: "numeric",
         hour: "2-digit",
@@ -983,10 +984,10 @@
 
     dom.bookmarksEnabledToggle.checked = Boolean(snapshot.bookmarks_enabled);
     dom.currencyAutoToggle.checked = Boolean(snapshot.currency_auto_refresh);
-    dom.currencyUpdatedLabel.textContent = t(
-      `最近更新：${formatTimestamp(snapshot.currency_updated_at)}`,
-      `Last updated: ${formatTimestamp(snapshot.currency_updated_at)}`
-    );
+    const formattedTime = formatTimestamp(snapshot.currency_updated_at);
+    dom.currencyUpdatedLabel.textContent = window.LumenI18n
+      ? window.LumenI18n.tKey("currency.last_updated", { time: formattedTime })
+      : t(`最近更新：${formattedTime}`, `Last updated: ${formattedTime}`);
   }
 
   function renderIndexStatusUI() {

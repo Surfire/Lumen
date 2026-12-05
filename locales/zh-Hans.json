@@ -1039,5 +1039,6 @@
   "footer.scope": "进目录",
   "footer.float": "弹窗",
   "clipboard.recorded_count": "当前已记录 {count} 条",
-  "index.ready_count": "已就绪 · {count} 项"
+  "index.ready_count": "已就绪 · {count} 项",
+  "currency.last_updated": "最近更新：{time}"
 }

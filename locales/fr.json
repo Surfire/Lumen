@@ -1039,5 +1039,6 @@
   "footer.scope": "Dossier",
   "footer.float": "Fenêtre",
   "clipboard.recorded_count": "{count} éléments enregistrés",
-  "index.ready_count": "Prêt · {count} éléments"
+  "index.ready_count": "Prêt · {count} éléments",
+  "currency.last_updated": "Dernière mise à jour : {time}"
 }

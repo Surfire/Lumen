@@ -1039,5 +1039,6 @@
   "footer.scope": "폴더",
   "footer.float": "팝업",
   "clipboard.recorded_count": "기록된 항목 {count}개",
-  "index.ready_count": "준비됨 · {count}개 항목"
+  "index.ready_count": "준비됨 · {count}개 항목",
+  "currency.last_updated": "최근 업데이트: {time}"
 }

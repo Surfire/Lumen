@@ -1039,5 +1039,6 @@
   "footer.scope": "Ordner",
   "footer.float": "Fenster",
   "clipboard.recorded_count": "{count} gespeicherte Einträge",
-  "index.ready_count": "Bereit · {count} Einträge"
+  "index.ready_count": "Bereit · {count} Einträge",
+  "currency.last_updated": "Zuletzt aktualisiert: {time}"
 }

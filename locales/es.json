@@ -1039,5 +1039,6 @@
   "footer.scope": "Carpeta",
   "footer.float": "Flotar",
   "clipboard.recorded_count": "{count} elementos guardados",
-  "index.ready_count": "Listo · {count} elementos"
+  "index.ready_count": "Listo · {count} elementos",
+  "currency.last_updated": "Última actualización: {time}"
 }

@@ -1039,5 +1039,6 @@
   "footer.scope": "Scope",
   "footer.float": "Float",
   "clipboard.recorded_count": "{count} recorded entries",
-  "index.ready_count": "Ready · {count} items"
+  "index.ready_count": "Ready · {count} items",
+  "currency.last_updated": "Last updated: {time}"
 }

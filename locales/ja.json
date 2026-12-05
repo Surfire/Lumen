@@ -1039,5 +1039,6 @@
   "footer.scope": "フォルダ",
   "footer.float": "浮動",
   "clipboard.recorded_count": "記録済み {count} 件",
-  "index.ready_count": "準備完了 · {count} 件"
+  "index.ready_count": "準備完了 · {count} 件",
+  "currency.last_updated": "最終更新: {time}"
 }

@@ -316,12 +316,18 @@ pub enum HostEffect {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 fn settings_window_title(is_zh: bool) -> &'static str {
     if is_zh {
         "Lumen 偏好设置"
     } else {
         "Lumen Settings"
     }
+}
+
+#[cfg(windows)]
+fn settings_window_title_for_locale(locale: &str) -> &'static str {
+    crate::i18n::pick(locale, "Lumen 偏好设置", "Lumen Settings")
 }
 
 /// Win32 file dialog filter for importing offline Gemma assets (`.gguf` weights or runtime `.zip`).
@@ -6343,15 +6349,17 @@ mod windows_host {
 
         fn open_settings_window(&self, tab: Option<&str>) {
             self.hide_panel();
-            let (dark_mode, is_zh, registry) = {
+            let (dark_mode, is_zh, locale, registry) = {
                 let core = self.core.borrow();
                 (
                     core.effective_dark_mode(),
                     core.is_zh(),
+                    core.locale().to_string(),
                     core.preview_registry(),
                 )
             };
-            self.settings_window.set_title(settings_window_title(is_zh));
+            self.settings_window
+                .set_title(settings_window_title_for_locale(&locale));
             match self.settings_window.show(
                 self.main_hwnd(),
                 &self.user_data_dir,
@@ -8536,7 +8544,9 @@ mod windows_host {
                         self.settings_window.set_dark_mode(dark);
                     }
                     HostEffect::UpdateLocale(is_zh) => {
-                        self.settings_window.set_title(settings_window_title(is_zh));
+                        let locale = self.core.borrow().locale().to_string();
+                        self.settings_window
+                            .set_title(settings_window_title_for_locale(&locale));
                         if let Some(fh) = self.floating_hwnd() {
                             let title = if is_zh {
                                 FLOATING_WINDOW_TITLE_ZH

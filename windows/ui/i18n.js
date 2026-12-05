@@ -4,7 +4,9 @@
 
   const SUPPORTED = ["en", "zh-Hans", "zh-Hant", "ja", "ko", "fr", "de", "es"];
   const catalogCache = new Map(); // locale -> { byKey, byEn }
-  let enByKey = null;
+  const pendingScripts = new Map(); // locale -> Promise<object>
+  let enByKey =
+    (window.__LUMEN_LOCALES__ && window.__LUMEN_LOCALES__.en) || null;
   let activeLocale = "en";
   let loadListeners = [];
 
@@ -37,27 +39,41 @@
     return parseTag(raw) || parseTag(navigator.language) || "en";
   }
 
-  async function fetchJson(url) {
-    const resp = await fetch(url, { cache: "force-cache" });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${url}`);
-    return resp.json();
+  function loadLocaleScript(locale) {
+    if (window.__LUMEN_LOCALES__ && window.__LUMEN_LOCALES__[locale]) {
+      return Promise.resolve(window.__LUMEN_LOCALES__[locale]);
+    }
+    if (pendingScripts.has(locale)) {
+      return pendingScripts.get(locale);
+    }
+    const promise = new Promise((resolve) => {
+      const script = document.createElement("script");
+      script.src = `/locales/${locale}.js`;
+      script.async = false;
+      script.onload = () => {
+        pendingScripts.delete(locale);
+        resolve((window.__LUMEN_LOCALES__ && window.__LUMEN_LOCALES__[locale]) || {});
+      };
+      script.onerror = () => {
+        pendingScripts.delete(locale);
+        resolve({});
+      };
+      (document.head || document.documentElement).appendChild(script);
+    });
+    pendingScripts.set(locale, promise);
+    return promise;
   }
 
   async function ensureCatalog(locale) {
     if (catalogCache.has(locale)) return catalogCache.get(locale);
     if (!enByKey) {
-      try {
-        enByKey = await fetchJson("/locales/en.json");
-      } catch (_) {
-        enByKey = {};
-      }
+      enByKey = await loadLocaleScript("en");
     }
     let byKey = enByKey;
     if (locale !== "en") {
-      try {
-        byKey = await fetchJson(`/locales/${locale}.json`);
-      } catch (_) {
-        byKey = enByKey;
+      const loaded = await loadLocaleScript(locale);
+      if (loaded && Object.keys(loaded).length > 0) {
+        byKey = loaded;
       }
     }
     const byEn = Object.create(null);

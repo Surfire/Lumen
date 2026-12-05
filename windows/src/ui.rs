@@ -37,8 +37,13 @@ pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "lumen-icon.png" => Some(("image/png", LUMEN_ICON_PNG)),
         rest if rest.starts_with("locales/") => {
             let filename = rest.trim_start_matches("locales/");
-            crate::i18n::serve_locale_json(filename)
-                .map(|bytes| ("application/json; charset=utf-8", bytes))
+            if filename.ends_with(".js") {
+                crate::i18n::serve_locale_js(filename)
+                    .map(|bytes| ("text/javascript; charset=utf-8", bytes))
+            } else {
+                crate::i18n::serve_locale_json(filename)
+                    .map(|bytes| ("application/json; charset=utf-8", bytes))
+            }
         }
         _ => None,
     }
@@ -73,6 +78,18 @@ mod tests {
         let (html_mime, html_bytes) = serve_ui_asset("").expect("root resolves to index.html");
         assert_eq!(html_mime, "text/html; charset=utf-8");
         assert!(!html_bytes.is_empty());
+        // Regression guard: UI CSP enforces connect-src 'none', so i18n.js must load catalogs
+        // via same-origin <script src="/locales/<lang>.js"> rather than fetch().
+        assert!(
+            !I18N_JS.contains("fetch("),
+            "i18n.js must not call fetch() because UI_CSP_HEADER enforces connect-src 'none'"
+        );
+        for code in ["en", "zh-Hans", "zh-Hant", "ja", "ko", "fr", "de", "es"] {
+            let (mime, bytes) =
+                serve_ui_asset(&format!("/locales/{code}.js")).expect("locale js asset");
+            assert_eq!(mime, "text/javascript; charset=utf-8");
+            assert!(!bytes.is_empty());
+        }
 
         let (index_mime, index_bytes) =
             serve_ui_asset("/index.html?v=1").expect("index.html resolves");

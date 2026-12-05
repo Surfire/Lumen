@@ -12,6 +12,47 @@ const FR_JSON: &str = include_str!("../../locales/fr.json");
 const DE_JSON: &str = include_str!("../../locales/de.json");
 const ES_JSON: &str = include_str!("../../locales/es.json");
 
+const EN_JS: &str = concat!(
+    "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"en\"]=",
+    include_str!("../../locales/en.json"),
+    ";\n"
+);
+const ZH_HANS_JS: &str = concat!(
+    "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"zh-Hans\"]=",
+    include_str!("../../locales/zh-Hans.json"),
+    ";\n"
+);
+const ZH_HANT_JS: &str = concat!(
+    "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"zh-Hant\"]=",
+    include_str!("../../locales/zh-Hant.json"),
+    ";\n"
+);
+const JA_JS: &str = concat!(
+    "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"ja\"]=",
+    include_str!("../../locales/ja.json"),
+    ";\n"
+);
+const KO_JS: &str = concat!(
+    "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"ko\"]=",
+    include_str!("../../locales/ko.json"),
+    ";\n"
+);
+const FR_JS: &str = concat!(
+    "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"fr\"]=",
+    include_str!("../../locales/fr.json"),
+    ";\n"
+);
+const DE_JS: &str = concat!(
+    "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"de\"]=",
+    include_str!("../../locales/de.json"),
+    ";\n"
+);
+const ES_JS: &str = concat!(
+    "(window.__LUMEN_LOCALES__=window.__LUMEN_LOCALES__||{})[\"es\"]=",
+    include_str!("../../locales/es.json"),
+    ";\n"
+);
+
 /// Supported Lumen UI locales (canonical BCP-47 tags aligned with macOS `LumenLocale`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AppLocale {
@@ -112,6 +153,19 @@ impl AppLocale {
             Self::Fr => FR_JSON,
             Self::De => DE_JSON,
             Self::Es => ES_JSON,
+        }
+    }
+
+    pub const fn raw_js(self) -> &'static str {
+        match self {
+            Self::En => EN_JS,
+            Self::ZhHans => ZH_HANS_JS,
+            Self::ZhHant => ZH_HANT_JS,
+            Self::Ja => JA_JS,
+            Self::Ko => KO_JS,
+            Self::Fr => FR_JS,
+            Self::De => DE_JS,
+            Self::Es => ES_JS,
         }
     }
 
@@ -269,6 +323,14 @@ pub fn serve_locale_json(filename: &str) -> Option<&'static [u8]> {
     Some(loc.raw_json().as_bytes())
 }
 
+/// Returns a same-origin JS catalog wrapper served over `UI_ORIGIN` (`/locales/<tag>.js`)
+/// so WebView2 loads all 8 locales cleanly under `script-src 'self'; connect-src 'none'`.
+pub fn serve_locale_js(filename: &str) -> Option<&'static [u8]> {
+    let stem = filename.strip_suffix(".js")?;
+    let loc = AppLocale::parse_tag(stem)?;
+    Some(loc.raw_js().as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +366,10 @@ mod tests {
             let picked = pick(code, "打开设置…", "Open Settings…");
             assert!(!picked.is_empty());
             assert!(serve_locale_json(&format!("{code}.json")).is_some());
+            let js = serve_locale_js(&format!("{code}.js")).expect("js catalog exists");
+            let js_str = std::str::from_utf8(js).expect("valid utf-8 js");
+            assert!(js_str.starts_with("(window.__LUMEN_LOCALES__="));
+            assert!(js_str.contains(&format!("\"{code}\"")));
         }
         assert_eq!(pick("zh-Hans", "打开设置…", "Open Settings…"), "打开设置…");
         assert_eq!(pick("en", "打开设置…", "Open Settings…"), "Open Settings…");

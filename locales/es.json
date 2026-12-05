@@ -1035,5 +1035,10 @@
   "window.select_file_to_diagnose_1ff3db": "Seleccionar archivo para diagnosticar",
   "window.select_local_gemma_asset_gguf_d27ed8": "Seleccionar recurso local de Gemma (.gguf / .zip)",
   "window.open_lumen_21a9f6": "Abrir Lumen",
-  "window.quit_1a2285": "Salir"
+  "window.quit_1a2285": "Salir",
+  "footer.scope": "Carpeta",
+  "footer.float": "Flotar",
+  "clipboard.recorded_count": "{count} elementos guardados",
+  "index.ready_count": "Listo · {count} elementos",
+  "currency.last_updated": "Última actualización: {time}"
 }

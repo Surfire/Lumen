@@ -1035,5 +1035,10 @@
   "window.select_file_to_diagnose_1ff3db": "選擇要診斷的檔案",
   "window.select_local_gemma_asset_gguf_d27ed8": "選擇本機 Gemma 模型或執行階段檔案",
   "window.open_lumen_21a9f6": "顯示 Lumen",
-  "window.quit_1a2285": "結束"
+  "window.quit_1a2285": "結束",
+  "footer.scope": "進目錄",
+  "footer.float": "浮窗",
+  "clipboard.recorded_count": "目前已記錄 {count} 筆",
+  "index.ready_count": "已就緒 · {count} 項",
+  "currency.last_updated": "最後更新：{time}"
 }

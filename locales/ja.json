@@ -352,7 +352,7 @@
   "settings.lumen_is_up_to_date_164967": "Lumen は最新です。",
   "settings.updates_replace_this_app_in_af01f2": "アップデートは重複コピーを作成せず、このアプリをその場で置き換えます。アドホック更新後も macOS でフォルダ権限を保持したい場合は、scripts/setup-local-signing.sh を一度実行してください。",
   "settings.technical_details_764cb0": "技術詳細",
-  "settings.record_c52d7a": "収録…",
+  "settings.record_c52d7a": "記録…",
   "settings.press_shortcut_esc_cancels_9b0187": "ショートカットを入力（Esc でキャンセル）",
   "settings.press_a_shortcut_that_includes_7c65c0": "⌘、⌃、または ⌥ を含むショートカットを押してください。",
   "settings.indexing_names_and_pinyin_928152": "名前とピンインのインデックスを作成中…",
@@ -595,7 +595,7 @@
   "window.app_is_not_responding_to_4f71c6": "アプリがウィンドウ操作に応答していません（最近アップデートした場合は再起動してください）",
   "window.hotkey_conflict_b3a377": "ホットキーの競合",
   "window.search_inside_folder_74f362": "フォルダ内を検索…",
-  "window.search_files_apps_img_keywords_a51c19": "ファイル、アプリ、img <キーワード>、計算式などを検索…",
+  "window.search_files_apps_img_keywords_a51c19": "ファイル、アプリ、img、計算式を検索…",
   "window.clear_query_c53948": "検索語をクリア",
   "window.translate_tr_d6edfe": "翻訳 tr",
   "window.ask_qa_9b2e19": "質問 qa",
@@ -1035,5 +1035,10 @@
   "window.select_file_to_diagnose_1ff3db": "診断するファイルを選択",
   "window.select_local_gemma_asset_gguf_d27ed8": "ローカルの Gemma アセットを選択 (.gguf / .zip)",
   "window.open_lumen_21a9f6": "Lumen を開く",
-  "window.quit_1a2285": "終了"
+  "window.quit_1a2285": "終了",
+  "footer.scope": "フォルダ",
+  "footer.float": "浮動",
+  "clipboard.recorded_count": "記録済み {count} 件",
+  "index.ready_count": "準備完了 · {count} 件",
+  "currency.last_updated": "最終更新: {time}"
 }

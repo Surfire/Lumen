@@ -1035,5 +1035,10 @@
   "window.select_file_to_diagnose_1ff3db": "选择要诊断的文件",
   "window.select_local_gemma_asset_gguf_d27ed8": "选择本地 Gemma 模型或运行时文件",
   "window.open_lumen_21a9f6": "显示 Lumen",
-  "window.quit_1a2285": "退出"
+  "window.quit_1a2285": "退出",
+  "footer.scope": "进目录",
+  "footer.float": "弹窗",
+  "clipboard.recorded_count": "当前已记录 {count} 条",
+  "index.ready_count": "已就绪 · {count} 项",
+  "currency.last_updated": "最近更新：{time}"
 }

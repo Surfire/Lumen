@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.9.0-rc.3（build 61）
+
+- **全面修复并升级文件夹 RAG 问答端到端链路（macOS & Windows 双端）**：
+  - **修复 macOS 输入 `qa` 时丢失文件夹作用域**：`Launcher.clear(preserveDirectoryScope:)` 在进入 `qa ` / `qa <问题>` 命令态时保留当前目录胶囊上下文，并在目录内直接支持 `qa ` 引导提示、展开更宽松的回答/引用卡片高度（`260pt`），以及「首次 `Esc` 清空问题但保留目录、二次 `Esc` 退出目录」的分层交互。
+  - **修复 Windows 目录作用域内 `qa` 被屏蔽与引用点击报错**：放开 `Tab` 进入文件夹后对 `qa` / `问` / `?` 命令的识别并跳过 Lane 2 文件搜索干扰；修复 `windows/ui/app.js` 点击引用胶囊误调用未定义 `send()` 的缺陷（改为 `postToHost` 并新增静态防回归测试），并优化 `Esc` 先关引用预览再关问答卡的层级。
+  - **支持总结类提问与任意未建正文索引目录的本地开箱即用**：升级 `src/rag.rs` 在关键词 0 命中时自动回退至该目录最近修改文档摘要（让 `qa 总结一下这个文件夹` 同样带引用胶囊），并对尚未开启正文索引的本地目录安全只读目录内本地文档（支持 Markdown / 文本 / 代码 / Office / 纯 Rust PDF 页码，严守 `SF_DATALESS` 零云端回源与凭据文件硬阻断）；无可读本地文档时双端明确展示原因提示，不再静默空聊。
+
 ## 0.9.0-rc.2（build 60）
 
 - **Windows 扫描提速与默认自动启用 NTFS MFT 加速**：在 `src/index.rs` 与 `src/platform_windows.rs` 合并目录去重与遍历前的重复 `CreateFileW` / `GetFileInformationByHandleEx` 句柄打开（每目录内核打开次数减半），在 Balanced / High 档位将 Windows 扫描并发上限提升至 8 线程（`8gb` 低配档保持 4 线程），并取消独立的 MFT 加速开关、改为默认自动启用（仍坚持零 UAC 弹窗并在普通权限下静默回退至优化后的并行 `FindFirstFileExW`）。

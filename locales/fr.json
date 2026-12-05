@@ -1061,5 +1061,9 @@
   "gemma.mirror_auto_desc": "Utilise automatiquement HF-Mirror en Chine continentale et Hugging Face ailleurs.",
   "gemma.advice_recommended": "Recommandé · GPU {gpu} détecté pour une recherche sémantique et d’images fluide.",
   "gemma.advice_caution": "Optionnel · {gpu} détecté ; l’indexation peut être plus lente. La recherche de noms/textes reste sans modèle.",
-  "gemma.advice_not_recommended": "Désactivé recommandé · Aucun GPU dédié >=4 Go (ou {ram} Go RAM) ; la recherche classique reste instantanée."
+  "gemma.advice_not_recommended": "Désactivé recommandé · Aucun GPU dédié >=4 Go (ou {ram} Go RAM) ; la recherche classique reste instantanée.",
+  "rag.no_local_sources": "Aucun document local lisible trouvé dans cette portée (Markdown, texte, code, Office et PDF). Réponse générée sans contexte local.",
+  "rag.no_local_sources_cloud": "Aucun document local lisible trouvé ({count} fichiers uniquement cloud ignorés sans téléchargement). Réponse générée sans contexte local.",
+  "rag.scoped_ready_hint": "Appuyez sur Entrée pour rechercher les documents locaux de cette portée et envoyer les extraits à {destination}.",
+  "rag.scoped_prompt_hint": "Saisissez une question après qa pour interroger les documents locaux de cette portée (ex. résumer les points clés)."
 }

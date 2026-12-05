@@ -4,12 +4,13 @@
 //! or explicitly selected local resident files (`open_local_checked`), honoring
 //! `SF_DATALESS` / OneDrive placeholder boundaries and low-RAM byte caps.
 
-use crate::{Result, content, docx, index::DocumentKind, norm, platform};
+use crate::{Result, content, docx, index::DocumentKind, legacy_office, norm, pdf_text, platform};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 const DEFAULT_MAX_EXCERPTS: usize = 6;
@@ -20,6 +21,10 @@ const STANDARD_CONTEXT_BYTES: usize = 12 * 1024;
 const MAX_SELECTED_FILES: usize = 8;
 const MAX_DIRECT_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DIRECT_OFFICE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DIRECT_PDF_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SCOPE_LOCAL_FILES: usize = 16;
+const MAX_SCOPE_WALK_DEPTH: usize = 2;
+const MAX_SCOPE_WALK_VISITED: usize = 160;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -248,44 +253,119 @@ fn best_pdf_page<'a>(
     terms: &[String],
 ) -> Option<(u32, &'a str)> {
     let spans = content::pages(conn, doc_id).ok()?;
+    best_pdf_page_from_spans(&spans, body, terms)
+}
+
+fn best_pdf_page_from_spans<'a>(
+    spans: &[content::PageSpan],
+    body: &'a str,
+    terms: &[String],
+) -> Option<(u32, &'a str)> {
     if spans.is_empty() {
         return None;
     }
-    if terms.is_empty() {
-        let first = spans.first()?;
-        let page = body.get(first.start..first.end)?;
-        return Some((first.number, page));
-    }
-    let mut best: Option<(usize, usize, u32, &'a str)> = None;
-    for span in spans {
-        let Some(page) = body.get(span.start..span.end) else {
-            continue;
-        };
-        let lowered = norm(page);
-        let mut distinct = 0usize;
-        let mut total = 0usize;
-        for term in terms {
-            let count = lowered.matches(term.as_str()).count();
-            if count > 0 {
-                distinct += 1;
-                total = total.saturating_add(count.min(6));
+    if !terms.is_empty() {
+        let mut best: Option<(usize, usize, u32, &'a str)> = None;
+        for span in spans {
+            let Some(page) = body.get(span.start..span.end) else {
+                continue;
+            };
+            let lowered = norm(page);
+            let mut distinct = 0usize;
+            let mut total = 0usize;
+            for term in terms {
+                let count = lowered.matches(term.as_str()).count();
+                if count > 0 {
+                    distinct += 1;
+                    total = total.saturating_add(count.min(6));
+                }
+            }
+            if distinct == 0 {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((bd, bt, _, _)) => (distinct, total) > (bd, bt),
+            };
+            if better {
+                best = Some((distinct, total, span.number, page));
             }
         }
-        if distinct == 0 {
-            continue;
-        }
-        let better = match best {
-            None => true,
-            Some((bd, bt, _, _)) => (distinct, total) > (bd, bt),
-        };
-        if better {
-            best = Some((distinct, total, span.number, page));
+        if let Some((_, _, num, page)) = best {
+            return Some((num, page));
         }
     }
-    best.map(|(_, _, num, page)| (num, page))
+    let first = spans.first()?;
+    body.get(first.start..first.end)
+        .map(|page| (first.number, page))
 }
 
-fn read_local_file_text_safe(path: &Path) -> Result<Option<(String, bool)>> {
+enum DirectReadOutcome {
+    CloudPlaceholder,
+    Text {
+        body: String,
+        pages: Vec<content::PageSpan>,
+    },
+}
+
+fn is_blocked_direct_path(path: &Path) -> bool {
+    if crate::is_sensitive_credential_file(path) {
+        return true;
+    }
+    for comp in path.components() {
+        let Some(seg) = comp.as_os_str().to_str() else {
+            continue;
+        };
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            ".ssh" | ".aws" | ".gnupg" | "keychains" | "db_storage"
+        ) {
+            return true;
+        }
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".env"
+            | "auth.json"
+            | "auth.json.lock"
+            | "auth.lock"
+            | "oauth_creds.json"
+            | "google_accounts.json"
+            | "credentials.json"
+            | "credentials.yaml"
+            | "credentials.yml"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+    ) || lower.starts_with(".env.")
+        || lower.starts_with("mcp-oauth-tokens")
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "pem" | "key" | "p12" | "pfx" | "kdbx"
+                )
+            })
+}
+
+fn read_local_file_text_safe(
+    path: &Path,
+    require_doc_kind: bool,
+) -> Result<Option<DirectReadOutcome>> {
+    if is_blocked_direct_path(path) {
+        return Ok(None);
+    }
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(_) => return Ok(None),
@@ -294,34 +374,118 @@ fn read_local_file_text_safe(path: &Path) -> Result<Option<(String, bool)>> {
         return Ok(None);
     }
     if platform::availability(path, &meta) == "placeholder" {
-        return Ok(Some((String::new(), true)));
+        return Ok(Some(DirectReadOutcome::CloudPlaceholder));
     }
 
     let doc_kind = DocumentKind::for_path(path);
-    if matches!(
-        doc_kind,
-        Some(DocumentKind::Docx | DocumentKind::Xlsx | DocumentKind::Pptx)
-    ) {
-        if meta.len() > MAX_DIRECT_OFFICE_BYTES {
-            return Ok(None);
+    if require_doc_kind && !matches!(doc_kind, Some(k) if k != DocumentKind::Image) {
+        return Ok(None);
+    }
+
+    match doc_kind {
+        Some(DocumentKind::Docx | DocumentKind::Xlsx | DocumentKind::Pptx) => {
+            if meta.len() > MAX_DIRECT_OFFICE_BYTES {
+                return Ok(None);
+            }
+            let mut checked =
+                match platform::open_local_checked(path, MAX_DIRECT_OFFICE_BYTES, None) {
+                    Ok(f) => f,
+                    Err(_) => return Ok(None),
+                };
+            let extracted = match doc_kind {
+                Some(DocumentKind::Docx) => docx::text_from_reader(&mut checked),
+                Some(DocumentKind::Xlsx) => docx::xlsx_text_from_reader(&mut checked),
+                Some(DocumentKind::Pptx) => docx::pptx_text_from_reader(&mut checked),
+                _ => unreachable!(),
+            };
+            if checked.verify_unchanged().is_err() {
+                return Ok(None);
+            }
+            return match extracted {
+                Ok(body) if !body.trim().is_empty() => Ok(Some(DirectReadOutcome::Text {
+                    body,
+                    pages: Vec::new(),
+                })),
+                _ => Ok(None),
+            };
         }
-        let mut checked = match platform::open_local_checked(path, MAX_DIRECT_OFFICE_BYTES, None) {
-            Ok(f) => f,
-            Err(_) => return Ok(None),
-        };
-        let extracted = match doc_kind {
-            Some(DocumentKind::Docx) => docx::text_from_reader(&mut checked),
-            Some(DocumentKind::Xlsx) => docx::xlsx_text_from_reader(&mut checked),
-            Some(DocumentKind::Pptx) => docx::pptx_text_from_reader(&mut checked),
-            _ => unreachable!(),
-        };
-        if checked.verify_unchanged().is_err() {
-            return Ok(None);
+        Some(DocumentKind::LegacyDoc | DocumentKind::LegacyXls | DocumentKind::LegacyPpt) => {
+            if meta.len() > legacy_office::MAX_LEGACY_OFFICE {
+                return Ok(None);
+            }
+            let mut checked =
+                match platform::open_local_checked(path, legacy_office::MAX_LEGACY_OFFICE, None) {
+                    Ok(f) => f,
+                    Err(_) => return Ok(None),
+                };
+            let extracted = match doc_kind {
+                Some(DocumentKind::LegacyDoc) => legacy_office::doc_text(&mut checked),
+                Some(DocumentKind::LegacyXls) => legacy_office::xls_text(&mut checked),
+                Some(DocumentKind::LegacyPpt) => legacy_office::ppt_text(&mut checked),
+                _ => unreachable!(),
+            };
+            if checked.verify_unchanged().is_err() {
+                return Ok(None);
+            }
+            return match extracted {
+                Ok(body) if !body.trim().is_empty() => Ok(Some(DirectReadOutcome::Text {
+                    body,
+                    pages: Vec::new(),
+                })),
+                _ => Ok(None),
+            };
         }
-        return match extracted {
-            Ok(text) if !text.trim().is_empty() => Ok(Some((text, false))),
-            _ => Ok(None),
-        };
+        Some(DocumentKind::Rtf) => {
+            if meta.len() > legacy_office::MAX_RTF {
+                return Ok(None);
+            }
+            let bytes = match platform::read_local_checked(path, legacy_office::MAX_RTF, None) {
+                Ok(b) => b,
+                Err(_) => return Ok(None),
+            };
+            return match legacy_office::rtf_text(&bytes) {
+                Ok(body) if !body.trim().is_empty() => Ok(Some(DirectReadOutcome::Text {
+                    body,
+                    pages: Vec::new(),
+                })),
+                _ => Ok(None),
+            };
+        }
+        Some(DocumentKind::Subtitle) => {
+            if meta.len() > legacy_office::MAX_SUBTITLE {
+                return Ok(None);
+            }
+            let bytes = match platform::read_local_checked(path, legacy_office::MAX_SUBTITLE, None)
+            {
+                Ok(b) => b,
+                Err(_) => return Ok(None),
+            };
+            return match legacy_office::subtitle_text(&bytes) {
+                Ok(body) if !body.trim().is_empty() => Ok(Some(DirectReadOutcome::Text {
+                    body,
+                    pages: Vec::new(),
+                })),
+                _ => Ok(None),
+            };
+        }
+        Some(DocumentKind::Pdf) => {
+            if meta.len() > MAX_DIRECT_PDF_BYTES {
+                return Ok(None);
+            }
+            let bytes = match platform::read_local_checked(path, MAX_DIRECT_PDF_BYTES, None) {
+                Ok(b) => b,
+                Err(_) => return Ok(None),
+            };
+            return match pdf_text::extract(&bytes) {
+                Ok(ext) if !ext.body.trim().is_empty() => Ok(Some(DirectReadOutcome::Text {
+                    body: ext.body,
+                    pages: ext.pages,
+                })),
+                _ => Ok(None),
+            };
+        }
+        Some(DocumentKind::Image) => return Ok(None),
+        Some(DocumentKind::Text) | None => {}
     }
 
     if meta.len() > MAX_DIRECT_READ_BYTES {
@@ -336,12 +500,98 @@ fn read_local_file_text_safe(path: &Path) -> Result<Option<(String, bool)>> {
     if bytes.contains(&0) {
         return Ok(None);
     }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
-    if text.trim().is_empty() {
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    if body.trim().is_empty() {
         Ok(None)
     } else {
-        Ok(Some((text, false)))
+        Ok(Some(DirectReadOutcome::Text {
+            body,
+            pages: Vec::new(),
+        }))
     }
+}
+
+fn is_skipped_scope_dir_name(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | "__pycache__"
+                | ".git"
+                | "venv"
+                | ".venv"
+        )
+}
+
+/// Bounded, non-materializing shallow local scan for unindexed scope directories.
+fn collect_scope_local_files(scope_dir: &Path) -> (Vec<(PathBuf, i64)>, usize) {
+    let mut files = Vec::new();
+    let mut skipped_cloud = 0usize;
+    let mut visited = 0usize;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(scope_dir.to_path_buf(), 0)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_SCOPE_WALK_VISITED {
+                break;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let is_placeholder = platform::availability(&path, &meta) == "placeholder";
+            if meta.is_dir() {
+                if is_placeholder || depth >= MAX_SCOPE_WALK_DEPTH {
+                    continue;
+                }
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && is_skipped_scope_dir_name(name)
+                {
+                    continue;
+                }
+                if !is_blocked_direct_path(&path) {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if is_placeholder {
+                skipped_cloud += 1;
+                continue;
+            }
+            if is_blocked_direct_path(&path) {
+                continue;
+            }
+            if !matches!(DocumentKind::for_path(&path), Some(k) if k != DocumentKind::Image) {
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64);
+            files.push((path, mtime));
+        }
+        if visited > MAX_SCOPE_WALK_VISITED {
+            break;
+        }
+    }
+
+    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    files.truncate(MAX_SCOPE_LOCAL_FILES);
+    (files, skipped_cloud)
 }
 
 struct CandidateExcerpt {
@@ -430,27 +680,33 @@ pub fn retrieve(conn: Option<&Connection>, req: &RagRequest) -> Result<RagContex
             }
 
             // Fallback to safe direct local read if not yet in `document` table.
-            if !from_db && let Ok(Some((text, is_cloud))) = read_local_file_text_safe(raw_path) {
-                if is_cloud {
-                    skipped_cloud += 1;
-                    continue;
-                }
-                let (excerpt, hits) = best_excerpt_window(&text, &terms, MAX_EXCERPT_CHARS);
-                if !excerpt.is_empty() {
-                    candidates.push(CandidateExcerpt {
-                        path: path_str,
-                        name,
-                        pdf_page: None,
-                        excerpt,
-                        matched_by: "selected_local",
-                        score: hits.saturating_add(10),
-                        mtime: 0,
-                    });
+            if !from_db && let Ok(Some(outcome)) = read_local_file_text_safe(raw_path, false) {
+                match outcome {
+                    DirectReadOutcome::CloudPlaceholder => {
+                        skipped_cloud += 1;
+                    }
+                    DirectReadOutcome::Text { body, pages } => {
+                        let page = best_pdf_page_from_spans(&pages, &body, &terms);
+                        let source_text = page.map_or(body.as_str(), |(_, p)| p);
+                        let (excerpt, hits) =
+                            best_excerpt_window(source_text, &terms, MAX_EXCERPT_CHARS);
+                        if !excerpt.is_empty() {
+                            candidates.push(CandidateExcerpt {
+                                path: path_str,
+                                name,
+                                pdf_page: page.map(|(n, _)| n),
+                                excerpt,
+                                matched_by: "selected_local",
+                                score: hits.saturating_add(10),
+                                mtime: 0,
+                            });
+                        }
+                    }
                 }
             }
         }
-    } else if let (Some(conn), Some(scope_dir)) = (conn, req.scope_dir.as_ref()) {
-        // 2. Directory-scoped retrieval over indexed local documents.
+    } else if let Some(scope_dir) = req.scope_dir.as_ref() {
+        // 2. Directory-scoped retrieval over indexed local documents, with safe overview & unindexed fallbacks.
         let scope_norm = norm(&scope_dir.to_string_lossy());
         let scope_prefix = if scope_norm.ends_with('/') || scope_norm.ends_with('\\') {
             scope_norm
@@ -460,107 +716,228 @@ pub fn retrieve(conn: Option<&Connection>, req: &RagRequest) -> Result<RagContex
             format!("{scope_norm}/")
         };
 
-        // Count skipped cloud-only files inside scope for transparent UX feedback.
-        skipped_cloud = conn
-            .prepare_cached(
-                "SELECT count(*) FROM item
-                 WHERE availability='placeholder' AND kind='file'
-                   AND instr(searchable_path, ?1)=1",
-            )
-            .and_then(|mut s| s.query_row([&scope_prefix], |r| r.get::<_, i64>(0)))
-            .unwrap_or(0)
-            .max(0) as usize;
-
-        // First try FTS5 trigram terms (>= 3 chars) for millisecond index-backed recall.
-        let fts_terms: Vec<String> = terms
-            .iter()
-            .filter(|t| t.chars().count() >= 3 && !t.contains('\0'))
-            .map(|t| crate::fts_phrase(t))
-            .collect();
         let mut seen_ids = HashSet::new();
         let mut rows_found: Vec<(i64, String, String, String, i64, &'static str)> = Vec::new();
 
-        if !fts_terms.is_empty() {
-            let fts_query = fts_terms.join(" OR ");
-            if let Ok(mut stmt) = conn.prepare_cached(
-                "SELECT i.id, i.path, i.display, d.body, coalesce(i.mtime, 0)
-                 FROM content_fts
-                 JOIN document d ON d.id=content_fts.rowid
-                 JOIN item i ON i.id=d.id
-                 WHERE content_fts MATCH ?1
-                   AND i.availability IN ('local','provider_metadata_only')
-                   AND instr(i.searchable_path, ?2)=1
-                 ORDER BY rank
-                 LIMIT 24",
-            ) && let Ok(mapped) = stmt.query_map(params![fts_query, &scope_prefix], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            }) {
-                for row in mapped.flatten() {
-                    if seen_ids.insert(row.0) {
-                        rows_found.push((row.0, row.1, row.2, row.3, row.4, "fts5"));
+        if let Some(conn) = conn {
+            // Count skipped cloud-only files inside scope for transparent UX feedback.
+            skipped_cloud = conn
+                .prepare_cached(
+                    "SELECT count(*) FROM item
+                     WHERE availability='placeholder' AND kind='file'
+                       AND instr(searchable_path, ?1)=1",
+                )
+                .and_then(|mut s| s.query_row([&scope_prefix], |r| r.get::<_, i64>(0)))
+                .unwrap_or(0)
+                .max(0) as usize;
+
+            // Pass 2a: FTS5 trigram terms (>= 3 chars) for millisecond index-backed recall.
+            let fts_terms: Vec<String> = terms
+                .iter()
+                .filter(|t| t.chars().count() >= 3 && !t.contains('\0'))
+                .map(|t| crate::fts_phrase(t))
+                .collect();
+
+            if !fts_terms.is_empty() {
+                let fts_query = fts_terms.join(" OR ");
+                if let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT i.id, i.path, i.display, d.body, coalesce(i.mtime, 0)
+                     FROM content_fts
+                     JOIN document d ON d.id=content_fts.rowid
+                     JOIN item i ON i.id=d.id
+                     WHERE content_fts MATCH ?1
+                       AND i.availability IN ('local','provider_metadata_only')
+                       AND instr(i.searchable_path, ?2)=1
+                     ORDER BY rank
+                     LIMIT 24",
+                ) && let Ok(mapped) = stmt.query_map(params![fts_query, &scope_prefix], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                }) {
+                    for row in mapped.flatten() {
+                        if seen_ids.insert(row.0) {
+                            rows_found.push((row.0, row.1, row.2, row.3, row.4, "fts5"));
+                        }
                     }
                 }
             }
-        }
 
-        // Supplement with short CJK / exact substring scan inside the scope directory if needed.
-        if rows_found.len() < max_excerpts
-            && !terms.is_empty()
-            && let Ok(mut stmt) = conn.prepare_cached(
-                "SELECT i.id, i.path, i.display, d.body, coalesce(i.mtime, 0)
-                 FROM document d
-                 JOIN item i ON i.id=d.id
-                 WHERE i.availability IN ('local','provider_metadata_only')
-                   AND instr(i.searchable_path, ?1)=1
-                 ORDER BY i.mtime DESC
-                 LIMIT 120",
-            )
-            && let Ok(mapped) = stmt.query_map([&scope_prefix], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            })
-        {
-            for row in mapped.flatten() {
-                if seen_ids.contains(&row.0) {
-                    continue;
+            // Pass 2b: Short CJK / exact substring scan inside the scope directory if needed.
+            if rows_found.len() < max_excerpts
+                && !terms.is_empty()
+                && let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT i.id, i.path, i.display, d.body, coalesce(i.mtime, 0)
+                     FROM document d
+                     JOIN item i ON i.id=d.id
+                     WHERE i.availability IN ('local','provider_metadata_only')
+                       AND instr(i.searchable_path, ?1)=1
+                     ORDER BY i.mtime DESC
+                     LIMIT 120",
+                )
+                && let Ok(mapped) = stmt.query_map([&scope_prefix], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+            {
+                for row in mapped.flatten() {
+                    if seen_ids.contains(&row.0) {
+                        continue;
+                    }
+                    let lowered = norm(&row.3);
+                    if terms.iter().any(|t| lowered.contains(t.as_str())) {
+                        seen_ids.insert(row.0);
+                        rows_found.push((row.0, row.1, row.2, row.3, row.4, "scope_scan"));
+                    }
                 }
-                let lowered = norm(&row.3);
-                if terms.iter().any(|t| lowered.contains(t.as_str())) {
-                    seen_ids.insert(row.0);
-                    rows_found.push((row.0, row.1, row.2, row.3, row.4, "scope_scan"));
+            }
+
+            // Pass 2c: Overview/summary questions (0 literal keyword hits) fall back to the
+            // most recently modified indexed documents in this folder so `qa 总结一下` works.
+            if rows_found.is_empty()
+                && let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT i.id, i.path, i.display, d.body, coalesce(i.mtime, 0)
+                     FROM document d
+                     JOIN item i ON i.id=d.id
+                     WHERE i.availability IN ('local','provider_metadata_only')
+                       AND instr(i.searchable_path, ?1)=1
+                     ORDER BY i.mtime DESC
+                     LIMIT ?2",
+                )
+                && let Ok(mapped) =
+                    stmt.query_map(params![&scope_prefix, max_excerpts as i64], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    })
+            {
+                for row in mapped.flatten() {
+                    if seen_ids.insert(row.0) {
+                        rows_found.push((row.0, row.1, row.2, row.3, row.4, "scope_recent"));
+                    }
+                }
+            }
+
+            for (doc_id, path, name, body, mtime, matched_by) in rows_found {
+                let page = if DocumentKind::for_path(Path::new(&path)) == Some(DocumentKind::Pdf) {
+                    best_pdf_page(conn, doc_id, &body, &terms)
+                } else {
+                    None
+                };
+                let source_text = page.map_or(body.as_str(), |(_, p)| p);
+                let (excerpt, hits) = best_excerpt_window(source_text, &terms, MAX_EXCERPT_CHARS);
+                if !excerpt.is_empty() {
+                    candidates.push(CandidateExcerpt {
+                        path,
+                        name,
+                        pdf_page: page.map(|(n, _)| n),
+                        excerpt,
+                        matched_by,
+                        score: hits,
+                        mtime,
+                    });
                 }
             }
         }
 
-        for (doc_id, path, name, body, mtime, matched_by) in rows_found {
-            let page = if DocumentKind::for_path(Path::new(&path)) == Some(DocumentKind::Pdf) {
-                best_pdf_page(conn, doc_id, &body, &terms)
+        // Pass 2d: Safe direct local fallback when this folder has zero full-text indexed docs yet
+        // (e.g. user tabbed into any local folder without adding it to Content Indexing).
+        // Strictly skips SF_DATALESS / cloud placeholders, symlinks, and sensitive credentials.
+        if candidates.is_empty() {
+            let mut local_files: Vec<(PathBuf, i64)> = Vec::new();
+            if let Some(conn) = conn
+                && let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT i.path, coalesce(i.mtime, 0)
+                     FROM item i
+                     WHERE i.kind='file'
+                       AND i.availability IN ('local','provider_metadata_only')
+                       AND instr(i.searchable_path, ?1)=1
+                     ORDER BY i.mtime DESC
+                     LIMIT 48",
+                )
+                && let Ok(mapped) = stmt.query_map([&scope_prefix], |r| {
+                    Ok((PathBuf::from(r.get::<_, String>(0)?), r.get::<_, i64>(1)?))
+                })
+            {
+                for (path, mtime) in mapped.flatten() {
+                    if !is_blocked_direct_path(&path)
+                        && matches!(DocumentKind::for_path(&path), Some(k) if k != DocumentKind::Image)
+                    {
+                        local_files.push((path, mtime));
+                        if local_files.len() >= MAX_SCOPE_LOCAL_FILES {
+                            break;
+                        }
+                    }
+                }
+            }
+            if local_files.is_empty() {
+                let (walked, walked_cloud) = collect_scope_local_files(scope_dir);
+                local_files = walked;
+                skipped_cloud = skipped_cloud.max(walked_cloud);
+            }
+
+            let mut matched_local = Vec::new();
+            let mut fallback_local = Vec::new();
+            for (path, mtime) in local_files {
+                let Ok(Some(outcome)) = read_local_file_text_safe(&path, true) else {
+                    continue;
+                };
+                match outcome {
+                    DirectReadOutcome::CloudPlaceholder => {
+                        skipped_cloud += 1;
+                    }
+                    DirectReadOutcome::Text { body, pages } => {
+                        let page = best_pdf_page_from_spans(&pages, &body, &terms);
+                        let source_text = page.map_or(body.as_str(), |(_, p)| p);
+                        let (excerpt, hits) =
+                            best_excerpt_window(source_text, &terms, MAX_EXCERPT_CHARS);
+                        if excerpt.is_empty() {
+                            continue;
+                        }
+                        let path_str = path.to_string_lossy().into_owned();
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(&path_str)
+                            .to_string();
+                        let cand = CandidateExcerpt {
+                            path: path_str,
+                            name,
+                            pdf_page: page.map(|(n, _)| n),
+                            excerpt,
+                            matched_by: if hits > 0 {
+                                "scope_local"
+                            } else {
+                                "scope_local_recent"
+                            },
+                            score: hits,
+                            mtime,
+                        };
+                        if hits > 0 {
+                            matched_local.push(cand);
+                        } else {
+                            fallback_local.push(cand);
+                        }
+                    }
+                }
+            }
+            if !matched_local.is_empty() {
+                candidates.extend(matched_local);
             } else {
-                None
-            };
-            let source_text = page.map_or(body.as_str(), |(_, p)| p);
-            let (excerpt, hits) = best_excerpt_window(source_text, &terms, MAX_EXCERPT_CHARS);
-            if !excerpt.is_empty() {
-                candidates.push(CandidateExcerpt {
-                    path,
-                    name,
-                    pdf_page: page.map(|(n, _)| n),
-                    excerpt,
-                    matched_by,
-                    score: hits,
-                    mtime,
-                });
+                candidates.extend(fallback_local);
             }
         }
     }
@@ -774,6 +1151,56 @@ mod tests {
         assert_eq!(ctx_pdf.citations[0].name, "manual.pdf");
         assert_eq!(ctx_pdf.citations[0].pdf_page, Some(2));
         assert!(ctx_pdf.prompt_context.contains("[1] manual.pdf (P.2)"));
+
+        // 5. General summary question with 0 literal keyword matches falls back to recent indexed docs
+        let ctx_summary = retrieve(
+            Some(&reader2),
+            &RagRequest {
+                query: "总结一下这个文件夹的核心要点".to_string(),
+                scope_dir: Some(project.clone()),
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            !ctx_summary.citations.is_empty(),
+            "summary question should return recent indexed docs in folder"
+        );
+        assert_eq!(ctx_summary.citations[0].matched_by, "scope_recent");
+
+        // 6. Unindexed folder (conn = None) safely reads local resident Markdown/RTF & skips secrets
+        let unindexed_dir = dir.join("unindexed-folder");
+        std::fs::create_dir_all(&unindexed_dir)?;
+        std::fs::write(
+            unindexed_dir.join("roadmap.md"),
+            "# Q3 Roadmap\nShip cross-platform RAG Q&A with clickable citations.",
+        )?;
+        std::fs::write(unindexed_dir.join("auth.json"), r#"{"token":"secret"}"#)?;
+        let ctx_unindexed_kw = retrieve(
+            None,
+            &RagRequest {
+                query: "What is on the Q3 roadmap?".to_string(),
+                scope_dir: Some(unindexed_dir.clone()),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(ctx_unindexed_kw.citations.len(), 1);
+        assert_eq!(ctx_unindexed_kw.citations[0].name, "roadmap.md");
+        assert_eq!(ctx_unindexed_kw.citations[0].matched_by, "scope_local");
+        assert!(!ctx_unindexed_kw.prompt_context.contains("secret"));
+
+        let ctx_unindexed_sum = retrieve(
+            None,
+            &RagRequest {
+                query: "总结一下这里的内容".to_string(),
+                scope_dir: Some(unindexed_dir),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(ctx_unindexed_sum.citations.len(), 1);
+        assert_eq!(
+            ctx_unindexed_sum.citations[0].matched_by,
+            "scope_local_recent"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

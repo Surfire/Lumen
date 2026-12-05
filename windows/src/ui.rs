@@ -251,6 +251,7 @@ mod tests {
             "\"strip_captured_context\"",
             "\"hydrate_and_preview\"",
             "\"cancel_preview_hydration\"",
+            "\"open_citation_preview\"",
             "\"run_ai_prompt\"",
             "\"cancel_ai_prompt\"",
             "\"apply_ai_result\"",
@@ -260,6 +261,10 @@ mod tests {
                 "app.js missing UiToHost type {msg_type}"
             );
         }
+        assert!(
+            !APP_JS.contains("send({"),
+            "app.js must call postToHost(...) rather than undefined send(...)"
+        );
 
         for host_type in [
             "\"state_update\"",

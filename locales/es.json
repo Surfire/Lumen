@@ -1061,5 +1061,9 @@
   "gemma.mirror_auto_desc": "Usa HF-Mirror automáticamente en China continental y Hugging Face en el resto del mundo.",
   "gemma.advice_recommended": "Recomendado · GPU {gpu} detectada para búsqueda semántica y de imágenes fluida.",
   "gemma.advice_caution": "Opcional · {gpu} detectada; el indexado puede ser más lento. La búsqueda normal no requiere modelo.",
-  "gemma.advice_not_recommended": "Recomendado desactivado · Sin GPU dedicada >=4 GB (o {ram} GB RAM); la búsqueda de archivos y texto sigue siendo ultrarrápida."
+  "gemma.advice_not_recommended": "Recomendado desactivado · Sin GPU dedicada >=4 GB (o {ram} GB RAM); la búsqueda de archivos y texto sigue siendo ultrarrápida.",
+  "rag.no_local_sources": "No se encontraron documentos locales legibles en este ámbito (admite Markdown, texto, código, Office y PDF). Se respondió sin contexto local.",
+  "rag.no_local_sources_cloud": "No se encontraron documentos locales legibles (se omitieron {count} archivos solo en la nube sin descargar). Se respondió sin contexto local.",
+  "rag.scoped_ready_hint": "Pulsa Intro para buscar documentos locales en este ámbito y enviar los fragmentos a {destination}.",
+  "rag.scoped_prompt_hint": "Escribe una pregunta tras qa para consultar los documentos locales de este ámbito (p. ej., resumir puntos clave)."
 }

@@ -1061,5 +1061,9 @@
   "gemma.mirror_auto_desc": "시스템 지역에 따라 자동 선택합니다(중국 본토는 HF-Mirror, 기타 지역은 Hugging Face).",
   "gemma.advice_recommended": "켜기 권장 · {gpu} GPU가 감지되어 로컬 시맨틱 및 이미지 검색이 원활합니다.",
   "gemma.advice_caution": "선택 사항 · {gpu} 감지됨. 인덱싱 속도가 느릴 수 있으며 파일명·본문 검색은 모델 없이 동작합니다.",
-  "gemma.advice_not_recommended": "끄기 권장 · 4 GB 이상 외장 GPU 없음(또는 RAM {ram} GB). 모델 없이도 초고속 검색이 가능합니다."
+  "gemma.advice_not_recommended": "끄기 권장 · 4 GB 이상 외장 GPU 없음(또는 RAM {ram} GB). 모델 없이도 초고속 검색이 가능합니다.",
+  "rag.no_local_sources": "이 범위에서 읽을 수 있는 로컬 문서를 찾지 못했습니다(Markdown, 텍스트, 코드, Office, PDF 지원). 로컬 컨텍스트 없이 답변했습니다.",
+  "rag.no_local_sources_cloud": "읽을 수 있는 로컬 문서를 찾지 못했습니다(클라우드 전용 파일 {count}개 다운로드 없이 건너뜀). 로컬 컨텍스트 없이 답변했습니다.",
+  "rag.scoped_ready_hint": "Enter를 누르면 이 범위의 로컬 문서를 검색해 관련 발췌문과 질문을 {destination}(으)로 전송합니다.",
+  "rag.scoped_prompt_hint": "qa 뒤에 질문을 입력하면 이 범위의 로컬 문서를 기반으로 답변합니다(예: 핵심 내용 요약)."
 }

@@ -139,7 +139,8 @@ enum PanelGeometry {
         needsAccessibility: Bool = false,
         hasFileDialogBanner: Bool = false,
         hasContextBanner: Bool = false,
-        hasFilterHintBar: Bool = false
+        hasFilterHintBar: Bool = false,
+        hasExpandedCommandCard: Bool = false
     ) -> CGSize {
         let width: CGFloat
         if state.overlay.isInlinePreview { width = previewWidth }
@@ -160,7 +161,9 @@ enum PanelGeometry {
         case .imageSetup:
             bodyHeight = 162
         case .commandCard:
-            bodyHeight = state.overlay.isInlinePreview ? inlinePreviewMinimumHeight : 162
+            bodyHeight = state.overlay.isInlinePreview
+                ? inlinePreviewMinimumHeight
+                : (hasExpandedCommandCard ? 260 : 162)
         case .definition:
             bodyHeight = 220
         case .clipboard:
@@ -211,6 +214,7 @@ final class LauncherCommands: ObservableObject {
     @Published private(set) var ragSkippedCloud = 0
     @Published private(set) var ragTruncated = false
     @Published private(set) var ragQuery = ""
+    @Published private(set) var ragEmptyNotice: String? = nil
     @Published private(set) var executableMatches: [ActionMatch] = []
     @Published private(set) var execution: CommandExecution?
     @Published var executionArgument = ""
@@ -426,11 +430,12 @@ final class LauncherCommands: ObservableObject {
         return true
     }
 
-    func setRagContext(_ payload: RagContextPayload?, query: String) {
+    func setRagContext(_ payload: RagContextPayload?, query: String, emptyNotice: String? = nil) {
         ragQuery = query
         ragCitations = payload?.citations ?? []
         ragSkippedCloud = payload?.skipped_cloud ?? 0
         ragTruncated = payload?.truncated ?? false
+        ragEmptyNotice = ragCitations.isEmpty ? emptyNotice : nil
     }
 
     func invalidateAnswer() {
@@ -441,6 +446,7 @@ final class LauncherCommands: ObservableObject {
         if ragSkippedCloud != 0 { ragSkippedCloud = 0 }
         if ragTruncated { ragTruncated = false }
         if !ragQuery.isEmpty { ragQuery = "" }
+        if ragEmptyNotice != nil { ragEmptyNotice = nil }
     }
     func noteCopied() { copied = true }
     func recordWebFailure() { webFailed = true }
@@ -598,7 +604,7 @@ struct LauncherCommandCard: View {
             else {
                 HStack {
                     Label(title, systemImage: symbol).font(.headline)
-                    if case .question = commands.resolution, let contextBadge, !contextBadge.isEmpty {
+                    if isQuestionCard, let contextBadge, !contextBadge.isEmpty {
                         Text(verbatim: contextBadge)
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(.secondary)
@@ -664,6 +670,13 @@ struct LauncherCommandCard: View {
                             }
                         }
                         .padding(.top, 2)
+                    } else if let emptyNotice = commands.ragEmptyNotice, !emptyNotice.isEmpty {
+                        Text(emptyNotice)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 2)
+                            .accessibilityIdentifier("rag-empty-notice")
                     }
                 } else {
                     Text(message).font(.callout).foregroundStyle(.secondary)
@@ -734,16 +747,23 @@ struct LauncherCommandCard: View {
         }
     }
 
+    private var isQuestionCard: Bool {
+        if case .question = commands.resolution { return true }
+        if case .missingArgument(let id) = commands.resolution, id == "qa" { return true }
+        return false
+    }
+
     var title: String {
         switch commands.resolution {
         case .question: return t("问模型", "Ask Model")
+        case .missingArgument(let id) where id == "qa": return t("问模型", "Ask Model")
         case .web(let id, let title, _): return localizedTitle(id, fallback: title)
         default: return t("启动器命令", "Launcher Command")
         }
     }
 
     private var symbol: String {
-        if case .question = commands.resolution { return "text.bubble" }
+        if isQuestionCard { return "text.bubble" }
         return "globe"
     }
 
@@ -778,6 +798,9 @@ struct LauncherCommandCard: View {
                 ? t("本机 · \(active.name)", "On this Mac · \(active.name)")
                 : "\(active.name) · \(host)"
             if commands.answer == .loading { return t("正在等待 \(destination)…", "Waiting for \(destination)…") }
+            if let contextBadge, !contextBadge.isEmpty {
+                return L10n.t("rag.scoped_ready_hint", ["destination": destination])
+            }
             return t("按回车仅将输入的问题发送至 \(destination)，不会查找实时网页。",
                      "Press Return to send only your question to \(destination). No live web lookup.")
         case .web(_, _, let url):
@@ -785,6 +808,9 @@ struct LauncherCommandCard: View {
             return t("按回车将搜索词发送至 \(url.host() ?? "")。", "Press Return to send the search terms to \(url.host() ?? "").")
         case .missingArgument(let id):
             if id == "img" { return t("输入「img 红色帆船」按画面搜索。", "Try “img red sailboat” to search by image content.") }
+            if id == "qa", let contextBadge, !contextBadge.isEmpty {
+                return L10n.t("rag.scoped_prompt_hint")
+            }
             return t("在命令后输入内容。", "Enter text after the command.")
         case .argumentTooLong(_, let max):
             return t("内容超出 \(max) 字节。", "The input exceeds \(max) bytes.")

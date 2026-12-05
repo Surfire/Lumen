@@ -1534,7 +1534,7 @@ pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<Children> {
     windows::bulk_children(path, scratch)
 }

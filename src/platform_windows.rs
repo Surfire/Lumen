@@ -477,6 +477,7 @@ fn enumerate_dir_entries(
     }
 }
 
+#[cfg(test)]
 pub(super) fn bulk_children(path: &Path, scratch: &mut Vec<u64>) -> Option<super::Children> {
     let handle = open_metadata_handle(path).ok()?;
     let id = query_handle_identity(handle.0).ok()?;

@@ -8799,7 +8799,7 @@ mod windows_host {
                                         let body_h = HSTRING::from(confirm_body);
                                         let resp = unsafe {
                                             MessageBoxW(
-                                                Some(self.settings_window.hwnd()),
+                                                self.settings_window.hwnd(),
                                                 &body_h,
                                                 &title_h,
                                                 MB_OKCANCEL | MB_ICONINFORMATION,

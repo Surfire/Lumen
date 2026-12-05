@@ -2227,7 +2227,9 @@
 
     if (idxStatus.ready) {
       const countText = idxStatus.total_items > 0
-        ? t(`已就绪 · ${idxStatus.total_items} 项`, `Ready · ${idxStatus.total_items} items`)
+        ? (window.LumenI18n
+            ? window.LumenI18n.tKey("index.ready_count", { count: idxStatus.total_items })
+            : t(`已就绪 · ${idxStatus.total_items} 项`, `Ready · ${idxStatus.total_items} items`))
         : t("已就绪", "Ready");
       const text = idxStatus.message || countText;
       dom.statusText.textContent = text;
@@ -2243,23 +2245,16 @@
   function renderFooter() {
     renderIndexStatus();
 
-    const pairs = isZh()
-      ? [
-          ["↑↓", "选择"],
-          ["↵", "打开/定位"],
-          ["Tab", "进目录"],
-          ["Ctrl+Y", "预览"],
-          ["空格", "弹窗"],
-          ["Ctrl+K", "动作"],
-        ]
-      : [
-          ["↑↓", "Select"],
-          ["↵", "Open"],
-          ["Tab", "Scope"],
-          ["Ctrl+Y", "Preview"],
-          ["Space", "Float"],
-          ["Ctrl+K", "Actions"],
-        ];
+    const scopeLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.scope") : t("进目录", "Scope");
+    const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : t("弹窗", "Float");
+    const pairs = [
+      ["↑↓", t("选择", "Select")],
+      ["↵", isZh() ? "打开/定位" : t("打开", "Open")],
+      ["Tab", scopeLabel],
+      ["Ctrl+Y", t("预览", "Preview")],
+      [t("空格", "Space"), floatLabel],
+      ["Ctrl+K", t("动作", "Actions")],
+    ];
 
     dom.footerLegend.textContent = "";
     pairs.forEach(([key, desc], idx) => {

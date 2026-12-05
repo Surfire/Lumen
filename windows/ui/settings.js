@@ -848,14 +848,13 @@
     }
 
     const clipItems = Array.isArray(snapshot.clipboard_items) ? snapshot.clipboard_items : [];
-    dom.clipboardCountLabel.textContent = t(
-      `当前已记录 ${clipItems.length} 条`,
-      `${clipItems.length} recorded entries`
-    );
-    dom.clipboardItemsSummary.textContent = t(
-      `查看最近剪贴板记录 (${clipItems.length})`,
-      `Inspect Recent Clipboard Entries (${clipItems.length})`
-    );
+    dom.clipboardCountLabel.textContent = window.LumenI18n
+      ? window.LumenI18n.tKey("clipboard.recorded_count", { count: clipItems.length })
+      : t(`当前已记录 ${clipItems.length} 条`, `${clipItems.length} recorded entries`);
+    dom.clipboardItemsSummary.textContent = `${t(
+      "查看最近剪贴板记录",
+      "Inspect Recent Clipboard Entries"
+    )} (${clipItems.length})`;
 
     dom.clipboardClearBtn.hidden = confirmClearClipboard;
     dom.clipboardClearBtn.disabled = clipItems.length === 0;

@@ -1035,5 +1035,9 @@
   "window.select_file_to_diagnose_1ff3db": "Datei zur Diagnose auswählen",
   "window.select_local_gemma_asset_gguf_d27ed8": "Lokale Gemma-Datei auswählen (.gguf / .zip)",
   "window.open_lumen_21a9f6": "Lumen öffnen",
-  "window.quit_1a2285": "Beenden"
+  "window.quit_1a2285": "Beenden",
+  "footer.scope": "Ordner",
+  "footer.float": "Fenster",
+  "clipboard.recorded_count": "{count} gespeicherte Einträge",
+  "index.ready_count": "Bereit · {count} Einträge"
 }

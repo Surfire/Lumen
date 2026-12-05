@@ -318,6 +318,7 @@ body {
   font-family: var(--font-sans);
   font-size: 16px;
   font-weight: 400;
+  text-overflow: ellipsis;
   caret-color: var(--accent);
 }
 

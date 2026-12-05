@@ -32,6 +32,9 @@
     pinnedSnippets: document.getElementById("pinned-snippets"),
     pinnedSnippetsLabel: document.getElementById("pinned-snippets-label"),
     pinnedSnippetsList: document.getElementById("pinned-snippets-list"),
+    filterHintsStrip: document.getElementById("filter-hints-strip"),
+    filterHintsLabel: document.getElementById("filter-hints-label"),
+    filterHintsList: document.getElementById("filter-hints-list"),
     resultsPane: document.getElementById("results-pane"),
     resultsList: document.getElementById("results-list"),
     emptyState: document.getElementById("empty-state"),
@@ -2335,6 +2338,7 @@
     renderHeaderControls();
     renderContextStrip();
     renderPinnedSnippets();
+    renderFilterHints();
     renderResults();
     renderClipboardDetailPane();
     renderAiStreamCard();
@@ -2429,6 +2433,7 @@
         renderScriptOutputCard();
         renderScriptArgPromptCard();
         renderPinnedSnippets();
+        renderFilterHints();
         renderResults();
         renderClipboardDetailPane();
         renderInlinePreview();
@@ -2452,6 +2457,7 @@
         renderScriptArgPromptCard();
         renderScriptOutputCard();
         renderPinnedSnippets();
+        renderFilterHints();
         renderResults();
         renderClipboardDetailPane();
         renderInlinePreview();
@@ -2466,6 +2472,7 @@
         renderScriptArgPromptCard();
         renderScriptOutputCard();
         renderPinnedSnippets();
+        renderFilterHints();
         renderResults();
         renderClipboardDetailPane();
         renderInlinePreview();
@@ -2494,6 +2501,7 @@
     if (query === lastSentQuery) {
       renderHeaderControls();
       renderPinnedSnippets();
+      renderFilterHints();
       return;
     }
     lastSentQuery = query;
@@ -2503,12 +2511,158 @@
     }
     renderHeaderControls();
     renderPinnedSnippets();
+    renderFilterHints();
     postToHost({
       type: "query_changed",
       query,
       scope_stack: state.scopeStack,
       mode: null,
     });
+  }
+
+  const FILTER_CMD_PREFIXES = new Set([
+    "tr", "qa", "?", "cb", "clip", "sn", "win", "img", "bm",
+    "g", "bd", "zh", "gh", "wiki", "map", "译", "翻译", "问",
+  ]);
+
+  function computeFilterSuggestions(raw) {
+    if (!raw || /\s$/.test(raw) || isAiStreamOpen() || isScriptOutputOpen() || isClipboardMode()) {
+      return [];
+    }
+    const trimmedStart = raw.trimStart();
+    const parts = trimmedStart.split(/\s+/);
+    if (parts.length > 1 && FILTER_CMD_PREFIXES.has(parts[0].toLowerCase())) {
+      return [];
+    }
+    const lastSpace = raw.lastIndexOf(" ");
+    const prefixBase = lastSpace >= 0 ? raw.slice(0, lastSpace + 1) : "";
+    const token = raw.slice(lastSpace + 1);
+    const lower = token.toLowerCase();
+    if (/^[a-z]:[\\/]/.test(lower)) {
+      return [];
+    }
+    const labelSize = window.LumenI18n ? window.LumenI18n.t("filter.hint_size") : t("大小", "Size");
+    const labelMod = window.LumenI18n ? window.LumenI18n.t("filter.hint_modified") : t("修改时间", "Modified");
+    const labelKind = window.LumenI18n ? window.LumenI18n.t("filter.hint_kind") : t("类型", "Kind");
+    const labelExt = window.LumenI18n ? window.LumenI18n.t("filter.hint_ext") : t("扩展名", "Ext");
+
+    if (["s", "si", "siz", "size", "sz"].includes(lower)) {
+      return [
+        { code: "size:", desc: `${labelSize} (s:)`, insert: `${prefixBase}size:`, primary: true },
+        { code: "size:>10mb", desc: "", insert: `${prefixBase}size:>10mb ` },
+        { code: "size:>100mb", desc: "", insert: `${prefixBase}size:>100mb ` },
+        { code: "size:<1mb", desc: "", insert: `${prefixBase}size:<1mb ` },
+      ];
+    }
+    if (["m", "mo", "mod", "modi", "modif", "modifi", "modifie", "modified", "mt", "mti", "mtim", "mtime"].includes(lower)) {
+      return [
+        { code: "modified:", desc: `${labelMod} (m:)`, insert: `${prefixBase}modified:`, primary: true },
+        { code: "modified:today", desc: "", insert: `${prefixBase}modified:today ` },
+        { code: "modified:week", desc: "", insert: `${prefixBase}modified:week ` },
+        { code: "modified:7d", desc: "", insert: `${prefixBase}modified:7d ` },
+        { code: "modified:30d", desc: "", insert: `${prefixBase}modified:30d ` },
+      ];
+    }
+    if (["k", "ki", "kin", "kind"].includes(lower)) {
+      return [
+        { code: "kind:", desc: labelKind, insert: `${prefixBase}kind:`, primary: true },
+        { code: "kind:folder", desc: "", insert: `${prefixBase}kind:folder ` },
+        { code: "kind:doc", desc: "", insert: `${prefixBase}kind:doc ` },
+        { code: "kind:image", desc: "", insert: `${prefixBase}kind:image ` },
+        { code: "kind:code", desc: "", insert: `${prefixBase}kind:code ` },
+      ];
+    }
+    if (["e", "ex", "ext"].includes(lower)) {
+      return [
+        { code: "ext:", desc: labelExt, insert: `${prefixBase}ext:`, primary: true },
+        { code: "ext:pdf", desc: "", insert: `${prefixBase}ext:pdf ` },
+        { code: "ext:md", desc: "", insert: `${prefixBase}ext:md ` },
+        { code: "ext:docx", desc: "", insert: `${prefixBase}ext:docx ` },
+        { code: "ext:xlsx", desc: "", insert: `${prefixBase}ext:xlsx ` },
+      ];
+    }
+    const colonIdx = lower.indexOf(":");
+    if (colonIdx > 0) {
+      const key = lower.slice(0, colonIdx);
+      const val = lower.slice(colonIdx + 1);
+      const rawKey = token.slice(0, colonIdx + 1);
+      let presets = null;
+      if (key === "size" || key === "sz" || key === "s") {
+        presets = [">10mb", ">100mb", "<1mb", "1mb..50mb"];
+      } else if (key === "modified" || key === "mtime" || key === "date" || key === "mod" || key === "m") {
+        presets = ["today", "yesterday", "week", "7d", "30d"];
+      } else if (key === "kind") {
+        presets = ["folder", "doc", "image", "video", "code", "archive"];
+      } else if (key === "ext") {
+        presets = ["pdf", "md", "docx", "xlsx", "png"];
+      }
+      if (presets) {
+        const matches = presets.filter((p) => p.startsWith(val) && p !== val);
+        return matches.map((p, idx) => ({
+          code: `${rawKey}${p}`,
+          desc: "",
+          insert: `${prefixBase}${rawKey}${p} `,
+          primary: idx === 0,
+        }));
+      }
+    }
+    return [];
+  }
+
+  function applyFilterSuggestion(item) {
+    if (!item || !dom.searchInput) return;
+    dom.searchInput.value = item.insert;
+    dom.searchInput.focus();
+    if (typeof dom.searchInput.setSelectionRange === "function") {
+      dom.searchInput.setSelectionRange(item.insert.length, item.insert.length);
+    }
+    state.navigatedSelection = false;
+    emitQueryChanged();
+  }
+
+  function renderFilterHints() {
+    if (!dom.filterHintsStrip || !dom.filterHintsList) return;
+    const suggestions = computeFilterSuggestions(dom.searchInput.value);
+    if (suggestions.length === 0) {
+      dom.filterHintsStrip.hidden = true;
+      dom.filterHintsList.textContent = "";
+      return;
+    }
+    dom.filterHintsStrip.hidden = false;
+    if (dom.filterHintsLabel) {
+      dom.filterHintsLabel.textContent = window.LumenI18n
+        ? window.LumenI18n.t("filter.hint_label")
+        : t("筛选", "Filter");
+    }
+    dom.filterHintsList.textContent = "";
+    const frag = document.createDocumentFragment();
+    suggestions.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "filter-chip" + (item.primary ? " filter-chip--primary" : "");
+      btn.addEventListener("mousedown", (ev) => ev.preventDefault());
+      btn.addEventListener("click", () => applyFilterSuggestion(item));
+
+      const code = document.createElement("span");
+      code.className = "filter-chip-code";
+      code.textContent = item.code;
+      btn.appendChild(code);
+
+      if (item.desc) {
+        const desc = document.createElement("span");
+        desc.className = "filter-chip-desc";
+        desc.textContent = item.desc;
+        btn.appendChild(desc);
+      }
+      if (idx === 0) {
+        const kbd = document.createElement("span");
+        kbd.className = "filter-chip-kbd";
+        kbd.textContent = "Tab";
+        btn.appendChild(kbd);
+      }
+      frag.appendChild(btn);
+    });
+    dom.filterHintsList.appendChild(frag);
   }
 
   function closeAiCard() {
@@ -3279,7 +3433,7 @@
       return;
     }
 
-    // Scope into folder or complete command hint (Tab)
+    // Scope into folder, complete command hint, or accept filter suggestion (Tab)
     if (key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
       const selected = state.results[state.selectedIndex];
       if (selected && selected.kind === "command_hint") {
@@ -3289,6 +3443,20 @@
           index: state.selectedIndex,
           alternate: false,
         });
+        return;
+      }
+      const filterSuggestions = !state.navigatedSelection
+        ? computeFilterSuggestions(dom.searchInput.value)
+        : [];
+      const trailingToken = (dom.searchInput.value.split(/\s+/).pop() || "").toLowerCase();
+      const explicitFilter =
+        trailingToken.includes(":") ||
+        dom.searchInput.value.includes(" ") ||
+        trailingToken.length >= 2 ||
+        !isFolderRow(selected);
+      if (filterSuggestions.length > 0 && explicitFilter) {
+        e.preventDefault();
+        applyFilterSuggestion(filterSuggestions[0]);
         return;
       }
       if (isFolderRow(selected)) {

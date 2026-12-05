@@ -129,6 +129,7 @@ struct TextEmbeddingEngineCard: View {
     @State private var testingConnection = false
     @State private var fetchError: String?
     @State private var verificationResult: VerificationResult?
+    @State private var showAdvanced = false
 
     private struct VerificationResult: Equatable {
         let baseURL: String
@@ -173,19 +174,62 @@ struct TextEmbeddingEngineCard: View {
             icon: "cpu",
             trailing: { headerStatusPill }
         ) {
-            modeSelector
+            GemmaAssetSettings(
+                launcher: model,
+                assets: assets,
+                scope: .textOnly,
+                showAdvancedDisclosure: false,
+                installed: onGemmaInstalled
+            )
 
-            LumenSettingsHairline()
+            DisclosureGroup(model.tr("gemma.advanced_title"), isExpanded: $showAdvanced) {
+                VStack(alignment: .leading, spacing: 12) {
+                    GemmaAdvancedControls(
+                        launcher: model,
+                        assets: assets,
+                        scope: .textOnly,
+                        installed: onGemmaInstalled
+                    )
 
-            switch draft.mode {
-            case .builtin:
-                builtinBody
-            case .localOpenAI:
-                localOpenAIBody
+                    LumenSettingsHairline()
+
+                    modeSelector
+
+                    switch draft.mode {
+                    case .builtin:
+                        if canSwitchToBuiltin {
+                            LumenSettingsWell {
+                                HStack(spacing: 10) {
+                                    Text(model.t("当前文档索引正在使用本机服务。应用配置后将切换回内置 Gemma 2。",
+                                                 "Document search currently uses a local server. Apply to switch back to built-in Gemma 2."))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(SettingsTheme.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 8)
+                                    Button(model.t("应用配置", "Apply")) {
+                                        var next = draft
+                                        next.mode = .builtin
+                                        model.applyTextEmbeddingBackend(next)
+                                    }
+                                    .buttonStyle(LumenPrimaryButtonStyle())
+                                    .accessibilityIdentifier("settings.embedding.apply")
+                                }
+                            }
+                        }
+                    case .localOpenAI:
+                        localOpenAIBody
+                    }
+                }
+                .padding(.top, 8)
             }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(SettingsTheme.textSecondary)
         }
         .onAppear {
             syncFromModel()
+            if model.textEmbeddingBackend.mode == .localOpenAI {
+                showAdvanced = true
+            }
         }
         .onChange(of: model.textEmbeddingBackend) { oldValue, newValue in
             if draft.mode == oldValue.mode && draft.trimmedBaseURL == oldValue.trimmedBaseURL
@@ -272,31 +316,6 @@ struct TextEmbeddingEngineCard: View {
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(identifier)
-    }
-
-    // MARK: - Built-in Gemma 2
-
-    @ViewBuilder private var builtinBody: some View {
-        GemmaAssetSettings(launcher: model, assets: assets, scope: .textOnly, installed: onGemmaInstalled)
-        if canSwitchToBuiltin {
-            LumenSettingsWell {
-                HStack(spacing: 10) {
-                    Text(model.t("当前文档索引正在使用本机服务。应用配置后将切换回内置 Gemma 2。",
-                                 "Document search currently uses a local server. Apply to switch back to built-in Gemma 2."))
-                        .font(.system(size: 12))
-                        .foregroundStyle(SettingsTheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button(model.t("应用配置", "Apply")) {
-                        var next = draft
-                        next.mode = .builtin
-                        model.applyTextEmbeddingBackend(next)
-                    }
-                    .buttonStyle(LumenPrimaryButtonStyle())
-                    .accessibilityIdentifier("settings.embedding.apply")
-                }
-            }
-        }
     }
 
     // MARK: - Local OpenAI Endpoint

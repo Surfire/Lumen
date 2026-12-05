@@ -187,6 +187,7 @@
     mftVolumesList: document.getElementById("mft-volumes-list"),
     gemmaBackendBadge: document.getElementById("gemma-backend-badge"),
     gemmaVramBadge: document.getElementById("gemma-vram-badge"),
+    gemmaAdviceBanner: document.getElementById("gemma-advice-banner"),
     gemmaSemanticToggle: document.getElementById("gemma-semantic-toggle"),
     gemmaAssetModel: document.getElementById("gemma-asset-model"),
     gemmaAssetProjector: document.getElementById("gemma-asset-projector"),
@@ -199,6 +200,10 @@
     gemmaStatusMsg: document.getElementById("gemma-status-msg"),
     gemmaProgressPct: document.getElementById("gemma-progress-pct"),
     gemmaProgressBar: document.getElementById("gemma-progress-bar"),
+    gemmaDownloadConfirm: document.getElementById("gemma-download-confirm"),
+    gemmaDownloadConfirmText: document.getElementById("gemma-download-confirm-text"),
+    gemmaDownloadConfirmBtn: document.getElementById("gemma-download-confirm-btn"),
+    gemmaDownloadCancelConfirmBtn: document.getElementById("gemma-download-cancel-confirm-btn"),
     gemmaIndexBtn: document.getElementById("gemma-index-btn"),
     gemmaDownloadBtn: document.getElementById("gemma-download-btn"),
     gemmaImportBtn: document.getElementById("gemma-import-btn"),
@@ -1716,6 +1721,36 @@
       dom.gemmaVramBadge.textContent = "";
     }
 
+    if (dom.gemmaAdviceBanner) {
+      const advice = String(g.hardware_advice || "").toLowerCase();
+      const vramLabel = vramMb >= 1024
+        ? `${(vramMb / 1024).toFixed(1).replace(/\.0$/, "")} GB`
+        : `${vramMb} MB`;
+      const ramGb = Number(g.total_ram_gb) || 0;
+      const gpuLabel = g.gpu_name ? `${vramLabel} (${g.gpu_name})` : vramLabel;
+      if (advice === "recommended") {
+        dom.gemmaAdviceBanner.hidden = false;
+        dom.gemmaAdviceBanner.className = "advice-banner advice-banner--ok";
+        dom.gemmaAdviceBanner.textContent = window.LumenI18n
+          ? window.LumenI18n.t("gemma.advice_recommended", { gpu: gpuLabel })
+          : t(`推荐开启 · 检测到 ${gpuLabel} 独立显卡，本地语义与以文搜图可流畅运行。`, `Recommended · Detected ${gpuLabel} GPU for smooth local semantic and image search.`);
+      } else if (advice === "caution") {
+        dom.gemmaAdviceBanner.hidden = false;
+        dom.gemmaAdviceBanner.className = "advice-banner advice-banner--warn";
+        dom.gemmaAdviceBanner.textContent = window.LumenI18n
+          ? window.LumenI18n.t("gemma.advice_caution", { gpu: gpuLabel })
+          : t(`按需开启 · 检测到 ${gpuLabel}，后台索引速度可能较慢；日常文件名与正文搜索无需此模型。`, `Optional · Detected ${gpuLabel}; indexing may be slower. Filename & full-text search work without it.`);
+      } else if (advice === "not_recommended") {
+        dom.gemmaAdviceBanner.hidden = false;
+        dom.gemmaAdviceBanner.className = "advice-banner advice-banner--warn";
+        dom.gemmaAdviceBanner.textContent = window.LumenI18n
+          ? window.LumenI18n.t("gemma.advice_not_recommended", { ram: String(ramGb || 8) })
+          : t(`建议保持关闭 · 未检测到 ≥4 GB 独立显卡（或内存偏低），无需此模型即可极速搜索文件名与正文。`, `Not recommended on this PC · No >=4 GB discrete GPU (or low RAM); filename & full-text search stay ultra-fast without it.`);
+      } else {
+        dom.gemmaAdviceBanner.hidden = true;
+      }
+    }
+
     dom.gemmaSemanticToggle.checked = Boolean(snapshot.gemma_semantic_enabled);
     setGemmaAssetBadge(dom.gemmaAssetModel, Boolean(g.has_model), t("文本模型 309 MB", "Text Model 309 MB"));
     setGemmaAssetBadge(dom.gemmaAssetProjector, Boolean(g.has_projector), t("图像投影器 555 MB", "Image Projector 555 MB"));
@@ -1733,9 +1768,10 @@
     dom.gemmaImagesCount.textContent = vectorLimit > 0 ? `${liveImages} / ${vectorLimit}` : String(liveImages);
     dom.gemmaHomeDir.textContent = g.home_dir || "%LOCALAPPDATA%\\Lumen\\Gemma2";
 
-    const gemmaMirror = String(snapshot.gemma_mirror || "huggingface").toLowerCase() === "hf_mirror"
+    const rawMirror = String(snapshot.gemma_mirror || "auto").toLowerCase();
+    const gemmaMirror = rawMirror === "hf_mirror"
       ? "hf_mirror"
-      : "huggingface";
+      : (rawMirror === "huggingface" ? "huggingface" : "auto");
     if (dom.gemmaMirrorSelect && document.activeElement !== dom.gemmaMirrorSelect) {
       dom.gemmaMirrorSelect.value = gemmaMirror;
     }
@@ -1818,17 +1854,28 @@
       }
     }
 
+    const assetsReady = Boolean(g.has_model && g.has_projector && g.has_runtime);
     dom.gemmaIndexBtn.disabled = downloading || indexing;
+    dom.gemmaIndexBtn.hidden = !assetsReady && !indexing;
     dom.gemmaDownloadBtn.disabled = indexing;
     if (dom.gemmaImportBtn) {
       dom.gemmaImportBtn.disabled = downloading || indexing;
     }
     if (downloading) {
+      if (dom.gemmaDownloadConfirm) dom.gemmaDownloadConfirm.hidden = true;
+      dom.gemmaDownloadBtn.hidden = false;
       dom.gemmaDownloadBtn.className = "btn btn-danger";
       dom.gemmaDownloadBtn.textContent = t("取消下载", "Cancel Download");
+    } else if (!assetsReady) {
+      dom.gemmaDownloadBtn.hidden = false;
+      dom.gemmaDownloadBtn.className = "btn btn-primary";
+      dom.gemmaDownloadBtn.textContent = window.LumenI18n
+        ? window.LumenI18n.t("gemma.one_click_setup")
+        : t("一键下载并配置", "Download & Configure");
     } else {
-      dom.gemmaDownloadBtn.className = (!g.has_model || !g.has_projector) ? "btn btn-primary" : "btn btn-secondary";
-      dom.gemmaDownloadBtn.textContent = t("下载模型", "Download Models");
+      if (dom.gemmaDownloadConfirm) dom.gemmaDownloadConfirm.hidden = true;
+      dom.gemmaDownloadBtn.hidden = true;
+      dom.gemmaIndexBtn.className = "btn btn-primary";
     }
   }
 
@@ -2941,13 +2988,36 @@
     });
 
     dom.gemmaDownloadBtn.addEventListener("click", () => {
-      const downloading = Boolean(snapshot.gemma_status && snapshot.gemma_status.downloading);
+      const g = snapshot.gemma_status || {};
+      const downloading = Boolean(g.downloading);
       if (downloading) {
         postToHost({ type: "cancel_gemma_download" });
+      } else if (dom.gemmaDownloadConfirm && dom.gemmaDownloadConfirmText) {
+        const effective = String(g.effective_mirror || "huggingface").toLowerCase();
+        const sourceLabel = effective === "hf_mirror"
+          ? (window.LumenI18n ? window.LumenI18n.t("gemma.source_hf_mirror") : t("HF-Mirror（中国大陆镜像）", "HF-Mirror (China Mirror)"))
+          : "Hugging Face";
+        dom.gemmaDownloadConfirmText.textContent = window.LumenI18n
+          ? window.LumenI18n.t("gemma.confirm_download_body", { size: "~898 MB", source: sourceLabel })
+          : t(`将自动从 ${sourceLabel} 下载约 898 MB 模型与运行库，完成后自动校验并启用本地语义与以文搜图。`, `Will download ~898 MB from ${sourceLabel}, then automatically verify and configure local semantic & image search.`);
+        dom.gemmaDownloadConfirm.hidden = false;
       } else {
         postToHost({ type: "download_gemma_assets", include_projector: true });
       }
     });
+
+    if (dom.gemmaDownloadConfirmBtn) {
+      dom.gemmaDownloadConfirmBtn.addEventListener("click", () => {
+        if (dom.gemmaDownloadConfirm) dom.gemmaDownloadConfirm.hidden = true;
+        postToHost({ type: "download_gemma_assets", include_projector: true });
+      });
+    }
+
+    if (dom.gemmaDownloadCancelConfirmBtn) {
+      dom.gemmaDownloadCancelConfirmBtn.addEventListener("click", () => {
+        if (dom.gemmaDownloadConfirm) dom.gemmaDownloadConfirm.hidden = true;
+      });
+    }
 
     dom.gemmaOpenDirBtn.addEventListener("click", () => {
       postToHost({ type: "open_gemma_dir" });
@@ -2965,7 +3035,8 @@
 
     if (dom.gemmaMirrorSelect) {
       dom.gemmaMirrorSelect.addEventListener("change", () => {
-        const mirror = dom.gemmaMirrorSelect.value === "hf_mirror" ? "hf_mirror" : "huggingface";
+        const val = dom.gemmaMirrorSelect.value;
+        const mirror = val === "hf_mirror" ? "hf_mirror" : (val === "huggingface" ? "huggingface" : "auto");
         const backend = String(snapshot.embedding_backend || "gemma").toLowerCase() === "local_openai"
           ? "local_openai"
           : "gemma";
@@ -2995,9 +3066,10 @@
           : "gemma";
         const url = dom.localOpenAiUrlInput ? dom.localOpenAiUrlInput.value.trim() : "";
         const model = dom.localOpenAiModelInput ? dom.localOpenAiModelInput.value.trim() : "";
-        const mirror = dom.gemmaMirrorSelect && dom.gemmaMirrorSelect.value === "hf_mirror"
+        const rawMirrorVal = dom.gemmaMirrorSelect ? dom.gemmaMirrorSelect.value : "auto";
+        const mirror = rawMirrorVal === "hf_mirror"
           ? "hf_mirror"
-          : "huggingface";
+          : (rawMirrorVal === "huggingface" ? "huggingface" : "auto");
         if (backend === "local_openai" && (!url || !model)) {
           showToast(
             t("请填写本地服务基址和向量模型名称。", "Enter both Local Base URL and Embedding Model."),

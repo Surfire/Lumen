@@ -1092,6 +1092,14 @@ impl HostCore {
         if self.captured_context.is_some() {
             h += 32;
         }
+        let showing_filter_hints = !empty_query
+            && !self.ai_card_open
+            && !self.script_card_open
+            && !self.is_clipboard_panel_mode()
+            && crate::search::has_query_filter_hints(&self.query);
+        if showing_filter_hints {
+            h += 32;
+        }
         let showing_pinned_snippets = empty_query
             && self.active_dialog.is_none()
             && !self.ai_card_open
@@ -1297,6 +1305,14 @@ impl HostCore {
             .clone()
             .unwrap_or_else(|| inspect_gemma_home(&self.gemma_home_dir()));
         let (semantic_chunks, image_vectors) = self.cached_gemma_counts;
+        let total_ram_gb = lumen::effective_memory_gib();
+        let hardware_advice = crate::gemma_runtime::classify_hardware_advice(
+            hw.vulkan_available,
+            hw.vram_mb,
+            total_ram_gb,
+        )
+        .to_string();
+        let effective_mirror = self.settings.effective_gemma_mirror().to_string();
         let gemma_status = LocalGemmaStatusView {
             vulkan_available: hw.vulkan_available,
             gpu_name: hw.gpu_name.clone(),
@@ -1313,6 +1329,9 @@ impl HostCore {
             indexing: self.gemma_indexing,
             download_progress_pct: self.gemma_progress_pct,
             status_message: self.gemma_status_msg.clone(),
+            hardware_advice,
+            total_ram_gb,
+            effective_mirror,
         };
         let ocr_status = ImageOcrStatusView {
             available: !self.cached_ocr_languages.is_empty(),
@@ -1981,7 +2000,7 @@ impl HostCore {
                     self.settings_snapshot_effect(),
                     HostEffect::StartGemmaDownload {
                         include_projector,
-                        mirror: self.settings.gemma_mirror.clone(),
+                        mirror: self.settings.effective_gemma_mirror().to_string(),
                         cancel,
                     },
                 ]
@@ -4760,17 +4779,29 @@ impl HostCore {
         let mut effects = Vec::new();
         match result {
             Ok(()) => {
+                // Auto-enable and kick off initial local semantic/image indexing right after
+                // verified download so one-click setup requires zero follow-up configuration.
+                let was_enabled = self.settings.gemma_semantic_enabled;
+                self.settings.gemma_semantic_enabled = true;
+                self.sync_engine_embedding_config();
+                if !was_enabled {
+                    effects.extend(self.persist_settings());
+                }
                 self.gemma_status_msg = Some(
                     self.t(
-                        "EmbeddingGemma 2 权重校验完成并就绪",
-                        "EmbeddingGemma 2 weights verified and ready",
+                        "模型下载与校验完成，已自动启用并开始建立索引…",
+                        "Models verified and enabled automatically. Starting indexing...",
                     )
                     .to_string(),
                 );
                 effects.push(toast_info(self.t(
-                    "已下载并校验 EmbeddingGemma 2 模型",
-                    "EmbeddingGemma 2 models downloaded and verified",
+                    "EmbeddingGemma 2 已自动配置并启用",
+                    "EmbeddingGemma 2 configured and enabled automatically",
                 )));
+                if !self.gemma_indexing {
+                    self.gemma_indexing = true;
+                    effects.push(HostEffect::TriggerGemmaIndex);
+                }
             }
             Err(_) if cancelled => {
                 self.gemma_status_msg =
@@ -5590,17 +5621,17 @@ mod windows_host {
         GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
         GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW,
         GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IsChild, IsIconic, IsWindow,
-        IsWindowVisible, KillTimer, LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW,
-        OBJID_WINDOW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW,
-        SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WA_INACTIVE,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE,
-        WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
-        WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_NCCREATE,
-        WM_NCDESTROY, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
-        WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+        GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDOK, IsChild, IsIconic, IsWindow,
+        IsWindowVisible, KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+        MB_OKCANCEL, MSG, MessageBoxW, OBJID_WINDOW, PostMessageW, PostQuitMessage,
+        RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+        TranslateMessage, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE,
+        WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
+        WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+        WM_KEYDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_RBUTTONUP,
+        WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -8726,12 +8757,73 @@ mod windows_host {
                         if let Some(path) =
                             SettingsWindow::pick_file_dialog(self.settings_window.hwnd(), title)
                         {
-                            let follow = self.core.borrow_mut().handle_ui_message(
-                                UiToHost::ImportMigration {
-                                    path: Some(path.to_string_lossy().into_owned()),
-                                },
-                            );
-                            self.execute_effects(follow);
+                            match lumen::migrate::import_auto(&path) {
+                                Ok(bundle) => {
+                                    let total = bundle.snippets.len()
+                                        + bundle.quicklinks.len()
+                                        + bundle.folder_aliases.len()
+                                        + bundle.scripts.len();
+                                    if total == 0 {
+                                        self.execute_effects(vec![toast_info(crate::i18n::t(
+                                            &locale,
+                                            "migration.confirm_empty",
+                                        ))]);
+                                    } else {
+                                        let source_label = if bundle.source.trim().is_empty() {
+                                            path.file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| "Lumen".to_string())
+                                        } else {
+                                            bundle.source.clone()
+                                        };
+                                        let confirm_title =
+                                            crate::i18n::t(&locale, "migration.confirm_title");
+                                        let confirm_body = crate::i18n::t_fmt(
+                                            &locale,
+                                            "migration.confirm_body",
+                                            &[
+                                                ("source", &source_label),
+                                                ("snippets", &bundle.snippets.len().to_string()),
+                                                (
+                                                    "quicklinks",
+                                                    &bundle.quicklinks.len().to_string(),
+                                                ),
+                                                (
+                                                    "aliases",
+                                                    &bundle.folder_aliases.len().to_string(),
+                                                ),
+                                                ("scripts", &bundle.scripts.len().to_string()),
+                                            ],
+                                        );
+                                        let title_h = HSTRING::from(confirm_title);
+                                        let body_h = HSTRING::from(confirm_body);
+                                        let resp = unsafe {
+                                            MessageBoxW(
+                                                Some(self.settings_window.hwnd()),
+                                                &body_h,
+                                                &title_h,
+                                                MB_OKCANCEL | MB_ICONINFORMATION,
+                                            )
+                                        };
+                                        if resp == IDOK {
+                                            let follow = self.core.borrow_mut().handle_ui_message(
+                                                UiToHost::ImportMigration {
+                                                    path: Some(path.to_string_lossy().into_owned()),
+                                                },
+                                            );
+                                            self.execute_effects(follow);
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = crate::i18n::t_fmt(
+                                        &locale,
+                                        "migration.error_invalid",
+                                        &[("reason", &err.to_string())],
+                                    );
+                                    self.execute_effects(vec![toast_error(msg)]);
+                                }
+                            }
                         }
                     }
                     HostEffect::PickMigrationExport => {
@@ -11976,7 +12068,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(initial_snap.app_version, env!("CARGO_PKG_VERSION"));
-        assert!(!initial_snap.mft_acceleration_enabled);
+        assert!(initial_snap.mft_acceleration_enabled);
         assert!(!initial_snap.gemma_semantic_enabled);
         assert!(initial_snap.auto_check_updates);
         assert_eq!(initial_snap.update_status.state, "idle");
@@ -13089,8 +13181,18 @@ mod tests {
             })
             .expect("SettingsSnapshot pushed with gemma_status.status_message");
         assert!(
-            pushed_msg.contains("ready") || pushed_msg.contains("就绪"),
+            pushed_msg.contains("automatically") || pushed_msg.contains("自动启用"),
             "unexpected status_message: {pushed_msg}"
+        );
+        assert!(
+            core.settings.gemma_semantic_enabled,
+            "successful Gemma download should auto-enable semantic search"
+        );
+        assert!(
+            dl_effs
+                .iter()
+                .any(|e| matches!(e, HostEffect::TriggerGemmaIndex)),
+            "successful Gemma download should automatically kick off indexing"
         );
 
         let dl_err_effs =

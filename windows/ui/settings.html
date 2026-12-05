@@ -253,12 +253,12 @@
               <div class="card-header">
                 <h2 class="card-title" data-i18n="migration.section_title">迁移与配置同步</h2>
               </div>
-              <p class="note" data-i18n="migration.section_desc">一键从 Alfred / Raycast 导入短语、快捷链接与脚本命令，或导出跨平台 Lumen 配置包在 macOS 与 Windows 间同步（不含 API Key 与本地文件索引）。</p>
+              <p class="note" data-i18n="migration.section_desc">自动迁移短语、快捷链接、目录别名与脚本（不含密钥与索引）。</p>
               <div class="well">
                 <div class="btn-row">
                   <button id="migration-import-btn" class="btn btn-secondary" type="button" data-i18n="migration.import_raycast">导入 Raycast / Alfred…</button>
-                  <button id="migration-export-btn" class="btn btn-secondary" type="button" data-i18n="migration.export_bundle">导出 Lumen 配置包…</button>
-                  <button id="migration-import-bundle-btn" class="btn btn-secondary" type="button" data-i18n="migration.import_bundle">导入 Lumen 配置包…</button>
+                  <button id="migration-export-btn" class="btn btn-secondary" type="button" data-i18n="migration.export_bundle">导出配置包…</button>
+                  <button id="migration-import-bundle-btn" class="btn btn-secondary" type="button" data-i18n="migration.import_bundle">导入配置包…</button>
                 </div>
               </div>
             </article>
@@ -516,6 +516,7 @@
                   <span id="gemma-vram-badge" class="badge" hidden></span>
                 </div>
               </div>
+              <div id="gemma-advice-banner" class="advice-banner" hidden></div>
               <div class="well">
                 <div class="row-between">
                   <div>
@@ -528,15 +529,6 @@
                   </label>
                 </div>
                 <div class="hairline"></div>
-                <div class="gemma-assets-row">
-                  <span class="well-kicker" data-i18n-zh="模型资产与运行时" data-i18n-en="ASSET STATUS">模型资产与运行时</span>
-                  <div class="pill-row">
-                    <span id="gemma-asset-model" class="badge">Text Model (309 MB)</span>
-                    <span id="gemma-asset-projector" class="badge">Image Projector (555 MB)</span>
-                    <span id="gemma-asset-runtime" class="badge">llama-server.exe</span>
-                  </div>
-                </div>
-                <div class="hairline"></div>
                 <div class="split-grid">
                   <div class="metric-box">
                     <span class="metric-label" data-i18n-zh="语义向量分片" data-i18n-en="Semantic Chunks">语义向量分片</span>
@@ -547,22 +539,6 @@
                     <span id="gemma-images-count" class="metric-value">0</span>
                   </div>
                 </div>
-                <div class="hairline"></div>
-                <div class="row-between">
-                  <div>
-                    <label for="gemma-mirror-select" class="row-label" data-i18n-zh="模型下载镜像源" data-i18n-en="Download Mirror">模型下载镜像源</label>
-                    <div class="row-sub" data-i18n-zh="下载受限时可切换至国内镜像，或导入离线模型文件。" data-i18n-en="Switch mirror if downloads are slow, or import local model files offline.">下载受限时可切换至国内镜像，或导入离线模型文件。</div>
-                  </div>
-                  <select id="gemma-mirror-select" class="field-select" aria-label="模型下载镜像源" data-aria-zh="模型下载镜像源" data-aria-en="Model download mirror">
-                    <option value="huggingface">HuggingFace</option>
-                    <option value="hf_mirror" data-i18n-zh="HF-Mirror (国内镜像)" data-i18n-en="HF-Mirror (China Mirror)">HF-Mirror (国内镜像)</option>
-                  </select>
-                </div>
-                <div class="hairline"></div>
-                <div class="path-col">
-                  <div class="well-kicker" data-i18n-zh="本地模型目录" data-i18n-en="LOCAL MODEL DIRECTORY">本地模型目录</div>
-                  <div id="gemma-home-dir" class="mono-path">%LOCALAPPDATA%\Lumen\Gemma2</div>
-                </div>
               </div>
               <div id="gemma-progress-wrap" class="well" hidden>
                 <div class="row-between">
@@ -571,21 +547,53 @@
                 </div>
                 <progress id="gemma-progress-bar" class="progress-bar" max="100" hidden></progress>
               </div>
-              <div class="btn-row">
-                <button id="gemma-index-btn" class="btn btn-primary" type="button" data-i18n-zh="验证并建立索引" data-i18n-en="Verify &amp; Index">验证并建立索引</button>
-                <button id="gemma-download-btn" class="btn btn-secondary" type="button" data-i18n-zh="下载模型" data-i18n-en="Download Models">下载模型</button>
-                <button id="gemma-import-btn" class="btn btn-secondary" type="button" data-i18n-zh="导入本地文件 (.gguf / .zip)" data-i18n-en="Import Local File (.gguf / .zip)">导入本地文件 (.gguf / .zip)</button>
-                <button id="gemma-open-dir-btn" class="btn btn-secondary" type="button" data-i18n-zh="打开目录" data-i18n-en="Open Folder">打开目录</button>
-                <button id="gemma-refresh-btn" class="btn btn-secondary" type="button" data-i18n-zh="刷新" data-i18n-en="Refresh">刷新</button>
+              <div id="gemma-download-confirm" class="well confirm-inline" hidden>
+                <div id="gemma-download-confirm-text" class="note"></div>
+                <div class="btn-row">
+                  <button id="gemma-download-confirm-btn" class="btn btn-primary" type="button" data-i18n="gemma.confirm_download_btn">确认下载并配置</button>
+                  <button id="gemma-download-cancel-confirm-btn" class="btn btn-secondary" type="button" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+                </div>
               </div>
-            </article>
+              <div class="btn-row">
+                <button id="gemma-download-btn" class="btn btn-primary" type="button" data-i18n="gemma.one_click_setup">一键下载并配置</button>
+                <button id="gemma-index-btn" class="btn btn-secondary" type="button" data-i18n-zh="验证并建立索引" data-i18n-en="Verify &amp; Index">验证并建立索引</button>
+              </div>
 
-            <article class="card">
               <details id="local-openai-disclosure" class="disclosure">
-                <summary data-i18n-zh="高级：本地 OpenAI 兼容文本向量后端（Ollama / oMLX）" data-i18n-en="Advanced: Local OpenAI Text Embedding (Ollama / oMLX)">高级：本地 OpenAI 兼容文本向量后端（Ollama / oMLX）</summary>
+                <summary data-i18n="gemma.advanced_title">高级配置（下载源、离线导入、Ollama / oMLX）</summary>
                 <div class="disclosure-body">
-                  <p class="note" data-i18n-zh="可使用本地 Ollama / oMLX 兼容的 /v1/embeddings 接口替代内置模型执行文本语义向量计算（图像向量仍由内置 EmbeddingGemma 2 负责）。" data-i18n-en="Use a local Ollama / oMLX OpenAI-compatible /v1/embeddings endpoint for text semantic vectors (image vectors remain powered by EmbeddingGemma 2).">可使用本地 Ollama / oMLX 兼容的 /v1/embeddings 接口替代内置模型执行文本语义向量计算（图像向量仍由内置 EmbeddingGemma 2 负责）。</p>
                   <div class="well form-stack">
+                    <div class="row-between">
+                      <div>
+                        <label for="gemma-mirror-select" class="row-label" data-i18n-zh="模型下载镜像源" data-i18n-en="Download Mirror">模型下载镜像源</label>
+                        <div class="row-sub" data-i18n="gemma.mirror_auto_desc">默认按系统地区自动选择（中国大陆使用 HF-Mirror，其他地区使用 Hugging Face）。</div>
+                      </div>
+                      <select id="gemma-mirror-select" class="field-select" aria-label="模型下载镜像源" data-aria-zh="模型下载镜像源" data-aria-en="Model download mirror">
+                        <option value="auto" data-i18n="gemma.mirror_auto">自动（按地区选择）</option>
+                        <option value="hf_mirror" data-i18n-zh="HF-Mirror (国内镜像)" data-i18n-en="HF-Mirror (China Mirror)">HF-Mirror (国内镜像)</option>
+                        <option value="huggingface">HuggingFace</option>
+                      </select>
+                    </div>
+                    <div class="hairline"></div>
+                    <div class="gemma-assets-row">
+                      <span class="well-kicker" data-i18n-zh="模型资产与运行时" data-i18n-en="ASSET STATUS">模型资产与运行时</span>
+                      <div class="pill-row">
+                        <span id="gemma-asset-model" class="badge">Text Model (309 MB)</span>
+                        <span id="gemma-asset-projector" class="badge">Image Projector (555 MB)</span>
+                        <span id="gemma-asset-runtime" class="badge">llama-server.exe</span>
+                      </div>
+                    </div>
+                    <div class="path-col">
+                      <div class="well-kicker" data-i18n-zh="本地模型目录" data-i18n-en="LOCAL MODEL DIRECTORY">本地模型目录</div>
+                      <div id="gemma-home-dir" class="mono-path">%LOCALAPPDATA%\Lumen\Gemma2</div>
+                    </div>
+                    <div class="btn-row">
+                      <button id="gemma-import-btn" class="btn btn-secondary" type="button" data-i18n-zh="导入本地文件 (.gguf / .zip)" data-i18n-en="Import Local File (.gguf / .zip)">导入本地文件 (.gguf / .zip)</button>
+                      <button id="gemma-open-dir-btn" class="btn btn-secondary" type="button" data-i18n-zh="打开目录" data-i18n-en="Open Folder">打开目录</button>
+                      <button id="gemma-refresh-btn" class="btn btn-secondary" type="button" data-i18n-zh="刷新" data-i18n-en="Refresh">刷新</button>
+                    </div>
+                    <div class="hairline"></div>
+                    <p class="note" data-i18n-zh="可使用本地 Ollama / oMLX 兼容的 /v1/embeddings 接口替代内置模型执行文本语义向量计算（图像向量仍由内置 EmbeddingGemma 2 负责）。" data-i18n-en="Use a local Ollama / oMLX OpenAI-compatible /v1/embeddings endpoint for text semantic vectors (image vectors remain powered by EmbeddingGemma 2).">可使用本地 Ollama / oMLX 兼容的 /v1/embeddings 接口替代内置模型执行文本语义向量计算（图像向量仍由内置 EmbeddingGemma 2 负责）。</p>
                     <div class="row-between">
                       <label for="embedding-backend-select" class="row-label" data-i18n-zh="文本向量后端" data-i18n-en="Embedding Backend">文本向量后端</label>
                       <select id="embedding-backend-select" class="field-select" aria-label="文本向量后端" data-aria-zh="文本向量后端" data-aria-en="Text embedding backend">

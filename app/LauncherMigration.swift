@@ -211,14 +211,6 @@ struct MigrationSettingsCard: View {
                     .buttonStyle(LumenSecondaryButtonStyle())
                     .disabled(busy)
 
-                    Button(model.tr("migration.import_raycast")) {
-                        runImportPicker()
-                    }
-                    .buttonStyle(LumenSecondaryButtonStyle())
-                    .disabled(busy)
-                }
-
-                HStack(spacing: 8) {
                     Button(model.tr("migration.export_bundle")) {
                         runExportPicker()
                     }
@@ -251,10 +243,30 @@ struct MigrationSettingsCard: View {
         busy = true
         statusText = nil
         isError = false
-        model.importMigrationFile(at: url) { result in
+        model.parseMigrationFile(at: url) { result in
             busy = false
             switch result {
-            case .success(let report):
+            case .success(let bundle):
+                let total = bundle.snippets.count + bundle.quicklinks.count + bundle.folder_aliases.count + bundle.scripts.count
+                guard total > 0 else {
+                    isError = false
+                    statusText = model.tr("migration.confirm_empty")
+                    return
+                }
+                let alert = NSAlert()
+                alert.alertStyle = .informational
+                alert.messageText = model.tr("migration.confirm_title")
+                alert.informativeText = model.tr("migration.confirm_body", [
+                    "source": bundle.source.isEmpty ? url.lastPathComponent : bundle.source,
+                    "snippets": "\(bundle.snippets.count)",
+                    "quicklinks": "\(bundle.quicklinks.count)",
+                    "aliases": "\(bundle.folder_aliases.count)",
+                    "scripts": "\(bundle.scripts.count)",
+                ])
+                alert.addButton(withTitle: model.tr("migration.confirm_action"))
+                alert.addButton(withTitle: model.t("取消", "Cancel"))
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+                let report = model.applyMigrationBundle(bundle)
                 isError = false
                 statusText = model.tr("migration.summary", [
                     "snippets": "\(report.snippets)",

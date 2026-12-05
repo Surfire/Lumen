@@ -10,6 +10,7 @@ import platform
 import random
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -131,7 +132,8 @@ PROFILE_RAM_GIB = {"8gb": "8", "16gb": "16", "64gb": "64"}
 class Session:
     def __init__(self, argv, env=None):
         self.process = subprocess.Popen(argv + ["serve"], stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, text=True, bufsize=1, env=env)
+                                        stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                                        bufsize=1, env=env)
         self.counter = 0
 
     def query(self, text, expected=None):
@@ -336,6 +338,8 @@ def benchmark(ns, work):
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--entries", type=int, default=100000, choices=range(1000, 1000001), metavar="1000–1000000")
     ap.add_argument("--bin", type=Path, default=Path("target/release/lumen"))

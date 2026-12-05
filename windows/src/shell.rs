@@ -316,6 +316,7 @@ pub enum HostEffect {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 fn settings_window_title(is_zh: bool) -> &'static str {
     if is_zh {
         "Lumen 偏好设置"

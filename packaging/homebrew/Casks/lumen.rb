@@ -1,7 +1,7 @@
 cask "lumen" do
   # Synced with Surfire/homebrew-tap Casks/lumen.rb on release.
-  version "0.8.0"
-  sha256 "5270c11600bec059b12513e26b8914845681dac33e752162e62d6dc01c26760e"
+  version "0.9.0"
+  sha256 "79cdd49abb9135f47d50e7d54aad8c1fa8a8090a71e586733af4834a8db56bae"
 
   url "https://github.com/Surfire/Lumen/releases/download/v#{version}/Lumen-macos-arm64.zip"
   name "Lumen"

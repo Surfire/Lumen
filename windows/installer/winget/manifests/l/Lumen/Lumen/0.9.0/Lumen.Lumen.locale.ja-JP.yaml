@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+
+PackageIdentifier: Lumen.Lumen
+PackageVersion: 0.9.0
+PackageLocale: ja-JP
+Publisher: Lumen
+PublisherUrl: https://github.com/Surfire/Lumen
+PublisherSupportUrl: https://github.com/Surfire/Lumen/issues
+Author: Surfire
+PackageName: Lumen
+PackageUrl: https://github.com/Surfire/Lumen
+License: MIT
+LicenseUrl: https://github.com/Surfire/Lumen/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Surfire
+ShortDescription: 高速ネイティブ Rust 全ディスクファイル・文書検索ランチャー。Quick Switch、選択テキスト翻訳、スニペット、ローカル AI を統合。
+Description: |-
+  Lumen は、自社開発の Rust 検索エンジンと軽量 WebView2 UI で構築されたオープンソースの Windows ネイティブ生産性ランチャーです。
+  ミリ秒単位の全ディスク検索、開く／保存ダイアログの Quick Switch フォルダ移動、選択テキストの即時翻訳と Q&A、独立したスニペット集、クリップボード履歴、ウィンドウ分割、ローカル Gemma 2 テキスト・画像検索を備え、OneDrive などのオンライン専用クラウドファイルを誤ってダウンロードしない設計を徹底しています。
+Tags:
+  - 検索
+  - ランチャー
+  - 生産性
+  - ローカル検索
+  - 翻訳
+  - クリップボード
+  - OCR
+  - AI
+ReleaseNotesUrl: https://github.com/Surfire/Lumen/releases/tag/v0.9.0
+ManifestType: locale
+ManifestVersion: 1.6.0

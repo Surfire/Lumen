@@ -265,6 +265,18 @@ mod tests {
             !APP_JS.contains("send({"),
             "app.js must call postToHost(...) rather than undefined send(...)"
         );
+        assert!(
+            APP_JS.contains("renderQaMarkdown("),
+            "app.js must render qa output with Markdown"
+        );
+        assert!(
+            !APP_JS.contains("innerHTML"),
+            "app.js must construct Markdown DOM safely without innerHTML"
+        );
+        assert!(
+            STYLES_CSS.contains(".panel-output-text.is-markdown"),
+            "styles.css must style rendered qa Markdown output"
+        );
 
         for host_type in [
             "\"state_update\"",

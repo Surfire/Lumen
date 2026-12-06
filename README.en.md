@@ -5,8 +5,8 @@
 <h1 align="center">Lumen</h1>
 
 <p align="center">
-  <strong>Everything-speed whole-disk search, Open/Save Quick Switch, and free offline AI — now on macOS &amp; Windows.</strong><br>
-  One shared Rust index core wrapped in true native OS shells (AppKit/SwiftUI on macOS, Win32/WebView2 on Windows)—unifying ~1 ms search across 1.6M+ files, Open/Save folder jumping, Windows Explorer Space QuickLook, continuous PDF &amp; Word previews, cross-app translation, permanent Snippets, and local AI with zero subscriptions.
+  <strong>Everything-speed whole-disk search, zero-cloud local file RAG, and battery-quiet offline AI — on macOS &amp; Windows.</strong><br>
+  One shared Rust index core wrapped in true native OS shells (AppKit/SwiftUI on macOS, Win32/WebView2 on Windows)—unifying ~1 ms search across 1.6M+ files, grounded local folder RAG (Markdown rendering + clickable PDF page jumps), 8GB Low-RAM mode, 8 native languages, instant <code>s:</code>/<code>m:</code> filters, Open/Save Quick Switch, and Windows Explorer Space QuickLook with zero subscriptions.
 </p>
 
 <p align="center">
@@ -40,9 +40,9 @@
   <img src="assets/readme/lumen-hero-en.png" width="100%" alt="Lumen for macOS: instant whole-disk search, Open/Save Quick Switch, selection pass-through, and local AI">
 </p>
 
-| **0.79 ms** · Pinyin &amp; keystroke hits | **144.7 MiB** · For 1.67M real files | **$0 · MIT** · 100% open source, zero sub | **0 silent pulls** · Online cloud files stay safe |
+| **0.79 ms** · Pinyin &amp; keystroke hits | **70.1 MiB** · 500K files on 8GB tier | **8 Locales · MIT** · $0 open source | **0 silent pulls** · Battery-quiet idle |
 | :---: | :---: | :---: | :---: |
-| 6×+ faster p95 than `mdfind`, never stalls | Lean resident memory footprint | No Pro paywalls or cloud lock-in | iCloud / OneDrive placeholders never download unasked |
+| 6×+ faster p95 than `mdfind`; 1.67M in 144.7 MiB | Just 42.6 MiB on Windows x64 (AVX2 SIMD) | 8 native languages &amp; installers, zero paywalls | Strict cloud boundaries; ~265× lower idle CPU |
 
 ---
 
@@ -67,12 +67,13 @@
 
 | Try doing this | What Lumen does immediately |
 | :--- | :--- |
-| Type `Q4 plan pdf`, `xiangmu`, or `vsc` | Multi-keyword search + extension filter, `"exact phrases"`, built-in Chinese pinyin/initials, and app abbreviations |
+| Type `Q4 plan pdf`, `report s:>10mb m:week`, or `vsc` | Multi-keyword search + pinyin/initials, app abbreviations, and **0.28–0.42 ms** `s:` (size) / `m:` (modified) filters with live autocomplete |
+| Press `Tab` on a folder &amp; type `qa summarize this` | **Zero-Cloud Local RAG**: Grounded Q&amp;A over local docs or scanned/image folder inventory with **Markdown rendering** and clickable **`[1] P.12`** PDF jumps |
 | Summon Lumen inside an Open / Save dialog | **Quick Switch**: Pins active Finder / Explorer folders and lets you fuzzy-jump to any folder without overwriting the Save filename |
 | Select text anywhere &amp; type `tr` or `qa` | Auto-attaches active selection (native / Edge &amp; Chrome / Electron &amp; Antigravity) or **60s-fresh** clipboard text; `⌘↵` / `Ctrl+↵` replaces in-place, `⌘⇧⌫` clears context |
 | Press `Tab` on a folder or type `kh quote` | Drill down multi-level folder breadcrumbs (space-safe) or filter by project alias; `⌘K` / `Ctrl+K` copies real files, paths/names, or opens in Terminal |
 | Press `Space` in Windows File Explorer | **Windows-Exclusive QuickLook** (toggleable): macOS-style instant Space preview for images, streaming video, code, Office docs, and continuous PDFs |
-| Type a snippet alias (`ribao` / `sig`) | Dedicated permanent Snippets expand `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}` and paste instantly |
+| Type a snippet alias (`ribao` / `sig`) | Dedicated permanent Snippets expand `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}`; **1-click preview import** from Alfred &amp; Raycast |
 | Type `win`, `cb`, or `img sailboat` | Orientation-aware window tiling with batch restore, private image/file clipboard history with rich previews, and 100% offline image search |
 
 <details>
@@ -84,7 +85,8 @@
 | **`Space`** (results / Win Explorer) | Toggle standalone **Floating Preview Window** auto-scaled to content aspect ratios (also triggers Windows Explorer QuickLook) |
 | **`⌘K` / `Ctrl+K`** | Open Context Actions menu (Copy File, Copy Path/Name, Open in Terminal, Open With, Search in Folder, Linked Media from subtitles) |
 | **`tr:zh Text`** / bare **`tr`** with selection | Streaming inline translation; `↩` copies result, and **`⌘↵` / `Ctrl+↵`** replaces editable frontmost text in place |
-| **`qa Question`** / bare **`qa`** with context | Prompt-only local or custom AI Q&amp;A; press `Esc` anytime to cancel immediately |
+| **`qa Question`** / scoped **`Tab` → `qa`** | Grounded local or custom AI Q&amp;A with **Markdown rendering** (copies clean raw Markdown); folder/file scopes attach zero-hydration citations with clickable `[1] P.12` PDF preview jumps |
+| **`s:>10mb`** / **`m:week`** | Sub-millisecond in-memory file size (`size:`) and modified-time (`modified:today/week/7d`) filters with `Tab`-completable hint pills |
 | **`⌘⇧⌫` / `Ctrl+Shift+Backspace`** | Strip attached context while keeping typed text intact (marked handled so the same clipboard copy never resurrects) |
 | **`img query`** | Explicit cross-modal offline image &amp; semantic document search (top image matches also surface automatically from the main bar) |
 | **`$100 to cny`** / `50 eur in usd` | 0 ms cached FX currency conversion and unit math using daily-refreshed offline rates |
@@ -98,10 +100,10 @@
 ## Six Everyday Workflows Solved in One Bar
 
 ### 01 · Whole-Disk ~1 ms Lookup Without Fighting Spotlight
-- **Custom In-Memory Engine for 1.67M+ Files**: Say goodbye to Spotlight's `mds` stalls and missing hits. Across **1,667,692 real disk items**, lookups fit inside **144.7 MiB** of RAM—returning pinyin initials in **0.79 ms**, Chinese 2-char queries in **0.85–0.93 ms**, and clearing misses in **1.75 ms**.
-- **Built-In Pinyin & Private Local Affinity**: Full pinyin, initials, and shorthand aliases (`vsc`, `ps`, `wx`) work out of the box, paired with hashed local usage learning (zero plaintext paths stored) that ranks active projects above old archives.
+- **~1 ms Across 1.67M Files &amp; Built for 8GB Laptops**: Say goodbye to Spotlight's `mds` stalls. With `x86_64` AVX2/F16C/FMA SIMD and 3 adaptive RAM tiers, **500K files fit inside 70.1 MiB (0.36 ms p50)** on macOS and **42.6 MiB (0.93 ms p50)** on Windows 11, while 1,667,692 real disk items fit in **144.7 MiB** (pinyin initials **0.79 ms**).
+- **Sub-Millisecond Structured Filters &amp; Built-In Pinyin**: Zero extra `stat()` calls power **0.28–0.42 ms** `s:` / `m:` filtering with autocomplete hints, paired with full pinyin/initials, shorthand aliases (`vsc`, `ps`, `wx`), and hashed local usage affinity.
 - **Inspect Any Format Before Opening It**: Press **`⌘Y` / `Ctrl+Y`** for inline preview or **`Space`** for an adaptive floating window—rendering offline Markdown (local images &amp; light/dark media, never hanging on external badges), lock-free cancellable Word/RTF (zero blank stalls on rapid switching), multi-sheet Excel tabs, code, and PDFs (amber-highlighted match pages on macOS, **continuous scrollable &amp; zoomable viewer** on Windows). Windows also brings **Explorer Space QuickLook** (images, streaming video, code, Office, PDF—toggleable in Settings).
-- **True Native Shells on Both OSes (Zero Electron)**: `AppKit / SwiftUI` + `FSEvents` on macOS 14+; `Win32 + WebView2` + `ReadDirectoryChangesW` (multi-drive + optional NTFS MFT acceleration + portable `portable.flag` mode) on Windows 11/10.
+- **True Native Shells &amp; 8 Native Languages (Zero Electron)**: `AppKit / SwiftUI` + `FSEvents` on macOS 14+; `Win32 + WebView2` + `ReadDirectoryChangesW` (auto zero-UAC NTFS MFT acceleration + portable `portable.flag`) on Windows 11/10. Ships in **English, Simplified/Traditional Chinese, Japanese, Korean, French, German, and Spanish** across UI and Windows installer.
 
 ### 02 · Dialog Quick Switch & Tab Folder Scope: Stop Dragging Folders Around
 - **Open / Save Quick Switch**: Summon Lumen inside Chrome, Edge, WeChat, TextEdit, or any macOS file sheet to pin open Finder windows or search folders across your disk—switching paths instantly while keeping your Save filename intact and your clipboard untouched.
@@ -116,13 +118,14 @@
 - **Stored Safely Apart From Clipboard History**: Manage daily updates, email signatures, SQL snippets, and boilerplate replies inside **Settings → Snippets**, saved independently with automatic legacy migration.
 - **Aliases, Live Previews & Dynamic Variables**: Trigger by short alias (`ribao`, `sig`), preview expanded output inline, optionally pin top snippets on an empty bar, and inject single-pass `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}` variables.
 
-### 05 · Free Offline AI & Image Search: Work Disconnected, Search by Visual Memory
-- **1-Click Built-In Gemma 2 or Local `oMLX` / `Ollama`**: Download and checksum-verify **Gemma 2** text and image-search models right inside Settings (Metal on macOS, Vulkan/AVX2 on Windows, HuggingFace, **HF-Mirror**, and offline import supported), or point semantic search and `tr`/`qa` to local `127.0.0.1` **oMLX / Ollama** endpoints while keeping local image search independent.
-- **Find Screenshots by Description**: Run `img query` or natural queries directly from the main bar to retrieve matching local photos and screenshots; indexing automatically paces itself around Mac thermals and battery while skipping `node_modules`, `target`, and `venv` yet protecting `Obsidian`, `Notes`, and `Wiki`.
+### 05 · Zero-Cloud Local File RAG, Visual Search &amp; Battery-Quiet Engine
+- **Local Folder RAG + Markdown Rendering + Clickable PDF Citations**: Tab into any folder (even unindexed) or select local files and run `qa <question>`—retrieving local excerpts in **0.11–0.22 ms** or automatically generating a zero-hydration directory inventory for scanned PDFs/photo folders. Answers render cleanly as **Markdown** (headings, bold, code blocks, tables, highlighted `[1]` citations; copying preserves raw Markdown), and clicking `[1] file.pdf · P.12` jumps straight to that PDF page while blocking cloud downloads and credential files.
+- **1-Click Built-In Gemma 2 or Local `oMLX` / `Ollama`**: Region-aware mirror selection (HuggingFace / **HF-Mirror**, offline import, and Windows GPU/RAM hardware recommendations) sets up **Gemma 2** text &amp; image search (Metal / Vulkan &amp; AVX2) in one click, or points semantic search and `tr`/`qa` to local `127.0.0.1` **oMLX / Ollama** endpoints.
+- **Visual Search + All-Day Battery Silence**: Run `img query` to find screenshots by description. Zero-polling OS power &amp; thermal observers (macOS `PowerStateMonitor`, Windows `WM_POWERBROADCAST` + `EcoQoS`) plus targeted unreadable-directory backoff cut idle watcher CPU by **~265×** (`0%` steady-state idle on both OSes).
 
-### 06 · Built-In Daily Utilities: One Native App Replaces Half a Dozen Plugins
-- **Orientation-Aware Window Tiling (`win`)**: Anti-overlap split layouts adapt automatically across landscape and portrait monitors, complete with one-click batch restore.
-- **Complete Everyday Kit**: Private image/file clipboard history with instant previews (`cb`), prefix-free macOS Dictionary, 0 ms cached FX &amp; unit math (`$100 to cny`), Chrome/Edge/Arc/Brave/Safari bookmarks, opt-in Contacts/Calendar (1-click join links)/Reminders, and verified in-place auto-updates with **Stable / Prerelease channels** and rollback protection.
+### 06 · 1-Click Migration &amp; Built-In Daily Utilities
+- **Migrate From Alfred &amp; Raycast With Preview Confirmation**: Built-in `src/migrate.rs` parses Alfred `.alfredsnippets`/Web Searches, Raycast Snippets/Quicklinks/Scripts, and secret-free `LumenConfigBundle` exports—previewing exact item counts before importing.
+- **Orientation-Aware Tiling (`win`) &amp; Everyday Kit**: Anti-overlap landscape/portrait tiling with batch restore, private image/file clipboard history (`cb`), prefix-free macOS Dictionary, 0 ms cached FX &amp; unit math (`$100 to cny`), multi-browser bookmarks, opt-in Contacts/Calendar/Reminders, and verified in-place auto-updates (**Stable / Prerelease channels**).
 
 ---
 
@@ -186,9 +189,9 @@
 
 ## Verified Benchmarks
 
-> **Reproducible Benchmarks**: All metrics below were recorded on Apple Silicon (M5 Max · 128 GiB) using repository benchmark scripts. Full methodology: [Benchmark Protocol](docs/BENCHMARK.md), [Spotlight Comparison](benchmarks/v0.5.1-spotlight.md), and [1M-File Baseline](benchmarks/v0.4-baseline.md).
+> **Reproducible Benchmarks**: Metrics below were recorded on Apple Silicon (M5 Max · 128 GiB) and Windows 11 (AMD Ryzen 7 5800X · 64 GiB · RTX 4070 Ti SUPER) using repository benchmark scripts. Full methodology: [v0.9 Multi-Profile Low-RAM Matrix](benchmarks/v0.9-matrix.md), [Benchmark Protocol](docs/BENCHMARK.md), [Spotlight Comparison](benchmarks/v0.5.1-spotlight.md), and [1M-File Baseline](benchmarks/v0.4-baseline.md).
 >
-> **Memory Note for 16GB–24GB Macs**: Pure filename search, Quick Switch, previews, and Snippets run **without loading any AI model**—holding 1.67M real files inside **144.7 MiB** RAM (capped at `256 MiB` on Macs under 64 GiB). When optional offline semantic or image search is enabled, vector budgets scale automatically to host physical RAM: text vectors cap at **2.5%** of RAM (~`410 MiB` on 16GB / ~`614 MiB` on 24GB, max `1,024 MiB`), and image vectors cap at **1%** (~`164 MiB` on 16GB / ~`246 MiB` on 24GB, max `512 MiB`).
+> **Memory Note for 8GB–24GB Machines**: v0.9 introduces 3 adaptive tiers (`Low <=10 GiB`, `Balanced`, `High`). Pure filename search, Quick Switch, previews, and Snippets load zero AI models—fitting **500K files inside 70.1 MiB on macOS / 42.6 MiB on Windows** (`8gb` tier) and 1.67M real files in **144.7 MiB**. Optional offline vector caches scale to host RAM (`64 MiB` text / `32 MiB` image on `8gb` tier; `256 / 128 MiB` on `16gb` tier), automatically unload when idle, and throttle silently on battery.
 
 <p align="center">
   <img src="assets/readme/benchmark-chart-en.png" width="96%" alt="Lumen vs Spotlight verified Log10 latency and linear RAM scaling chart">
@@ -207,9 +210,10 @@
 | Workload | Corpus Scale | Measured Result | Real-World Feel |
 | :--- | :--- | :--- | :--- |
 | **Whole-Disk Filename Lookup** | **1,667,692 real disk items** | Pinyin initials **0.79 ms** · Chinese 2-char **0.85–0.93 ms** · Empty miss **1.75 ms** | Instant keystroke response inside **144.7 MiB** RAM |
-| **Synthetic APFS Baselines** | **100,000 / 1,000,000 files** | 100K p95 **<= 0.18 ms** (**31.4 MiB**) · 1M p95 **<= 1.20 ms** (**137.6 MiB**) | **100%** Top-20 accuracy across 4,000 queries |
+| **v0.9 8GB Low-RAM Cross-OS** | **500,000 files (`8gb` tier)** | macOS **70.1 MiB / 0.36 ms** · Windows 11 `x64` **42.6 MiB / 0.93 ms** (AVX2) | 100% Top-20 recall on 8GB laptops |
+| **Structured Filters &amp; Local RAG** | **100K files / 200 bilingual docs** | `s:`/`m:` filters **0.28–0.42 ms** · Local RAG recall **0.11–0.22 ms** | Zero `stat()`, zero cloud pulls |
 | **Large-Scale Vector Scoring** | **699,050 × 768 vectors** | **5.65 ms** median (**38× faster**), vector RAM halved to **1,024 MiB** | Millisecond semantic recall at scale |
-| **Large Office &amp; Quiet Indexing** | **21 MB `.pptx` / 1.67M corpus** | 21 MB deck extracted in **11.8 ms** (**10.7 MiB** peak RAM); model RAM cut **>50%** | Fast deck ingestion, quiet background pacing |
+| **v0.9 Battery &amp; Idle Efficiency** | **20 GB / 1.7M-item live DB** | Watcher idle CPU cut **~265×** (`0%` steady); `IDLEW` `491 → 14`; cold `status` **1.37s** | Silent `0%` steady idle on macOS &amp; Windows |
 
 ---
 

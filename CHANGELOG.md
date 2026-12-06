@@ -1,5 +1,24 @@
 # 更新记录
 
+## 0.9.0（build 63 · 正式版）
+
+- **零云端回源本地文件 RAG 问答 + Markdown 排版渲染 + 可点击引用跳转（macOS & Windows 双端）**：
+  - 在 `Tab` 进入目录作用域或选中本地文件时直接输入 `qa <问题>`，共享 Rust 检索引擎 `src/rag.rs` 仅召回本地已索引正文（FTS5 + 中文双字，中位耗时 `0.11–0.22 ms`）或安全只读未建正文索引的本地文档（Markdown / 文本 / 代码 / Office / PDF 页码），严守 `SF_DATALESS` / OneDrive 占位符零云端回源与凭据文件硬阻断。
+  - **支持扫描版 PDF / 图库目录清单兜底与概览补全**：当目标目录内无可读文档正文时，自动生成零云端下载、过滤凭据的结构化目录清单引用（`scope_inventory`），让 `qa 总结一下目录内容` 准确概括文件结构与类型；点击 `[1] 文件名 · P.12` 直接打开内嵌预览并跳转到对应 PDF 页码，点击目录引用胶囊直接打开该文件夹。
+  - **`qa` 输出默认 Markdown 渲染（零 WebView 开销 / 零 `innerHTML`）**：macOS 在原生 `NSTextView`（`QaMarkdownRenderer`）实时渲染多级标题、粗斜体（含中英/Emoji 紧邻加粗）、分隔线、列表、引用块、代码块、表格与 `[1]` 溯源引用高亮；Windows WebView2 以纯 DOM 同等对齐并严守严格 CSP；`↵ 复制` 仍保留干净 Markdown 原文。
+- **macOS & Windows 双端电池模式深度能耗优化**：
+  - **彻底根除受限目录触发的 42 秒全盘对账死循环**：将 `entries_unreadable` 受限目录与事件流溢出解耦为微秒级定向退避重试（AC 最长 30 分钟 / 电池最长 60 分钟，退避期屏蔽子路径冗余 FSEvents）；优化 FSEvents 合并与 `WatchStop` 0Hz 空闲等待；真机实测 `lumen watch` 空闲 CPU 降低约 **265×**（`0.0%` 稳态，`NI=10`）、`Lumen.app` 空闲唤醒（`IDLEW`）下降 **97%**（`491 → 14`），Windows 活动 RDP 稳态空闲 CPU **`0%`**（EcoQoS + `BelowNormal`）。
+  - **零轮询电源/温控自适应与 `status()` 提速 2.27×**：新增 macOS `PowerStateMonitor` 与 Windows `WM_POWERBROADCAST` 监听，在电池/低电量/机身偏热时自动收敛并发、暂缓重型向量/图像构建并收紧模型空闲卸载时长；新增 `item_unverified` 局部覆盖索引、`CROSS JOIN` 优化与代次缓存，20 GB 生产库冷 `status` 由 `3.10s` 降至 `1.37s`；macOS 设置页新增条件式「完全磁盘访问权限」一键引导。
+- **8 GB 低内存三档硬件预算、`x86_64` AVX2 SIMD 与 Windows 默认 NTFS MFT 加速**：
+  - 新增 `Low (<= 10 GiB)` / `Balanced` / `High` 三档自适应内存预算与闲置向量自动回收，补齐 `x86_64` 运行时探测 AVX2/SSE2/F16C/FMA SIMD 内核；实测 `8gb` 低配档 50 万文件热态常驻仅 **70.1 MiB**（macOS, p50 `0.36 ms`）/ **42.6 MiB**（Windows, p50 `0.93 ms`），详见 [`benchmarks/v0.9-matrix.md`](benchmarks/v0.9-matrix.md)。
+  - Windows 合并扫描内核句柄打开并将并发提至 8 线程（`8gb` 档 4 线程），默认自动启用零 UAC 的 NTFS MFT 加速并在普通权限下静默回退至并行 `FindFirstFileExW`。
+- **双端统一 8 语国际化与 8 语 Windows 安装器（Issue #26）**：
+  - 建立单一事实源 `locales/*.json`（覆盖 English、简体中文、繁體中文、日本語、한국어、Français、Deutsch、Español 共 8 语，零回退）与 CI 门禁 `scripts/check-i18n.py`，同步上线 Windows 8 语自动匹配安装向导与 8 语 Winget 清单。
+- **亚毫秒级 `s:` / `m:` 快捷过滤补全、Alfred/Raycast 一键迁移与设置体验打磨**：
+  - 零额外 `stat` 采集文件大小，支持 `s:` / `size:` 与 `m:` / `modified:` 内存态过滤（p50 `0.28–0.42 ms`）与代码补全式悬浮提示条，以及可选空面板最近文件。
+  - 新增共享迁移引擎 `src/migrate.rs`，支持导入前预览确认地一键迁移 Alfred / Raycast 短语、快捷链接与脚本及跨平台无密钥配置包。
+  - 双端支持按地区自动选源（国内默认 `HF-Mirror`）与 Windows 硬件推荐、清晰展示图像增量索引总数（不归零）、并将「单文件排查诊断」统一收纳进「状态与关于 → 高级维护」。
+
 ## 0.9.0-rc.4（build 62）
 
 - **macOS & Windows 双端电池模式深度能耗优化（P0/P1/P2）**：

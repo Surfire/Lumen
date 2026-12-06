@@ -36,14 +36,18 @@ Open **System Settings → Keyboard → Keyboard Shortcuts → Spotlight** and u
 ## 2. Search, Indexing & Previews
 
 ### Q6: Why isn't a specific file showing up—or why does its filename match but not its text?
-1. **Run built-in Single-File Diagnostics**: Open **Settings → Status & About → Diagnostics** and pick the file. Lumen reports the exact reason (excluded by scope rule, online-only cloud placeholder, size limit, or not inside a content-indexed folder).
+1. **Run built-in Single-File Diagnostics**: Open **Settings → Status & About → Advanced Maintenance → Single-File Diagnostics** (tucked inside Advanced Maintenance since v0.9.0) and pick the file. Lumen reports the exact reason (excluded by scope rule, online-only cloud placeholder, size limit, or not inside a content-indexed folder).
 2. **Filename vs. Content Scope**: Filenames are indexed across your home folder automatically; **full-text & semantic indexing require explicitly adding document folders under Settings → Index**.
 3. **Source Code Toggle**: Full-text code indexing (`.rs`, `.py`, `.ts`, `.json`, etc.) is off by default—enable **Include Source Code** under **Settings → Index** if needed.
 4. **Hidden Folders**: `scope_policy_v6` covers curated IM download folders and 14 Coding Harness output directories by default; other non-sensitive hidden folders can be added manually under **Settings → Index**.
 
-### Q7: How much RAM does Lumen use on a 16 GB Mac or Windows PC?
-- **Without AI models**: Pure whole-disk search, previews, Quick Switch, Snippets, and tiling load **zero AI models**, holding 1.67M real files in **~144.7 MiB** RAM.
-- **With optional local AI**: Vector caches automatically cap at **2.5%** of physical RAM for text (~`410 MiB` on 16 GB) and **1%** for images (~`164 MiB` on 16 GB), with thermal throttling in the background.
+### Q7: How much RAM and battery does Lumen use on an 8 GB / 16 GB laptop?
+- **3-Tier Low-RAM Budgets (v0.9.0)**: Without AI models loaded, the 8 GB tier fits 500K files into **`70.1 MiB`** on macOS (`0.36 ms` p50) and **`42.6 MiB`** on Windows x64 (`0.93 ms` p50), while 1.67M real files stay in **~`144.7 MiB`**.
+- **Battery-Quiet Idle (`0%` Steady CPU)**: Zero-polling power & thermal observers + targeted unreadable-directory backoff + Windows `EcoQoS` cut idle background CPU by **~`265×`** on macOS (`0%` steady on both platforms). If macOS encounters TCC-protected directories, use the conditional 1-click **Full Disk Access** banner in Settings.
+- **With Optional Local AI**: Compact `f16` vector caches scale to physical RAM (2.5% text / 1% image) and auto-unload when idle.
+
+### Q7.5: After updating, I saw Image Search indexing progress—did I lose my existing image index?
+**No!** On restart, Lumen only checks for newly added or modified images incrementally. Since v0.9.0, Settings explicitly shows **`Indexed N images · +M new this pass`**, confirming your existing local visual vectors remain intact.
 
 ### Q8: Will Lumen silently download my online-only iCloud Drive or OneDrive files?
 **Never.** Kernel-level guards (`SF_DATALESS` + `IOPOL_VFS_MATERIALIZE_DATALESS_FILES_OFF` on macOS; Win32 recall/offline attributes and reparse tags on Windows) prevent silent hydration across indexing, search, copy, and passive preview. Files only download if you explicitly confirm previewing a placeholder (and macOS shows a cancellable progress ring).
@@ -75,7 +79,7 @@ The shared Rust core includes the `lumen` CLI for diagnostics, scripting, and be
 | :--- | :--- |
 | `lumen index --root <dir>` | Build or update the local index for a root folder |
 | `lumen watch` | Run the live incremental filesystem watcher |
-| `lumen query "<text>"` | Query filenames, content, or semantics from CLI (`--mode semantic`, `--gemma`) |
+| `lumen query "<text>"` | Query filenames, content, or semantics from CLI (`s:`/`m:`/`kind:`, `--mode semantic`, `--gemma`) |
 | `lumen status` | Show index counts, watcher health, content & Gemma coverage |
 | `lumen diagnose <path>` | Explain why a specific file is included, excluded, or skipped |
 | `lumen content-scope` / `preview-content-scope` | Manage or dry-run content scopes and noise-subfolder hints |

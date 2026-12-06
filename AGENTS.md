@@ -72,3 +72,14 @@ cargo test --manifest-path windows/Cargo.toml --locked
 - On Windows, verify packaging with `scripts/build-win-installer.ps1` and perform live desktop/RDP GUI interaction checks before releasing.
 - Keep all existing comments/docstrings unrelated to your changes intact.
 - Never `git push` or touch unrelated branches (`lumen/*`).
+
+### Release Readiness & Publishing Gate (`docs/RELEASING.md`)
+
+Before cutting any RC or GA release (NEVER auto-tag or auto-publish without explicit user confirmation):
+
+```sh
+python3 -B scripts/check-release-readiness.py --version <X.Y.Z>
+```
+
+- Follow every step in `docs/RELEASING.md` (8-manifest version/build parity, `CHANGELOG.md`, dual-platform gates, and for GA: `README.md`/`README.en.md`, `site/`, `wiki/*.md`, and user sign-off).
+- After a GA tag publishes, sync the live GitHub Wiki (`sh scripts/sync-wiki.sh --push`), add the Winget `<X.Y.Z>` manifests + sync `packaging/homebrew/Casks/lumen.rb` with the real `SHA256SUMS.txt` hashes, and confirm green with `python3 -B scripts/check-release-readiness.py --version <X.Y.Z> --post-release`.

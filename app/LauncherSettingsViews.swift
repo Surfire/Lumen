@@ -27,7 +27,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .quicklinks: return model.t("搜索别名与常用网页", "Aliases & web shortcuts")
         case .snippets: return model.t("固定短语与变量模板", "Saved phrases & templates")
         case .scripts: return model.t("本地脚本与快捷指令", "Local scripts & Shortcuts")
-        case .advanced: return model.t("监听、诊断、更新与版本", "Watch, diagnostics & updates")
+        case .advanced: return model.t("监听、统计、更新与维护", "Watch, status & maintenance")
         }
     }
 
@@ -222,6 +222,7 @@ struct LauncherSettings: View {
     let chooseDirectories: (ScopeFolders) -> Void
     let chooseDiagnosticFile: () -> Void
     @State private var confirmRebuild = false
+    @State private var advancedMaintenanceExpanded = false
     @FocusState private var sidebarFocus: SettingsPage?
 
     private var page: SettingsPage { session.page ?? .general }
@@ -440,8 +441,8 @@ struct LauncherSettings: View {
             LumenSettingsHeader(
                 kicker: "STATUS & ABOUT",
                 title: model.t("状态与关于", "Status & About"),
-                description: model.t("文件监听健康状态、索引统计、单文件诊断与软件更新。",
-                                     "File watching health, index counts, single-file diagnostics, and updates.")
+                description: model.t("文件监听健康状态、索引统计、软件更新与高级维护。",
+                                     "File watching health, index counts, software updates, and advanced maintenance.")
             )
         }
     }
@@ -639,7 +640,22 @@ struct LauncherSettings: View {
 
     // MARK: - Index & Scope
 
+    @ViewBuilder private var fullDiskAccessGuidance: some View {
+        let unreadable = indexStatus.indexReport?.entries_unreadable ?? 0
+        let unverified = indexStatus.indexReport?.unverified ?? 0
+        if unreadable > 0 || unverified > 0 {
+            FullDiskAccessBanner(
+                model: model,
+                unreadableCount: unreadable,
+                unverifiedCount: unverified,
+                openSettings: { NSWorkspace.shared.open(FullDiskAccessBanner.settingsURL) }
+            )
+        }
+    }
+
     @ViewBuilder private var indexAndPrivacy: some View {
+        fullDiskAccessGuidance
+
         LumenSettingsCard(
             title: model.t("内容与语义目录", "Content & Semantic Folders"),
             icon: "doc.text.magnifyingglass",
@@ -882,6 +898,10 @@ struct LauncherSettings: View {
                     LauncherImageSettings(launcher: model, images: images)
                         .font(.system(size: 12.5))
                 }
+                if indexStatus.powerDeferred && (embeddingResumable || imagePending) {
+                    note(model.t("低电量模式或机身偏热时已暂缓后台语义与图像索引，恢复供电或降温后将自动继续。",
+                                 "Background semantic and image indexing is paused during Low Power Mode or high thermal load and will resume automatically."))
+                }
                 if let notice = indexStatus.embeddingNotice {
                     NoticeView(model: model, notice: notice)
                 }
@@ -906,13 +926,15 @@ struct LauncherSettings: View {
                                 model.buildEmbeddings()
                             } else if model.embeddingState != .running && imageResumable && imagePending {
                                 images.clearFailure()
-                                images.build()
+                                images.build(existingVectors: indexStatus.imageCoverage?.vectors)
                             }
                         }
                         .buttonStyle(LumenPrimaryButtonStyle())
                         .accessibilityIdentifier("settings.content.resume")
                     } else if imageResumable {
-                        Button(model.t("建立或刷新图像索引", "Build or Refresh Image Index")) { images.build() }
+                        Button(model.t("建立或刷新图像索引", "Build or Refresh Image Index")) {
+                            images.build(existingVectors: indexStatus.imageCoverage?.vectors)
+                        }
                             .buttonStyle(LumenSecondaryButtonStyle())
                             .accessibilityIdentifier("settings.content.images")
                     }
@@ -1047,7 +1069,7 @@ struct LauncherSettings: View {
             icon: "photo.on.rectangle.angled",
             trailing: {
                 if images.building {
-                    LumenStatusPill(text: model.t("已处理 \(images.checked) 张", "Prepared \(images.checked)"),
+                    LumenStatusPill(text: images.progressPillText(reportedVectors: vectors, chinese: model.zh),
                                     color: SettingsTheme.amber)
                 } else if ready {
                     LumenStatusPill(text: model.t("已就绪", "Ready"), color: SettingsTheme.green)
@@ -1072,12 +1094,13 @@ struct LauncherSettings: View {
             }
 
             LumenSettingsWell(padding: 10) {
+                let liveVectors = images.liveVectors(reported: vectors)
                 LumenSettingsRow(
                     label: model.t("已索引图像向量", "Indexed Images"),
                     value: images.building
-                        ? model.t("已处理 \(images.checked) 张", "Prepared \(images.checked)")
+                        ? images.progressDescription(reportedVectors: vectors, chinese: model.zh)
                         : model.t("\(vectors.formatted()) 张", "\(vectors.formatted()) images"),
-                    statusColor: vectors > 0 ? SettingsTheme.green : SettingsTheme.textSecondary
+                    statusColor: liveVectors > 0 ? SettingsTheme.green : SettingsTheme.textSecondary
                 )
             }
 
@@ -1286,6 +1309,7 @@ struct LauncherSettings: View {
                         }
                     }
                 }
+                fullDiskAccessGuidance
             } else {
                 LumenSettingsWell(padding: 10) {
                     Text(indexStatus.indexPhase == .checking ? model.activityTitle
@@ -1295,8 +1319,6 @@ struct LauncherSettings: View {
                 }
             }
         }
-
-        diagnostics
 
         about
     }
@@ -1309,11 +1331,16 @@ struct LauncherSettings: View {
         return indexStatus.gemmaCoverage?.documents_enabled == true ? "EmbeddingGemma 2" : model.t("未开启正文", "Documents off")
     }
 
-    private var diagnostics: some View {
-        LumenSettingsCard(title: model.t("单文件排查诊断", "File Diagnostics"), icon: "magnifyingglass.circle") {
+    private var diagnosticsContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 12) {
-                note(model.t("检查所选文件的名称、正文和语义索引状态。",
-                             "Check the name, text, and semantic coverage of a selected file."))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.t("单文件排查诊断", "File Diagnostics"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(SettingsTheme.textPrimary)
+                    note(model.t("检查所选文件的名称、正文和语义索引状态。",
+                                 "Check the name, text, and semantic coverage of a selected file."))
+                }
                 Spacer(minLength: 12)
                 Button(model.t("选取文件…", "Choose File…"), action: chooseDiagnosticFile)
                     .buttonStyle(LumenSecondaryButtonStyle())
@@ -1403,24 +1430,32 @@ struct LauncherSettings: View {
 
             LumenSettingsHairline()
 
-            DisclosureGroup(model.t("高级维护", "Advanced Maintenance")) {
-                VStack(alignment: .leading, spacing: 8) {
-                    note(model.t("按当前已生效的范围重新扫描，保留未应用的设置草稿。",
-                                 "Rescan the currently saved scope. Unapplied edits stay in their draft."))
-                    Button(model.t("重建索引…", "Rebuild Index…")) { confirmRebuild = true }
-                        .buttonStyle(LumenSecondaryButtonStyle())
-                        .disabled(!session.canRebuild)
-                        .confirmationDialog(model.t("按当前范围重建索引？", "Rebuild the Index Using the Saved Scope?"),
-                                            isPresented: $confirmRebuild, titleVisibility: .visible) {
-                            Button(model.t("重建", "Rebuild")) { model.rebuildSavedIndex() }
-                            Button(model.t("取消", "Cancel"), role: .cancel) {}
-                        }
+            DisclosureGroup(model.t("高级维护", "Advanced Maintenance"), isExpanded: $advancedMaintenanceExpanded) {
+                VStack(alignment: .leading, spacing: 12) {
+                    diagnosticsContent
+                    LumenSettingsHairline()
+                    VStack(alignment: .leading, spacing: 8) {
+                        note(model.t("按当前已生效的范围重新扫描，保留未应用的设置草稿。",
+                                     "Rescan the currently saved scope. Unapplied edits stay in their draft."))
+                        Button(model.t("重建索引…", "Rebuild Index…")) { confirmRebuild = true }
+                            .buttonStyle(LumenSecondaryButtonStyle())
+                            .disabled(!session.canRebuild)
+                            .confirmationDialog(model.t("按当前范围重建索引？", "Rebuild the Index Using the Saved Scope?"),
+                                                isPresented: $confirmRebuild, titleVisibility: .visible) {
+                                Button(model.t("重建", "Rebuild")) { model.rebuildSavedIndex() }
+                                Button(model.t("取消", "Cancel"), role: .cancel) {}
+                            }
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 8)
             }
             .font(.system(size: 12.5, weight: .medium))
             .foregroundStyle(SettingsTheme.textSecondary)
+            .onChange(of: indexStatus.fileDiagnosis) { _, next in
+                if case .idle = next { return }
+                advancedMaintenanceExpanded = true
+            }
 
             LumenSettingsHairline()
 

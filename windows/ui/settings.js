@@ -283,6 +283,7 @@
     aboutScanBar: document.getElementById("about-scan-bar"),
     aboutIndexMsgWrap: document.getElementById("about-index-msg-wrap"),
     aboutIndexMsg: document.getElementById("about-index-msg"),
+    aboutAdvancedMaintenance: document.getElementById("about-advanced-maintenance"),
     diagnosisPickBtn: document.getElementById("diagnosis-pick-btn"),
     diagnosisResultWell: document.getElementById("diagnosis-result-well"),
     diagnosisPath: document.getElementById("diagnosis-path"),
@@ -2407,6 +2408,9 @@
       return;
     }
     dom.diagnosisResultWell.hidden = false;
+    if (dom.aboutAdvancedMaintenance) {
+      dom.aboutAdvancedMaintenance.open = true;
+    }
     dom.diagnosisPath.textContent = diag.path || "";
 
     const n = diagnosisLabel(diag.name);

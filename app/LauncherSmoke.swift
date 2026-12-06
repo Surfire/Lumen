@@ -7304,6 +7304,22 @@ final class LauncherSmoke {
                   ragPayload?.citations.first?.name == "phase2-tab-child.txt" &&
                   (ragPayload?.prompt_context.contains("Phase 2 scoped child") == true),
                   "folder RAG retrieve failed for unindexed summary query: \(String(describing: ragPayload))")
+        // 1c. Folder with only scanned PDF (no text layer) + image yields a directory inventory citation.
+        let scannedFolder = corpus.appendingPathComponent("Phase2ScannedFolder", isDirectory: true)
+        try fm.createDirectory(at: scannedFolder, withIntermediateDirectories: true)
+        try Data("%PDF-1.4\n%%EOF\n".utf8).write(to: scannedFolder.appendingPathComponent("scan-only.pdf"))
+        try Data(Self.minimalPNG()).write(to: scannedFolder.appendingPathComponent("photo.png"))
+        let scannedScope = LauncherFileQuery.normalizedDirectoryScope(IndexScope.folderPath(scannedFolder))
+        let scannedRag: RagContextPayload? = await withCheckedContinuation { cont in
+            app.engine.retrieveRagContext(query: "总结一下目录内容", scopeDir: scannedScope, files: []) { payload in
+                cont.resume(returning: payload)
+            }
+        }
+        try check(scannedRag?.citations.count == 1 &&
+                  scannedRag?.citations.first?.matched_by == "scope_inventory" &&
+                  (scannedRag?.prompt_context.contains("scan-only.pdf") == true) &&
+                  (scannedRag?.prompt_context.contains("photo.png") == true),
+                  "folder RAG directory inventory fallback failed: \(String(describing: scannedRag))")
         // First Escape clears the qa query text while preserving DirectoryScope.
         try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
         try check(model.activeScopedDirectory == normalizedTabScope && field.string.isEmpty,
@@ -10040,6 +10056,35 @@ final class LauncherSmoke {
         try check(freshnessBridge.capture(pid: testPID, bundleIdentifier: "com.test.app", appName: "App", pasteboard: freshPB)
                   == .clipboardText(text: "second fresh copy"),
                   "new copy after handled changeCount did not clear suppression")
+
+        // PowerStateMonitor adaptive cadence & heavy-work deferral policy.
+        let acCadence = PowerStateMonitor.clipboardCadence(onBattery: false, lowPowerMode: false)
+        let battCadence = PowerStateMonitor.clipboardCadence(onBattery: true, lowPowerMode: false)
+        let lpmCadence = PowerStateMonitor.clipboardCadence(onBattery: true, lowPowerMode: true)
+        try check(acCadence.interval < battCadence.interval && battCadence.interval < lpmCadence.interval,
+                  "PowerStateMonitor clipboard cadence did not scale down on battery / Low Power Mode")
+        try check(!PowerStateMonitor.shouldDeferHeavyWork(lowPowerMode: false, thermalState: .nominal) &&
+                  !PowerStateMonitor.shouldDeferHeavyWork(lowPowerMode: false, thermalState: .fair) &&
+                  PowerStateMonitor.shouldDeferHeavyWork(lowPowerMode: true, thermalState: .nominal) &&
+                  PowerStateMonitor.shouldDeferHeavyWork(lowPowerMode: false, thermalState: .serious),
+                  "PowerStateMonitor heavy-work deferral policy mismatch")
+        try check(PowerStateMonitor.semanticIdleSeconds(physicalMemory: 32 * 1024 * 1024 * 1024, onBattery: true, lowPowerMode: false) == 90 &&
+                  PowerStateMonitor.semanticIdleSeconds(physicalMemory: 32 * 1024 * 1024 * 1024, onBattery: false, lowPowerMode: true) == 60,
+                  "PowerStateMonitor semantic idle timeout did not tighten on battery / Low Power Mode")
+        // Incremental image indexing must keep existing vector totals visible instead of resetting to 0.
+        let incrementalZh = LauncherImageSearch.formatProgressDescription(
+            liveVectors: 22156, addedInBuild: 65, checkedInBuild: 200, chinese: true
+        )
+        let checkingEn = LauncherImageSearch.formatProgressDescription(
+            liveVectors: 22091, addedInBuild: 0, checkedInBuild: 64, chinese: false
+        )
+        let firstBuildZh = LauncherImageSearch.formatProgressDescription(
+            liveVectors: 0, addedInBuild: 0, checkedInBuild: 16, chinese: true
+        )
+        try check(incrementalZh.contains("22,156") && incrementalZh.contains("65") &&
+                  checkingEn.contains("22,091") && checkingEn.contains("64") &&
+                  firstBuildZh.contains("16"),
+                  "LauncherImageSearch incremental progress lost existing vector count: zh=\(incrementalZh), en=\(checkingEn)")
 
         // Electron / Chromium NativeSelectionAXAdapter regressions (AXManualAccessibility wake-up,
         // AXSelectedTextMarkerRange, AXSelectedTextRange, ancestor & window AXWebArea fallback, AXSecureTextField guard).

@@ -317,9 +317,10 @@ pub(super) fn coverage(conn: &Connection) -> Result<ContentCoverage> {
         return Ok(ContentCoverage::default());
     }
     // Scope reconciliation and the watcher keep jobs inside explicit roots.
+    // Force `content_job` as the outer loop so SQLite never full-scans `item`.
     Ok(conn.query_row(
         "SELECT count(*)-count(j.stamp),count(j.stamp),count(*)
-        FROM content_job j JOIN item i ON i.id=j.item_id WHERE i.availability IN ('local','provider_metadata_only')",
+        FROM content_job j CROSS JOIN item i ON i.id=j.item_id WHERE i.availability IN ('local','provider_metadata_only')",
         [],
         |r| {
             Ok(ContentCoverage {
@@ -338,11 +339,25 @@ const JOBS_TOP: JobPosition = (i64::MAX, i64::MIN);
 /// After the oldest job.
 const JOBS_END: JobPosition = (i64::MIN, i64::MAX);
 /// Dynamic worker count for in-process extraction of resident text and Office files.
+fn parallel_workers_for(cpus: usize, on_battery: bool, low_power: bool) -> usize {
+    if low_power {
+        return 1;
+    }
+    if on_battery {
+        return cpus.clamp(1, 2);
+    }
+    cpus.clamp(4, 16)
+}
+
 fn parallel_workers() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
-    cpus.clamp(4, 16)
+    parallel_workers_for(
+        cpus,
+        crate::platform::on_battery_power(),
+        crate::platform::low_power_mode(),
+    )
 }
 
 fn parse_position(raw: &str) -> Option<JobPosition> {
@@ -780,6 +795,7 @@ fn extract_parallel(coverage: &Coverage, jobs: &[Job]) -> Vec<Result<Option<Upda
     std::thread::scope(|threads| {
         for _ in 0..workers {
             threads.spawn(|| {
+                crate::platform::set_background_thread_priority();
                 #[cfg(target_os = "macos")]
                 let guard = platform::NoMaterialization::enter();
                 loop {
@@ -1868,7 +1884,10 @@ mod tests {
             ),
             Some("noise_dir")
         );
-        assert!((4..=16).contains(&parallel_workers()));
+        assert!((4..=16).contains(&parallel_workers_for(8, false, false)));
+        assert_eq!(parallel_workers_for(8, true, false), 2);
+        assert_eq!(parallel_workers_for(8, false, true), 1);
+        assert!((1..=16).contains(&parallel_workers()));
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -1,5 +1,18 @@
 # 更新记录
 
+## 0.9.0-rc.4（build 62）
+
+- **macOS & Windows 双端电池模式深度能耗优化（P0/P1/P2）**：
+  - **彻底根除受限目录触发的 42 秒全盘对账死循环**：在 `src/index.rs` 与 `src/watch.rs` 将无法访问的受限目录（如 TCC 保护容器）与事件流溢出解耦，改为微秒级定向退避重试（AC 最长 30 分钟 / 电池最长 60 分钟，退避期屏蔽子路径冗余 FSEvents）；移除 FSEvents `NO_DEFER`、将合并延迟提升至 `0.6s`、队列扩至 `32,768` 并降级至 `QOS_CLASS_UTILITY`；使用 `WatchStop` 条件变量替代轮询等待，实现空闲态 0Hz 唤醒与 `<1ms` 退出。
+  - **电池 / 低电量模式 / 机身发热自适应降频与零轮询电源监听**：新增 macOS `PowerStateMonitor`（`IOPSNotification` + `Low Power Mode` + `thermalState` 零轮询监听）与 Windows `WM_POWERBROADCAST (PBT_APMPOWERSTATUSCHANGE)` + `EcoQoS`（`THREAD_PRIORITY_BELOW_NORMAL`）；在电池/低电量模式自动收敛后台扫描与正文提取并发、暂停重型语义/图像自动构建、收紧语义模型空闲卸载时长，并将剪贴板/上下文双 0.5s 定时器收敛为 `changeCount` 短路优先的单一自适应调度。
+  - **修复 `gemma.limited` 误判持续刷库与 SQLite `status()` 加速 2.27×**：修复 `setupIncomplete` 在 `gemmaCoverage?.limited == true` 达到上限时持续触发后台 `status()` 的缺陷，新增 `item_unverified` 局部覆盖索引、`CROSS JOIN` 消除全表扫描，并在常驻 `SearchSession` 中按代次缓存 `status()` 结果。
+  - **macOS 设置页条件式「完全磁盘访问权限」引导**：仅在检测到 `entries_unreadable > 0` 或 `unverified > 0` 时于「索引」与「状态与关于」展示引导横幅，一键直达系统设置 `Privacy_AllFiles`。
+- **目录 RAG 问答升级（支持扫描版 PDF / 图片目录清单兜底与概览补全）**：
+  - 升级 `src/rag.rs`：当目标目录内不存在可提取正文的文档（如全为无文本层扫描 PDF、证件照/图片或仅云端占位文件）时，安全生成零云端回源、硬阻断凭据文件的结构化目录清单引用（`scope_inventory`），让 `qa 总结一下目录内容` 能准确汇总目录结构、文件名与数量，点击目录引用胶囊直接打开对应文件夹；同时优化概览类提问在命中少量关键词时的多文档补全。
+- **以文搜图增量进度提示清晰化与「单文件排查诊断」收纳**：
+  - 修复 macOS 图像增量索引运行期间隐藏已有向量总数、从 `0` 显示“已处理 N 张”造成的“误以为清空重跑”问题，改为明确展示 `已索引 28,576 张 · 本轮新增 +N 张` / 检查新增状态。
+  - 双端将「状态与关于」中的「单文件排查诊断」统一收纳至「高级维护」折叠区，并在触发文件诊断后自动展开展示结果。
+
 ## 0.9.0-rc.3（build 61）
 
 - **全面修复并升级文件夹 RAG 问答端到端链路（macOS & Windows 双端）**：

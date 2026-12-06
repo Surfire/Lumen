@@ -98,6 +98,18 @@ struct SystemPowerStatus {
     battery_full_life_time: u32,
 }
 
+#[repr(C)]
+struct ThreadPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+const THREAD_POWER_THROTTLING_INFO_CLASS: i32 = 1;
+const THREAD_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+const THREAD_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub(crate) fn CreateFileW(
@@ -147,6 +159,14 @@ unsafe extern "system" {
     fn FindNextFileW(find_file: RawHandle, find_file_data: *mut Win32FindDataW) -> i32;
     fn FindClose(find_file: RawHandle) -> i32;
     fn GetSystemPowerStatus(system_power_status: *mut SystemPowerStatus) -> i32;
+    fn GetCurrentThread() -> RawHandle;
+    fn SetThreadPriority(thread: RawHandle, priority: i32) -> i32;
+    fn SetThreadInformation(
+        thread: RawHandle,
+        thread_information_class: i32,
+        thread_information: *const c_void,
+        thread_information_size: u32,
+    ) -> i32;
 }
 
 struct WinHandle(RawHandle);
@@ -635,4 +655,30 @@ pub(super) fn on_battery_power() -> bool {
         return false;
     }
     unsafe { status.assume_init() }.ac_line_status == 0
+}
+
+pub(super) fn low_power_mode() -> bool {
+    let mut status = MaybeUninit::<SystemPowerStatus>::zeroed();
+    if unsafe { GetSystemPowerStatus(status.as_mut_ptr()) } == 0 {
+        return false;
+    }
+    unsafe { status.assume_init() }.system_status_flag != 0
+}
+
+pub(super) fn set_background_thread_priority() {
+    let thread = unsafe { GetCurrentThread() };
+    unsafe {
+        let _ = SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
+        let state = ThreadPowerThrottlingState {
+            version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            state_mask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        };
+        let _ = SetThreadInformation(
+            thread,
+            THREAD_POWER_THROTTLING_INFO_CLASS,
+            (&raw const state).cast(),
+            size_of::<ThreadPowerThrottlingState>() as u32,
+        );
+    }
 }

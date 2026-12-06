@@ -78,15 +78,21 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
+    fn dispatch_queue_attr_make_with_qos_class(
+        attr: DispatchQueue,
+        qos_class: u32,
+        relative_priority: i32,
+    ) -> DispatchQueue;
     fn dispatch_queue_create(label: *const c_char, attr: DispatchQueue) -> DispatchQueue;
     fn dispatch_release(queue: DispatchQueue);
 }
 
 const SINCE_NOW: u64 = u64::MAX;
-const NO_DEFER: u32 = 0x02;
 const WATCH_ROOT: u32 = 0x04;
 const FILE_EVENTS: u32 = 0x10;
 const FULL_HISTORY: u32 = 0x80;
+const QOS_CLASS_UTILITY: u32 = 0x11;
+const FSEVENTS_LATENCY_SECS: f64 = 0.6;
 
 const MUST_SCAN_SUBDIRS: u32 = 0x0001;
 const LOST_EVENTS: u32 = 0x0002 | 0x0004 | 0x0008; // user dropped, kernel dropped, IDs wrapped
@@ -176,7 +182,7 @@ impl Stream {
             release: Some(release),
             copy_description: None,
         };
-        let flags = NO_DEFER | WATCH_ROOT | FILE_EVENTS;
+        let flags = WATCH_ROOT | FILE_EVENTS;
         let stream = unsafe {
             if let Some((device, since)) = replay {
                 FSEventStreamCreateRelativeToDevice(
@@ -186,7 +192,7 @@ impl Stream {
                     device,
                     array.0,
                     since,
-                    0.18,
+                    FSEVENTS_LATENCY_SECS,
                     flags | FULL_HISTORY,
                 )
             } else {
@@ -196,7 +202,7 @@ impl Stream {
                     &mut context,
                     array.0,
                     SINCE_NOW,
-                    0.18,
+                    FSEVENTS_LATENCY_SECS,
                     flags,
                 )
             }
@@ -204,7 +210,12 @@ impl Stream {
         if stream.is_null() {
             bail!("could not create FSEvents stream");
         }
-        let queue = unsafe { dispatch_queue_create(c"lumen.fsevents".as_ptr(), null_mut()) };
+        let attr =
+            unsafe { dispatch_queue_attr_make_with_qos_class(null_mut(), QOS_CLASS_UTILITY, 0) };
+        let queue = unsafe { dispatch_queue_create(c"lumen.fsevents".as_ptr(), attr) };
+        if !attr.is_null() {
+            unsafe { dispatch_release(attr) };
+        }
         if queue.is_null() {
             unsafe { FSEventStreamRelease(stream) };
             bail!("could not create FSEvents dispatch queue");

@@ -1959,19 +1959,31 @@ fn vector_limit(dimensions: i64) -> i64 {
 
 pub(super) fn add_status(conn: &Connection, status: &mut serde_json::Value) -> Result<()> {
     let (documents, chunks, limit) = if installed(conn)? {
-        conn.query_row(
-            "SELECT count(DISTINCT c.document_id), count(c.document_id),
-                (SELECT dimensions FROM semantic_state WHERE singleton=1)
-             FROM semantic_chunk c JOIN item i ON c.document_id=i.id
-             WHERE i.availability IN ('local','provider_metadata_only') AND c.vector IS NOT NULL",
-            [],
-            |r| {
-                let documents = r.get::<_, i64>(0)?;
-                let chunks = r.get::<_, i64>(1)?;
-                let dimensions = r.get::<_, Option<i64>>(2)?.filter(|dims| *dims > 0);
-                Ok((documents, chunks, dimensions.map(vector_limit)))
-            },
-        )?
+        let (dimensions, legacy_vectors) = conn
+            .prepare_cached("SELECT dimensions, vectors FROM semantic_state WHERE singleton=1")?
+            .query_row([], |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?.filter(|dims| *dims > 0),
+                    r.get::<_, i64>(1)?,
+                ))
+            })
+            .optional()?
+            .unwrap_or((None, 0));
+        if legacy_vectors == 0 {
+            (0, 0, dimensions.map(vector_limit))
+        } else {
+            conn.query_row(
+                "SELECT count(DISTINCT c.document_id), count(c.document_id)
+                 FROM semantic_chunk c JOIN item i ON c.document_id=i.id
+                 WHERE i.availability IN ('local','provider_metadata_only') AND c.vector IS NOT NULL",
+                [],
+                |r| {
+                    let documents = r.get::<_, i64>(0)?;
+                    let chunks = r.get::<_, i64>(1)?;
+                    Ok((documents, chunks, dimensions.map(vector_limit)))
+                },
+            )?
+        }
     } else {
         (0, 0, None)
     };

@@ -8,7 +8,7 @@ use crate::protocol::{
 use anyhow::Result;
 use lumen::{
     DiagnoseReason, GemmaSearchSession, Hit, LocalOpenAiConfig, LocalOpenAiWorker, Mode, ScanPhase,
-    ScanProgressReporter, ScanStats, Scope, SearchSession, SemanticSearchSession,
+    ScanProgressReporter, ScanStats, Scope, SearchSession, SemanticSearchSession, WatchStop,
 };
 use serde::Deserialize;
 use std::fs;
@@ -20,14 +20,60 @@ use std::time::{Duration, Instant};
 
 const GEMMA_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const LOW_RAM_GEMMA_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+const BATTERY_GEMMA_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const LOW_POWER_GEMMA_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-fn adaptive_gemma_idle_timeout() -> Duration {
-    match lumen::memory_tier() {
+fn adaptive_gemma_idle_timeout_for(
+    tier: lumen::MemoryTier,
+    on_battery: bool,
+    low_power: bool,
+) -> Duration {
+    if low_power {
+        return LOW_POWER_GEMMA_IDLE_TIMEOUT;
+    }
+    if on_battery {
+        return BATTERY_GEMMA_IDLE_TIMEOUT;
+    }
+    match tier {
         lumen::MemoryTier::Low => LOW_RAM_GEMMA_IDLE_TIMEOUT,
         lumen::MemoryTier::Balanced | lumen::MemoryTier::High => GEMMA_IDLE_TIMEOUT,
     }
 }
-const WATCH_CONTENT_DRAIN_COOLDOWN: Duration = Duration::from_secs(2);
+
+fn adaptive_gemma_idle_timeout() -> Duration {
+    adaptive_gemma_idle_timeout_for(
+        lumen::memory_tier(),
+        lumen::on_battery_power(),
+        lumen::low_power_mode(),
+    )
+}
+
+fn watch_content_drain_cooldown(on_battery: bool, low_power: bool) -> Duration {
+    if low_power {
+        Duration::from_secs(60)
+    } else if on_battery {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(10)
+    }
+}
+
+fn background_status_refresh_interval(
+    settings_visible: bool,
+    on_battery: bool,
+    low_power: bool,
+) -> Option<Duration> {
+    if settings_visible {
+        Some(Duration::from_secs(2))
+    } else if low_power {
+        None
+    } else if on_battery {
+        Some(Duration::from_secs(45))
+    } else {
+        Some(Duration::from_secs(15))
+    }
+}
+
 const SCAN_PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Lifecycle notifications emitted by the background indexer / file watcher.
@@ -84,7 +130,7 @@ impl Default for EngineRuntimeState {
 
 #[derive(Default)]
 struct WatchControl {
-    stop: Option<Arc<AtomicBool>>,
+    stop: Option<Arc<WatchStop>>,
     thread: Option<JoinHandle<()>>,
     notifier: Option<Arc<dyn Fn(EngineEvent) + Send + Sync>>,
 }
@@ -110,6 +156,8 @@ pub struct EngineHandle {
     state: Arc<Mutex<EngineRuntimeState>>,
     cached_status_view: Arc<Mutex<Option<IndexStatusView>>>,
     cached_scope_view: Arc<Mutex<Option<IndexScopeView>>>,
+    settings_visible: Arc<AtomicBool>,
+    last_status_refresh: Arc<Mutex<Option<Instant>>>,
     reindexing: Arc<AtomicBool>,
     indexing_paused: Arc<AtomicBool>,
     embedding_config: Arc<Mutex<EmbeddingRuntimeConfig>>,
@@ -163,6 +211,8 @@ impl EngineHandle {
             state: Arc::new(Mutex::new(initial_rt)),
             cached_status_view: Arc::new(Mutex::new(Some(initial_status))),
             cached_scope_view: Arc::new(Mutex::new(None)),
+            settings_visible: Arc::new(AtomicBool::new(false)),
+            last_status_refresh: Arc::new(Mutex::new(None)),
             reindexing: Arc::new(AtomicBool::new(false)),
             indexing_paused: Arc::new(AtomicBool::new(false)),
             embedding_config: Arc::new(Mutex::new(initial_embed_cfg)),
@@ -263,6 +313,28 @@ impl EngineHandle {
 
     /// Pauses or resumes background watching and content/semantic/image indexing pipelines
     /// without blocking the Win32 UI thread.
+    pub fn set_settings_visible(&self, visible: bool) {
+        self.settings_visible.store(visible, Ordering::Release);
+    }
+
+    /// Responds to OS power/Battery Saver transitions (`WM_POWERBROADCAST`).
+    pub fn handle_power_status_changed(&self) {
+        let _ = self.evict_idle_gemma_session_after(adaptive_gemma_idle_timeout());
+        if lumen::low_power_mode() {
+            let heavy_active = self
+                .state
+                .lock()
+                .map(|st| st.semantic_running || st.image_running)
+                .unwrap_or(false);
+            if heavy_active {
+                self.stop_content_drain();
+            }
+            return;
+        }
+        let notifier = self.current_notifier();
+        self.maybe_start_background_index_pipeline(notifier, false);
+    }
+
     pub fn set_indexing_paused(&self, paused: bool) {
         let prev = self.indexing_paused.swap(paused, Ordering::AcqRel);
         if paused {
@@ -504,6 +576,7 @@ impl EngineHandle {
         if std::thread::Builder::new()
             .name("lumen-win-gemma-idle".to_string())
             .spawn(move || {
+                lumen::set_background_thread_priority();
                 loop {
                     let (lock, cvar) = &*handle.gemma_reaper_signal;
                     let stop_now = {
@@ -675,7 +748,7 @@ impl EngineHandle {
         let handle = {
             let mut wc = self.watch_control.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(stop) = wc.stop.take() {
-                stop.store(true, Ordering::Release);
+                stop.stop();
             }
             wc.thread.take()
         };
@@ -719,12 +792,13 @@ impl EngineHandle {
         if wc.thread.is_some() {
             return;
         }
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(WatchStop::new());
         let stop_bg = Arc::clone(&stop);
         let handle = self.clone();
         if let Ok(join) = std::thread::Builder::new()
             .name("lumen-win-engine-watch".to_string())
             .spawn(move || {
+                lumen::set_background_thread_priority();
                 handle.run_windows_watch_loop(stop_bg, notifier);
             })
         {
@@ -806,8 +880,32 @@ impl EngineHandle {
         .ok()
     }
 
-    fn emit_pipeline_update(&self, notifier: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>) {
+    fn maybe_refresh_cached_status(&self, force: bool) -> bool {
+        if !force {
+            let visible = self.settings_visible.load(Ordering::Acquire);
+            let Some(min_gap) = background_status_refresh_interval(
+                visible,
+                lumen::on_battery_power(),
+                lumen::low_power_mode(),
+            ) else {
+                return false;
+            };
+            if let Ok(last) = self.last_status_refresh.lock()
+                && last.is_some_and(|ts| ts.elapsed() < min_gap)
+            {
+                return false;
+            }
+        }
         let _ = self.refresh_cached_status();
+        true
+    }
+
+    fn emit_pipeline_update(
+        &self,
+        notifier: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>,
+        force_status: bool,
+    ) {
+        let _ = self.maybe_refresh_cached_status(force_status);
         if let Some(notify) = notifier {
             notify(EngineEvent::Updated);
         }
@@ -823,7 +921,7 @@ impl EngineHandle {
             st.content_failed = 0;
             st.content_error = None;
         }
-        self.emit_pipeline_update(notifier);
+        self.emit_pipeline_update(notifier, false);
 
         let res = lumen::ContentBatch::stream(&self.db_path, 64, stop, |batch| {
             if batch.skipped > 0
@@ -832,7 +930,7 @@ impl EngineHandle {
                 st.content_failed = st.content_failed.saturating_add(batch.skipped as u64);
             }
             if batch.processed > 0 || batch.skipped > 0 {
-                self.emit_pipeline_update(notifier);
+                self.emit_pipeline_update(notifier, false);
             }
             if self.reindexing.load(Ordering::Acquire)
                 || self.indexing_paused.load(Ordering::Acquire)
@@ -848,7 +946,7 @@ impl EngineHandle {
                 st.content_error = Some(err.to_string());
             }
         }
-        self.emit_pipeline_update(notifier);
+        self.emit_pipeline_update(notifier, true);
         res
     }
 
@@ -862,7 +960,7 @@ impl EngineHandle {
             st.semantic_running = true;
             st.semantic_error = None;
         }
-        self.emit_pipeline_update(notifier);
+        self.emit_pipeline_update(notifier, false);
 
         let mut semantic_indexed = 0usize;
         let res = lumen::EmbedBatch::stream(
@@ -873,7 +971,7 @@ impl EngineHandle {
             |batch| {
                 semantic_indexed = semantic_indexed.saturating_add(batch.new_embeddings);
                 if batch.new_embeddings > 0 || batch.skipped_chunks > 0 {
-                    self.emit_pipeline_update(notifier);
+                    self.emit_pipeline_update(notifier, false);
                 }
                 if self.reindexing.load(Ordering::Acquire)
                     || self.indexing_paused.load(Ordering::Acquire)
@@ -895,7 +993,7 @@ impl EngineHandle {
                 st.semantic_error = Some(err.to_string());
             }
         }
-        self.emit_pipeline_update(notifier);
+        self.emit_pipeline_update(notifier, true);
         res.map(|()| semantic_indexed)
     }
 
@@ -909,7 +1007,7 @@ impl EngineHandle {
             st.semantic_running = true;
             st.semantic_error = None;
         }
-        self.emit_pipeline_update(notifier);
+        self.emit_pipeline_update(notifier, false);
 
         let mut semantic_indexed = 0usize;
         let res = lumen::EmbedBatch::stream(
@@ -920,10 +1018,11 @@ impl EngineHandle {
             |batch| {
                 semantic_indexed = semantic_indexed.saturating_add(batch.new_embeddings);
                 if batch.new_embeddings > 0 || batch.skipped_chunks > 0 {
-                    self.emit_pipeline_update(notifier);
+                    self.emit_pipeline_update(notifier, false);
                 }
                 if self.reindexing.load(Ordering::Acquire)
                     || self.indexing_paused.load(Ordering::Acquire)
+                    || lumen::low_power_mode()
                 {
                     stop.store(true, Ordering::Release);
                 }
@@ -937,7 +1036,7 @@ impl EngineHandle {
                 st.semantic_error = Some(err.to_string());
             }
         }
-        self.emit_pipeline_update(notifier);
+        self.emit_pipeline_update(notifier, true);
         res.map(|()| semantic_indexed)
     }
 
@@ -951,7 +1050,7 @@ impl EngineHandle {
         if let Ok(mut st) = self.state.lock() {
             st.image_running = true;
         }
-        self.emit_pipeline_update(notifier);
+        self.emit_pipeline_update(notifier, false);
 
         let mut images_indexed = 0usize;
         let res = lumen::ImageSearchSession::index_stream(
@@ -964,10 +1063,11 @@ impl EngineHandle {
             |batch| {
                 images_indexed = images_indexed.saturating_add(batch.indexed);
                 if batch.indexed > 0 || batch.skipped > 0 {
-                    self.emit_pipeline_update(notifier);
+                    self.emit_pipeline_update(notifier, false);
                 }
                 if self.reindexing.load(Ordering::Acquire)
                     || self.indexing_paused.load(Ordering::Acquire)
+                    || lumen::low_power_mode()
                 {
                     stop.store(true, Ordering::Release);
                 }
@@ -978,7 +1078,7 @@ impl EngineHandle {
         if let Ok(mut st) = self.state.lock() {
             st.image_running = false;
         }
-        self.emit_pipeline_update(notifier);
+        self.emit_pipeline_update(notifier, true);
         res.map(|()| images_indexed)
     }
 
@@ -1010,6 +1110,33 @@ impl EngineHandle {
             return;
         }
 
+        let low_power = lumen::low_power_mode();
+        let on_battery = lumen::on_battery_power();
+        if throttle {
+            let status = self.cached_status();
+            let content_pending = status
+                .content_coverage
+                .as_ref()
+                .is_some_and(|c| c.pending > 0);
+            let embed_cfg = self.current_embedding_config();
+            let semantic_actionable = !low_power
+                && embed_cfg.enabled
+                && has_docs
+                && status
+                    .semantic_coverage
+                    .as_ref()
+                    .is_some_and(|s| s.pending && !s.limited);
+            let image_actionable = !low_power
+                && has_image_scope
+                && status
+                    .image_coverage
+                    .as_ref()
+                    .is_some_and(|im| im.pending && !im.limited);
+            if !content_pending && !semantic_actionable && !image_actionable {
+                return;
+            }
+        }
+
         let mut cd = self.content_drain.lock().unwrap_or_else(|e| e.into_inner());
         if cd.thread.as_ref().is_some_and(|t| t.is_finished()) {
             cd.stop = None;
@@ -1020,10 +1147,11 @@ impl EngineHandle {
         if cd.thread.is_some() {
             return;
         }
+        let cooldown = watch_content_drain_cooldown(on_battery, low_power);
         if throttle
             && cd
                 .last_started
-                .is_some_and(|last| last.elapsed() < WATCH_CONTENT_DRAIN_COOLDOWN)
+                .is_some_and(|last| last.elapsed() < cooldown)
         {
             return;
         }
@@ -1035,6 +1163,7 @@ impl EngineHandle {
         if let Ok(join) = std::thread::Builder::new()
             .name("lumen-win-content-drain".to_string())
             .spawn(move || {
+                lumen::set_background_thread_priority();
                 struct ClearPipelineFlags(EngineHandle);
                 impl Drop for ClearPipelineFlags {
                     fn drop(&mut self) {
@@ -1057,7 +1186,7 @@ impl EngineHandle {
                 }
 
                 let embed_cfg = handle.current_embedding_config();
-                if embed_cfg.enabled && has_docs && !should_abort() {
+                if embed_cfg.enabled && has_docs && !should_abort() && !lumen::low_power_mode() {
                     if crate::settings::normalize_embedding_backend(&embed_cfg.backend)
                         == "local_openai"
                     {
@@ -1092,7 +1221,7 @@ impl EngineHandle {
                                     if let Ok(mut state) = handle.state.lock() {
                                         state.semantic_error = Some(err.to_string());
                                     }
-                                    handle.emit_pipeline_update(notifier.as_ref());
+                                    handle.emit_pipeline_update(notifier.as_ref(), true);
                                 }
                             }
                         }
@@ -1101,6 +1230,7 @@ impl EngineHandle {
 
                 if has_image_scope
                     && !should_abort()
+                    && !lumen::low_power_mode()
                     && let Ok(model) =
                         lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
                 {
@@ -1121,7 +1251,7 @@ impl EngineHandle {
                 }
 
                 let _ = handle.reload();
-                handle.emit_pipeline_update(notifier.as_ref());
+                handle.emit_pipeline_update(notifier.as_ref(), true);
             })
         {
             cd.stop = Some(stop);
@@ -1132,10 +1262,10 @@ impl EngineHandle {
     #[cfg(windows)]
     fn run_windows_watch_loop(
         &self,
-        stop: Arc<AtomicBool>,
+        stop: Arc<WatchStop>,
         notifier: Arc<dyn Fn(EngineEvent) + Send + Sync>,
     ) {
-        if stop.load(Ordering::Acquire) || self.indexing_paused.load(Ordering::Acquire) {
+        if stop.is_stopped() || self.indexing_paused.load(Ordering::Acquire) {
             return;
         }
         if let Some(parent) = self.db_path.parent()
@@ -1179,7 +1309,7 @@ impl EngineHandle {
                     notifier(EngineEvent::Ready);
                 }
                 Err(err) => {
-                    if !stop.load(Ordering::Acquire) {
+                    if !stop.is_stopped() {
                         if let Ok(mut st) = self.state.lock() {
                             st.watcher_state = "error".to_string();
                             st.watcher_error = Some(format!("Initial scan failed: {err}"));
@@ -1193,7 +1323,7 @@ impl EngineHandle {
             }
         }
 
-        if stop.load(Ordering::Acquire) || self.indexing_paused.load(Ordering::Acquire) {
+        if stop.is_stopped() || self.indexing_paused.load(Ordering::Acquire) {
             return;
         }
 
@@ -1209,14 +1339,14 @@ impl EngineHandle {
         }
         let watch_progress = self.start_scan_progress_reporter(Some(Arc::clone(&notifier)));
         let stop_cb = Arc::clone(&stop);
-        let result = lumen::watch_with_stop(
+        let result = lumen::watch_with_control(
             &self.db_path,
             &watch_scope,
             watch_progress.as_ref(),
             true,
             Some(Arc::clone(&stop)),
             |event| {
-                if stop_cb.load(Ordering::Acquire) {
+                if stop_cb.is_stopped() {
                     return Ok(());
                 }
                 match event {
@@ -1242,17 +1372,17 @@ impl EngineHandle {
                     }
                     lumen::WatchEvent::Updated => {
                         let _ = self.reload();
-                        let _ = self.refresh_cached_scope_view();
                         if let Ok(mut st) = self.state.lock() {
                             st.watcher_state = "watching".to_string();
                             st.watcher_error = None;
                         }
                         self.set_runtime_state(false, None);
-                        let _ = self.refresh_cached_status();
-                        self.maybe_start_background_index_pipeline(
-                            Some(Arc::clone(&notifier)),
-                            true,
-                        );
+                        if self.maybe_refresh_cached_status(false) {
+                            self.maybe_start_background_index_pipeline(
+                                Some(Arc::clone(&notifier)),
+                                true,
+                            );
+                        }
                         notifier(EngineEvent::Updated);
                     }
                 }
@@ -1262,7 +1392,7 @@ impl EngineHandle {
         drop(watch_progress);
 
         if let Err(err) = result
-            && !stop.load(Ordering::Acquire)
+            && !stop.is_stopped()
         {
             let msg = format!("Background watcher stopped: {err}");
             if let Ok(mut st) = self.state.lock() {
@@ -2569,6 +2699,9 @@ impl EngineHandle {
         if let Ok(mut cached) = self.cached_status_view.lock() {
             *cached = Some(view.clone());
         }
+        if let Ok(mut ts) = self.last_status_refresh.lock() {
+            *ts = Some(Instant::now());
+        }
         view
     }
 
@@ -3805,5 +3938,64 @@ mod tests {
         );
         let scope_after = engine.cached_scope_view();
         assert!(scope_after.roots.len() >= 2);
+    }
+
+    #[test]
+    fn battery_and_low_power_policies_scale_timeouts_and_throttle_background_status() {
+        assert_eq!(
+            adaptive_gemma_idle_timeout_for(lumen::MemoryTier::High, false, false),
+            GEMMA_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            adaptive_gemma_idle_timeout_for(lumen::MemoryTier::Low, false, false),
+            LOW_RAM_GEMMA_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            adaptive_gemma_idle_timeout_for(lumen::MemoryTier::High, true, false),
+            BATTERY_GEMMA_IDLE_TIMEOUT
+        );
+        assert_eq!(
+            adaptive_gemma_idle_timeout_for(lumen::MemoryTier::High, false, true),
+            LOW_POWER_GEMMA_IDLE_TIMEOUT
+        );
+
+        assert_eq!(
+            watch_content_drain_cooldown(false, false),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            watch_content_drain_cooldown(true, false),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            watch_content_drain_cooldown(true, true),
+            Duration::from_secs(60)
+        );
+
+        assert_eq!(
+            background_status_refresh_interval(true, true, true),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            background_status_refresh_interval(false, false, false),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            background_status_refresh_interval(false, true, false),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(background_status_refresh_interval(false, false, true), None);
+
+        let temp = make_temp_dir("lumen-win-status-throttle");
+        let root = temp.0.join("docs");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("note.txt"), "battery test").unwrap();
+        let db_path = temp.0.join("index.sqlite");
+        let engine = EngineHandle::open(&db_path).expect("open engine");
+        engine.index_directory(&root, false).expect("index dir");
+        engine.set_settings_visible(false);
+        // Right after index_directory refreshed status, an immediate non-forced watch refresh is throttled.
+        assert!(engine.maybe_refresh_cached_status(true));
+        assert!(!engine.maybe_refresh_cached_status(false));
     }
 }

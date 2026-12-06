@@ -42,6 +42,52 @@ pub fn watch_with_progress(
     watch_with_launch_progress(database, scope, progress, false, emit)
 }
 
+/// Cooperative stop handle that wakes an idle watcher immediately without periodic polling.
+#[derive(Default)]
+pub struct WatchStop {
+    stopped: std::sync::atomic::AtomicBool,
+    #[cfg(any(target_os = "macos", windows))]
+    waker: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<engine::Event>>>,
+}
+
+impl WatchStop {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn stop(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(any(target_os = "macos", windows))]
+        if let Ok(guard) = self.waker.lock()
+            && let Some(sender) = guard.as_ref()
+        {
+            let _ = sender.try_send(engine::Event::Stop);
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn attach(&self, sender: std::sync::mpsc::SyncSender<engine::Event>) {
+        if let Ok(mut guard) = self.waker.lock() {
+            if self.is_stopped() {
+                let _ = sender.try_send(engine::Event::Stop);
+            }
+            *guard = Some(sender);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    fn detach(&self) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = None;
+        }
+    }
+}
+
 pub fn watch_with_launch_progress(
     database: &Path,
     scope: &Scope,
@@ -66,14 +112,30 @@ pub fn watch_with_stop(
     );
 }
 
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn watch_with_control(
+    _: &Path,
+    _: &Scope,
+    _: Option<&ScanProgressReporter>,
+    _: bool,
+    _: Option<std::sync::Arc<WatchStop>>,
+    _: impl FnMut(WatchEvent) -> Result<()>,
+) -> Result<()> {
+    anyhow::bail!(
+        "live indexing currently requires macOS FSEvents or Windows ReadDirectoryChangesW"
+    );
+}
+
 #[cfg(any(target_os = "macos", windows))]
 mod engine {
     #[cfg(windows)]
     use super::windows as backend;
-    use super::{Path, Result, ScanProgressReporter, Scope, WatchEvent};
+    use super::{Path, Result, ScanProgressReporter, Scope, WatchEvent, WatchStop};
     #[cfg(target_os = "macos")]
     use super::{fsevents, resume as backend};
-    use crate::index::{Coverage, apply_changes, reconcile, restrict_scope, startup_scope};
+    use crate::index::{
+        Coverage, apply_changes_tracked, reconcile_tracked, restrict_scope, startup_scope,
+    };
     use crate::{ScanPhase, ScanStats, absolute, open_write, platform};
     use anyhow::Context;
     use rusqlite::Connection;
@@ -103,7 +165,7 @@ mod engine {
     }
 
     pub(super) const MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(300);
-    pub(super) const QUEUE_CAPACITY: usize = 8192;
+    pub(super) const QUEUE_CAPACITY: usize = 32_768;
     const BATCH_SIZE: usize = 512;
     pub(super) const REPLAY_LIMIT: Duration = Duration::from_secs(4);
     const MAX_PERSISTED_RECONCILIATION_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -113,6 +175,82 @@ mod engine {
     pub(super) const BURST_MAX_HOLD: Duration = Duration::from_secs(10);
     pub(super) const MAX_BURST_PARENTS: usize = 256;
     pub(super) const MAX_BURST_PENDING_PER_PARENT: usize = 1024;
+    const MAX_UNREADABLE_RETRY_TARGETS: usize = 64;
+    const UNREADABLE_BACKOFF_CAP_AC: Duration = Duration::from_secs(30 * 60);
+    const UNREADABLE_BACKOFF_CAP_BATTERY: Duration = Duration::from_secs(60 * 60);
+    const PERIODIC_BATTERY_DEFER_THRESHOLD: Duration = Duration::from_secs(60 * 60);
+    const PERIODIC_BATTERY_DEFER_STEP: Duration = Duration::from_secs(30 * 60);
+    const PERIODIC_BATTERY_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+    #[derive(Clone, Copy)]
+    pub(super) enum StopSignal<'a> {
+        Flag(&'a AtomicBool),
+        Control(&'a WatchStop),
+    }
+
+    impl StopSignal<'_> {
+        fn is_stopped(&self) -> bool {
+            match self {
+                Self::Flag(flag) => flag.load(Ordering::Acquire),
+                Self::Control(ctrl) => ctrl.is_stopped(),
+            }
+        }
+
+        fn needs_poll(&self) -> bool {
+            matches!(self, Self::Flag(_))
+        }
+
+        fn attach(&self, sender: &SyncSender<Event>) {
+            if let Self::Control(ctrl) = self {
+                ctrl.attach(sender.clone());
+            }
+        }
+
+        fn detach(&self) {
+            if let Self::Control(ctrl) = self {
+                ctrl.detach();
+            }
+        }
+    }
+
+    pub(super) fn backoff_duration(base: Duration, step: u32, cap: Duration) -> Duration {
+        let mult = 1u32.checked_shl(step.min(16)).unwrap_or(u32::MAX);
+        base.saturating_mul(mult).min(cap.max(base))
+    }
+
+    fn unreadable_backoff_cap(periodic: Duration) -> Duration {
+        let cap = if platform::on_battery_power() || platform::low_power_mode() {
+            UNREADABLE_BACKOFF_CAP_BATTERY
+        } else {
+            UNREADABLE_BACKOFF_CAP_AC
+        };
+        cap.min(periodic)
+    }
+
+    fn is_covered_by_unreadable(path: &Path, unreadable: &BTreeMap<PathBuf, bool>) -> bool {
+        unreadable
+            .keys()
+            .any(|blocked| path_starts_with(path, blocked))
+    }
+
+    fn merge_unreadable_paths(
+        unreadable: &mut BTreeMap<PathBuf, bool>,
+        paths: Vec<PathBuf>,
+    ) -> (bool, bool) {
+        let mut added_new = false;
+        for path in paths {
+            if is_covered_by_unreadable(&path, unreadable) {
+                continue;
+            }
+            unreadable.retain(|existing, _| !path_starts_with(existing, &path));
+            if unreadable.len() >= MAX_UNREADABLE_RETRY_TARGETS {
+                return (added_new, true);
+            }
+            unreadable.insert(path, true);
+            added_new = true;
+        }
+        (added_new, false)
+    }
 
     pub(super) struct BurstWindow {
         started: Instant,
@@ -355,12 +493,33 @@ mod engine {
         progress: Option<&ScanProgressReporter>,
         guarded_cache: bool,
         stop: Option<Arc<AtomicBool>>,
+        emit: impl FnMut(WatchEvent) -> Result<()>,
+    ) -> Result<()> {
+        let signal = stop.as_deref().map(StopSignal::Flag);
+        watch_internal(database, scope, progress, guarded_cache, signal, emit)
+    }
+
+    pub fn watch_with_control(
+        database: &Path,
+        scope: &Scope,
+        progress: Option<&ScanProgressReporter>,
+        guarded_cache: bool,
+        stop: Option<Arc<WatchStop>>,
+        emit: impl FnMut(WatchEvent) -> Result<()>,
+    ) -> Result<()> {
+        let signal = stop.as_deref().map(StopSignal::Control);
+        watch_internal(database, scope, progress, guarded_cache, signal, emit)
+    }
+
+    fn watch_internal(
+        database: &Path,
+        scope: &Scope,
+        progress: Option<&ScanProgressReporter>,
+        guarded_cache: bool,
+        stop: Option<StopSignal<'_>>,
         mut emit: impl FnMut(WatchEvent) -> Result<()>,
     ) -> Result<()> {
-        let is_stopped = || {
-            stop.as_deref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
-        };
+        let is_stopped = || stop.is_some_and(|s| s.is_stopped());
         if is_stopped() {
             return Ok(());
         }
@@ -417,15 +576,19 @@ mod engine {
             burst_max_hold: BURST_MAX_HOLD,
         };
         backend::install_invalidation(&conn)?;
-        maintain_with_stop(
+        let res = maintain_with_stop(
             &mut conn,
             coverage,
             policy,
             progress,
-            stop.as_deref(),
+            stop,
             start_stream,
             emit,
-        )
+        );
+        if let Some(signal) = stop {
+            signal.detach();
+        }
+        res
     }
 
     pub(super) struct Subscription<S> {
@@ -568,12 +731,12 @@ mod engine {
         mut coverage: Arc<Coverage>,
         policy: MaintenancePolicy,
         progress: Option<&ScanProgressReporter>,
-        stop: Option<&AtomicBool>,
+        stop: Option<StopSignal<'_>>,
         start: impl Fn(&Arc<Sink>, Option<(&backend::Journal, u64)>) -> Result<S>,
         mut emit: impl FnMut(WatchEvent) -> Result<()>,
     ) -> Result<()> {
         const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
-        let stopped = || stop.is_some_and(|flag| flag.load(Ordering::Acquire));
+        let stopped = || stop.is_some_and(|signal| signal.is_stopped());
         if stopped() {
             return Ok(());
         }
@@ -593,7 +756,14 @@ mod engine {
         let min_update_interval = MIN_UPDATE_INTERVAL;
         let (mut sub, attempt_resume) =
             Subscription::start(conn, &coverage, persistent, true, &start)?;
+        if let Some(signal) = stop {
+            signal.attach(&sub.sink.sender);
+        }
         let mut resumed = false;
+        let mut unreadable_targets: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        let mut unreadable_backoff_step: u32 = 0;
+        let mut next_unreadable_retry: Option<Instant> = None;
+        let mut startup_unreadable_overflow = false;
         if attempt_resume
             && let Some(History {
                 targets,
@@ -611,11 +781,11 @@ mod engine {
                     .transpose()?
                     .unwrap_or(false);
             if !targets.is_empty() && !repeated {
-                let (stats, _) = apply_changes(conn, &coverage, targets)
+                let outcome = apply_changes_tracked(conn, &coverage, targets)
                     .context("commit historical filesystem changes")?;
-                report_unreadable(&stats);
-                had_access_errors = stats.entries_unreadable != 0;
-                visited = stats.entries_visited;
+                report_unreadable(&outcome.stats);
+                had_access_errors = outcome.stats.entries_unreadable != 0;
+                visited = outcome.stats.entries_visited;
             }
             if backend::verify_access(conn, Some(&sub.sink.roots))?
                 && !had_access_errors
@@ -658,6 +828,9 @@ mod engine {
                     coverage = Arc::new(coverage.refreshed()?);
                     restrict_scope(conn, &coverage).context("apply refreshed watch scope")?;
                     (sub, _) = Subscription::start(conn, &coverage, persistent, false, &start)?;
+                    if let Some(signal) = stop {
+                        signal.attach(&sub.sink.sender);
+                    }
                 }
             }
             if persistent && coverage.scope.documents {
@@ -666,7 +839,23 @@ mod engine {
             if stopped() {
                 return Ok(());
             }
-            reconcile_startup(conn, &coverage, &mut sub, progress)?;
+            let (startup_unreadable, overflow) =
+                reconcile_startup(conn, &coverage, &mut sub, progress)?;
+            startup_unreadable_overflow = overflow;
+            if !overflow && !startup_unreadable.is_empty() {
+                let (_, merge_overflow) =
+                    merge_unreadable_paths(&mut unreadable_targets, startup_unreadable);
+                if merge_overflow {
+                    unreadable_targets.clear();
+                    startup_unreadable_overflow = true;
+                } else {
+                    let cap = unreadable_backoff_cap(periodic);
+                    next_unreadable_retry = Some(
+                        Instant::now()
+                            + backoff_duration(recovery_cooldown, unreadable_backoff_step, cap),
+                    );
+                }
+            }
             if stopped() {
                 return Ok(());
             }
@@ -680,12 +869,16 @@ mod engine {
         emit(WatchEvent::Ready).context("emit watch ready event")?;
 
         let mut last_reconciled = Instant::now();
+        let mut next_periodic = last_reconciled + periodic;
         let mut last_emitted = Instant::now();
         // Restarts cannot defer the repair of a silently missed event forever.
         // The age bound is separate from the normal in-session periodic check.
-        let mut pending_recovery = persistent
-            && resumed
-            && crate::index::reconciliation_overdue(conn, MAX_PERSISTED_RECONCILIATION_AGE)?;
+        let mut pending_recovery = startup_unreadable_overflow
+            || (persistent
+                && resumed
+                && crate::index::reconciliation_overdue(conn, MAX_PERSISTED_RECONCILIATION_AGE)?);
+        let mut recovery_backoff_step: u32 = 0;
+        let mut next_full_recovery = pending_recovery.then(|| last_reconciled + recovery_cooldown);
         let mut pending_update = false;
         #[cfg(test)]
         let mut coalescer = BurstCoalescer::with_bounds(burst_quiet, burst_max_hold);
@@ -697,13 +890,16 @@ mod engine {
             if stopped() {
                 return Ok(());
             }
-            let interval = if pending_recovery {
-                recovery_cooldown
-            } else {
-                periodic
-            };
             let now = Instant::now();
-            let mut wait = interval.saturating_sub(now.saturating_duration_since(last_reconciled));
+            let mut wait = next_periodic.saturating_duration_since(now);
+            if pending_recovery && let Some(deadline) = next_full_recovery {
+                wait = wait.min(deadline.saturating_duration_since(now));
+            }
+            if !unreadable_targets.is_empty()
+                && let Some(deadline) = next_unreadable_retry
+            {
+                wait = wait.min(deadline.saturating_duration_since(now));
+            }
             if pending_update {
                 wait = wait.min(
                     min_update_interval.saturating_sub(now.saturating_duration_since(last_emitted)),
@@ -712,7 +908,7 @@ mod engine {
             if let Some(deadline) = coalescer.next_deadline() {
                 wait = wait.min(deadline.saturating_duration_since(now));
             }
-            if stop.is_some() {
+            if stop.is_some_and(|signal| signal.needs_poll()) {
                 wait = wait.min(STOP_POLL_INTERVAL);
             }
             let first = match sub.receiver.recv_timeout(wait) {
@@ -746,6 +942,11 @@ mod engine {
                     }
                     Event::Checkpoint { id, .. } => pending_cursor = pending_cursor.max(id),
                     Event::Lost => {}
+                    Event::Stop => {
+                        if stopped() {
+                            return Ok(());
+                        }
+                    }
                 }
             }
             let now = Instant::now();
@@ -763,11 +964,32 @@ mod engine {
                     );
                 }
                 pending_recovery = true;
+                next_full_recovery.get_or_insert_with(|| {
+                    now.max(last_reconciled)
+                        + backoff_duration(recovery_cooldown, recovery_backoff_step, periodic)
+                });
+            } else if !pending_recovery
+                && recovery_backoff_step > 0
+                && last_reconciled.elapsed() >= recovery_cooldown.saturating_mul(2)
+            {
+                recovery_backoff_step = 0;
             }
-            let full = rearm
-                || last_reconciled.elapsed() >= periodic
-                || pending_recovery && last_reconciled.elapsed() >= recovery_cooldown;
+            let mut periodic_due = now >= next_periodic;
+            if periodic_due
+                && !rearm
+                && !pending_recovery
+                && periodic >= PERIODIC_BATTERY_DEFER_THRESHOLD
+                && (platform::on_battery_power() || platform::low_power_mode())
+                && last_reconciled.elapsed() < PERIODIC_BATTERY_MAX_AGE
+            {
+                next_periodic = now + PERIODIC_BATTERY_DEFER_STEP;
+                periodic_due = false;
+            }
+            let recovery_due =
+                pending_recovery && next_full_recovery.is_none_or(|deadline| now >= deadline);
+            let full = rearm || periodic_due || recovery_due;
             if full {
+                let was_recovery_only = recovery_due && !rearm && !periodic_due;
                 coalescer.clear();
                 if persistent {
                     backend::invalidate(conn)?;
@@ -777,22 +999,176 @@ mod engine {
                 coverage = Arc::new(coverage.refreshed()?);
                 restrict_scope(conn, &coverage).context("apply refreshed watch scope")?;
                 (sub, _) = Subscription::start(conn, &coverage, persistent, false, &start)?;
-                reconcile_startup(conn, &coverage, &mut sub, None)?;
+                if let Some(signal) = stop {
+                    signal.attach(&sub.sink.sender);
+                }
+                let (reconcile_unreadable, overflow) =
+                    reconcile_startup(conn, &coverage, &mut sub, None)?;
                 pending_cursor = sub.cursor;
                 last_reconciled = Instant::now();
-                pending_recovery = false;
+                next_periodic = last_reconciled + periodic;
+                pending_recovery = overflow;
+                if was_recovery_only || overflow {
+                    recovery_backoff_step = recovery_backoff_step.saturating_add(1);
+                } else {
+                    recovery_backoff_step = 0;
+                }
+                next_full_recovery = pending_recovery.then(|| {
+                    last_reconciled
+                        + backoff_duration(recovery_cooldown, recovery_backoff_step, periodic)
+                });
+                if overflow || reconcile_unreadable.is_empty() {
+                    unreadable_targets.clear();
+                    unreadable_backoff_step = 0;
+                    next_unreadable_retry = None;
+                } else {
+                    let mut next_set = BTreeMap::new();
+                    let (_, merge_overflow) =
+                        merge_unreadable_paths(&mut next_set, reconcile_unreadable);
+                    if merge_overflow {
+                        unreadable_targets.clear();
+                        pending_recovery = true;
+                        next_full_recovery = Some(
+                            last_reconciled
+                                + backoff_duration(
+                                    recovery_cooldown,
+                                    recovery_backoff_step,
+                                    periodic,
+                                ),
+                        );
+                    } else {
+                        if next_set != unreadable_targets {
+                            unreadable_targets = next_set;
+                            unreadable_backoff_step = 0;
+                        }
+                        let cap = unreadable_backoff_cap(periodic);
+                        next_unreadable_retry = Some(
+                            last_reconciled
+                                + backoff_duration(recovery_cooldown, unreadable_backoff_step, cap),
+                        );
+                    }
+                }
                 pending_update = true;
             } else {
+                let retry_due = !unreadable_targets.is_empty()
+                    && next_unreadable_retry.is_some_and(|deadline| now >= deadline);
+                if !unreadable_targets.is_empty() && !retry_due {
+                    // Skip live churn inside already backed-off unreadable subtrees
+                    // (e.g. macOS TCC-protected app containers) until the retry deadline.
+                    targets.retain(|path, _| !is_covered_by_unreadable(path, &unreadable_targets));
+                }
                 if !targets.is_empty() {
-                    let (stats, changed) = apply_changes(conn, &coverage, targets)
+                    let outcome = apply_changes_tracked(conn, &coverage, targets)
                         .context("commit filesystem changes to watch index")?;
-                    report_unreadable(&stats);
-                    pending_recovery |= stats.entries_unreadable != 0;
-                    pending_update |= changed;
+                    pending_update |= outcome.changed;
+                    if outcome.unreadable_overflow {
+                        report_unreadable(&outcome.stats);
+                        unreadable_targets.clear();
+                        next_unreadable_retry = None;
+                        pending_recovery = true;
+                        next_full_recovery.get_or_insert_with(|| {
+                            now.max(last_reconciled)
+                                + backoff_duration(
+                                    recovery_cooldown,
+                                    recovery_backoff_step,
+                                    periodic,
+                                )
+                        });
+                    } else if !outcome.unreadable_paths.is_empty() {
+                        let (added_new, merge_overflow) = merge_unreadable_paths(
+                            &mut unreadable_targets,
+                            outcome.unreadable_paths,
+                        );
+                        if merge_overflow {
+                            report_unreadable(&outcome.stats);
+                            unreadable_targets.clear();
+                            next_unreadable_retry = None;
+                            pending_recovery = true;
+                            next_full_recovery.get_or_insert_with(|| {
+                                now.max(last_reconciled)
+                                    + backoff_duration(
+                                        recovery_cooldown,
+                                        recovery_backoff_step,
+                                        periodic,
+                                    )
+                            });
+                        } else if added_new || next_unreadable_retry.is_none() {
+                            report_unreadable(&outcome.stats);
+                            if added_new {
+                                unreadable_backoff_step = 0;
+                            }
+                            let cap = unreadable_backoff_cap(periodic);
+                            next_unreadable_retry = Some(
+                                now + backoff_duration(
+                                    recovery_cooldown,
+                                    unreadable_backoff_step,
+                                    cap,
+                                ),
+                            );
+                        }
+                    }
+                }
+                if retry_due {
+                    let retry_batch = unreadable_targets.clone();
+                    let outcome = apply_changes_tracked(conn, &coverage, retry_batch)
+                        .context("recheck unreadable watch entries")?;
+                    pending_update |= outcome.changed;
+                    if outcome.unreadable_overflow {
+                        report_unreadable(&outcome.stats);
+                        unreadable_targets.clear();
+                        next_unreadable_retry = None;
+                        pending_recovery = true;
+                        next_full_recovery.get_or_insert_with(|| {
+                            now.max(last_reconciled)
+                                + backoff_duration(
+                                    recovery_cooldown,
+                                    recovery_backoff_step,
+                                    periodic,
+                                )
+                        });
+                    } else if outcome.unreadable_paths.is_empty() {
+                        unreadable_targets.clear();
+                        unreadable_backoff_step = 0;
+                        next_unreadable_retry = None;
+                    } else {
+                        let mut still_unreadable = BTreeMap::new();
+                        let (_, merge_overflow) =
+                            merge_unreadable_paths(&mut still_unreadable, outcome.unreadable_paths);
+                        if merge_overflow {
+                            report_unreadable(&outcome.stats);
+                            unreadable_targets.clear();
+                            next_unreadable_retry = None;
+                            pending_recovery = true;
+                            next_full_recovery.get_or_insert_with(|| {
+                                now.max(last_reconciled)
+                                    + backoff_duration(
+                                        recovery_cooldown,
+                                        recovery_backoff_step,
+                                        periodic,
+                                    )
+                            });
+                        } else {
+                            if still_unreadable != unreadable_targets {
+                                report_unreadable(&outcome.stats);
+                                unreadable_targets = still_unreadable;
+                            }
+                            unreadable_backoff_step = unreadable_backoff_step.saturating_add(1);
+                            let cap = unreadable_backoff_cap(periodic);
+                            next_unreadable_retry = Some(
+                                Instant::now()
+                                    + backoff_duration(
+                                        recovery_cooldown,
+                                        unreadable_backoff_step,
+                                        cap,
+                                    ),
+                            );
+                        }
+                    }
                 }
                 if !coalescer.has_pending()
                     && pending_cursor > sub.cursor
                     && !pending_recovery
+                    && unreadable_targets.is_empty()
                     && !sub.sink.lost.load(Ordering::Acquire)
                 {
                     sub.save(conn, pending_cursor)?;
@@ -815,11 +1191,12 @@ mod engine {
         coverage: &Coverage,
         sub: &mut Subscription<S>,
         progress: Option<&ScanProgressReporter>,
-    ) -> Result<()> {
+    ) -> Result<(Vec<PathBuf>, bool)> {
         // A seed is captured before subscribing and scanning. Events that
         // arrive during the walk remain queued and are replayable after a crash.
-        let stats = reconcile(conn, coverage, false, progress)
-            .context("reconcile configured watch roots")?;
+        let (stats, unreadable_paths, unreadable_overflow) =
+            reconcile_tracked(conn, coverage, false, progress)
+                .context("reconcile configured watch roots")?;
         report_unreadable(&stats);
         if !sub.sink.lost.load(Ordering::Acquire)
             && stats.entries_unreadable == 0
@@ -832,7 +1209,7 @@ mod engine {
         } else {
             sub.journal = None;
         }
-        Ok(())
+        Ok((unreadable_paths, unreadable_overflow))
     }
 
     fn report_unreadable(stats: &ScanStats) {
@@ -1047,6 +1424,7 @@ mod engine {
         Change(Change),
         Checkpoint { id: u64, history_done: bool },
         Lost,
+        Stop,
     }
 
     pub(super) struct Sink {
@@ -1318,6 +1696,70 @@ mod engine {
             );
 
             let _ = fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn watch_with_control_wakes_immediately_on_stop() {
+            let tmp = std::env::temp_dir().join(format!(
+                "lumen-watch-ctrl-stop-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let _ = fs::remove_dir_all(&tmp);
+            let root = tmp.join("root");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("alpha.txt"), "hello").unwrap();
+            let db = absolute(&tmp.join("index.sqlite")).unwrap();
+            let scope = Scope {
+                roots: vec![root],
+                ..Scope::default()
+            };
+            let stop = Arc::new(WatchStop::new());
+            let stop_bg = Arc::clone(&stop);
+            let db_bg = db.clone();
+            let (tx, rx) = mpsc::channel();
+            let join = std::thread::spawn(move || {
+                watch_with_control(&db_bg, &scope, None, false, Some(stop_bg), move |event| {
+                    let _ = tx.send(event);
+                    Ok(())
+                })
+            });
+
+            let mut ready = false;
+            while let Ok(event) = rx.recv_timeout(Duration::from_secs(10)) {
+                if event == WatchEvent::Ready {
+                    ready = true;
+                    break;
+                }
+            }
+            assert!(ready, "watch_with_control did not emit WatchEvent::Ready");
+
+            let stopped_at = Instant::now();
+            stop.stop();
+            let res = join.join().expect("watcher thread did not panic");
+            assert!(res.is_ok(), "watch_with_control exited with error: {res:?}");
+            assert!(
+                stopped_at.elapsed() < Duration::from_millis(500),
+                "WatchStop took too long to wake watcher: {:?}",
+                stopped_at.elapsed()
+            );
+            let (_conn, _lease) = open_write(&db, true)
+                .expect("watch lock must be released immediately after WatchStop");
+            let _ = fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn backoff_duration_doubles_and_caps_cleanly() {
+            let base = Duration::from_secs(30);
+            let cap = Duration::from_secs(30 * 60);
+            assert_eq!(backoff_duration(base, 0, cap), Duration::from_secs(30));
+            assert_eq!(backoff_duration(base, 1, cap), Duration::from_secs(60));
+            assert_eq!(backoff_duration(base, 2, cap), Duration::from_secs(120));
+            assert_eq!(backoff_duration(base, 6, cap), cap);
+            assert_eq!(backoff_duration(base, 30, cap), cap);
         }
     }
 }
@@ -2410,8 +2852,130 @@ mod macos {
                 "reconcile_startup should save checkpoint once entries_unreadable == 0"
             );
         }
+
+        #[test]
+        fn persistent_unreadable_entries_do_not_trigger_full_reconcile_and_recover_targeted() {
+            use std::os::unix::fs::PermissionsExt;
+            if unsafe { libc::geteuid() } == 0 {
+                return;
+            }
+            let dir = TestDirectory::new();
+            let root = dir.0.join("root");
+            let private = root.join("private");
+            let sibling = root.join("sibling");
+            fs::create_dir_all(&private).unwrap();
+            fs::create_dir_all(&sibling).unwrap();
+            fs::write(private.join("secret.txt"), "protected").unwrap();
+            fs::write(sibling.join("ok.txt"), "readable").unwrap();
+            let db = absolute(&dir.0.join("index.sqlite")).unwrap();
+            let (mut conn, _lease) = open_write(&db, true).unwrap();
+            let coverage = Arc::new(
+                Coverage::new(
+                    db.clone(),
+                    &Scope {
+                        roots: vec![root],
+                        ..Scope::default()
+                    },
+                )
+                .unwrap(),
+            );
+            let sink = RefCell::<Option<Arc<Sink>>>::new(None);
+            let full_starts = std::cell::Cell::new(0usize);
+            let mut phase = 0usize;
+            let result = maintain(
+                &mut conn,
+                coverage,
+                MaintenancePolicy {
+                    periodic: Duration::from_secs(30),
+                    recovery_cooldown: Duration::from_millis(80),
+                    persistent: false,
+                    guarded_cache: false,
+                    min_update_interval: Duration::from_millis(20),
+                    burst_quiet: BURST_QUIET,
+                    burst_max_hold: BURST_MAX_HOLD,
+                },
+                None,
+                |s, _| {
+                    full_starts.set(full_starts.get() + 1);
+                    *sink.borrow_mut() = Some(s.clone());
+                    Ok(())
+                },
+                |event| {
+                    match event {
+                        WatchEvent::Ready => {
+                            fs::set_permissions(&private, fs::Permissions::from_mode(0o0))?;
+                            sink.borrow()
+                                .as_ref()
+                                .unwrap()
+                                .change(&private, 0, true, false, false);
+                        }
+                        WatchEvent::Updated => {
+                            let reader = crate::open_read(&db)?;
+                            if phase == 0 {
+                                phase = 1;
+                                assert!(
+                                    crate::search(&reader, "secret", crate::Mode::Name, 20, None)?
+                                        .is_empty()
+                                );
+                                // Flood noisy events under the blocked subtree and let >3x cooldown elapse.
+                                for i in 0..10 {
+                                    sink.borrow().as_ref().unwrap().change(
+                                        &private.join(format!("noisy_{i}.dat")),
+                                        0,
+                                        false,
+                                        false,
+                                        false,
+                                    );
+                                }
+                                std::thread::sleep(Duration::from_millis(280));
+                                fs::write(sibling.join("ping.txt"), "still live")?;
+                                sink.borrow().as_ref().unwrap().change(
+                                    &sibling.join("ping.txt"),
+                                    0,
+                                    false,
+                                    false,
+                                    false,
+                                );
+                            } else if phase == 1 {
+                                phase = 2;
+                                // Still zero full reconciles after initial startup despite persistent unreadable dir.
+                                assert_eq!(
+                                    full_starts.get(),
+                                    1,
+                                    "persistent unreadable directory triggered full reconcile storm"
+                                );
+                                assert_eq!(
+                                    crate::search(&reader, "ping", crate::Mode::Name, 20, None)?
+                                        .len(),
+                                    1
+                                );
+                                // Restoring permissions recovers secret.txt via targeted retry (still 1 full start).
+                                fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+                            } else {
+                                let hits =
+                                    crate::search(&reader, "secret", crate::Mode::Name, 20, None)?;
+                                if hits.len() == 1 {
+                                    assert_eq!(
+                                        full_starts.get(),
+                                        1,
+                                        "targeted unreadable retry should not trigger full reconcile"
+                                    );
+                                    anyhow::bail!("recovered_targeted");
+                                }
+                            }
+                        }
+                        WatchEvent::Cached => unreachable!(),
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                result.unwrap_err().root_cause().to_string(),
+                "recovered_targeted"
+            );
+        }
     }
 }
 
 #[cfg(any(target_os = "macos", windows))]
-pub use engine::watch_with_stop;
+pub use engine::{watch_with_control, watch_with_stop};

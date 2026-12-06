@@ -509,7 +509,7 @@ pub(crate) fn thermal_pressure() -> ThermalPressure {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn on_battery_power() -> bool {
+pub fn on_battery_power() -> bool {
     use std::ffi::c_void;
     type Cf = *const c_void;
     #[link(name = "IOKit", kind = "framework")]
@@ -547,13 +547,81 @@ pub(crate) fn on_battery_power() -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn on_battery_power() -> bool {
+pub fn on_battery_power() -> bool {
     windows::on_battery_power()
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-pub(crate) fn on_battery_power() -> bool {
+pub fn on_battery_power() -> bool {
     false
+}
+
+/// Returns `true` when the OS is in Low Power Mode (macOS) or Battery / Energy Saver (Windows).
+#[cfg(target_os = "macos")]
+pub fn low_power_mode() -> bool {
+    use std::ffi::c_char;
+    unsafe extern "C" {
+        fn notify_register_check(name: *const c_char, out_token: *mut i32) -> u32;
+        fn notify_get_state(token: i32, state64: *mut u64) -> u32;
+        fn notify_cancel(token: i32) -> u32;
+    }
+    let mut token = 0_i32;
+    let mut enabled = 0_u64;
+    let reg =
+        unsafe { notify_register_check(c"com.apple.system.lowpowermode".as_ptr(), &raw mut token) };
+    if reg != 0 {
+        return false;
+    }
+    let status = unsafe { notify_get_state(token, &raw mut enabled) };
+    unsafe {
+        notify_cancel(token);
+    }
+    status == 0 && enabled != 0
+}
+
+#[cfg(windows)]
+pub fn low_power_mode() -> bool {
+    windows::low_power_mode()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn low_power_mode() -> bool {
+    false
+}
+
+/// Lower the current thread onto efficiency cores / EcoQoS for background indexing work.
+#[cfg(target_os = "macos")]
+pub fn set_background_thread_priority() {
+    const QOS_CLASS_UTILITY: u32 = 0x11;
+    const QOS_CLASS_BACKGROUND: u32 = 0x09;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    let qos = if on_battery_power() || low_power_mode() {
+        QOS_CLASS_BACKGROUND
+    } else {
+        QOS_CLASS_UTILITY
+    };
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(qos, 0);
+    }
+}
+
+#[cfg(windows)]
+pub fn set_background_thread_priority() {
+    windows::set_background_thread_priority();
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn set_background_thread_priority() {}
+
+/// Lower the current process (and calling thread) for background watcher / extractor workers.
+pub fn set_background_process_priority() {
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+    set_background_thread_priority();
 }
 
 const PACE_SLICE: Duration = Duration::from_millis(50);
@@ -636,7 +704,15 @@ pub(crate) fn pace_stream_batch(work: Duration, stop: &AtomicBool) {
     pace_stream_batch_with(
         work,
         stop,
-        || (thermal_pressure(), on_battery_power()),
+        || {
+            let thermal = thermal_pressure();
+            let battery = on_battery_power();
+            if low_power_mode() {
+                (thermal.max(ThermalPressure::Fair), true)
+            } else {
+                (thermal, battery)
+            }
+        },
         std::thread::sleep,
     );
 }

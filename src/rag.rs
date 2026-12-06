@@ -25,6 +25,8 @@ const MAX_DIRECT_PDF_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SCOPE_LOCAL_FILES: usize = 16;
 const MAX_SCOPE_WALK_DEPTH: usize = 2;
 const MAX_SCOPE_WALK_VISITED: usize = 160;
+const MAX_INVENTORY_ROWS: usize = 200;
+const MAX_INVENTORY_LISTED: usize = 40;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -55,7 +57,392 @@ pub struct RagContext {
     pub truncated: bool,
 }
 
-pub const GROUNDED_QA_SYSTEM_PROMPT: &str = "Answer the user's question in the same language as the question using ONLY the numbered local document excerpts provided below. Cite every factual claim inline with [1], [2], etc. matching the excerpt numbers. If the excerpts do not contain enough information, clearly say so without inventing facts.";
+pub const GROUNDED_QA_SYSTEM_PROMPT: &str = "Answer the user's question in the same language as the question using ONLY the numbered local document excerpts or directory inventory provided below. Cite every factual claim inline with [1], [2], etc. matching the excerpt numbers. If only a directory inventory is provided (no extractable document text), summarize the folder structure, file names, counts, and file types while clearly noting that document body text was unavailable—never invent file contents.";
+
+fn is_overview_query(query: &str) -> bool {
+    let q = norm(query);
+    const PATTERNS: &[&str] = &[
+        "总结",
+        "概括",
+        "概述",
+        "梳理",
+        "介绍一下",
+        "目录内容",
+        "文件夹内容",
+        "有什么",
+        "有哪些",
+        "包含什么",
+        "都有啥",
+        "summarize",
+        "summary",
+        "overview",
+        "what is in",
+        "what's in",
+        "list files",
+        "folder contents",
+        "directory contents",
+    ];
+    PATTERNS.iter().any(|p| q.contains(p))
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", (b / KB).max(1.0))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+struct InventoryEntry {
+    rel_path: String,
+    is_dir: bool,
+    availability: String,
+    ext: String,
+    size: Option<u64>,
+    mtime: i64,
+}
+
+fn normalize_scope_prefix(scope_dir: &Path) -> String {
+    let raw = scope_dir.to_string_lossy();
+    let scope_norm = if cfg!(windows) {
+        norm(&raw.replace('/', "\\"))
+    } else {
+        norm(&raw)
+    };
+    if scope_norm.ends_with('/') || scope_norm.ends_with('\\') {
+        scope_norm
+    } else if cfg!(windows) {
+        format!("{scope_norm}\\")
+    } else {
+        format!("{scope_norm}/")
+    }
+}
+
+fn trim_trailing_sep(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s == "/" || s == "\\" {
+        return s.into_owned();
+    }
+    let trimmed = s.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        s.into_owned()
+    } else if cfg!(windows) && trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn relative_display_path(scope_dir: &Path, full_path: &Path) -> String {
+    if let Ok(rel) = full_path.strip_prefix(scope_dir) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let base = trim_trailing_sep(scope_dir);
+    let full = full_path.to_string_lossy();
+    if let Some(rest) = full.strip_prefix(&base) {
+        let trimmed = rest.trim_start_matches(['/', '\\']).replace('\\', "/");
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    full_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&full)
+        .to_string()
+}
+
+fn is_hidden_or_noise_rel(rel: &str) -> bool {
+    rel.split('/').any(|seg| {
+        !seg.is_empty()
+            && (seg.starts_with('.')
+                || seg.eq_ignore_ascii_case("thumbs.db")
+                || seg.eq_ignore_ascii_case("desktop.ini"))
+    })
+}
+
+/// Bounded, non-materializing directory metadata inventory used when no extractable document text
+/// exists in `scope_dir` (e.g. scanned PDFs, photo folders, media/archives, or cloud placeholders).
+fn build_scope_inventory_candidate(
+    conn: Option<&Connection>,
+    scope_dir: &Path,
+    scope_prefix: &str,
+    skipped_cloud: &mut usize,
+) -> Option<CandidateExcerpt> {
+    let mut entries: Vec<InventoryEntry> = Vec::new();
+    let mut total_dirs = 0usize;
+    let mut total_files = 0usize;
+    let mut pdf_no_text = 0usize;
+    let mut image_files = 0usize;
+    let mut cloud_only_files = 0usize;
+    let mut other_ext_counts: HashMap<String, usize> = HashMap::new();
+    let mut truncated_scan = false;
+
+    if let Some(conn) = conn
+        && let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT i.path, i.kind, i.availability, coalesce(i.mtime, 0)
+             FROM item i
+             WHERE instr(i.searchable_path, ?1)=1
+             ORDER BY i.kind ASC, i.mtime DESC, i.path ASC
+             LIMIT ?2",
+        )
+        && let Ok(mapped) = stmt.query_map(
+            params![scope_prefix, (MAX_INVENTORY_ROWS + 1) as i64],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+    {
+        for (idx, row) in mapped.flatten().enumerate() {
+            if idx >= MAX_INVENTORY_ROWS {
+                truncated_scan = true;
+                break;
+            }
+            let (raw_path, kind, availability, mtime) = row;
+            let path = PathBuf::from(&raw_path);
+            if is_blocked_direct_path(&path) {
+                continue;
+            }
+            let rel_path = relative_display_path(scope_dir, &path);
+            if rel_path.is_empty() || is_hidden_or_noise_rel(&rel_path) {
+                continue;
+            }
+            let is_dir = kind == "directory";
+            let ext = if is_dir {
+                String::new()
+            } else {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default()
+            };
+            let size = if !is_dir
+                && availability != "placeholder"
+                && entries.len() < MAX_INVENTORY_LISTED
+            {
+                std::fs::symlink_metadata(&path)
+                    .ok()
+                    .filter(|m| m.is_file() && platform::availability(&path, m) != "placeholder")
+                    .map(|m| m.len())
+            } else {
+                None
+            };
+            entries.push(InventoryEntry {
+                rel_path,
+                is_dir,
+                availability,
+                ext,
+                size,
+                mtime,
+            });
+        }
+    }
+
+    if entries.is_empty() {
+        let mut visited = 0usize;
+        let mut stack: Vec<(PathBuf, usize)> = vec![(scope_dir.to_path_buf(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(read_entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read_entries.flatten() {
+                visited += 1;
+                if visited > MAX_SCOPE_WALK_VISITED {
+                    truncated_scan = true;
+                    break;
+                }
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || is_blocked_direct_path(&path) {
+                    continue;
+                }
+                let rel_path = relative_display_path(scope_dir, &path);
+                if rel_path.is_empty() || is_hidden_or_noise_rel(&rel_path) {
+                    continue;
+                }
+                let avail = platform::availability(&path, &meta).to_string();
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs() as i64);
+                if meta.is_dir() {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                        && is_skipped_scope_dir_name(name)
+                    {
+                        continue;
+                    }
+                    entries.push(InventoryEntry {
+                        rel_path,
+                        is_dir: true,
+                        availability: avail.clone(),
+                        ext: String::new(),
+                        size: None,
+                        mtime,
+                    });
+                    if avail != "placeholder" && depth < MAX_SCOPE_WALK_DEPTH {
+                        stack.push((path, depth + 1));
+                    }
+                } else if meta.is_file() {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let size = (avail != "placeholder").then_some(meta.len());
+                    entries.push(InventoryEntry {
+                        rel_path,
+                        is_dir: false,
+                        availability: avail,
+                        ext,
+                        size,
+                        mtime,
+                    });
+                }
+            }
+            if visited > MAX_SCOPE_WALK_VISITED {
+                break;
+            }
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| b.mtime.cmp(&a.mtime))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+
+    for entry in &entries {
+        if entry.is_dir {
+            total_dirs += 1;
+            continue;
+        }
+        total_files += 1;
+        if entry.availability == "placeholder" {
+            cloud_only_files += 1;
+        } else if entry.ext == "pdf" {
+            pdf_no_text += 1;
+        } else if DocumentKind::for_path(Path::new(&entry.rel_path)) == Some(DocumentKind::Image) {
+            image_files += 1;
+        } else if !entry.ext.is_empty() {
+            *other_ext_counts.entry(entry.ext.clone()).or_insert(0) += 1;
+        }
+    }
+    *skipped_cloud = (*skipped_cloud).max(cloud_only_files);
+
+    let mut type_parts: Vec<String> = Vec::new();
+    if pdf_no_text > 0 {
+        type_parts.push(format!(
+            "{pdf_no_text} PDF (no extractable text / possibly scanned)"
+        ));
+    }
+    if image_files > 0 {
+        type_parts.push(format!("{image_files} image(s)"));
+    }
+    if cloud_only_files > 0 {
+        type_parts.push(format!("{cloud_only_files} cloud-only placeholder(s)"));
+    }
+    let mut other_sorted: Vec<(String, usize)> = other_ext_counts.into_iter().collect();
+    other_sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (ext, count) in other_sorted.into_iter().take(4) {
+        type_parts.push(format!("{count} .{ext}"));
+    }
+
+    let clean_dir = trim_trailing_sep(scope_dir);
+    let folder_name = Path::new(&clean_dir)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(&clean_dir)
+        .to_string();
+
+    let mut excerpt = String::new();
+    excerpt.push_str(
+        "Directory Inventory (no extractable document text found; metadata only, zero cloud downloads):\n",
+    );
+    excerpt.push_str(&format!("Directory: {clean_dir}\n"));
+    let suffix = if truncated_scan { "+" } else { "" };
+    if type_parts.is_empty() {
+        excerpt.push_str(&format!(
+            "Summary: {total_dirs}{suffix} subfolder(s), {total_files}{suffix} file(s)\n"
+        ));
+    } else {
+        excerpt.push_str(&format!(
+            "Summary: {total_dirs}{suffix} subfolder(s), {total_files}{suffix} file(s) — {}\n",
+            type_parts.join(", ")
+        ));
+    }
+    excerpt.push_str("Entries:\n");
+    for entry in entries.iter().take(MAX_INVENTORY_LISTED) {
+        if entry.is_dir {
+            excerpt.push_str(&format!("- [dir] {}/\n", entry.rel_path));
+        } else {
+            let mut tags: Vec<String> = Vec::new();
+            if let Some(sz) = entry.size {
+                tags.push(format_human_bytes(sz));
+            }
+            if entry.availability == "placeholder" {
+                tags.push("cloud-only, not downloaded".to_string());
+            } else if entry.ext == "pdf" {
+                tags.push("PDF, no text layer extracted".to_string());
+            } else if DocumentKind::for_path(Path::new(&entry.rel_path))
+                == Some(DocumentKind::Image)
+            {
+                tags.push("image".to_string());
+            } else if !entry.ext.is_empty() {
+                tags.push(format!(".{}", entry.ext));
+            }
+            if tags.is_empty() {
+                excerpt.push_str(&format!("- [file] {}\n", entry.rel_path));
+            } else {
+                excerpt.push_str(&format!(
+                    "- [file] {} ({})\n",
+                    entry.rel_path,
+                    tags.join(", ")
+                ));
+            }
+        }
+    }
+    if entries.len() > MAX_INVENTORY_LISTED || truncated_scan {
+        excerpt.push_str(&format!(
+            "... ({}{} entries total)\n",
+            entries.len(),
+            if truncated_scan { "+" } else { "" }
+        ));
+    }
+
+    Some(CandidateExcerpt {
+        path: clean_dir,
+        name: folder_name,
+        pdf_page: None,
+        excerpt: excerpt.trim().to_string(),
+        matched_by: "scope_inventory",
+        score: 1,
+        mtime: entries.iter().map(|e| e.mtime).max().unwrap_or(0),
+    })
+}
 
 fn default_context_budget_bytes() -> usize {
     match platform::memory_tier() {
@@ -707,14 +1094,8 @@ pub fn retrieve(conn: Option<&Connection>, req: &RagRequest) -> Result<RagContex
         }
     } else if let Some(scope_dir) = req.scope_dir.as_ref() {
         // 2. Directory-scoped retrieval over indexed local documents, with safe overview & unindexed fallbacks.
-        let scope_norm = norm(&scope_dir.to_string_lossy());
-        let scope_prefix = if scope_norm.ends_with('/') || scope_norm.ends_with('\\') {
-            scope_norm
-        } else if cfg!(windows) {
-            format!("{scope_norm}\\")
-        } else {
-            format!("{scope_norm}/")
-        };
+        let scope_prefix = normalize_scope_prefix(scope_dir);
+        let overview_query = is_overview_query(&req.query);
 
         let mut seen_ids = HashSet::new();
         let mut rows_found: Vec<(i64, String, String, String, i64, &'static str)> = Vec::new();
@@ -801,9 +1182,10 @@ pub fn retrieve(conn: Option<&Connection>, req: &RagRequest) -> Result<RagContex
                 }
             }
 
-            // Pass 2c: Overview/summary questions (0 literal keyword hits) fall back to the
-            // most recently modified indexed documents in this folder so `qa 总结一下` works.
-            if rows_found.is_empty()
+            // Pass 2c: Overview/summary questions (0 literal keyword hits, or explicit overview intent
+            // that only matched 1-2 docs casually containing words like "目录"/"内容") top up with
+            // the most recently modified indexed documents in this folder so `qa 总结一下目录内容` works.
+            if (rows_found.is_empty() || (overview_query && rows_found.len() < max_excerpts))
                 && let Ok(mut stmt) = conn.prepare_cached(
                     "SELECT i.id, i.path, i.display, d.body, coalesce(i.mtime, 0)
                      FROM document d
@@ -814,7 +1196,7 @@ pub fn retrieve(conn: Option<&Connection>, req: &RagRequest) -> Result<RagContex
                      LIMIT ?2",
                 )
                 && let Ok(mapped) =
-                    stmt.query_map(params![&scope_prefix, max_excerpts as i64], |r| {
+                    stmt.query_map(params![&scope_prefix, (max_excerpts * 2) as i64], |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
                             r.get::<_, String>(1)?,
@@ -825,6 +1207,9 @@ pub fn retrieve(conn: Option<&Connection>, req: &RagRequest) -> Result<RagContex
                     })
             {
                 for row in mapped.flatten() {
+                    if rows_found.len() >= max_excerpts {
+                        break;
+                    }
                     if seen_ids.insert(row.0) {
                         rows_found.push((row.0, row.1, row.2, row.3, row.4, "scope_recent"));
                     }
@@ -936,9 +1321,22 @@ pub fn retrieve(conn: Option<&Connection>, req: &RagRequest) -> Result<RagContex
             }
             if !matched_local.is_empty() {
                 candidates.extend(matched_local);
+                if overview_query && candidates.len() < max_excerpts {
+                    let needed = max_excerpts.saturating_sub(candidates.len());
+                    candidates.extend(fallback_local.into_iter().take(needed));
+                }
             } else {
                 candidates.extend(fallback_local);
             }
+        }
+
+        // Pass 2e: Safe zero-hydration directory inventory fallback when a non-empty folder has no
+        // extractable text documents (e.g. scanned image PDFs, photo albums, media, or cloud files).
+        if candidates.is_empty()
+            && let Some(inventory) =
+                build_scope_inventory_candidate(conn, scope_dir, &scope_prefix, &mut skipped_cloud)
+        {
+            candidates.push(inventory);
         }
     }
 
@@ -1201,6 +1599,60 @@ mod tests {
             ctx_unindexed_sum.citations[0].matched_by,
             "scope_local_recent"
         );
+
+        // 7. Folder with only scanned PDFs (no extractable text) + images falls back to metadata inventory
+        //    and strictly excludes sensitive credential files.
+        let scanned_dir = dir.join("补充材料");
+        let photo_sub = scanned_dir.join("证件照");
+        std::fs::create_dir_all(&photo_sub)?;
+        std::fs::write(scanned_dir.join("毕业证 扫描.pdf"), b"%PDF-1.4\n%%EOF\n")?;
+        std::fs::write(photo_sub.join("证件照.jpg"), b"\xff\xd8\xff\xd9")?;
+        std::fs::write(scanned_dir.join(".env"), b"SECRET=123")?;
+        std::fs::write(scanned_dir.join("secrets.json"), b"{\"k\":\"v\"}")?;
+        let ctx_inventory = retrieve(
+            None,
+            &RagRequest {
+                query: "总结一下目录内容".to_string(),
+                scope_dir: Some(scanned_dir.clone()),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(ctx_inventory.citations.len(), 1);
+        assert_eq!(ctx_inventory.citations[0].matched_by, "scope_inventory");
+        assert_eq!(ctx_inventory.citations[0].name, "补充材料");
+        assert!(ctx_inventory.prompt_context.contains("毕业证 扫描.pdf"));
+        assert!(ctx_inventory.prompt_context.contains("证件照.jpg"));
+        assert!(ctx_inventory.prompt_context.contains("no text layer"));
+        assert!(!ctx_inventory.prompt_context.contains("secrets.json"));
+        assert!(!ctx_inventory.prompt_context.contains(".env"));
+
+        // 8. Overview query tops up multiple docs even when one doc casually matches "内容".
+        let overview_dir = dir.join("overview-multi");
+        std::fs::create_dir_all(&overview_dir)?;
+        std::fs::write(overview_dir.join("alpha.md"), "目录内容清单：第一部分。")?;
+        std::fs::write(overview_dir.join("beta.md"), "Architecture design notes.")?;
+        let ctx_overview = retrieve(
+            None,
+            &RagRequest {
+                query: "总结一下目录内容".to_string(),
+                scope_dir: Some(overview_dir),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(ctx_overview.citations.len(), 2);
+
+        // 9. Truly empty folder still yields 0 citations so the empty notice is displayed.
+        let empty_dir = dir.join("truly-empty");
+        std::fs::create_dir_all(&empty_dir)?;
+        let ctx_empty = retrieve(
+            None,
+            &RagRequest {
+                query: "总结一下目录内容".to_string(),
+                scope_dir: Some(empty_dir),
+                ..Default::default()
+            },
+        )?;
+        assert!(ctx_empty.citations.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

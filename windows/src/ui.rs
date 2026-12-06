@@ -386,5 +386,29 @@ mod tests {
                 "preview.js missing message type {msg_type}"
             );
         }
+
+        // Regression guard against undefined JS helper calls and LumenI18n.t(key) misuse across all embedded scripts.
+        for (name, js) in [
+            ("app.js", APP_JS),
+            ("settings.js", SETTINGS_JS),
+            ("preview.js", PREVIEW_JS),
+        ] {
+            for forbidden in [
+                "isClipboardMode(",
+                "renderPreview(",
+                "renderSnapshot(",
+                "LumenI18n.t(\"filter.",
+                "LumenI18n.t(\"rag.",
+                "LumenI18n.t(\"gemma.",
+                "LumenI18n.t(\"footer.",
+                "LumenI18n.t(\"discovery.",
+            ] {
+                assert!(
+                    !js.contains(forbidden),
+                    "{name} contains broken call `{forbidden}`"
+                );
+            }
+        }
+        assert!(APP_JS.contains("lastFooterLegendKey"));
     }
 }

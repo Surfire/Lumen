@@ -2205,12 +2205,12 @@
         dom.aiCitationsHeader.textContent =
           ai.rag_notice ||
           (window.LumenI18n
-            ? window.LumenI18n.t("rag.sources_header", { count: String(citations.length) })
+            ? window.LumenI18n.tKey("rag.sources_header", { count: String(citations.length) })
             : `Local sources (${citations.length})`);
         dom.aiCitationsList.textContent = "";
         dom.aiCitationsList.hidden = citations.length === 0;
         const hint = window.LumenI18n
-          ? window.LumenI18n.t("rag.citation_open_hint")
+          ? window.LumenI18n.tKey("rag.citation_open_hint")
           : "Click to open inline preview";
         for (const c of citations) {
           const btn = document.createElement("button");
@@ -2219,7 +2219,7 @@
           btn.title = `${hint}\n${c.path || ""}`;
           const pageSuffix =
             typeof c.pdf_page === "number" && c.pdf_page > 0
-              ? ` · ${window.LumenI18n ? window.LumenI18n.t("rag.page_label", { page: String(c.pdf_page) }) : `P.${c.pdf_page}`}`
+              ? ` · ${window.LumenI18n ? window.LumenI18n.tKey("rag.page_label", { page: String(c.pdf_page) }) : `P.${c.pdf_page}`}`
               : "";
           btn.textContent = `[${c.index}] ${c.name || ""}${pageSuffix}`;
           btn.addEventListener("click", () => {
@@ -2606,6 +2606,8 @@
     }
   }
 
+  let lastFooterLegendKey = "";
+
   function renderFooter() {
     renderIndexStatus();
 
@@ -2616,85 +2618,93 @@
       !isScriptOutputOpen() &&
       !isScriptArgPromptOpen();
 
-    dom.footerLegend.textContent = "";
-    if (emptyPanel) {
-      const discoverLabel = window.LumenI18n
-        ? window.LumenI18n.tKey("footer.commands_filters")
-        : t("命令与筛选", "Commands & Filters");
-      const discoverHelp = window.LumenI18n
-        ? window.LumenI18n.tKey("footer.commands_filters_help")
-        : t(
-            "输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名）",
-            "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:)"
-          );
-      const discoverBtn = document.createElement("button");
-      discoverBtn.type = "button";
-      discoverBtn.id = "footer-discover-btn";
-      discoverBtn.className = "legend-btn";
-      discoverBtn.title = discoverHelp;
-      discoverBtn.setAttribute("aria-label", discoverLabel);
-      discoverBtn.addEventListener("mousedown", (ev) => ev.preventDefault());
-      discoverBtn.addEventListener("click", () => {
-        if (!dom.searchInput) return;
-        dom.searchInput.value = "?";
-        dom.searchInput.focus();
-        if (typeof dom.searchInput.setSelectionRange === "function") {
-          dom.searchInput.setSelectionRange(1, 1);
-        }
-        state.navigatedSelection = false;
-        emitQueryChanged();
-      });
-      const qKbd = document.createElement("kbd");
-      qKbd.textContent = "?";
-      const qSpan = document.createElement("span");
-      qSpan.textContent = discoverLabel;
-      discoverBtn.appendChild(qKbd);
-      discoverBtn.appendChild(qSpan);
-      dom.footerLegend.appendChild(discoverBtn);
+    const discoverLabel = window.LumenI18n
+      ? window.LumenI18n.tKey("footer.commands_filters")
+      : t("命令与筛选", "Commands & Filters");
+    const discoverHelp = window.LumenI18n
+      ? window.LumenI18n.tKey("footer.commands_filters_help")
+      : t(
+          "输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名）",
+          "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:)"
+        );
+    const scopeLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.scope") : t("进目录", "Scope");
+    const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : t("弹窗", "Float");
+    const closeLabel = t("关闭", "Close");
+    const footerKey = emptyPanel
+      ? `empty|${discoverLabel}|${closeLabel}`
+      : `active|${state.locale || ""}|${scopeLabel}|${floatLabel}`;
 
-      const sep = document.createElement("span");
-      sep.className = "legend-sep";
-      sep.textContent = "·";
-      dom.footerLegend.appendChild(sep);
+    if (footerKey !== lastFooterLegendKey) {
+      lastFooterLegendKey = footerKey;
+      dom.footerLegend.textContent = "";
+      if (emptyPanel) {
+        const discoverBtn = document.createElement("button");
+        discoverBtn.type = "button";
+        discoverBtn.id = "footer-discover-btn";
+        discoverBtn.className = "legend-btn";
+        discoverBtn.title = discoverHelp;
+        discoverBtn.setAttribute("aria-label", discoverLabel);
+        discoverBtn.addEventListener("mousedown", (ev) => ev.preventDefault());
+        discoverBtn.addEventListener("click", () => {
+          if (!dom.searchInput) return;
+          dom.searchInput.value = "?";
+          dom.searchInput.focus();
+          if (typeof dom.searchInput.setSelectionRange === "function") {
+            dom.searchInput.setSelectionRange(1, 1);
+          }
+          state.navigatedSelection = false;
+          emitQueryChanged();
+        });
+        const qKbd = document.createElement("kbd");
+        qKbd.textContent = "?";
+        const qSpan = document.createElement("span");
+        qSpan.textContent = discoverLabel;
+        discoverBtn.appendChild(qKbd);
+        discoverBtn.appendChild(qSpan);
+        dom.footerLegend.appendChild(discoverBtn);
 
-      const escItem = document.createElement("span");
-      escItem.className = "legend-item";
-      const escKbd = document.createElement("kbd");
-      escKbd.textContent = "Esc";
-      const escSpan = document.createElement("span");
-      escSpan.textContent = t("关闭", "Close");
-      escItem.appendChild(escKbd);
-      escItem.appendChild(escSpan);
-      dom.footerLegend.appendChild(escItem);
-    } else {
-      const scopeLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.scope") : t("进目录", "Scope");
-      const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : t("弹窗", "Float");
-      const pairs = [
-        ["↑↓", t("选择", "Select")],
-        ["↵", isZh() ? "打开/定位" : t("打开", "Open")],
-        ["Tab", scopeLabel],
-        ["Ctrl+Y", t("预览", "Preview")],
-        [t("空格", "Space"), floatLabel],
-        ["Ctrl+K", t("动作", "Actions")],
-      ];
+        const sep = document.createElement("span");
+        sep.className = "legend-sep";
+        sep.textContent = "·";
+        dom.footerLegend.appendChild(sep);
 
-      pairs.forEach(([key, desc], idx) => {
-        if (idx > 0) {
-          const sep = document.createElement("span");
-          sep.className = "legend-sep";
-          sep.textContent = "·";
-          dom.footerLegend.appendChild(sep);
-        }
-        const item = document.createElement("span");
-        item.className = "legend-item";
-        const kbd = document.createElement("kbd");
-        kbd.textContent = key;
-        const span = document.createElement("span");
-        span.textContent = desc;
-        item.appendChild(kbd);
-        item.appendChild(span);
-        dom.footerLegend.appendChild(item);
-      });
+        const escItem = document.createElement("span");
+        escItem.className = "legend-item";
+        const escKbd = document.createElement("kbd");
+        escKbd.textContent = "Esc";
+        const escSpan = document.createElement("span");
+        escSpan.textContent = closeLabel;
+        escItem.appendChild(escKbd);
+        escItem.appendChild(escSpan);
+        dom.footerLegend.appendChild(escItem);
+      } else {
+        const pairs = [
+          ["↑↓", t("选择", "Select")],
+          ["↵", isZh() ? "打开/定位" : t("打开", "Open")],
+          ["Tab", scopeLabel],
+          ["Ctrl+Y", t("预览", "Preview")],
+          [t("空格", "Space"), floatLabel],
+          ["Ctrl+K", t("动作", "Actions")],
+        ];
+
+        pairs.forEach(([key, desc], idx) => {
+          if (idx > 0) {
+            const sep = document.createElement("span");
+            sep.className = "legend-sep";
+            sep.textContent = "·";
+            dom.footerLegend.appendChild(sep);
+          }
+          const item = document.createElement("span");
+          item.className = "legend-item";
+          const kbd = document.createElement("kbd");
+          kbd.textContent = key;
+          const span = document.createElement("span");
+          span.textContent = desc;
+          item.appendChild(kbd);
+          item.appendChild(span);
+          dom.footerLegend.appendChild(item);
+        });
+      }
     }
 
     const settingsLabel = t("设置 (Ctrl+,)", "Settings (Ctrl+,)");
@@ -2945,7 +2955,14 @@
   ]);
 
   function computeFilterSuggestions(raw) {
-    if (!raw || /\s$/.test(raw) || isAiStreamOpen() || isScriptOutputOpen() || isClipboardMode()) {
+    if (
+      !raw ||
+      /\s$/.test(raw) ||
+      isAiStreamOpen() ||
+      isScriptOutputOpen() ||
+      isClipboardSplitOpen() ||
+      state.panelMode === "clipboard"
+    ) {
       return [];
     }
     const trimmedStart = raw.trimStart();
@@ -2960,10 +2977,10 @@
     if (/^[a-z]:[\\/]/.test(lower)) {
       return [];
     }
-    const labelSize = window.LumenI18n ? window.LumenI18n.t("filter.hint_size") : t("大小", "Size");
-    const labelMod = window.LumenI18n ? window.LumenI18n.t("filter.hint_modified") : t("修改时间", "Modified");
-    const labelKind = window.LumenI18n ? window.LumenI18n.t("filter.hint_kind") : t("类型", "Kind");
-    const labelExt = window.LumenI18n ? window.LumenI18n.t("filter.hint_ext") : t("扩展名", "Ext");
+    const labelSize = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_size") : t("大小", "Size");
+    const labelMod = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_modified") : t("修改时间", "Modified");
+    const labelKind = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_kind") : t("类型", "Kind");
+    const labelExt = window.LumenI18n ? window.LumenI18n.tKey("filter.hint_ext") : t("扩展名", "Ext");
 
     if (["s", "si", "siz", "size", "sz"].includes(lower)) {
       return [
@@ -3050,7 +3067,7 @@
     dom.filterHintsStrip.hidden = false;
     if (dom.filterHintsLabel) {
       dom.filterHintsLabel.textContent = window.LumenI18n
-        ? window.LumenI18n.t("filter.hint_label")
+        ? window.LumenI18n.tKey("filter.hint_label")
         : t("筛选", "Filter");
     }
     dom.filterHintsList.textContent = "";

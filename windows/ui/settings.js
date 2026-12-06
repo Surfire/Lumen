@@ -634,7 +634,7 @@
         lastSettingsLocaleTag = resolved;
         window.LumenI18n.setLocale(raw, () => {
           applyLocale();
-          renderSnapshot();
+          renderAll();
         });
       }
       window.LumenI18n.applyToDocument(document);
@@ -1733,19 +1733,19 @@
         dom.gemmaAdviceBanner.hidden = false;
         dom.gemmaAdviceBanner.className = "advice-banner advice-banner--ok";
         dom.gemmaAdviceBanner.textContent = window.LumenI18n
-          ? window.LumenI18n.t("gemma.advice_recommended", { gpu: gpuLabel })
+          ? window.LumenI18n.tKey("gemma.advice_recommended", { gpu: gpuLabel })
           : t(`推荐开启 · 检测到 ${gpuLabel} 独立显卡，本地语义与以文搜图可流畅运行。`, `Recommended · Detected ${gpuLabel} GPU for smooth local semantic and image search.`);
       } else if (advice === "caution") {
         dom.gemmaAdviceBanner.hidden = false;
         dom.gemmaAdviceBanner.className = "advice-banner advice-banner--warn";
         dom.gemmaAdviceBanner.textContent = window.LumenI18n
-          ? window.LumenI18n.t("gemma.advice_caution", { gpu: gpuLabel })
+          ? window.LumenI18n.tKey("gemma.advice_caution", { gpu: gpuLabel })
           : t(`按需开启 · 检测到 ${gpuLabel}，后台索引速度可能较慢；日常文件名与正文搜索无需此模型。`, `Optional · Detected ${gpuLabel}; indexing may be slower. Filename & full-text search work without it.`);
       } else if (advice === "not_recommended") {
         dom.gemmaAdviceBanner.hidden = false;
         dom.gemmaAdviceBanner.className = "advice-banner advice-banner--warn";
         dom.gemmaAdviceBanner.textContent = window.LumenI18n
-          ? window.LumenI18n.t("gemma.advice_not_recommended", { ram: String(ramGb || 8) })
+          ? window.LumenI18n.tKey("gemma.advice_not_recommended", { ram: String(ramGb || 8) })
           : t(`建议保持关闭 · 未检测到 ≥4 GB 独立显卡（或内存偏低），无需此模型即可极速搜索文件名与正文。`, `Not recommended on this PC · No >=4 GB discrete GPU (or low RAM); filename & full-text search stay ultra-fast without it.`);
       } else {
         dom.gemmaAdviceBanner.hidden = true;
@@ -1871,7 +1871,7 @@
       dom.gemmaDownloadBtn.hidden = false;
       dom.gemmaDownloadBtn.className = "btn btn-primary";
       dom.gemmaDownloadBtn.textContent = window.LumenI18n
-        ? window.LumenI18n.t("gemma.one_click_setup")
+        ? window.LumenI18n.tKey("gemma.one_click_setup")
         : t("一键下载并配置", "Download & Configure");
     } else {
       if (dom.gemmaDownloadConfirm) dom.gemmaDownloadConfirm.hidden = true;
@@ -2999,10 +2999,10 @@
       } else if (dom.gemmaDownloadConfirm && dom.gemmaDownloadConfirmText) {
         const effective = String(g.effective_mirror || "huggingface").toLowerCase();
         const sourceLabel = effective === "hf_mirror"
-          ? (window.LumenI18n ? window.LumenI18n.t("gemma.source_hf_mirror") : t("HF-Mirror（中国大陆镜像）", "HF-Mirror (China Mirror)"))
+          ? (window.LumenI18n ? window.LumenI18n.tKey("gemma.source_hf_mirror") : t("HF-Mirror（中国大陆镜像）", "HF-Mirror (China Mirror)"))
           : "Hugging Face";
         dom.gemmaDownloadConfirmText.textContent = window.LumenI18n
-          ? window.LumenI18n.t("gemma.confirm_download_body", { size: "~898 MB", source: sourceLabel })
+          ? window.LumenI18n.tKey("gemma.confirm_download_body", { size: "~898 MB", source: sourceLabel })
           : t(`将自动从 ${sourceLabel} 下载约 898 MB 模型与运行库，完成后自动校验并启用本地语义与以文搜图。`, `Will download ~898 MB from ${sourceLabel}, then automatically verify and configure local semantic & image search.`);
         dom.gemmaDownloadConfirm.hidden = false;
       } else {

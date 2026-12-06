@@ -926,6 +926,8 @@
   "window.pin_folder_71df71": "Pin Folder",
   "window.sync_preview_a37d29": "Sync & Preview",
   "window.launch_app_bb2d22": "Launch App",
+  "window.run_as_admin": "Run as Administrator",
+  "window.cloud_placeholder_no_admin": "Online-only cloud files cannot run as administrator",
   "window.open_file_location_74a81b": "Open File Location",
   "window.copy_target_b5e691": "Copy Target",
   "window.copy_result_a0bac8": "Copy Result",

@@ -3749,6 +3749,44 @@
       return;
     }
 
+    // Ctrl+Shift+Enter: Run selected app or local executable as Administrator
+    if (
+      key === "Enter" &&
+      e.ctrlKey &&
+      e.shiftKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      (!isInteractiveFormControlFocused() || inputFocused)
+    ) {
+      const selectedRow = state.results[state.selectedIndex];
+      const rowPath = (selectedRow && selectedRow.path ? String(selectedRow.path) : "").trim();
+      const lowerPath = rowPath.toLowerCase();
+      const elevatableExtRe = /\.(exe|lnk|bat|cmd|ps1|msi|msc)$/i;
+      const canRunAdmin =
+        Boolean(selectedRow && rowPath && selectedRow.availability !== "placeholder") &&
+        ((selectedRow.kind === "app" &&
+          (lowerPath.startsWith("shell:")
+            ? lowerPath.startsWith("shell:appsfolder\\microsoft.windowsterminal_") ||
+              lowerPath.startsWith("shell:appsfolder\\microsoft.windowsterminalpreview_") ||
+              lowerPath.startsWith("shell:appsfolder\\microsoft.powershell_")
+            : elevatableExtRe.test(lowerPath))) ||
+          (selectedRow.kind === "file" &&
+            !isFolderRow(selectedRow) &&
+            elevatableExtRe.test(lowerPath)));
+      if (canRunAdmin) {
+        e.preventDefault();
+        postToHost({
+          type: "run_context_action",
+          action_id: "run_as_admin",
+          path: rowPath,
+        });
+        return;
+      }
+    }
+
     // Shift+Enter quick-copy for clipboard items and snippets
     if (
       key === "Enter" &&

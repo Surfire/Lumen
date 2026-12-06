@@ -926,6 +926,8 @@
   "window.pin_folder_71df71": "固定目录",
   "window.sync_preview_a37d29": "同步并预览",
   "window.launch_app_bb2d22": "启动应用",
+  "window.run_as_admin": "以管理员身份运行",
+  "window.cloud_placeholder_no_admin": "云端占位文件不可直接以管理员运行",
   "window.open_file_location_74a81b": "打开文件位置",
   "window.copy_target_b5e691": "复制目标路径",
   "window.copy_result_a0bac8": "复制结果",

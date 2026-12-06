@@ -1067,5 +1067,19 @@
   "rag.no_local_sources": "No readable local documents found in this scope (supports Markdown, text, code, Office, and PDF). Answered without local excerpts.",
   "rag.no_local_sources_cloud": "No readable local documents found ({count} cloud-only files skipped without downloading). Answered without local excerpts.",
   "rag.scoped_ready_hint": "Press Return to search local documents in this scope and send grounded excerpts to {destination}.",
-  "rag.scoped_prompt_hint": "Type a question after qa to ask about local documents in this scope (e.g. summarize key points)."
+  "rag.scoped_prompt_hint": "Type a question after qa to ask about local documents in this scope (e.g. summarize key points).",
+  "footer.commands_filters": "Commands & Filters",
+  "footer.commands_filters_help": "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:)",
+  "discovery.section_filters": "Search Filters",
+  "discovery.filter_size": "Filter by Size",
+  "discovery.filter_size_sub": "Press Enter / Tab to fill & open suggestions (s:>10mb · s:<1mb · s:1mb..50mb)",
+  "discovery.filter_modified": "Filter by Modified Date",
+  "discovery.filter_modified_sub": "Supports today, yesterday, week, 7d, 30d, or YYYY-MM-DD (m: / modified:)",
+  "discovery.filter_kind": "Filter by File Kind",
+  "discovery.filter_kind_sub": "Narrow to folder, doc, image, video, audio, code, or archive",
+  "discovery.filter_ext": "Filter by Extension",
+  "discovery.filter_ext_sub": "Filter results by exact file extension (ext:pdf · ext:md · ext:xlsx)",
+  "discovery.shortcuts_title": "Shortcuts",
+  "discovery.shortcuts_badge": "Keys",
+  "discovery.shortcuts_win_legend": "Space / Ctrl+Y Preview · Ctrl+K Menu · Ctrl+Shift+Enter Run as Admin · Ctrl+Shift+C Copy Name · Ctrl+Alt+C Copy Path"
 }

@@ -1067,5 +1067,19 @@
   "rag.no_local_sources": "Keine lesbaren lokalen Dokumente in diesem Bereich gefunden (Markdown, Text, Code, Office und PDF). Ohne lokalen Kontext beantwortet.",
   "rag.no_local_sources_cloud": "Keine lesbaren lokalen Dokumente gefunden ({count} reine Cloud-Dateien ohne Download übersprungen). Ohne lokalen Kontext beantwortet.",
   "rag.scoped_ready_hint": "Enter drücken, um lokale Dokumente in diesem Bereich zu durchsuchen und Auszüge an {destination} zu senden.",
-  "rag.scoped_prompt_hint": "Frage nach qa eingeben, um lokale Dokumente in diesem Bereich abzufragen (z. B. Kernpunkte zusammenfassen)."
+  "rag.scoped_prompt_hint": "Frage nach qa eingeben, um lokale Dokumente in diesem Bereich abzufragen (z. B. Kernpunkte zusammenfassen).",
+  "footer.commands_filters": "Befehle & Filter",
+  "footer.commands_filters_help": "? eingeben für alle Befehle und Suchfilter (s: Größe, m: Geändert, kind: Typ, ext: Endung)",
+  "discovery.section_filters": "Suchfilter",
+  "discovery.filter_size": "Nach Größe filtern",
+  "discovery.filter_size_sub": "Enter / Tab zum Einfügen mit Vorschlägen (s:>10mb · s:<1mb · s:1mb..50mb)",
+  "discovery.filter_modified": "Nach Änderungsdatum filtern",
+  "discovery.filter_modified_sub": "Unterstützt today, yesterday, week, 7d, 30d oder YYYY-MM-DD (m: / modified:)",
+  "discovery.filter_kind": "Nach Dateityp filtern",
+  "discovery.filter_kind_sub": "Auf Ordner, Dokumente, Bilder, Videos, Audio, Code oder Archive eingrenzen",
+  "discovery.filter_ext": "Nach Erweiterung filtern",
+  "discovery.filter_ext_sub": "Ergebnisse nach genauer Dateiendung filtern (ext:pdf · ext:md · ext:xlsx)",
+  "discovery.shortcuts_title": "Tastenkürzel",
+  "discovery.shortcuts_badge": "Tasten",
+  "discovery.shortcuts_win_legend": "Leertaste / Ctrl+Y Vorschau · Ctrl+K Menü · Ctrl+Shift+Enter Als Admin · Ctrl+Shift+C Name kopieren · Ctrl+Alt+C Pfad kopieren"
 }

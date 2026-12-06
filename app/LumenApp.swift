@@ -962,7 +962,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         case .discovery:
             guard let item = commands.selectedEntry, item.keyword != "?",
                   let editor = searchField.currentEditor() as? NSTextView else { return }
-            editor.insertText(item.keyword + " ", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            editor.insertText(item.fillText, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         case .clipboard:
             if let id = commands.clipboardSelection { copyClipboardItem(id) }
         case .question(let question):
@@ -1083,7 +1083,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
-    private func applyFilterHintCompletion(_ replacement: String) {
+    func applyFilterHintCompletion(_ replacement: String) {
         panel.browsing = false
         if let editor = searchField.currentEditor() as? NSTextView {
             editor.string = replacement
@@ -1103,7 +1103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let state = panelState
         if state.mode == .commandCard, commands.resolution == .discovery,
            let item = commands.selectedEntry, item.keyword != "?" {
-            textView.insertText(item.keyword + " ",
+            textView.insertText(item.fillText,
                                 replacementRange: NSRange(location: 0, length: textView.string.utf16.count))
             return
         }
@@ -3030,7 +3030,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             && state.overlay == .none
             && !(QueryFilterHints.suggestions(for: model.query)?.isEmpty ?? true)
         let hasExpandedCommandCard = state.mode == .commandCard
-            && (commands.answer != .idle || !commands.ragCitations.isEmpty || commands.ragEmptyNotice != nil)
+            && (commands.resolution == .discovery || commands.answer != .idle || !commands.ragCitations.isEmpty || commands.ragEmptyNotice != nil)
         let target = PanelGeometry.size(
             for: state,
             rows: geometryRows,

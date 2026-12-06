@@ -2609,35 +2609,93 @@
   function renderFooter() {
     renderIndexStatus();
 
-    const scopeLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.scope") : t("进目录", "Scope");
-    const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : t("弹窗", "Float");
-    const pairs = [
-      ["↑↓", t("选择", "Select")],
-      ["↵", isZh() ? "打开/定位" : t("打开", "Open")],
-      ["Tab", scopeLabel],
-      ["Ctrl+Y", t("预览", "Preview")],
-      [t("空格", "Space"), floatLabel],
-      ["Ctrl+K", t("动作", "Actions")],
-    ];
+    const emptyPanel =
+      state.results.length === 0 &&
+      !(dom.searchInput && dom.searchInput.value.trim()) &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen();
 
     dom.footerLegend.textContent = "";
-    pairs.forEach(([key, desc], idx) => {
-      if (idx > 0) {
-        const sep = document.createElement("span");
-        sep.className = "legend-sep";
-        sep.textContent = "·";
-        dom.footerLegend.appendChild(sep);
-      }
-      const item = document.createElement("span");
-      item.className = "legend-item";
-      const kbd = document.createElement("kbd");
-      kbd.textContent = key;
-      const span = document.createElement("span");
-      span.textContent = desc;
-      item.appendChild(kbd);
-      item.appendChild(span);
-      dom.footerLegend.appendChild(item);
-    });
+    if (emptyPanel) {
+      const discoverLabel = window.LumenI18n
+        ? window.LumenI18n.tKey("footer.commands_filters")
+        : t("命令与筛选", "Commands & Filters");
+      const discoverHelp = window.LumenI18n
+        ? window.LumenI18n.tKey("footer.commands_filters_help")
+        : t(
+            "输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名）",
+            "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:)"
+          );
+      const discoverBtn = document.createElement("button");
+      discoverBtn.type = "button";
+      discoverBtn.id = "footer-discover-btn";
+      discoverBtn.className = "legend-btn";
+      discoverBtn.title = discoverHelp;
+      discoverBtn.setAttribute("aria-label", discoverLabel);
+      discoverBtn.addEventListener("mousedown", (ev) => ev.preventDefault());
+      discoverBtn.addEventListener("click", () => {
+        if (!dom.searchInput) return;
+        dom.searchInput.value = "?";
+        dom.searchInput.focus();
+        if (typeof dom.searchInput.setSelectionRange === "function") {
+          dom.searchInput.setSelectionRange(1, 1);
+        }
+        state.navigatedSelection = false;
+        emitQueryChanged();
+      });
+      const qKbd = document.createElement("kbd");
+      qKbd.textContent = "?";
+      const qSpan = document.createElement("span");
+      qSpan.textContent = discoverLabel;
+      discoverBtn.appendChild(qKbd);
+      discoverBtn.appendChild(qSpan);
+      dom.footerLegend.appendChild(discoverBtn);
+
+      const sep = document.createElement("span");
+      sep.className = "legend-sep";
+      sep.textContent = "·";
+      dom.footerLegend.appendChild(sep);
+
+      const escItem = document.createElement("span");
+      escItem.className = "legend-item";
+      const escKbd = document.createElement("kbd");
+      escKbd.textContent = "Esc";
+      const escSpan = document.createElement("span");
+      escSpan.textContent = t("关闭", "Close");
+      escItem.appendChild(escKbd);
+      escItem.appendChild(escSpan);
+      dom.footerLegend.appendChild(escItem);
+    } else {
+      const scopeLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.scope") : t("进目录", "Scope");
+      const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : t("弹窗", "Float");
+      const pairs = [
+        ["↑↓", t("选择", "Select")],
+        ["↵", isZh() ? "打开/定位" : t("打开", "Open")],
+        ["Tab", scopeLabel],
+        ["Ctrl+Y", t("预览", "Preview")],
+        [t("空格", "Space"), floatLabel],
+        ["Ctrl+K", t("动作", "Actions")],
+      ];
+
+      pairs.forEach(([key, desc], idx) => {
+        if (idx > 0) {
+          const sep = document.createElement("span");
+          sep.className = "legend-sep";
+          sep.textContent = "·";
+          dom.footerLegend.appendChild(sep);
+        }
+        const item = document.createElement("span");
+        item.className = "legend-item";
+        const kbd = document.createElement("kbd");
+        kbd.textContent = key;
+        const span = document.createElement("span");
+        span.textContent = desc;
+        item.appendChild(kbd);
+        item.appendChild(span);
+        dom.footerLegend.appendChild(item);
+      });
+    }
 
     const settingsLabel = t("设置 (Ctrl+,)", "Settings (Ctrl+,)");
     dom.openSettingsBtn.title = settingsLabel;

@@ -253,6 +253,7 @@ final class LauncherCommands: ObservableObject {
     func update(_ next: LumenCommandResolution, raw: String, catalog: LumenCommandCatalog) {
         if next == .discovery {
             let available = catalog.entries.filter { $0.commandID != "discover" }
+                + LumenCommandCatalog.filterDiscoveryEntries
             if entries != available { entries = available }
         }
         guard next != resolution || self.raw != raw else { return }
@@ -701,6 +702,19 @@ struct LauncherCommandCard: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 1) {
                     ForEach(Array(commands.entries.enumerated()), id: \.element.commandID) { index, item in
+                        if item.isFilter && (index == 0 || !commands.entries[index - 1].isFilter) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "line.3.horizontal.decrease")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text(t("搜索筛选", "Search Filters"))
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Rectangle().fill(.primary.opacity(0.08)).frame(height: 0.75)
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.top, 5)
+                            .padding(.bottom, 2)
+                        }
                         Button {
                             commands.choose(index)
                             activate()
@@ -711,7 +725,11 @@ struct LauncherCommandCard: View {
                                     .help(item.keyword)
                                 Text(entryTitle(item)).lineLimit(1)
                                 Spacer()
-                                if let host = item.destinationHost { Text(host).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                                if let host = item.destinationHost {
+                                    Text(host).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                } else if let hint = item.exampleHint {
+                                    Text(hint).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                                }
                             }
                             .padding(.horizontal, 8).frame(height: 23)
                             .background(commands.selection == index ? Color.accentColor.opacity(0.17) : .clear,
@@ -743,6 +761,10 @@ struct LauncherCommandCard: View {
         case "img": return t("按画面搜索图片", "Search Images by Description")
         case "clipboard": return t("剪贴板历史", "Clipboard History")
         case "window": return t("窗口管理与自动分屏", "Window Management & Auto-Tile")
+        case "filter:size": return t("按文件大小筛选", "Filter by Size")
+        case "filter:modified": return t("按修改时间筛选", "Filter by Modified Date")
+        case "filter:kind": return t("按文件类型筛选", "Filter by File Kind")
+        case "filter:ext": return t("按扩展名筛选", "Filter by Extension")
         default: return fallback
         }
     }

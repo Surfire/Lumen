@@ -1067,5 +1067,19 @@
   "rag.no_local_sources": "No se encontraron documentos locales legibles en este ámbito (admite Markdown, texto, código, Office y PDF). Se respondió sin contexto local.",
   "rag.no_local_sources_cloud": "No se encontraron documentos locales legibles (se omitieron {count} archivos solo en la nube sin descargar). Se respondió sin contexto local.",
   "rag.scoped_ready_hint": "Pulsa Intro para buscar documentos locales en este ámbito y enviar los fragmentos a {destination}.",
-  "rag.scoped_prompt_hint": "Escribe una pregunta tras qa para consultar los documentos locales de este ámbito (p. ej., resumir puntos clave)."
+  "rag.scoped_prompt_hint": "Escribe una pregunta tras qa para consultar los documentos locales de este ámbito (p. ej., resumir puntos clave).",
+  "footer.commands_filters": "Comandos y filtros",
+  "footer.commands_filters_help": "Escribe ? para ver comandos y filtros (s: tamaño, m: fecha, kind: tipo, ext: extensión)",
+  "discovery.section_filters": "Filtros de búsqueda",
+  "discovery.filter_size": "Filtrar por tamaño",
+  "discovery.filter_size_sub": "Intro / Tab para insertar y ver sugerencias (s:>10mb · s:<1mb · s:1mb..50mb)",
+  "discovery.filter_modified": "Filtrar por fecha de modificación",
+  "discovery.filter_modified_sub": "Admite today, yesterday, week, 7d, 30d o YYYY-MM-DD (m: / modified:)",
+  "discovery.filter_kind": "Filtrar por tipo de archivo",
+  "discovery.filter_kind_sub": "Limita a carpetas, documentos, imágenes, vídeo, audio, código o archivos comprimidos",
+  "discovery.filter_ext": "Filtrar por extensión",
+  "discovery.filter_ext_sub": "Filtra resultados por extensión exacta (ext:pdf · ext:md · ext:xlsx)",
+  "discovery.shortcuts_title": "Atajos",
+  "discovery.shortcuts_badge": "Teclas",
+  "discovery.shortcuts_win_legend": "Espacio / Ctrl+Y Vista previa · Ctrl+K Menú · Ctrl+Shift+Intro Ejecutar como admin · Ctrl+Shift+C Copiar nombre · Ctrl+Alt+C Copiar ruta"
 }

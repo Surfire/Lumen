@@ -66,7 +66,39 @@ public struct LumenCommandCatalog: Sendable {
         public let title: String
         public let commandID: String
         public let destinationHost: String?
+        public let isFilter: Bool
+        public let exampleHint: String?
+
+        public init(
+            keyword: String,
+            title: String,
+            commandID: String,
+            destinationHost: String?,
+            isFilter: Bool = false,
+            exampleHint: String? = nil
+        ) {
+            self.keyword = keyword
+            self.title = title
+            self.commandID = commandID
+            self.destinationHost = destinationHost
+            self.isFilter = isFilter
+            self.exampleHint = exampleHint
+        }
+
+        /// Commands append a trailing space; filter prefixes stay flush so `QueryFilterHints` opens immediately.
+        public var fillText: String { isFilter ? keyword : keyword + " " }
     }
+
+    public static let filterDiscoveryEntries: [Entry] = [
+        .init(keyword: "s:", title: "Filter by Size", commandID: "filter:size",
+              destinationHost: nil, isFilter: true, exampleHint: "s:>10mb · s:<1mb"),
+        .init(keyword: "m:", title: "Filter by Modified Date", commandID: "filter:modified",
+              destinationHost: nil, isFilter: true, exampleHint: "m:today · m:7d"),
+        .init(keyword: "kind:", title: "Filter by File Kind", commandID: "filter:kind",
+              destinationHost: nil, isFilter: true, exampleHint: "folder · doc · image · code"),
+        .init(keyword: "ext:", title: "Filter by Extension", commandID: "filter:ext",
+              destinationHost: nil, isFilter: true, exampleHint: "ext:pdf · ext:md · ext:xlsx")
+    ]
 
     public static let maximumURLArgumentBytes = 2_048
     public static let maximumQuestionBytes = 16_384
@@ -121,7 +153,7 @@ public struct LumenCommandCatalog: Sendable {
     public func resolve(_ input: String, isExistingTranslation: (String) -> Bool = { _ in false }) -> LumenCommandResolution {
         // Pass raw input to the active 0.3.2 translator; no clone of its multilingual parsing.
         if isExistingTranslation(input) { return .translation }
-        if input == "?" { return .discovery }
+        if input == "?" || input == "？" { return .discovery }
         // Bare qa/g are still searchable filenames. Except for cb/clip, a command
         // starts at the first character and requires a space/tab. Newlines are payload only.
         let delimiter = input.firstIndex(where: { $0 == " " || $0 == "\t" })

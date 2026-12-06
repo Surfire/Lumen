@@ -46,6 +46,16 @@ Examples: `kind:doc invoice`, `kind:folder design`, `kind:image architecture`
 - Supports `path:/Users/name/Work/`, `path:~/Documents/`, or bare `/...` and `~/...` prefixes (plus drive paths on Windows).
 - Wrap paths containing spaces in quotes: `path:"~/Library/Mobile Documents/" proposal`.
 
+### 4. Sub-Millisecond Size & Modified-Time Filters: `s:` / `m:` (New in v0.9.0)
+Lumen records file sizes with zero extra `stat` overhead during indexing and evaluates structured filters directly in memory (verified p50 **`0.28–0.42 ms`**). Typing `s:`, `m:`, or `k:` pops up a code-completion hint bar—press **`Tab`** to accept any token:
+
+| Operator | Matches | Examples |
+| :--- | :--- | :--- |
+| **`s:` / `size:`** | File size (`>`, `>=`, `<`, `<=`, ranges `..`, `kb`/`mb`/`gb`) | `report s:>10mb`, `s:1mb..50mb pdf` |
+| **`m:` / `modified:`** | Last modified time (`today`, `yesterday`, `week`, `month`, `7d`, `YYYY-MM-DD`) | `m:today`, `contract m:week`, `m:>2026-01-01` |
+
+- **Optional Empty-Panel Recent Files**: Toggle on under **Settings → General** to surface recently opened files immediately when summoning an empty bar.
+
 > **Note**: Lumen does not use an `in:` operator. For scoping to a folder, use **`Tab` folder scoping**, **project aliases**, or **`path:`**.
 
 ---

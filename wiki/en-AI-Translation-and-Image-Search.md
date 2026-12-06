@@ -1,6 +1,6 @@
 > [← Back to Home](Home) · [简体中文](zh-AI-Translation-and-Image-Search)
 
-# Translation (`tr`), Q&A (`qa`), Local AI & Offline Image Search (`img`)
+# Translation (`tr`), Local Folder RAG (`qa`), Local AI & Offline Image Search (`img`)
 
 Lumen requires **zero subscriptions and zero cloud accounts**. Configure local models (`oMLX` / `Ollama`), any OpenAI-compatible HTTPS endpoint, and completely offline **EmbeddingGemma 2** semantic document & image search inside **Settings → AI & Models**.
 
@@ -30,14 +30,19 @@ Simplified Chinese (`zh`), Traditional Chinese (`zh-tw`), English (`en`), French
 
 ---
 
-## 2. Instant Q&A: `qa`
+## 2. Zero-Cloud Local Folder RAG & Markdown Q&A: `qa` (New in v0.9.0)
 
-- **Usage**: Type `qa <question>` (e.g., `qa How does Rust atomic file replacement work?`), or summon with selected text and type `qa` / `qa summarize key risks`.
-- **Controls**:
-  - `↩` submits and streams via SSE; press `↩` again to copy the answer.
-  - Use **`PgUp` / `PgDn`** to scroll longer answers.
-  - Press **`Esc`** at any time to abort.
-- **Clean boundary**: `qa` is prompt-only—it never silently browses the web or attaches local files behind your back.
+### Two Modes
+- **General Prompt Q&A**: Type `qa <question>` (e.g., `qa How does Rust atomic file replacement work?`), or summon with selected text and type `qa` / `qa summarize key risks`. Prompt-only Q&A never browses the web or attaches unscoped files.
+- **Grounded Local Folder / File RAG (v0.9.0)**:
+  1. Highlight any folder and press **`Tab`** to enter folder scope (or select a local file), then type **`qa <question>`** (e.g., `qa late-delivery penalty?` or `qa summarize this folder`).
+  2. The shared Rust RAG engine retrieves only local indexed text (`0.11–0.22 ms` median recall) or safely reads local documents on demand (Markdown, text, code, Office, PDF pages) while **strictly enforcing `SF_DATALESS` / OneDrive zero cloud downloads and credential hard blocks**.
+  3. **Scanned PDF & Photo Inventory Fallback (`scope_inventory`)**: When a folder contains no extractable text (e.g., scanned PDFs, ID photos, or cloud placeholders), Lumen builds a zero-hydration, credential-filtered directory inventory citation so `qa summarize this folder` accurately describes its contents.
+
+### Native Markdown Rendering & Clickable `[1]` PDF Page Jumps
+- **Rich Markdown by Default**: macOS renders headings, bold/italic (including CJK + emoji adjacency), horizontal rules, lists, blockquotes, fenced code blocks, tables, and `[1]` accent citations natively in `NSTextView` (`QaMarkdownRenderer`); Windows renders them via pure zero-`innerHTML` DOM under strict CSP. Pressing **`↩` Copy** preserves clean raw Markdown.
+- **Clickable Local Citations**: Citation chips appear beneath the answer—click **`[1] contract.pdf · P.2`** to jump straight to that PDF page in inline preview, or click a folder inventory chip to open the folder directly.
+- **Controls**: `↩` submits via SSE (and copies when finished); `PgUp` / `PgDn` scrolls; `Esc` cancels immediately.
 
 ### Configuring Providers for `tr` and `qa`
 Open **Settings → AI & Models → Translation & Q&A Providers**:
@@ -76,7 +81,7 @@ Find screenshots and photos by describing what's inside them—completely offlin
 1. Download/enable the **Gemma 2 Vision Projector** (`mmproj-embeddinggemma-2-Q8_0.gguf`) in **Settings → AI & Models**.
 2. Choose local photo/screenshot folders under **Settings → Index**.
 3. Supported formats: `PNG`, `JPEG/JPG`, `HEIC/HEIF`, `WebP` (up to 12 MiB / 32 MP per image; cloud-only placeholders are never downloaded).
-4. Newest images are indexed first (`mtime DESC`) automatically in the background.
+4. Newest images are indexed first (`mtime DESC`) automatically in the background. On incremental restarts, Settings clearly displays **`existing total + newly added`** (your existing visual index is preserved, never wiped).
 5. **Search**:
    - Explicit image mode: **`img red sailboat`**, **`img whiteboard architecture`**, **`img receipt screenshot`**
    - Main bar auto-recall: natural keywords typed in the main bar also surface high-confidence visual matches below exact filename hits.
@@ -88,11 +93,11 @@ Toggle **Image OCR** under **Settings → Index** to extract text from local scr
 
 ---
 
-## 5. Memory Budgets & Quiet Thermal Pacing
+## 5. 3-Tier RAM Budgets & Battery-Quiet Power Pacing (Upgraded in v0.9.0)
 
-- **Zero AI RAM when unused**: Pure filename search, previews, Quick Switch, and Snippets load no AI models—holding 1.67M real files in **~144.7 MiB** RAM (hard-capped at `256 MiB` on `< 64 GiB` machines).
-- **Automatic RAM-scaled vector budgets**: Vectors use compact `f16` storage (half the RAM of `f32`) with automatic ceilings scaled to physical RAM: **2.5%** for text vectors (~`410 MiB` on 16GB / ~`614 MiB` on 24GB, max `1,024 MiB`) and **1%** for image vectors (~`164 MiB` on 16GB / ~`246 MiB` on 24GB, max `512 MiB`).
-- **Thermal & lifecycle discipline**: macOS monitors Darwin thermal pressure and battery state to throttle background embedding quietly; Windows auto-selects **Vulkan GPU** or **CPU AVX2** inside a Job Object so the runtime exits cleanly with the app.
+- **3 Adaptive RAM Tiers (`Low` / `Balanced` / `High`)**: Without AI models loaded, the **8 GB Low-RAM tier indexes 500K files in `70.1 MiB` on macOS (`0.36 ms` p50) and `42.6 MiB` on Windows x64 (`0.93 ms` p50)**, while 1.67M real files stay in **~`144.7 MiB`**.
+- **Automatic RAM-Scaled Vector Ceilings & Idle Unload**: Compact `f16` vectors cap automatically at **2.5%** of physical RAM for text (~`410 MiB` on 16 GB, max `1,024 MiB`) and **1%** for images (max `512 MiB`), auto-unloading when idle.
+- **~265× Lower Idle Background CPU on Battery**: Zero-polling OS power & thermal observers (macOS `PowerStateMonitor`, Windows `WM_POWERBROADCAST` + `EcoQoS`) pause heavy embedding on battery/low power/thermal load and tighten idle unload windows—achieving **`0%` steady idle CPU** on both OSes. Windows auto-selects **Vulkan GPU** or **CPU AVX2** inside a Job Object for clean teardown.
 
 ---
 

@@ -2,7 +2,7 @@
 
 # Installation & 1-Minute Setup
 
-This guide covers installing **Lumen v0.8.0** on **macOS** and **Windows**, first-run hotkey and permission setup, auto-updates, and preserving macOS permissions across upgrades.
+This guide covers installing **Lumen v0.9.0** on **macOS** and **Windows**, 8 native UI languages, first-run hotkey and permission setup, 1-click migration, auto-updates, and preserving macOS permissions across upgrades.
 
 ---
 
@@ -45,9 +45,11 @@ brew install --cask --no-quarantine surfire/tap/lumen
 
 Download either build from [GitHub Releases](https://github.com/Surfire/Lumen/releases/latest) (verify with `SHA256SUMS.txt` if desired):
 
-#### Option A: Per-User Installer (Recommended)
+#### Option A: 8-Language Per-User Installer (Recommended)
 - File: `Lumen-<version>-win64-setup.exe`
+- **8 Native Languages Out of the Box**: Both the installer and the app natively ship in English, Simplified Chinese, Traditional Chinese, Japanese, Korean, French, German, and Spanish—auto-matching your OS language (or switch anytime under **Settings → General → Language**).
 - **Zero UAC / No Admin Required**: Installs per-user under `%LOCALAPPDATA%\Programs\Lumen`.
+- **Fast Out of the Box**: v0.9.0 enables zero-UAC NTFS MFT acceleration and `x86_64` AVX2 SIMD automatically, silently falling back to parallel `FindFirstFileExW` without admin privileges.
 - Supports optional desktop shortcut and launch-at-login (`HKCU\...\Run` starting `lumen-win.exe --background`), plus silent switches (`/SILENT /CURRENTUSER` or `/VERYSILENT /CURRENTUSER`).
 - Stores index, settings, snippets, clipboard history, scripts, and models in `%LOCALAPPDATA%\Lumen`.
 - If Microsoft Edge WebView2 Runtime is missing, the installer alerts you; you can also install it via:
@@ -78,15 +80,19 @@ To take over **`⌘Space`** from Spotlight on macOS:
 ### Step 2: Grant Permissions Only When Needed (macOS)
 Lumen follows a **minimal-permission design**. Whole-disk search, previews, Snippets, Dictionary, bookmarks, and currency math work immediately with zero extra permissions.
 - **Accessibility**: Requested only for **Quick Switch** (Open/Save dialogs), **cross-app Selection Pass-Through & in-place replacement**, **Window Tiling (`win`)**, **Snippet auto-paste**, and **Lock Screen**. Approve Lumen under **System Settings → Privacy & Security → Accessibility**.
+- **Full Disk Access (Conditional Guided Setup)**: Only if Lumen detects unreadable TCC-protected folders during indexing will it display a 1-click guidance banner under **Settings → Index** and **Settings → Status & About** linking straight to `Full Disk Access` (staying hidden when everything is readable).
 - **Contacts / Calendar / Reminders**: All **off by default** with zero unsolicited prompts; opt in under **Settings → General → Search Sources & Currency**.
 
-### Step 3: Try the Core Workflows Immediately
+### Step 3: Migrate & Try the Core Workflows Immediately
 Lumen builds your filename index in the background within seconds—you can start searching immediately:
-- Type multi-keyword queries or pinyin initials (`Q4 plan pdf`, `xiangmu`, `vsc`)
-- Select any file and press **`⌘Y`** (Windows: **`Ctrl+Y`**) for inline preview, or **`Space`** for a floating preview window
-- Type **`?`** to explore every built-in command
-- Type **`$100 to cny`** or **`5 km to mi`** for instant 0 ms cached FX & unit math
-- Add a template under **Settings → Snippets**, or optionally enable **Gemma 2** / local **oMLX / Ollama** under **Settings → AI & Models**
+- **1-Click Migration from Alfred / Raycast**: Import snippets, quicklinks, folder aliases, and local scripts—or transfer a secret-free Lumen config bundle between macOS and Windows—with **preview confirmation before writing** (zero API keys or secrets copied).
+- Try these everyday queries right away:
+  - Type multi-keyword queries, pinyin initials (`Q4 plan pdf`, `xiangmu`, `vsc`), or structured filters like `report s:>10mb m:week` (with live Tab autocomplete hints)
+  - Highlight any folder, press **`Tab`**, and type **`qa summarize this folder`** for zero-cloud local folder RAG rendered in Markdown with clickable `[1]` citations
+  - Select any file and press **`⌘Y`** (Windows: **`Ctrl+Y`**) for inline preview, or **`Space`** for a floating preview window
+  - Type **`?`** to explore every built-in command
+  - Type **`$100 to cny`** or **`5 km to mi`** for instant 0 ms cached FX & unit math
+  - Add a template under **Settings → Snippets**, or optionally enable **Gemma 2** / local **oMLX / Ollama** under **Settings → AI & Models**
 
 ---
 

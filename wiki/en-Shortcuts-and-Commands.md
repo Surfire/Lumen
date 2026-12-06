@@ -44,12 +44,14 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | :--- | :--- | :--- |
 | **`?`** | Browse all built-in commands, quicklinks & window presets | `?` |
 | **`tr` / `translate` / `译` / `翻译`** | Streaming translation (auto `zh`↔`en` or 12 target languages) | `tr:zh Launch notes`, `tr:ja Good morning`, bare `tr` with selection |
-| **`qa`** | Streaming local or custom AI Q&A | `qa Explain Rust atomics`, bare `qa` with selection |
+| **`qa`** | Streaming Q&A & **Zero-Cloud Local Folder RAG** (Markdown + clickable `[1]` PDF jumps) | `qa Explain Rust atomics`, `Tab` into folder → `qa late fee?` |
 | **`img`** | 100% offline natural-language image search | `img red sailboat`, `img architecture whiteboard` |
 | **`cb` / `clip`** | Private clipboard history (with instant filtering) | `cb`, `cb invoice` |
 | **`win`** (also `分屏` / `窗口` on Win) | Adaptive window tiling, custom ratios & batch restore | `win auto`, `win 21`, `win 70:30`, `win restore` |
 | **`g`** | Google Search (enabled by default) | `g rust soa` |
 | **`gh` / `wiki` / `map`** | GitHub / Wikipedia / Google Maps (opt-in under Settings → Quicklinks) | `gh Surfire/Lumen`, `wiki Bayes` |
+| **`s:` / `size:`** | Sub-ms file size filter (with live Tab autocomplete) | `report s:>10mb`, `s:1mb..50mb pdf` |
+| **`m:` / `modified:`** | Sub-ms modified time filter (with live Tab autocomplete) | `m:today`, `contract m:week`, `m:>2026-01-01` |
 | **`kind:`** | Filter by category (`doc`, `image`, `video`, `audio`, `code`, `archive`, `folder`, `app`) | `kind:doc invoice`, `kind:folder design` |
 | **`ext:` / `.ext`** | Filter by extension | `ext:pdf proposal`, `.xlsx budget`, `proposal pdf` |
 | **`path:` / `/...` / `~/...`** | Filter by path prefix | `path:~/Work/ spec` |
@@ -59,12 +61,15 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ---
 
-## 3. macOS vs. Windows Feature Parity (v0.8.0)
+## 3. macOS vs. Windows Feature Parity (v0.9.0)
 
-| Feature | macOS (`v0.8.0`) | Windows (`v0.8.0`) |
+| Feature | macOS (`v0.9.0`) | Windows (`v0.9.0`) |
 | :--- | :--- | :--- |
-| Shared Rust SoA whole-disk/pinyin search & path+name ranking | ✅ Native | ✅ 100% shared core |
-| Multi-level `Tab` folder scope & project aliases | ✅ Supported | ✅ Supported |
+| Shared Rust SoA search & 8 GB Low-RAM tier | ✅ `70.1 MiB` for 500K (`0.36 ms`) | ✅ `42.6 MiB` for 500K (`0.93 ms`, AVX2 SIMD) |
+| Multi-level `Tab` scope, live `s:`/`m:` autocomplete & aliases | ✅ Supported (`0.28–0.42 ms`) | ✅ Supported (`0.28–0.42 ms`) |
+| Zero-cloud local folder RAG `qa`, Markdown & `[1]` PDF jumps | ✅ Native `NSTextView` Markdown + scanned inventory fallback | ✅ Pure-DOM WebView2 Markdown + scanned inventory fallback |
+| 8 Native Languages & 1-Click Alfred / Raycast Migration | ✅ Zero-fallback 8 locales + preview-confirmed import | ✅ 8 UI locales + 8-language installer + secret-free bundle |
+| Battery-Quiet Power Mode (`0%` steady idle CPU) | ✅ Zero-polling `PowerStateMonitor` (~265× lower idle CPU) | ✅ `WM_POWERBROADCAST` + `EcoQoS` (`0%` steady idle) |
 | Inline (`⌘Y`/`Ctrl+Y`) & Floating previews | ✅ Persistent `860pt` jitter-free + PDFKit / WebKit | ✅ Sandboxed WebView2 + continuous zoomable PDF + non-blocking Word |
 | File Explorer Spacebar QuickLook | Native macOS feature | ✅ **Windows-exclusive** (incl. Win11 tabs & RDP support) |
 | Open/Save Dialog Quick Switch | ✅ Supported (incl. sandboxed sheets) | ✅ Supported (`IFileDialog` / `#32770` + Win11 tabs) |
@@ -72,11 +77,11 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | Dedicated Permanent Snippets (`{{date}}`, `{{clipboard}}`) | ✅ Supported | ✅ Supported |
 | Private Clipboard History (`cb`) | ✅ Supported | ✅ Supported (with image thumbnails & file lists) |
 | Adaptive Window Tiling `win` & custom ratios | ✅ Supported | ✅ Supported (per-monitor DPI + UIPI-safe skip) |
-| `tr` / `qa` / Built-In Gemma 2 & local `oMLX`/`Ollama` | ✅ Metal GPU + thermal throttling | ✅ Vulkan GPU / CPU AVX2 + offline GGUF import |
+| `tr` / Built-In Gemma 2 & local `oMLX`/`Ollama` | ✅ Metal GPU + thermal pacing + region-aware mirror | ✅ Vulkan GPU / CPU AVX2 + hardware advice + offline import |
 | Local Offline Image OCR | ✅ Apple Vision OCR | ✅ WinRT `Windows.Media.Ocr` |
 | Multi-Browser Bookmarks | Chrome / Canary / Edge / Brave / Arc / Vivaldi / Dia / **Safari** | Chrome / Canary / Edge / Brave / Arc / Vivaldi / **Firefox** |
 | Local Executable Scripts (`@lumen.*`) | ✅ Any executable script | ✅ `.ps1` / `.cmd` / `.bat` |
-| Platform-Specific Extras | **Apple Shortcuts**, opt-in **Contacts / Calendar / Reminders**, 14 System Settings panels | **Portable mode** (`portable.flag`), opt-in **zero-UAC NTFS MFT acceleration**, **Explorer Spacebar QuickLook** |
+| Platform-Specific Extras | **Apple Shortcuts**, **guided Full Disk Access**, opt-in **Contacts / Calendar / Reminders** | **Portable mode** (`portable.flag`), **default zero-UAC NTFS MFT acceleration**, **Explorer Spacebar QuickLook** |
 
 ---
 

@@ -401,10 +401,13 @@ struct SearchWindow: View {
         }
         Spacer(minLength: 8)
         if !showsResults {
-            Label(model.t("筛选", "Filters"), systemImage: "line.3.horizontal.decrease")
-                .help(model.t("size:>10mb (s:)、modified:today (m:)、kind:folder 或 ext:pdf；输入 s / m 可触发快捷补全。",
-                              "Try size:>10mb (s:), modified:today (m:), kind:folder, or ext:pdf. Type s or m for filter completion."))
-                .accessibilityIdentifier("query-filter-hints")
+            Button(action: { applyFilterHint("?") }) {
+                keyHint("?", model.t("命令与筛选", "Commands & Filters"))
+            }
+            .buttonStyle(.borderless)
+            .help(model.t("输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名）",
+                          "Type ? to browse commands & filters (s: size, m: modified, kind:, ext:)"))
+            .accessibilityIdentifier("query-filter-hints")
         }
         if !model.canSearch {
             Button(model.t("在后台建立索引", "Build in Background"), action: beginIndex)

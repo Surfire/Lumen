@@ -2760,8 +2760,29 @@ final class LauncherSmoke {
         try check(portraitDisplayChecks == checksBeforeShow && !NSApp.isActive,
                   "showSearch or regular typing invoked CGWindowListCopyWindowInfo display orientation probe")
         try check(commands.resolution == .discovery && commands.selectedEntry?.keyword == "qa" &&
-                  commands.entries.count == 6 && commands.entries.contains { $0.commandID == "window" },
-                  "missing command chooser or win entry")
+                  commands.entries.count == 10 &&
+                  commands.entries.contains { $0.commandID == "window" } &&
+                  ["filter:size", "filter:modified", "filter:kind", "filter:ext"].allSatisfy { id in
+                      commands.entries.contains { $0.commandID == id && $0.isFilter }
+                  },
+                  "missing command chooser, win entry, or v0.9 filter entries")
+        // Chinese full-width `？` also opens command & filter discovery.
+        try type("？", into: app)
+        try check(commands.resolution == .discovery && commands.entries.count == 10,
+                  "full-width ？ did not open command & filter discovery")
+        // Choosing a filter entry in `?` inserts the flush prefix (`s:`) and triggers QueryFilterHints immediately.
+        guard let sizeFilterIndex = commands.entries.firstIndex(where: { $0.commandID == "filter:size" }) else {
+            throw Failure("filter:size missing from discovery")
+        }
+        commands.choose(sizeFilterIndex)
+        try key(kVK_Return, "\r", in: app)
+        try check(try editor(app).string == "s:" &&
+                  !(QueryFilterHints.suggestions(for: "s:")?.isEmpty ?? true),
+                  "activating filter:size from ? did not fill flush s: and open filter hints")
+        // Clicking the empty-footer `? Commands & Filters` button opens discovery cleanly.
+        app.applyFilterHintCompletion("?")
+        try check(commands.resolution == .discovery && commands.selectedEntry?.keyword == "qa",
+                  "footer ? trigger did not open command & filter discovery")
         if exists("capture-icons") {
             try capture("lumen-command-chooser.png", appearance: .aqua, window: panel)
             panel.appearance = nil

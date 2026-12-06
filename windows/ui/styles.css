@@ -1261,6 +1261,25 @@ kbd {
   flex: 0 0 auto;
 }
 
+.legend-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.legend-btn:hover {
+  background: var(--row-hover);
+  color: var(--text);
+}
+
 .footer-legend kbd {
   font-size: 9.5px;
   padding: 1.5px 4px;

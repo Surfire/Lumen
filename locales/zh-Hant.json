@@ -1067,5 +1067,19 @@
   "rag.no_local_sources": "此範圍未找到可讀取的本地文件（支援 Markdown、純文字、程式碼、Office 與 PDF），本次未附加本地內容。",
   "rag.no_local_sources_cloud": "此範圍未找到可讀取的本地文件（已略過 {count} 個僅雲端檔案，不觸發下載），本次未附加本地內容。",
   "rag.scoped_ready_hint": "按 Enter 將檢索目前範圍內的本地文件，並將相關片段隨問題傳送至 {destination}。",
-  "rag.scoped_prompt_hint": "在 qa 後輸入問題，即可根據目前範圍內的本地文件回答（例如：總結核心重點）。"
+  "rag.scoped_prompt_hint": "在 qa 後輸入問題，即可根據目前範圍內的本地文件回答（例如：總結核心重點）。",
+  "footer.commands_filters": "命令與篩選",
+  "footer.commands_filters_help": "輸入 ? 檢視所有命令與篩選語法（s: 大小、m: 時間、kind: 類型、ext: 副檔名）",
+  "discovery.section_filters": "搜尋篩選",
+  "discovery.filter_size": "依檔案大小篩選",
+  "discovery.filter_size_sub": "按 Enter / Tab 填入前綴並彈出補全（s:>10mb · s:<1mb · s:1mb..50mb）",
+  "discovery.filter_modified": "依修改時間篩選",
+  "discovery.filter_modified_sub": "支援 today、yesterday、week、7d、30d 或 YYYY-MM-DD（m: / modified:）",
+  "discovery.filter_kind": "依檔案類型篩選",
+  "discovery.filter_kind_sub": "快速限定資料夾、文件、圖片、影音、程式碼或壓縮檔（kind:folder / doc / image / code）",
+  "discovery.filter_ext": "依副檔名篩選",
+  "discovery.filter_ext_sub": "依任意副檔名精確篩選（ext:pdf · ext:md · ext:xlsx）",
+  "discovery.shortcuts_title": "常用快捷鍵",
+  "discovery.shortcuts_badge": "快捷鍵",
+  "discovery.shortcuts_win_legend": "Space / Ctrl+Y 預覽 · Ctrl+K 選單 · Ctrl+Shift+Enter 系統管理員執行 · Ctrl+Shift+C 複製名稱 · Ctrl+Alt+C 複製路徑"
 }

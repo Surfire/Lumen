@@ -294,8 +294,14 @@ fn evaluate_search_core(
         return build_home_pinned_rows(services, options.cached_icons_only, is_zh);
     }
 
+    let locale_tag = services
+        .resolved_locale
+        .or(services.settings.locale.as_deref())
+        .unwrap_or(if is_zh { "zh-Hans" } else { "en" });
+
     if active_scope.is_none()
-        && let Some(rows) = match_command_discovery(raw_trimmed, services.settings, is_zh)
+        && let Some(rows) =
+            match_command_discovery_for_locale(raw_trimmed, services.settings, locale_tag)
     {
         return rows;
     }
@@ -1718,14 +1724,25 @@ fn match_translation_command(
 }
 
 /// Returns command discovery hints and shortcut legend rows when the user types `?` or `？`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn match_command_discovery(
     raw: &str,
     settings: &WinSettings,
     is_zh: bool,
 ) -> Option<Vec<ResultRow>> {
+    match_command_discovery_for_locale(raw, settings, if is_zh { "zh-Hans" } else { "en" })
+}
+
+/// Returns command & search-filter discovery hints localized across all 8 supported locales.
+pub(crate) fn match_command_discovery_for_locale(
+    raw: &str,
+    settings: &WinSettings,
+    locale: &str,
+) -> Option<Vec<ResultRow>> {
     if !matches!(raw.trim(), "?" | "？") {
         return None;
     }
+    let is_zh = crate::i18n::AppLocale::from_locale_str(locale) == crate::i18n::AppLocale::ZhHans;
 
     struct HintSpec {
         id: &'static str,
@@ -1857,9 +1874,10 @@ pub(crate) fn match_command_discovery(
         },
     ];
 
-    let mut rows: Vec<ResultRow> = SPECS
-        .iter()
-        .map(|spec| ResultRow {
+    let mut rows: Vec<ResultRow> =
+        Vec::with_capacity(SPECS.len() + 5 + settings.folder_aliases.len());
+    for spec in SPECS {
+        rows.push(ResultRow {
             id: format!("hint:{}", spec.id),
             title: if is_zh { spec.zh_title } else { spec.en_title }.to_string(),
             subtitle: if is_zh { spec.zh_sub } else { spec.en_sub }.to_string(),
@@ -1872,8 +1890,55 @@ pub(crate) fn match_command_discovery(
             snippet: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
-        })
-        .collect();
+        });
+        if spec.id == "bm" {
+            for (id, prefix, title_key, sub_key, example) in [
+                (
+                    "filter:size",
+                    "s:",
+                    "discovery.filter_size",
+                    "discovery.filter_size_sub",
+                    "s:>10mb / size:<1mb",
+                ),
+                (
+                    "filter:modified",
+                    "m:",
+                    "discovery.filter_modified",
+                    "discovery.filter_modified_sub",
+                    "m:today / m:7d",
+                ),
+                (
+                    "filter:kind",
+                    "kind:",
+                    "discovery.filter_kind",
+                    "discovery.filter_kind_sub",
+                    "kind:folder / doc / image / code",
+                ),
+                (
+                    "filter:ext",
+                    "ext:",
+                    "discovery.filter_ext",
+                    "discovery.filter_ext_sub",
+                    "ext:pdf / ext:md / ext:xlsx",
+                ),
+            ] {
+                rows.push(ResultRow {
+                    id: format!("hint:{id}"),
+                    title: format!("{} — {example}", crate::i18n::t(locale, title_key)),
+                    subtitle: crate::i18n::t(locale, sub_key).to_string(),
+                    path: Some(prefix.to_string()),
+                    kind: ResultKind::CommandHint,
+                    availability: None,
+                    category_badge: Some(prefix.to_string()),
+                    icon_data_uri: None,
+                    symbol: Some("command".to_string()),
+                    snippet: None,
+                    has_preview: false,
+                    highlight_ranges: Vec::new(),
+                });
+            }
+        }
+    }
 
     for (alias, folder_path) in &settings.folder_aliases {
         rows.push(ResultRow {
@@ -1898,22 +1963,12 @@ pub(crate) fn match_command_discovery(
 
     rows.push(ResultRow {
         id: "hint:shortcuts".to_string(),
-        title: if is_zh {
-            "常用快捷键"
-        } else {
-            "Shortcuts"
-        }
-        .to_string(),
-        subtitle: if is_zh {
-            "Space / Ctrl+Y 预览 · Ctrl+K 菜单 · Ctrl+Shift+C 复制名称 · Ctrl+Alt+C 复制路径"
-        } else {
-            "Space / Ctrl+Y Preview · Ctrl+K Menu · Ctrl+Shift+C Copy Name · Ctrl+Alt+C Copy Path"
-        }
-        .to_string(),
+        title: crate::i18n::t(locale, "discovery.shortcuts_title").to_string(),
+        subtitle: crate::i18n::t(locale, "discovery.shortcuts_win_legend").to_string(),
         path: None,
         kind: ResultKind::CommandHint,
         availability: None,
-        category_badge: Some(if is_zh { "快捷键" } else { "Keys" }.to_string()),
+        category_badge: Some(crate::i18n::t(locale, "discovery.shortcuts_badge").to_string()),
         icon_data_uri: None,
         symbol: Some("command".to_string()),
         snippet: None,
@@ -3929,8 +3984,8 @@ mod tests {
                 "expected CommandHint rows for `{q}`: {rows:?}"
             );
             for expected_prefix in [
-                "tr ", "qa ", "cb ", "sn ", "win ", "img ", "bm ", "g ", "bd ", "zh ", "gh ",
-                "wiki ", "map ", "@proj ",
+                "tr ", "qa ", "cb ", "sn ", "win ", "img ", "bm ", "s:", "m:", "kind:", "ext:",
+                "g ", "bd ", "zh ", "gh ", "wiki ", "map ", "@proj ",
             ] {
                 assert!(
                     rows.iter()
@@ -3938,24 +3993,48 @@ mod tests {
                     "missing prefix `{expected_prefix}` in command discovery"
                 );
             }
+            // All 4 filter discovery prefixes stay flush (no trailing space) so the completion bar opens immediately.
+            for filter_prefix in ["s:", "m:", "kind:", "ext:"] {
+                assert!(
+                    has_query_filter_hints(filter_prefix),
+                    "filter discovery prefix `{filter_prefix}` must trigger filter suggestions"
+                );
+            }
             let legend = rows
                 .iter()
                 .find(|r| r.id == "hint:shortcuts")
                 .expect("expected shortcut legend row");
             assert_eq!(legend.path, None);
+            assert!(legend.subtitle.contains("Ctrl+Shift+Enter"));
             assert!(legend.subtitle.contains("Ctrl+Shift+C"));
             assert!(legend.subtitle.contains("Ctrl+Alt+C"));
             assert!(legend.subtitle.contains("Space / Ctrl+Y"));
             assert!(legend.subtitle.contains("Ctrl+K"));
         }
 
-        // English localization check
+        // English & multi-locale localization check (all 8 catalogs)
         let en_rows = match_command_discovery("?", &settings, false).unwrap();
         assert!(en_rows.iter().any(|r| r.title.contains("AI Translate")));
         assert!(
             en_rows
                 .iter()
-                .any(|r| r.id == "hint:shortcuts" && r.subtitle.contains("Copy Path"))
+                .any(|r| r.id == "hint:filter:size" && r.title.contains("Filter by Size"))
+        );
+        assert!(en_rows.iter().any(|r| {
+            r.id == "hint:shortcuts"
+                && r.subtitle.contains("Run as Admin")
+                && r.subtitle.contains("Copy Path")
+        }));
+        let ja_rows = match_command_discovery_for_locale("?", &settings, "ja").unwrap();
+        assert!(
+            ja_rows
+                .iter()
+                .any(|r| r.id == "hint:filter:size" && r.title.contains("サイズで絞り込み"))
+        );
+        assert!(
+            ja_rows
+                .iter()
+                .any(|r| r.id == "hint:shortcuts" && r.subtitle.contains("Ctrl+Shift+Enter"))
         );
 
         // Inside a folder scope, `?` must NOT show unscoped command discovery.

@@ -1067,5 +1067,19 @@
   "rag.no_local_sources": "此范围未找到可读的本地文档（支持 Markdown、文本、代码、Office 与 PDF），本次未附加本地上下文。",
   "rag.no_local_sources_cloud": "此范围未找到可读的本地文档（已跳过 {count} 个仅云端占位文件，不触发下载），本次未附加本地上下文。",
   "rag.scoped_ready_hint": "按回车将检索当前范围内的本地文档，并将相关片段随问题发送至 {destination}。",
-  "rag.scoped_prompt_hint": "在 qa 后输入问题，即可基于当前范围内的本地文档回答（例如：总结一下核心要点）。"
+  "rag.scoped_prompt_hint": "在 qa 后输入问题，即可基于当前范围内的本地文档回答（例如：总结一下核心要点）。",
+  "footer.commands_filters": "命令与筛选",
+  "footer.commands_filters_help": "输入 ? 查看全部命令与筛选语法（s: 大小、m: 时间、kind: 类型、ext: 扩展名）",
+  "discovery.section_filters": "搜索筛选",
+  "discovery.filter_size": "按文件大小筛选",
+  "discovery.filter_size_sub": "按 Enter / Tab 填入前缀并弹出补全（s:>10mb · s:<1mb · s:1mb..50mb）",
+  "discovery.filter_modified": "按修改时间筛选",
+  "discovery.filter_modified_sub": "支持 today、yesterday、week、7d、30d 或 YYYY-MM-DD（m: / modified:）",
+  "discovery.filter_kind": "按文件类型筛选",
+  "discovery.filter_kind_sub": "快速限定文件夹、文档、图片、音视频、代码或压缩包（kind:folder / doc / image / code）",
+  "discovery.filter_ext": "按扩展名筛选",
+  "discovery.filter_ext_sub": "按任意文件后缀精确过滤（ext:pdf · ext:md · ext:xlsx）",
+  "discovery.shortcuts_title": "常用快捷键",
+  "discovery.shortcuts_badge": "快捷键",
+  "discovery.shortcuts_win_legend": "Space / Ctrl+Y 预览 · Ctrl+K 菜单 · Ctrl+Shift+Enter 管理员运行 · Ctrl+Shift+C 复制名称 · Ctrl+Alt+C 复制路径"
 }

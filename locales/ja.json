@@ -1067,5 +1067,19 @@
   "rag.no_local_sources": "この範囲に読み取り可能なローカル文書が見つかりませんでした（Markdown、テキスト、コード、Office、PDF 対応）。ローカル引用なしで回答しました。",
   "rag.no_local_sources_cloud": "読み取り可能なローカル文書が見つかりませんでした（クラウド専用ファイル {count} 件をダウンロードせずスキップ）。ローカル引用なしで回答しました。",
   "rag.scoped_ready_hint": "Return を押すとこの範囲のローカル文書を検索し、抜粋と質問を {destination} に送信します。",
-  "rag.scoped_prompt_hint": "qa の後に質問を入力すると、この範囲のローカル文書に基づいて回答します（例：要点を要約）。"
+  "rag.scoped_prompt_hint": "qa の後に質問を入力すると、この範囲のローカル文書に基づいて回答します（例：要点を要約）。",
+  "footer.commands_filters": "コマンドとフィルター",
+  "footer.commands_filters_help": "? を入力してコマンドと検索フィルターを表示（s: サイズ、m: 更新日時、kind: 種類、ext: 拡張子）",
+  "discovery.section_filters": "検索フィルター",
+  "discovery.filter_size": "サイズで絞り込み",
+  "discovery.filter_size_sub": "Enter / Tab で入力して候補を表示（s:>10mb · s:<1mb · s:1mb..50mb）",
+  "discovery.filter_modified": "更新日時で絞り込み",
+  "discovery.filter_modified_sub": "today・yesterday・week・7d・30d・YYYY-MM-DD に対応（m: / modified:）",
+  "discovery.filter_kind": "種類で絞り込み",
+  "discovery.filter_kind_sub": "フォルダー・文書・画像・動画・音声・コード・アーカイブを指定",
+  "discovery.filter_ext": "拡張子で絞り込み",
+  "discovery.filter_ext_sub": "任意の拡張子で正確に絞り込み（ext:pdf · ext:md · ext:xlsx）",
+  "discovery.shortcuts_title": "ショートカット",
+  "discovery.shortcuts_badge": "キー",
+  "discovery.shortcuts_win_legend": "Space / Ctrl+Y プレビュー · Ctrl+K メニュー · Ctrl+Shift+Enter 管理者として実行 · Ctrl+Shift+C 名前をコピー · Ctrl+Alt+C パスをコピー"
 }

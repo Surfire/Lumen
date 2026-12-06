@@ -1067,5 +1067,19 @@
   "rag.no_local_sources": "이 범위에서 읽을 수 있는 로컬 문서를 찾지 못했습니다(Markdown, 텍스트, 코드, Office, PDF 지원). 로컬 컨텍스트 없이 답변했습니다.",
   "rag.no_local_sources_cloud": "읽을 수 있는 로컬 문서를 찾지 못했습니다(클라우드 전용 파일 {count}개 다운로드 없이 건너뜀). 로컬 컨텍스트 없이 답변했습니다.",
   "rag.scoped_ready_hint": "Enter를 누르면 이 범위의 로컬 문서를 검색해 관련 발췌문과 질문을 {destination}(으)로 전송합니다.",
-  "rag.scoped_prompt_hint": "qa 뒤에 질문을 입력하면 이 범위의 로컬 문서를 기반으로 답변합니다(예: 핵심 내용 요약)."
+  "rag.scoped_prompt_hint": "qa 뒤에 질문을 입력하면 이 범위의 로컬 문서를 기반으로 답변합니다(예: 핵심 내용 요약).",
+  "footer.commands_filters": "명령 및 필터",
+  "footer.commands_filters_help": "? 를 입력해 모든 명령과 필터 문법 보기 (s: 크기, m: 수정일, kind: 유형, ext: 확장자)",
+  "discovery.section_filters": "검색 필터",
+  "discovery.filter_size": "파일 크기로 필터링",
+  "discovery.filter_size_sub": "Enter / Tab 으로 접두어 입력 및 자동 완성 표시 (s:>10mb · s:<1mb · s:1mb..50mb)",
+  "discovery.filter_modified": "수정 날짜로 필터링",
+  "discovery.filter_modified_sub": "today, yesterday, week, 7d, 30d 또는 YYYY-MM-DD 지원 (m: / modified:)",
+  "discovery.filter_kind": "파일 유형으로 필터링",
+  "discovery.filter_kind_sub": "폴더, 문서, 이미지, 동영상, 오디오, 코드, 압축 파일로 범위 제한",
+  "discovery.filter_ext": "확장자로 필터링",
+  "discovery.filter_ext_sub": "정확한 파일 확장자로 검색 결과 필터링 (ext:pdf · ext:md · ext:xlsx)",
+  "discovery.shortcuts_title": "단축키",
+  "discovery.shortcuts_badge": "키",
+  "discovery.shortcuts_win_legend": "Space / Ctrl+Y 미리보기 · Ctrl+K 메뉴 · Ctrl+Shift+Enter 관리자 권한 실행 · Ctrl+Shift+C 이름 복사 · Ctrl+Alt+C 경로 복사"
 }

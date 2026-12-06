@@ -926,6 +926,8 @@
   "window.pin_folder_71df71": "Fijar carpeta",
   "window.sync_preview_a37d29": "Sincronizar y previsualizar",
   "window.launch_app_bb2d22": "Abrir aplicación",
+  "window.run_as_admin": "Ejecutar como administrador",
+  "window.cloud_placeholder_no_admin": "Los archivos en la nube solo en línea no se pueden ejecutar como administrador",
   "window.open_file_location_74a81b": "Abrir ubicación del archivo",
   "window.copy_target_b5e691": "Copiar destino",
   "window.copy_result_a0bac8": "Copiar resultado",

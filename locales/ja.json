@@ -926,6 +926,8 @@
   "window.pin_folder_71df71": "フォルダーをピン留め",
   "window.sync_preview_a37d29": "同期してプレビュー",
   "window.launch_app_bb2d22": "アプリを起動",
+  "window.run_as_admin": "管理者として実行",
+  "window.cloud_placeholder_no_admin": "オンライン専用のクラウドファイルは管理者として実行できません",
   "window.open_file_location_74a81b": "ファイルの場所を開く",
   "window.copy_target_b5e691": "対象パスをコピー",
   "window.copy_result_a0bac8": "結果をコピー",

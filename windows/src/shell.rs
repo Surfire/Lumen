@@ -1,7 +1,7 @@
 //! Win32 panel window lifecycle, DPI positioning, and host message loop.
 
 use crate::actions::{
-    ActionOutcome, activate_result_localized, build_context_actions_localized,
+    ActionOutcome, activate_result_localized, build_context_actions_for_locale,
     execute_action_localized, extract_copy_name, format_copied_toast,
 };
 use crate::apps::AppCatalog;
@@ -2524,8 +2524,11 @@ impl HostCore {
             return Vec::new();
         };
         self.selected_index = index;
-        let items =
-            build_context_actions_localized(&row, self.settings.default_file_action, self.is_zh());
+        let items = build_context_actions_for_locale(
+            &row,
+            self.settings.default_file_action,
+            self.locale(),
+        );
         if items.is_empty() {
             return Vec::new();
         }
@@ -2822,9 +2825,22 @@ impl HostCore {
             effects.push(HostEffect::ResizePanel);
             return effects;
         }
+        if action_id == "run_as_admin"
+            && let Some(row) = self.results.get(self.selected_index)
+            && row.path.as_deref() == Some(path.as_str())
+            && row.availability.as_deref() == Some("placeholder")
+        {
+            effects.push(self.state_update_effect());
+            effects.push(toast_error(self.t(
+                "云端占位文件不可直接以管理员运行",
+                "Online-only cloud files cannot run as administrator",
+            )));
+            effects.push(HostEffect::ResizePanel);
+            return effects;
+        }
         if matches!(
             action_id.as_str(),
-            "open" | "reveal" | "launch_app" | "open_url" | "open_location"
+            "open" | "reveal" | "launch_app" | "run_as_admin" | "open_url" | "open_location"
         ) {
             self.record_frecency_key(&path);
         }
@@ -14285,6 +14301,90 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()),
             "empty folder RAG must surface an explicit notice"
+        );
+    }
+
+    #[test]
+    fn issue_31_run_as_admin_context_menu_dispatch_and_placeholder_guard() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+        let ps_path = r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Windows PowerShell\Windows PowerShell.lnk";
+        core.results = vec![ResultRow {
+            id: "app:powershell".to_string(),
+            kind: ResultKind::App,
+            title: "Windows PowerShell".to_string(),
+            subtitle: "App".to_string(),
+            path: Some(ps_path.to_string()),
+            category_badge: Some("App".to_string()),
+            availability: None,
+            icon_data_uri: None,
+            symbol: None,
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        }];
+        core.selected_index = 0;
+
+        let menu = core.handle_ui_message(UiToHost::OpenContextMenuAt { index: 0 });
+        assert!(
+            menu.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+                    if items.iter().any(|i| i.id == "run_as_admin" && i.shortcut.as_deref() == Some("Ctrl+Shift+Enter"))
+            )),
+            "right-clicking PowerShell app must expose run_as_admin context action"
+        );
+
+        let run_effs = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "run_as_admin".to_string(),
+            path: ps_path.to_string(),
+        });
+        assert!(
+            run_effs.iter().any(|e| matches!(e, HostEffect::HidePanel)),
+            "run_as_admin must hide the launcher panel before UAC"
+        );
+        assert!(
+            run_effs.iter().any(|e| matches!(
+                e,
+                HostEffect::PerformShellAction { action_id, path }
+                    if action_id == "run_as_admin" && path == ps_path
+            )),
+            "run_as_admin must dispatch PerformShellAction(run_as_admin)"
+        );
+
+        // Online-only cloud placeholder executable MUST be blocked with an error toast, never hydrated.
+        let cloud_exe = r"C:\Users\alice\OneDrive\setup.exe";
+        core.results = vec![ResultRow {
+            id: cloud_exe.to_string(),
+            kind: ResultKind::File,
+            title: "setup.exe".to_string(),
+            subtitle: r"C:\Users\alice\OneDrive".to_string(),
+            path: Some(cloud_exe.to_string()),
+            category_badge: Some("File".to_string()),
+            availability: Some("placeholder".to_string()),
+            icon_data_uri: None,
+            symbol: None,
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        }];
+        core.selected_index = 0;
+        let blocked = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "run_as_admin".to_string(),
+            path: cloud_exe.to_string(),
+        });
+        assert!(
+            !blocked
+                .iter()
+                .any(|e| matches!(e, HostEffect::PerformShellAction { .. })),
+            "cloud placeholder executable must never trigger PerformShellAction(run_as_admin)"
+        );
+        assert!(
+            blocked.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+            )),
+            "blocked placeholder run_as_admin must surface an error toast"
         );
     }
 }

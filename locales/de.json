@@ -926,6 +926,8 @@
   "window.pin_folder_71df71": "Ordner anheften",
   "window.sync_preview_a37d29": "Synchronisieren & Vorschau",
   "window.launch_app_bb2d22": "App starten",
+  "window.run_as_admin": "Als Administrator ausführen",
+  "window.cloud_placeholder_no_admin": "Reine Online-Cloud-Dateien können nicht als Administrator ausgeführt werden",
   "window.open_file_location_74a81b": "Dateispeicherort öffnen",
   "window.copy_target_b5e691": "Ziel kopieren",
   "window.copy_result_a0bac8": "Ergebnis kopieren",

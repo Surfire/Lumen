@@ -926,6 +926,8 @@
   "window.pin_folder_71df71": "Épingler le dossier",
   "window.sync_preview_a37d29": "Synchroniser et aperçu",
   "window.launch_app_bb2d22": "Lancer l'application",
+  "window.run_as_admin": "Exécuter en tant qu'administrateur",
+  "window.cloud_placeholder_no_admin": "Les fichiers cloud en ligne uniquement ne peuvent pas être exécutés en tant qu'administrateur",
   "window.open_file_location_74a81b": "Ouvrir l'emplacement",
   "window.copy_target_b5e691": "Copier la cible",
   "window.copy_result_a0bac8": "Copier le résultat",

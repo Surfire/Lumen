@@ -926,6 +926,8 @@
   "window.pin_folder_71df71": "釘選資料夾",
   "window.sync_preview_a37d29": "同步並預覽",
   "window.launch_app_bb2d22": "啟動應用程式",
+  "window.run_as_admin": "以系統管理員身分執行",
+  "window.cloud_placeholder_no_admin": "僅限線上的雲端檔案無法以系統管理員執行",
   "window.open_file_location_74a81b": "開啟檔案位置",
   "window.copy_target_b5e691": "複製目標路徑",
   "window.copy_result_a0bac8": "複製結果",

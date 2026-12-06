@@ -97,12 +97,65 @@ fn is_uwp_target(path: &str) -> bool {
     path.len() >= 6 && path[..6].eq_ignore_ascii_case("shell:")
 }
 
+/// Maps packaged Store/MSIX terminal and shell AUMIDs that ship an official App Execution Alias
+/// capable of elevation via `ShellExecuteExW("runas")`.
+pub(crate) fn elevatable_uwp_alias(path: &str) -> Option<&'static str> {
+    const PREFIX: &str = r"shell:appsfolder\";
+    let lower = path.trim().to_ascii_lowercase();
+    let aumid = lower.strip_prefix(PREFIX)?;
+    if aumid.starts_with("microsoft.windowsterminal_")
+        || aumid.starts_with("microsoft.windowsterminalpreview_")
+    {
+        return Some("wt.exe");
+    }
+    if aumid.starts_with("microsoft.powershell_") {
+        return Some("pwsh.exe");
+    }
+    None
+}
+
+fn is_elevatable_file_extension(path: &str) -> bool {
+    let ext = std::path::Path::new(path.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some("exe" | "lnk" | "bat" | "cmd" | "ps1" | "msi" | "msc")
+    )
+}
+
+/// Returns `true` when `row` can safely be offered "Run as Administrator" in context actions.
+pub fn supports_run_as_admin(row: &ResultRow) -> bool {
+    if row.availability.as_deref() == Some("placeholder") {
+        return false;
+    }
+    let Some(path) = row.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    match row.kind {
+        ResultKind::App => {
+            if is_uwp_target(path) {
+                elevatable_uwp_alias(path).is_some()
+            } else {
+                validate_local_target(path).is_ok() && is_elevatable_file_extension(path)
+            }
+        }
+        ResultKind::File => {
+            !is_folder_row(row)
+                && validate_local_target(path).is_ok()
+                && is_elevatable_file_extension(path)
+        }
+        _ => false,
+    }
+}
+
 /// Builds context menu actions available for `row` (`Ctrl+K` / `Alt+Enter`).
 pub fn build_context_actions(
     row: &ResultRow,
     default_file_action: DefaultFileAction,
 ) -> Vec<ContextActionItem> {
-    build_context_actions_localized(row, default_file_action, false)
+    build_context_actions_for_locale(row, default_file_action, "en")
 }
 
 /// Builds localized context menu actions available for `row` (`Ctrl+K` / `Alt+Enter`).
@@ -111,7 +164,20 @@ pub fn build_context_actions_localized(
     default_file_action: DefaultFileAction,
     is_zh: bool,
 ) -> Vec<ContextActionItem> {
-    let t = |zh: &str, en: &str| if is_zh { zh } else { en }.to_string();
+    build_context_actions_for_locale(
+        row,
+        default_file_action,
+        if is_zh { "zh-Hans" } else { "en" },
+    )
+}
+
+/// Builds context menu actions localized across all 8 supported locales via `crate::i18n::pick`.
+pub fn build_context_actions_for_locale(
+    row: &ResultRow,
+    default_file_action: DefaultFileAction,
+    locale: &str,
+) -> Vec<ContextActionItem> {
+    let t = |zh: &str, en: &str| crate::i18n::pick(locale, zh, en).to_string();
     match row.kind {
         ResultKind::File => {
             let mut items = Vec::new();
@@ -142,6 +208,15 @@ pub fn build_context_actions_localized(
             } else {
                 items.push(open_item);
                 items.push(reveal_item);
+            }
+
+            if supports_run_as_admin(row) {
+                items.push(ContextActionItem {
+                    id: "run_as_admin".to_string(),
+                    label: t("以管理员身份运行", "Run as Administrator"),
+                    shortcut: Some("Ctrl+Shift+Enter".to_string()),
+                    destructive: false,
+                });
             }
 
             if is_folder_row(row) {
@@ -222,6 +297,14 @@ pub fn build_context_actions_localized(
                 shortcut: Some("Enter".to_string()),
                 destructive: false,
             }];
+            if supports_run_as_admin(row) {
+                items.push(ContextActionItem {
+                    id: "run_as_admin".to_string(),
+                    label: t("以管理员身份运行", "Run as Administrator"),
+                    shortcut: Some("Ctrl+Shift+Enter".to_string()),
+                    destructive: false,
+                });
+            }
             if row.path.as_deref().is_some_and(|p| !is_uwp_target(p)) {
                 items.push(ContextActionItem {
                     id: "open_location".to_string(),
@@ -585,6 +668,13 @@ pub fn execute_action_localized(action_id: &str, path: &str, is_zh: bool) -> Res
                 path: trimmed.to_string(),
             })
         }
+        "run_as_admin" => {
+            validate_run_as_admin_target(trimmed)?;
+            Ok(ActionOutcome::DeferredShellAction {
+                action_id: "run_as_admin".to_string(),
+                path: trimmed.to_string(),
+            })
+        }
         "open_url" => {
             validate_http_url(trimmed)?;
             Ok(ActionOutcome::OpenUrl(trimmed.to_string()))
@@ -724,6 +814,10 @@ pub fn perform_deferred_shell_action(action_id: &str, path: &str) -> Result<()> 
             validate_app_target(trimmed)?;
             windows_impl::shell_open(trimmed, None, None)
         }
+        "run_as_admin" => {
+            validate_run_as_admin_target(trimmed)?;
+            windows_impl::shell_run_as_admin(trimmed)
+        }
         "reveal" | "open_location" => {
             validate_local_target(trimmed)?;
             windows_impl::reveal_in_explorer(trimmed)
@@ -812,6 +906,24 @@ fn validate_app_target(target: &str) -> Result<()> {
     validate_local_target(target)
 }
 
+fn validate_run_as_admin_target(target: &str) -> Result<()> {
+    if target.is_empty() || target.chars().any(char::is_control) || target.contains('"') {
+        bail!("invalid elevated launch target");
+    }
+    if is_uwp_target(target) {
+        validate_shell_apps_uri(target)?;
+        if elevatable_uwp_alias(target).is_none() {
+            bail!("packaged Store app does not support Run as Administrator");
+        }
+        return Ok(());
+    }
+    validate_local_target(target)?;
+    if !is_elevatable_file_extension(target) {
+        bail!("target file type does not support Run as Administrator");
+    }
+    Ok(())
+}
+
 pub(crate) fn extract_copy_name(path: &str) -> String {
     let trimmed = path.trim_end_matches(['\\', '/']);
     if let Some(last) = trimmed.rsplit(['\\', '/']).next().filter(|s| !s.is_empty()) {
@@ -845,6 +957,10 @@ mod windows_impl {
 
     pub fn shell_open(_target: &str, _params: Option<&str>, _dir: Option<&str>) -> Result<()> {
         bail!("Shell execution is only supported on Windows")
+    }
+
+    pub fn shell_run_as_admin(_target: &str) -> Result<()> {
+        bail!("Run as Administrator is only supported on Windows")
     }
 
     pub fn reveal_in_explorer(_path: &str) -> Result<()> {
@@ -948,9 +1064,15 @@ mod windows_impl {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn shell_open(target: &str, params: Option<&str>, dir: Option<&str>) -> Result<()> {
+    fn shell_execute(
+        verb: &str,
+        target: &str,
+        params: Option<&str>,
+        dir: Option<&str>,
+        ignore_cancel: bool,
+    ) -> Result<()> {
         let _co = CoInitGuard::apartment();
-        let verb_w = to_wide("open");
+        let verb_w = to_wide(verb);
         let file_w = to_wide(target);
         let params_w = params.map(to_wide);
         let dir_w = dir.map(to_wide);
@@ -970,8 +1092,80 @@ mod windows_impl {
             ..Default::default()
         };
 
-        unsafe { ShellExecuteExW(&mut sei) }
-            .with_context(|| format!("ShellExecuteExW failed for `{target}`"))
+        const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7_u32 as i32;
+        match unsafe { ShellExecuteExW(&mut sei) } {
+            Ok(()) => Ok(()),
+            Err(err) if ignore_cancel && err.code().0 == HRESULT_ERROR_CANCELLED => Ok(()),
+            Err(err) => {
+                Err(err).with_context(|| format!("ShellExecuteExW({verb}) failed for `{target}`"))
+            }
+        }
+    }
+
+    pub fn shell_open(target: &str, params: Option<&str>, dir: Option<&str>) -> Result<()> {
+        shell_execute("open", target, params, dir, false)
+    }
+
+    fn ensure_not_cloud_placeholder(path: &Path) -> Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+        const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        const CLOUD_PLACEHOLDER_MASK: u32 = FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && (meta.file_attributes() & CLOUD_PLACEHOLDER_MASK) != 0
+        {
+            bail!("online-only cloud placeholder cannot run as administrator");
+        }
+        Ok(())
+    }
+
+    pub fn shell_run_as_admin(target: &str) -> Result<()> {
+        if let Some(alias) = super::elevatable_uwp_alias(target) {
+            return shell_execute("runas", alias, None, None, true);
+        }
+        let path = Path::new(target);
+        ensure_not_cloud_placeholder(path)?;
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        if ext.as_deref() == Some("ps1") {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned());
+            let args = format!("-NoLogo -NoExit -File \"{target}\"");
+            return shell_execute(
+                "runas",
+                "powershell.exe",
+                Some(&args),
+                parent.as_deref(),
+                true,
+            );
+        }
+        if ext.as_deref() == Some("msi") {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned());
+            let args = format!("/i \"{target}\"");
+            return shell_execute("runas", "msiexec.exe", Some(&args), parent.as_deref(), true);
+        }
+
+        // Preserve Start Menu `.lnk` shortcut's own WorkingDirectory by passing `lpDirectory = None`.
+        let dir = if ext.as_deref() == Some("lnk") {
+            None
+        } else {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+        shell_execute("runas", target, None, dir.as_deref(), true)
     }
 
     pub fn reveal_in_explorer(path: &str) -> Result<()> {
@@ -1663,7 +1857,13 @@ mod tests {
         let app_zh = build_context_actions_localized(&desktop_app, DefaultFileAction::Open, true);
         assert_eq!(
             app_zh.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
-            vec!["启动应用", "打开文件位置", "复制名称", "复制目标路径"]
+            vec![
+                "启动应用",
+                "以管理员身份运行",
+                "打开文件位置",
+                "复制名称",
+                "复制目标路径"
+            ]
         );
 
         for (kind, id, expected_first) in [
@@ -1899,6 +2099,131 @@ mod tests {
         assert_eq!(
             activate_result(&legend, DefaultFileAction::Open, false).unwrap(),
             ActionOutcome::NoOp
+        );
+    }
+
+    #[test]
+    fn run_as_admin_context_actions_validation_and_8_locale_labels() {
+        // Desktop PowerShell & cmd shortcuts expose Run as Administrator right after Launch App.
+        let ps_app = row(
+            ResultKind::App,
+            "app:powershell",
+            "Windows PowerShell",
+            Some(
+                r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Windows PowerShell\Windows PowerShell.lnk",
+            ),
+            Some("App"),
+        );
+        let ps_en = build_context_actions_for_locale(&ps_app, DefaultFileAction::Open, "en");
+        assert_eq!(ps_en[0].id, "launch_app");
+        assert_eq!(ps_en[1].id, "run_as_admin");
+        assert_eq!(ps_en[1].label, "Run as Administrator");
+        assert_eq!(ps_en[1].shortcut.as_deref(), Some("Ctrl+Shift+Enter"));
+
+        let ps_zh = build_context_actions_for_locale(&ps_app, DefaultFileAction::Open, "zh-Hans");
+        assert_eq!(ps_zh[1].label, "以管理员身份运行");
+        let ps_ja = build_context_actions_for_locale(&ps_app, DefaultFileAction::Open, "ja");
+        assert_eq!(ps_ja[1].label, "管理者として実行");
+        let ps_de = build_context_actions_for_locale(&ps_app, DefaultFileAction::Open, "de");
+        assert_eq!(ps_de[1].label, "Als Administrator ausführen");
+
+        // Windows Terminal packaged app maps cleanly to `wt.exe` alias and supports Run as Administrator.
+        let wt_app = row(
+            ResultKind::App,
+            "app:wt",
+            "Windows Terminal",
+            Some(r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+            Some("App"),
+        );
+        assert!(supports_run_as_admin(&wt_app));
+        assert_eq!(
+            elevatable_uwp_alias(wt_app.path.as_deref().unwrap()),
+            Some("wt.exe")
+        );
+        assert_eq!(
+            execute_action("run_as_admin", wt_app.path.as_deref().unwrap()).unwrap(),
+            ActionOutcome::DeferredShellAction {
+                action_id: "run_as_admin".to_string(),
+                path: r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_string(),
+            }
+        );
+
+        // Ordinary UWP apps (e.g. Calculator) and ClickOnce `.appref-ms` apps are excluded and rejected.
+        let calc_app = row(
+            ResultKind::App,
+            "app:calc",
+            "Calculator",
+            Some(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            Some("App"),
+        );
+        assert!(!supports_run_as_admin(&calc_app));
+        assert!(execute_action("run_as_admin", calc_app.path.as_deref().unwrap()).is_err());
+
+        let clickonce_app = row(
+            ResultKind::App,
+            "app:clickonce",
+            "ClickOnce App",
+            Some(
+                r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Tool.appref-ms",
+            ),
+            Some("App"),
+        );
+        assert!(!supports_run_as_admin(&clickonce_app));
+        assert!(execute_action("run_as_admin", clickonce_app.path.as_deref().unwrap()).is_err());
+
+        // Resident executables & scripts (.exe/.bat/.cmd/.ps1/.msi/.lnk) support Run as Administrator.
+        for path in [
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Scripts\deploy.ps1",
+            r"C:\Tools\setup.msi",
+            r"C:\Tools\run.bat",
+            r"C:\Tools\run.cmd",
+        ] {
+            let f = row(ResultKind::File, path, "bin", Some(path), Some("File"));
+            assert!(supports_run_as_admin(&f), "expected elevatable: {path}");
+            assert_eq!(
+                execute_action("run_as_admin", path).unwrap(),
+                ActionOutcome::DeferredShellAction {
+                    action_id: "run_as_admin".to_string(),
+                    path: path.to_string(),
+                }
+            );
+        }
+
+        // Documents, folders, URLs, and online-only cloud placeholders MUST NOT expose or allow Run as Administrator.
+        let pdf = row(
+            ResultKind::File,
+            r"C:\Docs\contract.pdf",
+            "contract.pdf",
+            Some(r"C:\Docs\contract.pdf"),
+            Some("Document"),
+        );
+        assert!(!supports_run_as_admin(&pdf));
+        assert!(execute_action("run_as_admin", r"C:\Docs\contract.pdf").is_err());
+
+        let folder = row(
+            ResultKind::File,
+            r"C:\Docs",
+            "Docs",
+            Some(r"C:\Docs"),
+            Some("Folder"),
+        );
+        assert!(!supports_run_as_admin(&folder));
+        assert!(execute_action("run_as_admin", "https://example.com/a.exe").is_err());
+
+        let mut cloud_exe = row(
+            ResultKind::File,
+            r"C:\OneDrive\installer.exe",
+            "installer.exe",
+            Some(r"C:\OneDrive\installer.exe"),
+            Some("File"),
+        );
+        cloud_exe.availability = Some("placeholder".to_string());
+        assert!(!supports_run_as_admin(&cloud_exe));
+        assert!(
+            !build_context_actions(&cloud_exe, DefaultFileAction::Open)
+                .iter()
+                .any(|a| a.id == "run_as_admin")
         );
     }
 }

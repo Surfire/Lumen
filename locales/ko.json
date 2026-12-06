@@ -926,6 +926,8 @@
   "window.pin_folder_71df71": "폴더 고정",
   "window.sync_preview_a37d29": "동기화 및 미리보기",
   "window.launch_app_bb2d22": "앱 실행",
+  "window.run_as_admin": "관리자 권한으로 실행",
+  "window.cloud_placeholder_no_admin": "온라인 전용 클라우드 파일은 관리자 권한으로 실행할 수 없습니다",
   "window.open_file_location_74a81b": "파일 위치 열기",
   "window.copy_target_b5e691": "대상 경로 복사",
   "window.copy_result_a0bac8": "결과 복사",

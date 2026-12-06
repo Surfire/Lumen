@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.9.1-rc.1（build 64）
+
+- **修复 Windows 主框输入无响应 P0 回归、8 语键名透出与底栏点击防抖**：
+  - 修复 `windows/ui/app.js` 筛选补全函数误调用未定义 `isClipboardMode()` 导致输入任意非空字符触发 `ReferenceError`、阻断 `query_changed` 发往后端的 P0 缺陷。
+  - 修复 `windows/ui/preview.js`（`renderPreview` → `render`）、`windows/ui/settings.js`（`renderSnapshot` → `renderAll`）及 14 处误用 `LumenI18n.t("key")`（改为 `tKey`）导致的原始词条键名显示问题；缓存底栏签名避免后台扫描进度刷新吞掉点击事件，并在 `windows/src/ui.rs` 补齐静态防回归测试。
+- **Windows 新增「以管理员身份运行」右键动作与 `Ctrl+Shift+Enter` 快捷键（Issue #31 / PR #39）**：
+  - 在右键 / `Ctrl+K` 菜单及 `Ctrl+Shift+Enter` 快捷键中支持按需提权启动桌面应用、Windows Terminal（`wt.exe`）、PowerShell（`pwsh.exe`）与本地常驻可执行文件/脚本（`.exe` / `.lnk` / `.bat` / `.cmd` / `.ps1` / `.msi` / `.msc`，其中 `.ps1` / `.msi` 分别经 `powershell.exe` / `msiexec.exe` 提权，`.lnk` 保留自身工作目录）。
+  - Lumen 本体继续保持零 UAC 普通权限运行，静默处理 UAC 取消（`ERROR_CANCELLED`），严格排除纯云端占位文件、文件夹、普通沙盒 UWP 与 ClickOnce 应用，覆盖全部 8 语言。
+- **双端 `?` / `？` 发现面板补齐 v0.9 筛选引导与空面板底栏可点击入口（PR #40）**：
+  - macOS 与 Windows 的 `?` / `？` 面板新增 `s:`（文件大小）、`m:`（修改时间）、`kind:`（文件类型）、`ext:`（扩展名）4 项筛选入口，回车 / `Tab` / 点击直填无尾空格前缀并即时弹出悬浮快捷补全条（macOS 同步支持中文全角 `？` 并将卡片高度展开至 `260pt`）。
+  - 双端空面板底栏统一升级为可点击的 **`? 命令与筛选`** 入口；Windows `?` 快捷键说明行同步补齐 8 语 **`Ctrl+Shift+Enter 管理员运行`** 提示。
+
 ## 0.9.0（build 63 · 正式版）
 
 - **零云端回源本地文件 RAG 问答 + Markdown 排版渲染 + 可点击引用跳转（macOS & Windows 双端）**：

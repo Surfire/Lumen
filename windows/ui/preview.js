@@ -109,7 +109,7 @@
       state.locale = locale.trim();
       if (window.LumenI18n) {
         window.LumenI18n.setLocale(state.locale, () => {
-          renderPreview();
+          render();
         });
       } else {
         document.documentElement.lang = isZh() ? "zh-CN" : "en";

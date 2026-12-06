@@ -1276,6 +1276,65 @@ struct WindowAccessibilityBanner: View {
     }
 }
 
+struct FullDiskAccessBanner: View {
+    static let settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+    let model: Launcher
+    let unreadableCount: Int
+    let unverifiedCount: Int
+    let openSettings: () -> Void
+
+    private var detailText: String {
+        var parts: [String] = []
+        if unreadableCount > 0 {
+            parts.append(model.t("\(unreadableCount.formatted()) 个目录无法读取",
+                                 "\(unreadableCount.formatted()) folders could not be read"))
+        }
+        if unverifiedCount > 0 {
+            parts.append(model.t("\(unverifiedCount.formatted()) 个项目暂不可访问",
+                                 "\(unverifiedCount.formatted()) items currently unavailable"))
+        }
+        let summary = parts.joined(separator: model.zh ? "，" : ", ")
+        let prefix = summary.isEmpty ? "" : "\(summary)\(model.zh ? "。" : ". ")"
+        return prefix + model.t(
+            "如需检索微信/QQ 容器等受系统保护的位置，请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中启用 Lumen（更新后如已开启，请先选中点「-」移除再重新添加，并按提示重新打开 Lumen）。",
+            "To index protected locations such as sandboxed app containers, enable Lumen in System Settings → Privacy & Security → Full Disk Access (after an update, remove with '-' and re-add if already enabled, then reopen Lumen)."
+        )
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "lock.shield")
+                .font(.title3)
+                .foregroundStyle(SettingsTheme.amber)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.t("部分受保护目录需要「完全磁盘访问权限」",
+                             "Some protected folders need Full Disk Access"))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(SettingsTheme.textPrimary)
+                Text(detailText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SettingsTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button(model.t("打开完全磁盘访问权限…", "Open Full Disk Access…"), action: openSettings)
+                .buttonStyle(LumenSecondaryButtonStyle())
+                .fixedSize()
+                .accessibilityIdentifier("settings.full-disk-access.open")
+        }
+        .padding(12)
+        .background(SettingsTheme.amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(SettingsTheme.amber.opacity(0.28), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings.full-disk-access.banner")
+    }
+}
+
 struct QueryFilterHint: Identifiable, Equatable {
     let code: String
     let desc: String

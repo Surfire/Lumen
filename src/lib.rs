@@ -48,7 +48,10 @@ pub use local_openai::{
 };
 pub use model::{Model, ModelBackend};
 pub(crate) use name_fast::bucket_generation;
-pub use platform::{MemoryTier, effective_memory_gib, idle_matrix_ttl, memory_tier};
+pub use platform::{
+    MemoryTier, effective_memory_gib, idle_matrix_ttl, low_power_mode, memory_tier,
+    on_battery_power, set_background_process_priority, set_background_thread_priority,
+};
 pub use progress::{ScanPhase, ScanProgress, ScanProgressReporter};
 pub use query::allows_semantic as query_allows_semantic;
 pub(crate) use scope_paths::{
@@ -60,7 +63,8 @@ pub use semantic::{
     local_openai_coverage, stream_local_openai,
 };
 pub use watch::{
-    WatchEvent, watch, watch_with_launch_progress, watch_with_progress, watch_with_stop,
+    WatchEvent, WatchStop, watch, watch_with_control, watch_with_launch_progress,
+    watch_with_progress, watch_with_stop,
 };
 
 use anyhow::{Context, Result, bail};
@@ -826,6 +830,17 @@ fn open_private_file(path: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
+const CREATE_ITEM_UNVERIFIED: &str =
+    "CREATE INDEX IF NOT EXISTS item_unverified ON item(id) WHERE availability='unverified';";
+
+fn has_item_unverified_index(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='item_unverified')",
+        [],
+        |r| r.get(0),
+    )
+}
+
 fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Option<fs::File>)> {
     #[cfg(unix)]
     use std::os::fd::AsRawFd;
@@ -905,6 +920,9 @@ fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Optio
     image_search::migrate_legacy_scope(&mut conn)?;
     image_search::ensure_schema(&conn)?;
     semantic::ensure_active_pending_queue(&conn)?;
+    if !has_item_unverified_index(&conn)? {
+        let _ = conn.execute_batch(CREATE_ITEM_UNVERIFIED);
+    }
     Ok((conn, lease))
 }
 
@@ -968,6 +986,7 @@ fn migrate_catalog(conn: &mut Connection) -> Result<()> {
     }
     name_fast::ensure_item_size_schema(&tx)?;
     name_fast::install_generation(&tx)?;
+    tx.execute_batch(CREATE_ITEM_UNVERIFIED)?;
     if !uninitialized {
         // Retain the user's scope settings, but require a policy pass and a
         // fresh journal seed even if the serialized scope is unchanged.
@@ -1306,10 +1325,131 @@ pub fn search_with_backend(
     Ok(hits)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct SemanticStatusKey {
+    vec_gen: String,
+    scope: Option<String>,
+    gemma_pending_model: Option<String>,
+    has_unprepared_doc: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StatusStamp {
+    name_gen: String,
+    doc_gen: String,
+    img_gen: String,
+    scan: String,
+    image_skip_count: i64,
+    semantic: SemanticStatusKey,
+}
+
+#[derive(Clone)]
+struct CachedSemanticSection {
+    embeddings: serde_json::Value,
+    embedded_chunks: serde_json::Value,
+    embedding_chunk_limit: serde_json::Value,
+    memory_tier: serde_json::Value,
+    gemma: serde_json::Value,
+}
+
+#[derive(Clone)]
+struct CachedStatus {
+    stamp: StatusStamp,
+    base_report: serde_json::Value,
+    semantic: CachedSemanticSection,
+}
+
+fn read_status_stamp(conn: &Connection) -> Result<Option<StatusStamp>> {
+    let mut name_gen = None;
+    let mut doc_gen = None;
+    let mut vec_gen = None;
+    let mut img_gen = None;
+    let mut scan = None;
+    let mut scope = None;
+    let mut gemma_pending_model = None;
+    let mut stmt = conn.prepare_cached(
+        "SELECT key, value FROM info WHERE key IN (
+            'name_generation','doc_generation','vec_generation','img_generation',
+            'scan','scope','gemma_pending_model'
+        )",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let value: String = row.get(1)?;
+        match key.as_str() {
+            "name_generation" => name_gen = Some(value),
+            "doc_generation" => doc_gen = Some(value),
+            "vec_generation" => vec_gen = Some(value),
+            "img_generation" => img_gen = Some(value),
+            "scan" => scan = Some(value),
+            "scope" => scope = Some(value),
+            "gemma_pending_model" => gemma_pending_model = Some(value),
+            _ => {}
+        }
+    }
+    let (Some(name_gen), Some(doc_gen), Some(vec_gen), Some(img_gen), Some(scan)) =
+        (name_gen, doc_gen, vec_gen, img_gen, scan)
+    else {
+        return Ok(None);
+    };
+    let has_unprepared_doc = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='semantic_document')",
+        )?
+        .query_row([], |r| r.get::<_, bool>(0))?
+        && conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM semantic_document WHERE prepared=0)")?
+            .query_row([], |r| r.get::<_, bool>(0))?;
+    let image_skip_count = if conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='image_skip')",
+        )?
+        .query_row([], |r| r.get::<_, bool>(0))?
+    {
+        conn.prepare_cached("SELECT count(*) FROM image_skip")?
+            .query_row([], |r| r.get::<_, i64>(0))?
+    } else {
+        0
+    };
+    Ok(Some(StatusStamp {
+        name_gen,
+        doc_gen,
+        img_gen,
+        scan,
+        image_skip_count,
+        semantic: SemanticStatusKey {
+            vec_gen,
+            scope,
+            gemma_pending_model,
+            has_unprepared_doc,
+        },
+    }))
+}
+
+fn attach_scope(
+    conn: &Connection,
+    mut report: serde_json::Value,
+    include_scope: bool,
+) -> Result<serde_json::Value> {
+    if include_scope && let Some(scope) = saved_index_scope(conn)? {
+        report["scope"] = serde_json::json!({
+            "roots": scope.roots,
+            "allow": scope.allow,
+            "deny": scope.deny,
+            "documents": scope.documents,
+            "content_roots": scope.content_roots,
+            "content_filter": scope.content_filter,
+        });
+    }
+    Ok(report)
+}
+
 /// A persistent reader for the native launcher's request stream.
 pub struct SearchSession {
     conn: Connection,
     names: Option<name_fast::NameFast>,
+    status_cache: std::sync::Mutex<Option<CachedStatus>>,
 }
 
 impl SearchSession {
@@ -1321,7 +1461,11 @@ impl SearchSession {
         let path = absolute(path)?;
         let conn = open_read(&path)?;
         let names = enable_name_index.then(|| name_fast::NameFast::new(&path, &conn));
-        Ok(Self { conn, names })
+        Ok(Self {
+            conn,
+            names,
+            status_cache: std::sync::Mutex::new(None),
+        })
     }
 
     /// Check previously presented hits in order without reopening the main catalog.
@@ -1335,7 +1479,30 @@ impl SearchSession {
     /// Report scan coverage and embedding counts from one consistent catalog snapshot.
     pub fn status(&self, include_scope: bool) -> Result<serde_json::Value> {
         diagnose::read_snapshot(&self.conn, |snapshot| {
-            status_with_scope(snapshot, include_scope)
+            let Some(stamp) = read_status_stamp(snapshot)? else {
+                return status_with_scope(snapshot, include_scope);
+            };
+            let cached = self
+                .status_cache
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+            if let Some(ref hit) = cached
+                && hit.stamp == stamp
+            {
+                return attach_scope(snapshot, hit.base_report.clone(), include_scope);
+            }
+            let reusable_semantic = cached
+                .and_then(|hit| (hit.stamp.semantic == stamp.semantic).then_some(hit.semantic));
+            let (base_report, semantic) = status_with_cached_semantic(snapshot, reusable_semantic)?;
+            if let Ok(mut guard) = self.status_cache.lock() {
+                *guard = Some(CachedStatus {
+                    stamp,
+                    base_report: base_report.clone(),
+                    semantic,
+                });
+            }
+            attach_scope(snapshot, base_report, include_scope)
         })
     }
 
@@ -1573,14 +1740,17 @@ pub fn saved_index_scope(conn: &Connection) -> Result<Option<Scope>> {
         }))
 }
 
-pub fn status(conn: &Connection) -> Result<serde_json::Value> {
+fn status_with_cached_semantic(
+    conn: &Connection,
+    reusable_semantic: Option<CachedSemanticSection>,
+) -> Result<(serde_json::Value, CachedSemanticSection)> {
     let text: String =
         conn.query_row("SELECT value FROM info WHERE key='scan'", [], |r| r.get(0))?;
     let mut data: serde_json::Value = serde_json::from_str(&text)?;
     let (items, documents, unverified) = conn.query_row(
         "SELECT
              (SELECT count(*) FROM item WHERE availability<>'unverified'),
-             (SELECT count(*) FROM document JOIN item USING(id) WHERE availability<>'unverified'),
+             (SELECT count(*) FROM document d CROSS JOIN item i ON i.id=d.id WHERE i.availability<>'unverified'),
              (SELECT count(*) FROM item WHERE availability='unverified')",
         [],
         |r| {
@@ -1598,24 +1768,34 @@ pub fn status(conn: &Connection) -> Result<serde_json::Value> {
         .is_some_and(|scope| scope.image_ocr)
         .into();
     data["images"] = serde_json::to_value(image_search::coverage(conn)?)?;
-    semantic::add_status(conn, &mut data)?;
+    let semantic = if let Some(cached) = reusable_semantic {
+        data["embeddings"] = cached.embeddings.clone();
+        data["embedded_chunks"] = cached.embedded_chunks.clone();
+        data["embedding_chunk_limit"] = cached.embedding_chunk_limit.clone();
+        data["memory_tier"] = cached.memory_tier.clone();
+        data["gemma"] = cached.gemma.clone();
+        cached
+    } else {
+        semantic::add_status(conn, &mut data)?;
+        CachedSemanticSection {
+            embeddings: data["embeddings"].clone(),
+            embedded_chunks: data["embedded_chunks"].clone(),
+            embedding_chunk_limit: data["embedding_chunk_limit"].clone(),
+            memory_tier: data["memory_tier"].clone(),
+            gemma: data["gemma"].clone(),
+        }
+    };
     data["unverified"] = unverified.into();
-    Ok(data)
+    Ok((data, semantic))
+}
+
+pub fn status(conn: &Connection) -> Result<serde_json::Value> {
+    Ok(status_with_cached_semantic(conn, None)?.0)
 }
 
 pub fn status_with_scope(conn: &Connection, include_scope: bool) -> Result<serde_json::Value> {
-    let mut report = status(conn)?;
-    if include_scope && let Some(scope) = saved_index_scope(conn)? {
-        report["scope"] = serde_json::json!({
-            "roots": scope.roots,
-            "allow": scope.allow,
-            "deny": scope.deny,
-            "documents": scope.documents,
-            "content_roots": scope.content_roots,
-            "content_filter": scope.content_filter,
-        });
-    }
-    Ok(report)
+    let report = status(conn)?;
+    attach_scope(conn, report, include_scope)
 }
 
 /// Report catalog status with local OpenAI semantic coverage.
@@ -2931,5 +3111,77 @@ mod scope_tests {
             ..Scope::default()
         };
         assert!(unc_scope.allows(Path::new(r"\\server\share\team\plan.docx")));
+    }
+
+    #[test]
+    fn status_query_plans_and_session_cache_stay_exact_across_mutations() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-status-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("alpha.txt"), "alpha body").unwrap();
+        let db = root.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        scan(&db, &scope).unwrap();
+
+        let reader = open_read(&db).unwrap();
+        let explain = |sql: &str| -> String {
+            let mut stmt = reader
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        let unv_plan = explain("SELECT count(*) FROM item WHERE availability='unverified'");
+        assert!(
+            unv_plan.contains("item_unverified"),
+            "expected item_unverified partial index, got: {unv_plan}"
+        );
+        let doc_plan = explain(
+            "SELECT count(*) FROM document d CROSS JOIN item i ON i.id=d.id WHERE i.availability<>'unverified'",
+        );
+        assert!(
+            doc_plan.contains("SCAN d") && doc_plan.contains("SEARCH i"),
+            "expected document-driven CROSS JOIN, got: {doc_plan}"
+        );
+        let content_plan = explain(
+            "SELECT count(*)-count(j.stamp),count(j.stamp),count(*) FROM content_job j CROSS JOIN item i ON i.id=j.item_id WHERE i.availability IN ('local','provider_metadata_only')",
+        );
+        assert!(
+            content_plan.contains("SCAN j") && content_plan.contains("SEARCH i"),
+            "expected content_job-driven CROSS JOIN, got: {content_plan}"
+        );
+
+        let session = SearchSession::open(&db).unwrap();
+        let s1 = session.status(true).unwrap();
+        let expected1 = status_with_scope(&reader, true).unwrap();
+        assert_eq!(s1, expected1);
+        // Repeated call hits full status cache and matches exact DB state.
+        let s2 = session.status(false).unwrap();
+        assert_eq!(s2, status_with_scope(&reader, false).unwrap());
+
+        // Mutating an item invalidates the cached item count cleanly.
+        let writer = Connection::open(&db).unwrap();
+        writer
+            .execute(
+                "UPDATE item SET availability='unverified' WHERE display='alpha.txt'",
+                [],
+            )
+            .unwrap();
+        let s3 = session.status(true).unwrap();
+        assert_eq!(s3["unverified"], 1);
+        assert_eq!(s3, status_with_scope(&reader, true).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

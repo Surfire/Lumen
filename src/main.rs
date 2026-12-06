@@ -866,6 +866,8 @@ fn main() -> Result<()> {
             scope,
             cached_start,
         } => {
+            // Keep the long-lived filesystem watcher on low priority / efficiency cores.
+            lumen::set_background_process_priority();
             let progress = scan_progress(scope.progress)?;
             let scope = scope.into_scope(&db);
             spawn_stdout_eof_watchdog();
@@ -970,10 +972,7 @@ fn main() -> Result<()> {
         }
         Action::Content { max, stream } => {
             // Only this short-lived worker and its extractor children run at low priority.
-            #[cfg(unix)]
-            unsafe {
-                libc::setpriority(libc::PRIO_PROCESS, 0, 10)
-            };
+            lumen::set_background_process_priority();
             if stream {
                 install_stream_stop_handler();
                 lumen::ContentBatch::stream(&db, max, &STOP_STREAM, write_json_line)?;

@@ -873,7 +873,7 @@
             <header class="page-header">
               <div class="page-kicker">STATUS &amp; ABOUT</div>
               <h1 class="page-title" data-i18n-zh="状态与关于" data-i18n-en="Status &amp; About">状态与关于</h1>
-              <p class="page-desc" data-i18n-zh="查看索引健康统计、单文件排查诊断、本地数据目录与快捷键速查。" data-i18n-en="Inspect index health, single-file diagnostics, local data directory, and keyboard shortcuts.">查看索引健康统计、单文件排查诊断、本地数据目录与快捷键速查。</p>
+              <p class="page-desc" data-i18n-zh="查看索引健康统计、软件更新、本地数据目录与高级维护。" data-i18n-en="Inspect index health, software updates, local data directory, and advanced maintenance.">查看索引健康统计、软件更新、本地数据目录与高级维护。</p>
             </header>
 
             <article class="card">
@@ -939,33 +939,6 @@
                   <div class="hairline"></div>
                   <div id="about-index-msg" class="row-sub"></div>
                 </div>
-              </div>
-            </article>
-
-            <article class="card">
-              <div class="card-header">
-                <h2 class="card-title" data-i18n-zh="单文件排查诊断" data-i18n-en="Single-File Diagnosis">单文件排查诊断</h2>
-                <button id="diagnosis-pick-btn" class="btn btn-secondary" type="button" data-i18n-zh="选择文件…" data-i18n-en="Choose File…">选择文件…</button>
-              </div>
-              <p class="note" data-i18n-zh="检查指定文件的名称、正文与语义索引覆盖情况（只读安全检查，不触发云端下载）。" data-i18n-en="Inspect name, document text, and semantic coverage for any file without hydrating cloud placeholders.">检查指定文件的名称、正文与语义索引覆盖情况（只读安全检查，不触发云端下载）。</p>
-              <div id="diagnosis-result-well" class="well" hidden>
-                <div id="diagnosis-path" class="mono-path"></div>
-                <div class="hairline"></div>
-                <div class="row-between">
-                  <span class="row-label" data-i18n-zh="名称索引" data-i18n-en="Name Index">名称索引</span>
-                  <span id="diagnosis-name-val" class="badge"></span>
-                </div>
-                <div class="hairline"></div>
-                <div class="row-between">
-                  <span class="row-label" data-i18n-zh="正文索引" data-i18n-en="Document Text">正文索引</span>
-                  <span id="diagnosis-text-val" class="badge"></span>
-                </div>
-                <div class="hairline"></div>
-                <div class="row-between">
-                  <span class="row-label" data-i18n-zh="语义索引" data-i18n-en="Semantic">语义索引</span>
-                  <span id="diagnosis-semantic-val" class="badge"></span>
-                </div>
-                <div id="diagnosis-error-banner" class="alert-banner alert-err" hidden></div>
               </div>
             </article>
 
@@ -1043,6 +1016,37 @@
                   </div>
                 </div>
               </div>
+              <details id="about-advanced-maintenance" class="disclosure">
+                <summary data-i18n-zh="高级维护" data-i18n-en="Advanced Maintenance">高级维护</summary>
+                <div class="disclosure-body">
+                  <div class="row-between">
+                    <div>
+                      <div class="row-label" data-i18n-zh="单文件排查诊断" data-i18n-en="Single-File Diagnosis">单文件排查诊断</div>
+                      <div class="row-sub" data-i18n-zh="检查指定文件的名称、正文与语义索引覆盖情况（只读安全检查，不触发云端下载）。" data-i18n-en="Inspect name, document text, and semantic coverage for any file without hydrating cloud placeholders.">检查指定文件的名称、正文与语义索引覆盖情况（只读安全检查，不触发云端下载）。</div>
+                    </div>
+                    <button id="diagnosis-pick-btn" class="btn btn-secondary" type="button" data-i18n-zh="选择文件…" data-i18n-en="Choose File…">选择文件…</button>
+                  </div>
+                  <div id="diagnosis-result-well" class="well" hidden>
+                    <div id="diagnosis-path" class="mono-path"></div>
+                    <div class="hairline"></div>
+                    <div class="row-between">
+                      <span class="row-label" data-i18n-zh="名称索引" data-i18n-en="Name Index">名称索引</span>
+                      <span id="diagnosis-name-val" class="badge"></span>
+                    </div>
+                    <div class="hairline"></div>
+                    <div class="row-between">
+                      <span class="row-label" data-i18n-zh="正文索引" data-i18n-en="Document Text">正文索引</span>
+                      <span id="diagnosis-text-val" class="badge"></span>
+                    </div>
+                    <div class="hairline"></div>
+                    <div class="row-between">
+                      <span class="row-label" data-i18n-zh="语义索引" data-i18n-en="Semantic">语义索引</span>
+                      <span id="diagnosis-semantic-val" class="badge"></span>
+                    </div>
+                    <div id="diagnosis-error-banner" class="alert-banner alert-err" hidden></div>
+                  </div>
+                </div>
+              </details>
             </article>
 
             <article class="card">

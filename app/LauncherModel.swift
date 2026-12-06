@@ -115,6 +115,7 @@ final class IndexStatusState: ObservableObject {
     @Published var imageCoverage: ImageCoverage?
     @Published var embeddingState = EmbeddingState.idle
     @Published var embeddingPaused = false
+    @Published var powerDeferred = false
     @Published var embeddingBatch: EmbeddingBatch?
     @Published var embeddingNotice: LauncherNotice?
     @Published var fileDiagnosis = FileDiagnosisState.idle
@@ -266,6 +267,7 @@ final class Launcher: ObservableObject {
     var isEmbeddingIndexingPaused: Bool {
         defaults.map { $0.bool(forKey: "gemmaIndexingPaused") } ?? indexStatus.embeddingPaused
     }
+    var isPowerDeferred: Bool { indexStatus.powerDeferred }
     var indexPhase: IndexPhase { indexStatus.indexPhase }
     var indexWork: IndexWork? { indexStatus.indexWork }
     var indexReport: IndexReport? { indexStatus.indexReport }
@@ -298,6 +300,9 @@ final class Launcher: ObservableObject {
     private var contentWriter: Process?
     private var contentGeneration: UInt64 = 0
     private var stalledContentPending: Int?
+    private var stalledContentAt: ContinuousClock.Instant?
+    private var isOnBattery = false
+    private var lastBackgroundCoverageRefresh: ContinuousClock.Instant?
     private let engine: LauncherEngine
     private let defaults: UserDefaults?
     private var watchSupported: Bool?
@@ -1970,6 +1975,7 @@ final class Launcher: ObservableObject {
             if let lastBatch, response.succeeded {
                 if lastBatch.processed == 0 && (lastBatch.skipped ?? 0) > 0 && lastBatch.pending > 0 {
                     self.stalledContentPending = lastBatch.pending
+                    self.stalledContentAt = .now
                 }
             } else {
                 self.indexStatus.set(\.contentFailed, to: true)
@@ -1986,6 +1992,25 @@ final class Launcher: ObservableObject {
             indexStatus.set(\.contentFailed, to: true)
         }
         refreshCoverage(after: .milliseconds(100))
+    }
+
+    func applyPowerState(onBattery: Bool, deferHeavyWork: Bool) {
+        isOnBattery = onBattery
+        guard indexStatus.powerDeferred != deferHeavyWork else { return }
+        indexStatus.set(\.powerDeferred, to: deferHeavyWork)
+        if deferHeavyWork {
+            if embeddingState == .running || embeddingState == .verifying {
+                pauseEmbeddings(userInitiated: false)
+            }
+        } else {
+            if embeddingState == .paused && !isEmbeddingIndexingPaused {
+                indexStatus.set(\.embeddingState, to: .idle)
+            }
+            automaticBuildAttempted = false
+            if canSearch && !scopePending && !closed {
+                refreshCoverage(after: .milliseconds(400))
+            }
+        }
     }
 
     func setEmbeddingIndexingPaused(_ paused: Bool) {
@@ -2218,7 +2243,7 @@ final class Launcher: ObservableObject {
             && report.images?.limited == false
             && canBootstrapImages?() == true)
             || shouldDeferEmbeddingsToImages?() == true
-        if includeGemma, !needsImageBootstrap,
+        if includeGemma, !needsImageBootstrap, !isPowerDeferred,
            !automaticBuildAttempted, embeddingState == .idle, canBuildEmbeddings,
            !isEmbeddingIndexingPaused, isImageIndexingActive?() != true,
            defaults?.bool(forKey: "gemmaIndexingEnabled") == true {
@@ -2242,6 +2267,7 @@ final class Launcher: ObservableObject {
             self.coverageGeneration &+= 1
             let generation = self.coverageGeneration
             self.coverageInFlight = true
+            self.lastBackgroundCoverageRefresh = .now
             self.coverageRead = self.engine.status(includeScope: true, includeLocalOpenAI: true) { [weak self] response in
                 guard let self, self.coverageGeneration == generation, !self.closed else { return }
                 self.coverageInFlight = false
@@ -2304,7 +2330,7 @@ final class Launcher: ObservableObject {
             guard let self, !self.closed, self.watchGeneration == generation, !self.stoppingWatcher else { return }
             let active = progress.phase == "done" ? nil : progress
             self.indexStatus.set(\.watchProgress, to: active)
-        }) { [weak self] response in
+        }, priority: .utility) { [weak self] response in
             guard let self, !self.closed, self.watchGeneration == generation else { return }
             self.watchGeneration &+= 1
             self.watcher = nil
@@ -2336,6 +2362,7 @@ final class Launcher: ObservableObject {
                 self.indexStatus.set(\.watchNotice, to: LauncherNotice(.watch, response.diagnostic))
             }
         }
+        if let watcher { _ = setpriority(PRIO_PROCESS, UInt32(watcher.processIdentifier), 10) }
     }
 
     private func watchEvent(_ line: Data) {
@@ -2351,8 +2378,15 @@ final class Launcher: ObservableObject {
             if hasQuery { scheduleSearch(keepAction: true) }
             return
         }
-        if notice.event == .ready || notice.event == .updated {
+        if notice.event == .ready {
             stalledContentPending = nil
+            stalledContentAt = nil
+        } else if notice.event == .updated, stalledContentPending != nil {
+            let stallCooldown: Duration = isOnBattery ? .seconds(300) : .seconds(60)
+            if stalledContentAt.map({ $0.duration(to: .now) >= stallCooldown }) ?? true {
+                stalledContentPending = nil
+                stalledContentAt = nil
+            }
         }
         let accessPhaseChanged = notice.event == .ready && engine.checksCachedHitAccess
         let becameReady = notice.event == .ready && !canSearch
@@ -2365,12 +2399,34 @@ final class Launcher: ObservableObject {
             indexStatus.set(\.watchState, to: .running)
         }
         indexStatus.set(\.watchProgress, to: nil)
-        let setupIncomplete = indexReport == nil || savedScope == nil ||
-            (contentCoverage?.pending ?? 0) > 0 ||
-            (gemmaCoverage?.documents_enabled == true && gemmaCoverage?.pending == true) ||
-            (imageCoverage?.enabled == true && imageCoverage?.pending == true && imageCoverage?.limited == false)
-        if isSettingsPresented || setupIncomplete || notice.event == .ready {
+        let missingMetadata = indexReport == nil || savedScope == nil
+        let gemmaActionable = !isPowerDeferred && !isEmbeddingIndexingPaused &&
+            defaults?.bool(forKey: "gemmaIndexingEnabled") == true &&
+            gemmaCoverage?.documents_enabled == true &&
+            gemmaCoverage?.pending == true &&
+            gemmaCoverage?.limited == false
+        let imageActionable = !isPowerDeferred && !isEmbeddingIndexingPaused &&
+            imageCoverage?.enabled == true &&
+            imageCoverage?.pending == true &&
+            imageCoverage?.limited == false &&
+            canBootstrapImages?() == true
+        let setupIncomplete = missingMetadata || contentNeedsBatch || gemmaActionable || imageActionable
+        if notice.event == .ready || missingMetadata {
             refreshCoverage(after: .milliseconds(400))
+        } else if isSettingsPresented {
+            let remaining = lastSettingsCoverageRefresh.map {
+                let elapsed = $0.duration(to: .now)
+                return elapsed >= .seconds(2) ? Duration.zero : (.seconds(2) - elapsed)
+            } ?? .zero
+            lastSettingsCoverageRefresh = .now
+            refreshCoverage(after: max(.milliseconds(400), remaining))
+        } else if setupIncomplete {
+            let minGap: Duration = isOnBattery ? .seconds(5) : .seconds(2)
+            let remaining = lastBackgroundCoverageRefresh.map {
+                let elapsed = $0.duration(to: .now)
+                return elapsed >= minGap ? Duration.zero : (minGap - elapsed)
+            } ?? .zero
+            refreshCoverage(after: max(.milliseconds(400), remaining))
         }
         if becameReady {
             if hasQuery { scheduleSearch(keepAction: !accessPhaseChanged) }

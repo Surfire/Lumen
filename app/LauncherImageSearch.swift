@@ -30,6 +30,8 @@ final class LauncherImageSearch: ObservableObject {
     @Published private(set) var loading = false
     @Published private(set) var building = false
     @Published private(set) var checked = 0
+    @Published private(set) var indexedInCurrentBuild = 0
+    @Published private(set) var buildStartVectors = 0
     @Published private(set) var limited = false
     @Published private(set) var failed = false
 
@@ -40,7 +42,6 @@ final class LauncherImageSearch: ObservableObject {
     private var readAttempted = false
     private var process: Process?
     private var generation = 0
-    private var indexedInCurrentBuild = 0
     private(set) var noProgressExhausted = false
     private(set) var lastBuildWasBounded = false
     var onBuildFinished: (() -> Void)?
@@ -134,10 +135,69 @@ final class LauncherImageSearch: ObservableObject {
         }
     }
 
-    func build(maxBatches: Int? = nil) {
+    func liveVectors(reported: Int) -> Int {
+        building ? max(reported, buildStartVectors + indexedInCurrentBuild) : reported
+    }
+
+    static func formatProgressDescription(
+        liveVectors: Int,
+        addedInBuild: Int,
+        checkedInBuild: Int,
+        chinese: Bool
+    ) -> String {
+        if liveVectors > 0 {
+            if addedInBuild > 0 {
+                return chinese
+                    ? "已索引 \(liveVectors.formatted()) 张 · 本轮新增 \(addedInBuild.formatted()) 张"
+                    : "Indexed \(liveVectors.formatted()) images · +\(addedInBuild.formatted()) new"
+            }
+            return chinese
+                ? "已索引 \(liveVectors.formatted()) 张 · 正在检查新增（已复核 \(checkedInBuild.formatted()) 张）"
+                : "Indexed \(liveVectors.formatted()) images · checking new (\(checkedInBuild.formatted()) checked)"
+        }
+        return chinese
+            ? "正在索引 · 已处理 \(checkedInBuild.formatted()) 张"
+            : "Indexing · \(checkedInBuild.formatted()) prepared"
+    }
+
+    static func formatProgressPill(
+        liveVectors: Int,
+        addedInBuild: Int,
+        checkedInBuild: Int,
+        chinese: Bool
+    ) -> String {
+        if liveVectors > 0 {
+            if addedInBuild > 0 {
+                return chinese ? "增量索引 +\(addedInBuild.formatted())" : "Updating +\(addedInBuild.formatted())"
+            }
+            return chinese ? "检查新增中" : "Checking New"
+        }
+        return chinese ? "索引中 \(checkedInBuild.formatted())" : "Indexing \(checkedInBuild.formatted())"
+    }
+
+    func progressDescription(reportedVectors: Int, chinese: Bool) -> String {
+        Self.formatProgressDescription(
+            liveVectors: liveVectors(reported: reportedVectors),
+            addedInBuild: indexedInCurrentBuild,
+            checkedInBuild: checked,
+            chinese: chinese
+        )
+    }
+
+    func progressPillText(reportedVectors: Int, chinese: Bool) -> String {
+        Self.formatProgressPill(
+            liveVectors: liveVectors(reported: reportedVectors),
+            addedInBuild: indexedInCurrentBuild,
+            checkedInBuild: checked,
+            chinese: chinese
+        )
+    }
+
+    func build(maxBatches: Int? = nil, existingVectors: Int? = nil) {
         guard let projector, !loading, !building else { return }
         generation += 1
         building = true
+        buildStartVectors = max(existingVectors ?? 0, scope?.vectors ?? 0)
         checked = 0
         indexedInCurrentBuild = 0
         noProgressExhausted = false
@@ -252,7 +312,7 @@ struct LauncherImageSettings: View {
         VStack(alignment: .leading, spacing: 6) {
             LabeledContent(launcher.t("图像画面", "Image Pixels")) {
                 if images.building {
-                    Text(launcher.t("已处理 \(images.checked) 张", "Prepared \(images.checked) images"))
+                    Text(images.progressDescription(reportedVectors: vectors, chinese: launcher.zh))
                 } else if images.projector == nil {
                     Text(launcher.t("需要图像多模态模型", "Needs the image multimodal model")).foregroundStyle(.secondary)
                 } else if let coverage, coverage.enabled, coverage.vectors > 0, coverage.pending, !isLimited {

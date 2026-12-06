@@ -812,6 +812,15 @@ pub(super) fn reconcile(
     manual: bool,
     progress: Option<&ScanProgressReporter>,
 ) -> Result<ScanStats> {
+    Ok(reconcile_tracked(conn, coverage, manual, progress)?.0)
+}
+
+pub(super) fn reconcile_tracked(
+    conn: &mut Connection,
+    coverage: &Coverage,
+    manual: bool,
+    progress: Option<&ScanProgressReporter>,
+) -> Result<(ScanStats, Vec<PathBuf>, bool)> {
     let started = Instant::now();
     #[cfg(target_os = "macos")]
     let _io = platform::NoMaterialization::enter()?;
@@ -879,7 +888,7 @@ pub(super) fn reconcile(
     walk.need_retire = coverage.scope.documents || has_docs_or_jobs;
     walk.existing = existing;
     walk.progress = progress;
-    walk_reconcile_parallel(&mut walk, legacy_doc_stamps.as_ref())?;
+    walk_reconcile_parallel(&mut walk, legacy_doc_stamps.as_ref(), !manual)?;
     walk.flush()?;
     let entries = walk.entries;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -949,11 +958,12 @@ pub(super) fn reconcile(
     if let Err(error) = conn.execute_batch(crate::name_fast::CREATE_NAME_ORDER) {
         eprintln!("lumen: could not build name ordering index: {error}");
     }
+    let _ = conn.execute_batch(crate::CREATE_ITEM_UNVERIFIED);
     crate::name_fast::install_han_ending(conn);
     if let Some(progress) = progress {
         progress.phase(ScanPhase::Done, entries, Some(entries));
     }
-    Ok(stats)
+    Ok((stats, walk.unreadable_paths, walk.unreadable_overflow))
 }
 
 /// Incrementally index newly reachable content roots without re-walking the
@@ -998,16 +1008,36 @@ pub(crate) fn scan_added_roots(
     if let Err(error) = conn.execute_batch(crate::name_fast::CREATE_NAME_ORDER) {
         eprintln!("lumen: could not build name ordering index: {error}");
     }
+    let _ = conn.execute_batch(crate::CREATE_ITEM_UNVERIFIED);
     crate::name_fast::install_han_ending(conn);
     Ok(())
 }
 
 #[cfg(any(target_os = "macos", windows))]
+pub(super) struct ApplyChangesOutcome {
+    pub(super) stats: ScanStats,
+    pub(super) changed: bool,
+    pub(super) unreadable_paths: Vec<PathBuf>,
+    pub(super) unreadable_overflow: bool,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn apply_changes(
     conn: &mut Connection,
     coverage: &Coverage,
     targets: std::collections::BTreeMap<PathBuf, bool>,
 ) -> Result<(ScanStats, bool)> {
+    let outcome = apply_changes_tracked(conn, coverage, targets)?;
+    Ok((outcome.stats, outcome.changed))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn apply_changes_tracked(
+    conn: &mut Connection,
+    coverage: &Coverage,
+    targets: std::collections::BTreeMap<PathBuf, bool>,
+) -> Result<ApplyChangesOutcome> {
     #[cfg(target_os = "macos")]
     let _io = platform::NoMaterialization::enter()?;
     begin(conn)?.commit()?;
@@ -1051,7 +1081,12 @@ pub(super) fn apply_changes(
     walk.stats.entries_visited = walk.entries;
     let (stats, changed) = (walk.stats, walk.changed || removed != 0 || hidden != 0);
     tx.commit()?;
-    Ok((stats, changed))
+    Ok(ApplyChangesOutcome {
+        stats,
+        changed,
+        unreadable_paths: walk.unreadable_paths,
+        unreadable_overflow: walk.unreadable_overflow,
+    })
 }
 
 fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {
@@ -1123,6 +1158,7 @@ fn purge(tx: &Transaction<'_>) -> Result<usize> {
 const WRITE_BATCH: usize = 5000;
 const WORKER_BATCH: usize = 1024;
 const WALK_CACHE_CAP: usize = 4096;
+const MAX_TRACKED_UNREADABLE: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ItemKind {
@@ -1188,7 +1224,32 @@ enum Pending {
         legacy: Option<Box<LegacyDocument>>,
         content: Option<crate::content::Observation>,
     },
-    Gap(PathBuf),
+    Gap {
+        path: PathBuf,
+        retry: PathBuf,
+    },
+}
+
+fn push_gap(pending: &mut Vec<Pending>, path: PathBuf, retry: PathBuf) {
+    pending.push(Pending::Gap { path, retry });
+}
+
+fn record_unreadable_path(tracked: &mut Vec<PathBuf>, overflow: &mut bool, candidate: &Path) {
+    if *overflow {
+        return;
+    }
+    if tracked
+        .iter()
+        .any(|existing| candidate.starts_with(existing))
+    {
+        return;
+    }
+    tracked.retain(|existing| !existing.starts_with(candidate));
+    if tracked.len() >= MAX_TRACKED_UNREADABLE {
+        *overflow = true;
+        return;
+    }
+    tracked.push(candidate.to_path_buf());
 }
 
 enum LegacyDocument {
@@ -1220,6 +1281,8 @@ struct Walk<'a> {
     existing: Option<HashMap<String, ExistingEntry>>,
     pinyin: HashMap<String, (String, String)>,
     parent_norm: HashMap<String, String>,
+    unreadable_paths: Vec<PathBuf>,
+    unreadable_overflow: bool,
 }
 
 #[cfg(unix)]
@@ -1475,6 +1538,7 @@ struct VisitOutcome {
 }
 
 fn check_ancestors(
+    coverage: &Coverage,
     target: &Path,
     is_root: bool,
     stats: &mut ScanStats,
@@ -1491,7 +1555,12 @@ fn check_ancestors(
             Err(error) => {
                 if !confirmed_absent(&error) {
                     stats.entries_unreadable += 1;
-                    pending.push(Pending::Gap(target.to_owned()));
+                    let retry = if coverage.allows(parent) {
+                        parent.to_path_buf()
+                    } else {
+                        target.to_owned()
+                    };
+                    push_gap(pending, target.to_owned(), retry);
                     return Some(true);
                 } else if is_root {
                     stats.entries_unreadable += 1;
@@ -1574,7 +1643,7 @@ fn visit_entry(
             Err(error) => {
                 if !confirmed_absent(&error) {
                     stats.entries_unreadable += 1;
-                    pending.push(Pending::Gap(path.clone()));
+                    push_gap(pending, path.clone(), path.clone());
                     out.pushed_gap = true;
                 } else if is_root {
                     stats.entries_unreadable += 1;
@@ -1667,7 +1736,7 @@ fn visit_entry(
                     Err(error) if confirmed_absent(&error) => None,
                     Err(_) => {
                         stats.entries_unreadable += 1;
-                        pending.push(Pending::Gap(path));
+                        push_gap(pending, path.clone(), path);
                         out.pushed_gap = true;
                         return Ok(out);
                     }
@@ -1684,7 +1753,7 @@ fn visit_entry(
                 if matches!(document, LegacyDocument::Unreadable) {
                     stats.documents_not_read += 1;
                     stats.entries_unreadable += 1;
-                    pending.push(Pending::Gap(path));
+                    push_gap(pending, path.clone(), path);
                     out.pushed_gap = true;
                     return Ok(out);
                 }
@@ -1694,7 +1763,7 @@ fn visit_entry(
                     Some(observation) => content = Some(observation),
                     None => {
                         stats.entries_unreadable += 1;
-                        pending.push(Pending::Gap(path));
+                        push_gap(pending, path.clone(), path);
                         out.pushed_gap = true;
                         return Ok(out);
                     }
@@ -1762,7 +1831,7 @@ fn visit_entry(
             Ok(None) => return Ok(out),
             Err(_) => {
                 stats.entries_unreadable += 1;
-                pending.push(Pending::Gap(path));
+                push_gap(pending, path.clone(), path);
                 out.pushed_gap = true;
                 return Ok(out);
             }
@@ -1809,7 +1878,7 @@ fn visit_entry(
             }
             Err(_) => {
                 stats.entries_unreadable += 1;
-                pending.push(Pending::Gap(path));
+                push_gap(pending, path.clone(), path);
                 out.pushed_gap = true;
             }
         }
@@ -1817,19 +1886,35 @@ fn visit_entry(
     Ok(out)
 }
 
-fn walk_workers() -> usize {
+fn walk_workers_for(cpus: usize, on_battery: bool, low_power: bool, background: bool) -> usize {
+    if low_power {
+        return 1;
+    }
+    if on_battery {
+        return cpus.clamp(1, 2);
+    }
     #[cfg(windows)]
-    let max_workers = if matches!(platform::memory_tier(), platform::MemoryTier::Low) {
+    let max_workers = if matches!(platform::memory_tier(), platform::MemoryTier::Low) || background
+    {
         4
     } else {
         8
     };
     #[cfg(not(windows))]
-    let max_workers = 4;
-    std::thread::available_parallelism()
+    let max_workers = if background { 3 } else { 4 };
+    cpus.clamp(2, max_workers)
+}
+
+fn walk_workers(background: bool) -> usize {
+    let cpus = std::thread::available_parallelism()
         .map(usize::from)
-        .unwrap_or(2)
-        .clamp(2, max_workers)
+        .unwrap_or(2);
+    walk_workers_for(
+        cpus,
+        platform::on_battery_power(),
+        platform::low_power_mode(),
+        background,
+    )
 }
 
 struct WorkQueueState {
@@ -1919,8 +2004,9 @@ enum WorkerMsg {
 fn walk_reconcile_parallel(
     walk: &mut Walk<'_>,
     doc_stamps: Option<&HashMap<String, String>>,
+    background: bool,
 ) -> Result<()> {
-    let workers = walk_workers();
+    let workers = walk_workers(background);
     let queue = WorkQueue::new(&walk.coverage.scope.roots);
     #[cfg(any(unix, windows))]
     let seen_directories = Mutex::new(std::mem::take(&mut walk.seen_directories));
@@ -1938,6 +2024,9 @@ fn walk_reconcile_parallel(
             let progress = walk.progress;
             let msg_tx = msg_tx.clone();
             scope.spawn(move || {
+                if background {
+                    platform::set_background_thread_priority();
+                }
                 #[cfg(target_os = "macos")]
                 let _io = match platform::NoMaterialization::enter() {
                     Ok(guard) => guard,
@@ -1989,9 +2078,13 @@ fn walk_reconcile_parallel(
                         if !coverage.allows(&start_path) {
                             continue;
                         }
-                        if let Some(has_gap) =
-                            check_ancestors(&start_path, true, &mut stats, &mut local_batch)
-                        {
+                        if let Some(has_gap) = check_ancestors(
+                            coverage,
+                            &start_path,
+                            true,
+                            &mut stats,
+                            &mut local_batch,
+                        ) {
                             if has_gap
                                 && msg_tx
                                     .send(WorkerMsg::Batch(std::mem::replace(
@@ -2160,6 +2253,8 @@ impl<'a> Walk<'a> {
             existing: None,
             pinyin: HashMap::new(),
             parent_norm: HashMap::new(),
+            unreadable_paths: Vec::new(),
+            unreadable_overflow: false,
         }
     }
 
@@ -2170,7 +2265,13 @@ impl<'a> Walk<'a> {
         }
         // Targets may arrive directly, without the normal top-down walk of each
         // parent. Refuse symlink and dataless ancestors before probing a child.
-        if let Some(has_gap) = check_ancestors(target, root, &mut self.stats, &mut self.pending) {
+        if let Some(has_gap) = check_ancestors(
+            self.coverage,
+            target,
+            root,
+            &mut self.stats,
+            &mut self.pending,
+        ) {
             if has_gap && self.pending.len() >= WRITE_BATCH {
                 self.flush()?;
             }
@@ -2241,7 +2342,12 @@ impl<'a> Walk<'a> {
                 let mut mark_unverified: Option<rusqlite::CachedStatement<'_>> = None;
                 for entry in &pending {
                     match entry {
-                        Pending::Gap(path) => {
+                        Pending::Gap { path, retry } => {
+                            record_unreadable_path(
+                                &mut self.unreadable_paths,
+                                &mut self.unreadable_overflow,
+                                retry,
+                            );
                             if let Some(path) = path.to_str() {
                                 let mark = match mark_unverified.as_mut() {
                                     Some(stmt) => stmt,
@@ -2330,7 +2436,12 @@ impl<'a> Walk<'a> {
 
                 for entry in &pending {
                     match entry {
-                        Pending::Gap(path) => {
+                        Pending::Gap { path, retry } => {
+                            record_unreadable_path(
+                                &mut self.unreadable_paths,
+                                &mut self.unreadable_overflow,
+                                retry,
+                            );
                             if let Some(path) = path.to_str() {
                                 let mark = match mark_unverified.as_mut() {
                                     Some(stmt) => stmt,

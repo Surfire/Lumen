@@ -671,6 +671,7 @@ impl HostCore {
 
     pub fn set_settings_window_visible(&mut self, visible: bool) {
         self.settings_window_visible = visible;
+        self.engine.set_settings_visible(visible);
     }
 
     pub fn handle_hotkey_rebind_failed(
@@ -3634,6 +3635,12 @@ impl HostCore {
         query: String,
         pdf_page: Option<u32>,
     ) -> Vec<HostEffect> {
+        if Path::new(&path).is_dir() {
+            return vec![HostEffect::PerformShellAction {
+                action_id: "open".to_string(),
+                path,
+            }];
+        }
         self.preview_sheet_index = 0;
         self.preview_pdf_page = pdf_page.map(|p| p.max(1) as usize).unwrap_or(0);
         if let Some(reason) =
@@ -5652,6 +5659,8 @@ mod windows_host {
     use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
     const TRAY_NIN_SELECT: u32 = 0x0400;
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 
     const HOTKEY_ID: i32 = 0x4C55;
     const DEVICE_CHANGE_TIMER_ID: usize = 0x4C56;
@@ -7725,6 +7734,7 @@ mod windows_host {
                     let gemma_counts = engine.gemma_coverage_counts();
                     let external_volumes = engine.list_external_volumes();
                     let _ = engine.refresh_cached_scope_view();
+                    let _ = engine.refresh_cached_status();
                     let _ = tx.send(AuxHostEvent::SettingsProbesReady {
                         mft_volumes,
                         ocr_languages,
@@ -9724,6 +9734,16 @@ mod windows_host {
                     }
                     runtime.spawn_refresh_external_volumes();
                     return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_POWERBROADCAST => {
+                if wparam.0 == PBT_APMPOWERSTATUSCHANGE
+                    && let Ok(core) = runtime.core.try_borrow()
+                {
+                    let engine = core.engine().clone();
+                    drop(core);
+                    engine.handle_power_status_changed();
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
@@ -14182,6 +14202,55 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("zero-hydration folder RAG")
+        );
+
+        // Folder with only scanned PDF (empty text layer) + image yields a directory inventory citation
+        // and clicking the citation opens the folder instead of failing preview.
+        let media_dir = temp.0.join("scanned-rag-dir");
+        fs::create_dir_all(&media_dir).unwrap();
+        fs::write(media_dir.join("scan-cert.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+        fs::write(media_dir.join("photo.jpg"), b"\xff\xd8\xff\xd9").unwrap();
+        core.ai_card_open = false;
+        core.scope_stack.clear();
+        let _ = core.handle_ui_message(UiToHost::PushFolderScope {
+            path: media_dir.to_string_lossy().into_owned(),
+            name: "scanned-rag-dir".to_string(),
+        });
+        let inv_effs = core.handle_ui_message(UiToHost::RunAiPrompt {
+            mode: "qa".to_string(),
+            text: "总结一下目录内容".to_string(),
+            target_lang: None,
+        });
+        let (inv_grounded, inv_cites) = inv_effs
+            .iter()
+            .find_map(|e| match e {
+                HostEffect::StartAiPrompt {
+                    grounded_context,
+                    citations,
+                    ..
+                } => Some((grounded_context.clone(), citations.clone())),
+                _ => None,
+            })
+            .expect("scanned/image folder RAG must emit StartAiPrompt");
+        assert_eq!(inv_cites.len(), 1);
+        assert_eq!(inv_cites[0].name, "scanned-rag-dir");
+        assert!(
+            inv_grounded
+                .as_deref()
+                .unwrap_or("")
+                .contains("scan-cert.pdf")
+        );
+        let dir_click_effs = core.handle_ui_message(UiToHost::OpenCitationPreview {
+            path: inv_cites[0].path.clone(),
+            query: "总结一下目录内容".to_string(),
+            pdf_page: None,
+        });
+        assert!(
+            dir_click_effs.iter().any(|e| matches!(
+                e,
+                HostEffect::PerformShellAction { action_id, .. } if action_id == "open"
+            )),
+            "clicking a directory inventory citation must open the folder"
         );
 
         // Empty folder yields an explicit rag_notice rather than silent fallback.

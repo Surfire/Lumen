@@ -569,6 +569,9 @@ final class SelectionContextBridge {
     private var freshnessStates: [ObjectIdentifier: PasteboardFreshnessState] = [:]
     private var monitoredPasteboard: NSPasteboard?
     private var monitorTimer: Timer?
+    private var monitorInterval: TimeInterval = 0.75
+    private var monitorTolerance: TimeInterval = 0.25
+    private var externalTimerActive = false
     private var sessionObservers: [AnyCancellable] = []
     private var sessionActive = true
     private var sessionCenter: NotificationCenter?
@@ -628,14 +631,36 @@ final class SelectionContextBridge {
         )
     }
 
+    func setExternalPollingActive(_ active: Bool) {
+        guard externalTimerActive != active else { return }
+        externalTimerActive = active
+        configureMonitorTimer()
+    }
+
+    func updatePollingCadence(interval: TimeInterval, tolerance: TimeInterval) {
+        let clampedInterval = max(0.25, interval)
+        let clampedTolerance = max(0.05, tolerance)
+        guard monitorInterval != clampedInterval || monitorTolerance != clampedTolerance else { return }
+        monitorInterval = clampedInterval
+        monitorTolerance = clampedTolerance
+        if monitorTimer != nil {
+            configureMonitorTimer()
+        }
+    }
+
     func observePasteboardChange(pasteboard: NSPasteboard = .general) {
         let key = ObjectIdentifier(pasteboard)
         let count = pasteboard.changeCount
+
+        // Short-circuit BEFORE querying pasteboard.types (which performs synchronous XPC to pboard).
+        if let existing = freshnessStates[key], count == existing.baselineChangeCount {
+            return
+        }
+
         let types = pasteboard.types
         let isEligibleTypes = types.map { Self.excludedPasteboardTypes.isDisjoint(with: $0) && $0.contains(.string) } ?? false
 
         if var existing = freshnessStates[key] {
-            guard count != existing.baselineChangeCount else { return }
             existing.baselineChangeCount = count
             existing.lastFreshChange = isEligibleTypes ? (changeCount: count, changedAt: now()) : nil
             if existing.suppressedChangeCount != count {
@@ -691,14 +716,14 @@ final class SelectionContextBridge {
     private func configureMonitorTimer() {
         monitorTimer?.invalidate()
         monitorTimer = nil
-        guard sessionActive, monitoredPasteboard != nil, !sessionObservers.isEmpty else { return }
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+        guard !externalTimerActive, sessionActive, monitoredPasteboard != nil, !sessionObservers.isEmpty else { return }
+        let timer = Timer(timeInterval: monitorInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let pasteboard = self.monitoredPasteboard else { return }
                 self.observePasteboardChange(pasteboard: pasteboard)
             }
         }
-        timer.tolerance = 0.1
+        timer.tolerance = monitorTolerance
         RunLoop.main.add(timer, forMode: .common)
         monitorTimer = timer
     }

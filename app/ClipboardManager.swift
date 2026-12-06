@@ -48,14 +48,19 @@ final class ClipboardManager: ObservableObject {
     let store: ClipboardStore
     private let storeQueue = DispatchQueue(label: "io.github.surfire.lumen.clipboard.store", qos: .userInitiated)
     private let defaults: UserDefaults
-    private let pasteboard: NSPasteboard
+    let pasteboard: NSPasteboard
     private let automaticPolling: Bool
     private let sessionCenter: NotificationCenter
     private let isConsoleSessionActive: () -> Bool
     private var sessionObservers: [AnyCancellable] = []
     private var sessionActive = false
     private var timer: Timer?
+    private var pollInterval: TimeInterval = 0.75
+    private var pollTolerance: TimeInterval = 0.25
     private var lastChangeCount: Int?
+    var onPasteboardChanged: ((NSPasteboard) -> Void)?
+    var onPollingActiveChanged: ((Bool) -> Void)?
+    var isPollingActive: Bool { timer != nil }
     private var imageWork: Task<Void, Never>?
     private var loaded = false
     private var loadingHistory = false
@@ -352,25 +357,48 @@ final class ClipboardManager: ObservableObject {
         return AnyCancellable { center.removeObserver(observer) }
     }
 
-    private func configurePolling() {
-        pausePolling()
-        guard enabled, sessionActive, !sessionObservers.isEmpty else { return }
-        // Don't record whatever was already on the board before opt-in or during an inactive session.
-        lastChangeCount = pasteboard.changeCount
-        guard automaticPolling else { return }
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { _ = self?.poll() }
+    func updatePollingCadence(interval: TimeInterval, tolerance: TimeInterval) {
+        let clampedInterval = max(0.25, interval)
+        let clampedTolerance = max(0.05, tolerance)
+        guard pollInterval != clampedInterval || pollTolerance != clampedTolerance else { return }
+        pollInterval = clampedInterval
+        pollTolerance = clampedTolerance
+        if timer != nil {
+            configurePolling(preserveBaseline: true)
         }
-        timer.tolerance = 0.1
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
     }
 
-    private func pausePolling() {
+    private func configurePolling(preserveBaseline: Bool = false) {
+        let existingBaseline = preserveBaseline ? lastChangeCount : nil
+        pausePolling(notify: false)
+        guard enabled, sessionActive, !sessionObservers.isEmpty else {
+            onPollingActiveChanged?(false)
+            return
+        }
+        // Don't record whatever was already on the board before opt-in or during an inactive session.
+        lastChangeCount = existingBaseline ?? pasteboard.changeCount
+        guard automaticPolling else {
+            onPollingActiveChanged?(false)
+            return
+        }
+        let timer = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { _ = self?.poll() }
+        }
+        timer.tolerance = pollTolerance
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+        onPollingActiveChanged?(true)
+    }
+
+    private func pausePolling(notify: Bool = true) {
+        let wasActive = timer != nil
         timer?.invalidate()
         timer = nil
         lastChangeCount = nil
         imageWork?.cancel()
+        if notify && wasActive {
+            onPollingActiveChanged?(false)
+        }
     }
 
     // One production poll tick; GUI smoke drives it directly against a named pasteboard.
@@ -379,6 +407,7 @@ final class ClipboardManager: ObservableObject {
         let count = pasteboard.changeCount
         guard count != lastChangeCount else { return nil }
         self.lastChangeCount = count
+        onPasteboardChanged?(pasteboard)
         imageWork?.cancel()
         // NSPasteboard.types is the union of the types of all items on the board.
         guard let types = pasteboard.types, Self.excludedTypes.isDisjoint(with: types),

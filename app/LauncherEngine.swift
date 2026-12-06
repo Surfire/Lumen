@@ -962,8 +962,18 @@ final class LauncherEngine {
         )
     }
 
-    private static var adaptiveSemanticIdleSeconds: TimeInterval {
-        ProcessInfo.processInfo.physicalMemory <= 10 * 1024 * 1024 * 1024 ? 120 : 300
+    private var semanticIdleTimeoutOverride: TimeInterval?
+
+    private var adaptiveSemanticIdleSeconds: TimeInterval {
+        if let semanticIdleTimeoutOverride { return semanticIdleTimeoutOverride }
+        return ProcessInfo.processInfo.physicalMemory <= 10 * 1024 * 1024 * 1024 ? 120 : 300
+    }
+
+    func setSemanticIdleTimeout(_ seconds: TimeInterval) {
+        let clamped = max(30, seconds)
+        guard semanticIdleTimeoutOverride != clamped else { return }
+        semanticIdleTimeoutOverride = clamped
+        semanticLane?.updateIdleTimeout(clamped)
     }
 
     private func enqueueCoreSemantic(query: String, mode: String, limit: Int,
@@ -972,7 +982,7 @@ final class LauncherEngine {
             let created = CoreSemanticLane(
                 label: "lumen.core.semantic",
                 config: semanticConfig(),
-                idleTimeout: Self.adaptiveSemanticIdleSeconds
+                idleTimeout: adaptiveSemanticIdleSeconds
             )
             semanticLane = created
             return created
@@ -1552,7 +1562,7 @@ final class CoreSemanticLane {
     }
 
     let worker: CoreSemanticWorker
-    private let idleTimeout: TimeInterval
+    private var idleTimeout: TimeInterval
     private var generation: UInt64 = 0
     private var active: Pending?
     private var queued: [Pending] = []
@@ -1562,6 +1572,13 @@ final class CoreSemanticLane {
     init(label: String, config: SemanticHandleConfig, idleTimeout: TimeInterval) {
         self.worker = CoreSemanticWorker(label: label, config: config)
         self.idleTimeout = idleTimeout
+    }
+
+    func updateIdleTimeout(_ timeout: TimeInterval) {
+        idleTimeout = timeout
+        if active == nil && queued.isEmpty && idleWorkItem != nil {
+            armIdleTimeout()
+        }
     }
 
     func enqueue(_ request: SearchRequest, explicit: Bool = false, complete: @escaping ServeCompletion) {

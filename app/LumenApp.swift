@@ -58,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var inlinePreviewFollowTask: Task<Void, Never>?
     let imageSearch: LauncherImageSearch
     let clipboard: ClipboardManager
+    let powerMonitor: PowerStateMonitor
     private var literalCommand: String?
     private var catalog = LumenCommandCatalog()
     private var cancellables: Set<AnyCancellable> = []
@@ -364,6 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         self.engine = engine
         let clipboardManager = smoke?.makeClipboardManager() ?? ClipboardManager(defaults: .standard, pasteboard: .general)
         clipboard = clipboardManager
+        powerMonitor = PowerStateMonitor(observeSystem: smoke == nil)
         model = Launcher(engine: engine,
                          defaults: defaults,
                          locale: smoke?.language,
@@ -390,6 +392,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         self.engine = engine
         let clipboardManager = ClipboardManager(defaults: .standard, pasteboard: .general)
         clipboard = clipboardManager
+        powerMonitor = PowerStateMonitor(observeSystem: true)
         model = Launcher(engine: engine, defaults: defaults)
         externalVolumes = ExternalVolumeCatalog(engine: engine)
         imageSearch = LauncherImageSearch(engine: engine, defaults: defaults)
@@ -455,12 +458,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self.updatePresentation()
             }
         }.store(in: &cancellables)
+        let sharesGeneralPasteboard = clipboard.pasteboard === selectionContextPasteboard
+        if sharesGeneralPasteboard {
+            clipboard.onPasteboardChanged = { [weak self] pasteboard in
+                self?.selectionContextBridge.observePasteboardChange(pasteboard: pasteboard)
+            }
+            clipboard.onPollingActiveChanged = { [weak self] active in
+                self?.selectionContextBridge.setExternalPollingActive(active)
+            }
+        }
         clipboard.start()
         #if LUMEN_SMOKE
         if smoke == nil { selectionContextBridge.startMonitoringClipboard(pasteboard: selectionContextPasteboard) }
         #else
         selectionContextBridge.startMonitoringClipboard(pasteboard: selectionContextPasteboard)
         #endif
+        if sharesGeneralPasteboard {
+            selectionContextBridge.setExternalPollingActive(clipboard.isPollingActive)
+        }
+        applyPowerMonitorState()
+        powerMonitor.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { [weak self] in self?.applyPowerMonitorState() }
+        }.store(in: &cancellables)
         model.snippets.migrateLegacyClipboardTemplates(from: clipboard.store)
         windowManagement.$issue.removeDuplicates().dropFirst().sink { [weak self] _ in
             self?.schedulePresentationUpdate()
@@ -667,6 +686,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     func applicationWillTerminate(_ notification: Notification) {
         localPreview?.close()
         translation.cancel()
+        powerMonitor.stop()
         clipboard.stop()
         selectionContextBridge.stopMonitoringClipboard()
         commands.cancelExecution()
@@ -2307,6 +2327,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func openCitationPreview(_ citation: RagCitationPayload) {
         guard searchPresented else { return }
+        var isDir: ObjCBool = false
+        let treatsAsDirectory = citation.matched_by == "scope_inventory"
+            || (FileManager.default.fileExists(atPath: citation.path, isDirectory: &isDir) && isDir.boolValue)
+        if treatsAsDirectory {
+            NSWorkspace.shared.open(URL(fileURLWithPath: citation.path))
+            return
+        }
         let hit = SearchHit(
             path: citation.path,
             name: citation.name,
@@ -2947,8 +2974,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             imageSearch.canAutoBuild
     }
 
+    private func applyPowerMonitorState() {
+        let cadence = powerMonitor.clipboardCadence
+        clipboard.updatePollingCadence(interval: cadence.interval, tolerance: cadence.tolerance)
+        selectionContextBridge.updatePollingCadence(interval: cadence.interval, tolerance: cadence.tolerance)
+        engine.setSemanticIdleTimeout(powerMonitor.semanticIdleTimeoutSeconds)
+        let deferHeavy = powerMonitor.shouldDeferHeavyBackgroundWork
+        model.applyPowerState(onBattery: powerMonitor.isOnBattery, deferHeavyWork: deferHeavy)
+        if deferHeavy {
+            if imageSearch.building {
+                imageSearch.stop(refreshStatus: false)
+            }
+        } else {
+            scheduleAutomaticImageIndexingIfReady()
+        }
+    }
+
     private func scheduleAutomaticImageIndexingIfReady() {
         guard model.canSearch, !model.scopePending, model.indexWork == nil,
+              !model.isPowerDeferred,
               model.localModelState == .available || model.localModelState == .ready,
               model.embeddingState != .running, model.embeddingState != .verifying, model.embeddingState != .pausing,
               !model.isEmbeddingIndexingPaused,
@@ -2957,14 +3001,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if bothSemanticQueuesPending, backgroundIndexTurn == .text, (model.imageCoverage?.vectors ?? 0) > 0 {
             return
         }
+        let currentVectors = model.imageCoverage?.vectors
         if model.imageCoverage?.vectors == 0,
            model.gemmaCoverage?.pending == true,
            model.gemmaCoverage?.limited == false {
-            imageSearch.build(maxBatches: 4)
+            imageSearch.build(maxBatches: 4, existingVectors: currentVectors)
         } else if bothSemanticQueuesPending {
-            imageSearch.build(maxBatches: 16)
+            imageSearch.build(maxBatches: 16, existingVectors: currentVectors)
         } else {
-            imageSearch.build()
+            imageSearch.build(existingVectors: currentVectors)
         }
     }
 

@@ -624,7 +624,7 @@ struct LauncherCommandCard: View {
                 }
                 if !commands.answerText.isEmpty {
                     LauncherScrollableText(text: commands.answerText, label: t("模型回答", "Model Answer"),
-                                           identifier: "qa-answer-scroll", page: commands.answerPage)
+                                           identifier: "qa-answer-scroll", page: commands.answerPage, markdown: true)
                     if !commands.ragCitations.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
@@ -829,8 +829,13 @@ struct LauncherScrollableText: NSViewRepresentable {
     let label: String
     let identifier: String
     var page = 0
+    var markdown = false
 
-    final class Coordinator { var page = 0 }
+    final class Coordinator {
+        var page = 0
+        var lastText: String?
+        var lastMarkdown: Bool?
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -841,7 +846,8 @@ struct LauncherScrollableText: NSViewRepresentable {
         scroll.drawsBackground = false
         let display = NSTextView(frame: .zero)
         display.isEditable = false
-        display.isRichText = false
+        display.isRichText = markdown
+        display.isAutomaticLinkDetectionEnabled = false
         display.isVerticallyResizable = true
         display.autoresizingMask = [.width]
         display.textContainer?.widthTracksTextView = true
@@ -856,7 +862,25 @@ struct LauncherScrollableText: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let display = scroll.documentView as? NSTextView else { return }
         display.setAccessibilityLabel(label)
-        if display.string != text { display.string = text }
+        if context.coordinator.lastText != text || context.coordinator.lastMarkdown != markdown {
+            let savedOrigin = scroll.contentView.bounds.origin
+            context.coordinator.lastText = text
+            context.coordinator.lastMarkdown = markdown
+            display.isRichText = markdown
+            if markdown {
+                display.textStorage?.setAttributedString(QaMarkdownRenderer.attributedString(from: text))
+            } else if display.string != text {
+                display.string = text
+            }
+            if savedOrigin.y > 0 {
+                if let manager = display.layoutManager, let container = display.textContainer {
+                    manager.ensureLayout(for: container)
+                }
+                let maxY = max(0, display.frame.height - scroll.contentView.bounds.height)
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: min(savedOrigin.y, maxY)))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        }
         let delta = page - context.coordinator.page
         context.coordinator.page = page
         guard delta != 0 else { return }

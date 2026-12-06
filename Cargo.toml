@@ -1,6 +1,6 @@
 [package]
 name = "lumen"
-version = "0.9.0-rc.4"
+version = "0.9.0"
 edition = "2024"
 license = "MIT"
 description = "Cross-platform local file, document, and offline AI search engine for macOS and Windows"

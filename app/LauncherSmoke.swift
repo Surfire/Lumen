@@ -10085,6 +10085,46 @@ final class LauncherSmoke {
                   checkingEn.contains("22,091") && checkingEn.contains("64") &&
                   firstBuildZh.contains("16"),
                   "LauncherImageSearch incremental progress lost existing vector count: zh=\(incrementalZh), en=\(checkingEn)")
+        // QA Markdown renderer must strip raw syntax, style headings/bold/code/tables/lists/citations,
+        // handle CJK+emoji adjacent bold, and tolerate unclosed streaming code fences.
+        let mdSample = """
+        ## 补充材料目录总结
+
+        是**🇭🇰 港高才申请**的组成部分，含 **1 个子文件夹** 和 `scan.pdf`。[1]
+
+        ---
+
+        - **毕业证**：`扫描件`
+        - [示例链接](https://example.invalid)
+
+        | 类型 | 数量 |
+        | --- | --- |
+        | PDF | 4 |
+
+        ```swift
+        let x = 1
+        """
+        let mdRendered = QaMarkdownRenderer.attributedString(from: mdSample)
+        let mdPlain = mdRendered.string
+        try check(!mdPlain.contains("## ") && !mdPlain.contains("**") && !mdPlain.contains("```") &&
+                  !mdPlain.contains("example.invalid") &&
+                  mdPlain.contains("补充材料目录总结") &&
+                  mdPlain.contains("港高才申请") &&
+                  mdPlain.contains("1 个子文件夹") &&
+                  mdPlain.contains("[1]") &&
+                  mdPlain.contains("let x = 1") &&
+                  mdPlain.contains("示例链接"),
+                  "QaMarkdownRenderer failed to render Markdown cleanly: \(mdPlain.debugDescription)")
+        let headingRange = (mdPlain as NSString).range(of: "补充材料目录总结")
+        let boldRange = (mdPlain as NSString).range(of: "1 个子文件夹")
+        let codeRange = (mdPlain as NSString).range(of: "scan.pdf")
+        let headingFont = mdRendered.attribute(.font, at: headingRange.location, effectiveRange: nil) as? NSFont
+        let boldFont = mdRendered.attribute(.font, at: boldRange.location, effectiveRange: nil) as? NSFont
+        let codeFont = mdRendered.attribute(.font, at: codeRange.location, effectiveRange: nil) as? NSFont
+        try check((headingFont?.pointSize ?? 0) > 13.5 &&
+                  NSFontManager.shared.traits(of: boldFont ?? .systemFont(ofSize: 13)).contains(.boldFontMask) &&
+                  (codeFont?.fontDescriptor.symbolicTraits.contains(.monoSpace) == true),
+                  "QaMarkdownRenderer did not apply heading/bold/monospace attributes")
 
         // Electron / Chromium NativeSelectionAXAdapter regressions (AXManualAccessibility wake-up,
         // AXSelectedTextMarkerRange, AXSelectedTextRange, ancestor & window AXWebArea fallback, AXSecureTextField guard).

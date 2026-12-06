@@ -1692,6 +1692,119 @@ kbd {
   user-select: text;
 }
 
+.panel-output-text.is-markdown {
+  white-space: normal;
+  line-height: 1.55;
+}
+
+.panel-output-text.is-markdown > :first-child {
+  margin-top: 0;
+}
+
+.panel-output-text.is-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.panel-output-text.is-markdown h1,
+.panel-output-text.is-markdown h2,
+.panel-output-text.is-markdown h3,
+.panel-output-text.is-markdown h4 {
+  margin: 10px 0 5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.panel-output-text.is-markdown h1 { font-size: 15.5px; }
+.panel-output-text.is-markdown h2 { font-size: 14.5px; }
+.panel-output-text.is-markdown h3 { font-size: 13.5px; }
+.panel-output-text.is-markdown h4 { font-size: 13px; }
+
+.panel-output-text.is-markdown p {
+  margin: 0 0 7px;
+}
+
+.panel-output-text.is-markdown ul,
+.panel-output-text.is-markdown ol {
+  margin: 0 0 7px;
+  padding-left: 20px;
+}
+
+.panel-output-text.is-markdown li {
+  margin: 2px 0;
+}
+
+.panel-output-text.is-markdown hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 9px 0;
+}
+
+.panel-output-text.is-markdown blockquote {
+  margin: 0 0 7px;
+  padding: 2px 0 2px 10px;
+  border-left: 2.5px solid var(--border);
+  color: var(--muted);
+}
+
+.panel-output-text.is-markdown code {
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 12px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.14));
+}
+
+.panel-output-text.is-markdown pre {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.12));
+  overflow-x: auto;
+}
+
+.panel-output-text.is-markdown pre code {
+  padding: 0;
+  background: transparent;
+  display: block;
+  white-space: pre;
+}
+
+.panel-output-text.is-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0 0 8px;
+  font-size: 12px;
+}
+
+.panel-output-text.is-markdown th,
+.panel-output-text.is-markdown td {
+  border: 1px solid var(--border);
+  padding: 4px 7px;
+  text-align: left;
+}
+
+.panel-output-text.is-markdown th {
+  font-weight: 600;
+  background: var(--surface-2, rgba(127, 127, 127, 0.1));
+}
+
+.panel-output-text.is-markdown .md-link {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.panel-output-text.is-markdown .md-cite {
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.panel-output-text.is-markdown .md-img-alt {
+  color: var(--muted);
+}
+
 .ai-citations-bar {
   flex: 0 0 auto;
   display: flex;

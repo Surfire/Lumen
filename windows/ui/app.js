@@ -1763,6 +1763,355 @@
     dom.previewLoadingPath.textContent = loadingPath;
   }
 
+  function appendMarkdownInline(parent, text) {
+    let i = 0;
+    const n = text.length;
+    let buf = "";
+
+    function flush() {
+      if (buf.length > 0) {
+        parent.appendChild(document.createTextNode(buf));
+        buf = "";
+      }
+    }
+
+    function findSingle(start, delim) {
+      for (let j = start; j < n; j += 1) {
+        if (text[j] === delim && j > start) return j;
+      }
+      return -1;
+    }
+
+    function findRepeat(start, ch, count) {
+      const needle = ch.repeat(count);
+      const pos = text.indexOf(needle, start);
+      return pos > start ? pos : -1;
+    }
+
+    function parseLink(openBracket) {
+      const closeBracket = text.indexOf("]", openBracket + 1);
+      if (closeBracket < 0 || text[closeBracket + 1] !== "(") return null;
+      let k = closeBracket + 2;
+      let depth = 1;
+      while (k < n && depth > 0) {
+        const ch = text[k];
+        if (ch === "(") depth += 1;
+        else if (ch === ")") depth -= 1;
+        else if (ch === "\n") return null;
+        if (depth > 0) k += 1;
+      }
+      if (depth !== 0 || k >= n) return null;
+      return { label: text.slice(openBracket + 1, closeBracket), next: k + 1 };
+    }
+
+    while (i < n) {
+      const c = text[i];
+
+      if (c === "\\" && i + 1 < n && "\\`*_{}[]()#+-.!~|".includes(text[i + 1])) {
+        buf += text[i + 1];
+        i += 2;
+        continue;
+      }
+
+      if (c === "`") {
+        const end = findSingle(i + 1, "`");
+        if (end > i + 1) {
+          flush();
+          const el = document.createElement("code");
+          el.textContent = text.slice(i + 1, end);
+          parent.appendChild(el);
+          i = end + 1;
+          continue;
+        }
+      }
+
+      if (c === "*" && text.slice(i, i + 3) === "***") {
+        const end = findRepeat(i + 3, "*", 3);
+        if (end > i + 3) {
+          flush();
+          const strong = document.createElement("strong");
+          const em = document.createElement("em");
+          appendMarkdownInline(em, text.slice(i + 3, end));
+          strong.appendChild(em);
+          parent.appendChild(strong);
+          i = end + 3;
+          continue;
+        }
+      }
+
+      if ((c === "*" || c === "_") && text[i + 1] === c) {
+        const end = findRepeat(i + 2, c, 2);
+        if (end > i + 2) {
+          flush();
+          const strong = document.createElement("strong");
+          appendMarkdownInline(strong, text.slice(i + 2, end));
+          parent.appendChild(strong);
+          i = end + 2;
+          continue;
+        }
+      }
+
+      if (c === "~" && text[i + 1] === "~") {
+        const end = findRepeat(i + 2, "~", 2);
+        if (end > i + 2) {
+          flush();
+          const del = document.createElement("del");
+          appendMarkdownInline(del, text.slice(i + 2, end));
+          parent.appendChild(del);
+          i = end + 2;
+          continue;
+        }
+      }
+
+      if (c === "*" && i + 1 < n && text[i + 1] !== " " && text[i + 1] !== "*") {
+        const end = findSingle(i + 1, "*");
+        if (end > i + 1 && text[end - 1] !== " ") {
+          flush();
+          const em = document.createElement("em");
+          appendMarkdownInline(em, text.slice(i + 1, end));
+          parent.appendChild(em);
+          i = end + 1;
+          continue;
+        }
+      }
+
+      if (c === "!" && text[i + 1] === "[") {
+        const parsed = parseLink(i + 1);
+        if (parsed) {
+          flush();
+          const span = document.createElement("span");
+          span.className = "md-img-alt";
+          span.textContent = parsed.label ? `[${parsed.label}]` : "[image]";
+          parent.appendChild(span);
+          i = parsed.next;
+          continue;
+        }
+      }
+
+      if (c === "[") {
+        const parsed = parseLink(i);
+        if (parsed) {
+          flush();
+          const span = document.createElement("span");
+          span.className = "md-link";
+          span.textContent = parsed.label;
+          parent.appendChild(span);
+          i = parsed.next;
+          continue;
+        }
+        const citeMatch = text.slice(i).match(/^\[(\d{1,3})\]/);
+        if (citeMatch) {
+          flush();
+          const span = document.createElement("span");
+          span.className = "md-cite";
+          span.textContent = citeMatch[0];
+          parent.appendChild(span);
+          i += citeMatch[0].length;
+          continue;
+        }
+      }
+
+      buf += c;
+      i += 1;
+    }
+    flush();
+  }
+
+  function renderQaMarkdown(container, rawText) {
+    const savedScroll = container.scrollTop;
+    const normalized = String(rawText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const lines = normalized.split("\n");
+    const frag = document.createDocumentFragment();
+    let idx = 0;
+
+    function fenceOf(trimmed) {
+      if (trimmed.startsWith("```")) return "```";
+      if (trimmed.startsWith("~~~")) return "~~~";
+      return null;
+    }
+
+    function parseHeading(trimmed) {
+      const m = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+      return m ? { level: Math.min(m[1].length, 4), text: m[2].trim() } : null;
+    }
+
+    function isRule(trimmed) {
+      const compact = trimmed.replace(/[ \t]/g, "");
+      return compact.length >= 3 && (/^-+$/.test(compact) || /^\*+$/.test(compact) || /^_+$/.test(compact));
+    }
+
+    function isTableRow(trimmed) {
+      let pipes = 0;
+      for (let k = 0; k < trimmed.length; k += 1) {
+        if (trimmed[k] === "|") pipes += 1;
+      }
+      return pipes >= 2;
+    }
+
+    function parseTableCells(trimmed) {
+      let s = trimmed;
+      if (s.startsWith("|")) s = s.slice(1);
+      if (s.endsWith("|")) s = s.slice(0, -1);
+      return s.split("|").map((cell) => cell.trim());
+    }
+
+    function isTableSep(trimmed) {
+      const cells = parseTableCells(trimmed);
+      return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+    }
+
+    function parseListLine(line) {
+      const mU = line.match(/^(\s*)[-*+]\s+(.+)$/);
+      if (mU) return { ordered: false, text: mU[2].trim() };
+      const mO = line.match(/^(\s*)\d+[.)]\s+(.+)$/);
+      if (mO) return { ordered: true, text: mO[2].trim() };
+      return null;
+    }
+
+    while (idx < lines.length) {
+      const line = lines[idx];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        idx += 1;
+        continue;
+      }
+
+      const fence = fenceOf(trimmed);
+      if (fence) {
+        const codeLines = [];
+        idx += 1;
+        while (idx < lines.length) {
+          const ct = lines[idx].trim();
+          if (ct.startsWith(fence) && ct.slice(fence.length).trim() === "") {
+            idx += 1;
+            break;
+          }
+          codeLines.push(lines[idx]);
+          idx += 1;
+        }
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeLines.join("\n");
+        pre.appendChild(code);
+        frag.appendChild(pre);
+        continue;
+      }
+
+      const heading = parseHeading(trimmed);
+      if (heading) {
+        const h = document.createElement("h" + heading.level);
+        appendMarkdownInline(h, heading.text);
+        frag.appendChild(h);
+        idx += 1;
+        continue;
+      }
+
+      if (isRule(trimmed)) {
+        frag.appendChild(document.createElement("hr"));
+        idx += 1;
+        continue;
+      }
+
+      if (idx + 1 < lines.length && isTableRow(trimmed) && isTableSep(lines[idx + 1].trim())) {
+        const headers = parseTableCells(trimmed);
+        idx += 2;
+        const rows = [];
+        while (idx < lines.length) {
+          const rt = lines[idx].trim();
+          if (!rt || !isTableRow(rt)) break;
+          rows.push(parseTableCells(rt));
+          idx += 1;
+        }
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const trHead = document.createElement("tr");
+        for (const cell of headers) {
+          const th = document.createElement("th");
+          appendMarkdownInline(th, cell);
+          trHead.appendChild(th);
+        }
+        thead.appendChild(trHead);
+        table.appendChild(thead);
+        if (rows.length > 0) {
+          const tbody = document.createElement("tbody");
+          for (const row of rows) {
+            const tr = document.createElement("tr");
+            for (let c = 0; c < headers.length; c += 1) {
+              const td = document.createElement("td");
+              appendMarkdownInline(td, row[c] || "");
+              tr.appendChild(td);
+            }
+            tbody.appendChild(tr);
+          }
+          table.appendChild(tbody);
+        }
+        frag.appendChild(table);
+        continue;
+      }
+
+      if (trimmed.startsWith(">")) {
+        const qLines = [];
+        while (idx < lines.length && lines[idx].trim().startsWith(">")) {
+          qLines.push(lines[idx].trim().replace(/^>\s?/, ""));
+          idx += 1;
+        }
+        const bq = document.createElement("blockquote");
+        qLines.forEach((ql, qi) => {
+          if (qi > 0) bq.appendChild(document.createElement("br"));
+          appendMarkdownInline(bq, ql);
+        });
+        frag.appendChild(bq);
+        continue;
+      }
+
+      const listFirst = parseListLine(line);
+      if (listFirst) {
+        const listEl = document.createElement(listFirst.ordered ? "ol" : "ul");
+        while (idx < lines.length) {
+          const cur = parseListLine(lines[idx]);
+          if (!cur || cur.ordered !== listFirst.ordered) break;
+          const li = document.createElement("li");
+          appendMarkdownInline(li, cur.text);
+          listEl.appendChild(li);
+          idx += 1;
+        }
+        frag.appendChild(listEl);
+        continue;
+      }
+
+      const paraLines = [line];
+      idx += 1;
+      while (idx < lines.length) {
+        const nt = lines[idx].trim();
+        if (
+          !nt ||
+          fenceOf(nt) ||
+          parseHeading(nt) ||
+          isRule(nt) ||
+          nt.startsWith(">") ||
+          parseListLine(lines[idx]) ||
+          (idx + 1 < lines.length && isTableRow(nt) && isTableSep(lines[idx + 1].trim()))
+        ) {
+          break;
+        }
+        paraLines.push(lines[idx]);
+        idx += 1;
+      }
+      const p = document.createElement("p");
+      paraLines.forEach((pl, pi) => {
+        if (pi > 0) p.appendChild(document.createElement("br"));
+        appendMarkdownInline(p, pl);
+      });
+      frag.appendChild(p);
+    }
+
+    container.textContent = "";
+    container.appendChild(frag);
+    if (savedScroll > 0) {
+      container.scrollTop = savedScroll;
+    }
+  }
+
   function renderAiStreamCard() {
     const ai = state.aiStream;
     dom.aiStreamCard.hidden = !ai;
@@ -1837,7 +2186,17 @@
       dom.aiErrorBanner.textContent = "";
     }
 
-    dom.aiOutputText.textContent = ai.output || (isBusy ? t("正在等待模型响应…", "Waiting for model response…") : "");
+    if (!isTranslate && hasOutput) {
+      dom.aiOutputText.classList.add("is-markdown");
+      if (dom.aiOutputText.dataset.mdSource !== ai.output) {
+        dom.aiOutputText.dataset.mdSource = ai.output;
+        renderQaMarkdown(dom.aiOutputText, ai.output);
+      }
+    } else {
+      dom.aiOutputText.classList.remove("is-markdown");
+      delete dom.aiOutputText.dataset.mdSource;
+      dom.aiOutputText.textContent = ai.output || (isBusy ? t("正在等待模型响应…", "Waiting for model response…") : "");
+    }
     if (dom.aiCitationsBar && dom.aiCitationsHeader && dom.aiCitationsList) {
       const citations = Array.isArray(ai.citations) ? ai.citations : [];
       const hasNotice = typeof ai.rag_notice === "string" && ai.rag_notice.trim().length > 0;

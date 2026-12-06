@@ -1351,7 +1351,7 @@ impl HostCore {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             app_build: option_env!("LUMEN_BUILD_NUMBER")
                 .or_else(|| option_env!("GITHUB_RUN_NUMBER"))
-                .unwrap_or("58")
+                .unwrap_or("63")
                 .to_string(),
             theme_mode: self.settings.theme_mode.clone(),
             dark_mode: self.effective_dark_mode(),

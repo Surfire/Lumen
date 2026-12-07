@@ -45,6 +45,8 @@ final class LauncherSmoke {
     var preferredTerminalOverride: URL?
     var openedWith: [(file: URL, application: URL)] = []
     var openWithAppsOverride: ((URL) -> [LauncherFileTools.OpenWithApp])?
+    var openedInAITool: [(directory: URL, tool: LauncherAITool)] = []
+    var openInAIToolsOverride: (() -> [LauncherAITool])?
     private var simulatedDatalessPaths = Set<String>()
     func isSimulatedDataless(_ url: URL) -> Bool {
         simulatedDatalessPaths.contains(IndexScope.folderPath(url))
@@ -5507,7 +5509,7 @@ final class LauncherSmoke {
         try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
         try check(app.contextActions.items.map(\.id) == [
             "open", "reveal", "preview", "quick-look",
-            "copy-name", "copy-path", "copy-file", "search-in-folder", "open-in-terminal", "open-with",
+            "copy-name", "copy-path", "copy-file", "search-in-folder", "open-in-terminal", "open-in-ai", "open-with",
         ],
                   "resident cloud Cmd+K actions were incomplete: \(app.contextActions.items.map(\.id))")
         try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
@@ -9666,6 +9668,102 @@ final class LauncherSmoke {
                   "openWith dispatched wrong file or application")
         try check(!LauncherFileTools.openWithApplications(for: spaceDoc).isEmpty,
                   "real LaunchServices openWithApplications returned empty for .txt")
+
+        // openInAITool lazy discovery, submenu navigation, parent-directory resolution, and script quoting.
+        var aiToolDiscoveryCalls = 0
+        let mockDesktopAI = LauncherAITool(
+            id: "antigravity-app",
+            displayName: "Antigravity",
+            kind: .desktopAppCopyPath(url: URL(fileURLWithPath: "/Applications/Antigravity.app", isDirectory: true), bundleID: "com.google.antigravity")
+        )
+        let mockCliAI = LauncherAITool(
+            id: "claude-cli",
+            displayName: "Claude Code (claude)",
+            kind: .cli(executableURL: URL(fileURLWithPath: "/usr/local/bin/claude"), arguments: [])
+        )
+        openInAIToolsOverride = {
+            aiToolDiscoveryCalls += 1
+            return [mockDesktopAI, mockCliAI]
+        }
+        defer { openInAIToolsOverride = nil }
+        app.showSearch()
+        try type("space-doc", into: app)
+        try await until("space-doc reloaded for openInAITool test") {
+            model.hits.contains { $0.path == spaceDocPath }
+        }
+        model.selectedID = spaceDocPath
+        try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
+        try check(aiToolDiscoveryCalls == 0, "openInAITools ran eagerly during Cmd+K menu build")
+        guard let openInAIIdx = app.contextActions.items.firstIndex(where: { $0.id == "open-in-ai" }) else {
+            throw Failure("missing open-in-ai Cmd+K action")
+        }
+        app.contextActions.run(openInAIIdx)
+        try check(aiToolDiscoveryCalls == 1 &&
+                  app.contextActions.isOpen &&
+                  app.contextActions.items.map(\.id) == [
+                    "open-in-ai-back",
+                    "open-in-ai-tool:antigravity-app",
+                    "open-in-ai-tool:claude-cli",
+                  ],
+                  "openInAI secondary menu or lazy discovery failed: \(app.contextActions.items.map(\.id))")
+        app.contextActions.run(0) // "← Back" restores main Cmd+K menu without re-querying AI tools.
+        try check(aiToolDiscoveryCalls == 1 &&
+                  app.contextActions.isOpen &&
+                  app.contextActions.items.contains { $0.id == "open-in-ai" },
+                  "openInAI back button did not restore main Cmd+K menu")
+        let nextOpenInAIIdx = app.contextActions.items.firstIndex(where: { $0.id == "open-in-ai" })!
+        app.contextActions.run(nextOpenInAIIdx)
+        openedInAITool.removeAll()
+        app.contextActions.run(2) // select Claude Code CLI
+        try await until("openInAITool dispatched selected tool with parent directory") {
+            self.openedInAITool.count == 1 && !app.searchPresented
+        }
+        try check(openedInAITool[0].directory.standardizedFileURL.path == spaceRoot.standardizedFileURL.path &&
+                  openedInAITool[0].tool == mockCliAI,
+                  "openInAITool dispatched wrong directory or tool")
+        let quotedScript = LauncherAITools.buildCLILaunchScript(
+            directory: URL(fileURLWithPath: "/tmp/项目'A $HOME", isDirectory: true),
+            executable: URL(fileURLWithPath: "/usr/local/bin/dsh"),
+            arguments: ["tui"]
+        )
+        try check(quotedScript.contains("cd '/tmp/项目'\\''A $HOME' || exit 1") &&
+                  quotedScript.contains("exec '/usr/local/bin/dsh' 'tui'"),
+                  "CLI launch script quoting failed: \(quotedScript)")
+        try check(app.panel.isMovable && app.panel.isMovableByWindowBackground,
+                  "search panel should be movable by window background")
+        // Per-screen independent position memory & reset isolation.
+        app.saveSearchPanelTopLeft(NSPoint(x: 120, y: 900), forScreenKey: "display:1001")
+        app.saveSearchPanelTopLeft(NSPoint(x: 2040, y: 820), forScreenKey: "display:2002")
+        try check(app.savedSearchPanelTopLeft(forScreenKey: "display:1001") == NSPoint(x: 120, y: 900) &&
+                  app.savedSearchPanelTopLeft(forScreenKey: "display:2002") == NSPoint(x: 2040, y: 820) &&
+                  app.savedSearchPanelTopLeft(forScreenKey: "display:3003") == nil,
+                  "per-screen search panel position memory did not isolate displays")
+        app.resetSearchPanelTopLeft(forScreenKey: "display:1001")
+        try check(app.savedSearchPanelTopLeft(forScreenKey: "display:1001") == nil &&
+                  app.savedSearchPanelTopLeft(forScreenKey: "display:2002") == NSPoint(x: 2040, y: 820),
+                  "resetting one display cleared another display's saved position")
+        app.resetSearchPanelTopLeft(forScreenKey: "display:2002")
+        // Double-click reset hitbox must stay strictly within PanelGeometry.headerHeight (56pt) and never swallow row 0 clicks.
+        app.showSearch()
+        try type("space-doc", into: app)
+        try await until("space-doc visible for header reset hitbox check") {
+            app.panel.frame.height >= PanelGeometry.headerHeight + PanelGeometry.standardRowHeight
+        }
+        let firstRowPoint = NSPoint(x: 20, y: app.panel.frame.height - (PanelGeometry.headerHeight + 14))
+        let headerMarginPoint = NSPoint(x: 8, y: app.panel.frame.height - 16)
+        try check(app.panel.isHeaderResetClick?(firstRowPoint) == false &&
+                  app.panel.isHeaderResetClick?(headerMarginPoint) == true,
+                  "header reset double-click hitbox leaked into first result row or missed header margin")
+        // Programmatic / offscreen panel moves must never overwrite saved per-screen positions.
+        if let activeScreen = app.panel.screen ?? NSScreen.main {
+            let activeKey = AppDelegate.screenStorageKey(for: activeScreen)
+            app.resetSearchPanelTopLeft(forScreenKey: activeKey)
+            app.panel.setFrameOrigin(NSPoint(x: -12_000, y: -12_000))
+            try check(app.savedSearchPanelTopLeft(forScreenKey: activeKey) == nil,
+                      "programmatic offscreen move unexpectedly persisted search panel position")
+        }
+        app.resetSearchPanelPosition()
+        app.dismissSearch()
 
         // MARK: - 2. P2-A Folder Alias Search ("kh 报价" scoping + "kh" + Tab DirectoryScope)
         let clientDir = fixtures.clientDir

@@ -1081,5 +1081,9 @@
   "discovery.filter_ext_sub": "Filtra resultados por extensión exacta (ext:pdf · ext:md · ext:xlsx)",
   "discovery.shortcuts_title": "Atajos",
   "discovery.shortcuts_badge": "Teclas",
-  "discovery.shortcuts_win_legend": "Espacio / Ctrl+Y Vista previa · Ctrl+K Menú · Ctrl+Shift+Intro Ejecutar como admin · Ctrl+Shift+C Copiar nombre · Ctrl+Alt+C Copiar ruta"
+  "discovery.shortcuts_win_legend": "Espacio / Ctrl+Y Vista previa · Ctrl+K Menú · Ctrl+Shift+Intro Ejecutar como admin · Ctrl+Shift+C Copiar nombre · Ctrl+Alt+C Copiar ruta",
+  "ui.open_in_ai_tool_ellipsis": "Abrir en herramienta de IA…",
+  "ui.open_in_ai_tool": "Abrir en herramienta de IA",
+  "ui.no_ai_tools_detected": "No se detectaron herramientas de IA",
+  "ui.open_in_ai_tool_named": "Abrir en {tool}"
 }

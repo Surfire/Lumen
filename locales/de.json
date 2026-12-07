@@ -1081,5 +1081,9 @@
   "discovery.filter_ext_sub": "Ergebnisse nach genauer Dateiendung filtern (ext:pdf · ext:md · ext:xlsx)",
   "discovery.shortcuts_title": "Tastenkürzel",
   "discovery.shortcuts_badge": "Tasten",
-  "discovery.shortcuts_win_legend": "Leertaste / Ctrl+Y Vorschau · Ctrl+K Menü · Ctrl+Shift+Enter Als Admin · Ctrl+Shift+C Name kopieren · Ctrl+Alt+C Pfad kopieren"
+  "discovery.shortcuts_win_legend": "Leertaste / Ctrl+Y Vorschau · Ctrl+K Menü · Ctrl+Shift+Enter Als Admin · Ctrl+Shift+C Name kopieren · Ctrl+Alt+C Pfad kopieren",
+  "ui.open_in_ai_tool_ellipsis": "In KI-Tool öffnen…",
+  "ui.open_in_ai_tool": "In KI-Tool öffnen",
+  "ui.no_ai_tools_detected": "Keine KI-Tools erkannt",
+  "ui.open_in_ai_tool_named": "In {tool} öffnen"
 }

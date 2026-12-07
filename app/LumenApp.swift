@@ -89,6 +89,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var searchFieldTrailingBeforeAlias: NSLayoutConstraint?
     private(set) var settings: NSPanel?
     private lazy var updateSettings = UpdateSettings(defaults: defaults ?? .standard)
+    private var isPositioningPanelProgrammatically = false
+    private var ephemeralSavedPanelTopLeftByScreen: [String: [String: Double]] = [:]
+    private var pendingPanelPositionSave: DispatchWorkItem?
+    private static let savedPanelTopLeftByScreenKey = "searchPanel.savedTopLeftByScreen"
     private var shouldManageLoginItem: Bool {
         #if LUMEN_SMOKE
         smoke == nil
@@ -155,6 +159,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
+        panel.isMovable = true
+        panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.delegate = self
@@ -178,6 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard let field = self?.searchField else { return false }
             return field.bounds.contains(field.convert(point, from: nil))
         }
+        panel.onResetPosition = { [weak self] in self?.resetSearchPanelPosition() }
         panel.onSpace = { [weak self] in
             guard let self else { return false }
             let state = self.panelState
@@ -286,6 +293,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         scopeChip.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         scopeChip.isHidden = true
         self.scopeChipHost = scopeChip
+        panel.isHeaderResetClick = { [weak self, weak close] point in
+            guard let self else { return false }
+            let inHeader = point.y >= self.panel.frame.height - PanelGeometry.headerHeight
+            guard inHeader else { return false }
+            let inField = self.searchField.bounds.contains(self.searchField.convert(point, from: nil))
+            let inClose = close.map { !$0.isHidden && $0.bounds.contains($0.convert(point, from: nil)) } ?? false
+            let inScope = self.scopeChipHost.map { !$0.isHidden && $0.bounds.contains($0.convert(point, from: nil)) } ?? false
+            return !inField && !inClose && !inScope
+        }
 
         let aliasPill = NSHostingView(rootView: FolderAliasHeaderPill(title: "", alias: ""))
         aliasPill.translatesAutoresizingMaskIntoConstraints = false
@@ -726,15 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         searchPresented = true
         model.setSearchPresented(true)
         if firstShow {
-            let mouse = NSEvent.mouseLocation
-            if let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main {
-                let visible = screen.visibleFrame
-                activeDisplayIsPortrait = visible.height > visible.width
-                panel.setFrameTopLeftPoint(NSPoint(x: visible.midX - panel.frame.width / 2,
-                                                   y: visible.maxY - visible.height / 3))
-            } else {
-                activeDisplayIsPortrait = false
-            }
+            positionSearchPanelOnShow()
         }
         updatePresentation()
         (panel.contentView as? SearchBackdrop)?.refreshTransparency()
@@ -755,6 +763,147 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self.model.warmNameSearch()
             }
         }
+    }
+
+    static func screenStorageKey(for screen: NSScreen) -> String {
+        if let displayNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            return "display:\(displayNumber.uint32Value)"
+        }
+        let v = screen.visibleFrame
+        return "frame:\(Int(v.origin.x.rounded()))x\(Int(v.origin.y.rounded()))_\(Int(v.width.rounded()))x\(Int(v.height.rounded()))"
+    }
+
+    func saveSearchPanelTopLeft(_ point: NSPoint, forScreenKey key: String) {
+        guard point.x.isFinite, point.y.isFinite, !key.isEmpty else { return }
+        let entry: [String: Double] = ["x": Double(point.x), "y": Double(point.y)]
+        if let store = defaults {
+            var map = (store.dictionary(forKey: Self.savedPanelTopLeftByScreenKey) as? [String: [String: Double]]) ?? [:]
+            map[key] = entry
+            store.set(map, forKey: Self.savedPanelTopLeftByScreenKey)
+        } else {
+            ephemeralSavedPanelTopLeftByScreen[key] = entry
+        }
+    }
+
+    func savedSearchPanelTopLeft(forScreenKey key: String) -> NSPoint? {
+        guard !key.isEmpty else { return nil }
+        let map: [String: [String: Double]]?
+        if let store = defaults {
+            map = store.dictionary(forKey: Self.savedPanelTopLeftByScreenKey) as? [String: [String: Double]]
+        } else {
+            map = ephemeralSavedPanelTopLeftByScreen
+        }
+        guard let dict = map?[key],
+              let x = dict["x"],
+              let y = dict["y"],
+              x.isFinite, y.isFinite else { return nil }
+        return NSPoint(x: x, y: y)
+    }
+
+    func resetSearchPanelTopLeft(forScreenKey key: String) {
+        guard !key.isEmpty else { return }
+        cancelPendingPanelPositionSave()
+        if let store = defaults {
+            var map = (store.dictionary(forKey: Self.savedPanelTopLeftByScreenKey) as? [String: [String: Double]]) ?? [:]
+            map.removeValue(forKey: key)
+            if map.isEmpty {
+                store.removeObject(forKey: Self.savedPanelTopLeftByScreenKey)
+            } else {
+                store.set(map, forKey: Self.savedPanelTopLeftByScreenKey)
+            }
+        } else {
+            ephemeralSavedPanelTopLeftByScreen.removeValue(forKey: key)
+        }
+    }
+
+    private func screenForCurrentPanel() -> NSScreen? {
+        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        return NSScreen.screens.first(where: { $0.frame.contains(center) })
+            ?? panel.screen
+            ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            ?? NSScreen.main
+    }
+
+    private func cancelPendingPanelPositionSave() {
+        pendingPanelPositionSave?.cancel()
+        pendingPanelPositionSave = nil
+    }
+
+    private func schedulePanelPositionSave() {
+        pendingPanelPositionSave?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.commitCurrentPanelPosition()
+        }
+        pendingPanelPositionSave = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
+    }
+
+    private func commitCurrentPanelPosition() {
+        cancelPendingPanelPositionSave()
+        guard searchPresented, !isPositioningPanelProgrammatically else { return }
+        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) else { return }
+        let topLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
+        saveSearchPanelTopLeft(topLeft, forScreenKey: Self.screenStorageKey(for: screen))
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === panel,
+              searchPresented,
+              !isPositioningPanelProgrammatically else { return }
+        let eventType = panel.currentEvent?.type ?? NSApp.currentEvent?.type
+        let isUserDrag = (NSEvent.pressedMouseButtons & 1) != 0
+            || eventType == .leftMouseDragged
+            || eventType == .leftMouseUp
+        guard isUserDrag else { return }
+        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        guard NSScreen.screens.contains(where: { $0.frame.contains(center) }) else { return }
+        schedulePanelPositionSave()
+    }
+
+    private func defaultSearchPanelTopLeft(for visible: NSRect) -> NSPoint {
+        NSPoint(x: visible.midX - panel.frame.width / 2, y: visible.maxY - visible.height / 3)
+    }
+
+    private func clampedTopLeft(_ point: NSPoint, in visible: NSRect) -> NSPoint {
+        let width = min(panel.frame.width, visible.width)
+        let height = min(panel.frame.height, visible.height)
+        let maxX = max(visible.minX, visible.maxX - width)
+        let x = min(max(point.x, visible.minX), maxX)
+        let minTopY = visible.minY + height
+        let y = min(max(point.y, minTopY), visible.maxY)
+        return NSPoint(x: x, y: y)
+    }
+
+    private func positionSearchPanelOnShow() {
+        let mouse = NSEvent.mouseLocation
+        guard let activeScreen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else {
+            activeDisplayIsPortrait = false
+            return
+        }
+        let visible = activeScreen.visibleFrame
+        activeDisplayIsPortrait = visible.height > visible.width
+        let screenKey = Self.screenStorageKey(for: activeScreen)
+        if let saved = savedSearchPanelTopLeft(forScreenKey: screenKey) {
+            setPanelTopLeftProgrammatically(clampedTopLeft(saved, in: visible))
+        } else {
+            setPanelTopLeftProgrammatically(defaultSearchPanelTopLeft(for: visible))
+        }
+    }
+
+    func resetSearchPanelPosition() {
+        guard let screen = screenForCurrentPanel() else { return }
+        resetSearchPanelTopLeft(forScreenKey: Self.screenStorageKey(for: screen))
+        let visible = screen.visibleFrame
+        activeDisplayIsPortrait = visible.height > visible.width
+        setPanelTopLeftProgrammatically(defaultSearchPanelTopLeft(for: visible))
+    }
+
+    private func setPanelTopLeftProgrammatically(_ point: NSPoint) {
+        cancelPendingPanelPositionSave()
+        isPositioningPanelProgrammatically = true
+        defer { isPositioningPanelProgrammatically = false }
+        panel.setFrameTopLeftPoint(point)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -795,6 +944,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc func dismissSearch() {
         guard searchPresented else { return }
+        if pendingPanelPositionSave != nil { commitCurrentPanelPosition() }
         searchPresentationGeneration &+= 1
         searchPresented = false
         model.setSearchPresented(false)
@@ -1516,6 +1666,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             item("open-in-terminal", "在终端中打开", "Open in Terminal", "terminal") { [weak self] in
                 self?.perform(.openInTerminal, on: hit)
             }
+            item("open-in-ai", "在 AI 工具中打开…", "Open in AI Tool…", "sparkles") { [weak self] in
+                self?.showOpenInAIActions(for: hit)
+            }
             if hit.kind == "file" && !hit.name.lowercased().hasSuffix(".app") {
                 item("open-with", "打开方式…", "Open With…", "arrow.up.forward.app") { [weak self] in
                     self?.showOpenWithActions(for: hit)
@@ -1547,6 +1700,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if case .folder(let path) = shortcut.target {
                 item("search-inside", "目录内搜索", "Search Inside", "magnifyingglass") { [weak self] in
                     self?.enterDirectoryScope(path)
+                }
+                item("open-in-ai", "在 AI 工具中打开…", "Open in AI Tool…", "sparkles") { [weak self] in
+                    self?.showOpenInAIActions(forDirectoryPath: path)
                 }
             }
             item("toggle-pin", shortcut.pinned ? "取消固定" : "固定", shortcut.pinned ? "Unpin" : "Pin", "pin") { [weak self] in
@@ -2132,6 +2288,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     }
                 }
             }
+        case .openInAITool(let tool):
+            model.resolve(hit, action: action) { [weak self] url in
+                guard let self else { return }
+                let dirURL = LauncherFileTools.targetDirectoryForTerminal(path: url.path, isDirectory: hit.kind == "directory")
+                self.launchAITool(tool, in: dirURL, recordHit: hit)
+            }
         case .openWith(let appURL):
             model.resolve(hit, action: action) { [weak self] url in
                 guard let self, self.searchPresented else { return }
@@ -2194,6 +2356,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         contextActions.show(submenu)
         updatePresentation()
+    }
+
+    private func showOpenInAIActions(for hit: SearchHit) {
+        guard searchPresented, model.containsCurrentFile(hit) else { return }
+        #if LUMEN_SMOKE
+        let tools = smoke?.openInAIToolsOverride?() ?? LauncherAITools.discoverInstalled()
+        #else
+        let tools = LauncherAITools.discoverInstalled()
+        #endif
+        var submenu: [ContextActions.Item] = [
+            .init(id: "open-in-ai-back", title: model.t("← 返回", "← Back"), symbol: "chevron.left") { [weak self] in
+                self?.showSearchContextActions()
+            }
+        ]
+        if tools.isEmpty {
+            submenu.append(.init(
+                id: "open-in-ai-empty",
+                title: model.t("未检测到已安装的 AI 工具", "No AI tools detected"),
+                symbol: "sparkles"
+            ) { [weak self] in
+                self?.showSearchContextActions()
+            })
+        } else {
+            for tool in tools {
+                submenu.append(.init(
+                    id: "open-in-ai-tool:\(tool.id)",
+                    title: tool.displayName,
+                    symbol: tool.symbol
+                ) { [weak self] in
+                    self?.perform(.openInAITool(tool), on: hit)
+                })
+            }
+        }
+        contextActions.show(submenu)
+        updatePresentation()
+    }
+
+    private func showOpenInAIActions(forDirectoryPath path: String) {
+        guard searchPresented else { return }
+        #if LUMEN_SMOKE
+        let tools = smoke?.openInAIToolsOverride?() ?? LauncherAITools.discoverInstalled()
+        #else
+        let tools = LauncherAITools.discoverInstalled()
+        #endif
+        var submenu: [ContextActions.Item] = [
+            .init(id: "open-in-ai-back", title: model.t("← 返回", "← Back"), symbol: "chevron.left") { [weak self] in
+                self?.showSearchContextActions()
+            }
+        ]
+        if tools.isEmpty {
+            submenu.append(.init(
+                id: "open-in-ai-empty",
+                title: model.t("未检测到已安装的 AI 工具", "No AI tools detected"),
+                symbol: "sparkles"
+            ) { [weak self] in
+                self?.showSearchContextActions()
+            })
+        } else {
+            let dirURL = URL(fileURLWithPath: path, isDirectory: true)
+            for tool in tools {
+                submenu.append(.init(
+                    id: "open-in-ai-tool:\(tool.id)",
+                    title: tool.displayName,
+                    symbol: tool.symbol
+                ) { [weak self] in
+                    self?.launchAITool(tool, in: dirURL, recordHit: nil)
+                })
+            }
+        }
+        contextActions.show(submenu)
+        updatePresentation()
+    }
+
+    private func launchAITool(_ tool: LauncherAITool, in dirURL: URL, recordHit hit: SearchHit?) {
+        #if LUMEN_SMOKE
+        if let smoke = self.smoke {
+            smoke.openedInAITool.append((directory: dirURL, tool: tool))
+            if let hit { self.model.noteFileOpened(hit) }
+            self.dismissSearch()
+            return
+        }
+        let terminalURL = self.smoke?.preferredTerminalOverride ?? LauncherFileTools.preferredTerminalApplicationURL()
+        #else
+        let terminalURL = LauncherFileTools.preferredTerminalApplicationURL()
+        #endif
+        LauncherAITools.launch(tool, in: dirURL, preferredTerminalURL: terminalURL, pasteboard: targetPasteboard) { [weak self] ok in
+            guard let self else { return }
+            if ok {
+                if let hit { self.model.noteFileOpened(hit) }
+                if self.searchPresented { self.dismissSearch() }
+            } else {
+                self.model.openingFailed()
+            }
+        }
     }
 
     private func copySnippetAndDismiss(_ snippet: SavedSnippet) {
@@ -3055,6 +3311,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - frame.height }
         }
         if frame != panel.frame {
+            isPositioningPanelProgrammatically = true
+            defer { isPositioningPanelProgrammatically = false }
             panel.setFrame(frame, display: true)
         }
     }
@@ -3190,6 +3448,8 @@ enum PanelListNavigation {
 final class SearchPanel: NSPanel {
     var browsing = false
     var isSearchFieldClick: ((NSPoint) -> Bool)?
+    var isHeaderResetClick: ((NSPoint) -> Bool)?
+    var onResetPosition: (() -> Void)?
     var onSpace: (() -> Bool)?
     var onCancel: (() -> Void)?
     var onFileAction: ((FileAction) -> Void)?
@@ -3236,6 +3496,11 @@ final class SearchPanel: NSPanel {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown, isSearchFieldClick?(event.locationInWindow) == true { browsing = false }
+        if event.type == .leftMouseUp, event.clickCount == 2,
+           isHeaderResetClick?(event.locationInWindow) == true {
+            onResetPosition?()
+            return
+        }
         if handleCommand(event) { return }
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if event.type == .keyDown, modifiers.isEmpty,

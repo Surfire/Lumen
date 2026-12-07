@@ -1081,5 +1081,9 @@
   "discovery.filter_ext_sub": "Filter results by exact file extension (ext:pdf · ext:md · ext:xlsx)",
   "discovery.shortcuts_title": "Shortcuts",
   "discovery.shortcuts_badge": "Keys",
-  "discovery.shortcuts_win_legend": "Space / Ctrl+Y Preview · Ctrl+K Menu · Ctrl+Shift+Enter Run as Admin · Ctrl+Shift+C Copy Name · Ctrl+Alt+C Copy Path"
+  "discovery.shortcuts_win_legend": "Space / Ctrl+Y Preview · Ctrl+K Menu · Ctrl+Shift+Enter Run as Admin · Ctrl+Shift+C Copy Name · Ctrl+Alt+C Copy Path",
+  "ui.open_in_ai_tool_ellipsis": "Open in AI Tool…",
+  "ui.open_in_ai_tool": "Open in AI Tool",
+  "ui.no_ai_tools_detected": "No AI tools detected",
+  "ui.open_in_ai_tool_named": "Open in {tool}"
 }

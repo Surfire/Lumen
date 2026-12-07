@@ -1081,5 +1081,9 @@
   "discovery.filter_ext_sub": "정확한 파일 확장자로 검색 결과 필터링 (ext:pdf · ext:md · ext:xlsx)",
   "discovery.shortcuts_title": "단축키",
   "discovery.shortcuts_badge": "키",
-  "discovery.shortcuts_win_legend": "Space / Ctrl+Y 미리보기 · Ctrl+K 메뉴 · Ctrl+Shift+Enter 관리자 권한 실행 · Ctrl+Shift+C 이름 복사 · Ctrl+Alt+C 경로 복사"
+  "discovery.shortcuts_win_legend": "Space / Ctrl+Y 미리보기 · Ctrl+K 메뉴 · Ctrl+Shift+Enter 관리자 권한 실행 · Ctrl+Shift+C 이름 복사 · Ctrl+Alt+C 경로 복사",
+  "ui.open_in_ai_tool_ellipsis": "AI 도구에서 열기…",
+  "ui.open_in_ai_tool": "AI 도구에서 열기",
+  "ui.no_ai_tools_detected": "설치된 AI 도구를 찾을 수 없습니다",
+  "ui.open_in_ai_tool_named": "{tool}에서 열기"
 }

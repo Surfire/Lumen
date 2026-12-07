@@ -1081,5 +1081,9 @@
   "discovery.filter_ext_sub": "Filtrer par extension exacte (ext:pdf · ext:md · ext:xlsx)",
   "discovery.shortcuts_title": "Raccourcis",
   "discovery.shortcuts_badge": "Touches",
-  "discovery.shortcuts_win_legend": "Espace / Ctrl+Y Aperçu · Ctrl+K Menu · Ctrl+Shift+Entrée Administrateur · Ctrl+Shift+C Copier le nom · Ctrl+Alt+C Copier le chemin"
+  "discovery.shortcuts_win_legend": "Espace / Ctrl+Y Aperçu · Ctrl+K Menu · Ctrl+Shift+Entrée Administrateur · Ctrl+Shift+C Copier le nom · Ctrl+Alt+C Copier le chemin",
+  "ui.open_in_ai_tool_ellipsis": "Ouvrir dans un outil IA…",
+  "ui.open_in_ai_tool": "Ouvrir dans un outil IA",
+  "ui.no_ai_tools_detected": "Aucun outil IA détecté",
+  "ui.open_in_ai_tool_named": "Ouvrir dans {tool}"
 }

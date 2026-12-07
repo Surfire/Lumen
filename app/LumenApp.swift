@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     let applicationIcons = ResultIconDisplay()
     let contextActions = ContextActions()
+    private var contextActionsBackAction: (() -> Void)?
     let commands = LauncherCommands()
     let windowManagement: WindowManagement
     let scriptCatalog: LauncherScriptCatalog
@@ -173,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         panel.onAnswerPage = { [weak self] delta in self?.commands.pageAnswer(delta) ?? false }
         panel.onNavigate = { [weak self] nav in self?.handleListNavigation(nav) ?? false }
+        panel.onLeftArrow = { [weak self] in self?.handleContextMenuLeftArrow() ?? false }
         panel.onSettings = { [weak self] in self?.showSearchSettings() }
         panel.onCommandReturn = { [weak self] in self?.replaceTranslationSelectionIfAvailable() ?? false }
         panel.onDismissContext = { [weak self] in
@@ -500,7 +502,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         windowManagement.$issue.removeDuplicates().dropFirst().sink { [weak self] _ in
             self?.schedulePresentationUpdate()
         }.store(in: &cancellables)
-        contextActions.$items.dropFirst().sink { [weak self] _ in
+        contextActions.$items.dropFirst().sink { [weak self] items in
+            if items.isEmpty { self?.contextActionsBackAction = nil }
             self?.schedulePresentationUpdate()
         }.store(in: &cancellables)
         commands.$execution.dropFirst().sink { [weak self] _ in
@@ -816,12 +819,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
-    private func screenForCurrentPanel() -> NSScreen? {
+    func screenForCurrentPanel() -> NSScreen? {
         let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
         return NSScreen.screens.first(where: { $0.frame.contains(center) })
             ?? panel.screen
             ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
             ?? NSScreen.main
+    }
+
+    static func screenVisibleFrame(
+        forPanelFrame panelFrame: NSRect,
+        screens: [(frame: NSRect, visibleFrame: NSRect)]
+    ) -> NSRect? {
+        let center = NSPoint(x: panelFrame.midX, y: panelFrame.midY)
+        return screens.first(where: { $0.frame.contains(center) })?.visibleFrame
+    }
+
+    static func clampedSearchPanelFrame(_ proposedFrame: NSRect, visibleFrame: NSRect) -> NSRect {
+        var frame = proposedFrame
+        frame.size.width = min(frame.size.width, visibleFrame.width)
+        frame.origin.x = min(max(frame.origin.x, visibleFrame.minX), max(visibleFrame.minX, visibleFrame.maxX - frame.width))
+        if frame.minY < visibleFrame.minY { frame.origin.y = visibleFrame.minY }
+        if frame.maxY > visibleFrame.maxY { frame.origin.y = visibleFrame.maxY - frame.height }
+        return frame
     }
 
     private func cancelPendingPanelPositionSave() {
@@ -1177,13 +1197,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         case #selector(NSResponder.scrollToEndOfDocument(_:)),
              #selector(NSResponder.moveToEndOfDocument(_:)):
             _ = handleListNavigation(.end)
-        case #selector(NSResponder.moveLeft(_:)), #selector(NSResponder.moveRight(_:)):
+        case #selector(NSResponder.moveLeft(_:)):
+            if handleContextMenuLeftArrow() { return true }
+            panel.browsing = false
+            return false
+        case #selector(NSResponder.moveRight(_:)):
+            if contextActions.isOpen { return true }
             panel.browsing = false
             return false
         case #selector(NSResponder.insertTab(_:)):
             handleTabCompletion(in: textView)
         case #selector(NSResponder.deleteBackward(_:)):
-            if case .contextMenu = panelState.overlay { return false }
+            if contextActions.isOpen { return true }
             guard searchText.isEmpty, panelState.mode == .search, model.popDirectoryScope() else { return false }
             panel.browsing = false
             updatePresentation()
@@ -1423,8 +1448,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             closeLocalPreview()
             return
         case .contextMenu:
-            contextActions.close()
-            updatePresentation()
+            if !navigateContextActionsBack() {
+                contextActions.close()
+                updatePresentation()
+            }
             return
         case .inlinePreview, .inlinePreviewStandby:
             closeInlinePreview()
@@ -1511,7 +1538,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self?.openSnippetsSettings(prefill: text)
             })
         }
+        showContextActions(items)
+    }
+
+    private func showContextActions(_ items: [ContextActions.Item], onBack: (() -> Void)? = nil) {
+        contextActionsBackAction = onBack
         contextActions.show(items)
+    }
+
+    @discardableResult
+    private func navigateContextActionsBack() -> Bool {
+        guard contextActions.isOpen, let back = contextActionsBackAction else { return false }
+        back()
+        updatePresentation()
+        return true
+    }
+
+    private func handleContextMenuLeftArrow() -> Bool {
+        guard contextActions.isOpen else { return false }
+        _ = navigateContextActionsBack()
+        return true
     }
 
     private func toggleContextActions() {
@@ -1554,7 +1600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard let selected = model.selectedResult else { return }
         let items = searchContextItems(for: selected, requireSelected: true)
         guard !items.isEmpty else { return }
-        contextActions.show(items)
+        showContextActions(items)
     }
 
     private func searchContextItems(for result: LauncherResult, requireSelected: Bool) -> [ContextActions.Item] {
@@ -2354,7 +2400,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 self?.perform(.openWith(app.url), on: hit)
             })
         }
-        contextActions.show(submenu)
+        showContextActions(submenu) { [weak self] in
+            self?.showSearchContextActions()
+        }
         updatePresentation()
     }
 
@@ -2389,7 +2437,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 })
             }
         }
-        contextActions.show(submenu)
+        showContextActions(submenu) { [weak self] in
+            self?.showSearchContextActions()
+        }
         updatePresentation()
     }
 
@@ -2425,7 +2475,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 })
             }
         }
-        contextActions.show(submenu)
+        showContextActions(submenu) { [weak self] in
+            self?.showSearchContextActions()
+        }
         updatePresentation()
     }
 
@@ -3304,11 +3356,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         frame.origin.x -= widthDelta / 2
         frame.origin.y -= heightDelta
         frame.size = target
-        if let visible = NSScreen.screens.first(where: { $0.frame.intersects(panel.frame) })?.visibleFrame {
-            frame.size.width = min(frame.size.width, visible.width)
-            frame.origin.x = min(max(frame.origin.x, visible.minX), max(visible.minX, visible.maxX - frame.width))
-            if frame.minY < visible.minY { frame.origin.y = visible.minY }
-            if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - frame.height }
+        if let visible = screenForCurrentPanel()?.visibleFrame {
+            frame = Self.clampedSearchPanelFrame(frame, visibleFrame: visible)
         }
         if frame != panel.frame {
             isPositioningPanelProgrammatically = true
@@ -3457,6 +3506,7 @@ final class SearchPanel: NSPanel {
     var onClipboardActions: (() -> Bool)?
     var onAnswerPage: ((Int) -> Bool)?
     var onNavigate: ((PanelListNavigation) -> Bool)?
+    var onLeftArrow: (() -> Bool)?
     var onSettings: (() -> Void)?
     var onCommandReturn: (() -> Bool)?
     var onDismissContext: (() -> Bool)?
@@ -3509,6 +3559,7 @@ final class SearchPanel: NSPanel {
             if event.keyCode == kVK_Escape { onCancel?(); return }
             if event.keyCode == kVK_DownArrow, onNavigate?(.step(1)) == true { return }
             if event.keyCode == kVK_UpArrow, onNavigate?(.step(-1)) == true { return }
+            if event.keyCode == kVK_LeftArrow, onLeftArrow?() == true { return }
             if event.keyCode == kVK_PageDown, onAnswerPage?(1) == true || onNavigate?(.page(1)) == true { return }
             if event.keyCode == kVK_PageUp, onAnswerPage?(-1) == true || onNavigate?(.page(-1)) == true { return }
             if event.keyCode == kVK_Home, onNavigate?(.home) == true { return }

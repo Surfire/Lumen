@@ -8,6 +8,7 @@ pub mod calc;
 pub mod clipboard;
 pub mod currency;
 pub mod dictionary;
+pub mod drag_drop;
 pub mod engine;
 pub mod frecency;
 pub mod gemma_runtime;

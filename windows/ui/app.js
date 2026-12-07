@@ -13,6 +13,7 @@
     quickSwitchPills: document.getElementById("quick-switch-pills"),
     quickSwitchDismiss: document.getElementById("quick-switch-dismiss"),
     launcherShell: document.getElementById("launcher-shell"),
+    searchHeader: document.getElementById("search-header"),
     scopeChips: document.getElementById("scope-chips"),
     searchInput: document.getElementById("search-input"),
     hotkeyConflictBadge: document.getElementById("hotkey-conflict-badge"),
@@ -148,6 +149,7 @@
     defaultFileAction: "open",
     darkMode: null,
     themeMode: "system",
+    backdropActive: false,
     locale: navigator.language || "zh-CN",
     indexStatus: { ready: true, indexing: false, total_items: 0, message: null },
     capturedContext: null,
@@ -174,6 +176,9 @@
   let iframePendingRevealUrl = "";
   let iframeRevealTimer = null;
   let renderedRowLimit = INITIAL_RENDER_LIMIT;
+  let pendingHeaderDrag = null;
+  let pendingRowDrag = null;
+  let suppressRowClickUntil = 0;
 
   function clearIframeRevealTimer() {
     if (iframeRevealTimer) {
@@ -426,6 +431,7 @@
     } else {
       dom.root.classList.remove("dark", "theme-light");
     }
+    dom.root.classList.toggle("backdrop-active", Boolean(state.backdropActive));
     dom.root.lang = isZh() ? "zh-CN" : "en";
   }
 
@@ -1364,7 +1370,28 @@
       el.appendChild(badges);
     }
 
+    el.addEventListener("pointerdown", (ev) => {
+      if (
+        ev.button !== 0 ||
+        isQuickSwitchSynth ||
+        row.kind !== "file" ||
+        row.availability === "placeholder" ||
+        !row.path ||
+        ev.target.closest(".row-popout-btn")
+      ) {
+        return;
+      }
+      pendingRowDrag = {
+        index,
+        startX: ev.clientX,
+        startY: ev.clientY,
+      };
+    });
+
     el.addEventListener("click", () => {
+      if (Date.now() < suppressRowClickUntil) {
+        return;
+      }
       state.navigatedSelection = true;
       if (isQuickSwitchSynth) {
         state.localQuickSwitchIndex = index;
@@ -2815,6 +2842,7 @@
         state.defaultFileAction = msg.default_file_action || "open";
         state.darkMode = typeof msg.dark_mode === "boolean" ? msg.dark_mode : null;
         state.themeMode = msg.theme_mode || state.themeMode || "system";
+        state.backdropActive = Boolean(msg.backdrop_active);
         state.locale = msg.locale || state.locale;
         state.indexStatus = msg.index_status || state.indexStatus;
         state.capturedContext = msg.captured_context || null;
@@ -3154,9 +3182,31 @@
     });
   }
 
+  function activeContextSubmenuBackAction() {
+    if (
+      Array.isArray(state.contextItems) &&
+      state.contextItems.length > 0 &&
+      state.contextItems[0] &&
+      typeof state.contextItems[0].id === "string" &&
+      state.contextItems[0].id.endsWith("_back")
+    ) {
+      return state.contextItems[0].id;
+    }
+    return null;
+  }
+
   function handleEscape() {
     if (isContextMenuOpen()) {
-      postToHost({ type: "toggle_context_menu" });
+      const backId = activeContextSubmenuBackAction();
+      if (backId) {
+        postToHost({
+          type: "run_context_action",
+          action_id: backId,
+          path: currentContextTargetPath(),
+        });
+      } else {
+        postToHost({ type: "toggle_context_menu" });
+      }
       return;
     }
     if (isScriptArgPromptOpen()) {
@@ -3173,6 +3223,13 @@
     }
     if (isScriptOutputOpen()) {
       closeScriptCard();
+      return;
+    }
+    if (dom.searchInput && dom.searchInput.value.length > 0) {
+      dom.searchInput.value = "";
+      state.navigatedSelection = false;
+      emitQueryChanged();
+      dom.searchInput.focus();
       return;
     }
     if (state.scopeStack.length > 0) {
@@ -3215,6 +3272,74 @@
     if (e.target.closest(".result-row")) {
       e.preventDefault();
     }
+  });
+
+  function isNonInteractiveHeaderTarget(target) {
+    if (!target || typeof target.closest !== "function") return false;
+    return !target.closest(
+      "#search-input, button, a, input, select, textarea, .scope-chip, .alias-pill, .result-row, .icon-btn, .hint-pill-btn, .conflict-badge"
+    );
+  }
+
+  if (dom.searchHeader) {
+    dom.searchHeader.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || e.detail !== 1) return;
+      if (!isNonInteractiveHeaderTarget(e.target)) return;
+      pendingHeaderDrag = { startX: e.clientX, startY: e.clientY };
+    });
+
+    dom.searchHeader.addEventListener("dblclick", (e) => {
+      if (!isNonInteractiveHeaderTarget(e.target)) return;
+      e.preventDefault();
+      pendingHeaderDrag = null;
+      postToHost({ type: "reset_panel_position" });
+    });
+  }
+
+  document.addEventListener("mousemove", (e) => {
+    if (!pendingHeaderDrag) return;
+    if ((e.buttons & 1) === 0) {
+      pendingHeaderDrag = null;
+      return;
+    }
+    const dist = Math.hypot(
+      e.clientX - pendingHeaderDrag.startX,
+      e.clientY - pendingHeaderDrag.startY
+    );
+    if (dist >= 4) {
+      pendingHeaderDrag = null;
+      postToHost({ type: "start_panel_drag" });
+    }
+  });
+
+  document.addEventListener("mouseup", () => {
+    pendingHeaderDrag = null;
+  });
+
+  document.addEventListener("pointermove", (e) => {
+    if (!pendingRowDrag) return;
+    if ((e.buttons & 1) === 0) {
+      pendingRowDrag = null;
+      return;
+    }
+    const dist = Math.hypot(
+      e.clientX - pendingRowDrag.startX,
+      e.clientY - pendingRowDrag.startY
+    );
+    if (dist >= 6) {
+      const dragIndex = pendingRowDrag.index;
+      pendingRowDrag = null;
+      suppressRowClickUntil = Date.now() + 450;
+      postToHost({ type: "start_file_drag", index: dragIndex });
+    }
+  });
+
+  document.addEventListener("pointerup", () => {
+    pendingRowDrag = null;
+  });
+
+  document.addEventListener("pointercancel", () => {
+    pendingRowDrag = null;
   });
 
   // Header, context, preview, AI, script, and footer button wiring
@@ -3565,7 +3690,35 @@
         }
         return;
       }
-      if (key === "Escape" || (e.ctrlKey && lower === "k") || (e.altKey && key === "Enter")) {
+      if (key === "ArrowLeft" || key === "Backspace") {
+        e.preventDefault();
+        e.stopPropagation();
+        const backId = activeContextSubmenuBackAction();
+        if (backId) {
+          postToHost({
+            type: "run_context_action",
+            action_id: backId,
+            path: currentContextTargetPath(),
+          });
+        }
+        return;
+      }
+      if (key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        const backId = activeContextSubmenuBackAction();
+        if (backId) {
+          postToHost({
+            type: "run_context_action",
+            action_id: backId,
+            path: currentContextTargetPath(),
+          });
+        } else {
+          postToHost({ type: "toggle_context_menu" });
+        }
+        return;
+      }
+      if ((e.ctrlKey && lower === "k") || (e.altKey && key === "Enter")) {
         e.preventDefault();
         postToHost({ type: "toggle_context_menu" });
         return;
@@ -3996,6 +4149,8 @@
   });
 
   window.addEventListener("blur", () => {
+    pendingHeaderDrag = null;
+    pendingRowDrag = null;
     if (isComposing) {
       isComposing = false;
       postToHost({ type: "ime_composition", active: false });

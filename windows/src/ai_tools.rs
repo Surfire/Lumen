@@ -29,6 +29,7 @@ struct DesktopSpec {
     id: &'static str,
     display_name: &'static str,
     relative_candidates: &'static [&'static str],
+    fallback_path_binaries: &'static [&'static str],
     copies_path_instead_of_open_files: bool,
 }
 
@@ -47,18 +48,21 @@ const DESKTOP_SPECS: &[DesktopSpec] = &[
             r"Programs\Antigravity\Antigravity.exe",
             r"Antigravity\Antigravity.exe",
         ],
+        fallback_path_binaries: &[],
         copies_path_instead_of_open_files: true,
     },
     DesktopSpec {
         id: "claude-app",
         display_name: "Claude",
         relative_candidates: &[r"AnthropicClaude\claude.exe", r"Programs\Claude\Claude.exe"],
+        fallback_path_binaries: &[],
         copies_path_instead_of_open_files: true,
     },
     DesktopSpec {
         id: "codex-app",
         display_name: "Codex",
         relative_candidates: &[r"Programs\Codex\Codex.exe", r"Codex\Codex.exe"],
+        fallback_path_binaries: &[],
         copies_path_instead_of_open_files: false,
     },
     DesktopSpec {
@@ -68,12 +72,14 @@ const DESKTOP_SPECS: &[DesktopSpec] = &[
             r"Programs\DeepSeek Harness\DeepSeek Harness.exe",
             r"DeepSeek Harness\DeepSeek Harness.exe",
         ],
+        fallback_path_binaries: &[],
         copies_path_instead_of_open_files: true,
     },
     DesktopSpec {
         id: "cursor-app",
         display_name: "Cursor",
         relative_candidates: &[r"Programs\cursor\Cursor.exe", r"cursor\Cursor.exe"],
+        fallback_path_binaries: &[],
         copies_path_instead_of_open_files: false,
     },
     DesktopSpec {
@@ -83,12 +89,21 @@ const DESKTOP_SPECS: &[DesktopSpec] = &[
             r"Programs\Microsoft VS Code\Code.exe",
             r"Microsoft VS Code\Code.exe",
         ],
+        fallback_path_binaries: &[],
         copies_path_instead_of_open_files: false,
     },
     DesktopSpec {
         id: "windsurf-app",
         display_name: "Windsurf",
         relative_candidates: &[r"Programs\Windsurf\Windsurf.exe", r"Windsurf\Windsurf.exe"],
+        fallback_path_binaries: &[],
+        copies_path_instead_of_open_files: false,
+    },
+    DesktopSpec {
+        id: "zed-app",
+        display_name: "Zed",
+        relative_candidates: &[r"Programs\Zed\Zed.exe", r"Zed\Zed.exe"],
+        fallback_path_binaries: &["zed.exe", "zed.cmd"],
         copies_path_instead_of_open_files: false,
     },
 ];
@@ -145,7 +160,9 @@ pub fn discover_in_roots(app_roots: &[PathBuf], path_dirs: &[PathBuf]) -> Vec<Ai
     let mut tools = Vec::new();
 
     for spec in DESKTOP_SPECS {
-        if let Some(exe) = find_desktop_exe(spec, app_roots) {
+        if let Some(exe) = find_desktop_exe(spec, app_roots)
+            .or_else(|| find_cli_exe(spec.fallback_path_binaries, path_dirs))
+        {
             tools.push(AiTool {
                 id: spec.id.to_string(),
                 display_name: spec.display_name.to_string(),
@@ -359,6 +376,52 @@ mod tests {
 
         assert_eq!(target_directory(&root).as_deref(), Some(root.as_path()));
         assert_eq!(target_directory(&file).as_deref(), Some(root.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_detects_zed_in_app_roots_and_path_fallback() {
+        let root = std::env::temp_dir().join(format!("lumen-ai-tools-zed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app_root = root.join("LocalAppData");
+        let path_dir = root.join("bin");
+        std::fs::create_dir_all(app_root.join("Programs").join("Zed")).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::write(
+            app_root.join("Programs").join("Zed").join("Zed.exe"),
+            b"stub",
+        )
+        .unwrap();
+
+        let tools_app = discover_in_roots(&[app_root], &[]);
+        let zed_app = tools_app
+            .iter()
+            .find(|t| t.id == "zed-app")
+            .expect("zed-app discovered in Programs\\Zed");
+        assert_eq!(zed_app.display_name, "Zed");
+        assert!(matches!(
+            zed_app.kind,
+            AiToolKind::DesktopApp {
+                copies_path_instead_of_open_files: false,
+                ..
+            }
+        ));
+        assert_eq!(desktop_tool_copies_path("zed-app"), None);
+
+        std::fs::write(path_dir.join("zed.cmd"), b"@echo off\n").unwrap();
+        let tools_path = discover_in_roots(&[], &[path_dir]);
+        assert!(tools_path.iter().any(|t| {
+            t.id == "zed-app"
+                && t.display_name == "Zed"
+                && matches!(
+                    t.kind,
+                    AiToolKind::DesktopApp {
+                        copies_path_instead_of_open_files: false,
+                        ..
+                    }
+                )
+        }));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2103,3 +2103,71 @@ kbd {
   border-top: 1px solid var(--border);
   background: var(--surface-elevated);
 }
+
+/* Windows 11 Acrylic Backdrop Translucent Surfaces */
+html.backdrop-active,
+html.backdrop-active body {
+  background: transparent;
+}
+
+html.backdrop-active .launcher-shell {
+  background: rgba(247, 243, 236, 0.76);
+}
+
+html.backdrop-active .search-header {
+  background: rgba(251, 248, 243, 0.72);
+}
+
+html.backdrop-active .main-body,
+html.backdrop-active .context-overlay,
+html.backdrop-active .pinned-snippets {
+  background: transparent;
+}
+
+html.backdrop-active .footer {
+  background: rgba(247, 243, 236, 0.56);
+}
+
+html.backdrop-active .preview-pane,
+html.backdrop-active .clipboard-detail-pane,
+html.backdrop-active .panel-card {
+  background: rgba(251, 248, 243, 0.74);
+}
+
+@media (prefers-color-scheme: dark) {
+  html.backdrop-active:not(.theme-light) .launcher-shell {
+    background: rgba(28, 27, 24, 0.78);
+  }
+
+  html.backdrop-active:not(.theme-light) .search-header {
+    background: rgba(36, 34, 30, 0.74);
+  }
+
+  html.backdrop-active:not(.theme-light) .footer {
+    background: rgba(28, 27, 24, 0.62);
+  }
+
+  html.backdrop-active:not(.theme-light) .preview-pane,
+  html.backdrop-active:not(.theme-light) .clipboard-detail-pane,
+  html.backdrop-active:not(.theme-light) .panel-card {
+    background: rgba(36, 34, 30, 0.76);
+  }
+}
+
+html.backdrop-active.dark .launcher-shell {
+  background: rgba(28, 27, 24, 0.78);
+}
+
+html.backdrop-active.dark .search-header {
+  background: rgba(36, 34, 30, 0.74);
+}
+
+html.backdrop-active.dark .footer {
+  background: rgba(28, 27, 24, 0.62);
+}
+
+html.backdrop-active.dark .preview-pane,
+html.backdrop-active.dark .clipboard-detail-pane,
+html.backdrop-active.dark .panel-card {
+  background: rgba(36, 34, 30, 0.76);
+}

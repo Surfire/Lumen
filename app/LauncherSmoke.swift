@@ -9711,6 +9711,42 @@ final class LauncherSmoke {
                   app.contextActions.isOpen &&
                   app.contextActions.items.contains { $0.id == "open-in-ai" },
                   "openInAI back button did not restore main Cmd+K menu")
+        // Submenu keyboard navigation: ArrowLeft & Escape return to parent menu; second Escape closes; Backspace never mutates query.
+        let queryBeforeSubmenuNav = model.query
+        app.contextActions.run(app.contextActions.items.firstIndex(where: { $0.id == "open-in-ai" })!)
+        try check(app.contextActions.items.first?.id == "open-in-ai-back",
+                  "failed to re-enter open-in-ai submenu for ArrowLeft test")
+        try key(kVK_LeftArrow, "", in: app, throughPanel: true)
+        try check(app.contextActions.isOpen &&
+                  app.contextActions.items.contains { $0.id == "open-in-ai" } &&
+                  model.query == queryBeforeSubmenuNav,
+                  "ArrowLeft in open-in-ai submenu did not return to parent context menu or mutated query")
+        try key(kVK_LeftArrow, "", in: app, throughPanel: true)
+        try check(app.contextActions.isOpen && model.query == queryBeforeSubmenuNav,
+                  "ArrowLeft at root context menu closed menu or mutated query")
+        app.contextActions.run(app.contextActions.items.firstIndex(where: { $0.id == "open-in-ai" })!)
+        try check(app.contextActions.items.first?.id == "open-in-ai-back",
+                  "failed to re-enter open-in-ai submenu for Escape test")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(app.contextActions.isOpen &&
+                  app.contextActions.items.contains { $0.id == "open-in-ai" } &&
+                  model.query == queryBeforeSubmenuNav,
+                  "first Escape in open-in-ai submenu did not return to parent context menu")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(!app.contextActions.isOpen &&
+                  app.searchPresented &&
+                  model.query == queryBeforeSubmenuNav,
+                  "second Escape did not close root context menu cleanly")
+        try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
+        try check(app.contextActions.isOpen, "Cmd+K did not reopen context menu for Backspace test")
+        try key(kVK_Delete, "\u{08}", in: app)
+        try check(app.contextActions.isOpen &&
+                  model.query == queryBeforeSubmenuNav &&
+                  (try editor(app)).string == queryBeforeSubmenuNav,
+                  "Backspace while context menu was open mutated search query: \(model.query)")
+        try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
+        try check(!app.contextActions.isOpen, "Escape did not close context menu after Backspace test")
+        try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
         let nextOpenInAIIdx = app.contextActions.items.firstIndex(where: { $0.id == "open-in-ai" })!
         app.contextActions.run(nextOpenInAIIdx)
         openedInAITool.removeAll()
@@ -9763,6 +9799,26 @@ final class LauncherSmoke {
                       "programmatic offscreen move unexpectedly persisted search panel position")
         }
         app.resetSearchPanelPosition()
+        // Straddling-monitor clamping must anchor to screen containing panel center (screenForCurrentPanel), not first intersecting screen.
+        let primaryScreen = (frame: NSRect(x: 0, y: 0, width: 1920, height: 1080),
+                             visibleFrame: NSRect(x: 0, y: 0, width: 1920, height: 1055))
+        let secondaryScreen = (frame: NSRect(x: 1920, y: 0, width: 2560, height: 1440),
+                               visibleFrame: NSRect(x: 1920, y: 0, width: 2560, height: 1415))
+        let straddlingPanelFrame = NSRect(x: 1900, y: 400, width: 680, height: 320) // midX = 2240 (on secondaryScreen)
+        let selectedVisible = AppDelegate.screenVisibleFrame(
+            forPanelFrame: straddlingPanelFrame,
+            screens: [primaryScreen, secondaryScreen]
+        )
+        try check(selectedVisible == secondaryScreen.visibleFrame,
+                  "straddling panel did not select screen containing panel center")
+        let clampedStraddling = AppDelegate.clampedSearchPanelFrame(straddlingPanelFrame, visibleFrame: selectedVisible!)
+        try check(clampedStraddling.minX == secondaryScreen.visibleFrame.minX &&
+                  clampedStraddling.midX > primaryScreen.frame.maxX,
+                  "clamped straddling panel jumped to primary monitor instead of staying on secondary monitor: \(clampedStraddling)")
+        let centerScreen = app.screenForCurrentPanel()
+        let panelCenter = NSPoint(x: app.panel.frame.midX, y: app.panel.frame.midY)
+        try check(centerScreen == nil || centerScreen!.frame.contains(panelCenter) || centerScreen == app.panel.screen,
+                  "screenForCurrentPanel() did not match panel center screen")
         app.dismissSearch()
 
         // MARK: - 2. P2-A Folder Alias Search ("kh 报价" scoping + "kh" + Tab DirectoryScope)

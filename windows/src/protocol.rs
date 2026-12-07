@@ -1,7 +1,7 @@
 //! Typed JSON message contract and panel sizing geometry shared between the
 //! Win32 host and the WebView2 frontend.
 
-use crate::settings::UpdateChannel;
+use crate::settings::{CustomQuicklink, UpdateChannel};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -285,6 +285,29 @@ pub enum UiToHost {
         index: usize,
     },
     FloatingPreviewReady,
+    StartPanelDrag,
+    ResetPanelPosition,
+    StartFileDrag {
+        index: usize,
+    },
+    SaveCustomQuicklink {
+        #[serde(default)]
+        id: Option<String>,
+        name: String,
+        keyword: String,
+        url_template: String,
+        #[serde(default)]
+        pinned: bool,
+    },
+    DeleteCustomQuicklink {
+        id: String,
+    },
+    ToggleCustomQuicklinkPin {
+        id: String,
+    },
+    UnpinApp {
+        path: String,
+    },
 }
 
 /// Messages pushed from the native Rust host to the WebView2 UI.
@@ -314,6 +337,8 @@ pub enum HostToUi {
         theme_mode: String,
         #[serde(default)]
         clipboard_items: Vec<ClipboardItemView>,
+        #[serde(default)]
+        backdrop_active: bool,
     },
     InlinePreviewUpdate {
         state: PreviewUiState,
@@ -841,6 +866,14 @@ pub struct UpdateStatusView {
     pub error: Option<String>,
 }
 
+/// User-pinned application metadata serialized in `SettingsSnapshot`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PinnedAppView {
+    pub name: String,
+    pub path: String,
+}
+
 /// Complete settings state snapshot pushed to the native Settings WebView2 window.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -906,6 +939,12 @@ pub struct SettingsSnapshot {
     pub update_status: UpdateStatusView,
     #[serde(default)]
     pub last_update_check_at: Option<u64>,
+    #[serde(default)]
+    pub custom_quicklinks: Vec<CustomQuicklink>,
+    #[serde(default)]
+    pub pinned_apps: Vec<PinnedAppView>,
+    #[serde(default)]
+    pub backdrop_active: bool,
 }
 
 impl Default for SettingsSnapshot {
@@ -960,6 +999,9 @@ impl Default for SettingsSnapshot {
             update_channel: UpdateChannel::default(),
             update_status: UpdateStatusView::default(),
             last_update_check_at: None,
+            custom_quicklinks: Vec::new(),
+            pinned_apps: Vec::new(),
+            backdrop_active: false,
         }
     }
 }
@@ -1428,6 +1470,7 @@ mod tests {
             pinned_snippets: vec![snippet.clone()],
             theme_mode: "dark".to_string(),
             clipboard_items: Vec::new(),
+            backdrop_active: false,
         };
 
         let preview_states = vec![
@@ -1632,6 +1675,9 @@ mod tests {
             show_recent_files: false,
             pending_snippet_prefill: None,
             last_update_check_at: Some(1_760_000_300),
+            custom_quicklinks: Vec::new(),
+            pinned_apps: Vec::new(),
+            backdrop_active: false,
         };
 
         let mut messages = vec![
@@ -1961,6 +2007,33 @@ mod tests {
         for msg in ui_msgs {
             let json = serde_json::to_string(&msg).expect("encode rc4 UiToHost");
             let decoded: UiToHost = serde_json::from_str(&json).expect("decode rc4 UiToHost");
+            assert_eq!(decoded, msg);
+        }
+
+        let new_msgs = vec![
+            UiToHost::StartPanelDrag,
+            UiToHost::ResetPanelPosition,
+            UiToHost::StartFileDrag { index: 3 },
+            UiToHost::SaveCustomQuicklink {
+                id: Some("rs".to_string()),
+                name: "Rust Docs".to_string(),
+                keyword: "rs".to_string(),
+                url_template: "https://docs.rs/?q={query}".to_string(),
+                pinned: true,
+            },
+            UiToHost::DeleteCustomQuicklink {
+                id: "rs".to_string(),
+            },
+            UiToHost::ToggleCustomQuicklinkPin {
+                id: "rs".to_string(),
+            },
+            UiToHost::UnpinApp {
+                path: r"C:\Windows\System32\notepad.exe".to_string(),
+            },
+        ];
+        for msg in new_msgs {
+            let json = serde_json::to_string(&msg).expect("encode win-ux UiToHost");
+            let decoded: UiToHost = serde_json::from_str(&json).expect("decode win-ux UiToHost");
             assert_eq!(decoded, msg);
         }
 

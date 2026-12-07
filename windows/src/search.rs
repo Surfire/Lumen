@@ -264,9 +264,8 @@ fn is_explicit_unscoped_command(
     settings: &WinSettings,
     captured_context: Option<&CapturedContext>,
 ) -> bool {
-    let _ = settings;
     matches!(raw_trimmed, "?" | "？")
-        || match_web_quicklink(raw_trimmed, captured_context, false).is_some()
+        || match_web_quicklink(raw_trimmed, settings, captured_context, false).is_some()
         || split_command_prefix(raw_trimmed, &["cb", "clip", "剪贴板"]).is_some()
         || split_command_prefix(raw_trimmed, &["sn", "短语"]).is_some()
         || split_command_prefix(raw_trimmed, &["win", "分屏", "窗口"]).is_some()
@@ -319,8 +318,12 @@ fn evaluate_search_core(
 
     // 1. Explicit unscoped command prefixes (unless starting with `@` folder alias syntax).
     if active_scope.is_none() && !raw_trimmed.starts_with('@') {
-        if let Some(quicklink) = match_web_quicklink(raw_trimmed, services.captured_context, is_zh)
-        {
+        if let Some(quicklink) = match_web_quicklink(
+            raw_trimmed,
+            services.settings,
+            services.captured_context,
+            is_zh,
+        ) {
             return vec![quicklink];
         }
         if let Some(rows) = match_clipboard_command(
@@ -527,6 +530,14 @@ fn evaluate_search_core(
                     seq += 1;
                 }
             }
+
+            for (row, base_score) in blend_custom_quicklinks(raw_trimmed, services.settings, is_zh)
+            {
+                let score =
+                    apply_frecency_bonus(base_score, &row, options.frecency, options.now_ms);
+                ranked.push((score, seq, row));
+                seq += 1;
+            }
         }
 
         let app_query = if app_filter_only {
@@ -664,6 +675,80 @@ fn build_home_pinned_rows(
             category_badge: Some(if is_zh { "置顶目录" } else { "Pinned" }.to_string()),
             icon_data_uri,
             symbol: Some("folder".to_string()),
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        });
+    }
+    for link in services
+        .settings
+        .custom_quicklinks
+        .iter()
+        .filter(|l| l.pinned)
+    {
+        let Ok(valid_url) = crate::settings::validate_quicklink_url_template(&link.url_template)
+        else {
+            continue;
+        };
+        let launch_url = valid_url.replace("{query}", "");
+        rows.push(ResultRow {
+            id: format!("custom-quicklink:{}", link.id),
+            title: link.name.clone(),
+            subtitle: format!("{} · {}", link.keyword, valid_url),
+            path: Some(launch_url),
+            kind: ResultKind::WebQuicklink,
+            availability: None,
+            category_badge: Some(if is_zh { "快捷指令" } else { "Quicklink" }.to_string()),
+            icon_data_uri: None,
+            symbol: Some("globe".to_string()),
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        });
+    }
+    for app in &services.settings.pinned_apps {
+        let path_str = app.path.to_string_lossy().into_owned();
+        if path_str.trim().is_empty() {
+            continue;
+        }
+        let cmp_path = normalize_cmp_path(&path_str);
+        let catalog_entry = services
+            .apps
+            .entries()
+            .iter()
+            .find(|e| normalize_cmp_path(&e.launch_path.to_string_lossy()) == cmp_path);
+        let icon_data_uri = if let Some(entry) = catalog_entry {
+            entry.icon_data_uri.clone().or_else(|| {
+                if cached_icons_only {
+                    services.apps.cached_icon(&entry.id)
+                } else {
+                    services.apps.icon_for(entry)
+                }
+            })
+        } else if !path_str
+            .to_ascii_lowercase()
+            .starts_with("shell:appsfolder\\")
+        {
+            if cached_icons_only {
+                services
+                    .file_icons
+                    .cached_icon_for_path(&path_str, false, false)
+            } else {
+                services.file_icons.icon_for_path(&path_str, false, false)
+            }
+        } else {
+            None
+        };
+        rows.push(ResultRow {
+            id: format!("pinned-app:{cmp_path}"),
+            title: app.name.clone(),
+            subtitle: path_str.clone(),
+            path: Some(path_str),
+            kind: ResultKind::App,
+            availability: Some("local".to_string()),
+            category_badge: Some(if is_zh { "置顶应用" } else { "Pinned" }.to_string()),
+            icon_data_uri,
+            symbol: Some("app".to_string()),
             snippet: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
@@ -830,8 +915,131 @@ fn truncate_utf8_chars(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
+fn match_custom_quicklink_command(
+    keyword: &str,
+    explicit_payload: &str,
+    settings: &WinSettings,
+    captured_context: Option<&CapturedContext>,
+    is_zh: bool,
+) -> Option<ResultRow> {
+    let link = settings
+        .custom_quicklinks
+        .iter()
+        .find(|q| q.keyword.eq_ignore_ascii_case(keyword))?;
+    let valid_url = crate::settings::validate_quicklink_url_template(&link.url_template).ok()?;
+    let has_query = valid_url.contains("{query}");
+
+    let (url, title, hl_ranges) = if !explicit_payload.is_empty() {
+        if explicit_payload.len() > 2048
+            || explicit_payload
+                .chars()
+                .any(|c| c == '\r' || c == '\n' || c == '\0')
+        {
+            return None;
+        }
+        if has_query {
+            let encoded = percent_encode_query(explicit_payload);
+            let url = valid_url.replace("{query}", &encoded);
+            let title = format!("{}: {explicit_payload}", link.name);
+            let prefix_utf16 = format!("{}: ", link.name).encode_utf16().count();
+            let payload_utf16 = explicit_payload.encode_utf16().count();
+            (
+                url,
+                title,
+                vec![(prefix_utf16, prefix_utf16 + payload_utf16)],
+            )
+        } else {
+            (valid_url, link.name.clone(), Vec::new())
+        }
+    } else if !has_query {
+        (valid_url, link.name.clone(), Vec::new())
+    } else {
+        let ctx_text = captured_context.and_then(|c| c.text_payload())?;
+        let collapsed = ctx_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return None;
+        }
+        let payload = truncate_utf8_chars(&collapsed, 2048);
+        if payload.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+            return None;
+        }
+        let encoded = percent_encode_query(&payload);
+        let url = valid_url.replace("{query}", &encoded);
+        let display_payload = collapse_single_line(&payload, 72);
+        let title = format!("{}: {display_payload}", link.name);
+        let prefix_utf16 = format!("{}: ", link.name).encode_utf16().count();
+        let payload_utf16 = display_payload.encode_utf16().count();
+        (
+            url,
+            title,
+            vec![(prefix_utf16, prefix_utf16 + payload_utf16)],
+        )
+    };
+
+    Some(ResultRow {
+        id: format!("custom-quicklink:{}", link.id),
+        title,
+        subtitle: url.clone(),
+        path: Some(url),
+        kind: ResultKind::WebQuicklink,
+        availability: None,
+        category_badge: Some(if is_zh { "快捷指令" } else { "Quicklink" }.to_string()),
+        icon_data_uri: None,
+        symbol: Some("globe".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: hl_ranges,
+    })
+}
+
+fn blend_custom_quicklinks(
+    raw_trimmed: &str,
+    settings: &WinSettings,
+    is_zh: bool,
+) -> Vec<(ResultRow, i32)> {
+    if raw_trimmed.is_empty() || raw_trimmed.contains([' ', '\t']) {
+        return Vec::new();
+    }
+    let lower = raw_trimmed.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for link in &settings.custom_quicklinks {
+        let Ok(valid_url) = crate::settings::validate_quicklink_url_template(&link.url_template)
+        else {
+            continue;
+        };
+        let kw_lower = link.keyword.to_ascii_lowercase();
+        let score = if kw_lower == lower {
+            120
+        } else if kw_lower.starts_with(&lower) && lower.len() >= 2 {
+            86
+        } else {
+            continue;
+        };
+        let launch_url = valid_url.replace("{query}", "");
+        out.push((
+            ResultRow {
+                id: format!("custom-quicklink:{}", link.id),
+                title: link.name.clone(),
+                subtitle: format!("{} · {}", link.keyword, valid_url),
+                path: Some(launch_url),
+                kind: ResultKind::WebQuicklink,
+                availability: None,
+                category_badge: Some(if is_zh { "快捷指令" } else { "Quicklink" }.to_string()),
+                icon_data_uri: None,
+                symbol: Some("globe".to_string()),
+                snippet: None,
+                has_preview: false,
+                highlight_ranges: Vec::new(),
+            },
+            score,
+        ));
+    }
+    out
+}
+
 fn match_web_quicklink(
     query: &str,
+    settings: &WinSettings,
     captured_context: Option<&CapturedContext>,
     is_zh: bool,
 ) -> Option<ResultRow> {
@@ -839,7 +1047,17 @@ fn match_web_quicklink(
         Some(split) => (&query[..split], query[split + 1..].trim()),
         None => (query, ""),
     };
-    if keyword.is_empty() || keyword.len() > 8 || !keyword.is_ascii() {
+    if keyword.is_empty() || !keyword.is_ascii() {
+        return None;
+    }
+
+    if let Some(custom) =
+        match_custom_quicklink_command(keyword, explicit_payload, settings, captured_context, is_zh)
+    {
+        return Some(custom);
+    }
+
+    if keyword.len() > 8 {
         return None;
     }
 
@@ -1938,6 +2156,32 @@ pub(crate) fn match_command_discovery_for_locale(
                 });
             }
         }
+    }
+
+    for link in &settings.custom_quicklinks {
+        let fill = if link.url_template.contains("{query}") {
+            format!("{} ", link.keyword)
+        } else {
+            link.keyword.clone()
+        };
+        rows.push(ResultRow {
+            id: format!("hint:custom-quicklink:{}", link.id),
+            title: if link.url_template.contains("{query}") {
+                format!("{} — {} <query>", link.name, link.keyword)
+            } else {
+                format!("{} — {}", link.name, link.keyword)
+            },
+            subtitle: link.url_template.clone(),
+            path: Some(fill),
+            kind: ResultKind::CommandHint,
+            availability: None,
+            category_badge: Some(link.keyword.clone()),
+            icon_data_uri: None,
+            symbol: Some("globe".to_string()),
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        });
     }
 
     for (alias, folder_path) in &settings.folder_aliases {
@@ -4218,5 +4462,133 @@ mod tests {
         assert!(!has_query_filter_hints("m:today"));
         assert!(!has_query_filter_hints("tr m"));
         assert!(!has_query_filter_hints(r"S:\Work"));
+    }
+
+    #[test]
+    fn custom_quicklinks_match_encode_override_discover_and_pin_with_apps_on_home() {
+        let (root, _, engine) = setup_engine_fixture("custom-ql-home");
+        let apps = sample_apps();
+        let file_icons = FileIconCache::new();
+        let mut settings = WinSettings::default();
+        settings
+            .upsert_custom_quicklink(
+                None,
+                "Rust Docs",
+                "rs",
+                "https://docs.rs/releases/latest?q={query}",
+                true,
+            )
+            .unwrap();
+        settings
+            .upsert_custom_quicklink(
+                None,
+                "Custom GitHub",
+                "gh",
+                "https://github.example.com/search?q={query}",
+                false,
+            )
+            .unwrap();
+        settings
+            .upsert_custom_quicklink(None, "Linear", "lin", "https://linear.app/", true)
+            .unwrap();
+        settings.pin_app(
+            "Visual Studio Code",
+            PathBuf::from(r"C:\Apps\Visual Studio Code.lnk"),
+        );
+
+        let rates = CurrencyRateSnapshot::fallback();
+        let snippets = SnippetLibrary::load(root.join("Snippets").join("snippets.json")).unwrap();
+        let clipboard = ClipboardHistoryStore::load(root.join("clipboard.json"), 50).unwrap();
+        let bookmarks = BookmarkLibrary::new(false);
+        let scripts = ScriptCatalog::default();
+
+        let services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("en"),
+        };
+
+        // 1. `<keyword> <query>` substitutes URL-encoded query into `{query}`.
+        let rs_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "rs async traits".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert_eq!(rs_rows.len(), 1);
+        assert_eq!(rs_rows[0].kind, ResultKind::WebQuicklink);
+        assert_eq!(
+            rs_rows[0].path.as_deref(),
+            Some("https://docs.rs/releases/latest?q=async%20traits")
+        );
+
+        // 2. Custom keyword takes precedence over built-in `gh`.
+        let gh_override = evaluate_search_with_services(
+            &QueryState {
+                query: "gh lumen".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert_eq!(
+            gh_override[0].path.as_deref(),
+            Some("https://github.example.com/search?q=lumen")
+        );
+
+        // 3. Static quicklink without `{query}` matches `<keyword>` directly and opens base URL.
+        let lin_rows = evaluate_search_with_services(
+            &QueryState {
+                query: "lin".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert_eq!(lin_rows.len(), 1);
+        assert_eq!(lin_rows[0].path.as_deref(), Some("https://linear.app/"));
+
+        // 4. `?` discovery includes custom quicklinks.
+        let discovery = evaluate_search_with_services(
+            &QueryState {
+                query: "?".to_string(),
+                ..Default::default()
+            },
+            &services,
+        );
+        assert!(discovery.iter().any(|r| r.id == "hint:custom-quicklink:rs"));
+        assert!(
+            discovery
+                .iter()
+                .any(|r| r.id == "hint:custom-quicklink:lin")
+        );
+
+        // 5. Empty-panel home surfaces pinned custom quicklinks and pinned apps.
+        let home = evaluate_search_with_services(&QueryState::default(), &services);
+        assert!(home.iter().any(|r| {
+            r.id == "custom-quicklink:rs"
+                && r.kind == ResultKind::WebQuicklink
+                && r.path.as_deref() == Some("https://docs.rs/releases/latest?q=")
+        }));
+        assert!(home.iter().any(|r| {
+            r.id == "custom-quicklink:lin"
+                && r.kind == ResultKind::WebQuicklink
+                && r.path.as_deref() == Some("https://linear.app/")
+        }));
+        assert!(!home.iter().any(|r| r.id == "custom-quicklink:gh"));
+        assert!(home.iter().any(|r| {
+            r.kind == ResultKind::App
+                && r.title == "Visual Studio Code"
+                && r.path.as_deref() == Some(r"C:\Apps\Visual Studio Code.lnk")
+        }));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

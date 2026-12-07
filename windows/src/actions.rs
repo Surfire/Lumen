@@ -177,6 +177,17 @@ pub fn build_context_actions_for_locale(
     default_file_action: DefaultFileAction,
     locale: &str,
 ) -> Vec<ContextActionItem> {
+    build_context_actions_for_locale_with_pin(row, default_file_action, locale, false)
+}
+
+/// Builds context menu actions localized across all 8 supported locales, including
+/// app pin/unpin state when `row.kind == ResultKind::App`.
+pub fn build_context_actions_for_locale_with_pin(
+    row: &ResultRow,
+    default_file_action: DefaultFileAction,
+    locale: &str,
+    app_pinned: bool,
+) -> Vec<ContextActionItem> {
     let t = |zh: &str, en: &str| crate::i18n::pick(locale, zh, en).to_string();
     match row.kind {
         ResultKind::File => {
@@ -332,6 +343,23 @@ pub fn build_context_actions_for_locale(
                 shortcut: Some("Ctrl+Alt+C".to_string()),
                 destructive: false,
             });
+            if row.path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                items.push(ContextActionItem {
+                    id: if app_pinned { "unpin_app" } else { "pin_app" }.to_string(),
+                    label: crate::i18n::pick(
+                        locale,
+                        if app_pinned {
+                            "取消置顶应用"
+                        } else {
+                            "置顶应用"
+                        },
+                        if app_pinned { "Unpin App" } else { "Pin App" },
+                    )
+                    .to_string(),
+                    shortcut: None,
+                    destructive: false,
+                });
+            }
             items
         }
         ResultKind::Calculation => vec![ContextActionItem {
@@ -1967,8 +1995,23 @@ mod tests {
                 "以管理员身份运行",
                 "打开文件位置",
                 "复制名称",
-                "复制目标路径"
+                "复制目标路径",
+                "置顶应用",
             ]
+        );
+        let app_zh_pinned = build_context_actions_for_locale_with_pin(
+            &desktop_app,
+            DefaultFileAction::Open,
+            "zh-Hans",
+            true,
+        );
+        assert_eq!(
+            app_zh_pinned.last().map(|i| i.id.as_str()),
+            Some("unpin_app")
+        );
+        assert_eq!(
+            app_zh_pinned.last().map(|i| i.label.as_str()),
+            Some("取消置顶应用")
         );
 
         for (kind, id, expected_first) in [

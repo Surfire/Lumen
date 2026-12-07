@@ -255,6 +255,9 @@ mod tests {
             "\"run_ai_prompt\"",
             "\"cancel_ai_prompt\"",
             "\"apply_ai_result\"",
+            "\"start_panel_drag\"",
+            "\"reset_panel_position\"",
+            "\"start_file_drag\"",
         ] {
             assert!(
                 APP_JS.contains(msg_type),
@@ -331,6 +334,10 @@ mod tests {
             "\"pick_file_for_diagnosis\"",
             "\"open_data_dir\"",
             "\"set_update_channel\"",
+            "\"save_custom_quicklink\"",
+            "\"delete_custom_quicklink\"",
+            "\"toggle_custom_quicklink_pin\"",
+            "\"unpin_app\"",
         ] {
             assert!(
                 SETTINGS_JS.contains(msg_type),
@@ -410,5 +417,12 @@ mod tests {
             }
         }
         assert!(APP_JS.contains("lastFooterLegendKey"));
+        assert!(APP_JS.contains("dom.searchInput.value.length > 0"));
+        assert!(APP_JS.contains("dom.searchInput.value = \"\""));
+        assert!(APP_JS.contains("endsWith(\"_back\")"));
+        assert!(APP_JS.contains("backdrop-active"));
+        assert!(SETTINGS_JS.contains("backdrop-active"));
+        assert!(STYLES_CSS.contains("html.backdrop-active"));
+        assert!(SETTINGS_CSS.contains("html.backdrop-active"));
     }
 }

@@ -1354,3 +1354,47 @@ kbd {
   background: var(--red);
   color: #ffffff;
 }
+
+/* Windows 11 Mica Backdrop Translucent Surfaces */
+html.backdrop-active,
+html.backdrop-active body {
+  background: transparent;
+}
+
+html.backdrop-active .settings-sidebar {
+  background: rgba(245, 242, 237, 0.68);
+}
+
+html.backdrop-active .settings-main {
+  background: rgba(250, 248, 245, 0.72);
+}
+
+html.backdrop-active .card {
+  background: rgba(255, 255, 255, 0.80);
+}
+
+@media (prefers-color-scheme: dark) {
+  html.backdrop-active:not(.theme-light) .settings-sidebar {
+    background: rgba(22, 22, 24, 0.68);
+  }
+
+  html.backdrop-active:not(.theme-light) .settings-main {
+    background: rgba(28, 28, 31, 0.74);
+  }
+
+  html.backdrop-active:not(.theme-light) .card {
+    background: rgba(35, 35, 39, 0.80);
+  }
+}
+
+html.backdrop-active.dark .settings-sidebar {
+  background: rgba(22, 22, 24, 0.68);
+}
+
+html.backdrop-active.dark .settings-main {
+  background: rgba(28, 28, 31, 0.74);
+}
+
+html.backdrop-active.dark .card {
+  background: rgba(35, 35, 39, 0.80);
+}

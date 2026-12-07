@@ -749,6 +749,47 @@
 
             <article class="card">
               <div class="card-header">
+                <h2 class="card-title" data-i18n="quicklinks.custom_title">Custom Web Quicklinks</h2>
+              </div>
+              <form id="custom-quicklink-form" class="form-stack">
+                <div class="split-grid">
+                  <div class="field-group">
+                    <label for="ql-name-input" class="field-label" data-i18n="quicklinks.name_label">Name</label>
+                    <input id="ql-name-input" class="field-input" type="text" placeholder="Rust Docs" />
+                  </div>
+                  <div class="field-group">
+                    <label for="ql-keyword-input" class="field-label" data-i18n="quicklinks.keyword_label">Keyword</label>
+                    <input id="ql-keyword-input" class="field-input" type="text" placeholder="rs / docs" />
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label for="ql-url-input" class="field-label" data-i18n="quicklinks.url_label">URL Template</label>
+                  <input id="ql-url-input" class="field-input" type="text" placeholder="https&#58;//example.com/search?q={query}" />
+                  <div class="row-sub" data-i18n="quicklinks.url_hint">Use HTTPS or HTTP URLs (optional {query} placeholder is URL-encoded automatically).</div>
+                </div>
+                <div class="form-footer">
+                  <label class="check-row">
+                    <input id="ql-pin-check" type="checkbox" />
+                    <span data-i18n="ui.pin_to_empty_search_120b4a">Pin to Empty Search</span>
+                  </label>
+                  <div class="btn-row">
+                    <button id="ql-cancel-btn" class="btn btn-secondary" type="button" hidden data-i18n="ui.cancel_editing_b8f293">Cancel Editing</button>
+                    <button id="ql-save-btn" class="btn btn-primary" type="submit" data-i18n="quicklinks.save_btn">Save Quicklink</button>
+                  </div>
+                </div>
+              </form>
+              <div id="custom-quicklinks-list" class="well list-stack"></div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <h2 class="card-title" data-i18n="apps.pinned_apps_title">Pinned Apps</h2>
+              </div>
+              <div id="pinned-apps-list" class="well list-stack"></div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
                 <h2 class="card-title" data-i18n-zh="内置网页快捷指令" data-i18n-en="Built-in Web Quicklinks">内置网页快捷指令</h2>
               </div>
               <div class="well ref-grid">

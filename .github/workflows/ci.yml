@@ -3,6 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'wiki/**'
+      - 'site/**'
+      - '*.md'
   pull_request:
 
 concurrency:
@@ -22,15 +27,9 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          shared-key: lumen-cargo
 
       - name: Verify Rust formatting, lints, and tests
         run: |
@@ -54,7 +53,7 @@ jobs:
       - name: Verify community DMG/ZIP/SHA256 packaging pipeline
         run: |
           printf 'CI packaging dry-run\n' > /tmp/lumen-ci-notes.txt
-          LUMEN_ALLOW_UNSIGNED=1 scripts/package-release.sh /tmp/lumen-ci-dist /tmp/lumen-ci-notes.txt
+          LUMEN_ALLOW_UNSIGNED=1 LUMEN_PREBUILT_APP=target/Lumen.app scripts/package-release.sh /tmp/lumen-ci-dist /tmp/lumen-ci-notes.txt
           (cd /tmp/lumen-ci-dist && shasum -a 256 -c SHA256SUMS.txt)
 
   verify-windows:
@@ -69,16 +68,12 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            windows/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'windows/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          shared-key: lumen-cargo
+          workspaces: |
+            . -> target
+            windows -> target
 
       - name: Check Rust formatting
         run: cargo fmt --check

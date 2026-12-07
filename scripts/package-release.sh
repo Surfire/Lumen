@@ -29,7 +29,28 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d "${TMPDIR:-/tmp}/lumen-release.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 app="$work/Lumen.app"
-LUMEN_SMOKE=0 LUMEN_BUILD_APP_DIR="$app" scripts/build-app.sh
+if [ -n "${LUMEN_PREBUILT_APP:-}" ]; then
+    prebuilt=$(absolute_path "$LUMEN_PREBUILT_APP")
+    /usr/bin/python3 - "$prebuilt" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+
+prebuilt = Path(sys.argv[1])
+installer = runpy.run_path('scripts/install-app.py')
+installer['verify_bundle'](prebuilt)
+binary = (prebuilt / 'Contents/MacOS/Lumen').read_bytes()
+for marker in (b'LauncherSmoke', b'LUMEN_SMOKE_DIR'):
+    if marker in binary:
+        raise SystemExit(f"error: LUMEN_PREBUILT_APP '{prebuilt}' contains smoke test code ({marker.decode()}); pass a clean LUMEN_SMOKE=0 build")
+PY
+    /usr/bin/ditto "$prebuilt" "$app"
+    if [ "$ALLOW_UNSIGNED" != "1" ]; then
+        /usr/bin/python3 scripts/install-app.py sign-build "$app"
+    fi
+else
+    LUMEN_SMOKE=0 LUMEN_BUILD_APP_DIR="$app" scripts/build-app.sh
+fi
 
 # Notarize public Developer ID releases before computing published digests.
 if [ "$ALLOW_UNSIGNED" != "1" ] && [ -n "${LUMEN_NOTARY_PROFILE:-}" ]; then

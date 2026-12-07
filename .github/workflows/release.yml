@@ -39,15 +39,10 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-release-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-release-
+          shared-key: lumen-cargo
+          save-if: false
 
       - name: Run core verification gates
         env:
@@ -145,9 +140,9 @@ jobs:
           LUMEN_SIGN_IDENTITY: ${{ secrets.LUMEN_SIGN_IDENTITY }}
         run: |
           if [ "${{ steps.meta.outputs.signed }}" = "true" ]; then
-            scripts/package-release.sh dist /tmp/lumen-notes.txt
+            LUMEN_PREBUILT_APP=target/Lumen.app scripts/package-release.sh dist /tmp/lumen-notes.txt
           else
-            LUMEN_ALLOW_UNSIGNED=1 scripts/package-release.sh dist /tmp/lumen-notes.txt
+            LUMEN_ALLOW_UNSIGNED=1 LUMEN_PREBUILT_APP=target/Lumen.app scripts/package-release.sh dist /tmp/lumen-notes.txt
           fi
           (cd dist && shasum -a 256 -c SHA256SUMS.txt)
           ls -lh dist
@@ -182,16 +177,13 @@ jobs:
           components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-            windows/target
-          key: ${{ runner.os }}-cargo-release-${{ hashFiles('Cargo.lock', 'windows/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-release-
+          shared-key: lumen-cargo
+          workspaces: |
+            . -> target
+            windows -> target
+          save-if: false
 
       - name: Verify tag version matches manifests
         shell: pwsh

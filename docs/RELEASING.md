@@ -42,6 +42,12 @@ Lumen 支持 **macOS（Path B 社区签名 / Path A Developer ID 公证）** 与
 
 ### 阶段 4：合并、打标与监控自动化流水线
 - [ ] 发起 PR 等待 `CI/verify`（macOS）与 `CI/verify-windows`（Windows）全绿后合并至 `main`。
+- [ ] **避免 `macos-15` 槽位抢占（方案 A）**：合并发布 PR 后若需立即打标，先取消该合并提交在 `main` 上重复触发的 `CI` push run（同一棵代码树刚在 PR CI 全绿，且 `Release` 工作流紧接着会再执行完整构建与门禁校验），或等待其完成释放 `macos-15` 槽位后再推 Tag：
+  ```sh
+  gh run list --workflow=ci.yml --branch main --limit 3
+  # 若合并提交的 main push CI 正在 queued/in_progress：
+  gh run cancel <run_id>
+  ```
 - [ ] 在合并后的 `origin/main` 提交上打附注标签并推送，触发 `.github/workflows/release.yml` 与 `.github/workflows/pages.yml`：
   ```sh
   git tag -a v<X.Y.Z> <main_sha> -m "Lumen v<X.Y.Z> (build <N>)"

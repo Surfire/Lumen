@@ -1,5 +1,22 @@
 # 更新记录
 
+## 0.9.1-rc.3（build 66）
+
+- **Windows 搜索框自由拖动、按显示器独立记忆、双击归位与多屏异 DPI 修复（PR #45）**：
+  - 支持拖动搜索栏非交互标题区域自由移动主窗口（`>=4px` 触发 `HTCAPTION` 系统拖动），按显示器独立保存 `saved_panel_positions`，双击标题栏空白区域仅归位当前屏幕，并在 `680 ↔ 860` 内嵌预览缩放时保留水平中心锚点而不再强行回中。
+  - 修复跨不同缩放比显示器首次唤起误读隐藏窗口旧 DPI 导致的二段跳变问题（改用目标屏 `GetDpiForMonitor` 与 `WM_DPICHANGED` 精确缩放）。
+- **Windows 自定义 Web 快捷链接、置顶应用与跨端配置包迁移（8 语言，PR #45）**：
+  - 设置页「快捷链接」支持增删改查与置顶自定义 `http(s)://` 搜索模板（严格校验协议并自动编码 `{query}`，支持 `?` 发现与空面板置顶）以及管理已置顶应用（`Ctrl+K` / 右键可随时置顶或取消置顶）；配置包导入/导出全面打通 `quicklinks` 跨端双向同步。
+- **Windows 搜索结果原生拖拽文件出面板与 Win11 Acrylic/Mica 毛玻璃（PR #45）**：
+  - 新增 `windows/src/drag_drop.rs`（`DoDragDrop` + `IShellItem`），常驻本地文件行支持拖动 `>=6px` 直接拖入聊天/邮件/资源管理器等外部应用，严守 OneDrive/iCloud 纯云端占位符与 UNC 零回源阻断。
+  - Win11 22H2+ 且开启系统透明效果时自动启用原生 Acrylic（主面板 / 浮窗）与 Mica（设置窗）半透明材质及透明 WebView2 渲染，Win10 或关闭透明效果时无缝回退至高对比不透明表面。
+- **双端交互手感对齐与多屏边界修复（PR #45）**：
+  - **Windows `Esc` 分层对齐 macOS**：有输入内容时先按 `Esc` 清空输入（保留当前目录作用域），再按退出目录作用域，最后关闭面板；AI 工具列表同步补齐 `Zed`。
+  - **双端二级菜单键盘导航**：进入「在 AI 工具中打开…」或「打开方式…」二级菜单后，按 `Esc` / `←` 直接返回上一级菜单，并拦截 `←` / `Backspace` 避免穿透误改搜索框内容。
+  - **macOS 多屏交界防误吸**：修复 `updateSearchPresentation()` 展开结果/预览时误用首屏相交判定导致搜索框被吸回主屏的问题，统一锚定到面板中心所在显示器。
+- **CI / Release 构建提速优化（PR #44）**：
+  - 统一 `Swatinem/rust-cache@v2`（共享 `lumen-cargo` 缓存键、Windows 缓存从 4.58 GiB 瘦身至 ~422 MiB），macOS 打包支持复用预构建 `target/Lumen.app` 消除单 job 重复 `swiftc` 编译，并优化发版时 `macos-15` 槽位争抢。
+
 ## 0.9.1-rc.2（build 65）
 
 - **双端支持「在 AI 工具中打开」（桌面端 & CLI，PR #42，感谢 `@dawangjiaowolaixunshan-dot`）**：

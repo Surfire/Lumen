@@ -90,7 +90,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private(set) var settings: NSPanel?
     private lazy var updateSettings = UpdateSettings(defaults: defaults ?? .standard)
     private var isPositioningPanelProgrammatically = false
-    private static let savedPanelTopLeftKey = "searchPanel.savedTopLeft"
+    private var ephemeralSavedPanelTopLeftByScreen: [String: [String: Double]] = [:]
+    private var pendingPanelPositionSave: DispatchWorkItem?
+    private static let savedPanelTopLeftByScreenKey = "searchPanel.savedTopLeftByScreen"
     private var shouldManageLoginItem: Bool {
         #if LUMEN_SMOKE
         smoke == nil
@@ -181,13 +183,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.isSearchFieldClick = { [weak self] point in
             guard let field = self?.searchField else { return false }
             return field.bounds.contains(field.convert(point, from: nil))
-        }
-        panel.isHeaderResetClick = { [weak self] point in
-            guard let self else { return false }
-            let headerHeight: CGFloat = 84
-            let inHeader = point.y >= self.panel.frame.height - headerHeight
-            let inField = self.searchField.bounds.contains(self.searchField.convert(point, from: nil))
-            return inHeader && !inField
         }
         panel.onResetPosition = { [weak self] in self?.resetSearchPanelPosition() }
         panel.onSpace = { [weak self] in
@@ -298,6 +293,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         scopeChip.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         scopeChip.isHidden = true
         self.scopeChipHost = scopeChip
+        panel.isHeaderResetClick = { [weak self, weak close] point in
+            guard let self else { return false }
+            let inHeader = point.y >= self.panel.frame.height - PanelGeometry.headerHeight
+            guard inHeader else { return false }
+            let inField = self.searchField.bounds.contains(self.searchField.convert(point, from: nil))
+            let inClose = close.map { !$0.isHidden && $0.bounds.contains($0.convert(point, from: nil)) } ?? false
+            let inScope = self.scopeChipHost.map { !$0.isHidden && $0.bounds.contains($0.convert(point, from: nil)) } ?? false
+            return !inField && !inClose && !inScope
+        }
 
         let aliasPill = NSHostingView(rootView: FolderAliasHeaderPill(title: "", alias: ""))
         aliasPill.translatesAutoresizingMaskIntoConstraints = false
@@ -761,12 +765,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
+    static func screenStorageKey(for screen: NSScreen) -> String {
+        if let displayNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            return "display:\(displayNumber.uint32Value)"
+        }
+        let v = screen.visibleFrame
+        return "frame:\(Int(v.origin.x.rounded()))x\(Int(v.origin.y.rounded()))_\(Int(v.width.rounded()))x\(Int(v.height.rounded()))"
+    }
+
+    func saveSearchPanelTopLeft(_ point: NSPoint, forScreenKey key: String) {
+        guard point.x.isFinite, point.y.isFinite, !key.isEmpty else { return }
+        let entry: [String: Double] = ["x": Double(point.x), "y": Double(point.y)]
+        if let store = defaults {
+            var map = (store.dictionary(forKey: Self.savedPanelTopLeftByScreenKey) as? [String: [String: Double]]) ?? [:]
+            map[key] = entry
+            store.set(map, forKey: Self.savedPanelTopLeftByScreenKey)
+        } else {
+            ephemeralSavedPanelTopLeftByScreen[key] = entry
+        }
+    }
+
+    func savedSearchPanelTopLeft(forScreenKey key: String) -> NSPoint? {
+        guard !key.isEmpty else { return nil }
+        let map: [String: [String: Double]]?
+        if let store = defaults {
+            map = store.dictionary(forKey: Self.savedPanelTopLeftByScreenKey) as? [String: [String: Double]]
+        } else {
+            map = ephemeralSavedPanelTopLeftByScreen
+        }
+        guard let dict = map?[key],
+              let x = dict["x"],
+              let y = dict["y"],
+              x.isFinite, y.isFinite else { return nil }
+        return NSPoint(x: x, y: y)
+    }
+
+    func resetSearchPanelTopLeft(forScreenKey key: String) {
+        guard !key.isEmpty else { return }
+        cancelPendingPanelPositionSave()
+        if let store = defaults {
+            var map = (store.dictionary(forKey: Self.savedPanelTopLeftByScreenKey) as? [String: [String: Double]]) ?? [:]
+            map.removeValue(forKey: key)
+            if map.isEmpty {
+                store.removeObject(forKey: Self.savedPanelTopLeftByScreenKey)
+            } else {
+                store.set(map, forKey: Self.savedPanelTopLeftByScreenKey)
+            }
+        } else {
+            ephemeralSavedPanelTopLeftByScreen.removeValue(forKey: key)
+        }
+    }
+
+    private func screenForCurrentPanel() -> NSScreen? {
+        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        return NSScreen.screens.first(where: { $0.frame.contains(center) })
+            ?? panel.screen
+            ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            ?? NSScreen.main
+    }
+
+    private func cancelPendingPanelPositionSave() {
+        pendingPanelPositionSave?.cancel()
+        pendingPanelPositionSave = nil
+    }
+
+    private func schedulePanelPositionSave() {
+        pendingPanelPositionSave?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.commitCurrentPanelPosition()
+        }
+        pendingPanelPositionSave = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
+    }
+
+    private func commitCurrentPanelPosition() {
+        cancelPendingPanelPositionSave()
+        guard searchPresented, !isPositioningPanelProgrammatically else { return }
+        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) else { return }
+        let topLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
+        saveSearchPanelTopLeft(topLeft, forScreenKey: Self.screenStorageKey(for: screen))
+    }
+
     func windowDidMove(_ notification: Notification) {
         guard (notification.object as? NSWindow) === panel,
               searchPresented,
               !isPositioningPanelProgrammatically else { return }
-        let topLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
-        (defaults ?? .standard).set(["x": Double(topLeft.x), "y": Double(topLeft.y)], forKey: Self.savedPanelTopLeftKey)
+        let eventType = panel.currentEvent?.type ?? NSApp.currentEvent?.type
+        let isUserDrag = (NSEvent.pressedMouseButtons & 1) != 0
+            || eventType == .leftMouseDragged
+            || eventType == .leftMouseUp
+        guard isUserDrag else { return }
+        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        guard NSScreen.screens.contains(where: { $0.frame.contains(center) }) else { return }
+        schedulePanelPositionSave()
     }
 
     private func defaultSearchPanelTopLeft(for visible: NSRect) -> NSPoint {
@@ -783,42 +875,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return NSPoint(x: x, y: y)
     }
 
-    private func savedSearchPanelTopLeft() -> NSPoint? {
-        guard let dict = (defaults ?? .standard).dictionary(forKey: Self.savedPanelTopLeftKey),
-              let x = dict["x"] as? Double,
-              let y = dict["y"] as? Double,
-              x.isFinite, y.isFinite else { return nil }
-        return NSPoint(x: x, y: y)
-    }
-
     private func positionSearchPanelOnShow() {
         let mouse = NSEvent.mouseLocation
-        let fallbackScreen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main
-        if let saved = savedSearchPanelTopLeft(),
-           let savedScreen = NSScreen.screens.first(where: { $0.visibleFrame.contains(NSPoint(x: saved.x + 20, y: saved.y - 20)) }) ?? fallbackScreen {
-            let visible = savedScreen.visibleFrame
-            activeDisplayIsPortrait = visible.height > visible.width
-            setPanelTopLeftProgrammatically(clampedTopLeft(saved, in: visible))
+        guard let activeScreen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else {
+            activeDisplayIsPortrait = false
             return
         }
-        if let screen = fallbackScreen {
-            let visible = screen.visibleFrame
-            activeDisplayIsPortrait = visible.height > visible.width
-            setPanelTopLeftProgrammatically(defaultSearchPanelTopLeft(for: visible))
+        let visible = activeScreen.visibleFrame
+        activeDisplayIsPortrait = visible.height > visible.width
+        let screenKey = Self.screenStorageKey(for: activeScreen)
+        if let saved = savedSearchPanelTopLeft(forScreenKey: screenKey) {
+            setPanelTopLeftProgrammatically(clampedTopLeft(saved, in: visible))
         } else {
-            activeDisplayIsPortrait = false
+            setPanelTopLeftProgrammatically(defaultSearchPanelTopLeft(for: visible))
         }
     }
 
     func resetSearchPanelPosition() {
-        (defaults ?? .standard).removeObject(forKey: Self.savedPanelTopLeftKey)
-        let screen = panel.screen ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
-        guard let visible = screen?.visibleFrame else { return }
+        guard let screen = screenForCurrentPanel() else { return }
+        resetSearchPanelTopLeft(forScreenKey: Self.screenStorageKey(for: screen))
+        let visible = screen.visibleFrame
         activeDisplayIsPortrait = visible.height > visible.width
         setPanelTopLeftProgrammatically(defaultSearchPanelTopLeft(for: visible))
     }
 
     private func setPanelTopLeftProgrammatically(_ point: NSPoint) {
+        cancelPendingPanelPositionSave()
         isPositioningPanelProgrammatically = true
         defer { isPositioningPanelProgrammatically = false }
         panel.setFrameTopLeftPoint(point)
@@ -862,6 +944,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc func dismissSearch() {
         guard searchPresented else { return }
+        if pendingPanelPositionSave != nil { commitCurrentPanelPosition() }
         searchPresentationGeneration &+= 1
         searchPresented = false
         model.setSearchPresented(false)

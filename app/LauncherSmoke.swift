@@ -5509,7 +5509,7 @@ final class LauncherSmoke {
         try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
         try check(app.contextActions.items.map(\.id) == [
             "open", "reveal", "preview", "quick-look",
-            "copy-name", "copy-path", "copy-file", "search-in-folder", "open-in-terminal", "open-with",
+            "copy-name", "copy-path", "copy-file", "search-in-folder", "open-in-terminal", "open-in-ai", "open-with",
         ],
                   "resident cloud Cmd+K actions were incomplete: \(app.contextActions.items.map(\.id))")
         try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
@@ -9731,7 +9731,37 @@ final class LauncherSmoke {
                   "CLI launch script quoting failed: \(quotedScript)")
         try check(app.panel.isMovable && app.panel.isMovableByWindowBackground,
                   "search panel should be movable by window background")
+        // Per-screen independent position memory & reset isolation.
+        app.saveSearchPanelTopLeft(NSPoint(x: 120, y: 900), forScreenKey: "display:1001")
+        app.saveSearchPanelTopLeft(NSPoint(x: 2040, y: 820), forScreenKey: "display:2002")
+        try check(app.savedSearchPanelTopLeft(forScreenKey: "display:1001") == NSPoint(x: 120, y: 900) &&
+                  app.savedSearchPanelTopLeft(forScreenKey: "display:2002") == NSPoint(x: 2040, y: 820) &&
+                  app.savedSearchPanelTopLeft(forScreenKey: "display:3003") == nil,
+                  "per-screen search panel position memory did not isolate displays")
+        app.resetSearchPanelTopLeft(forScreenKey: "display:1001")
+        try check(app.savedSearchPanelTopLeft(forScreenKey: "display:1001") == nil &&
+                  app.savedSearchPanelTopLeft(forScreenKey: "display:2002") == NSPoint(x: 2040, y: 820),
+                  "resetting one display cleared another display's saved position")
+        app.resetSearchPanelTopLeft(forScreenKey: "display:2002")
+        // Double-click reset hitbox must stay strictly within PanelGeometry.headerHeight (56pt) and never swallow row 0 clicks.
         app.showSearch()
+        try type("space-doc", into: app)
+        try await until("space-doc visible for header reset hitbox check") {
+            app.panel.frame.height >= PanelGeometry.headerHeight + PanelGeometry.standardRowHeight
+        }
+        let firstRowPoint = NSPoint(x: 20, y: app.panel.frame.height - (PanelGeometry.headerHeight + 14))
+        let headerMarginPoint = NSPoint(x: 8, y: app.panel.frame.height - 16)
+        try check(app.panel.isHeaderResetClick?(firstRowPoint) == false &&
+                  app.panel.isHeaderResetClick?(headerMarginPoint) == true,
+                  "header reset double-click hitbox leaked into first result row or missed header margin")
+        // Programmatic / offscreen panel moves must never overwrite saved per-screen positions.
+        if let activeScreen = app.panel.screen ?? NSScreen.main {
+            let activeKey = AppDelegate.screenStorageKey(for: activeScreen)
+            app.resetSearchPanelTopLeft(forScreenKey: activeKey)
+            app.panel.setFrameOrigin(NSPoint(x: -12_000, y: -12_000))
+            try check(app.savedSearchPanelTopLeft(forScreenKey: activeKey) == nil,
+                      "programmatic offscreen move unexpectedly persisted search panel position")
+        }
         app.resetSearchPanelPosition()
         app.dismissSearch()
 

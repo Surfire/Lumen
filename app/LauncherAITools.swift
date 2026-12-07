@@ -285,6 +285,7 @@ enum LauncherAITools {
         return scriptURL
     }
 
+    @MainActor
     static func launch(
         _ tool: LauncherAITool,
         in directoryURL: URL,
@@ -303,8 +304,7 @@ enum LauncherAITools {
                 }
             }
         case .desktopAppCopyPath(let appURL, _):
-            pasteboard.clearContents()
-            pasteboard.setString(directoryURL.path, forType: .string)
+            _ = ClipboardManager.writeInternalString(directoryURL.path, to: pasteboard)
             NSWorkspace.shared.openApplication(at: appURL, configuration: config) { app, error in
                 DispatchQueue.main.async {
                     completion(app != nil && error == nil)

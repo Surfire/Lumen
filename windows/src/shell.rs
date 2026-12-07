@@ -2,7 +2,8 @@
 
 use crate::actions::{
     ActionOutcome, activate_result_localized, build_context_actions_for_locale,
-    execute_action_localized, extract_copy_name, format_copied_toast,
+    build_open_in_ai_submenu_for_locale, execute_action_localized, extract_copy_name,
+    format_copied_toast,
 };
 use crate::apps::AppCatalog;
 use crate::bookmarks::BookmarkLibrary;
@@ -2542,6 +2543,21 @@ impl HostCore {
     }
 
     fn handle_run_context_action(&mut self, action_id: String, path: String) -> Vec<HostEffect> {
+        if action_id == "open_in_ai_menu" {
+            let tools = crate::ai_tools::discover_installed();
+            let items = build_open_in_ai_submenu_for_locale(&tools, self.locale());
+            self.overlay = OverlayState::ContextMenu { count: items.len() };
+            self.context_items = items.clone();
+            return vec![
+                HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items }),
+                self.state_update_effect(),
+                HostEffect::ResizePanel,
+            ];
+        }
+        if action_id == "open_in_ai_back" {
+            return self.open_context_menu_for_index(self.selected_index);
+        }
+
         self.overlay = OverlayState::None;
         self.context_items.clear();
         let mut effects = vec![HostEffect::SendToUi(HostToUi::ContextMenuUpdate {
@@ -2841,8 +2857,24 @@ impl HostCore {
         if matches!(
             action_id.as_str(),
             "open" | "reveal" | "launch_app" | "run_as_admin" | "open_url" | "open_location"
-        ) {
+        ) || action_id.starts_with("open_in_ai:")
+        {
             self.record_frecency_key(&path);
+        }
+        if let Some(tool_id) = action_id.strip_prefix("open_in_ai:")
+            && let Some(tool_name) = crate::ai_tools::desktop_tool_copies_path(tool_id)
+            && let Some(dir) = crate::ai_tools::target_directory(Path::new(&path))
+        {
+            let dir_text = dir.to_string_lossy().into_owned();
+            let toast = if self.is_zh() {
+                format!("已复制目录路径并打开 {tool_name}")
+            } else {
+                format!("Copied folder path & opened {tool_name}")
+            };
+            effects.push(HostEffect::CopyText {
+                text: dir_text,
+                toast_message: Some(toast),
+            });
         }
         if action_id == "paste_clipboard"
             && let Some(row) = self.results.get(self.selected_index)
@@ -14386,5 +14418,99 @@ mod tests {
             )),
             "blocked placeholder run_as_admin must surface an error toast"
         );
+    }
+
+    #[test]
+    fn pr42_open_in_ai_lazy_submenu_back_and_copy_path_dispatch() {
+        let root =
+            std::env::temp_dir().join(format!("lumen-pr42-ai-submenu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project_dir = root.join("demo-project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let readme = project_dir.join("README.md");
+        std::fs::write(&readme, b"# demo\n").unwrap();
+
+        let mut core = make_host_core(&root);
+        core.settings.locale = Some("zh-Hans".to_string());
+        core.locale = "zh-Hans".to_string();
+        let readme_str = readme.to_string_lossy().into_owned();
+        core.results = vec![ResultRow {
+            id: readme_str.clone(),
+            kind: ResultKind::File,
+            title: "README.md".to_string(),
+            subtitle: project_dir.to_string_lossy().into_owned(),
+            path: Some(readme_str.clone()),
+            category_badge: Some("Markdown".to_string()),
+            availability: None,
+            icon_data_uri: None,
+            symbol: None,
+            snippet: None,
+            has_preview: true,
+            highlight_ranges: Vec::new(),
+        }];
+        core.selected_index = 0;
+
+        // 1. Main Ctrl+K menu shows a single lazy `open_in_ai_menu` entry instead of bloating top-level rows.
+        let main_menu = core.handle_ui_message(UiToHost::OpenContextMenuAt { index: 0 });
+        assert!(
+            main_menu.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+                    if items.iter().any(|i| i.id == "open_in_ai_menu" && i.label == "在 AI 工具中打开…")
+                        && !items.iter().any(|i| i.id.starts_with("open_in_ai:"))
+            )),
+            "main context menu must show a single lazy open_in_ai_menu entry"
+        );
+
+        // 2. Activating `open_in_ai_menu` opens the secondary menu with `← 返回` at index 0.
+        let sub_menu = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "open_in_ai_menu".to_string(),
+            path: readme_str.clone(),
+        });
+        assert!(
+            sub_menu.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+                    if items.first().is_some_and(|i| i.id == "open_in_ai_back" && i.label == "← 返回")
+            )),
+            "open_in_ai_menu must open secondary menu starting with ← 返回"
+        );
+
+        // 3. Activating `open_in_ai_back` restores the original main context menu.
+        let back_menu = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "open_in_ai_back".to_string(),
+            path: readme_str.clone(),
+        });
+        assert!(
+            back_menu.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+                    if items.iter().any(|i| i.id == "open_in_ai_menu")
+            )),
+            "open_in_ai_back must restore main context menu"
+        );
+
+        // 4. Desktop copy-path AI client (`antigravity-app`) copies parent directory via internal CopyText + dispatches shell action.
+        let launch_effs = core.handle_ui_message(UiToHost::RunContextAction {
+            action_id: "open_in_ai:antigravity-app".to_string(),
+            path: readme_str.clone(),
+        });
+        assert!(
+            launch_effs.iter().any(|e| matches!(
+                e,
+                HostEffect::CopyText { text, .. }
+                    if text.as_str() == project_dir.to_string_lossy().as_ref()
+            )),
+            "copy-path desktop AI tool must copy target parent directory via internal CopyText"
+        );
+        assert!(
+            launch_effs.iter().any(|e| matches!(
+                e,
+                HostEffect::PerformShellAction { action_id, path }
+                    if action_id == "open_in_ai:antigravity-app" && path.as_str() == readme_str.as_str()
+            )),
+            "open_in_ai:antigravity-app must dispatch PerformShellAction"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

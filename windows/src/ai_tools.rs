@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 pub enum AiToolKind {
     DesktopApp {
         executable: PathBuf,
+        copies_path_instead_of_open_files: bool,
     },
     Cli {
         executable: PathBuf,
@@ -28,6 +29,7 @@ struct DesktopSpec {
     id: &'static str,
     display_name: &'static str,
     relative_candidates: &'static [&'static str],
+    copies_path_instead_of_open_files: bool,
 }
 
 struct CliSpec {
@@ -45,16 +47,19 @@ const DESKTOP_SPECS: &[DesktopSpec] = &[
             r"Programs\Antigravity\Antigravity.exe",
             r"Antigravity\Antigravity.exe",
         ],
+        copies_path_instead_of_open_files: true,
     },
     DesktopSpec {
         id: "claude-app",
         display_name: "Claude",
         relative_candidates: &[r"AnthropicClaude\claude.exe", r"Programs\Claude\Claude.exe"],
+        copies_path_instead_of_open_files: true,
     },
     DesktopSpec {
         id: "codex-app",
         display_name: "Codex",
         relative_candidates: &[r"Programs\Codex\Codex.exe", r"Codex\Codex.exe"],
+        copies_path_instead_of_open_files: false,
     },
     DesktopSpec {
         id: "dsh-app",
@@ -63,11 +68,13 @@ const DESKTOP_SPECS: &[DesktopSpec] = &[
             r"Programs\DeepSeek Harness\DeepSeek Harness.exe",
             r"DeepSeek Harness\DeepSeek Harness.exe",
         ],
+        copies_path_instead_of_open_files: true,
     },
     DesktopSpec {
         id: "cursor-app",
         display_name: "Cursor",
         relative_candidates: &[r"Programs\cursor\Cursor.exe", r"cursor\Cursor.exe"],
+        copies_path_instead_of_open_files: false,
     },
     DesktopSpec {
         id: "vscode-app",
@@ -76,11 +83,13 @@ const DESKTOP_SPECS: &[DesktopSpec] = &[
             r"Programs\Microsoft VS Code\Code.exe",
             r"Microsoft VS Code\Code.exe",
         ],
+        copies_path_instead_of_open_files: false,
     },
     DesktopSpec {
         id: "windsurf-app",
         display_name: "Windsurf",
         relative_candidates: &[r"Programs\Windsurf\Windsurf.exe", r"Windsurf\Windsurf.exe"],
+        copies_path_instead_of_open_files: false,
     },
 ];
 
@@ -140,7 +149,10 @@ pub fn discover_in_roots(app_roots: &[PathBuf], path_dirs: &[PathBuf]) -> Vec<Ai
             tools.push(AiTool {
                 id: spec.id.to_string(),
                 display_name: spec.display_name.to_string(),
-                kind: AiToolKind::DesktopApp { executable: exe },
+                kind: AiToolKind::DesktopApp {
+                    executable: exe,
+                    copies_path_instead_of_open_files: spec.copies_path_instead_of_open_files,
+                },
             });
         }
     }
@@ -244,6 +256,31 @@ pub fn build_powershell_command(dir: &Path, executable: &Path, args: &[String]) 
     }
 }
 
+/// Returns whether desktop tool `id` requires copying the project folder path to the clipboard
+/// before activating the desktop app (mirrors macOS `desktopAppCopyPath`).
+pub fn desktop_tool_copies_path(tool_id: &str) -> Option<&'static str> {
+    DESKTOP_SPECS
+        .iter()
+        .find(|spec| spec.id == tool_id && spec.copies_path_instead_of_open_files)
+        .map(|spec| spec.display_name)
+}
+
+/// Encodes a PowerShell command string as UTF-16LE Base64 for `-EncodedCommand`.
+/// Avoids Windows Terminal (`wt.exe`) splitting on `;` and eliminates shell quote/variable injection.
+pub fn encode_powershell_command_utf16le_base64(command: &str) -> String {
+    let mut utf16_bytes = Vec::with_capacity(command.len() * 2);
+    for unit in command.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    crate::apps::base64_encode(&utf16_bytes)
+}
+
+/// Builds a `-EncodedCommand` payload that enters `dir` and launches `executable` with `args`.
+pub fn build_encoded_powershell_command(dir: &Path, executable: &Path, args: &[String]) -> String {
+    let cmd = build_powershell_command(dir, executable, args);
+    encode_powershell_command_utf16le_base64(&cmd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +329,24 @@ mod tests {
             cmd,
             r"Set-Location -LiteralPath 'C:\Users\alice\项目''A $env:PATH'; & 'C:\Tools\dsh.exe' 'tui'"
         );
+
+        // EncodedCommand payload must contain zero `;`, quotes, or whitespace (safe for `wt.exe`).
+        let encoded = build_encoded_powershell_command(
+            Path::new(r"C:\Users\alice\项目'A $env:PATH"),
+            Path::new(r"C:\Tools\dsh.exe"),
+            &["tui".to_string()],
+        );
+        assert!(!encoded.is_empty());
+        assert!(!encoded.contains(';'));
+        assert!(!encoded.contains('"'));
+        assert!(!encoded.contains('\''));
+        assert!(!encoded.chars().any(char::is_whitespace));
+        assert_eq!(
+            desktop_tool_copies_path("antigravity-app"),
+            Some("Antigravity")
+        );
+        assert_eq!(desktop_tool_copies_path("claude-app"), Some("Claude"));
+        assert_eq!(desktop_tool_copies_path("vscode-app"), None);
     }
 
     #[test]

@@ -264,15 +264,12 @@ pub fn build_context_actions_for_locale(
                 });
             }
 
-            let open_in_ai_tpl = t("在 {tool} 中打开", "Open in {tool}");
-            for tool in crate::ai_tools::discover_installed() {
-                items.push(ContextActionItem {
-                    id: format!("open_in_ai:{}", tool.id),
-                    label: open_in_ai_tpl.replace("{tool}", &tool.display_name),
-                    shortcut: None,
-                    destructive: false,
-                });
-            }
+            items.push(ContextActionItem {
+                id: "open_in_ai_menu".to_string(),
+                label: crate::i18n::t(locale, "ui.open_in_ai_tool_ellipsis").to_string(),
+                shortcut: None,
+                destructive: false,
+            });
 
             items.push(ContextActionItem {
                 id: "search_in_parent".to_string(),
@@ -380,6 +377,12 @@ pub fn build_context_actions_for_locale(
                 id: "scope_into".to_string(),
                 label: t("浏览文件夹", "Browse Folder"),
                 shortcut: Some("Tab".to_string()),
+                destructive: false,
+            },
+            ContextActionItem {
+                id: "open_in_ai_menu".to_string(),
+                label: crate::i18n::t(locale, "ui.open_in_ai_tool_ellipsis").to_string(),
+                shortcut: None,
                 destructive: false,
             },
             ContextActionItem {
@@ -532,6 +535,37 @@ pub fn build_context_actions_for_locale(
             }
         }
     }
+}
+
+/// Builds the lazy "Open in AI Tool…" secondary context menu localized across all 8 locales.
+pub fn build_open_in_ai_submenu_for_locale(
+    tools: &[crate::ai_tools::AiTool],
+    locale: &str,
+) -> Vec<ContextActionItem> {
+    let mut items = vec![ContextActionItem {
+        id: "open_in_ai_back".to_string(),
+        label: crate::i18n::pick(locale, "← 返回", "← Back").to_string(),
+        shortcut: None,
+        destructive: false,
+    }];
+    if tools.is_empty() {
+        items.push(ContextActionItem {
+            id: "open_in_ai_back".to_string(),
+            label: crate::i18n::t(locale, "ui.no_ai_tools_detected").to_string(),
+            shortcut: None,
+            destructive: false,
+        });
+    } else {
+        for tool in tools {
+            items.push(ContextActionItem {
+                id: format!("open_in_ai:{}", tool.id),
+                label: tool.display_name.clone(),
+                shortcut: None,
+                destructive: false,
+            });
+        }
+    }
+    items
 }
 
 /// Dispatches primary (`Enter`) or alternate (`Ctrl+Enter`) activation for a `ResultRow`.
@@ -1258,13 +1292,22 @@ mod windows_impl {
             .ok_or_else(|| anyhow::anyhow!("AI tool not installed: {tool_id}"))?;
         let dir_str = dir.to_string_lossy();
         match tool.kind {
-            crate::ai_tools::AiToolKind::DesktopApp { executable } => {
+            crate::ai_tools::AiToolKind::DesktopApp {
+                executable,
+                copies_path_instead_of_open_files,
+            } => {
                 let exe_str = executable.to_string_lossy();
-                let args = format!("\"{}\"", dir_str.replace('"', ""));
-                shell_open(&exe_str, Some(&args), Some(&dir_str))
+                if copies_path_instead_of_open_files {
+                    // Clipboard path handoff is already performed via `HostEffect::CopyText` in `shell.rs`.
+                    shell_open(&exe_str, None, Some(&dir_str))
+                } else {
+                    let args = format!("\"{}\"", dir_str.replace('"', ""));
+                    shell_open(&exe_str, Some(&args), Some(&dir_str))
+                }
             }
             crate::ai_tools::AiToolKind::Cli { executable, args } => {
-                let ps_cmd = crate::ai_tools::build_powershell_command(&dir, &executable, &args);
+                let encoded =
+                    crate::ai_tools::build_encoded_powershell_command(&dir, &executable, &args);
                 let trimmed_dir = dir_str.trim_end_matches(['\\', '/']);
                 let safe_arg_dir = if trimmed_dir.len() == 2 && trimmed_dir.as_bytes()[1] == b':' {
                     format!(r"{trimmed_dir}\.")
@@ -1272,13 +1315,12 @@ mod windows_impl {
                     trimmed_dir.replace('"', "")
                 };
                 let wt_args = format!(
-                    "-d \"{safe_arg_dir}\" powershell.exe -NoExit -Command \"{}\"",
-                    ps_cmd.replace('"', "\\\"")
+                    "-d \"{safe_arg_dir}\" powershell.exe -NoLogo -NoExit -EncodedCommand {encoded}"
                 );
                 if shell_open("wt.exe", Some(&wt_args), Some(&dir_str)).is_ok() {
                     return Ok(());
                 }
-                let ps_args = format!("-NoExit -Command \"{}\"", ps_cmd.replace('"', "\\\""));
+                let ps_args = format!("-NoLogo -NoExit -EncodedCommand {encoded}");
                 shell_open("powershell.exe", Some(&ps_args), Some(&dir_str))
             }
         }
@@ -1880,6 +1922,7 @@ mod tests {
                 "内嵌预览",
                 "打开方式…",
                 "在此处打开终端",
+                "在 AI 工具中打开…",
                 "在父目录中搜索",
                 "复制文件",
                 "复制路径",

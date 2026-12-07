@@ -36,6 +36,7 @@
     filterHintsStrip: document.getElementById("filter-hints-strip"),
     filterHintsLabel: document.getElementById("filter-hints-label"),
     filterHintsList: document.getElementById("filter-hints-list"),
+    mainBody: document.getElementById("main-body"),
     resultsPane: document.getElementById("results-pane"),
     resultsList: document.getElementById("results-list"),
     emptyState: document.getElementById("empty-state"),
@@ -2445,6 +2446,9 @@
   function renderContextMenu() {
     const open = isContextMenuOpen();
     dom.contextOverlay.hidden = !open;
+    if (dom.mainBody) {
+      dom.mainBody.classList.toggle("is-context-open", open);
+    }
     if (!open) return;
 
     dom.contextList.textContent = "";
@@ -2638,12 +2642,13 @@
   function renderFooter() {
     renderIndexStatus();
 
-    const emptyPanel =
+    const hasQueryText = Boolean(dom.searchInput && dom.searchInput.value.trim());
+    const noResultsPanel =
       state.results.length === 0 &&
-      !(dom.searchInput && dom.searchInput.value.trim()) &&
       !isAiStreamOpen() &&
       !isScriptOutputOpen() &&
       !isScriptArgPromptOpen();
+    const emptyPanel = noResultsPanel && !hasQueryText;
 
     const discoverLabel = window.LumenI18n
       ? window.LumenI18n.tKey("footer.commands_filters")
@@ -2656,15 +2661,15 @@
         );
     const scopeLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.scope") : t("进目录", "Scope");
     const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : t("弹窗", "Float");
-    const closeLabel = t("关闭", "Close");
-    const footerKey = emptyPanel
-      ? `empty|${discoverLabel}|${closeLabel}`
+    const escActionLabel = emptyPanel ? t("关闭", "Close") : t("清空", "Clear");
+    const footerKey = noResultsPanel
+      ? `nores|${emptyPanel ? "empty" : "zero"}|${discoverLabel}|${escActionLabel}`
       : `active|${state.locale || ""}|${scopeLabel}|${floatLabel}`;
 
     if (footerKey !== lastFooterLegendKey) {
       lastFooterLegendKey = footerKey;
       dom.footerLegend.textContent = "";
-      if (emptyPanel) {
+      if (noResultsPanel) {
         const discoverBtn = document.createElement("button");
         discoverBtn.type = "button";
         discoverBtn.id = "footer-discover-btn";
@@ -2700,7 +2705,7 @@
         const escKbd = document.createElement("kbd");
         escKbd.textContent = "Esc";
         const escSpan = document.createElement("span");
-        escSpan.textContent = closeLabel;
+        escSpan.textContent = escActionLabel;
         escItem.appendChild(escKbd);
         escItem.appendChild(escSpan);
         dom.footerLegend.appendChild(escItem);

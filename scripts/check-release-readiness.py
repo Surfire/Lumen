@@ -83,7 +83,7 @@ def check_preflight(version: str, expected_build: str | None) -> list[str]:
     # Build number parity between macOS Info.plist and Windows fallback build number
     mac_build = m_mac_build.group(1) if m_mac_build else None
     shell_rs = read_text("windows/src/shell.rs")
-    m_win_build = re.search(r'option_env!\("LUMEN_BUILD_NUMBER"\)\s*\.or_else\(\|\|\s*option_env!\("GITHUB_RUN_NUMBER"\)\)\s*\.unwrap_or\("(\d+)"\)', shell_rs)
+    m_win_build = re.search(r'option_env!\("LUMEN_BUILD_NUMBER"\)\s*\.unwrap_or\("(\d+)"\)', shell_rs)
     win_build = m_win_build.group(1) if m_win_build else None
     expect(mac_build is not None and mac_build.isdigit(), f"Invalid CFBundleVersion in scripts/build-app.sh: {mac_build}")
     expect(win_build is not None, "Could not locate LUMEN_BUILD_NUMBER fallback in windows/src/shell.rs")

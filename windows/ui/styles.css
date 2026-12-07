@@ -1102,6 +1102,11 @@ kbd {
 }
 
 /* Context Menu Overlay */
+.main-body.is-context-open > :not(.context-overlay) {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .context-overlay {
   position: absolute;
   inset: 0;

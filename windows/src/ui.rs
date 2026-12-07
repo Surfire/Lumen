@@ -423,6 +423,8 @@ mod tests {
         assert!(APP_JS.contains("backdrop-active"));
         assert!(SETTINGS_JS.contains("backdrop-active"));
         assert!(STYLES_CSS.contains("html.backdrop-active"));
+        assert!(STYLES_CSS.contains(".main-body.is-context-open > :not(.context-overlay)"));
+        assert!(APP_JS.contains("is-context-open"));
         assert!(SETTINGS_CSS.contains("html.backdrop-active"));
     }
 }

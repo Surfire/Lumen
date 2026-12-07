@@ -1081,5 +1081,9 @@
   "discovery.filter_ext_sub": "任意の拡張子で正確に絞り込み（ext:pdf · ext:md · ext:xlsx）",
   "discovery.shortcuts_title": "ショートカット",
   "discovery.shortcuts_badge": "キー",
-  "discovery.shortcuts_win_legend": "Space / Ctrl+Y プレビュー · Ctrl+K メニュー · Ctrl+Shift+Enter 管理者として実行 · Ctrl+Shift+C 名前をコピー · Ctrl+Alt+C パスをコピー"
+  "discovery.shortcuts_win_legend": "Space / Ctrl+Y プレビュー · Ctrl+K メニュー · Ctrl+Shift+Enter 管理者として実行 · Ctrl+Shift+C 名前をコピー · Ctrl+Alt+C パスをコピー",
+  "ui.open_in_ai_tool_ellipsis": "AI ツールで開く…",
+  "ui.open_in_ai_tool": "AI ツールで開く",
+  "ui.no_ai_tools_detected": "インストール済みの AI ツールが見つかりません",
+  "ui.open_in_ai_tool_named": "{tool} で開く"
 }

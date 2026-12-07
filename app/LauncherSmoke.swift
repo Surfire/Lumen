@@ -45,6 +45,8 @@ final class LauncherSmoke {
     var preferredTerminalOverride: URL?
     var openedWith: [(file: URL, application: URL)] = []
     var openWithAppsOverride: ((URL) -> [LauncherFileTools.OpenWithApp])?
+    var openedInAITool: [(directory: URL, tool: LauncherAITool)] = []
+    var openInAIToolsOverride: (() -> [LauncherAITool])?
     private var simulatedDatalessPaths = Set<String>()
     func isSimulatedDataless(_ url: URL) -> Bool {
         simulatedDatalessPaths.contains(IndexScope.folderPath(url))
@@ -9666,6 +9668,67 @@ final class LauncherSmoke {
                   "openWith dispatched wrong file or application")
         try check(!LauncherFileTools.openWithApplications(for: spaceDoc).isEmpty,
                   "real LaunchServices openWithApplications returned empty for .txt")
+
+        // openInAITool lazy discovery, submenu navigation, parent-directory resolution, and script quoting.
+        var aiToolDiscoveryCalls = 0
+        let mockDesktopAI = LauncherAITool(
+            id: "antigravity-app",
+            displayName: "Antigravity",
+            kind: .desktopApp(url: URL(fileURLWithPath: "/Applications/Antigravity.app", isDirectory: true), bundleID: "com.google.antigravity")
+        )
+        let mockCliAI = LauncherAITool(
+            id: "claude-cli",
+            displayName: "Claude Code (claude)",
+            kind: .cli(executableURL: URL(fileURLWithPath: "/usr/local/bin/claude"), arguments: [])
+        )
+        openInAIToolsOverride = {
+            aiToolDiscoveryCalls += 1
+            return [mockDesktopAI, mockCliAI]
+        }
+        defer { openInAIToolsOverride = nil }
+        app.showSearch()
+        try type("space-doc", into: app)
+        try await until("space-doc reloaded for openInAITool test") {
+            model.hits.contains { $0.path == spaceDocPath }
+        }
+        model.selectedID = spaceDocPath
+        try key(kVK_ANSI_K, "k", in: app, throughPanel: true, flags: [.command])
+        try check(aiToolDiscoveryCalls == 0, "openInAITools ran eagerly during Cmd+K menu build")
+        guard let openInAIIdx = app.contextActions.items.firstIndex(where: { $0.id == "open-in-ai" }) else {
+            throw Failure("missing open-in-ai Cmd+K action")
+        }
+        app.contextActions.run(openInAIIdx)
+        try check(aiToolDiscoveryCalls == 1 &&
+                  app.contextActions.isOpen &&
+                  app.contextActions.items.map(\.id) == [
+                    "open-in-ai-back",
+                    "open-in-ai-tool:antigravity-app",
+                    "open-in-ai-tool:claude-cli",
+                  ],
+                  "openInAI secondary menu or lazy discovery failed: \(app.contextActions.items.map(\.id))")
+        app.contextActions.run(0) // "← Back" restores main Cmd+K menu without re-querying AI tools.
+        try check(aiToolDiscoveryCalls == 1 &&
+                  app.contextActions.isOpen &&
+                  app.contextActions.items.contains { $0.id == "open-in-ai" },
+                  "openInAI back button did not restore main Cmd+K menu")
+        let nextOpenInAIIdx = app.contextActions.items.firstIndex(where: { $0.id == "open-in-ai" })!
+        app.contextActions.run(nextOpenInAIIdx)
+        openedInAITool.removeAll()
+        app.contextActions.run(2) // select Claude Code CLI
+        try await until("openInAITool dispatched selected tool with parent directory") {
+            self.openedInAITool.count == 1 && !app.searchPresented
+        }
+        try check(openedInAITool[0].directory.standardizedFileURL.path == spaceRoot.standardizedFileURL.path &&
+                  openedInAITool[0].tool == mockCliAI,
+                  "openInAITool dispatched wrong directory or tool")
+        let quotedScript = LauncherAITools.buildCLILaunchScript(
+            directory: URL(fileURLWithPath: "/tmp/项目'A $HOME", isDirectory: true),
+            executable: URL(fileURLWithPath: "/usr/local/bin/dsh"),
+            arguments: ["tui"]
+        )
+        try check(quotedScript.contains("cd '/tmp/项目'\\''A $HOME' || exit 1") &&
+                  quotedScript.contains("exec '/usr/local/bin/dsh' 'tui'"),
+                  "CLI launch script quoting failed: \(quotedScript)")
 
         // MARK: - 2. P2-A Folder Alias Search ("kh 报价" scoping + "kh" + Tab DirectoryScope)
         let clientDir = fixtures.clientDir

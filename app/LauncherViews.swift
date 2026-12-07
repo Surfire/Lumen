@@ -821,6 +821,16 @@ struct SearchWindow: View {
             Button(model.t("复制路径 · ⌥⌘C", "Copy Path · ⌥⌘C")) { fileAction(.copyPath, hit) }
             Button(fileActionTitle(.copyFile)) { fileAction(.copyFile, hit) }
             Button(fileActionTitle(.openInTerminal)) { fileAction(.openInTerminal, hit) }
+            Menu(model.t("在 AI 工具中打开", "Open in AI Tool")) {
+                let aiTools = LauncherAITools.discoverInstalled()
+                if aiTools.isEmpty {
+                    Text(model.t("未检测到已安装的 AI 工具", "No AI tools detected"))
+                } else {
+                    ForEach(aiTools) { tool in
+                        Button(tool.displayName) { fileAction(.openInAITool(tool), hit) }
+                    }
+                }
+            }
         }
     }
 
@@ -833,6 +843,7 @@ struct SearchWindow: View {
         case .copyPath: return model.t("复制路径", "Copy Path")
         case .copyFile: return model.t("复制文件", "Copy File")
         case .openInTerminal: return model.t("在终端中打开", "Open in Terminal")
+        case .openInAITool(let tool): return tool.displayName
         case .openWith: return model.t("打开方式…", "Open With…")
         case .searchInFolder: return model.t("在所在文件夹中搜索", "Search in Parent Folder")
         }

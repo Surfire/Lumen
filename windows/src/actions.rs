@@ -264,6 +264,16 @@ pub fn build_context_actions_for_locale(
                 });
             }
 
+            let open_in_ai_tpl = t("在 {tool} 中打开", "Open in {tool}");
+            for tool in crate::ai_tools::discover_installed() {
+                items.push(ContextActionItem {
+                    id: format!("open_in_ai:{}", tool.id),
+                    label: open_in_ai_tpl.replace("{tool}", &tool.display_name),
+                    shortcut: None,
+                    destructive: false,
+                });
+            }
+
             items.push(ContextActionItem {
                 id: "search_in_parent".to_string(),
                 label: t("在父目录中搜索", "Search in Parent Folder"),
@@ -739,6 +749,13 @@ pub fn execute_action_localized(action_id: &str, path: &str, is_zh: bool) -> Res
                 path: trimmed.to_string(),
             })
         }
+        other if other.starts_with("open_in_ai:") => {
+            validate_local_target(trimmed)?;
+            Ok(ActionOutcome::DeferredShellAction {
+                action_id: other.to_string(),
+                path: trimmed.to_string(),
+            })
+        }
         "copy_file" | "open_with" => {
             validate_local_target(trimmed)?;
             Ok(ActionOutcome::DeferredShellAction {
@@ -825,6 +842,11 @@ pub fn perform_deferred_shell_action(action_id: &str, path: &str) -> Result<()> 
         "open_terminal" | "open_terminal_here" => {
             validate_local_target(trimmed)?;
             windows_impl::open_terminal_here(trimmed)
+        }
+        other if other.starts_with("open_in_ai:") => {
+            validate_local_target(trimmed)?;
+            let tool_id = other.trim_start_matches("open_in_ai:");
+            windows_impl::open_in_ai_tool(tool_id, trimmed)
         }
         "copy_file" => {
             validate_local_target(trimmed)?;
@@ -969,6 +991,10 @@ mod windows_impl {
 
     pub fn open_terminal_here(_path: &str) -> Result<()> {
         bail!("Open terminal here is only supported on Windows")
+    }
+
+    pub fn open_in_ai_tool(_tool_id: &str, _path: &str) -> Result<()> {
+        bail!("Open in AI tool is only supported on Windows")
     }
 
     pub fn lock_workstation() -> Result<()> {
@@ -1220,6 +1246,42 @@ mod windows_impl {
             return Ok(());
         }
         shell_open("cmd.exe", Some("/K"), Some(&dir_str))
+    }
+
+    pub fn open_in_ai_tool(tool_id: &str, path: &str) -> Result<()> {
+        let dir = crate::ai_tools::target_directory(Path::new(path))
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| anyhow::anyhow!("target folder does not exist: {path}"))?;
+        let tool = crate::ai_tools::discover_installed()
+            .into_iter()
+            .find(|t| t.id == tool_id)
+            .ok_or_else(|| anyhow::anyhow!("AI tool not installed: {tool_id}"))?;
+        let dir_str = dir.to_string_lossy();
+        match tool.kind {
+            crate::ai_tools::AiToolKind::DesktopApp { executable } => {
+                let exe_str = executable.to_string_lossy();
+                let args = format!("\"{}\"", dir_str.replace('"', ""));
+                shell_open(&exe_str, Some(&args), Some(&dir_str))
+            }
+            crate::ai_tools::AiToolKind::Cli { executable, args } => {
+                let ps_cmd = crate::ai_tools::build_powershell_command(&dir, &executable, &args);
+                let trimmed_dir = dir_str.trim_end_matches(['\\', '/']);
+                let safe_arg_dir = if trimmed_dir.len() == 2 && trimmed_dir.as_bytes()[1] == b':' {
+                    format!(r"{trimmed_dir}\.")
+                } else {
+                    trimmed_dir.replace('"', "")
+                };
+                let wt_args = format!(
+                    "-d \"{safe_arg_dir}\" powershell.exe -NoExit -Command \"{}\"",
+                    ps_cmd.replace('"', "\\\"")
+                );
+                if shell_open("wt.exe", Some(&wt_args), Some(&dir_str)).is_ok() {
+                    return Ok(());
+                }
+                let ps_args = format!("-NoExit -Command \"{}\"", ps_cmd.replace('"', "\\\""));
+                shell_open("powershell.exe", Some(&ps_args), Some(&dir_str))
+            }
+        }
     }
 
     pub fn lock_workstation() -> Result<()> {
@@ -2013,6 +2075,13 @@ mod tests {
             execute_action("open_terminal_here", r"C:\Users\alice\Documents").unwrap(),
             ActionOutcome::DeferredShellAction {
                 action_id: "open_terminal_here".to_string(),
+                path: r"C:\Users\alice\Documents".to_string(),
+            }
+        );
+        assert_eq!(
+            execute_action("open_in_ai:antigravity-app", r"C:\Users\alice\Documents").unwrap(),
+            ActionOutcome::DeferredShellAction {
+                action_id: "open_in_ai:antigravity-app".to_string(),
                 path: r"C:\Users\alice\Documents".to_string(),
             }
         );

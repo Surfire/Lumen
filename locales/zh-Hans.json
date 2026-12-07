@@ -1081,5 +1081,9 @@
   "discovery.filter_ext_sub": "按任意文件后缀精确过滤（ext:pdf · ext:md · ext:xlsx）",
   "discovery.shortcuts_title": "常用快捷键",
   "discovery.shortcuts_badge": "快捷键",
-  "discovery.shortcuts_win_legend": "Space / Ctrl+Y 预览 · Ctrl+K 菜单 · Ctrl+Shift+Enter 管理员运行 · Ctrl+Shift+C 复制名称 · Ctrl+Alt+C 复制路径"
+  "discovery.shortcuts_win_legend": "Space / Ctrl+Y 预览 · Ctrl+K 菜单 · Ctrl+Shift+Enter 管理员运行 · Ctrl+Shift+C 复制名称 · Ctrl+Alt+C 复制路径",
+  "ui.open_in_ai_tool_ellipsis": "在 AI 工具中打开…",
+  "ui.open_in_ai_tool": "在 AI 工具中打开",
+  "ui.no_ai_tools_detected": "未检测到已安装的 AI 工具",
+  "ui.open_in_ai_tool_named": "在 {tool} 中打开"
 }

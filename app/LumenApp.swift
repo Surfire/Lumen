@@ -1516,6 +1516,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             item("open-in-terminal", "在终端中打开", "Open in Terminal", "terminal") { [weak self] in
                 self?.perform(.openInTerminal, on: hit)
             }
+            item("open-in-ai", "在 AI 工具中打开…", "Open in AI Tool…", "sparkles") { [weak self] in
+                self?.showOpenInAIActions(for: hit)
+            }
             if hit.kind == "file" && !hit.name.lowercased().hasSuffix(".app") {
                 item("open-with", "打开方式…", "Open With…", "arrow.up.forward.app") { [weak self] in
                     self?.showOpenWithActions(for: hit)
@@ -1547,6 +1550,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             if case .folder(let path) = shortcut.target {
                 item("search-inside", "目录内搜索", "Search Inside", "magnifyingglass") { [weak self] in
                     self?.enterDirectoryScope(path)
+                }
+                item("open-in-ai", "在 AI 工具中打开…", "Open in AI Tool…", "sparkles") { [weak self] in
+                    self?.showOpenInAIActions(forDirectoryPath: path)
                 }
             }
             item("toggle-pin", shortcut.pinned ? "取消固定" : "固定", shortcut.pinned ? "Unpin" : "Pin", "pin") { [weak self] in
@@ -2132,6 +2138,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     }
                 }
             }
+        case .openInAITool(let tool):
+            model.resolve(hit, action: action) { [weak self] url in
+                guard let self, self.searchPresented else { return }
+                let dirURL = LauncherFileTools.targetDirectoryForTerminal(path: url.path, isDirectory: hit.kind == "directory")
+                self.launchAITool(tool, in: dirURL, recordHit: hit)
+            }
         case .openWith(let appURL):
             model.resolve(hit, action: action) { [weak self] url in
                 guard let self, self.searchPresented else { return }
@@ -2194,6 +2206,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         contextActions.show(submenu)
         updatePresentation()
+    }
+
+    private func showOpenInAIActions(for hit: SearchHit) {
+        guard searchPresented, model.containsCurrentFile(hit) else { return }
+        #if LUMEN_SMOKE
+        let tools = smoke?.openInAIToolsOverride?() ?? LauncherAITools.discoverInstalled()
+        #else
+        let tools = LauncherAITools.discoverInstalled()
+        #endif
+        var submenu: [ContextActions.Item] = [
+            .init(id: "open-in-ai-back", title: model.t("← 返回", "← Back"), symbol: "chevron.left") { [weak self] in
+                self?.showSearchContextActions()
+            }
+        ]
+        if tools.isEmpty {
+            submenu.append(.init(
+                id: "open-in-ai-empty",
+                title: model.t("未检测到已安装的 AI 工具", "No AI tools detected"),
+                symbol: "sparkles"
+            ) { [weak self] in
+                self?.showSearchContextActions()
+            })
+        } else {
+            for tool in tools {
+                submenu.append(.init(
+                    id: "open-in-ai-tool:\(tool.id)",
+                    title: tool.displayName,
+                    symbol: tool.symbol
+                ) { [weak self] in
+                    self?.perform(.openInAITool(tool), on: hit)
+                })
+            }
+        }
+        contextActions.show(submenu)
+        updatePresentation()
+    }
+
+    private func showOpenInAIActions(forDirectoryPath path: String) {
+        guard searchPresented else { return }
+        #if LUMEN_SMOKE
+        let tools = smoke?.openInAIToolsOverride?() ?? LauncherAITools.discoverInstalled()
+        #else
+        let tools = LauncherAITools.discoverInstalled()
+        #endif
+        var submenu: [ContextActions.Item] = [
+            .init(id: "open-in-ai-back", title: model.t("← 返回", "← Back"), symbol: "chevron.left") { [weak self] in
+                self?.showSearchContextActions()
+            }
+        ]
+        if tools.isEmpty {
+            submenu.append(.init(
+                id: "open-in-ai-empty",
+                title: model.t("未检测到已安装的 AI 工具", "No AI tools detected"),
+                symbol: "sparkles"
+            ) { [weak self] in
+                self?.showSearchContextActions()
+            })
+        } else {
+            let dirURL = URL(fileURLWithPath: path, isDirectory: true)
+            for tool in tools {
+                submenu.append(.init(
+                    id: "open-in-ai-tool:\(tool.id)",
+                    title: tool.displayName,
+                    symbol: tool.symbol
+                ) { [weak self] in
+                    self?.launchAITool(tool, in: dirURL, recordHit: nil)
+                })
+            }
+        }
+        contextActions.show(submenu)
+        updatePresentation()
+    }
+
+    private func launchAITool(_ tool: LauncherAITool, in dirURL: URL, recordHit hit: SearchHit?) {
+        #if LUMEN_SMOKE
+        if let smoke = self.smoke {
+            smoke.openedInAITool.append((directory: dirURL, tool: tool))
+            if let hit { self.model.noteFileOpened(hit) }
+            self.dismissSearch()
+            return
+        }
+        let terminalURL = self.smoke?.preferredTerminalOverride ?? LauncherFileTools.preferredTerminalApplicationURL()
+        #else
+        let terminalURL = LauncherFileTools.preferredTerminalApplicationURL()
+        #endif
+        LauncherAITools.launch(tool, in: dirURL, preferredTerminalURL: terminalURL) { [weak self] ok in
+            guard let self else { return }
+            if ok {
+                if let hit { self.model.noteFileOpened(hit) }
+                self.dismissSearch()
+            } else {
+                self.model.openingFailed()
+            }
+        }
     }
 
     private func copySnippetAndDismiss(_ snippet: SavedSnippet) {

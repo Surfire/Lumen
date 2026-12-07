@@ -9729,6 +9729,11 @@ final class LauncherSmoke {
         try check(quotedScript.contains("cd '/tmp/项目'\\''A $HOME' || exit 1") &&
                   quotedScript.contains("exec '/usr/local/bin/dsh' 'tui'"),
                   "CLI launch script quoting failed: \(quotedScript)")
+        try check(app.panel.isMovable && app.panel.isMovableByWindowBackground,
+                  "search panel should be movable by window background")
+        app.showSearch()
+        app.resetSearchPanelPosition()
+        app.dismissSearch()
 
         // MARK: - 2. P2-A Folder Alias Search ("kh 报价" scoping + "kh" + Tab DirectoryScope)
         let clientDir = fixtures.clientDir

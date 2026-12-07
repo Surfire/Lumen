@@ -2,7 +2,7 @@
 
 # 快速安装与 1 分钟上手
 
-本指南涵盖 **macOS** 与 **Windows** 双平台的安装方式、8 语界面、首次启动配置、一键迁移、快捷键接管以及自动更新说明，适用于 **Lumen v0.9.0**。
+本指南涵盖 **macOS** 与 **Windows** 双平台的安装方式、8 语界面、首次启动配置、一键迁移、快捷键接管以及自动更新说明，适用于 **Lumen v0.9.1**。
 
 ---
 
@@ -49,7 +49,7 @@ brew install --cask --no-quarantine surfire/tap/lumen
 - 文件名：`Lumen-<version>-win64-setup.exe`
 - **8 种母语自动匹配**：安装向导与主程序统一内置 English、简体中文、繁體中文、日本語、한국어、Français、Deutsch、Español 8 语，默认随系统语言自动切换（可在 **设置 → 通用 → 语言** 手动覆写）。
 - **免 UAC / 无需管理员权限**：采用每用户安装，默认安装至 `%LOCALAPPDATA%\Programs\Lumen`。
-- **装好就快**：v0.9.0 默认自动探测零 UAC 的 NTFS MFT 加速与 `x86_64` AVX2 SIMD 向量内核，并在普通权限下静默回退到多线程扫描。
+- **装好就快 & Win11 原生质感**：默认自动探测零 UAC 的 NTFS MFT 加速与 `x86_64` AVX2 SIMD 向量内核（普通权限静默回退多线程扫描）；Windows 11 22H2+ 开启系统透明效果时自动呈现原生 Acrylic / Mica 毛玻璃材质，支持标题栏自由拖动、按显示器独立记忆位置与双击归位。
 - 支持可选桌面快捷方式与登录自动启动（写入当前用户 `HKCU\...\Run` 后台静默启动）。
 - 数据、索引与配置存放在 `%LOCALAPPDATA%\Lumen`。
 - 如系统未安装 Microsoft Edge WebView2 Runtime，安装向导会给出提示，也可通过终端安装：

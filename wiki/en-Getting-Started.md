@@ -2,7 +2,7 @@
 
 # Installation & 1-Minute Setup
 
-This guide covers installing **Lumen v0.9.0** on **macOS** and **Windows**, 8 native UI languages, first-run hotkey and permission setup, 1-click migration, auto-updates, and preserving macOS permissions across upgrades.
+This guide covers installing **Lumen v0.9.1** on **macOS** and **Windows**, 8 native UI languages, first-run hotkey and permission setup, 1-click migration, auto-updates, and preserving macOS permissions across upgrades.
 
 ---
 
@@ -49,7 +49,7 @@ Download either build from [GitHub Releases](https://github.com/Surfire/Lumen/re
 - File: `Lumen-<version>-win64-setup.exe`
 - **8 Native Languages Out of the Box**: Both the installer and the app natively ship in English, Simplified Chinese, Traditional Chinese, Japanese, Korean, French, German, and Spanish—auto-matching your OS language (or switch anytime under **Settings → General → Language**).
 - **Zero UAC / No Admin Required**: Installs per-user under `%LOCALAPPDATA%\Programs\Lumen`.
-- **Fast Out of the Box**: v0.9.0 enables zero-UAC NTFS MFT acceleration and `x86_64` AVX2 SIMD automatically, silently falling back to parallel `FindFirstFileExW` without admin privileges.
+- **Fast Out of the Box & Native Win11 Material**: Automatically enables zero-UAC NTFS MFT acceleration and `x86_64` AVX2 SIMD (silently falling back to parallel `FindFirstFileExW`); Windows 11 22H2+ automatically enables native Acrylic / Mica translucency when transparency is on, plus movable search panel with per-monitor position memory and double-click reset.
 - Supports optional desktop shortcut and launch-at-login (`HKCU\...\Run` starting `lumen-win.exe --background`), plus silent switches (`/SILENT /CURRENTUSER` or `/VERYSILENT /CURRENTUSER`).
 - Stores index, settings, snippets, clipboard history, scripts, and models in `%LOCALAPPDATA%\Lumen`.
 - If Microsoft Edge WebView2 Runtime is missing, the installer alerts you; you can also install it via:

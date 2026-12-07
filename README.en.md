@@ -71,7 +71,7 @@
 | Press `Tab` on a folder &amp; type `qa summarize this` | **Zero-Cloud Local RAG**: Grounded Q&amp;A over local docs or scanned/image folder inventory with **Markdown rendering** and clickable **`[1] P.12`** PDF jumps |
 | Summon Lumen inside an Open / Save dialog | **Quick Switch**: Pins active Finder / Explorer folders and lets you fuzzy-jump to any folder without overwriting the Save filename |
 | Select text anywhere &amp; type `tr` or `qa` | Auto-attaches active selection (native / Edge &amp; Chrome / Electron &amp; Antigravity) or **60s-fresh** clipboard text; `⌘↵` / `Ctrl+↵` replaces in-place, `⌘⇧⌫` clears context |
-| Press `Tab` on a folder or type `kh quote` | Drill down multi-level folder breadcrumbs (space-safe) or filter by project alias; `⌘K` / `Ctrl+K` copies real files, paths/names, or opens in Terminal |
+| Press `Tab` on a folder or type `kh quote` | Drill down multi-level folder breadcrumbs (space-safe) or filter by project alias; `⌘K` / `Ctrl+K` supports **Open in AI Tools (Desktop & CLI)**, copying/dragging out resident files, Terminal, and Windows `Ctrl+Shift+Enter` Run as Admin |
 | Press `Space` in Windows File Explorer | **Windows-Exclusive QuickLook** (toggleable): macOS-style instant Space preview for images, streaming video, code, Office docs, and continuous PDFs |
 | Type a snippet alias (`ribao` / `sig`) | Dedicated permanent Snippets expand `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}`; **1-click preview import** from Alfred &amp; Raycast |
 | Type `win`, `cb`, or `img sailboat` | Orientation-aware window tiling with batch restore, private image/file clipboard history with rich previews, and 100% offline image search |
@@ -83,7 +83,9 @@
 | :--- | :--- |
 | **`⌘Y` / `Ctrl+Y`** | Toggle **Inline Preview** inside the right pane (Markdown, lock-free Word/RTF, multi-sheet Excel tabs, code, continuous or matched-page PDF) |
 | **`Space`** (results / Win Explorer) | Toggle standalone **Floating Preview Window** auto-scaled to content aspect ratios (also triggers Windows Explorer QuickLook) |
-| **`⌘K` / `Ctrl+K`** | Open Context Actions menu (Copy File, Copy Path/Name, Open in Terminal, Open With, Search in Folder, Linked Media from subtitles) |
+| **`⌘K` / `Ctrl+K`** | Open Context Actions menu (**Open in AI Tool…**, Copy File, Copy Path/Name, Open in Terminal, Open With, Search in Folder, Linked Media; `Esc`/`←` navigates back from submenus) |
+| **`Ctrl+Shift+Enter`** (Windows) | **Run as Administrator** on demand for apps and local executables/scripts (Lumen stays zero-UAC; cloud placeholders blocked) |
+| **Drag Header / Double-Click Reset** | Drag the search bar on both macOS & Windows with **per-monitor position memory**, double-click header margin to reset the active display, and drag resident file rows directly into other apps |
 | **`tr:zh Text`** / bare **`tr`** with selection | Streaming inline translation; `↩` copies result, and **`⌘↵` / `Ctrl+↵`** replaces editable frontmost text in place |
 | **`qa Question`** / scoped **`Tab` → `qa`** | Grounded local or custom AI Q&amp;A with **Markdown rendering** (copies clean raw Markdown); folder/file scopes attach zero-hydration citations with clickable `[1] P.12` PDF preview jumps |
 | **`s:>10mb`** / **`m:week`** | Sub-millisecond in-memory file size (`size:`) and modified-time (`modified:today/week/7d`) filters with `Tab`-completable hint pills |
@@ -91,7 +93,7 @@
 | **`img query`** | Explicit cross-modal offline image &amp; semantic document search (top image matches also surface automatically from the main bar) |
 | **`$100 to cny`** / `50 eur in usd` | 0 ms cached FX currency conversion and unit math using daily-refreshed offline rates |
 | **Type a standalone word** (macOS) | Prefix-free macOS System Dictionary definition summary (type a space to resume file search) |
-| **`?`** | Browse all built-in commands, quicklink aliases, and window tiling presets (with `Tab` completion) |
+| **`?` / `？`** | Browse all built-in commands, **`s:`/`m:`/`kind:`/`ext:` filter shortcuts**, custom quicklinks & window presets (clickable from empty-panel footer) |
 
 </details>
 
@@ -99,7 +101,7 @@
 
 ## Six Everyday Workflows Solved in One Bar
 
-### 01 · Whole-Disk ~1 ms Lookup Without Fighting Spotlight
+### 01 · Whole-Disk ~1 ms Lookup Without Fighting Spotlight (v0.9.1 Dual-Platform Parity)
 - **~1 ms Across 1.67M Files &amp; Built for 8GB Laptops**: Say goodbye to Spotlight's `mds` stalls. With `x86_64` AVX2/F16C/FMA SIMD and 3 adaptive RAM tiers, **500K files fit inside 70.1 MiB (0.36 ms p50)** on macOS and **42.6 MiB (0.93 ms p50)** on Windows 11, while 1,667,692 real disk items fit in **144.7 MiB** (pinyin initials **0.79 ms**).
 - **Sub-Millisecond Structured Filters &amp; Built-In Pinyin**: Zero extra `stat()` calls power **0.28–0.42 ms** `s:` / `m:` filtering with autocomplete hints, paired with full pinyin/initials, shorthand aliases (`vsc`, `ps`, `wx`), and hashed local usage affinity.
 - **Inspect Any Format Before Opening It**: Press **`⌘Y` / `Ctrl+Y`** for inline preview or **`Space`** for an adaptive floating window—rendering offline Markdown (local images &amp; light/dark media, never hanging on external badges), lock-free cancellable Word/RTF (zero blank stalls on rapid switching), multi-sheet Excel tabs, code, and PDFs (amber-highlighted match pages on macOS, **continuous scrollable &amp; zoomable viewer** on Windows). Windows also brings **Explorer Space QuickLook** (images, streaming video, code, Office, PDF—toggleable in Settings).

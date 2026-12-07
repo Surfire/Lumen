@@ -19,14 +19,17 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | **Jump to First / Last Row** | `Home` / `End` | `Home` / `End` | Windows also supports `Ctrl+Home` / `Ctrl+End` while typing |
 | **Enter Folder Scope / Complete Command** | `Tab` | `Tab` | Drills into highlighted folders or fills command prefixes |
 | **Pop Folder Scope Level** | `Backspace` (empty query) | `Backspace` (empty query) | Steps up one breadcrumb level |
-| **Layered Dismiss / Cancel** | `Esc` | `Esc` | Floating preview → context menu → inline preview → card / cancel AI → clear query / scope → hide panel |
+| **Layered Dismiss / Back / Cancel** | `Esc` (`←` goes back in submenus) | `Esc` (`←` goes back in submenus) | Floating preview → submenu back → context menu → inline preview → card / cancel AI → clear query → pop scope → hide panel |
+| **Movable Panel & Per-Monitor Reset** | Drag header / double-click header margin | Drag non-interactive header / double-click margin | Per-display independent position memory; double-click resets only the active monitor |
 
 ### File Actions, Previews & Context
 | Action | macOS | Windows | Notes |
 | :--- | :--- | :--- | :--- |
 | **Primary Action** | `↩` | `↩` | Open/reveal file, launch app, paste snippet, submit/copy `tr`/`qa`, run Quick Switch |
 | **Secondary Action / Replace Text** | `⌘↩` | `Ctrl+↩` | Swaps Open ↔ Reveal for regular files; replaces editable source text after `tr` |
-| **Context Actions Menu** | `⌘K` | `Ctrl+K` or `Alt+↩` | Copy File, Open in Terminal, Open With, Search in Folder, Open Linked Media |
+| **Context Actions Menu** | `⌘K` | `Ctrl+K` or `Alt+↩` | **Open in AI Tool… (Desktop & CLI)**, Copy File, Open in Terminal, Open With, Search in Folder, Pin App |
+| **Run as Administrator** | — | `Ctrl+Shift+↩` | Elevated on-demand launch for apps & local executables/scripts on Windows (Lumen stays zero-UAC; cloud placeholders blocked) |
+| **Drag Resident Files Out** | Drag result row | Drag result row (`>=6px`) | Drag resident local files directly into chat, mail, Explorer, or IDEs (zero cloud hydration) |
 | **Toggle Inline Right-Pane Preview** | `⌘Y` | `Ctrl+Y` | macOS locks panel at steady `860pt` and follows selection |
 | **Toggle Standalone Floating Preview** | `Space` (while browsing) | `Space` (while browsing) / `F4` / `Ctrl+Shift+Space` | Never interrupts typing inside the search input |
 | **File Explorer Spacebar QuickLook** | Native macOS Spacebar | `Space` (Desktop / File Explorer) | Windows-exclusive; toggleable in Settings → General |
@@ -42,7 +45,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 | Prefix / Syntax | Purpose | Examples |
 | :--- | :--- | :--- |
-| **`?`** | Browse all built-in commands, quicklinks & window presets | `?` |
+| **`?` / `？`** | Browse all built-in commands, `s:`/`m:`/`kind:`/`ext:` filters, custom quicklinks & window presets (clickable footer) | `?`, `？` |
 | **`tr` / `translate` / `译` / `翻译`** | Streaming translation (auto `zh`↔`en` or 12 target languages) | `tr:zh Launch notes`, `tr:ja Good morning`, bare `tr` with selection |
 | **`qa`** | Streaming Q&A & **Zero-Cloud Local Folder RAG** (Markdown + clickable `[1]` PDF jumps) | `qa Explain Rust atomics`, `Tab` into folder → `qa late fee?` |
 | **`img`** | 100% offline natural-language image search | `img red sailboat`, `img architecture whiteboard` |
@@ -61,11 +64,14 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ---
 
-## 3. macOS vs. Windows Feature Parity (v0.9.0)
+## 3. macOS vs. Windows Feature Parity (v0.9.1)
 
-| Feature | macOS (`v0.9.0`) | Windows (`v0.9.0`) |
+| Feature | macOS (`v0.9.1`) | Windows (`v0.9.1`) |
 | :--- | :--- | :--- |
 | Shared Rust SoA search & 8 GB Low-RAM tier | ✅ `70.1 MiB` for 500K (`0.36 ms`) | ✅ `42.6 MiB` for 500K (`0.93 ms`, AVX2 SIMD) |
+| Movable panel, per-display memory & native backdrop | ✅ `NSVisualEffectView` + per-display memory & reset | ✅ **Win11 Acrylic / Mica** + per-display memory & reset |
+| Open in AI Tools (Desktop & CLI) & File Drag-Out | ✅ Lazy submenu + `.onDrag` resident file drag | ✅ Lazy submenu (`-EncodedCommand`) + OLE `DoDragDrop` |
+| Custom Web Quicklinks, Pinned Apps & Migration | ✅ Supported + preview-confirmed import | ✅ **Full parity** + cross-platform `quicklinks` bundle sync |
 | Multi-level `Tab` scope, live `s:`/`m:` autocomplete & aliases | ✅ Supported (`0.28–0.42 ms`) | ✅ Supported (`0.28–0.42 ms`) |
 | Zero-cloud local folder RAG `qa`, Markdown & `[1]` PDF jumps | ✅ Native `NSTextView` Markdown + scanned inventory fallback | ✅ Pure-DOM WebView2 Markdown + scanned inventory fallback |
 | 8 Native Languages & 1-Click Alfred / Raycast Migration | ✅ Zero-fallback 8 locales + preview-confirmed import | ✅ 8 UI locales + 8-language installer + secret-free bundle |
@@ -81,7 +87,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | Local Offline Image OCR | ✅ Apple Vision OCR | ✅ WinRT `Windows.Media.Ocr` |
 | Multi-Browser Bookmarks | Chrome / Canary / Edge / Brave / Arc / Vivaldi / Dia / **Safari** | Chrome / Canary / Edge / Brave / Arc / Vivaldi / **Firefox** |
 | Local Executable Scripts (`@lumen.*`) | ✅ Any executable script | ✅ `.ps1` / `.cmd` / `.bat` |
-| Platform-Specific Extras | **Apple Shortcuts**, **guided Full Disk Access**, opt-in **Contacts / Calendar / Reminders** | **Portable mode** (`portable.flag`), **default zero-UAC NTFS MFT acceleration**, **Explorer Spacebar QuickLook** |
+| Platform-Specific Extras | **Apple Shortcuts**, **guided Full Disk Access**, opt-in **Contacts / Calendar / Reminders** | **Run as Administrator** (`Ctrl+Shift+↩`), **Portable mode** (`portable.flag`), **default zero-UAC NTFS MFT**, **Explorer Spacebar QuickLook** |
 
 ---
 

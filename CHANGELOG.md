@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.9.1-rc.2（build 65）
+
+- **双端支持「在 AI 工具中打开」（桌面端 & CLI，PR #42，感谢 `@dawangjiaowolaixunshan-dot`）**：
+  - 在 macOS（`⌘K` / 右键菜单）与 Windows（`Ctrl+K` / 右键菜单）对文件夹、文件（自动解析所属父目录）及 Quick Switch 目录项提供统一的「在 AI 工具中打开…」懒加载二级菜单与 `← 返回`，零热路径扫描开销，覆盖全部 8 语言本地化。
+  - 自动探测本机已安装的桌面端与命令行 AI 工具（含 Claude / Codex / Cursor / Windsurf / Antigravity / VS Code / DSH / Gemini CLI / OpenCode 等）；对仅支持手动粘贴目录的桌面端自动通过内部安全写入复制目录路径（不污染剪贴板历史）并给出提示；Windows CLI 启动改用 UTF-16LE Base64 `-EncodedCommand` 兼容 Windows Terminal（`wt.exe`）与 PowerShell，杜绝分号拆窗与特殊路径转义问题。
+- **macOS 搜索面板自由拖动、按屏独立记忆位置与双击标题栏一键归位（PR #42）**：
+  - 支持拖动搜索框顶部背景调整位置，并按不同显示器独立保存记忆（切换外接屏/内置屏互不串位、单屏双击顶部 `56pt` 空白标题栏仅归位当前屏幕，且不误吞首行结果双击），同时仅对真实交互拖动去抖持久化，杜绝离屏或系统窗口重排误写。
+
 ## 0.9.1-rc.1（build 64）
 
 - **修复 Windows 主框输入无响应 P0 回归、8 语键名透出与底栏点击防抖**：

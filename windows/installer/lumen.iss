@@ -4,7 +4,7 @@
 ;   ISCC.exe /DMyAppVersion=0.8.0 /DMySourceExe=..\target\release\lumen-win.exe /DMyOutputDir=..\dist lumen.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.9.1-rc.1"
+  #define MyAppVersion "0.9.1-rc.2"
 #endif
 
 #ifndef MySourceExe

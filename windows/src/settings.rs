@@ -13,6 +13,34 @@ pub const MIN_CLIPBOARD_LIMIT: usize = 20;
 pub const MAX_CLIPBOARD_LIMIT: usize = 1000;
 pub const DEFAULT_CLIPBOARD_LIMIT: usize = 200;
 
+/// Persisted top-left launcher position for a single monitor key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedPanelPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// User-defined custom web quicklink (`keyword <query>` or `keyword`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomQuicklink {
+    pub id: String,
+    pub name: String,
+    pub keyword: String,
+    pub url_template: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// User-pinned application surfaced in the empty-panel home list.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PinnedApp {
+    pub name: String,
+    pub path: PathBuf,
+}
+
 /// Release channel used when checking for Windows updates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -180,6 +208,12 @@ pub struct WinSettings {
     pub explorer_quicklook_enabled: bool,
     #[serde(default)]
     pub show_recent_files: bool,
+    #[serde(default)]
+    pub saved_panel_positions: BTreeMap<String, SavedPanelPosition>,
+    #[serde(default)]
+    pub custom_quicklinks: Vec<CustomQuicklink>,
+    #[serde(default)]
+    pub pinned_apps: Vec<PinnedApp>,
 }
 
 impl Default for WinSettings {
@@ -211,6 +245,9 @@ impl Default for WinSettings {
             update_channel: UpdateChannel::Stable,
             explorer_quicklook_enabled: true,
             show_recent_files: false,
+            saved_panel_positions: BTreeMap::new(),
+            custom_quicklinks: Vec::new(),
+            pinned_apps: Vec::new(),
         }
     }
 }
@@ -272,6 +309,56 @@ impl WinSettings {
         };
         self.local_openai_model = self.local_openai_model.trim().to_string();
         self.gemma_mirror = normalize_gemma_mirror(&self.gemma_mirror).to_string();
+
+        let mut cleaned_links = Vec::with_capacity(self.custom_quicklinks.len());
+        let mut seen_link_keys = std::collections::HashSet::new();
+        for mut link in std::mem::take(&mut self.custom_quicklinks) {
+            let Some(kw) = normalize_quicklink_keyword(&link.keyword) else {
+                continue;
+            };
+            let Ok(url) = validate_quicklink_url_template(&link.url_template) else {
+                continue;
+            };
+            link.keyword = kw.clone();
+            link.url_template = url.clone();
+            let trimmed_name = link.name.trim().to_string();
+            link.name = if trimmed_name.is_empty() {
+                kw.clone()
+            } else {
+                trimmed_name
+            };
+            if link.id.trim().is_empty() {
+                link.id = next_quicklink_id(&cleaned_links, &link.name, &kw);
+            } else {
+                link.id = link.id.trim().to_string();
+            }
+            if seen_link_keys.insert((kw, url)) {
+                cleaned_links.push(link);
+            }
+        }
+        self.custom_quicklinks = cleaned_links;
+
+        let mut cleaned_apps = Vec::with_capacity(self.pinned_apps.len());
+        let mut seen_app_paths = std::collections::HashSet::new();
+        for mut app in std::mem::take(&mut self.pinned_apps) {
+            let raw = app.path.to_string_lossy().trim().to_string();
+            if raw.is_empty() {
+                continue;
+            }
+            let key = normalize_path_key(&raw);
+            if !seen_app_paths.insert(key) {
+                continue;
+            }
+            let trimmed_name = app.name.trim().to_string();
+            app.name = if trimmed_name.is_empty() {
+                raw.clone()
+            } else {
+                trimmed_name
+            };
+            app.path = PathBuf::from(raw);
+            cleaned_apps.push(app);
+        }
+        self.pinned_apps = cleaned_apps;
     }
 
     /// Normalizes an embedding backend identifier (`"local_openai"` or `"gemma"`).
@@ -487,6 +574,203 @@ impl WinSettings {
     /// Updates the default Enter action (`Open` vs `Reveal`) for file search results.
     pub fn set_default_file_action(&mut self, action: DefaultFileAction) {
         self.default_file_action = action;
+    }
+
+    /// Inserts or updates a validated custom web quicklink (`https://` or `http://` only).
+    pub fn upsert_custom_quicklink(
+        &mut self,
+        id: Option<&str>,
+        name: &str,
+        keyword: &str,
+        url_template: &str,
+        pinned: bool,
+    ) -> Result<CustomQuicklink> {
+        let norm_kw = normalize_quicklink_keyword(keyword)
+            .ok_or_else(|| anyhow::anyhow!("Quicklink keyword must be non-empty without spaces"))?;
+        let valid_url = validate_quicklink_url_template(url_template)?;
+        let trimmed_name = name.trim();
+        let display_name = if trimmed_name.is_empty() {
+            norm_kw.clone()
+        } else {
+            trimmed_name.to_string()
+        };
+
+        let existing_id = id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(target_id) = existing_id
+            && let Some(pos) = self
+                .custom_quicklinks
+                .iter()
+                .position(|q| q.id == target_id)
+        {
+            if self
+                .custom_quicklinks
+                .iter()
+                .any(|q| q.id != target_id && q.keyword.eq_ignore_ascii_case(&norm_kw))
+            {
+                anyhow::bail!("A custom quicklink with keyword '{norm_kw}' already exists");
+            }
+            let slot = &mut self.custom_quicklinks[pos];
+            slot.name = display_name;
+            slot.keyword = norm_kw;
+            slot.url_template = valid_url;
+            slot.pinned = pinned;
+            return Ok(slot.clone());
+        }
+
+        if self
+            .custom_quicklinks
+            .iter()
+            .any(|q| q.keyword.eq_ignore_ascii_case(&norm_kw))
+        {
+            anyhow::bail!("A custom quicklink with keyword '{norm_kw}' already exists");
+        }
+
+        let resolved_id = existing_id
+            .map(str::to_string)
+            .unwrap_or_else(|| next_quicklink_id(&self.custom_quicklinks, &display_name, &norm_kw));
+        let entry = CustomQuicklink {
+            id: resolved_id,
+            name: display_name,
+            keyword: norm_kw,
+            url_template: valid_url,
+            pinned,
+        };
+        self.custom_quicklinks.push(entry.clone());
+        Ok(entry)
+    }
+
+    /// Deletes a custom web quicklink by `id`.
+    pub fn delete_custom_quicklink(&mut self, id: &str) -> bool {
+        let before = self.custom_quicklinks.len();
+        self.custom_quicklinks.retain(|q| q.id != id);
+        self.custom_quicklinks.len() < before
+    }
+
+    /// Toggles the `pinned` state of a custom quicklink by `id`.
+    pub fn toggle_custom_quicklink_pin(&mut self, id: &str) -> Option<bool> {
+        let slot = self.custom_quicklinks.iter_mut().find(|q| q.id == id)?;
+        slot.pinned = !slot.pinned;
+        Some(slot.pinned)
+    }
+
+    /// Pins an application (`name` + `path`) for empty-panel home access.
+    pub fn pin_app(&mut self, name: &str, path: PathBuf) -> bool {
+        let raw = path.to_string_lossy().trim().to_string();
+        if raw.is_empty() {
+            return false;
+        }
+        let target_key = normalize_path_key(&raw);
+        let trimmed_name = name.trim();
+        let display_name = if trimmed_name.is_empty() {
+            raw.clone()
+        } else {
+            trimmed_name.to_string()
+        };
+        if let Some(existing) = self
+            .pinned_apps
+            .iter_mut()
+            .find(|app| normalize_path_key(&app.path.to_string_lossy()) == target_key)
+        {
+            existing.name = display_name;
+            existing.path = PathBuf::from(raw);
+            return true;
+        }
+        self.pinned_apps.push(PinnedApp {
+            name: display_name,
+            path: PathBuf::from(raw),
+        });
+        true
+    }
+
+    /// Unpins an application matching `path`.
+    pub fn unpin_app(&mut self, path: &Path) -> bool {
+        let target_key = normalize_path_key(&path.to_string_lossy());
+        if target_key.is_empty() {
+            return false;
+        }
+        let before = self.pinned_apps.len();
+        self.pinned_apps
+            .retain(|app| normalize_path_key(&app.path.to_string_lossy()) != target_key);
+        self.pinned_apps.len() < before
+    }
+
+    /// Returns whether `path` is currently pinned in `pinned_apps`.
+    pub fn is_app_pinned(&self, path: &Path) -> bool {
+        let target_key = normalize_path_key(&path.to_string_lossy());
+        !target_key.is_empty()
+            && self
+                .pinned_apps
+                .iter()
+                .any(|app| normalize_path_key(&app.path.to_string_lossy()) == target_key)
+    }
+}
+
+/// Validates that a custom quicklink URL template uses strictly `https://` or `http://`
+/// with a non-empty host and no whitespace, control characters, or HTML delimiters.
+pub fn validate_quicklink_url_template(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Quicklink URL cannot be empty");
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>'))
+    {
+        anyhow::bail!("Quicklink URL contains invalid whitespace or control characters");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .ok_or_else(|| anyhow::anyhow!("Quicklink URL must use https:// or http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || host.starts_with('.') {
+        anyhow::bail!("Quicklink URL must include a valid host");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Normalizes a custom quicklink trigger keyword (trimmed, ASCII-lowercased, no spaces).
+pub fn normalize_quicklink_keyword(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '\\')
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn next_quicklink_id(existing: &[CustomQuicklink], name: &str, keyword: &str) -> String {
+    let seed = if keyword.is_empty() { name } else { keyword };
+    let slug: String = seed
+        .trim()
+        .chars()
+        .filter_map(|c| {
+            if c.is_ascii_alphanumeric() {
+                Some(c.to_ascii_lowercase())
+            } else if c == ' ' || c == '-' || c == '_' {
+                Some('-')
+            } else {
+                None
+            }
+        })
+        .collect();
+    let base = slug.trim_matches('-');
+    let prefix = if base.is_empty() { "quicklink" } else { base };
+    if !existing.iter().any(|q| q.id == prefix) {
+        return prefix.to_string();
+    }
+    let mut idx = 2usize;
+    loop {
+        let candidate = format!("{prefix}-{idx}");
+        if !existing.iter().any(|q| q.id == candidate) {
+            return candidate;
+        }
+        idx += 1;
     }
 }
 
@@ -1064,6 +1348,132 @@ mod tests {
         updated.save(&path).expect("save false");
         let reloaded = WinSettings::load(&path).expect("reload false");
         assert!(!reloaded.explorer_quicklook_enabled);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_panel_positions_default_empty_and_roundtrip_per_monitor() {
+        assert!(WinSettings::default().saved_panel_positions.is_empty());
+
+        let dir = unique_temp_dir("panel-positions");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        fs::write(&path, r#"{"theme_mode":"dark"}"#).unwrap();
+        let mut loaded = WinSettings::load(&path).expect("load legacy without positions");
+        assert!(loaded.saved_panel_positions.is_empty());
+
+        loaded.saved_panel_positions.insert(
+            r"display:\\.\DISPLAY1".to_string(),
+            SavedPanelPosition { x: 240, y: 180 },
+        );
+        loaded.saved_panel_positions.insert(
+            r"display:\\.\DISPLAY2".to_string(),
+            SavedPanelPosition { x: 2100, y: 140 },
+        );
+        loaded.save(&path).expect("save panel positions");
+
+        let reloaded = WinSettings::load(&path).expect("reload panel positions");
+        assert_eq!(reloaded.saved_panel_positions.len(), 2);
+        assert_eq!(
+            reloaded.saved_panel_positions.get(r"display:\\.\DISPLAY1"),
+            Some(&SavedPanelPosition { x: 240, y: 180 })
+        );
+        assert_eq!(
+            reloaded.saved_panel_positions.get(r"display:\\.\DISPLAY2"),
+            Some(&SavedPanelPosition { x: 2100, y: 140 })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_quicklinks_validate_schemes_crud_and_pinned_apps_roundtrip() {
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "cmd:/c calc",
+            "ms-msdt:id PCWDiagnostic",
+            "https://",
+            "https://.invalid",
+            "https://example.com/q?a=1 2",
+            "https://example.com/\nfoo",
+        ] {
+            assert!(
+                validate_quicklink_url_template(bad).is_err(),
+                "expected rejection for `{bad}`"
+            );
+        }
+
+        assert_eq!(
+            validate_quicklink_url_template("  https://docs.rs/releases/latest?q={query}  ")
+                .unwrap(),
+            "https://docs.rs/releases/latest?q={query}"
+        );
+        assert_eq!(
+            validate_quicklink_url_template("http://localhost:3000/items/{query}").unwrap(),
+            "http://localhost:3000/items/{query}"
+        );
+
+        let dir = unique_temp_dir("custom-quicklinks-pins");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        let mut settings = WinSettings::default();
+        let created = settings
+            .upsert_custom_quicklink(
+                None,
+                "Rust Docs",
+                " RS ",
+                "https://docs.rs/releases/latest?q={query}",
+                true,
+            )
+            .expect("create quicklink");
+        assert_eq!(created.keyword, "rs");
+        assert!(created.pinned);
+
+        assert!(
+            settings
+                .upsert_custom_quicklink(None, "Duplicate", "rs", "https://example.com", false)
+                .is_err()
+        );
+        assert!(
+            settings
+                .upsert_custom_quicklink(None, "Evil", "bad", "javascript:alert(1)", false)
+                .is_err()
+        );
+
+        assert_eq!(
+            settings.toggle_custom_quicklink_pin(&created.id),
+            Some(false)
+        );
+        assert!(!settings.custom_quicklinks[0].pinned);
+        assert_eq!(
+            settings.toggle_custom_quicklink_pin(&created.id),
+            Some(true)
+        );
+
+        assert!(settings.pin_app("Notepad", PathBuf::from(r"C:\Windows\System32\notepad.exe")));
+        assert!(settings.pin_app(
+            "Notepad Updated",
+            PathBuf::from("c:/windows/system32/notepad.exe/")
+        ));
+        assert_eq!(settings.pinned_apps.len(), 1);
+        assert_eq!(settings.pinned_apps[0].name, "Notepad Updated");
+        assert!(settings.is_app_pinned(Path::new(r"C:\Windows\System32\notepad.exe")));
+
+        settings.save(&path).expect("save quicklinks and pins");
+        let mut reloaded = WinSettings::load(&path).expect("reload quicklinks and pins");
+        assert_eq!(reloaded.custom_quicklinks.len(), 1);
+        assert_eq!(reloaded.custom_quicklinks[0].keyword, "rs");
+        assert_eq!(reloaded.pinned_apps.len(), 1);
+        assert!(reloaded.unpin_app(Path::new(r"C:\Windows\System32\notepad.exe")));
+        assert!(reloaded.pinned_apps.is_empty());
+        assert!(reloaded.delete_custom_quicklink(&created.id));
+        assert!(reloaded.custom_quicklinks.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

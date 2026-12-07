@@ -243,6 +243,14 @@
     folderAliasesList: document.getElementById("folder-aliases-list"),
     qsPickPinBtn: document.getElementById("qs-pick-pin-btn"),
     quickSwitchList: document.getElementById("quick-switch-list"),
+    customQuicklinkForm: document.getElementById("custom-quicklink-form"),
+    qlNameInput: document.getElementById("ql-name-input"),
+    qlKeywordInput: document.getElementById("ql-keyword-input"),
+    qlUrlInput: document.getElementById("ql-url-input"),
+    qlPinCheck: document.getElementById("ql-pin-check"),
+    qlCancelBtn: document.getElementById("ql-cancel-btn"),
+    customQuicklinksList: document.getElementById("custom-quicklinks-list"),
+    pinnedAppsList: document.getElementById("pinned-apps-list"),
     snippetFormHeading: document.getElementById("snippet-form-heading"),
     snippetForm: document.getElementById("snippet-form"),
     snippetAliasInput: document.getElementById("snippet-alias-input"),
@@ -330,6 +338,9 @@
     hotkey_vk: 0x20,
     folder_aliases: {},
     quick_switch_folders: [],
+    custom_quicklinks: [],
+    pinned_apps: [],
+    backdrop_active: false,
     clipboard_enabled: true,
     clipboard_limit: 200,
     clipboard_items: [],
@@ -415,6 +426,7 @@
   let confirmClearClipboard = false;
   let editingProviderId = null;
   let editingSnippetId = null;
+  let editingQuicklinkId = null;
   let localOpenAiDisclosureTouched = false;
   let clipboardDebounceTimer = null;
   let toastTimer = null;
@@ -701,6 +713,7 @@
     } else {
       dom.root.classList.remove("dark", "theme-light");
     }
+    dom.root.classList.toggle("backdrop-active", Boolean(snapshot.backdrop_active));
 
     applyLocale();
   }
@@ -2079,6 +2092,142 @@
         dom.quickSwitchList.appendChild(row);
       }
     }
+
+    if (dom.customQuicklinksList) {
+      const links = Array.isArray(snapshot.custom_quicklinks) ? snapshot.custom_quicklinks : [];
+      dom.customQuicklinksList.textContent = "";
+      if (links.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty-note";
+        empty.textContent = tKey("ui.no_quicklinks_yet_1defd5");
+        dom.customQuicklinksList.appendChild(empty);
+      } else {
+        for (const ql of links) {
+          const row = document.createElement("div");
+          row.className = "list-item";
+
+          const main = document.createElement("div");
+          main.className = "list-item-main";
+          const top = document.createElement("div");
+          top.className = "list-item-top";
+
+          const name = document.createElement("span");
+          name.className = "list-item-title";
+          name.textContent = ql.name || ql.keyword;
+          top.appendChild(name);
+
+          const kwBadge = document.createElement("span");
+          kwBadge.className = "badge badge-accent";
+          kwBadge.textContent = ql.keyword;
+          top.appendChild(kwBadge);
+
+          if (ql.pinned) {
+            const pinBadge = document.createElement("span");
+            pinBadge.className = "badge";
+            pinBadge.textContent = tKey("apps.pinned_badge");
+            top.appendChild(pinBadge);
+          }
+
+          main.appendChild(top);
+          const sub = document.createElement("div");
+          sub.className = "mono-path";
+          sub.textContent = ql.url_template;
+          main.appendChild(sub);
+          row.appendChild(main);
+
+          const actions = document.createElement("div");
+          actions.className = "btn-row";
+
+          const pinBtn = document.createElement("button");
+          pinBtn.type = "button";
+          pinBtn.className = "btn btn-secondary btn-sm";
+          pinBtn.textContent = ql.pinned ? tKey("clipboard.unpin_2eba6a") : tKey("clipboard.pin_9c9184");
+          pinBtn.addEventListener("click", () => {
+            postToHost({ type: "toggle_custom_quicklink_pin", id: ql.id });
+          });
+          actions.appendChild(pinBtn);
+
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "btn btn-secondary btn-sm";
+          editBtn.textContent = tKey("ui.edit_530164");
+          editBtn.addEventListener("click", () => {
+            loadQuicklinkIntoForm(ql);
+          });
+          actions.appendChild(editBtn);
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "btn btn-danger btn-sm";
+          delBtn.textContent = tKey("ui.remove_e96390");
+          delBtn.addEventListener("click", () => {
+            if (editingQuicklinkId === ql.id) {
+              resetQuicklinkForm();
+            }
+            postToHost({ type: "delete_custom_quicklink", id: ql.id });
+          });
+          actions.appendChild(delBtn);
+
+          row.appendChild(actions);
+          dom.customQuicklinksList.appendChild(row);
+        }
+      }
+    }
+
+    if (dom.pinnedAppsList) {
+      const pinnedApps = Array.isArray(snapshot.pinned_apps) ? snapshot.pinned_apps : [];
+      dom.pinnedAppsList.textContent = "";
+      if (pinnedApps.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty-note";
+        empty.textContent = tKey("apps.no_pinned_apps");
+        dom.pinnedAppsList.appendChild(empty);
+      } else {
+        for (const app of pinnedApps) {
+          const row = document.createElement("div");
+          row.className = "list-item";
+
+          const main = document.createElement("div");
+          main.className = "list-item-main";
+          const top = document.createElement("div");
+          top.className = "list-item-top";
+          const title = document.createElement("span");
+          title.className = "list-item-title";
+          title.textContent = app.name || app.path;
+          top.appendChild(title);
+          main.appendChild(top);
+          const sub = document.createElement("div");
+          sub.className = "mono-path";
+          sub.textContent = app.path;
+          main.appendChild(sub);
+          row.appendChild(main);
+
+          const unpinBtn = document.createElement("button");
+          unpinBtn.type = "button";
+          unpinBtn.className = "btn btn-secondary btn-sm";
+          unpinBtn.textContent = tKey("clipboard.unpin_2eba6a");
+          unpinBtn.addEventListener("click", () => {
+            postToHost({ type: "unpin_app", path: app.path });
+          });
+          row.appendChild(unpinBtn);
+          dom.pinnedAppsList.appendChild(row);
+        }
+      }
+    }
+  }
+
+  function loadQuicklinkIntoForm(ql) {
+    editingQuicklinkId = ql ? ql.id : null;
+    if (dom.qlNameInput) dom.qlNameInput.value = ql ? ql.name || "" : "";
+    if (dom.qlKeywordInput) dom.qlKeywordInput.value = ql ? ql.keyword || "" : "";
+    if (dom.qlUrlInput) dom.qlUrlInput.value = ql ? ql.url_template || "" : "";
+    if (dom.qlPinCheck) dom.qlPinCheck.checked = Boolean(ql && ql.pinned);
+    if (dom.qlCancelBtn) dom.qlCancelBtn.hidden = !editingQuicklinkId;
+    if (ql && dom.qlNameInput) dom.qlNameInput.focus();
+  }
+
+  function resetQuicklinkForm() {
+    loadQuicklinkIntoForm(null);
   }
 
   function updateSnippetPreview() {
@@ -3199,6 +3348,35 @@
     dom.qsPickPinBtn.addEventListener("click", () => {
       postToHost({ type: "pick_folder_for", target: "quick_switch" });
     });
+
+    if (dom.qlCancelBtn) {
+      dom.qlCancelBtn.addEventListener("click", () => {
+        resetQuicklinkForm();
+      });
+    }
+
+    if (dom.customQuicklinkForm) {
+      dom.customQuicklinkForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const name = dom.qlNameInput ? dom.qlNameInput.value.trim() : "";
+        const keyword = dom.qlKeywordInput ? dom.qlKeywordInput.value.trim() : "";
+        const urlTemplate = dom.qlUrlInput ? dom.qlUrlInput.value.trim() : "";
+        const pinned = Boolean(dom.qlPinCheck && dom.qlPinCheck.checked);
+        if (!name || !keyword || !urlTemplate) {
+          showToast(tKey("quicklinks.required_fields"), true);
+          return;
+        }
+        postToHost({
+          type: "save_custom_quicklink",
+          id: editingQuicklinkId,
+          name,
+          keyword,
+          url_template: urlTemplate,
+          pinned,
+        });
+        resetQuicklinkForm();
+      });
+    }
 
     // Snippets
     document.querySelectorAll(".var-chip").forEach((chip) => {

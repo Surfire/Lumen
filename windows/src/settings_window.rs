@@ -74,6 +74,7 @@ struct SettingsWindowInner {
     #[cfg(windows)]
     webview: RefCell<Option<crate::webview::WebViewHost>>,
     dark_mode: Cell<bool>,
+    backdrop_active: Cell<bool>,
     title: RefCell<String>,
     #[cfg(windows)]
     big_icon: Cell<isize>,
@@ -107,12 +108,23 @@ impl SettingsWindow {
         }
     }
 
-    /// Updates DWM immersive dark mode on the Settings window if already created.
+    /// Returns whether Windows 11 Mica backdrop is currently active on the Settings window.
+    pub fn is_backdrop_active(&self) -> bool {
+        self.inner.backdrop_active.get()
+    }
+
+    /// Updates DWM immersive dark mode and Mica backdrop on the Settings window if already created.
     pub fn set_dark_mode(&self, dark_mode: bool) {
         self.inner.dark_mode.set(dark_mode);
         #[cfg(windows)]
         if let Some(hwnd) = self.hwnd() {
-            windows_impl::apply_window_theme_and_corners(hwnd, dark_mode);
+            let active = windows_impl::apply_window_theme_and_corners(hwnd, dark_mode);
+            self.inner.backdrop_active.set(active);
+            if let Ok(guard) = self.inner.webview.try_borrow()
+                && let Some(wv) = guard.as_ref()
+            {
+                wv.set_transparent_background(active);
+            }
         }
     }
 
@@ -242,13 +254,11 @@ mod windows_impl {
         ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
         RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
     };
-    use windows::Win32::Graphics::Dwm::{
-        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
-    };
+    use windows::Win32::Graphics::Dwm::DWMSBT_MAINWINDOW;
     use windows::Win32::Graphics::Gdi::{
-        COLOR_WINDOW, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromPoint, MonitorFromWindow,
+        BLACK_BRUSH, BeginPaint, COLOR_WINDOW, EndPaint, FillRect, GetMonitorInfoW, GetStockObject,
+        HBRUSH, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+        PAINTSTRUCT,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -266,8 +276,9 @@ mod windows_impl {
         MINMAXINFO, PostMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
         SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-        WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCCREATE, WM_NCDESTROY, WM_SETFOCUS,
-        WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+        WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCCREATE, WM_NCDESTROY,
+        WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN,
+        WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{Error, HRESULT, HSTRING, PWSTR, w};
 
@@ -313,23 +324,11 @@ mod windows_impl {
         }
     }
 
-    pub fn apply_window_theme_and_corners(hwnd: HWND, dark_mode: bool) {
-        let corner = DWMWCP_ROUND;
-        let dark_val: i32 = i32::from(dark_mode);
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
-                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&dark_val as *const i32).cast(),
-                std::mem::size_of::<i32>() as u32,
-            );
-            if IsWindowVisible(hwnd).as_bool() {
+    pub fn apply_window_theme_and_corners(hwnd: HWND, dark_mode: bool) -> bool {
+        let backdrop_active =
+            crate::shell::apply_dwm_window_theme_and_backdrop(hwnd, dark_mode, DWMSBT_MAINWINDOW);
+        if unsafe { IsWindowVisible(hwnd).as_bool() } {
+            unsafe {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -341,6 +340,7 @@ mod windows_impl {
                 );
             }
         }
+        backdrop_active
     }
 
     fn ensure_window_class(hinstance: HINSTANCE) -> Result<()> {
@@ -450,7 +450,8 @@ mod windows_impl {
             unsafe {
                 let _ = SetWindowTextW(existing, &title_h);
             }
-            apply_window_theme_and_corners(existing, dark_mode);
+            let active = apply_window_theme_and_corners(existing, dark_mode);
+            inner.backdrop_active.set(active);
             existing
         } else {
             let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
@@ -512,7 +513,8 @@ mod windows_impl {
                 }
             }
 
-            apply_window_theme_and_corners(created, dark_mode);
+            let active = apply_window_theme_and_corners(created, dark_mode);
+            inner.backdrop_active.set(active);
 
             let actual_dpi = unsafe { GetDpiForWindow(created) }.max(96);
             if actual_dpi != initial_dpi {
@@ -537,16 +539,20 @@ mod windows_impl {
                 user_data_dir: user_data_dir.to_path_buf(),
                 initial_url: url,
                 enable_web_messages: true,
+                transparent_background: inner.backdrop_active.get(),
                 registry,
                 inbound_tx,
                 notify_msg,
             })
             .context("create Settings WebView2 host")?;
             *inner.webview.borrow_mut() = Some(host);
-        } else if let Some(wv) = inner.webview.borrow().as_ref()
-            && tab.is_some()
-        {
-            let _ = wv.navigate(&url);
+        } else {
+            if let Some(wv) = inner.webview.borrow().as_ref() {
+                wv.set_transparent_background(inner.backdrop_active.get());
+                if tab.is_some() {
+                    let _ = wv.navigate(&url);
+                }
+            }
         }
 
         let mut client = RECT::default();
@@ -604,6 +610,34 @@ mod windows_impl {
         let inner = unsafe { Rc::from_raw(ptr) };
 
         match msg {
+            WM_ERASEBKGND => {
+                if inner.backdrop_active.get() {
+                    let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                    let mut rect = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut rect);
+                        let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                        let _ = FillRect(hdc, &rect, black);
+                    }
+                    return LRESULT(1);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_PAINT => {
+                if inner.backdrop_active.get() {
+                    let mut ps = PAINTSTRUCT::default();
+                    unsafe {
+                        let hdc = BeginPaint(hwnd, &mut ps);
+                        if !hdc.is_invalid() {
+                            let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                            let _ = FillRect(hdc, &ps.rcPaint, black);
+                        }
+                        let _ = EndPaint(hwnd, &ps);
+                    }
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_CLOSE => {
                 if let Ok(guard) = inner.webview.try_borrow()
                     && let Some(wv) = guard.as_ref()

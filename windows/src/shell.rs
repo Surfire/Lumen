@@ -1,7 +1,7 @@
 //! Win32 panel window lifecycle, DPI positioning, and host message loop.
 
 use crate::actions::{
-    ActionOutcome, activate_result_localized, build_context_actions_for_locale,
+    ActionOutcome, activate_result_localized, build_context_actions_for_locale_with_pin,
     build_open_in_ai_submenu_for_locale, execute_action_localized, extract_copy_name,
     format_copied_toast,
 };
@@ -33,7 +33,7 @@ use crate::preview::{
 use crate::protocol::{
     ContentScopePreviewView, ContextActionItem, ExternalVolumeView, FileDiagnosisView,
     FileDialogBanner, HostToUi, HotKeyStatusView, ImageOcrStatusView, IndexScopeView,
-    LocalGemmaStatusView, MftStatusView, MftVolumeView, OverlayState, PanelGeometry,
+    LocalGemmaStatusView, MftStatusView, MftVolumeView, OverlayState, PanelGeometry, PinnedAppView,
     PreviewUiState, QuickSwitchFolder, RagCitationView, ResultKind, ResultRow, ScopeBreadcrumb,
     ScriptOutputView, SettingsSnapshot, TranslationProviderView, TranslationStateView, UiToHost,
     UpdateStatusView,
@@ -50,7 +50,10 @@ use crate::security::SecretStore;
 use crate::selection::{
     CapturedContext, SelectionAdapter, SelectionProbe, capture_context_with_fallback,
 };
-use crate::settings::{UpdateChannel, WinSettings, get_launch_at_login};
+use crate::settings::{
+    SavedPanelPosition, UpdateChannel, WinSettings, get_launch_at_login,
+    normalize_quicklink_keyword, validate_quicklink_url_template,
+};
 use crate::snippets::{SnippetLibrary, expand_template_now};
 #[cfg(windows)]
 use crate::translation::stream_prompt_grounded;
@@ -314,6 +317,11 @@ pub enum HostEffect {
         path: PathBuf,
         is_dir: bool,
     },
+    StartPanelDrag,
+    ResetPanelPosition,
+    StartFileDrag {
+        path: PathBuf,
+    },
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -438,6 +446,8 @@ pub struct HostCore {
     update_cancel: Arc<AtomicBool>,
     last_update_check_at: Option<u64>,
     settings_window_visible: bool,
+    backdrop_active: bool,
+    settings_backdrop_active: bool,
 }
 
 impl HostCore {
@@ -620,6 +630,8 @@ impl HostCore {
             update_cancel: Arc::new(AtomicBool::new(false)),
             last_update_check_at: None,
             settings_window_visible: true,
+            backdrop_active: false,
+            settings_backdrop_active: false,
         };
         core.sync_engine_embedding_config();
         core.refresh_results();
@@ -673,6 +685,44 @@ impl HostCore {
     pub fn set_settings_window_visible(&mut self, visible: bool) {
         self.settings_window_visible = visible;
         self.engine.set_settings_visible(visible);
+    }
+
+    pub fn set_backdrop_active(&mut self, active: bool) {
+        self.backdrop_active = active;
+    }
+
+    pub fn set_settings_backdrop_active(&mut self, active: bool) {
+        self.settings_backdrop_active = active;
+    }
+
+    pub fn saved_panel_position(&self, monitor_key: &str) -> Option<(i32, i32)> {
+        self.settings
+            .saved_panel_positions
+            .get(monitor_key)
+            .map(|p| (p.x, p.y))
+    }
+
+    pub fn save_panel_position(&mut self, monitor_key: &str, x: i32, y: i32) -> Vec<HostEffect> {
+        if monitor_key.trim().is_empty() {
+            return Vec::new();
+        }
+        self.settings
+            .saved_panel_positions
+            .insert(monitor_key.to_string(), SavedPanelPosition { x, y });
+        self.persist_settings()
+    }
+
+    pub fn clear_panel_position(&mut self, monitor_key: &str) -> Vec<HostEffect> {
+        if self
+            .settings
+            .saved_panel_positions
+            .remove(monitor_key)
+            .is_some()
+        {
+            self.persist_settings()
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn handle_hotkey_rebind_failed(
@@ -1263,6 +1313,7 @@ impl HostCore {
             pinned_snippets: self.snippets.pinned_views(),
             theme_mode: self.settings.theme_mode.clone(),
             clipboard_items,
+            backdrop_active: self.backdrop_active,
         }
     }
 
@@ -1410,6 +1461,17 @@ impl HostCore {
             update_channel: self.settings.update_channel,
             update_status: self.update_status.clone(),
             last_update_check_at: self.last_update_check_at,
+            custom_quicklinks: self.settings.custom_quicklinks.clone(),
+            pinned_apps: self
+                .settings
+                .pinned_apps
+                .iter()
+                .map(|app| PinnedAppView {
+                    name: app.name.clone(),
+                    path: app.path.to_string_lossy().into_owned(),
+                })
+                .collect(),
+            backdrop_active: self.settings_backdrop_active,
         }
     }
 
@@ -2233,6 +2295,21 @@ impl HostCore {
                 script_id,
                 argument,
             } => self.handle_submit_script_argument(&script_id, argument),
+            UiToHost::StartPanelDrag => vec![HostEffect::StartPanelDrag],
+            UiToHost::ResetPanelPosition => vec![HostEffect::ResetPanelPosition],
+            UiToHost::StartFileDrag { index } => self.handle_start_file_drag(index),
+            UiToHost::SaveCustomQuicklink {
+                id,
+                name,
+                keyword,
+                url_template,
+                pinned,
+            } => self.handle_save_custom_quicklink(id, name, keyword, url_template, pinned),
+            UiToHost::DeleteCustomQuicklink { id } => self.handle_delete_custom_quicklink(&id),
+            UiToHost::ToggleCustomQuicklinkPin { id } => {
+                self.handle_toggle_custom_quicklink_pin(&id)
+            }
+            UiToHost::UnpinApp { path } => self.handle_unpin_app(&path),
         }
     }
 
@@ -2525,10 +2602,16 @@ impl HostCore {
             return Vec::new();
         };
         self.selected_index = index;
-        let items = build_context_actions_for_locale(
+        let app_pinned = row.kind == ResultKind::App
+            && row
+                .path
+                .as_deref()
+                .is_some_and(|p| self.settings.is_app_pinned(Path::new(p)));
+        let items = build_context_actions_for_locale_with_pin(
             &row,
             self.settings.default_file_action,
             self.locale(),
+            app_pinned,
         );
         if items.is_empty() {
             return Vec::new();
@@ -2632,6 +2715,42 @@ impl HostCore {
                 effects.push(self.state_update_effect());
                 effects.push(toast_error(
                     self.t("文件夹路径不能为空", "Folder path cannot be empty"),
+                ));
+            }
+            effects.push(HostEffect::ResizePanel);
+            return effects;
+        }
+        if action_id == "pin_app" || action_id == "unpin_app" {
+            let selected_app = self
+                .results
+                .get(self.selected_index)
+                .filter(|r| r.kind == ResultKind::App)
+                .cloned();
+            let app_path = selected_app
+                .as_ref()
+                .and_then(|r| r.path.clone())
+                .unwrap_or_else(|| path.clone());
+            let app_name = selected_app
+                .as_ref()
+                .map(|r| r.title.clone())
+                .unwrap_or_else(|| folder_display_name(&app_path));
+            if action_id == "pin_app" {
+                if self.settings.pin_app(&app_name, PathBuf::from(&app_path)) {
+                    effects.extend(self.persist_settings());
+                    self.refresh_results();
+                    effects.push(self.state_update_effect());
+                    effects.push(self.settings_snapshot_effect());
+                    effects.push(toast_info(
+                        crate::i18n::t(self.locale(), "apps.pinned_toast").to_string(),
+                    ));
+                }
+            } else if self.settings.unpin_app(Path::new(&app_path)) {
+                effects.extend(self.persist_settings());
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(
+                    crate::i18n::t(self.locale(), "apps.unpinned_toast").to_string(),
                 ));
             }
             effects.push(HostEffect::ResizePanel);
@@ -4036,6 +4155,7 @@ impl HostCore {
         };
         let _ = bundle.dedupe();
         let mut imported_snips = 0usize;
+        let mut imported_quicklinks = 0usize;
         let mut imported_aliases = 0usize;
         let mut imported_scripts = 0usize;
         let mut skipped = 0usize;
@@ -4099,7 +4219,34 @@ impl HostCore {
         } else {
             skipped += bundle.scripts.len();
         }
-        skipped += bundle.quicklinks.len();
+
+        for ql in &bundle.quicklinks {
+            let Some(keyword) = normalize_quicklink_keyword(&ql.keyword) else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(url_template) = validate_quicklink_url_template(&ql.url_template) else {
+                skipped += 1;
+                continue;
+            };
+            let duplicate = self.settings.custom_quicklinks.iter().any(|existing| {
+                existing.keyword.eq_ignore_ascii_case(&keyword)
+                    || existing.url_template == url_template
+            });
+            if duplicate {
+                skipped += 1;
+                continue;
+            }
+            if self
+                .settings
+                .upsert_custom_quicklink(None, &ql.name, &keyword, &url_template, false)
+                .is_ok()
+            {
+                imported_quicklinks += 1;
+            } else {
+                skipped += 1;
+            }
+        }
 
         let mut effects = self.persist_settings();
         self.refresh_results();
@@ -4110,7 +4257,7 @@ impl HostCore {
             "migration.summary",
             &[
                 ("snippets", &imported_snips.to_string()),
-                ("quicklinks", "0"),
+                ("quicklinks", &imported_quicklinks.to_string()),
                 ("aliases", &imported_aliases.to_string()),
                 ("scripts", &imported_scripts.to_string()),
                 ("skipped", &skipped.to_string()),
@@ -4140,7 +4287,16 @@ impl HostCore {
                     pinned: s.pinned_to_home,
                 })
                 .collect(),
-            quicklinks: Vec::new(),
+            quicklinks: self
+                .settings
+                .custom_quicklinks
+                .iter()
+                .map(|q| lumen::migrate::MigratedQuicklink {
+                    name: q.name.clone(),
+                    keyword: q.keyword.clone(),
+                    url_template: q.url_template.clone(),
+                })
+                .collect(),
             folder_aliases: self
                 .settings
                 .folder_aliases
@@ -4184,6 +4340,114 @@ impl HostCore {
             } else {
                 format!("Failed to save settings: {err}")
             })]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn handle_start_file_drag(&self, index: usize) -> Vec<HostEffect> {
+        let Some(row) = self.results.get(index) else {
+            return Vec::new();
+        };
+        if row.kind != ResultKind::File {
+            return Vec::new();
+        }
+        if row.availability.as_deref() == Some("placeholder") {
+            return vec![toast_error(
+                crate::i18n::t(self.locale(), "quicklinks.drag_cannot_cloud").to_string(),
+            )];
+        }
+        let Some(raw_path) = row.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+            return Vec::new();
+        };
+        match crate::drag_drop::validate_draggable_local_file(Path::new(raw_path)) {
+            Ok(clean_path) => vec![HostEffect::StartFileDrag { path: clean_path }],
+            Err(err) => vec![toast_error(err.to_string())],
+        }
+    }
+
+    fn handle_save_custom_quicklink(
+        &mut self,
+        id: Option<String>,
+        name: String,
+        keyword: String,
+        url_template: String,
+        pinned: bool,
+    ) -> Vec<HostEffect> {
+        match self.settings.upsert_custom_quicklink(
+            id.as_deref(),
+            &name,
+            &keyword,
+            &url_template,
+            pinned,
+        ) {
+            Ok(saved) => {
+                let mut effects = self.persist_settings();
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(crate::i18n::t_fmt(
+                    self.locale(),
+                    "quicklinks.saved_toast",
+                    &[("keyword", &saved.keyword)],
+                )));
+                effects
+            }
+            Err(err) => vec![
+                self.settings_snapshot_effect(),
+                toast_error(err.to_string()),
+            ],
+        }
+    }
+
+    fn handle_delete_custom_quicklink(&mut self, id: &str) -> Vec<HostEffect> {
+        if self.settings.delete_custom_quicklink(id) {
+            let mut effects = self.persist_settings();
+            self.refresh_results();
+            effects.push(self.state_update_effect());
+            effects.push(self.settings_snapshot_effect());
+            effects.push(toast_info(
+                crate::i18n::t(self.locale(), "quicklinks.deleted_toast").to_string(),
+            ));
+            effects
+        } else {
+            vec![toast_error(
+                crate::i18n::t(self.locale(), "quicklinks.not_found").to_string(),
+            )]
+        }
+    }
+
+    fn handle_toggle_custom_quicklink_pin(&mut self, id: &str) -> Vec<HostEffect> {
+        match self.settings.toggle_custom_quicklink_pin(id) {
+            Some(pinned) => {
+                let mut effects = self.persist_settings();
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                let key = if pinned {
+                    "quicklinks.pinned_toast"
+                } else {
+                    "quicklinks.unpinned_toast"
+                };
+                effects.push(toast_info(crate::i18n::t(self.locale(), key).to_string()));
+                effects
+            }
+            None => vec![toast_error(
+                crate::i18n::t(self.locale(), "quicklinks.not_found").to_string(),
+            )],
+        }
+    }
+
+    fn handle_unpin_app(&mut self, path: &str) -> Vec<HostEffect> {
+        if self.settings.unpin_app(Path::new(path)) {
+            let mut effects = self.persist_settings();
+            self.refresh_results();
+            effects.push(self.state_update_effect());
+            effects.push(self.settings_snapshot_effect());
+            effects.push(toast_info(
+                crate::i18n::t(self.locale(), "apps.unpinned_toast").to_string(),
+            ));
+            effects
         } else {
             Vec::new()
         }
@@ -5463,12 +5727,47 @@ pub fn compute_panel_window_rect(
     (x, y, phys_w, phys_h)
 }
 
+/// Computes `(x, y, width, height)` in physical pixels inside `work_area` `(left, top, right, bottom)`,
+/// restoring `saved_pos` (clamped inside `work_area`) when present or defaulting to centered placement.
+pub fn compute_restored_panel_rect(
+    work_area: (i32, i32, i32, i32),
+    saved_pos: Option<(i32, i32)>,
+    logical_size: (i32, i32),
+    dpi: u32,
+) -> (i32, i32, i32, i32) {
+    let (default_x, default_y, phys_w, phys_h) =
+        compute_panel_window_rect(work_area, logical_size, dpi);
+    let Some((saved_x, saved_y)) = saved_pos else {
+        return (default_x, default_y, phys_w, phys_h);
+    };
+    let (left, top, right, bottom) = work_area;
+    let max_x = (right - phys_w).max(left);
+    let max_y = (bottom - phys_h).max(top);
+    (
+        saved_x.clamp(left, max_x),
+        saved_y.clamp(top, max_y),
+        phys_w,
+        phys_h,
+    )
+}
+
+/// Normalizes a monitor device name or fallback frame into a stable per-monitor position key.
+pub fn format_monitor_key(device_name: &str, monitor_rect: (i32, i32, i32, i32)) -> String {
+    let trimmed = device_name.trim_matches('\0').trim();
+    if !trimmed.is_empty() {
+        format!("display:{trimmed}")
+    } else {
+        let (left, top, right, bottom) = monitor_rect;
+        format!("frame:{left},{top},{},{}", right - left, bottom - top)
+    }
+}
+
 /// Computes `(x, y, width, height)` when dynamically resizing the launcher panel inside
-/// `work_area`, re-centering horizontally around the monitor center when width expands
-/// (e.g. 680 -> 860px preview) and clamping bottom/right edges strictly inside `rcWork`.
+/// `work_area`, preserving horizontal anchor (`cur_left + cur_width / 2`) symmetrically
+/// when width expands/shrinks (e.g. 680 <-> 860px preview) and clamping strictly inside `rcWork`.
 pub fn compute_resized_window_rect(
     work_area: (i32, i32, i32, i32),
-    current_top: Option<i32>,
+    current_rect: Option<(i32, i32, i32)>,
     logical_size: (i32, i32),
     dpi: u32,
 ) -> (i32, i32, i32, i32) {
@@ -5480,14 +5779,23 @@ pub fn compute_resized_window_rect(
     let phys_h = scale_logical_px(logical_size.1, dpi).min(avail_h);
 
     let max_x = (right - phys_w).max(left);
-    let x = (left + (avail_w - phys_w) / 2).clamp(left, max_x);
-
-    let preferred_y = top + ((avail_h as f64) * 0.20) as i32;
-    let raw_y = current_top.unwrap_or(preferred_y);
     let max_y = (bottom - phys_h).max(top);
-    let y = raw_y.clamp(top, max_y);
+    let preferred_y = top + ((avail_h as f64) * 0.20) as i32;
 
-    (x, y, phys_w, phys_h)
+    let (raw_x, raw_y) = match current_rect {
+        Some((cur_left, cur_top, cur_width)) => {
+            let anchor_center_x = cur_left + cur_width.max(1) / 2;
+            (anchor_center_x - phys_w / 2, cur_top)
+        }
+        None => (left + (avail_w - phys_w) / 2, preferred_y),
+    };
+
+    (
+        raw_x.clamp(left, max_x),
+        raw_y.clamp(top, max_y),
+        phys_w,
+        phys_h,
+    )
 }
 
 /// Formats the `HKCU\...\Run\Lumen` command line so Windows sign-in starts Lumen silently in tray.
@@ -5599,6 +5907,103 @@ fn set_launch_at_login_background(enabled: bool) -> Result<()> {
 }
 
 #[cfg(windows)]
+pub(crate) fn is_transparency_enabled() -> bool {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+
+    let mut value: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        true
+    } else {
+        value != 0
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_dwm_window_theme_and_backdrop(
+    hwnd: windows::Win32::Foundation::HWND,
+    dark_mode: bool,
+    backdrop: windows::Win32::Graphics::Dwm::DWM_SYSTEMBACKDROP_TYPE,
+) -> bool {
+    use windows::Win32::Graphics::Dwm::{
+        DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_NONE,
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+    };
+    use windows::Win32::UI::Controls::MARGINS;
+
+    let corner = DWMWCP_ROUND;
+    let dark_val: i32 = i32::from(dark_mode);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_val as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+
+    if is_transparency_enabled() {
+        let full_margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let frame_ok = unsafe { DwmExtendFrameIntoClientArea(hwnd, &full_margins) }.is_ok();
+        let backdrop_ok = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&backdrop as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+                std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            )
+        }
+        .is_ok();
+        if frame_ok && backdrop_ok {
+            return true;
+        }
+    }
+
+    let zero_margins = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 0,
+        cyBottomHeight: 0,
+    };
+    let none_backdrop = DWMSBT_NONE;
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&none_backdrop as *const DWM_SYSTEMBACKDROP_TYPE).cast(),
+            std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+        );
+    }
+    false
+}
+
+#[cfg(windows)]
 mod windows_host {
     use super::*;
     use crate::actions::{RecycleBinOutcome, open_validated_url, perform_deferred_shell_action};
@@ -5650,12 +6055,14 @@ mod windows_host {
         HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
     };
     use windows::Win32::Graphics::Dwm::{
-        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+        DWM_WINDOW_CORNER_PREFERENCE, DWMSBT_TRANSIENTWINDOW, DWMWA_USE_IMMERSIVE_DARK_MODE,
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
-        CreateSolidBrush, DeleteObject, GetMonitorInfoW, HBRUSH, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
-        MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+        BLACK_BRUSH, BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect,
+        GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HGDIOBJ, HMONITOR, InvalidateRect,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
+        PAINTSTRUCT,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -5665,6 +6072,7 @@ mod windows_host {
         AddClipboardFormatListener, GetClipboardSequenceNumber, RemoveClipboardFormatListener,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -5672,13 +6080,14 @@ mod windows_host {
     };
     use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+        MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-        KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LCONTROL,
-        VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
-        VK_SPACE, VK_UP, VK_V,
+        KEYEVENTF_KEYUP, ReleaseCapture, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE,
+        VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+        VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP, VK_V,
     };
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
@@ -5692,16 +6101,17 @@ mod windows_host {
         GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
         GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW,
         GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, HWND_TOPMOST, IDC_ARROW, IDOK, IsChild, IsIconic, IsWindow,
-        IsWindowVisible, KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+        GetWindowThreadProcessId, HTCAPTION, HWND_TOPMOST, IDC_ARROW, IDOK, IsChild, IsIconic,
+        IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
         MB_OKCANCEL, MSG, MessageBoxW, OBJID_WINDOW, PostMessageW, PostQuitMessage,
         RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-        TranslateMessage, WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE,
-        WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE,
-        WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-        WM_KEYDOWN, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_RBUTTONUP,
-        WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
+        SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        SetWindowTextW, ShowWindow, TranslateMessage, WA_INACTIVE, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_COMMAND,
+        WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_HOTKEY,
+        WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONUP, WM_NCCREATE,
+        WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETFOCUS,
+        WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -5865,6 +6275,37 @@ mod windows_host {
         }
     }
 
+    struct OleStaGuard(bool);
+    impl OleStaGuard {
+        fn enter() -> Result<Self> {
+            match unsafe { OleInitialize(None) } {
+                Ok(()) => Ok(Self(true)),
+                Err(err) if err.code() == RPC_E_CHANGED_MODE => Ok(Self(false)),
+                Err(err) => Err(err.into()),
+            }
+        }
+    }
+    impl Drop for OleStaGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { OleUninitialize() };
+            }
+        }
+    }
+
+    struct CellFlagGuard<'a>(&'a Cell<bool>);
+    impl<'a> CellFlagGuard<'a> {
+        fn enter(flag: &'a Cell<bool>) -> Self {
+            flag.set(true);
+            Self(flag)
+        }
+    }
+    impl Drop for CellFlagGuard<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
     struct ComStaGuard;
     impl ComStaGuard {
         fn enter() -> Result<Self> {
@@ -5982,44 +6423,92 @@ mod windows_host {
         unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_ok() }
     }
 
-    pub fn cursor_monitor_work_area() -> (i32, i32, i32, i32) {
+    pub fn monitor_info_and_dpi(
+        monitor: HMONITOR,
+        fallback_hwnd: Option<HWND>,
+    ) -> (String, (i32, i32, i32, i32), u32) {
+        let mut info_ex = MONITORINFOEXW {
+            monitorInfo: MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                ..Default::default()
+            },
+            szDevice: [0u16; 32],
+        };
+        let (monitor_key, work_area) = if unsafe {
+            GetMonitorInfoW(monitor, (&mut info_ex as *mut MONITORINFOEXW).cast()).as_bool()
+        } {
+            let end = info_ex
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info_ex.szDevice.len());
+            let device = String::from_utf16_lossy(&info_ex.szDevice[..end]);
+            let mon_rect = (
+                info_ex.monitorInfo.rcMonitor.left,
+                info_ex.monitorInfo.rcMonitor.top,
+                info_ex.monitorInfo.rcMonitor.right,
+                info_ex.monitorInfo.rcMonitor.bottom,
+            );
+            let work = (
+                info_ex.monitorInfo.rcWork.left,
+                info_ex.monitorInfo.rcWork.top,
+                info_ex.monitorInfo.rcWork.right,
+                info_ex.monitorInfo.rcWork.bottom,
+            );
+            (super::format_monitor_key(&device, mon_rect), work)
+        } else {
+            (
+                super::format_monitor_key("", (0, 0, 1920, 1080)),
+                (0, 0, 1920, 1080),
+            )
+        };
+
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        let dpi = if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+            .is_ok()
+            && dpi_x >= 96
+        {
+            dpi_x
+        } else {
+            fallback_hwnd
+                .map(|h| unsafe { GetDpiForWindow(h) })
+                .unwrap_or(96)
+                .max(96)
+        };
+
+        (monitor_key, work_area, dpi)
+    }
+
+    fn point_monitor_info_and_dpi(
+        pt: POINT,
+        fallback_hwnd: Option<HWND>,
+    ) -> (String, (i32, i32, i32, i32), u32) {
+        let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        monitor_info_and_dpi(monitor, fallback_hwnd)
+    }
+
+    fn cursor_monitor_info_and_dpi(
+        fallback_hwnd: Option<HWND>,
+    ) -> (String, (i32, i32, i32, i32), u32) {
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
-        let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
-            (
-                info.rcWork.left,
-                info.rcWork.top,
-                info.rcWork.right,
-                info.rcWork.bottom,
-            )
-        } else {
-            (0, 0, 1920, 1080)
-        }
+        point_monitor_info_and_dpi(pt, fallback_hwnd)
+    }
+
+    fn window_monitor_info_and_dpi(hwnd: HWND) -> (String, (i32, i32, i32, i32), u32) {
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        monitor_info_and_dpi(monitor, Some(hwnd))
+    }
+
+    pub fn cursor_monitor_work_area() -> (i32, i32, i32, i32) {
+        cursor_monitor_info_and_dpi(None).1
     }
 
     fn window_monitor_work_area(hwnd: HWND) -> (i32, i32, i32, i32) {
-        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() } {
-            (
-                info.rcWork.left,
-                info.rcWork.top,
-                info.rcWork.right,
-                info.rcWork.bottom,
-            )
-        } else {
-            cursor_monitor_work_area()
-        }
+        window_monitor_info_and_dpi(hwnd).1
     }
 
     fn show_fatal_error_dialog(owner: Option<HWND>, is_zh: bool, err: &anyhow::Error) {
@@ -6071,7 +6560,11 @@ mod windows_host {
         }
     }
 
-    fn apply_window_theme_and_corners(hwnd: HWND, dark_mode: bool) {
+    fn apply_window_theme_and_corners(hwnd: HWND, dark_mode: bool) -> bool {
+        super::apply_dwm_window_theme_and_backdrop(hwnd, dark_mode, DWMSBT_TRANSIENTWINDOW)
+    }
+
+    fn apply_window_corners_and_dark_mode(hwnd: HWND, dark_mode: bool) {
         let corner = DWMWCP_ROUND;
         let dark_val: i32 = i32::from(dark_mode);
         unsafe {
@@ -6322,6 +6815,10 @@ mod windows_host {
         last_inactive_hide_at: Cell<Option<Instant>>,
         last_active_hotkey: Cell<Option<HotKeyConfig>>,
         user_data_dir: PathBuf,
+        dragging_panel: Cell<bool>,
+        dragging_file: Cell<bool>,
+        repositioning_panel: Cell<bool>,
+        main_backdrop_active: Cell<bool>,
         shutting_down: Cell<bool>,
         quitting: Cell<bool>,
         shutdown_flag: Arc<AtomicBool>,
@@ -6474,7 +6971,13 @@ mod windows_host {
                 tab,
             ) {
                 Ok(()) => {
-                    self.core.borrow_mut().set_settings_window_visible(true);
+                    {
+                        let mut core = self.core.borrow_mut();
+                        core.set_settings_window_visible(true);
+                        core.set_settings_backdrop_active(
+                            self.settings_window.is_backdrop_active(),
+                        );
+                    }
                     let snap = self.core.borrow().settings_snapshot();
                     self.settings_window
                         .send_to_ui(&HostToUi::SettingsSnapshot(Box::new(snap)));
@@ -6496,12 +6999,14 @@ mod windows_host {
                 return;
             };
             let logical = self.core.borrow().current_logical_size();
-            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-            let work = cursor_monitor_work_area();
-            let (x, y, w, h) = compute_panel_window_rect(work, logical, dpi);
+            let (monitor_key, work, dpi) = cursor_monitor_info_and_dpi(Some(hwnd));
+            let saved_pos = self.core.borrow().saved_panel_position(&monitor_key);
+            let (x, y, w, h) = compute_restored_panel_rect(work, saved_pos, logical, dpi);
+            let _reposition_guard = CellFlagGuard::enter(&self.repositioning_panel);
             unsafe {
                 let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            drop(_reposition_guard);
             if let Some(wv) = self.main_webview.borrow().as_ref() {
                 let _ = wv.resize(w, h);
             }
@@ -6515,9 +7020,13 @@ mod windows_host {
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
             let work = window_monitor_work_area(hwnd);
             let mut cur = RECT::default();
-            let current_top = unsafe { GetWindowRect(hwnd, &mut cur).is_ok() }.then_some(cur.top);
+            let current_rect = unsafe { GetWindowRect(hwnd, &mut cur).is_ok() }.then_some((
+                cur.left,
+                cur.top,
+                (cur.right - cur.left).max(1),
+            ));
             let (x, y, phys_w, phys_h) =
-                compute_resized_window_rect(work, current_top, logical, dpi);
+                compute_resized_window_rect(work, current_rect, logical, dpi);
             unsafe {
                 let _ = SetWindowPos(
                     hwnd,
@@ -6531,6 +7040,76 @@ mod windows_host {
             }
             if let Some(wv) = self.main_webview.borrow().as_ref() {
                 let _ = wv.resize(phys_w, phys_h);
+            }
+        }
+
+        fn start_panel_drag(self: &Rc<Self>) {
+            let Some(hwnd) = self.main_hwnd() else {
+                return;
+            };
+            {
+                let _drag_guard = CellFlagGuard::enter(&self.dragging_panel);
+                unsafe {
+                    let _ = ReleaseCapture();
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        Some(WPARAM(HTCAPTION as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+            }
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
+                let center = POINT {
+                    x: (rect.left + rect.right) / 2,
+                    y: (rect.top + rect.bottom) / 2,
+                };
+                let (monitor_key, _work, _dpi) = point_monitor_info_and_dpi(center, Some(hwnd));
+                let effects =
+                    self.core
+                        .borrow_mut()
+                        .save_panel_position(&monitor_key, rect.left, rect.top);
+                self.execute_effects(effects);
+            }
+        }
+
+        fn reset_panel_position(self: &Rc<Self>) {
+            let Some(hwnd) = self.main_hwnd() else {
+                return;
+            };
+            let (monitor_key, work, dpi) = window_monitor_info_and_dpi(hwnd);
+            let effects = self.core.borrow_mut().clear_panel_position(&monitor_key);
+            let logical = self.core.borrow().current_logical_size();
+            let (x, y, w, h) = compute_panel_window_rect(work, logical, dpi);
+            {
+                let _reposition_guard = CellFlagGuard::enter(&self.repositioning_panel);
+                unsafe {
+                    let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            if let Some(wv) = self.main_webview.borrow().as_ref() {
+                let _ = wv.resize(w, h);
+            }
+            self.execute_effects(effects);
+        }
+
+        fn start_file_drag(self: &Rc<Self>, path: &Path) {
+            let clean_path = match crate::drag_drop::validate_draggable_local_file(path) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.send_toast(err.to_string(), true);
+                    return;
+                }
+            };
+            let drag_result = {
+                let _drag_guard = CellFlagGuard::enter(&self.dragging_file);
+                crate::drag_drop::start_native_file_drag(&clean_path)
+            };
+            match drag_result {
+                Ok(true) => self.hide_panel(),
+                Ok(false) => {}
+                Err(err) => self.send_toast(err.to_string(), true),
             }
         }
 
@@ -6870,6 +7449,7 @@ mod windows_host {
                     user_data_dir: self.user_data_dir.clone(),
                     initial_url: preview_shell_url,
                     enable_web_messages: true,
+                    transparent_background: false,
                     registry,
                     inbound_tx: self.inbound_tx.clone(),
                     notify_msg: WM_APP_WEB_MESSAGE,
@@ -6987,7 +7567,7 @@ mod windows_host {
                 .ok()?
             };
             let dark_mode = self.core.borrow().effective_dark_mode();
-            apply_window_theme_and_corners(hwnd, dark_mode);
+            apply_window_corners_and_dark_mode(hwnd, dark_mode);
             self.floating_hwnd.set(hwnd.0 as isize);
             Some(hwnd)
         }
@@ -8640,13 +9220,32 @@ mod windows_host {
                         self.spawn_refresh_settings_probes();
                     }
                     HostEffect::UpdateTheme(dark) => {
-                        if let Some(mh) = self.main_hwnd() {
-                            apply_window_theme_and_corners(mh, dark);
-                        }
+                        let main_backdrop = if let Some(mh) = self.main_hwnd() {
+                            let active = apply_window_theme_and_corners(mh, dark);
+                            self.main_backdrop_active.set(active);
+                            if let Some(wv) = self.main_webview.borrow().as_ref() {
+                                wv.set_transparent_background(active);
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(Some(mh), None, true);
+                            }
+                            active
+                        } else {
+                            false
+                        };
                         if let Some(fh) = self.floating_hwnd() {
-                            apply_window_theme_and_corners(fh, dark);
+                            apply_window_corners_and_dark_mode(fh, dark);
                         }
                         self.settings_window.set_dark_mode(dark);
+                        let settings_backdrop = self.settings_window.is_backdrop_active();
+                        let state_msg = {
+                            let mut core = self.core.borrow_mut();
+                            core.set_backdrop_active(main_backdrop);
+                            core.set_settings_backdrop_active(settings_backdrop);
+                            core.state_update_message()
+                        };
+                        self.send_to_ui(state_msg);
+                        self.push_settings_snapshot();
                     }
                     HostEffect::UpdateLocale(is_zh) => {
                         let locale = self.core.borrow().locale().to_string();
@@ -9055,6 +9654,9 @@ mod windows_host {
                     } => {
                         self.execute_quick_switch_effect(&dialog, &path, is_dir);
                     }
+                    HostEffect::StartPanelDrag => self.start_panel_drag(),
+                    HostEffect::ResetPanelPosition => self.reset_panel_position(),
+                    HostEffect::StartFileDrag { path } => self.start_file_drag(&path),
                 }
             }
         }
@@ -9135,7 +9737,7 @@ mod windows_host {
         };
 
         let _ = enable_per_monitor_dpi();
-        let _com = ComStaGuard::enter()?;
+        let _ole = OleStaGuard::enter()?;
 
         let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
         let cursor = unsafe { LoadCursorW(None, IDC_ARROW)? };
@@ -9244,6 +9846,10 @@ mod windows_host {
             last_inactive_hide_at: Cell::new(None),
             last_active_hotkey: Cell::new(None),
             user_data_dir: user_data_dir.clone(),
+            dragging_panel: Cell::new(false),
+            dragging_file: Cell::new(false),
+            repositioning_panel: Cell::new(false),
+            main_backdrop_active: Cell::new(false),
             shutting_down: Cell::new(false),
             quitting: Cell::new(false),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
@@ -9267,7 +9873,12 @@ mod windows_host {
             )?
         };
         runtime.hwnd.set(hwnd.0 as isize);
-        apply_window_theme_and_corners(hwnd, effective_dark);
+        let backdrop_active = apply_window_theme_and_corners(hwnd, effective_dark);
+        runtime.main_backdrop_active.set(backdrop_active);
+        runtime
+            .core
+            .borrow_mut()
+            .set_backdrop_active(backdrop_active);
 
         let _ = unsafe { AddClipboardFormatListener(hwnd) };
 
@@ -9308,6 +9919,7 @@ mod windows_host {
             user_data_dir,
             initial_url: UI_ORIGIN.to_string(),
             enable_web_messages: true,
+            transparent_background: backdrop_active,
             registry,
             inbound_tx,
             notify_msg: WM_APP_WEB_MESSAGE,
@@ -9719,6 +10331,47 @@ mod windows_host {
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
+            WM_ERASEBKGND => {
+                let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                let mut rect = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rect);
+                }
+                if runtime.main_backdrop_active.get() {
+                    let black = HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0);
+                    unsafe {
+                        let _ = FillRect(hdc, &rect, black);
+                    }
+                } else {
+                    let dark = runtime
+                        .core
+                        .try_borrow()
+                        .map(|c| c.effective_dark_mode())
+                        .unwrap_or(false);
+                    let color = if dark {
+                        COLORREF(0x0018_1B1C)
+                    } else {
+                        COLORREF(0x00EC_F3F7)
+                    };
+                    let brush = BrushGuard(unsafe { CreateSolidBrush(color) });
+                    unsafe {
+                        let _ = FillRect(hdc, &rect, brush.0);
+                    }
+                }
+                LRESULT(1)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                unsafe {
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    if !hdc.is_invalid() && runtime.main_backdrop_active.get() {
+                        let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                        let _ = FillRect(hdc, &ps.rcPaint, black);
+                    }
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                LRESULT(0)
+            }
             WM_ACTIVATE => {
                 let state = (wparam.0 & 0xFFFF) as u32;
                 if state == WA_INACTIVE {
@@ -9728,7 +10381,11 @@ mod windows_host {
                         .map(|core| core.ime_composing())
                         .unwrap_or(false);
                     let other = HWND(lparam.0 as *mut core::ffi::c_void);
-                    if !ime_composing && !runtime.is_main_or_floating_family(other) {
+                    if !ime_composing
+                        && !runtime.dragging_panel.get()
+                        && !runtime.dragging_file.get()
+                        && !runtime.is_main_or_floating_family(other)
+                    {
                         if unsafe { IsWindowVisible(hwnd).as_bool() } {
                             runtime.last_inactive_hide_at.set(Some(Instant::now()));
                         }
@@ -9738,7 +10395,37 @@ mod windows_host {
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                runtime.reposition_and_resize_main();
+                if !runtime.repositioning_panel.get() {
+                    if lparam.0 != 0 {
+                        let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                        let (_key, work, _dpi) = window_monitor_info_and_dpi(hwnd);
+                        let avail_w = (work.2 - work.0).max(320);
+                        let avail_h = (work.3 - work.1).max(240);
+                        let w = (suggested.right - suggested.left).clamp(320, avail_w);
+                        let h = (suggested.bottom - suggested.top).clamp(100, avail_h);
+                        let x = suggested.left.clamp(work.0, (work.2 - w).max(work.0));
+                        let y = suggested.top.clamp(work.1, (work.3 - h).max(work.1));
+                        unsafe {
+                            let _ =
+                                SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
+                        if let Some(wv) = runtime.main_webview.borrow().as_ref() {
+                            let _ = wv.resize(w, h);
+                        }
+                    } else {
+                        let new_dpi = ((wparam.0 >> 16) as u32).max(96);
+                        let (_key, work, _mon_dpi) = window_monitor_info_and_dpi(hwnd);
+                        let logical = runtime.core.borrow().current_logical_size();
+                        let (x, y, w, h) = compute_panel_window_rect(work, logical, new_dpi);
+                        unsafe {
+                            let _ =
+                                SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
+                        if let Some(wv) = runtime.main_webview.borrow().as_ref() {
+                            let _ = wv.resize(w, h);
+                        }
+                    }
+                }
                 LRESULT(0)
             }
             WM_SETFOCUS => {
@@ -9797,20 +10484,34 @@ mod windows_host {
             }
             WM_SETTINGCHANGE => {
                 let sys_dark = is_dark_mode_enabled();
-                let updated = if let Ok(mut core) = runtime.core.try_borrow_mut() {
+                let effective_dark = runtime.core.try_borrow_mut().ok().map(|mut core| {
                     core.set_dark_mode(sys_dark);
-                    let effective_dark = core.effective_dark_mode();
-                    Some((effective_dark, core.state_update_message()))
-                } else {
-                    None
-                };
-                if let Some((effective_dark, msg)) = updated {
-                    apply_window_theme_and_corners(hwnd, effective_dark);
+                    core.effective_dark_mode()
+                });
+                if let Some(effective_dark) = effective_dark {
+                    let main_backdrop = apply_window_theme_and_corners(hwnd, effective_dark);
+                    runtime.main_backdrop_active.set(main_backdrop);
+                    if let Some(wv) = runtime.main_webview.borrow().as_ref() {
+                        wv.set_transparent_background(main_backdrop);
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
                     if let Some(fh) = runtime.floating_hwnd() {
-                        apply_window_theme_and_corners(fh, effective_dark);
+                        apply_window_corners_and_dark_mode(fh, effective_dark);
                     }
                     runtime.settings_window.set_dark_mode(effective_dark);
-                    runtime.send_to_ui(msg);
+                    let settings_backdrop = runtime.settings_window.is_backdrop_active();
+                    let msg = if let Ok(mut core) = runtime.core.try_borrow_mut() {
+                        core.set_backdrop_active(main_backdrop);
+                        core.set_settings_backdrop_active(settings_backdrop);
+                        Some(core.state_update_message())
+                    } else {
+                        None
+                    };
+                    if let Some(msg) = msg {
+                        runtime.send_to_ui(msg);
+                    }
                     runtime.push_settings_snapshot();
                 }
                 LRESULT(0)
@@ -12621,9 +13322,13 @@ mod tests {
             HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
         )));
 
-        // 9. Resize geometry re-centers horizontally and clamps inside rcWork, and launch command uses --background.
-        let (rx, ry, rw, rh) =
-            compute_resized_window_rect((0, 0, 1280, 720), Some(600), (860, 500), 96);
+        // 9. Resize geometry preserves horizontal anchor and clamps inside rcWork, and launch command uses --background.
+        let (rx, ry, rw, rh) = compute_resized_window_rect(
+            (0, 0, 1280, 720),
+            Some(((1280 - 680) / 2, 600, 680)),
+            (860, 500),
+            96,
+        );
         assert_eq!(rw, 860);
         assert_eq!(rh, 500);
         assert_eq!(rx, (1280 - 860) / 2);
@@ -14511,6 +15216,183 @@ mod tests {
             )),
             "open_in_ai:antigravity-app must dispatch PerformShellAction"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn per_monitor_panel_positions_restore_resize_and_reset_isolated() {
+        let root = std::env::temp_dir().join(format!("lumen-win-pos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut core = make_host_core(&root);
+        let mon1 = r"display:\\.\DISPLAY1";
+        let mon2 = r"display:\\.\DISPLAY2";
+
+        let save1 = core.save_panel_position(mon1, 120, 160);
+        assert!(save1.is_empty());
+        let save2 = core.save_panel_position(mon2, 2240, 210);
+        assert!(save2.is_empty());
+
+        assert_eq!(core.saved_panel_position(mon1), Some((120, 160)));
+        assert_eq!(core.saved_panel_position(mon2), Some((2240, 210)));
+
+        // Restoring clamps saved positions safely inside target monitor work area.
+        assert_eq!(
+            compute_restored_panel_rect((0, 0, 1920, 1040), Some((120, 160)), (680, 400), 96),
+            (120, 160, 680, 400)
+        );
+        assert_eq!(
+            compute_restored_panel_rect((1920, 0, 3840, 1040), Some((5000, 210)), (680, 400), 96),
+            (3840 - 680, 210, 680, 400)
+        );
+
+        // Resizing from 680 -> 860 preserves dragged horizontal center and clamps inside rcWork.
+        // Center = 120 + 680 / 2 = 460 -> new left = 460 - 860 / 2 = 30.
+        assert_eq!(
+            compute_resized_window_rect((0, 0, 1920, 1040), Some((120, 160, 680)), (860, 460), 96),
+            (30, 160, 860, 460)
+        );
+        // Dragged near left edge (x=20): center = 360 -> 360 - 430 = -70 -> clamps to work.left (0).
+        assert_eq!(
+            compute_resized_window_rect((0, 0, 1920, 1040), Some((20, 160, 680)), (860, 460), 96),
+            (0, 160, 860, 460)
+        );
+        // Shrinking back from 860 -> 680 preserves center around x + 430.
+        assert_eq!(
+            compute_resized_window_rect((0, 0, 1920, 1040), Some((30, 160, 860)), (680, 400), 96),
+            (120, 160, 680, 400)
+        );
+
+        // Resetting mon1 leaves mon2 untouched and persists cleanly.
+        let _ = core.clear_panel_position(mon1);
+        assert_eq!(core.saved_panel_position(mon1), None);
+        assert_eq!(core.saved_panel_position(mon2), Some((2240, 210)));
+        let reloaded = WinSettings::load(root.join("settings.json").as_path()).unwrap();
+        assert!(!reloaded.saved_panel_positions.contains_key(mon1));
+        assert_eq!(
+            reloaded.saved_panel_positions.get(mon2),
+            Some(&SavedPanelPosition { x: 2240, y: 210 })
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn start_file_drag_blocks_cloud_placeholder_and_allows_resident_file() {
+        let root = std::env::temp_dir().join(format!("lumen-win-drag-core-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let local_file = root.join("design.pdf");
+        std::fs::write(&local_file, b"%PDF-1.4\n").unwrap();
+        let cloud_file = root.join("cloud-spec.pdf");
+        std::fs::write(&cloud_file, b"stub").unwrap();
+
+        let mut core = make_host_core(&root);
+        core.results = vec![
+            ResultRow {
+                id: "local-1".to_string(),
+                title: "design.pdf".to_string(),
+                subtitle: root.to_string_lossy().into_owned(),
+                path: Some(local_file.to_string_lossy().into_owned()),
+                kind: ResultKind::File,
+                availability: Some("local".to_string()),
+                category_badge: Some("PDF".to_string()),
+                icon_data_uri: None,
+                symbol: Some("doc".to_string()),
+                snippet: None,
+                has_preview: true,
+                highlight_ranges: Vec::new(),
+            },
+            ResultRow {
+                id: "cloud-1".to_string(),
+                title: "cloud-spec.pdf".to_string(),
+                subtitle: root.to_string_lossy().into_owned(),
+                path: Some(cloud_file.to_string_lossy().into_owned()),
+                kind: ResultKind::File,
+                availability: Some("placeholder".to_string()),
+                category_badge: Some("Cloud".to_string()),
+                icon_data_uri: None,
+                symbol: Some("doc".to_string()),
+                snippet: None,
+                has_preview: false,
+                highlight_ranges: Vec::new(),
+            },
+        ];
+
+        let ok_effs = core.handle_ui_message(UiToHost::StartFileDrag { index: 0 });
+        assert!(
+            ok_effs
+                .iter()
+                .any(|e| matches!(e, HostEffect::StartFileDrag { path } if path == &local_file)),
+            "resident file must emit HostEffect::StartFileDrag"
+        );
+
+        let cloud_effs = core.handle_ui_message(UiToHost::StartFileDrag { index: 1 });
+        assert!(
+            !cloud_effs
+                .iter()
+                .any(|e| matches!(e, HostEffect::StartFileDrag { .. })),
+            "cloud placeholder MUST NOT emit StartFileDrag"
+        );
+        assert!(cloud_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migration_bundle_imports_and_exports_custom_quicklinks_roundtrip() {
+        let root = std::env::temp_dir().join(format!("lumen-win-mig-ql-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut core = make_host_core(&root);
+        let import_path = root.join("raycast-quicklinks.json");
+        std::fs::write(
+            &import_path,
+            r#"[
+              {"name":"Rust Docs","link":"https://docs.rs/?q={query}","keyword":"rs"},
+              {"name":"Bad JS","link":"javascript:alert(1)","keyword":"evil"}
+            ]"#,
+        )
+        .unwrap();
+
+        let effs = core.handle_ui_message(UiToHost::ImportMigration {
+            path: Some(import_path.to_string_lossy().into_owned()),
+        });
+        assert!(
+            effs.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::Toast { message, is_error: false })
+                    if message.contains("1 quicklinks") || message.contains("1 条快捷")
+            )),
+            "toast was: {effs:?}"
+        );
+        assert_eq!(core.settings.custom_quicklinks.len(), 1);
+        assert_eq!(core.settings.custom_quicklinks[0].keyword, "rs");
+
+        let export_path = root.join("exported-bundle.json");
+        let exp_effs = core.handle_ui_message(UiToHost::ExportConfigBundle {
+            path: Some(export_path.to_string_lossy().into_owned()),
+        });
+        assert!(exp_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast {
+                is_error: false,
+                ..
+            })
+        )));
+        let exported = lumen::migrate::import_auto(&export_path).expect("parse exported bundle");
+        assert_eq!(exported.quicklinks.len(), 1);
+        assert_eq!(exported.quicklinks[0].keyword, "rs");
+        assert_eq!(
+            exported.quicklinks[0].url_template,
+            "https://docs.rs/?q={query}"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -308,6 +308,36 @@ fn has_invalid_subpath(subpath: &str) -> bool {
             .any(|segment| segment == ".." || segment == ".")
 }
 
+#[cfg(windows)]
+fn apply_transparent_background(
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    transparent: bool,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_COLOR, ICoreWebView2Controller2,
+    };
+    use windows::core::Interface;
+
+    if let Ok(controller2) = controller.cast::<ICoreWebView2Controller2>() {
+        let color = if transparent {
+            COREWEBVIEW2_COLOR {
+                A: 0,
+                R: 0,
+                G: 0,
+                B: 0,
+            }
+        } else {
+            COREWEBVIEW2_COLOR {
+                A: 255,
+                R: 28,
+                G: 27,
+                B: 24,
+            }
+        };
+        let _ = unsafe { controller2.SetDefaultBackgroundColor(color) };
+    }
+}
+
 /// Decodes an incoming `WebMessageAsJson` payload from WebView2 into `UiToHost`.
 pub fn decode_ui_message(raw_json: &str) -> Result<UiToHost> {
     match serde_json::from_str::<UiToHost>(raw_json) {
@@ -413,6 +443,7 @@ pub struct WebViewConfig {
     pub user_data_dir: PathBuf,
     pub initial_url: String,
     pub enable_web_messages: bool,
+    pub transparent_background: bool,
     pub registry: std::sync::Arc<std::sync::Mutex<PreviewResourceRegistry>>,
     pub inbound_tx: std::sync::mpsc::Sender<UiToHost>,
     pub notify_msg: u32,
@@ -521,6 +552,9 @@ impl WebViewHost {
             .take()
             .ok_or_else(|| anyhow::anyhow!("WebView2 controller unavailable"))?;
         let webview = unsafe { controller.CoreWebView2() }?;
+        if config.transparent_background {
+            apply_transparent_background(&controller, true);
+        }
 
         // Lock down browser chrome and host-object capabilities.
         let settings = unsafe { webview.Settings() }?;
@@ -740,6 +774,11 @@ impl WebViewHost {
             self.webview.PostWebMessageAsJson(&wide)?;
         }
         Ok(())
+    }
+
+    /// Toggles transparent WebView2 composition (`A = 0` vs `A = 255` solid default background).
+    pub fn set_transparent_background(&self, transparent: bool) {
+        apply_transparent_background(&self.controller, transparent);
     }
 
     /// Navigates strictly within `UI_ORIGIN` or `PREVIEW_ORIGIN`.

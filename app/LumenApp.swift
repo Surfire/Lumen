@@ -2207,7 +2207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
         case .openInAITool(let tool):
             model.resolve(hit, action: action) { [weak self] url in
-                guard let self, self.searchPresented else { return }
+                guard let self else { return }
                 let dirURL = LauncherFileTools.targetDirectoryForTerminal(path: url.path, isDirectory: hit.kind == "directory")
                 self.launchAITool(tool, in: dirURL, recordHit: hit)
             }
@@ -2358,11 +2358,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         #else
         let terminalURL = LauncherFileTools.preferredTerminalApplicationURL()
         #endif
-        LauncherAITools.launch(tool, in: dirURL, preferredTerminalURL: terminalURL) { [weak self] ok in
+        LauncherAITools.launch(tool, in: dirURL, preferredTerminalURL: terminalURL, pasteboard: targetPasteboard) { [weak self] ok in
             guard let self else { return }
             if ok {
                 if let hit { self.model.noteFileOpened(hit) }
-                self.dismissSearch()
+                if self.searchPresented { self.dismissSearch() }
             } else {
                 self.model.openingFailed()
             }

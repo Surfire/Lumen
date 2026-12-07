@@ -3,7 +3,12 @@ import Foundation
 
 struct LauncherAITool: Equatable, Identifiable, Sendable {
     enum Kind: Equatable, Sendable {
-        case desktopApp(url: URL, bundleID: String)
+        /// Desktop IDE/editor that natively accepts a folder URL via LaunchServices.
+        case desktopWorkspaceApp(url: URL, bundleID: String)
+        /// Desktop AI client that does not handle folder open-file events:
+        /// copies the project directory path to the pasteboard and activates the app.
+        case desktopAppCopyPath(url: URL, bundleID: String)
+        /// Interactive CLI / local web server launched in the user's preferred terminal inside the project directory.
         case cli(executableURL: URL, arguments: [String])
     }
 
@@ -13,7 +18,8 @@ struct LauncherAITool: Equatable, Identifiable, Sendable {
 
     var symbol: String {
         switch kind {
-        case .desktopApp: return "sparkles"
+        case .desktopWorkspaceApp: return "macwindow"
+        case .desktopAppCopyPath: return "sparkles"
         case .cli: return "terminal"
         }
     }
@@ -25,6 +31,7 @@ enum LauncherAITools {
         let displayName: String
         let bundleIDs: [String]
         let fallbackAppNames: [String]
+        let copiesPathInsteadOfOpenFiles: Bool
     }
 
     private struct CLISpec {
@@ -39,25 +46,57 @@ enum LauncherAITools {
             id: "antigravity-app",
             displayName: "Antigravity",
             bundleIDs: ["com.google.antigravity"],
-            fallbackAppNames: ["Antigravity.app"]
-        ),
-        DesktopSpec(
-            id: "claude-app",
-            displayName: "Claude",
-            bundleIDs: ["com.anthropic.claudefordesktop"],
-            fallbackAppNames: ["Claude.app"]
-        ),
-        DesktopSpec(
-            id: "codex-app",
-            displayName: "Codex",
-            bundleIDs: ["com.openai.codex"],
-            fallbackAppNames: ["Codex.app"]
+            fallbackAppNames: ["Antigravity.app"],
+            copiesPathInsteadOfOpenFiles: true
         ),
         DesktopSpec(
             id: "dsh-app",
             displayName: "DeepSeek Harness (DSH)",
             bundleIDs: ["com.deepseek.dsh"],
-            fallbackAppNames: ["DeepSeek Harness.app"]
+            fallbackAppNames: ["DeepSeek Harness.app"],
+            copiesPathInsteadOfOpenFiles: true
+        ),
+        DesktopSpec(
+            id: "claude-app",
+            displayName: "Claude",
+            bundleIDs: ["com.anthropic.claudefordesktop"],
+            fallbackAppNames: ["Claude.app"],
+            copiesPathInsteadOfOpenFiles: true
+        ),
+        DesktopSpec(
+            id: "codex-app",
+            displayName: "Codex",
+            bundleIDs: ["com.openai.codex"],
+            fallbackAppNames: ["Codex.app"],
+            copiesPathInsteadOfOpenFiles: false
+        ),
+        DesktopSpec(
+            id: "cursor-app",
+            displayName: "Cursor",
+            bundleIDs: ["com.todesktop.230313mzl4w4u92"],
+            fallbackAppNames: ["Cursor.app"],
+            copiesPathInsteadOfOpenFiles: false
+        ),
+        DesktopSpec(
+            id: "vscode-app",
+            displayName: "VS Code",
+            bundleIDs: ["com.microsoft.VSCode"],
+            fallbackAppNames: ["Visual Studio Code.app"],
+            copiesPathInsteadOfOpenFiles: false
+        ),
+        DesktopSpec(
+            id: "windsurf-app",
+            displayName: "Windsurf",
+            bundleIDs: ["com.exafunction.windsurf"],
+            fallbackAppNames: ["Windsurf.app"],
+            copiesPathInsteadOfOpenFiles: false
+        ),
+        DesktopSpec(
+            id: "zed-app",
+            displayName: "Zed",
+            bundleIDs: ["dev.zed.Zed"],
+            fallbackAppNames: ["Zed.app"],
+            copiesPathInsteadOfOpenFiles: false
         ),
     ]
 
@@ -81,8 +120,14 @@ enum LauncherAITools {
             arguments: []
         ),
         CLISpec(
+            id: "dsh-web",
+            displayName: "DSH Web (dsh web)",
+            binaryNames: ["dsh"],
+            arguments: ["web"]
+        ),
+        CLISpec(
             id: "dsh-cli",
-            displayName: "DSH CLI (dsh)",
+            displayName: "DSH CLI (dsh tui)",
             binaryNames: ["dsh"],
             arguments: ["tui"]
         ),
@@ -105,10 +150,13 @@ enum LauncherAITools {
         for spec in desktopSpecs {
             if let appURL = resolveDesktopApp(spec, fileManager: fileManager, resolveBundleID: resolveBundleID, appRoots: appRoots) {
                 let bundleID = Bundle(url: appURL)?.bundleIdentifier ?? spec.bundleIDs.first ?? spec.id
+                let kind: LauncherAITool.Kind = spec.copiesPathInsteadOfOpenFiles
+                    ? .desktopAppCopyPath(url: appURL, bundleID: bundleID)
+                    : .desktopWorkspaceApp(url: appURL, bundleID: bundleID)
                 tools.append(LauncherAITool(
                     id: spec.id,
                     displayName: spec.displayName,
-                    kind: .desktopApp(url: appURL, bundleID: bundleID)
+                    kind: kind
                 ))
             }
         }
@@ -205,7 +253,7 @@ enum LauncherAITools {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    /// Build a self-cleaning zsh launcher script that enters `directory` and execs `executable`.
+    /// Build a self-cleaning login zsh launcher script that enters `directory` and execs `executable`.
     static func buildCLILaunchScript(
         directory: URL,
         executable: URL,
@@ -216,7 +264,7 @@ enum LauncherAITools {
         let extraArgs = arguments.map(shellSingleQuoted).joined(separator: " ")
         let execLine = extraArgs.isEmpty ? "exec \(exeArg)" : "exec \(exeArg) \(extraArgs)"
         return """
-        #!/bin/zsh
+        #!/bin/zsh -l
         rm -f -- "$0"
         export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
         cd \(dirArg) || exit 1
@@ -241,14 +289,23 @@ enum LauncherAITools {
         _ tool: LauncherAITool,
         in directoryURL: URL,
         preferredTerminalURL: URL? = LauncherFileTools.preferredTerminalApplicationURL(),
+        pasteboard: NSPasteboard = .general,
         completion: @escaping @MainActor (Bool) -> Void
     ) {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = true
 
         switch tool.kind {
-        case .desktopApp(let appURL, _):
+        case .desktopWorkspaceApp(let appURL, _):
             NSWorkspace.shared.open([directoryURL], withApplicationAt: appURL, configuration: config) { app, error in
+                DispatchQueue.main.async {
+                    completion(app != nil && error == nil)
+                }
+            }
+        case .desktopAppCopyPath(let appURL, _):
+            pasteboard.clearContents()
+            pasteboard.setString(directoryURL.path, forType: .string)
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { app, error in
                 DispatchQueue.main.async {
                     completion(app != nil && error == nil)
                 }
@@ -274,7 +331,7 @@ enum LauncherAITools {
             switch terminalBundleID {
             case "com.mitchellh.ghostty", "org.alacritty":
                 config.createsNewApplicationInstance = true
-                config.arguments = ["-e", "/bin/zsh", scriptURL.path]
+                config.arguments = ["-e", "/bin/zsh", "-l", scriptURL.path]
                 NSWorkspace.shared.openApplication(at: terminalURL, configuration: config) { app, error in
                     DispatchQueue.main.async {
                         completion(app != nil && error == nil)
@@ -282,7 +339,7 @@ enum LauncherAITools {
                 }
             case "com.github.wez.wezterm":
                 config.createsNewApplicationInstance = true
-                config.arguments = ["start", "--", "/bin/zsh", scriptURL.path]
+                config.arguments = ["start", "--", "/bin/zsh", "-l", scriptURL.path]
                 NSWorkspace.shared.openApplication(at: terminalURL, configuration: config) { app, error in
                     DispatchQueue.main.async {
                         completion(app != nil && error == nil)

@@ -64,6 +64,24 @@ const DESKTOP_SPECS: &[DesktopSpec] = &[
             r"DeepSeek Harness\DeepSeek Harness.exe",
         ],
     },
+    DesktopSpec {
+        id: "cursor-app",
+        display_name: "Cursor",
+        relative_candidates: &[r"Programs\cursor\Cursor.exe", r"cursor\Cursor.exe"],
+    },
+    DesktopSpec {
+        id: "vscode-app",
+        display_name: "VS Code",
+        relative_candidates: &[
+            r"Programs\Microsoft VS Code\Code.exe",
+            r"Microsoft VS Code\Code.exe",
+        ],
+    },
+    DesktopSpec {
+        id: "windsurf-app",
+        display_name: "Windsurf",
+        relative_candidates: &[r"Programs\Windsurf\Windsurf.exe", r"Windsurf\Windsurf.exe"],
+    },
 ];
 
 const CLI_SPECS: &[CliSpec] = &[
@@ -86,8 +104,14 @@ const CLI_SPECS: &[CliSpec] = &[
         args: &[],
     },
     CliSpec {
+        id: "dsh-web",
+        display_name: "DSH Web (dsh web)",
+        binary_names: &["dsh.exe", "dsh.cmd", "dsh.bat"],
+        args: &["web"],
+    },
+    CliSpec {
         id: "dsh-cli",
-        display_name: "DSH CLI (dsh)",
+        display_name: "DSH CLI (dsh tui)",
         binary_names: &["dsh.exe", "dsh.cmd", "dsh.bat"],
         args: &["tui"],
     },
@@ -245,8 +269,11 @@ mod tests {
 
         let tools = discover_in_roots(&[app_root], &[bin_dir]);
         let ids: Vec<&str> = tools.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["antigravity-app", "claude-cli", "dsh-cli"]);
-        if let AiToolKind::Cli { args, .. } = &tools[2].kind {
+        assert_eq!(
+            ids,
+            vec!["antigravity-app", "claude-cli", "dsh-web", "dsh-cli"]
+        );
+        if let AiToolKind::Cli { args, .. } = &tools[3].kind {
             assert_eq!(args, &vec!["tui".to_string()]);
         } else {
             panic!("expected dsh-cli to be Cli kind");

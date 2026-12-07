@@ -9674,7 +9674,7 @@ final class LauncherSmoke {
         let mockDesktopAI = LauncherAITool(
             id: "antigravity-app",
             displayName: "Antigravity",
-            kind: .desktopApp(url: URL(fileURLWithPath: "/Applications/Antigravity.app", isDirectory: true), bundleID: "com.google.antigravity")
+            kind: .desktopAppCopyPath(url: URL(fileURLWithPath: "/Applications/Antigravity.app", isDirectory: true), bundleID: "com.google.antigravity")
         )
         let mockCliAI = LauncherAITool(
             id: "claude-cli",

@@ -335,9 +335,9 @@ pub fn decode_base64_strict(raw: &str) -> Result<Vec<u8>> {
     );
 
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    let chunks = cleaned.chunks_exact(4);
+    let (chunks, _) = cleaned.as_chunks::<4>();
     let total_chunks = chunks.len();
-    for (idx, chunk) in chunks.enumerate() {
+    for (idx, chunk) in chunks.iter().enumerate() {
         let is_last = idx + 1 == total_chunks;
         let pad_count = chunk.iter().rev().take_while(|&&b| b == b'=').count();
         ensure!(

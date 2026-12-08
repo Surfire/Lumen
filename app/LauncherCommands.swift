@@ -117,7 +117,7 @@ struct PanelState: Equatable {
 
 enum PanelGeometry {
     static let defaultWidth: CGFloat = 680
-    static let previewWidth: CGFloat = 860
+    static let previewWidth: CGFloat = 960
     static let headerHeight: CGFloat = 56
     static let footerHeight: CGFloat = 28
     static let maximumVisibleRows = 8

@@ -108,7 +108,7 @@ pub enum MarkdownBlock {
 
 /// Structured inline Markdown AST node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum MarkdownInline {
     Text(String),
     Code(String),

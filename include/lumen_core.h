@@ -15,7 +15,10 @@ typedef struct LumenAgentHandle LumenAgentHandle;
 
 /* Open a read-only catalog. Paths must be nonempty NUL-terminated UTF-8. root_path may
  * be NULL; the saved catalog scope is authoritative, as with lumen serve.
- * Returns NULL on failure. Serialize all calls on each handle, including close. */
+ * Returns NULL on failure.
+ * Concurrency: search/recent and aux (status/excerpt/validate) use independent internal
+ * lanes/locks so status/excerpt/validate never serialize behind active search calls.
+ * Close must still run after all in-flight calls on the handle have returned. */
 LumenSessionHandle *lumen_session_open(const char *database_path, const char *root_path);
 LumenSessionHandle *lumen_session_open_lane(const char *database_path, const char *root_path,
                                             bool with_name_index);
@@ -32,7 +35,132 @@ char *lumen_session_validate_json(LumenSessionHandle *handle, const char *reques
 char *lumen_session_status_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_session_excerpt_json(LumenSessionHandle *handle, const char *request_json);
 char *lumen_session_recent_json(LumenSessionHandle *handle, const char *request_json);
+
+/* Zero-copy binary search hot path (no JSON serialization, no per-keystroke CString).
+ * Packed native-endian wire format written directly into caller-owned out_buf:
+ *   [LumenBinHitsHeader (16 bytes)]
+ *   [LumenBinHitRecord  (72 bytes) * hit_count]
+ *   [UTF-8 string arena referenced by (offset, len) pairs relative to out_buf]
+ */
+#define LUMEN_BIN_MAGIC 0x4E4D554Cu
+#define LUMEN_BIN_VERSION 1u
+
+#define LUMEN_BIN_OK 0
+#define LUMEN_BIN_ERR_BUFFER_SMALL 1
+#define LUMEN_BIN_ERR_INVALID_ARG (-1)
+#define LUMEN_BIN_ERR_INTERNAL (-2)
+#define LUMEN_BIN_ERR_PANIC (-3)
+
+#define LUMEN_MODE_NAME 0u
+#define LUMEN_MODE_TEXT 1u
+
+#define LUMEN_HIT_FLAG_HAS_SNIPPET (1u << 0)
+#define LUMEN_HIT_FLAG_HAS_DOCUMENT_STAMP (1u << 1)
+#define LUMEN_HIT_FLAG_HAS_PDF_PAGE (1u << 2)
+#define LUMEN_HIT_FLAG_HAS_SCORE (1u << 3)
+
+typedef struct LumenBinHitsHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t flags;
+    uint32_t hit_count;
+    uint32_t total_bytes;
+} LumenBinHitsHeader;
+
+typedef struct LumenBinHitRecord {
+    uint32_t path_off;
+    uint32_t path_len;
+    uint32_t name_off;
+    uint32_t name_len;
+    uint32_t kind_off;
+    uint32_t kind_len;
+    uint32_t availability_off;
+    uint32_t availability_len;
+    uint32_t matched_by_off;
+    uint32_t matched_by_len;
+    uint32_t snippet_off;
+    uint32_t snippet_len;
+    uint32_t document_stamp_off;
+    uint32_t document_stamp_len;
+    uint32_t pdf_page;
+    uint32_t flags;
+    double score;
+} LumenBinHitRecord;
+
+/* Execute an in-process name or text search and pack hits directly into caller's out_buf.
+ * query_ptr/query_len is a UTF-8 byte slice (need not be NUL-terminated; interior NULs are rejected).
+ * mode: LUMEN_MODE_NAME (0) or LUMEN_MODE_TEXT (1). limit: 0 uses default (20), else 1..=100.
+ * Always writes the exact required byte length to *out_required_bytes (when non-NULL).
+ * Returns LUMEN_BIN_OK (0) on success, LUMEN_BIN_ERR_BUFFER_SMALL (1) if out_buf is NULL
+ * or out_cap is too small, or a negative LUMEN_BIN_ERR_* code on error/panic. */
+int32_t lumen_session_search_bin(
+    LumenSessionHandle *handle,
+    const uint8_t *query_ptr,
+    size_t query_len,
+    uint32_t mode,
+    uint32_t limit,
+    bool check_access,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_required_bytes
+);
+
+/* Fetch recent files directly into caller's out_buf. limit: 0 uses default (5), else 1..=50.
+ * Uses the same buffer sizing and return code contract as lumen_session_search_bin. */
+int32_t lumen_session_recent_bin(
+    LumenSessionHandle *handle,
+    uint32_t limit,
+    bool check_access,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_required_bytes
+);
+
 char *lumen_preview_xlsx_json(const uint8_t *bytes, size_t len);
+
+/* Shared Rust domain & preview crate C FFI bridges (free every reply with lumen_string_free).
+ * Replies carry {"result":...} or {"error":str}. */
+
+/* Evaluate arithmetic, unit conversion, or 31-currency exchange via lumen-domain::calc.
+ * request_json: {"query":str,"rates"?:CurrencyRateSnapshot,"options"?:CalcOptions}. */
+char *lumen_domain_calc_json(const char *request_json);
+
+/* Expand snippet template variables ({{date}}, {{time}}, {{datetime}}, {{clipboard}})
+ * in a single non-recursive UTF-8-bounded pass via lumen-domain::snippets.
+ * request_json: {"template":str,"clipboard"?:str,"now"?:{"year":i32,"month":u32,"day":u32,"hour":u32,"minute":u32}}. */
+char *lumen_domain_snippet_expand_json(const char *request_json);
+
+/* Compute multi-display window placement, auto-tile geometry, or parse `win ...` commands
+ * via lumen-domain::window_layout.
+ * request_json: {"op"?:"parse_command"|"placement"|"auto_tile",...}. */
+char *lumen_domain_window_layout_json(const char *request_json);
+
+/* Host ECDSA P-256 signature verification callback over decoded update payload bytes.
+ * Return true iff sig_ptr[..sig_len] is a valid P-256 signature over payload_ptr[..payload_len]. */
+typedef bool (*LumenP256VerifyCallback)(
+    const uint8_t *payload_ptr,
+    size_t payload_len,
+    const uint8_t *sig_ptr,
+    size_t sig_len,
+    void *ctx
+);
+
+/* Verify and evaluate a SignedUpdateEnvelope against AntiRollbackState via lumen-domain::update_envelope.
+ * request_json: {"envelope":<object|string>,"state":AntiRollbackState}.
+ * Passing NULL verify_cb is rejected fail-closed. */
+char *lumen_domain_update_verify_json(
+    const char *request_json,
+    LumenP256VerifyCallback verify_cb,
+    void *verify_ctx
+);
+
+/* Parse Markdown in linear O(N) time and render sanitized HTML via lumen-preview::markdown.
+ * request_json: {"markdown":str,"image_map"?:{raw:mapped},"include_ast"?:bool}. */
+char *lumen_preview_markdown_html_json(const char *request_json);
+
+/* Sanitize HTML fragment or inject strict offline CSP into standalone HTML via lumen-preview::html_sanitizer.
+ * request_json: {"html":str,"mode"?:"fragment"|"standalone_csp","allow_classes"?:bool,"csp"?:str}. */
+char *lumen_preview_sanitize_html_json(const char *request_json);
 
 /* Stateless read-only JSON RPC. database_path must be nonempty NUL-terminated UTF-8 for
  * "content_preview", "diagnose", "volumes", and "image_status", and may be NULL for

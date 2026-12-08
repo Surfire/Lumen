@@ -100,7 +100,7 @@ impl AgentWindow {
         self.inner.dark_mode.set(dark_mode);
         #[cfg(windows)]
         if let Some(hwnd) = self.hwnd() {
-            crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
+            let _ = crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
         }
     }
 
@@ -173,7 +173,7 @@ pub fn launch_terminal_handoff(command: &str, cwd: Option<&str>) -> Result<()> {
     ensure!(!full.trim().is_empty(), "empty terminal handoff command");
     #[cfg(windows)]
     {
-        let _ = crate::clipboard::write_clipboard_text_internal(&full);
+        let _ = crate::clipboard::write_clipboard_text_with_seq(&full);
         let mut wt = std::process::Command::new("wt.exe");
         if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
             wt.args(["-d", dir]);
@@ -452,7 +452,7 @@ mod windows_impl {
         let existing_raw = inner.hwnd.get();
         if existing_raw != 0 {
             let hwnd = HWND(existing_raw as *mut core::ffi::c_void);
-            crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
+            let _ = crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = ShowWindow(hwnd, SW_SHOW);
@@ -517,25 +517,26 @@ mod windows_impl {
         unsafe {
             let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER);
         }
-        crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
+        let _ = crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
 
-        let host = crate::webview::WebViewHost::create_with_url(
-            hwnd,
-            user_data_dir,
+        let host = crate::webview::WebViewHost::create(crate::webview::WebViewConfig {
+            parent_hwnd: hwnd,
+            user_data_dir: user_data_dir.to_path_buf(),
+            initial_url: agent_url(),
+            enable_web_messages: true,
+            transparent_background: false,
             registry,
             inbound_tx,
             notify_msg,
-            &agent_url(),
-            dark_mode,
-        )
+        })
         .context("create WebView2 for AgentWindow")?;
         *inner.webview.borrow_mut() = Some(host);
 
         let mut rc = RECT::default();
-        if unsafe { GetClientRect(hwnd, &mut rc).is_ok() } {
-            if let Some(wv) = inner.webview.borrow().as_ref() {
-                wv.resize(rc.right - rc.left, rc.bottom - rc.top);
-            }
+        if unsafe { GetClientRect(hwnd, &mut rc).is_ok() }
+            && let Some(wv) = inner.webview.borrow().as_ref()
+        {
+            let _ = wv.resize((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
         }
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -559,7 +560,7 @@ mod windows_impl {
                 if let Ok(guard) = inner.webview.try_borrow()
                     && let Some(wv) = guard.as_ref()
                 {
-                    wv.resize(width, height);
+                    let _ = wv.resize(width.max(1), height.max(1));
                 }
                 LRESULT(0)
             }

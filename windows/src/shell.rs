@@ -2363,51 +2363,10 @@ impl HostCore {
                 ]
             }
             UiToHost::AgentWindowReady => {
-                let ws = self
-                    .scope_stack
-                    .last()
-                    .map(|s| s.path.clone())
-                    .or_else(|| {
-                        lumen::agent::policy::user_home_dir()
-                            .map(|p| p.to_string_lossy().into_owned())
-                    })
-                    .unwrap_or_default();
-                let active_id = self.settings.active_ai_provider().map(|p| p.id.as_str());
-                let providers = self
-                    .settings
-                    .ai_providers
-                    .iter()
-                    .map(|p| TranslationProviderView {
-                        id: p.id.clone(),
-                        name: p.name.clone(),
-                        base_url: p.base_url.clone(),
-                        model: p.model.clone(),
-                        api_format: p.resolved_api_format().to_string(),
-                        has_api_key: self.secrets.has_secret(&ai_provider_secret_key(&p.id)),
-                        active: active_id == Some(p.id.as_str()),
-                    })
-                    .collect();
-                vec![HostEffect::SendToAgent(HostToUi::AgentInitState {
-                    dark_mode: self.effective_dark_mode(),
-                    locale: self.locale.clone(),
-                    workspace_dir: ws,
-                    approval_policy: crate::settings::normalize_agent_approval_policy(
-                        &self.settings.agent_approval_policy,
-                    )
-                    .to_string(),
-                    thinking_level: crate::settings::normalize_agent_thinking_level(
-                        &self.settings.agent_thinking_level,
-                    )
-                    .to_string(),
-                    providers,
-                    selected_provider_id: self
-                        .settings
-                        .agent_provider_id
-                        .clone()
-                        .or_else(|| active_id.map(str::to_owned)),
-                    selected_model_override: self.settings.agent_model_override.clone(),
-                    select_session_id: self.pending_agent_session_id.take(),
-                })]
+                let select_session_id = self.pending_agent_session_id.take();
+                vec![HostEffect::SendToAgent(
+                    self.build_agent_init_state(select_session_id),
+                )]
             }
             UiToHost::AgentRpc {
                 request_id,
@@ -2498,6 +2457,53 @@ impl HostCore {
             UiToHost::AgentOpenTerminal { command, cwd } => {
                 vec![HostEffect::LaunchAgentTerminal { command, cwd }]
             }
+        }
+    }
+
+    pub(crate) fn build_agent_init_state(&self, select_session_id: Option<String>) -> HostToUi {
+        let ws = self
+            .scope_stack
+            .last()
+            .map(|s| s.path.clone())
+            .or_else(|| {
+                lumen::agent::policy::user_home_dir().map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let active_id = self.settings.active_ai_provider().map(|p| p.id.as_str());
+        let providers = self
+            .settings
+            .ai_providers
+            .iter()
+            .map(|p| TranslationProviderView {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                base_url: p.base_url.clone(),
+                model: p.model.clone(),
+                api_format: p.resolved_api_format().to_string(),
+                has_api_key: self.secrets.has_secret(&ai_provider_secret_key(&p.id)),
+                active: active_id == Some(p.id.as_str()),
+            })
+            .collect();
+        HostToUi::AgentInitState {
+            dark_mode: self.effective_dark_mode(),
+            locale: self.locale.clone(),
+            workspace_dir: ws,
+            approval_policy: crate::settings::normalize_agent_approval_policy(
+                &self.settings.agent_approval_policy,
+            )
+            .to_string(),
+            thinking_level: crate::settings::normalize_agent_thinking_level(
+                &self.settings.agent_thinking_level,
+            )
+            .to_string(),
+            providers,
+            selected_provider_id: self
+                .settings
+                .agent_provider_id
+                .clone()
+                .or_else(|| active_id.map(str::to_owned)),
+            selected_model_override: self.settings.agent_model_override.clone(),
+            select_session_id,
         }
     }
 
@@ -7264,12 +7270,11 @@ mod windows_host {
                 dark_mode,
             ) {
                 Ok(()) => {
-                    self.agent_window.send_to_ui(&HostToUi::AgentInitState {
-                        dark_mode,
-                        locale,
-                        workspace_dir: ws.clone(),
-                        select_session_id: select_session_id.map(str::to_string),
-                    });
+                    let init_state = self
+                        .core
+                        .borrow()
+                        .build_agent_init_state(select_session_id.map(str::to_string));
+                    self.agent_window.send_to_ui(&init_state);
                     if let Some(prompt) = initial_prompt
                         && !prompt.trim().is_empty()
                     {
@@ -9911,7 +9916,7 @@ mod windows_host {
                         } else {
                             "Select Workspace Folder"
                         };
-                        if let Ok(Some(picked)) =
+                        if let Some(picked) =
                             SettingsWindow::pick_folder_dialog(self.agent_window.hwnd(), title)
                         {
                             self.agent_window.send_to_ui(&HostToUi::PickedFolder {

@@ -293,7 +293,7 @@ mod win_job {
         ptr::null,
     };
 
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
     #[repr(C)]
@@ -329,11 +329,12 @@ mod win_job {
         peak_job_memory_used: usize,
     }
 
+    #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
         fn SetInformationJobObject(
             job: *mut c_void,
-            class: u32,
+            class: i32,
             info: *const c_void,
             len: u32,
         ) -> i32;

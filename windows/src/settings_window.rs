@@ -236,6 +236,9 @@ impl Drop for SettingsWindow {
 }
 
 #[cfg(windows)]
+pub(crate) use windows_impl::apply_window_theme_and_corners;
+
+#[cfg(windows)]
 mod windows_impl {
     use super::{
         SETTINGS_LOGICAL_HEIGHT, SETTINGS_LOGICAL_WIDTH, SETTINGS_MIN_HEIGHT, SETTINGS_MIN_WIDTH,

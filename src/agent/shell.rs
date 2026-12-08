@@ -214,9 +214,16 @@ fn build_platform_shell(command: &str, cwd: &Path) -> Command {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut cmd = Command::new("powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", command])
-            .current_dir(cwd)
-            .creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
+            "-Command",
+            command,
+        ])
+        .current_dir(cwd)
+        .creation_flags(CREATE_NO_WINDOW);
         cmd
     }
     #[cfg(not(windows))]

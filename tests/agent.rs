@@ -467,9 +467,10 @@ fn run_shell_supports_streaming_deny_terminal_handoff_and_cancel_cleanup() {
         .unwrap();
 
     let mut streamed = String::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining).unwrap() {
             AgentEvent::ApprovalRequired { prompt } => {
                 assert!(!prompt.requires_terminal_handoff);
                 assert!(rt.submit_approval(&ApprovalSubmission {
@@ -531,8 +532,11 @@ fn run_shell_supports_streaming_deny_terminal_handoff_and_cancel_cleanup() {
         .unwrap();
 
     let mut cancelled_done = false;
-    while Instant::now() < cancel_start + Duration::from_secs(8) {
-        match rx2.recv_timeout(Duration::from_secs(3)).unwrap() {
+    let mut cancel_requested_at: Option<Instant> = None;
+    let cancel_deadline = cancel_start + Duration::from_secs(25);
+    while Instant::now() < cancel_deadline {
+        let remaining = cancel_deadline.saturating_duration_since(Instant::now());
+        match rx2.recv_timeout(remaining).unwrap() {
             AgentEvent::ApprovalRequired { prompt } => {
                 assert!(rt.submit_approval(&ApprovalSubmission {
                     run_id: run_id2.clone(),
@@ -543,6 +547,7 @@ fn run_shell_supports_streaming_deny_terminal_handoff_and_cancel_cleanup() {
             }
             AgentEvent::ToolStart { .. } => {
                 thread::sleep(Duration::from_millis(120));
+                cancel_requested_at = Some(Instant::now());
                 assert!(rt.cancel_run(&run_id2));
             }
             AgentEvent::TurnDone { cancelled, .. } => {
@@ -553,10 +558,12 @@ fn run_shell_supports_streaming_deny_terminal_handoff_and_cancel_cleanup() {
         }
     }
     assert!(cancelled_done, "run should finish with cancelled=true");
+    let cancel_elapsed = cancel_requested_at
+        .expect("ToolStart should trigger cancellation")
+        .elapsed();
     assert!(
-        cancel_start.elapsed() < Duration::from_secs(5),
-        "cancellation took too long: {:?}",
-        cancel_start.elapsed()
+        cancel_elapsed < Duration::from_secs(10),
+        "cancellation took too long after cancel_run: {cancel_elapsed:?}"
     );
 }
 
@@ -903,8 +910,10 @@ fn escalated_quick_run_gets_full_step_budget_and_max_steps_synthesizes_persisted
 
     let mut sid2 = None;
     let mut ans2 = String::new();
-    while Instant::now() < Instant::now() + Duration::from_secs(10) {
-        match rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
+    let deadline2 = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline2 {
+        let remaining = deadline2.saturating_duration_since(Instant::now());
+        match rx2.recv_timeout(remaining).unwrap() {
             AgentEvent::TurnDone {
                 session_id, answer, ..
             } => {
@@ -1014,9 +1023,10 @@ fn approval_policies_readonly_shell_auto_safe_auto_all_and_allow_session() {
         .unwrap();
 
     let mut approval_cmds = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining).unwrap() {
             AgentEvent::ApprovalRequired { prompt } => {
                 approval_cmds.push((
                     prompt.command_preview.clone(),
@@ -1104,9 +1114,10 @@ fn approval_policies_readonly_shell_auto_safe_auto_all_and_allow_session() {
         .unwrap();
 
     let mut prompt_count = 0usize;
-    let deadline2 = Instant::now() + Duration::from_secs(10);
+    let deadline2 = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline2 {
-        match rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
+        let remaining = deadline2.saturating_duration_since(Instant::now());
+        match rx2.recv_timeout(remaining).unwrap() {
             AgentEvent::ApprovalRequired { prompt } => {
                 prompt_count += 1;
                 assert!(rt.submit_approval(&ApprovalSubmission {

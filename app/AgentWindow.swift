@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Dedicated Persistent macOS AI Window Controller
 
@@ -33,6 +34,7 @@ final class AgentWindowController: NSObject, NSWindowDelegate {
             win.minSize = NSSize(width: 700, height: 500)
             win.title = L10n.t("agent.window_title")
             win.titlebarAppearsTransparent = true
+            win.titleVisibility = .hidden
             win.isReleasedWhenClosed = false
             win.delegate = self
             win.center()
@@ -145,32 +147,49 @@ func groupConversationTurns(
     return turns
 }
 
+// MARK: - Scroll Position Tracking Preference Key
+
+private struct AgentBottomAnchorMaxYKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 // MARK: - SwiftUI Workspace View
 
 @MainActor
 struct AgentWorkspaceView: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var store: AgentStore
     let chinese: Bool
     let openSettings: () -> Void
     @State private var showSidebar = true
     @State private var renamingSessionID: String?
     @State private var renameDraft = ""
+    @State private var timelineViewportHeight: CGFloat = 0
+    @State private var isNearBottom = true
+    @State private var mentionSuggestions: [SearchHit] = []
+    @State private var mentionSearchTask: Task<Void, Never>?
+    @State private var isComposerDropTargeted = false
 
-    private var groupedTurns: [AgentConversationTurn] {
-        groupConversationTurns(messages: store.messages, toolRuns: store.toolRuns)
-    }
+    private static let readingMaxWidth: CGFloat = 720
+    private static let scrollCoordSpace = "agent-timeline-scroll"
 
     var body: some View {
         HStack(spacing: 0) {
             if showSidebar {
                 sidebar
                     .frame(width: 248)
-                Divider()
+                LumenSettingsHairline()
+                    .frame(width: 1)
+                    .frame(maxHeight: .infinity)
             }
             mainArea
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(LumenTheme.canvasBackground)
         .onAppear { store.refreshAll() }
     }
 
@@ -181,6 +200,7 @@ struct AgentWorkspaceView: View {
             HStack(spacing: 6) {
                 Text(L10n.t("agent.window_title"))
                     .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(LumenTheme.textPrimary)
                     .lineLimit(1)
                 Spacer()
                 Button {
@@ -189,13 +209,15 @@ struct AgentWorkspaceView: View {
                 } label: {
                     Image(systemName: "square.and.pencil")
                         .font(.system(size: 13))
+                        .foregroundStyle(LumenTheme.textSecondary)
                 }
                 .buttonStyle(.borderless)
                 .help(L10n.t("agent.new_session"))
+                .accessibilityLabel(L10n.t("agent.new_session"))
                 .accessibilityIdentifier("agent-new-session")
             }
             .padding(.horizontal, 12)
-            .padding(.top, 34)
+            .padding(.top, 36)
             .padding(.bottom, 8)
 
             Picker("", selection: $store.sidebarTab) {
@@ -217,7 +239,7 @@ struct AgentWorkspaceView: View {
                 skillsSidebar
             }
         }
-        .background(Color.primary.opacity(0.025))
+        .background(LumenSidebarVisualEffect(material: .sidebar, blendingMode: .behindWindow))
     }
 
     private var sessionsSidebar: some View {
@@ -225,15 +247,22 @@ struct AgentWorkspaceView: View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(LumenTheme.textTertiary)
+                    .accessibilityHidden(true)
                 TextField(L10n.t("agent.search_sessions"), text: $store.searchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
+                    .foregroundStyle(LumenTheme.textPrimary)
                     .onChange(of: store.searchQuery) { _, _ in store.loadSessions() }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+            .background(LumenTheme.wellBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(LumenTheme.wellBorder(contrast: contrast), lineWidth: 0.75)
+                    .allowsHitTesting(false)
+            )
             .padding(.horizontal, 10)
 
             if store.sessions.isEmpty {
@@ -241,7 +270,7 @@ struct AgentWorkspaceView: View {
                     Spacer()
                     Text(L10n.t("agent.no_sessions"))
                         .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(LumenTheme.textSecondary)
                     Spacer()
                 }
             } else {
@@ -260,6 +289,12 @@ struct AgentWorkspaceView: View {
 
     private func sessionRow(_ session: AgentSessionSummary) -> some View {
         let isSelected = store.activeSessionID == session.id
+        let rowA11yLabel: String = {
+            var parts: [String] = [session.title]
+            if session.pinned { parts.append(L10n.t("agent.pin")) }
+            if let preview = session.preview, !preview.isEmpty { parts.append(preview) }
+            return parts.joined(separator: ", ")
+        }()
         return Group {
             if renamingSessionID == session.id {
                 HStack(spacing: 4) {
@@ -279,6 +314,7 @@ struct AgentWorkspaceView: View {
                 .padding(6)
             } else {
                 Button {
+                    isNearBottom = true
                     store.selectSession(session.id)
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
@@ -286,17 +322,19 @@ struct AgentWorkspaceView: View {
                             if session.pinned {
                                 Image(systemName: "pin.fill")
                                     .font(.system(size: 9))
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(LumenTheme.amber)
+                                    .accessibilityHidden(true)
                             }
                             Text(verbatim: session.title)
                                 .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(LumenTheme.textPrimary)
                                 .lineLimit(1)
                             Spacer(minLength: 4)
                         }
                         if let preview = session.preview, !preview.isEmpty {
                             Text(verbatim: preview)
                                 .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(LumenTheme.textSecondary)
                                 .lineLimit(1)
                         }
                     }
@@ -304,11 +342,23 @@ struct AgentWorkspaceView: View {
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
-                        isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 7)
+                        isSelected ? LumenTheme.navActiveBackground : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                     )
+                    .overlay(alignment: .leading) {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                .fill(LumenTheme.navActiveIndicator)
+                                .frame(width: 3, height: 18)
+                                .padding(.leading, 2)
+                                .accessibilityHidden(true)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(rowA11yLabel)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
                 .contextMenu {
                     Button(session.pinned ? L10n.t("agent.unpin") : L10n.t("agent.pin")) {
                         store.togglePin(session)
@@ -335,28 +385,27 @@ struct AgentWorkspaceView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(L10n.t("agent.memory_hint"))
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(LumenTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             TextEditor(text: $store.memoryDraft)
                 .font(.system(size: 12, design: .monospaced))
                 .padding(4)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.08)))
+                .background(LumenTheme.inputBackground, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(LumenTheme.inputBorder(contrast: contrast)))
 
             HStack {
                 Text("\(store.memoryDraft.utf8.count) / \(store.memoryMaxBytes) B")
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(LumenTheme.textTertiary)
                 Spacer()
                 if store.memorySavedNotice {
                     Text(L10n.t("agent.saved"))
                         .font(.system(size: 11))
-                        .foregroundStyle(.green)
+                        .foregroundStyle(LumenTheme.green)
                 }
                 Button(L10n.t("agent.save_memory")) { store.saveMemory() }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(LumenPrimaryButtonStyle())
             }
         }
         .padding(10)
@@ -366,7 +415,7 @@ struct AgentWorkspaceView: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(L10n.t("agent.skills_hint"))
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(LumenTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 10)
 
@@ -374,7 +423,7 @@ struct AgentWorkspaceView: View {
                 Spacer()
                 Text(L10n.t("agent.no_skills"))
                     .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(LumenTheme.textSecondary)
                     .frame(maxWidth: .infinity)
                 Spacer()
             } else {
@@ -389,11 +438,12 @@ struct AgentWorkspaceView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(verbatim: "/\(skill.slug) · \(skill.title)")
                                             .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(LumenTheme.textPrimary)
                                             .lineLimit(1)
                                         if !skill.description.isEmpty {
                                             Text(verbatim: skill.description)
                                                 .font(.system(size: 10.5))
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(LumenTheme.textSecondary)
                                                 .lineLimit(2)
                                         }
                                     }
@@ -405,13 +455,15 @@ struct AgentWorkspaceView: View {
                                 } label: {
                                     Image(systemName: "trash")
                                         .font(.system(size: 11))
+                                        .foregroundStyle(LumenTheme.textSecondary)
                                 }
                                 .buttonStyle(.borderless)
+                                .accessibilityLabel(L10n.t("agent.delete"))
                             }
                             .padding(7)
                             .background(
-                                active ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.03),
-                                in: RoundedRectangle(cornerRadius: 7)
+                                active ? LumenTheme.navActiveBackground : LumenTheme.wellBackground.opacity(0.6),
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                             )
                         }
                     }
@@ -426,39 +478,52 @@ struct AgentWorkspaceView: View {
 
     private var mainArea: some View {
         VStack(spacing: 0) {
-            // Top Toolbar
+            // Top Toolbar — pads >= 72pt on leading edge when sidebar is collapsed to clear macOS traffic lights
             HStack(spacing: 10) {
                 Button {
-                    showSidebar.toggle()
+                    withAnimation(LumenMotion.quickFade(reduceMotion: reduceMotion)) {
+                        showSidebar.toggle()
+                    }
                 } label: {
                     Image(systemName: "sidebar.left")
+                        .foregroundStyle(LumenTheme.textSecondary)
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel(t(showSidebar ? "隐藏侧边栏" : "显示侧边栏", showSidebar ? "Hide Sidebar" : "Show Sidebar"))
+                .help(t(showSidebar ? "隐藏侧边栏" : "显示侧边栏", showSidebar ? "Hide Sidebar" : "Show Sidebar"))
 
                 Button {
                     pickWorkspaceDirectory()
                 } label: {
                     Label(URL(fileURLWithPath: store.workspaceDir).lastPathComponent, systemImage: "folder")
                         .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(LumenTheme.textPrimary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .background(LumenTheme.wellBackground, in: Capsule())
+                        .overlay(Capsule().strokeBorder(LumenTheme.wellBorder(contrast: contrast), lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
                 .help(store.workspaceDir)
+                .accessibilityLabel(t("切换工作目录：\(URL(fileURLWithPath: store.workspaceDir).lastPathComponent)",
+                                      "Choose workspace folder: \(URL(fileURLWithPath: store.workspaceDir).lastPathComponent)"))
 
                 if let slug = store.activeSkillSlug {
                     HStack(spacing: 4) {
                         Text("/\(slug)")
                             .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(LumenTheme.textPrimary)
                         Button { store.activeSkillSlug = nil } label: {
-                            Image(systemName: "xmark.circle.fill").font(.system(size: 10))
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(LumenTheme.textSecondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(t("移除当前技能", "Clear active skill"))
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .background(LumenTheme.amber.opacity(0.15), in: Capsule())
                 }
 
                 Spacer()
@@ -479,12 +544,13 @@ struct AgentWorkspaceView: View {
                 } label: {
                     Label(L10n.t(store.approvalPolicy.labelKey), systemImage: store.approvalPolicy.symbol)
                         .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(store.approvalPolicy == .autoAll ? LumenTheme.amber : LumenTheme.textPrimary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(
                             store.approvalPolicy == .autoAll
-                                ? Color.orange.opacity(0.14)
-                                : Color.primary.opacity(0.06),
+                                ? LumenTheme.amber.opacity(0.14)
+                                : LumenTheme.wellBackground,
                             in: Capsule()
                         )
                 }
@@ -497,91 +563,289 @@ struct AgentWorkspaceView: View {
                     openSettings()
                 } label: {
                     Image(systemName: "gearshape")
+                        .foregroundStyle(LumenTheme.textSecondary)
                 }
                 .buttonStyle(.borderless)
                 .help(L10n.t("agent.provider_settings"))
+                .accessibilityLabel(L10n.t("agent.provider_settings"))
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, showSidebar ? 14 : 78)
+            .padding(.trailing, 14)
             .padding(.top, 10)
             .padding(.bottom, 8)
 
-            Divider()
+            LumenSettingsHairline()
 
-            // Message Timeline
+            // Message Timeline with centered 720pt max reading width + smart auto-scroll tracking
             ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
-                        if groupedTurns.isEmpty && store.streamingText.isEmpty && store.liveTools.isEmpty && store.streamingThinking.isEmpty {
-                            emptyState
-                        } else {
-                            ForEach(groupedTurns) { turn in
-                                turnView(turn)
+                ZStack(alignment: .bottomTrailing) {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            if store.groupedTurns.isEmpty && store.streamingText.isEmpty && store.liveTools.isEmpty && store.streamingThinking.isEmpty {
+                                emptyState
+                            } else {
+                                ForEach(store.groupedTurns) { turn in
+                                    turnView(turn)
+                                }
+                                if store.isRunning || !store.liveTools.isEmpty || !store.streamingThinking.isEmpty || !store.streamingText.isEmpty {
+                                    liveTurnView
+                                }
                             }
-                            if store.isRunning || !store.liveTools.isEmpty || !store.streamingThinking.isEmpty || !store.streamingText.isEmpty {
-                                liveTurnView
-                            }
+                            Color.clear
+                                .frame(height: 1)
+                                .background(GeometryReader { anchorProxy in
+                                    Color.clear.preference(
+                                        key: AgentBottomAnchorMaxYKey.self,
+                                        value: anchorProxy.frame(in: .named(Self.scrollCoordSpace)).maxY
+                                    )
+                                })
+                                .id("bottom-anchor")
                         }
-                        Color.clear.frame(height: 1).id("bottom-anchor")
+                        .frame(maxWidth: Self.readingMaxWidth, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 18)
                     }
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 18)
-                }
-                .onChange(of: store.streamingText) { _, _ in
-                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                }
-                .onChange(of: store.liveTools.count) { _, _ in
-                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                }
-                .onChange(of: store.messages.count) { _, _ in
-                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    .coordinateSpace(name: Self.scrollCoordSpace)
+                    .background(GeometryReader { viewportProxy in
+                        Color.clear
+                            .onAppear { timelineViewportHeight = viewportProxy.size.height }
+                            .onChange(of: viewportProxy.size.height) { _, h in timelineViewportHeight = h }
+                    })
+                    .onPreferenceChange(AgentBottomAnchorMaxYKey.self) { bottomMaxY in
+                        guard timelineViewportHeight > 0 else { return }
+                        let near = bottomMaxY <= timelineViewportHeight + 56
+                        if near != isNearBottom {
+                            isNearBottom = near
+                        }
+                    }
+                    .onChange(of: store.streamingText) { _, _ in
+                        if isNearBottom {
+                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: store.liveTools.count) { _, _ in
+                        if isNearBottom {
+                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: store.messages.count) { oldCount, newCount in
+                        if newCount > oldCount && store.messages.last?.role == "user" {
+                            isNearBottom = true
+                        }
+                        if isNearBottom {
+                            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                        }
+                    }
+
+                    if !isNearBottom && (!store.groupedTurns.isEmpty || store.isRunning) {
+                        Button {
+                            isNearBottom = true
+                            withAnimation(LumenMotion.quickFade(reduceMotion: reduceMotion)) {
+                                proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.down")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(t("回到底部", "Jump to bottom"))
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(LumenTheme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(LumenTheme.cardBackground, in: Capsule())
+                            .overlay(Capsule().strokeBorder(LumenTheme.cardBorder(contrast: contrast), lineWidth: 1))
+                            .shadow(color: Color.black.opacity(0.12), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 18)
+                        .padding(.bottom, 12)
+                        .accessibilityLabel(t("滚动到对话底部", "Scroll to bottom of conversation"))
+                        .accessibilityIdentifier("agent-jump-to-bottom")
+                    }
                 }
             }
 
             if let err = store.errorBanner {
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                    Text(verbatim: err).font(.system(size: 12)).lineLimit(2)
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(LumenTheme.red)
+                        .accessibilityHidden(true)
+                    Text(verbatim: err)
+                        .font(.system(size: 12))
+                        .foregroundStyle(LumenTheme.textPrimary)
+                        .lineLimit(2)
                     Spacer()
                     Button(L10n.t("agent.provider_settings"), action: openSettings)
-                        .controlSize(.small)
+                        .buttonStyle(LumenSecondaryButtonStyle())
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(Color.red.opacity(0.09))
+                .background(LumenTheme.red.opacity(0.09))
             } else if let notice = store.statusBanner {
                 HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                    Text(verbatim: notice).font(.system(size: 12)).lineLimit(2)
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(LumenTheme.green)
+                        .accessibilityHidden(true)
+                    Text(verbatim: notice)
+                        .font(.system(size: 12))
+                        .foregroundStyle(LumenTheme.textPrimary)
+                        .lineLimit(2)
                     Spacer()
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
-                .background(Color.green.opacity(0.09))
+                .background(LumenTheme.green.opacity(0.09))
             }
 
             if let approval = store.pendingApproval {
                 approvalCard(approval)
+                    .frame(maxWidth: Self.readingMaxWidth)
+                    .frame(maxWidth: .infinity)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
             }
 
-            Divider()
+            LumenSettingsHairline()
 
-            composerBar
+            composerContainer
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isComposerDropTargeted) { providers in
+            handleFileDrop(providers)
         }
     }
 
-    // MARK: - Composer with Model & Thinking Level Pickers
+    // MARK: - Composer with @file Autocomplete, Drop Attachments, Model & Thinking Pickers
+
+    private var composerContainer: some View {
+        VStack(spacing: 6) {
+            if !mentionSuggestions.isEmpty {
+                mentionAutocompleteCard
+            }
+            composerBar
+        }
+        .frame(maxWidth: Self.readingMaxWidth + 28)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private var mentionAutocompleteCard: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Image(systemName: "at")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(LumenTheme.amber)
+                    .accessibilityHidden(true)
+                Text(t("附加索引文件", "Attach Indexed File"))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(LumenTheme.textTertiary)
+                Spacer()
+                Button {
+                    mentionSuggestions = []
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(LumenTheme.textTertiary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(t("关闭文件补全", "Dismiss file suggestions"))
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 5)
+            .padding(.bottom, 2)
+
+            ForEach(mentionSuggestions.prefix(6), id: \.path) { hit in
+                Button {
+                    applyMentionSelection(hit)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: hit.kind == "directory" ? "folder.fill" : "doc.text")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(hit.kind == "directory" ? LumenTheme.amber : LumenTheme.textSecondary)
+                            .accessibilityHidden(true)
+                        Text(verbatim: hit.name)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(LumenTheme.textPrimary)
+                            .lineLimit(1)
+                        Text(verbatim: ((hit.path as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath)
+                            .font(.system(size: 11))
+                            .foregroundStyle(LumenTheme.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.bottom, 4)
+        .background(LumenTheme.cardBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(LumenTheme.cardBorder(contrast: contrast), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("agent-mention-popover")
+    }
 
     private var composerBar: some View {
-        VStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+            if !store.attachedFiles.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(store.attachedFiles, id: \.self) { path in
+                            HStack(spacing: 5) {
+                                Image(systemName: "paperclip")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(LumenTheme.amber)
+                                    .accessibilityHidden(true)
+                                Text(verbatim: (path as NSString).lastPathComponent)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(LumenTheme.textPrimary)
+                                    .lineLimit(1)
+                                    .help(path)
+                                Button {
+                                    store.removeAttachedFile(path)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(LumenTheme.textTertiary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(t("移除附件 \((path as NSString).lastPathComponent)",
+                                                      "Remove attachment \((path as NSString).lastPathComponent)"))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(LumenTheme.wellBackground, in: Capsule())
+                            .overlay(Capsule().strokeBorder(LumenTheme.wellBorder(contrast: contrast), lineWidth: 0.75))
+                        }
+                    }
+                }
+            }
+
             TextField(L10n.t("agent.composer_placeholder"), text: $store.composerText, axis: .vertical)
                 .lineLimit(1...6)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5))
+                .foregroundStyle(LumenTheme.textPrimary)
+                .onChange(of: store.composerText) { _, newValue in
+                    updateMentionAutocomplete(for: newValue)
+                }
                 .onSubmit {
                     if !NSEvent.modifierFlags.contains(.shift) {
-                        store.sendMessage()
+                        if let firstMention = mentionSuggestions.first, activeMentionToken(in: store.composerText) != nil {
+                            applyMentionSelection(firstMention)
+                        } else {
+                            mentionSuggestions = []
+                            isNearBottom = true
+                            store.sendMessage()
+                        }
                     }
                 }
                 .accessibilityIdentifier("agent-composer")
@@ -598,18 +862,19 @@ struct AgentWorkspaceView: View {
                             .font(.system(size: 12, weight: .medium))
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(.red)
+                    .tint(LumenTheme.red)
                     .controlSize(.small)
                     .accessibilityIdentifier("agent-stop")
                 } else {
                     Button {
+                        mentionSuggestions = []
+                        isNearBottom = true
                         store.sendMessage()
                     } label: {
                         Label(L10n.t("agent.send"), systemImage: "arrow.up.circle.fill")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 12, weight: .semibold))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(LumenPrimaryButtonStyle())
                     .disabled(store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("agent-send")
                 }
@@ -617,10 +882,77 @@ struct AgentWorkspaceView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.11)))
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .background(LumenTheme.inputBackground, in: RoundedRectangle(cornerRadius: LumenTheme.cornerLG, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: LumenTheme.cornerLG, style: .continuous)
+                .strokeBorder(
+                    isComposerDropTargeted ? LumenTheme.amber : LumenTheme.inputBorder(contrast: contrast),
+                    lineWidth: isComposerDropTargeted ? 1.5 : 1
+                )
+        )
+    }
+
+    private func activeMentionToken(in text: String) -> (range: Range<String.Index>, query: String)? {
+        guard !text.isEmpty, text.last?.isWhitespace == false else { return nil }
+        let start: String.Index
+        if let lastWS = text.lastIndex(where: \.isWhitespace) {
+            start = text.index(after: lastWS)
+        } else {
+            start = text.startIndex
+        }
+        guard start < text.endIndex, text[start] == "@" else { return nil }
+        let queryStart = text.index(after: start)
+        let query = String(text[queryStart...])
+        guard !query.isEmpty, query.count <= 64 else { return nil }
+        return (start..<text.endIndex, query)
+    }
+
+    private func updateMentionAutocomplete(for text: String) {
+        mentionSearchTask?.cancel()
+        guard let token = activeMentionToken(in: text), let search = store.searchIndexFiles else {
+            if !mentionSuggestions.isEmpty { mentionSuggestions = [] }
+            return
+        }
+        let query = token.query
+        mentionSearchTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            search(query) { hits in
+                guard self.activeMentionToken(in: self.store.composerText)?.query == query else { return }
+                self.mentionSuggestions = Array(hits.prefix(6))
+            }
+        }
+    }
+
+    private func applyMentionSelection(_ hit: SearchHit) {
+        store.attachFiles([hit.path])
+        if let token = activeMentionToken(in: store.composerText) {
+            store.composerText.replaceSubrange(token.range, with: "@\(hit.name) ")
+        }
+        mentionSuggestions = []
+    }
+
+    private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
+        var accepted = false
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            accepted = true
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let url: URL? = {
+                    if let data = item as? Data {
+                        return URL(dataRepresentation: data, relativeTo: nil)
+                    }
+                    if let u = item as? URL { return u }
+                    if let s = item as? String { return URL(string: s) }
+                    return nil
+                }()
+                guard let url, url.isFileURL else { return }
+                let path = url.path
+                Task { @MainActor in
+                    self.store.attachFiles([path])
+                }
+            }
+        }
+        return accepted
     }
 
     private var providerModelMenu: some View {
@@ -712,16 +1044,17 @@ struct AgentWorkspaceView: View {
                 } else {
                     Image(systemName: "cpu")
                         .font(.system(size: 11))
+                        .accessibilityHidden(true)
                 }
                 Text(verbatim: store.currentProviderLabel)
                     .font(.system(size: 11.5, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(LumenTheme.textSecondary)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(Color.primary.opacity(0.055), in: Capsule())
+            .background(LumenTheme.wellBackground, in: Capsule())
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -747,17 +1080,18 @@ struct AgentWorkspaceView: View {
             HStack(spacing: 4) {
                 Image(systemName: store.thinkingLevel == .off ? "bolt" : "brain")
                     .font(.system(size: 11))
+                    .accessibilityHidden(true)
                 Text(L10n.t(store.thinkingLevel.labelKey))
                     .font(.system(size: 11.5, weight: .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(store.thinkingLevel == .off ? Color.secondary : Color.primary.opacity(0.82))
+            .foregroundStyle(store.thinkingLevel == .off ? LumenTheme.textSecondary : LumenTheme.textPrimary)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(
                 store.thinkingLevel == .high
-                    ? Color.accentColor.opacity(0.14)
-                    : Color.primary.opacity(0.055),
+                    ? LumenTheme.amber.opacity(0.16)
+                    : LumenTheme.wellBackground,
                 in: Capsule()
             )
         }
@@ -773,9 +1107,10 @@ struct AgentWorkspaceView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(L10n.t("agent.welcome_title"))
                 .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(LumenTheme.textPrimary)
             Text(L10n.t("agent.welcome_subtitle"))
                 .font(.system(size: 13.5))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(LumenTheme.textSecondary)
                 .lineSpacing(4)
             HStack(spacing: 8) {
                 quickSuggestion(L10n.t("agent.suggest_inspect"))
@@ -790,13 +1125,19 @@ struct AgentWorkspaceView: View {
 
     private func quickSuggestion(_ text: String) -> some View {
         Button {
+            isNearBottom = true
             store.sendMessage(overridePrompt: text)
         } label: {
             Text(verbatim: text)
                 .font(.system(size: 12))
+                .foregroundStyle(LumenTheme.textPrimary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                .background(LumenTheme.wellBackground, in: RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                        .strokeBorder(LumenTheme.wellBorder(contrast: contrast), lineWidth: 0.75)
+                )
         }
         .buttonStyle(.plain)
     }
@@ -810,10 +1151,11 @@ struct AgentWorkspaceView: View {
                     Text(verbatim: userMsg.content)
                         .textSelection(.enabled)
                         .font(.system(size: 13.5))
+                        .foregroundStyle(LumenTheme.textPrimary)
                         .lineSpacing(3.5)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
-                        .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 12))
+                        .background(LumenTheme.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: LumenTheme.cornerLG, style: .continuous))
                 }
             }
 
@@ -823,6 +1165,7 @@ struct AgentWorkspaceView: View {
                     storedTools: turn.toolRuns,
                     liveTools: [],
                     isRunning: false,
+                    chinese: chinese,
                     onRestoreBackup: { store.restoreBackup(toolRunID: $0) }
                 )
             }
@@ -842,6 +1185,7 @@ struct AgentWorkspaceView: View {
                     storedTools: [],
                     liveTools: store.liveTools,
                     isRunning: store.isRunning,
+                    chinese: chinese,
                     onRestoreBackup: { store.restoreBackup(toolRunID: $0) }
                 )
             }
@@ -856,7 +1200,7 @@ struct AgentWorkspaceView: View {
             HStack(spacing: 6) {
                 Label("Lumen AI", systemImage: "sparkles")
                     .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(LumenTheme.textSecondary)
                 if streaming {
                     ProgressView().controlSize(.mini)
                 }
@@ -867,31 +1211,36 @@ struct AgentWorkspaceView: View {
                     } label: {
                         Image(systemName: "doc.on.doc")
                             .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(LumenTheme.textSecondary)
                     }
                     .buttonStyle(.borderless)
                     .help(L10n.t("agent.copy_reply"))
+                    .accessibilityLabel(L10n.t("agent.copy_reply"))
                 }
             }
             AgentMarkdownView(markdown: text)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.06), lineWidth: 1))
+        .background(LumenTheme.cardBackground, in: RoundedRectangle(cornerRadius: LumenTheme.cornerLG, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: LumenTheme.cornerLG, style: .continuous)
+                .strokeBorder(LumenTheme.cardBorder(contrast: contrast), lineWidth: 1)
+        )
     }
 
     private func approvalCard(_ prompt: AgentApprovalPrompt) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                AgentRiskBadge(level: prompt.risk_level)
+                AgentRiskBadge(level: prompt.risk_level, chinese: chinese)
                 Text(verbatim: prompt.title)
                     .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(LumenTheme.textPrimary)
                 Spacer()
                 if let secs = prompt.timeout_secs {
                     Text("\(secs)s")
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(LumenTheme.textSecondary)
                 }
             }
 
@@ -900,14 +1249,15 @@ struct AgentWorkspaceView: View {
                     if let cwd = prompt.cwd {
                         Text("cwd: \(cwd)")
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(LumenTheme.textSecondary)
                     }
                     Text(verbatim: cmd)
                         .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(LumenTheme.textPrimary)
                         .textSelection(.enabled)
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                        .background(LumenTheme.inputBackground, in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous))
                 }
             }
 
@@ -915,12 +1265,13 @@ struct AgentWorkspaceView: View {
                 ScrollView {
                     Text(verbatim: diff)
                         .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(LumenTheme.textPrimary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 160)
                 .padding(8)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                .background(LumenTheme.inputBackground, in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous))
             }
 
             HStack(spacing: 8) {
@@ -928,40 +1279,39 @@ struct AgentWorkspaceView: View {
                     Button(L10n.t("agent.open_in_terminal")) {
                         store.openApprovalCommandInTerminal()
                     }
-                    .controlSize(.small)
+                    .buttonStyle(LumenSecondaryButtonStyle())
                     if store.terminalHandoffCopied || prompt.requires_terminal_handoff {
                         Button(L10n.t("agent.ran_in_terminal_verify")) {
                             store.submitApproval("ran_in_terminal")
                         }
-                        .controlSize(.small)
+                        .buttonStyle(LumenSecondaryButtonStyle())
                     }
                 }
                 Spacer()
                 Button(L10n.t("agent.deny"), role: .destructive) {
                     store.submitApproval("deny")
                 }
-                .controlSize(.small)
+                .buttonStyle(LumenSecondaryButtonStyle())
                 .accessibilityIdentifier("agent-approve-deny")
 
                 if !prompt.requires_terminal_handoff {
                     Button(L10n.t("agent.allow_session")) {
                         store.submitApproval("allow_session")
                     }
-                    .controlSize(.small)
+                    .buttonStyle(LumenSecondaryButtonStyle())
                     .accessibilityIdentifier("agent-approve-session")
                 }
 
                 Button(L10n.t("agent.allow_once")) {
                     store.submitApproval("allow_once")
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(LumenPrimaryButtonStyle())
                 .accessibilityIdentifier("agent-approve-allow")
             }
         }
         .padding(12)
-        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.orange.opacity(0.35), lineWidth: 1))
+        .background(LumenTheme.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(LumenTheme.amber.opacity(0.35), lineWidth: 1))
     }
 
     private func pickWorkspaceDirectory() {
@@ -974,16 +1324,21 @@ struct AgentWorkspaceView: View {
             store.workspaceDir = url.path
         }
     }
+
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
 }
 
 // MARK: - Collapsible Process Card (Thinking + Tool Execution Steps)
 
 @MainActor
 private struct AgentProcessDisclosureCard: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let thinkingBlocks: [String]
     let storedTools: [AgentStoredToolRun]
     let liveTools: [LiveToolActivity]
     let isRunning: Bool
+    let chinese: Bool
     let onRestoreBackup: (String) -> Void
     @State private var expanded = false
 
@@ -1017,7 +1372,7 @@ private struct AgentProcessDisclosureCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                withAnimation(LumenMotion.quickFade(reduceMotion: reduceMotion)) {
                     expanded.toggle()
                 }
             } label: {
@@ -1027,29 +1382,31 @@ private struct AgentProcessDisclosureCard: View {
                     } else {
                         Image(systemName: totalToolCount > 0 ? "wrench.and.screwdriver" : "brain")
                             .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(LumenTheme.textSecondary)
+                            .accessibilityHidden(true)
                     }
                     Text(verbatim: summaryTitle)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(LumenTheme.textSecondary)
                         .lineLimit(1)
                     if totalDurationMs > 0 && !isRunning {
                         Text(formatDuration(totalDurationMs))
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(LumenTheme.textTertiary)
                     }
                     if hasBackup {
                         Text(L10n.t("agent.backup_available"))
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(LumenTheme.amber)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
-                            .background(Color.orange.opacity(0.12), in: Capsule())
+                            .background(LumenTheme.amber.opacity(0.12), in: Capsule())
                     }
                     Spacer()
                     Image(systemName: expanded ? "chevron.down" : "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(LumenTheme.textTertiary)
+                        .accessibilityHidden(true)
                 }
                 .padding(.horizontal, 11)
                 .padding(.vertical, 7)
@@ -1058,22 +1415,22 @@ private struct AgentProcessDisclosureCard: View {
             .buttonStyle(.plain)
 
             if expanded {
-                Divider().opacity(0.35)
+                LumenSettingsHairline()
                 VStack(alignment: .leading, spacing: 8) {
                     if !thinkingBlocks.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             Label(L10n.t("agent.thinking_label"), systemImage: "brain")
                                 .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(LumenTheme.textSecondary)
                             Text(verbatim: thinkingBlocks.joined(separator: "\n\n"))
                                 .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(LumenTheme.textSecondary)
                                 .lineSpacing(3.5)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .padding(9)
-                        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
+                        .background(LumenTheme.cardBackground.opacity(0.6), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
 
                     ForEach(storedTools) { tr in
@@ -1086,8 +1443,11 @@ private struct AgentProcessDisclosureCard: View {
                 .padding(10)
             }
         }
-        .background(Color.primary.opacity(0.028), in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.primary.opacity(0.07), lineWidth: 1))
+        .background(LumenTheme.wellBackground.opacity(0.75), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(LumenTheme.wellBorder(contrast: contrast), lineWidth: 1)
+        )
     }
 
     private func storedToolRow(_ tr: AgentStoredToolRun) -> some View {
@@ -1097,66 +1457,69 @@ private struct AgentProcessDisclosureCard: View {
                     ScrollView(.horizontal) {
                         Text(verbatim: diff)
                             .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(LumenTheme.textPrimary)
                             .textSelection(.enabled)
                     }
                     .padding(7)
-                    .background(Color(nsColor: .textBackgroundColor).opacity(0.8), in: RoundedRectangle(cornerRadius: 6))
+                    .background(LumenTheme.inputBackground, in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous))
                 }
                 if !tr.output_summary.isEmpty {
                     ScrollView {
                         Text(verbatim: tr.output_summary)
                             .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(LumenTheme.textSecondary)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxHeight: 160)
                     .padding(7)
-                    .background(Color(nsColor: .textBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
+                    .background(LumenTheme.inputBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous))
                 }
                 if tr.backup_path != nil {
                     Button(L10n.t("agent.restore_backup")) {
                         onRestoreBackup(tr.id)
                     }
-                    .controlSize(.small)
+                    .buttonStyle(LumenSecondaryButtonStyle())
                 }
             }
             .padding(.top, 4)
         } label: {
             HStack(spacing: 6) {
-                AgentRiskBadge(level: tr.risk_level)
+                AgentRiskBadge(level: tr.risk_level, chinese: chinese)
                 Text(verbatim: tr.tool_name)
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(LumenTheme.textPrimary)
                 if let hint = toolArgPreview(tr.args_json) {
                     Text(verbatim: hint)
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(LumenTheme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 Text(verbatim: tr.status)
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(tr.status == "ok" ? .green : .orange)
+                    .foregroundStyle(tr.status == "ok" ? LumenTheme.green : LumenTheme.amber)
                 Spacer()
                 Text("\(tr.duration_ms) ms")
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(LumenTheme.textTertiary)
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
+        .background(LumenTheme.cardBackground.opacity(0.65), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 
     private func liveToolRow(_ tool: LiveToolActivity) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                AgentRiskBadge(level: tool.riskLevel)
+                AgentRiskBadge(level: tool.riskLevel, chinese: chinese)
                 Text(verbatim: tool.toolName)
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(LumenTheme.textPrimary)
                 Text(verbatim: tool.summary)
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(LumenTheme.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
@@ -1165,24 +1528,25 @@ private struct AgentProcessDisclosureCard: View {
                 } else {
                     Text(verbatim: tool.status)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(tool.status == "ok" ? .green : .orange)
+                        .foregroundStyle(tool.status == "ok" ? LumenTheme.green : LumenTheme.amber)
                 }
             }
             if !tool.output.isEmpty {
                 ScrollView {
                     Text(verbatim: tool.output)
                         .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(LumenTheme.textPrimary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 140)
                 .padding(6)
-                .background(Color(nsColor: .textBackgroundColor).opacity(0.75), in: RoundedRectangle(cornerRadius: 6))
+                .background(LumenTheme.inputBackground, in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous))
             }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+        .background(LumenTheme.cardBackground.opacity(0.65), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 
     private func toolArgPreview(_ argsJSON: String) -> String? {
@@ -1209,13 +1573,27 @@ private struct AgentProcessDisclosureCard: View {
 
 private struct AgentRiskBadge: View {
     let level: String
+    let chinese: Bool
+
+    private var accessibilityDescription: String {
+        switch level {
+        case "L2":
+            return L10n.pick("高风险系统操作（L2）", "High risk system action (L2)", chinese: chinese)
+        case "L1":
+            return L10n.pick("中风险写入操作（L1）", "Moderate risk write action (L1)", chinese: chinese)
+        default:
+            return L10n.pick("低风险只读操作（L0）", "Low risk read-only action (L0)", chinese: chinese)
+        }
+    }
+
     var body: some View {
-        let color: Color = level == "L2" ? .red : (level == "L1" ? .orange : .blue)
+        let color: Color = level == "L2" ? LumenTheme.red : (level == "L1" ? LumenTheme.amber : LumenTheme.infoBlue)
         return Text(verbatim: level)
             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
             .foregroundStyle(color)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
             .background(color.opacity(0.15), in: Capsule())
+            .accessibilityLabel(accessibilityDescription)
     }
 }

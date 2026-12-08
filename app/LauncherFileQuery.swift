@@ -8,6 +8,8 @@ struct LauncherFileQuery {
     private let kinds: [String]
     private let paths: [String]
     private let extensions: [String]
+    private let sizeFilters: [String]
+    private let modifiedFilters: [String]
 
     // A single effective kind lets the launcher skip a redundant folder text lookup.
     var kind: String? {
@@ -15,7 +17,9 @@ struct LauncherFileQuery {
         return first
     }
 
-    var isFiltered: Bool { !kinds.isEmpty || !paths.isEmpty || !extensions.isEmpty }
+    var isFiltered: Bool {
+        !kinds.isEmpty || !paths.isEmpty || !extensions.isEmpty || !sizeFilters.isEmpty || !modifiedFilters.isEmpty
+    }
 
     static func normalizedDirectoryScope(_ path: String) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -36,6 +40,8 @@ struct LauncherFileQuery {
         var extensions: [String] = []
         var kinds: [String] = []
         var paths: [String] = []
+        var sizeFilters: [String] = []
+        var modifiedFilters: [String] = []
         if let scopedDirectory {
             let normalizedScope = Self.normalizedDirectoryScope(scopedDirectory)
             if !normalizedScope.isEmpty {
@@ -63,6 +69,10 @@ struct LauncherFileQuery {
                 } else {
                     words.append(token)
                 }
+            } else if Self.isValidSizeFilter(lower) {
+                sizeFilters.append(lower)
+            } else if Self.isValidModifiedFilter(lower) {
+                modifiedFilters.append(lower)
             } else {
                 words.append(token)
             }
@@ -71,6 +81,8 @@ struct LauncherFileQuery {
         self.kinds = kinds
         self.paths = paths
         self.extensions = extensions
+        self.sizeFilters = sizeFilters
+        self.modifiedFilters = modifiedFilters
     }
 
     var engineQuery: String {
@@ -82,8 +94,104 @@ struct LauncherFileQuery {
         }
         tokens += kinds.map { "kind:\($0)" }
         tokens += extensions
+        tokens += sizeFilters
+        tokens += modifiedFilters
         if !words.isEmpty { tokens.append(words) }
         return tokens.joined(separator: " ")
+    }
+
+    private static func isValidSizeFilter(_ lower: String) -> Bool {
+        let raw: Substring
+        if lower.hasPrefix("size:") { raw = lower.dropFirst(5) }
+        else if lower.hasPrefix("sz:") { raw = lower.dropFirst(3) }
+        else if lower.hasPrefix("s:") { raw = lower.dropFirst(2) }
+        else { return false }
+        guard !raw.isEmpty else { return false }
+        if let rangeIdx = raw.range(of: "..") {
+            let left = raw[..<rangeIdx.lowerBound]
+            let right = raw[rangeIdx.upperBound...]
+            guard !left.isEmpty || !right.isEmpty else { return false }
+            if !left.isEmpty, !isValidByteSize(left) { return false }
+            if !right.isEmpty, !isValidByteSize(right) { return false }
+            return true
+        }
+        let body: Substring
+        if raw.hasPrefix(">=") || raw.hasPrefix("<=") {
+            body = raw.dropFirst(2)
+        } else if raw.hasPrefix(">") || raw.hasPrefix("<") {
+            body = raw.dropFirst(1)
+        } else {
+            body = raw
+        }
+        return isValidByteSize(body)
+    }
+
+    private static func isValidByteSize(_ raw: Substring) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return false }
+        let splitIdx = trimmed.firstIndex(where: { !$0.isASCII || (!$0.isNumber && $0 != ".") }) ?? trimmed.endIndex
+        let numStr = trimmed[..<splitIdx]
+        let unitStr = trimmed[splitIdx...].trimmingCharacters(in: .whitespaces)
+        guard !numStr.isEmpty, numStr != ".", let val = Double(numStr), val.isFinite, val >= 0 else {
+            return false
+        }
+        switch unitStr {
+        case "", "b", "k", "kb", "kib", "m", "mb", "mib", "g", "gb", "gib", "t", "tb", "tib":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isValidModifiedFilter(_ lower: String) -> Bool {
+        let raw: Substring
+        if lower.hasPrefix("modified:") { raw = lower.dropFirst(9) }
+        else if lower.hasPrefix("mtime:") { raw = lower.dropFirst(6) }
+        else if lower.hasPrefix("date:") { raw = lower.dropFirst(5) }
+        else if lower.hasPrefix("mod:") { raw = lower.dropFirst(4) }
+        else if lower.hasPrefix("m:") { raw = lower.dropFirst(2) }
+        else { return false }
+        guard !raw.isEmpty else { return false }
+        switch raw {
+        case "today", "yesterday", "week", "month":
+            return true
+        default:
+            break
+        }
+        if let rangeIdx = raw.range(of: "..") {
+            let left = raw[..<rangeIdx.lowerBound]
+            let right = raw[rangeIdx.upperBound...]
+            guard !left.isEmpty || !right.isEmpty else { return false }
+            if !left.isEmpty, !isValidISODate(left) { return false }
+            if !right.isEmpty, !isValidISODate(right) { return false }
+            return true
+        }
+        if raw.hasPrefix(">=") || raw.hasPrefix("<=") {
+            return isValidISODate(raw.dropFirst(2))
+        }
+        if raw.hasPrefix(">") || raw.hasPrefix("<") {
+            return isValidISODate(raw.dropFirst(1))
+        }
+        if isValidISODate(raw) {
+            return true
+        }
+        // Relative window: e.g. 24h, 7d, 2w, 3m, 1y
+        guard raw.count >= 2, let unit = raw.last, ["h", "d", "w", "m", "y"].contains(unit),
+              let count = Int(raw.dropLast()), (1...10_000).contains(count) else {
+            return false
+        }
+        return true
+    }
+
+    private static func isValidISODate(_ raw: Substring) -> Bool {
+        let parts = raw.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let year = Int(parts[0]), (1970...2100).contains(year),
+              let month = Int(parts[1]), (1...12).contains(month),
+              let day = Int(parts[2]), (1...31).contains(day) else {
+            return false
+        }
+        return true
     }
 
     private static func prefix(_ value: String) -> String? {

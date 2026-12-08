@@ -284,7 +284,7 @@ struct LauncherSettings: View {
                     .foregroundStyle(LumenTheme.textTertiary)
             }
             .padding(.horizontal, 16)
-            .padding(.top, 20)
+            .padding(.top, 34)
             .padding(.bottom, 14)
 
             ScrollView {
@@ -322,7 +322,7 @@ struct LauncherSettings: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(model.t("设置页面", "Settings Pages"))
         .frame(width: 198)
-        .background(SettingsTheme.sidebarBackground)
+        .background(LumenSidebarVisualEffect(material: .sidebar, blendingMode: .behindWindow))
     }
 
     private func navPill(_ item: SettingsPage) -> some View {
@@ -1867,7 +1867,7 @@ private struct NoticeView: View {
     }
 }
 
-private struct ShortcutControl: NSViewRepresentable {
+struct ShortcutControl: NSViewRepresentable {
     @ObservedObject var model: Launcher
     let record: (NSEvent) -> Void
 

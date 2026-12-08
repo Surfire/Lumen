@@ -1,9 +1,9 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Block-Level Native SwiftUI Markdown Renderer for Lumen AI
+// MARK: - Block-Incremental Native SwiftUI Markdown Renderer for Lumen AI & Launcher QA
 
-private enum AgentMarkdownBlock: Identifiable {
+enum AgentMarkdownBlock: Identifiable, Equatable {
     case heading(id: Int, level: Int, text: String)
     case paragraph(id: Int, text: String)
     case bulletList(id: Int, items: [AgentMarkdownListItem])
@@ -28,169 +28,153 @@ private enum AgentMarkdownBlock: Identifiable {
     }
 }
 
-private struct AgentMarkdownListItem: Identifiable {
+struct AgentMarkdownListItem: Identifiable, Equatable {
     let id: Int
     let marker: String
     let indent: Int
     let text: String
 }
 
+/// Bounded `@MainActor` block-incremental parser cache:
+/// - O(1) cache hits for historical conversation messages in `LazyVStack`
+/// - O(trailing active block) incremental re-parsing while streaming tokens
 @MainActor
-struct AgentMarkdownView: View {
-    let markdown: String
+final class AgentMarkdownBlockCache {
+    static let shared = AgentMarkdownBlockCache()
 
-    private var blocks: [AgentMarkdownBlock] {
-        Self.parseBlocks(markdown)
+    struct Entry {
+        let normalized: String
+        let blocks: [AgentMarkdownBlock]
+        /// Start line index of the final block (the only block that can still grow while streaming).
+        let trailingBlockStartOffset: String.Index
+        let stableBlockCount: Int
+        let nextStableID: Int
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(blocks) { block in
-                blockView(block)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
+    private let maxEntries = 48
+    private var entriesByHash: [Int: Entry] = [:]
+    private var lruOrder: [Int] = []
+    private var lastStreamingEntry: Entry?
 
-    @ViewBuilder
-    private func blockView(_ block: AgentMarkdownBlock) -> some View {
-        switch block {
-        case .heading(_, let level, let text):
-            VStack(alignment: .leading, spacing: 4) {
-                inlineText(text)
-                    .font(headingFont(level))
-                    .foregroundStyle(.primary)
-                    .lineSpacing(3)
-                    .textSelection(.enabled)
-                if level <= 2 {
-                    Divider()
-                        .opacity(level == 1 ? 0.45 : 0.22)
-                }
-            }
-            .padding(.top, level == 1 ? 4 : 6)
-
-        case .paragraph(_, let text):
-            inlineText(text)
-                .font(.system(size: 13.5))
-                .foregroundStyle(.primary.opacity(0.94))
-                .lineSpacing(5)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-
-        case .bulletList(_, let items):
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(items) { item in
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text(item.indent > 0 ? "◦" : "•")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 12, alignment: .center)
-                        inlineText(item.text)
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(.primary.opacity(0.94))
-                            .lineSpacing(4.5)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    }
-                    .padding(.leading, CGFloat(min(item.indent, 3)) * 16)
-                }
-            }
-
-        case .orderedList(_, let items):
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(items) { item in
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text(verbatim: item.marker)
-                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 20, alignment: .trailing)
-                        inlineText(item.text)
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(.primary.opacity(0.94))
-                            .lineSpacing(4.5)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    }
-                    .padding(.leading, CGFloat(min(item.indent, 3)) * 16)
-                }
-            }
-
-        case .table(_, let headers, let rows):
-            AgentMarkdownTableView(headers: headers, rows: rows)
-
-        case .codeBlock(_, let language, let code):
-            AgentMarkdownCodeBlockView(language: language, code: code)
-
-        case .blockquote(_, let text):
-            HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.accentColor.opacity(0.65))
-                    .frame(width: 3)
-                inlineText(text)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(4.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
-
-        case .divider:
-            Divider()
-                .padding(.vertical, 4)
-        }
-    }
-
-    private func headingFont(_ level: Int) -> Font {
-        switch level {
-        case 1: return .system(size: 17, weight: .bold)
-        case 2: return .system(size: 15.5, weight: .semibold)
-        case 3: return .system(size: 14, weight: .semibold)
-        default: return .system(size: 13.5, weight: .semibold)
-        }
-    }
-
-    fileprivate static func inlineTextView(_ raw: String) -> Text {
-        if let attr = try? AttributedString(
-            markdown: raw,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attr)
-        }
-        return Text(verbatim: raw)
-    }
-
-    private func inlineText(_ raw: String) -> Text {
-        Self.inlineTextView(raw)
-    }
-
-    // MARK: - Block Parser (streaming-safe, zero regex backtracking)
-
-    private static func parseBlocks(_ raw: String) -> [AgentMarkdownBlock] {
+    func blocks(for raw: String) -> [AgentMarkdownBlock] {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalized.components(separatedBy: "\n")
+
+        let key = normalized.hashValue
+        if let hit = entriesByHash[key], hit.normalized == normalized {
+            return hit.blocks
+        }
+
+        // Incremental fast path: if the new streaming snapshot still begins with the exact
+        // completed prefix of the previous streaming snapshot, reuse all completed blocks
+        // verbatim and re-parse only the trailing active block!
+        if let prev = lastStreamingEntry,
+           prev.stableBlockCount > 0,
+           prev.trailingBlockStartOffset <= prev.normalized.endIndex {
+            let stablePrefix = prev.normalized[..<prev.trailingBlockStartOffset]
+            if normalized.count >= stablePrefix.count,
+               normalized.hasPrefix(stablePrefix) {
+                let tailStart = normalized.index(normalized.startIndex, offsetBy: stablePrefix.count)
+                let tail = String(normalized[tailStart...])
+                let parsedTail = AgentMarkdownParser.parse(tail, startID: prev.nextStableID)
+                let combined = Array(prev.blocks.prefix(prev.stableBlockCount)) + parsedTail.blocks
+                let newTrailingOffset: String.Index
+                let newStableCount: Int
+                let newNextID: Int
+                if parsedTail.blocks.count > 1, let tailRelStart = parsedTail.lastBlockStartOffset {
+                    let dist = tail.distance(from: tail.startIndex, to: tailRelStart)
+                    newTrailingOffset = normalized.index(tailStart, offsetBy: dist)
+                    newStableCount = prev.stableBlockCount + parsedTail.blocks.count - 1
+                    newNextID = parsedTail.lastBlockID
+                } else {
+                    newTrailingOffset = tailStart
+                    newStableCount = prev.stableBlockCount
+                    newNextID = prev.nextStableID
+                }
+                let entry = Entry(
+                    normalized: normalized,
+                    blocks: combined,
+                    trailingBlockStartOffset: newTrailingOffset,
+                    stableBlockCount: newStableCount,
+                    nextStableID: newNextID
+                )
+                lastStreamingEntry = entry
+                store(entry, key: key)
+                return combined
+            }
+        }
+
+        let parsed = AgentMarkdownParser.parse(normalized, startID: 0)
+        let stableCount = max(0, parsed.blocks.count - 1)
+        let trailingOffset = parsed.lastBlockStartOffset ?? normalized.startIndex
+        let entry = Entry(
+            normalized: normalized,
+            blocks: parsed.blocks,
+            trailingBlockStartOffset: trailingOffset,
+            stableBlockCount: stableCount,
+            nextStableID: parsed.lastBlockID
+        )
+        lastStreamingEntry = entry
+        store(entry, key: key)
+        return parsed.blocks
+    }
+
+    private func store(_ entry: Entry, key: Int) {
+        entriesByHash[key] = entry
+        lruOrder.removeAll { $0 == key }
+        lruOrder.append(key)
+        if lruOrder.count > maxEntries {
+            let evicted = lruOrder.removeFirst()
+            entriesByHash.removeValue(forKey: evicted)
+        }
+    }
+}
+
+enum AgentMarkdownParser {
+    struct ParseResult {
+        let blocks: [AgentMarkdownBlock]
+        let lastBlockStartOffset: String.Index?
+        let lastBlockID: Int
+    }
+
+    static func parse(_ normalized: String, startID: Int = 0) -> ParseResult {
+        // Build line slices with their exact String.Index start offsets so incremental caching
+        // can reuse all completed blocks with zero guesswork.
+        var lineSlices: [(start: String.Index, text: String)] = []
+        var cursor = normalized.startIndex
+        while cursor <= normalized.endIndex {
+            if let nl = normalized[cursor...].firstIndex(of: "\n") {
+                lineSlices.append((cursor, String(normalized[cursor..<nl])))
+                cursor = normalized.index(after: nl)
+            } else {
+                lineSlices.append((cursor, String(normalized[cursor...])))
+                break
+            }
+        }
+
         var blocks: [AgentMarkdownBlock] = []
         var idx = 0
-        var nextID = 0
+        var nextID = startID
+        var lastBlockStart: String.Index?
+        var lastBlockID = startID
 
         func makeID() -> Int {
             defer { nextID += 1 }
             return nextID
         }
 
-        while idx < lines.count {
-            let line = lines[idx]
+        while idx < lineSlices.count {
+            let line = lineSlices[idx].text
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
             if trimmed.isEmpty {
                 idx += 1
                 continue
             }
+
+            let blockStart = lineSlices[idx].start
+            let blockIDStart = nextID
 
             // 1. Fenced code block (``` or ~~~)
             if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
@@ -199,21 +183,25 @@ struct AgentMarkdownView: View {
                 let lang = langRaw.isEmpty ? nil : String(langRaw)
                 var codeLines: [String] = []
                 idx += 1
-                while idx < lines.count {
-                    let cand = lines[idx].trimmingCharacters(in: .whitespaces)
+                while idx < lineSlices.count {
+                    let cand = lineSlices[idx].text.trimmingCharacters(in: .whitespaces)
                     if cand.hasPrefix(marker) && cand.dropFirst(3).trimmingCharacters(in: .whitespaces).isEmpty {
                         idx += 1
                         break
                     }
-                    codeLines.append(lines[idx])
+                    codeLines.append(lineSlices[idx].text)
                     idx += 1
                 }
+                lastBlockStart = blockStart
+                lastBlockID = blockIDStart
                 blocks.append(.codeBlock(id: makeID(), language: lang, code: codeLines.joined(separator: "\n")))
                 continue
             }
 
             // 2. Horizontal rule (--- / *** / ___)
             if isHorizontalRule(trimmed) {
+                lastBlockStart = blockStart
+                lastBlockID = blockIDStart
                 blocks.append(.divider(id: makeID()))
                 idx += 1
                 continue
@@ -221,19 +209,21 @@ struct AgentMarkdownView: View {
 
             // 3. ATX Heading (# .. ######)
             if let (level, text) = parseHeading(trimmed) {
+                lastBlockStart = blockStart
+                lastBlockID = blockIDStart
                 blocks.append(.heading(id: makeID(), level: level, text: text))
                 idx += 1
                 continue
             }
 
             // 4. Markdown Pipe Table (header + separator row)
-            if idx + 1 < lines.count,
+            if idx + 1 < lineSlices.count,
                let headers = parseTableRow(trimmed),
-               isTableSeparator(lines[idx + 1].trimmingCharacters(in: .whitespaces), expectedCols: headers.count) {
+               isTableSeparator(lineSlices[idx + 1].text.trimmingCharacters(in: .whitespaces), expectedCols: headers.count) {
                 idx += 2
                 var rows: [[String]] = []
-                while idx < lines.count {
-                    let rowLine = lines[idx].trimmingCharacters(in: .whitespaces)
+                while idx < lineSlices.count {
+                    let rowLine = lineSlices[idx].text.trimmingCharacters(in: .whitespaces)
                     if rowLine.isEmpty || !rowLine.contains("|") { break }
                     if let cells = parseTableRow(rowLine) {
                         var padded = cells
@@ -245,6 +235,8 @@ struct AgentMarkdownView: View {
                         break
                     }
                 }
+                lastBlockStart = blockStart
+                lastBlockID = blockIDStart
                 blocks.append(.table(id: makeID(), headers: headers, rows: rows))
                 continue
             }
@@ -252,14 +244,16 @@ struct AgentMarkdownView: View {
             // 5. Blockquote (> ...)
             if trimmed.hasPrefix(">") {
                 var quoteLines: [String] = []
-                while idx < lines.count {
-                    let qt = lines[idx].trimmingCharacters(in: .whitespaces)
+                while idx < lineSlices.count {
+                    let qt = lineSlices[idx].text.trimmingCharacters(in: .whitespaces)
                     guard qt.hasPrefix(">") else { break }
                     var content = String(qt.dropFirst())
                     if content.hasPrefix(" ") { content.removeFirst() }
                     quoteLines.append(content)
                     idx += 1
                 }
+                lastBlockStart = blockStart
+                lastBlockID = blockIDStart
                 blocks.append(.blockquote(id: makeID(), text: quoteLines.joined(separator: "\n")))
                 continue
             }
@@ -270,8 +264,8 @@ struct AgentMarkdownView: View {
                     AgentMarkdownListItem(id: makeID(), marker: "•", indent: first.indent, text: first.text)
                 ]
                 idx += 1
-                while idx < lines.count {
-                    let nextLine = lines[idx]
+                while idx < lineSlices.count {
+                    let nextLine = lineSlices[idx].text
                     let nextTrimmed = nextLine.trimmingCharacters(in: .whitespaces)
                     if nextTrimmed.isEmpty { break }
                     if let item = parseBulletItem(nextLine) {
@@ -285,6 +279,8 @@ struct AgentMarkdownView: View {
                         break
                     }
                 }
+                lastBlockStart = blockStart
+                lastBlockID = blockIDStart
                 blocks.append(.bulletList(id: makeID(), items: items))
                 continue
             }
@@ -295,8 +291,8 @@ struct AgentMarkdownView: View {
                     AgentMarkdownListItem(id: makeID(), marker: first.marker, indent: first.indent, text: first.text)
                 ]
                 idx += 1
-                while idx < lines.count {
-                    let nextLine = lines[idx]
+                while idx < lineSlices.count {
+                    let nextLine = lineSlices[idx].text
                     let nextTrimmed = nextLine.trimmingCharacters(in: .whitespaces)
                     if nextTrimmed.isEmpty { break }
                     if let item = parseOrderedItem(nextLine) {
@@ -310,6 +306,8 @@ struct AgentMarkdownView: View {
                         break
                     }
                 }
+                lastBlockStart = blockStart
+                lastBlockID = blockIDStart
                 blocks.append(.orderedList(id: makeID(), items: items))
                 continue
             }
@@ -317,8 +315,8 @@ struct AgentMarkdownView: View {
             // 8. Paragraph (coalesce consecutive plain lines until next block starter or blank line)
             var paraLines: [String] = [trimmed]
             idx += 1
-            while idx < lines.count {
-                let next = lines[idx]
+            while idx < lineSlices.count {
+                let next = lineSlices[idx].text
                 let nt = next.trimmingCharacters(in: .whitespaces)
                 if nt.isEmpty
                     || nt.hasPrefix("```")
@@ -328,16 +326,18 @@ struct AgentMarkdownView: View {
                     || parseHeading(nt) != nil
                     || parseBulletItem(next) != nil
                     || parseOrderedItem(next) != nil
-                    || (idx + 1 < lines.count && parseTableRow(nt) != nil && isTableSeparator(lines[idx + 1].trimmingCharacters(in: .whitespaces), expectedCols: parseTableRow(nt)?.count ?? 0)) {
+                    || (idx + 1 < lineSlices.count && parseTableRow(nt) != nil && isTableSeparator(lineSlices[idx + 1].text.trimmingCharacters(in: .whitespaces), expectedCols: parseTableRow(nt)?.count ?? 0)) {
                     break
                 }
                 paraLines.append(nt)
                 idx += 1
             }
+            lastBlockStart = blockStart
+            lastBlockID = blockIDStart
             blocks.append(.paragraph(id: makeID(), text: paraLines.joined(separator: "\n")))
         }
 
-        return blocks
+        return ParseResult(blocks: blocks, lastBlockStartOffset: lastBlockStart, lastBlockID: lastBlockID)
     }
 
     private static func isHorizontalRule(_ trimmed: String) -> Bool {
@@ -425,70 +425,463 @@ struct AgentMarkdownView: View {
     }
 }
 
-// MARK: - Native Table Component
+// MARK: - Fast Zero-Dependency Linear Syntax Highlighter
+
+enum AgentCodeSyntaxHighlighter {
+    private static let swiftKeywords: Set<String> = [
+        "import", "struct", "class", "enum", "protocol", "extension", "func", "let", "var", "if", "else",
+        "guard", "switch", "case", "default", "for", "while", "repeat", "in", "return", "throw", "throws",
+        "try", "catch", "async", "await", "actor", "private", "fileprivate", "internal", "public", "static",
+        "final", "override", "init", "deinit", "self", "Self", "nil", "true", "false", "where", "as", "is",
+        "defer", "mutating", "nonisolated", "some", "any", "typealias"
+    ]
+    private static let rustKeywords: Set<String> = [
+        "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "for", "while", "loop", "if", "else",
+        "match", "return", "use", "mod", "crate", "super", "self", "Self", "async", "await", "move", "ref",
+        "where", "type", "const", "static", "unsafe", "extern", "true", "false", "in", "as", "break", "continue"
+    ]
+    private static let pythonKeywords: Set<String> = [
+        "def", "class", "if", "elif", "else", "for", "while", "in", "return", "yield", "import", "from", "as",
+        "try", "except", "finally", "raise", "with", "lambda", "pass", "break", "continue", "and", "or", "not",
+        "is", "None", "True", "False", "async", "await", "global", "nonlocal", "del", "assert"
+    ]
+    private static let jsKeywords: Set<String> = [
+        "function", "const", "let", "var", "if", "else", "for", "while", "do", "switch", "case", "default",
+        "return", "break", "continue", "class", "extends", "new", "this", "super", "import", "export", "from",
+        "async", "await", "try", "catch", "finally", "throw", "typeof", "instanceof", "interface", "type",
+        "enum", "null", "undefined", "true", "false", "of", "in"
+    ]
+    private static let shellKeywords: Set<String> = [
+        "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "case", "esac", "function",
+        "local", "export", "return", "exit", "set", "unset", "echo", "printf", "cd", "grep", "awk", "sed"
+    ]
+    private static let sqlKeywords: Set<String> = [
+        "select", "from", "where", "join", "left", "right", "inner", "outer", "on", "group", "by", "order",
+        "limit", "offset", "insert", "into", "values", "update", "set", "delete", "create", "table", "index",
+        "drop", "alter", "as", "and", "or", "not", "null", "is", "in", "exists", "distinct", "having", "union"
+    ]
+    private static let commonKeywords: Set<String> = swiftKeywords.union(rustKeywords).union(pythonKeywords).union(jsKeywords)
+
+    static func highlight(_ code: String, language: String?, colorScheme: ColorScheme) -> AttributedString {
+        let lang = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let isDark = colorScheme == .dark
+
+        let keywordColor = isDark
+            ? Color(red: 0.96, green: 0.56, blue: 0.72)
+            : Color(red: 0.65, green: 0.14, blue: 0.42)
+        let stringColor = isDark
+            ? Color(red: 0.96, green: 0.65, blue: 0.45)
+            : Color(red: 0.72, green: 0.24, blue: 0.12)
+        let commentColor = isDark
+            ? Color(red: 0.50, green: 0.56, blue: 0.52)
+            : Color(red: 0.36, green: 0.44, blue: 0.38)
+        let numberColor = isDark
+            ? Color(red: 0.72, green: 0.66, blue: 0.98)
+            : Color(red: 0.18, green: 0.32, blue: 0.74)
+        let typeColor = isDark
+            ? Color(red: 0.45, green: 0.82, blue: 0.86)
+            : Color(red: 0.08, green: 0.44, blue: 0.52)
+
+        let keywords: Set<String>
+        let hashComments: Bool
+        let dashComments: Bool
+        let slashComments: Bool
+        let caseInsensitiveKeywords: Bool
+
+        switch lang {
+        case "swift":
+            keywords = swiftKeywords; hashComments = false; dashComments = false; slashComments = true; caseInsensitiveKeywords = false
+        case "rust", "rs":
+            keywords = rustKeywords; hashComments = false; dashComments = false; slashComments = true; caseInsensitiveKeywords = false
+        case "python", "py":
+            keywords = pythonKeywords; hashComments = true; dashComments = false; slashComments = false; caseInsensitiveKeywords = false
+        case "js", "javascript", "ts", "typescript", "jsx", "tsx":
+            keywords = jsKeywords; hashComments = false; dashComments = false; slashComments = true; caseInsensitiveKeywords = false
+        case "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "rb", "ruby":
+            keywords = shellKeywords; hashComments = true; dashComments = false; slashComments = false; caseInsensitiveKeywords = false
+        case "sql", "sqlite":
+            keywords = sqlKeywords; hashComments = false; dashComments = true; slashComments = false; caseInsensitiveKeywords = true
+        case "json":
+            keywords = ["true", "false", "null"]; hashComments = false; dashComments = false; slashComments = false; caseInsensitiveKeywords = false
+        default:
+            keywords = commonKeywords; hashComments = true; dashComments = false; slashComments = true; caseInsensitiveKeywords = false
+        }
+
+        // Guard extreme code blocks against excessive AttributedString run churn.
+        guard code.count <= 24_000 else {
+            return AttributedString(code)
+        }
+
+        var result = AttributedString()
+        let chars = Array(code)
+        let n = chars.count
+        var i = 0
+        var plainStart = 0
+
+        func flushPlain(_ end: Int) {
+            guard end > plainStart else { return }
+            result.append(AttributedString(String(chars[plainStart..<end])))
+        }
+
+        func appendColored(_ start: Int, _ end: Int, color: Color, bold: Bool = false) {
+            flushPlain(start)
+            var part = AttributedString(String(chars[start..<end]))
+            part.foregroundColor = color
+            if bold {
+                part.font = .system(size: 12, weight: .semibold, design: .monospaced)
+            }
+            result.append(part)
+            plainStart = end
+        }
+
+        while i < n {
+            let ch = chars[i]
+
+            // Line comments
+            if (slashComments && ch == "/" && i + 1 < n && chars[i + 1] == "/")
+                || (hashComments && ch == "#")
+                || (dashComments && ch == "-" && i + 1 < n && chars[i + 1] == "-") {
+                let start = i
+                while i < n && chars[i] != "\n" { i += 1 }
+                appendColored(start, i, color: commentColor)
+                continue
+            }
+
+            // Block comments /* ... */
+            if slashComments && ch == "/" && i + 1 < n && chars[i + 1] == "*" {
+                let start = i
+                i += 2
+                while i + 1 < n && !(chars[i] == "*" && chars[i + 1] == "/") { i += 1 }
+                i = min(n, i + 2)
+                appendColored(start, i, color: commentColor)
+                continue
+            }
+
+            // Strings "...", '...', `...`
+            if ch == "\"" || ch == "'" || ch == "`" {
+                let quote = ch
+                let start = i
+                i += 1
+                while i < n {
+                    if chars[i] == "\\" && i + 1 < n {
+                        i += 2
+                        continue
+                    }
+                    if chars[i] == quote {
+                        i += 1
+                        break
+                    }
+                    if chars[i] == "\n" && quote != "`" {
+                        break
+                    }
+                    i += 1
+                }
+                appendColored(start, i, color: stringColor)
+                continue
+            }
+
+            // Numbers
+            if ch.isASCII && ch.isNumber && (i == 0 || (!chars[i - 1].isLetter && chars[i - 1] != "_")) {
+                let start = i
+                i += 1
+                while i < n && (chars[i].isNumber || chars[i] == "." || chars[i] == "_" || chars[i] == "x" || chars[i] == "X" || ("a"..."f").contains(chars[i]) || ("A"..."F").contains(chars[i])) {
+                    i += 1
+                }
+                appendColored(start, i, color: numberColor)
+                continue
+            }
+
+            // Identifiers, keywords, and PascalCase types
+            if ch.isASCII && (ch.isLetter || ch == "_" || ch == "@") {
+                let start = i
+                i += 1
+                while i < n && chars[i].isASCII && (chars[i].isLetter || chars[i].isNumber || chars[i] == "_") {
+                    i += 1
+                }
+                let word = String(chars[start..<i])
+                let lookup = caseInsensitiveKeywords ? word.lowercased() : word
+                if word.hasPrefix("@") && word.count > 1 {
+                    appendColored(start, i, color: keywordColor)
+                } else if keywords.contains(lookup) {
+                    appendColored(start, i, color: keywordColor, bold: true)
+                } else if let first = word.first, first.isUppercase, word.count > 1,
+                          word.dropFirst().contains(where: { $0.isLowercase }) {
+                    appendColored(start, i, color: typeColor)
+                }
+                continue
+            }
+
+            i += 1
+        }
+
+        flushPlain(n)
+        return result
+    }
+}
+
+// MARK: - SwiftUI Markdown View
+
+@MainActor
+struct AgentMarkdownView: View {
+    let markdown: String
+    var compact: Bool = false
+
+    private var blocks: [AgentMarkdownBlock] {
+        AgentMarkdownBlockCache.shared.blocks(for: markdown)
+    }
+
+    private var bodyFontSize: CGFloat { compact ? 13 : 13.5 }
+    private var blockSpacing: CGFloat { compact ? 7 : 10 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: blockSpacing) {
+            ForEach(blocks) { block in
+                blockView(block)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: AgentMarkdownBlock) -> some View {
+        switch block {
+        case .heading(_, let level, let text):
+            VStack(alignment: .leading, spacing: compact ? 3 : 4) {
+                inlineText(text)
+                    .font(headingFont(level))
+                    .foregroundStyle(LumenTheme.textPrimary)
+                    .lineSpacing(compact ? 2.5 : 3)
+                    .textSelection(.enabled)
+                    .accessibilityAddTraits(.isHeader)
+                if level <= 2 {
+                    Divider()
+                        .opacity(level == 1 ? 0.45 : 0.22)
+                }
+            }
+            .padding(.top, level == 1 ? (compact ? 2 : 4) : (compact ? 4 : 6))
+
+        case .paragraph(_, let text):
+            inlineText(text)
+                .font(.system(size: bodyFontSize))
+                .foregroundStyle(LumenTheme.textPrimary.opacity(0.94))
+                .lineSpacing(compact ? 4 : 5)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+
+        case .bulletList(_, let items):
+            VStack(alignment: .leading, spacing: compact ? 4 : 5) {
+                ForEach(items) { item in
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text(item.indent > 0 ? "◦" : "•")
+                            .font(.system(size: compact ? 12.5 : 13, weight: .semibold))
+                            .foregroundStyle(LumenTheme.textSecondary)
+                            .frame(width: 12, alignment: .center)
+                            .accessibilityHidden(true)
+                        inlineText(item.text)
+                            .font(.system(size: bodyFontSize))
+                            .foregroundStyle(LumenTheme.textPrimary.opacity(0.94))
+                            .lineSpacing(compact ? 3.5 : 4.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.leading, CGFloat(min(item.indent, 3)) * 16)
+                }
+            }
+
+        case .orderedList(_, let items):
+            VStack(alignment: .leading, spacing: compact ? 4.5 : 6) {
+                ForEach(items) { item in
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text(verbatim: item.marker)
+                            .font(.system(size: compact ? 12 : 12.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(LumenTheme.textSecondary)
+                            .frame(minWidth: 20, alignment: .trailing)
+                        inlineText(item.text)
+                            .font(.system(size: bodyFontSize))
+                            .foregroundStyle(LumenTheme.textPrimary.opacity(0.94))
+                            .lineSpacing(compact ? 3.5 : 4.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.leading, CGFloat(min(item.indent, 3)) * 16)
+                }
+            }
+
+        case .table(_, let headers, let rows):
+            AgentMarkdownTableView(headers: headers, rows: rows, compact: compact)
+
+        case .codeBlock(_, let language, let code):
+            AgentMarkdownCodeBlockView(language: language, code: code, compact: compact)
+
+        case .blockquote(_, let text):
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(LumenTheme.amber.opacity(0.75))
+                    .frame(width: 3)
+                    .accessibilityHidden(true)
+                inlineText(text)
+                    .font(.system(size: compact ? 12.5 : 13))
+                    .foregroundStyle(LumenTheme.textSecondary)
+                    .lineSpacing(compact ? 3.5 : 4.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .padding(.horizontal, compact ? 10 : 12)
+            .padding(.vertical, compact ? 6 : 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(LumenTheme.wellBackground.opacity(0.7), in: RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous))
+
+        case .divider:
+            Divider()
+                .padding(.vertical, compact ? 2 : 4)
+        }
+    }
+
+    private func headingFont(_ level: Int) -> Font {
+        if compact {
+            switch level {
+            case 1: return .system(size: 15.5, weight: .bold)
+            case 2: return .system(size: 14.5, weight: .semibold)
+            case 3: return .system(size: 13.5, weight: .semibold)
+            default: return .system(size: 13, weight: .semibold)
+            }
+        }
+        switch level {
+        case 1: return .system(size: 17, weight: .bold)
+        case 2: return .system(size: 15.5, weight: .semibold)
+        case 3: return .system(size: 14, weight: .semibold)
+        default: return .system(size: 13.5, weight: .semibold)
+        }
+    }
+
+    fileprivate static func inlineTextView(_ raw: String) -> Text {
+        if let attr = try? AttributedString(
+            markdown: raw,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr)
+        }
+        return Text(verbatim: raw)
+    }
+
+    private func inlineText(_ raw: String) -> Text {
+        Self.inlineTextView(raw)
+    }
+}
+
+// MARK: - Native Table Component with Overflow Edge-Fade Cue
+
+private struct TableWidthPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
 
 @MainActor
 private struct AgentMarkdownTableView: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     let headers: [String]
     let rows: [[String]]
+    var compact: Bool = false
+    @State private var containerWidth: CGFloat = 0
+    @State private var contentWidth: CGFloat = 0
+
+    private var overflowsHorizontally: Bool {
+        containerWidth > 0 && contentWidth > containerWidth + 2
+    }
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
-                    ForEach(Array(headers.enumerated()), id: \.offset) { col, header in
-                        AgentMarkdownView.inlineTextView(header)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .frame(minWidth: 96, maxWidth: 320, alignment: .leading)
-                            .background(Color.primary.opacity(0.06))
-                            .overlay(alignment: .trailing) {
-                                if col < headers.count - 1 {
-                                    Rectangle().fill(Color.primary.opacity(0.08)).frame(width: 1)
-                                }
-                            }
-                    }
-                }
-                Divider()
-                ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+        let cellSize: CGFloat = compact ? 12 : 12.5
+        let hPad: CGFloat = compact ? 10 : 12
+        let vPad: CGFloat = compact ? 6 : 7
+        ZStack(alignment: .trailing) {
+            ScrollView(.horizontal, showsIndicators: overflowsHorizontally) {
+                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
                     GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
-                            AgentMarkdownView.inlineTextView(cell)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(.primary.opacity(0.92))
-                                .lineSpacing(3.5)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .textSelection(.enabled)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .frame(minWidth: 96, maxWidth: 320, alignment: .leading)
-                                .background(rIdx % 2 == 1 ? Color.primary.opacity(0.025) : Color.clear)
+                        ForEach(Array(headers.enumerated()), id: \.offset) { col, header in
+                            AgentMarkdownView.inlineTextView(header)
+                                .font(.system(size: cellSize, weight: .semibold))
+                                .foregroundStyle(LumenTheme.textPrimary)
+                                .padding(.horizontal, hPad)
+                                .padding(.vertical, vPad + 1)
+                                .frame(minWidth: compact ? 84 : 96, maxWidth: 320, alignment: .leading)
+                                .background(LumenTheme.wellBackground)
                                 .overlay(alignment: .trailing) {
-                                    if col < row.count - 1 {
-                                        Rectangle().fill(Color.primary.opacity(0.06)).frame(width: 1)
+                                    if col < headers.count - 1 {
+                                        Rectangle().fill(LumenTheme.hairline(contrast: contrast)).frame(width: 1)
                                     }
                                 }
                         }
                     }
-                    if rIdx < rows.count - 1 {
-                        Divider().opacity(0.4)
+                    Divider()
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                        GridRow {
+                            ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
+                                AgentMarkdownView.inlineTextView(cell)
+                                    .font(.system(size: cellSize))
+                                    .foregroundStyle(LumenTheme.textPrimary.opacity(0.92))
+                                    .lineSpacing(3.5)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, hPad)
+                                    .padding(.vertical, vPad)
+                                    .frame(minWidth: compact ? 84 : 96, maxWidth: 320, alignment: .leading)
+                                    .background(rIdx % 2 == 1 ? LumenTheme.wellBackground.opacity(0.45) : Color.clear)
+                                    .overlay(alignment: .trailing) {
+                                        if col < row.count - 1 {
+                                            Rectangle().fill(LumenTheme.hairline(contrast: contrast)).frame(width: 1)
+                                        }
+                                    }
+                            }
+                        }
+                        if rIdx < rows.count - 1 {
+                            Divider().opacity(0.4)
+                        }
                     }
                 }
+                .background(GeometryReader { proxy in
+                    Color.clear.preference(key: TableWidthPreferenceKey.self, value: proxy.size.width)
+                })
+                .clipShape(RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                        .strokeBorder(LumenTheme.cardBorder(contrast: contrast), lineWidth: 1)
+                )
             }
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.12), lineWidth: 1))
+            .onPreferenceChange(TableWidthPreferenceKey.self) { width in
+                if abs(width - contentWidth) > 0.5 { contentWidth = width }
+            }
+
+            if overflowsHorizontally {
+                LinearGradient(
+                    colors: [LumenTheme.cardBackground.opacity(0), LumenTheme.cardBackground.opacity(0.92)],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 28)
+                .clipShape(RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous))
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
         }
+        .background(GeometryReader { proxy in
+            Color.clear
+                .onAppear { containerWidth = proxy.size.width }
+                .onChange(of: proxy.size.width) { _, w in containerWidth = w }
+        })
     }
 }
 
-// MARK: - Copyable Code Block Component
+// MARK: - Syntax-Highlighted Copyable Code Block Component
 
 @MainActor
 private struct AgentMarkdownCodeBlockView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let language: String?
     let code: String
+    var compact: Bool = false
     @State private var copied = false
 
     var body: some View {
@@ -496,7 +889,7 @@ private struct AgentMarkdownCodeBlockView: View {
             HStack {
                 Text(verbatim: language?.isEmpty == false ? language! : "code")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(LumenTheme.textSecondary)
                 Spacer()
                 Button {
                     if ClipboardManager.writeInternalString(code, to: .general) {
@@ -514,26 +907,137 @@ private struct AgentMarkdownCodeBlockView: View {
                                 .font(.system(size: 10.5))
                         }
                     }
-                    .foregroundStyle(copied ? .green : .secondary)
+                    .foregroundStyle(copied ? LumenTheme.green : LumenTheme.textSecondary)
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel(copied ? L10n.t("agent.copied") : L10n.t("agent.copy_reply"))
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.primary.opacity(0.045))
+            .padding(.vertical, compact ? 4 : 5)
+            .background(LumenTheme.wellBackground.opacity(0.85))
 
             Divider().opacity(0.4)
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(verbatim: code)
-                    .font(.system(size: 12, design: .monospaced))
+                Text(AgentCodeSyntaxHighlighter.highlight(code, language: language, colorScheme: colorScheme))
+                    .font(.system(size: compact ? 11.5 : 12, design: .monospaced))
                     .lineSpacing(3.5)
                     .textSelection(.enabled)
-                    .padding(10)
+                    .padding(compact ? 8 : 10)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(Color(nsColor: .textBackgroundColor).opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.1), lineWidth: 1))
+        .background(LumenTheme.inputBackground.opacity(0.92), in: RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                .strokeBorder(LumenTheme.cardBorder(contrast: contrast), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - NSScrollView Host for Launcher QA Compact Markdown (preserves PgUp/PgDn paging & AX IDs)
+
+@MainActor
+final class LauncherMarkdownDocumentView: NSView {
+    let host: NSHostingView<AgentMarkdownView>
+    var renderedMarkdown: String = ""
+
+    override var isFlipped: Bool { true }
+
+    init(markdown: String) {
+        self.renderedMarkdown = markdown
+        self.host = NSHostingView(rootView: AgentMarkdownView(markdown: markdown, compact: true))
+        super.init(frame: .zero)
+        host.sizingOptions = []
+        addSubview(host)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(markdown: String) {
+        renderedMarkdown = markdown
+        host.rootView = AgentMarkdownView(markdown: markdown, compact: true)
+    }
+
+    func preferredHeight(forWidth width: CGFloat) -> CGFloat {
+        host.frame = NSRect(x: 0, y: 0, width: width, height: max(1, host.frame.height))
+        host.layoutSubtreeIfNeeded()
+        return ceil(host.fittingSize.height) + 4
+    }
+
+    override func layout() {
+        super.layout()
+        host.frame = bounds
+    }
+}
+
+private final class FlippedMarkdownClipView: NSClipView {
+    override var isFlipped: Bool { true }
+}
+
+@MainActor
+struct LauncherMarkdownScrollView: NSViewRepresentable {
+    let markdown: String
+    let label: String
+    let identifier: String
+    var page: Int = 0
+
+    final class Coordinator {
+        var page = 0
+        var lastMarkdown: String?
+        var lastWidth: CGFloat = 0
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        let clip = FlippedMarkdownClipView()
+        clip.drawsBackground = false
+        scroll.contentView = clip
+        scroll.identifier = NSUserInterfaceItemIdentifier(identifier)
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.setAccessibilityLabel(label)
+        let doc = LauncherMarkdownDocumentView(markdown: markdown)
+        scroll.documentView = doc
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let doc = scroll.documentView as? LauncherMarkdownDocumentView else { return }
+        scroll.setAccessibilityLabel(label)
+        let viewportWidth = max(120, scroll.contentSize.width)
+        let markdownChanged = context.coordinator.lastMarkdown != markdown
+        let widthChanged = abs(viewportWidth - context.coordinator.lastWidth) > 1
+        if markdownChanged || widthChanged {
+            let savedOrigin = scroll.contentView.bounds.origin
+            context.coordinator.lastMarkdown = markdown
+            context.coordinator.lastWidth = viewportWidth
+            if markdownChanged {
+                doc.update(markdown: markdown)
+            }
+            let targetHeight = max(scroll.contentView.bounds.height, doc.preferredHeight(forWidth: viewportWidth))
+            doc.frame = NSRect(x: 0, y: 0, width: viewportWidth, height: targetHeight)
+            doc.layoutSubtreeIfNeeded()
+            if savedOrigin.y > 0 {
+                let maxY = max(0, doc.frame.height - scroll.contentView.bounds.height)
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: min(savedOrigin.y, maxY)))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        }
+        let delta = page - context.coordinator.page
+        context.coordinator.page = page
+        guard delta != 0 else { return }
+        let targetHeight = max(scroll.contentView.bounds.height, doc.preferredHeight(forWidth: viewportWidth))
+        if abs(doc.frame.height - targetHeight) > 1 {
+            doc.frame = NSRect(x: 0, y: 0, width: viewportWidth, height: targetHeight)
+            doc.layoutSubtreeIfNeeded()
+        }
+        let view = scroll.contentView.bounds
+        let maximum = max(0, doc.frame.height - view.height)
+        let y = min(maximum, max(0, view.minY + CGFloat(delta) * max(18, view.height - 18)))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+        scroll.reflectScrolledClipView(scroll.contentView)
     }
 }

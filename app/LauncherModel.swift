@@ -165,6 +165,7 @@ final class Launcher: ObservableObject {
     @Published private(set) var activeFileDialog: FileDialogContext? = nil
     @Published private(set) var openFinderFolders: [OpenFinderFolder] = []
     @Published private(set) var activeContext: CapturedContext? = nil
+    @Published private(set) var selectedFilePaths: [String] = []
     private var imageProjector: URL?
     @Published private(set) var isImageSearch = false
     @Published private(set) var hits: [SearchHit] = []
@@ -437,22 +438,67 @@ final class Launcher: ObservableObject {
         setFileDialogContext(nil, finderFolders: [])
     }
 
+    func setOpenFinderFolders(_ folders: [OpenFinderFolder]) {
+        guard !closed, openFinderFolders != folders else { return }
+        set(\.openFinderFolders, to: folders)
+        rebuildVisibleResults()
+        reconcileSelection()
+    }
+
     func setActiveContext(_ context: CapturedContext?) {
         guard !closed else { return }
         set(\.activeContext, to: context)
     }
 
+    func isFileSelected(_ path: String) -> Bool {
+        selectedFilePaths.contains(path)
+    }
+
+    func toggleFileSelection(_ path: String) {
+        guard !closed, !path.isEmpty else { return }
+        if let idx = selectedFilePaths.firstIndex(of: path) {
+            selectedFilePaths.remove(at: idx)
+        } else {
+            selectedFilePaths.append(path)
+        }
+    }
+
+    func clearFileSelection() {
+        if !selectedFilePaths.isEmpty {
+            selectedFilePaths = []
+        }
+    }
+
     private func computeVisibleResults() -> [LauncherResult] {
         guard hasQuery else {
-            let finder = activeFileDialog != nil ? openFinderFolders.map(LauncherResult.finderFolder) : []
+            let finderSource = activeFileDialog != nil ? openFinderFolders : Array(openFinderFolders.prefix(3))
+            let finder = finderSource.map(LauncherResult.finderFolder)
             let recents = (activeFileDialog == nil && showRecentFiles) ? recentFiles.map(LauncherResult.file) : []
             return finder
                 + shortcuts.home.map(LauncherResult.shortcut)
                 + snippets.homeItems.map(LauncherResult.snippet)
                 + recents
         }
-        if isImageSearch || activeScopedDirectory != nil || activeAliasFolder != nil {
-            return hits.map(LauncherResult.file)
+        if isImageSearch {
+            let scopedPrefix = activeScopedDirectory
+            let scopedHits = scopedPrefix.map { prefix in
+                hits.filter { $0.path.hasPrefix(prefix) }
+            } ?? hits
+            return scopedHits.map(LauncherResult.file)
+        }
+        if activeScopedDirectory != nil || activeAliasFolder != nil {
+            let fileRows = hits.map(LauncherResult.file)
+            let scriptRows = activeScopedDirectory != nil
+                ? executableMatches.map { LauncherResult.action($0.action) }
+                : []
+            var rows = scriptRows + fileRows
+            if activeScopedDirectory != nil,
+               !LauncherFileQuery(query).isFiltered,
+               fileRows.count <= 2,
+               CommandRouter.looksLikeNaturalQuestion(query) {
+                rows.append(.askAI(prompt: query.trimmingCharacters(in: .whitespacesAndNewlines)))
+            }
+            return rows
         }
         let nativeScores = Dictionary(uniqueKeysWithValues: launchMatches.map { ($0.action.id, $0.score) })
         let shortcuts = shortcuts.matches(query).filter { match in
@@ -484,7 +530,15 @@ final class Launcher: ObservableObject {
             [(.dictionary($0), 68.0)]
         } ?? []
         let extras = snippetResults + bookmarks + personal + dictionary
-        guard !commands.isEmpty || !extras.isEmpty else { return result + hits.map(LauncherResult.file) }
+        let askAISuggestion: [LauncherResult] = (!filteredQuery
+            && calculation == nil
+            && hits.count <= 2
+            && CommandRouter.looksLikeNaturalQuestion(query))
+            ? [.askAI(prompt: query.trimmingCharacters(in: .whitespacesAndNewlines))]
+            : []
+        guard !commands.isEmpty || !extras.isEmpty else {
+            return result + hits.map(LauncherResult.file) + askAISuggestion
+        }
         let files: [(LauncherResult, Double)] = hits.map { hit in
             // Keep lexical order on ties. Regular use can move a direct file above a partial command match.
             let direct = hit.matched_by != "path" && !hit.isRelatedHit
@@ -495,7 +549,7 @@ final class Launcher: ObservableObject {
             if lhs.element.1 != rhs.element.1 { return lhs.element.1 > rhs.element.1 }
             return lhs.offset < rhs.offset
         }.map(\.element.0)
-        return result + merged
+        return result + merged + askAISuggestion
     }
 
     private func rebuildVisibleResults() {
@@ -943,7 +997,7 @@ final class Launcher: ObservableObject {
         rebuildVisibleResults()
         if let first = visibleResults.first {
             switch first {
-            case .file, .dictionary, .bookmark, .contact, .calendarEvent, .reminder, .finderFolder: break
+            case .file, .dictionary, .bookmark, .contact, .calendarEvent, .reminder, .finderFolder, .askAI: break
             case .action(let action):
                 if isPrimaryAction(action) { set(\.selectedID, to: first.id) }
             case .shortcut, .calculation, .snippet: set(\.selectedID, to: first.id)
@@ -969,12 +1023,14 @@ final class Launcher: ObservableObject {
             || executableMatches.first(where: { $0.action.id == action.id })?.primary == true
     }
 
-    func setImageQuery(_ text: String, projector: URL) {
+    func setImageQuery(_ text: String, projector: URL, preserveDirectoryScope: Bool = false) {
         guard !closed else { return }
-        guard text != query || projector != imageProjector || !scopedDirectories.isEmpty || activeAliasFolder != nil else { return }
+        guard text != query || projector != imageProjector || (!preserveDirectoryScope && !scopedDirectories.isEmpty) || activeAliasFolder != nil else { return }
         if projector != imageProjector { engine.closeImages() }
         imageProjector = projector
-        scopedDirectories = []
+        if !preserveDirectoryScope {
+            scopedDirectories = []
+        }
         set(\.activeAliasFolder, to: nil)
         set(\.isImageSearch, to: true)
         set(\.query, to: text)
@@ -1027,6 +1083,7 @@ final class Launcher: ObservableObject {
         if !preserveDirectoryScope {
             scopedDirectories = []
         }
+        clearFileSelection()
         set(\.activeAliasFolder, to: nil)
         set(\.query, to: "")
         set(\.calculation, to: nil)

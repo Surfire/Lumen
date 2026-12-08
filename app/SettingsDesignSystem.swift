@@ -1,16 +1,36 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Appearance & Dynamic Palette
+// MARK: - Appearance, Motion & Vibrancy Helpers
 
-private extension NSAppearance {
-    var lumenIsDark: Bool {
-        bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+/// Backward-compatible alias while all surfaces converge onto canonical `LumenTheme`.
+typealias SettingsTheme = LumenTheme
+
+/// Native vibrancy sidebar backdrop with automatic Reduce Transparency fallback.
+@MainActor
+struct LumenSidebarVisualEffect: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .sidebar
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.state = .followsWindowActiveState
+        apply(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        apply(to: nsView)
+    }
+
+    private func apply(to view: NSVisualEffectView) {
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let targetMaterial: NSVisualEffectView.Material = reduced ? .windowBackground : material
+        let targetBlending: NSVisualEffectView.BlendingMode = reduced ? .withinWindow : blendingMode
+        if view.material != targetMaterial { view.material = targetMaterial }
+        if view.blendingMode != targetBlending { view.blendingMode = targetBlending }
     }
 }
-
-/// Backward-compatible alias while migrating surfaces to `LumenTheme`.
-typealias SettingsTheme = LumenTheme
 
 /// Unified motion tokens strictly gated on macOS Reduce Motion accessibility preference.
 enum LumenMotion {
@@ -33,160 +53,6 @@ enum LumenMotion {
     static func quickFade(reduceMotion: Bool = prefersReducedMotion) -> Animation? {
         reduceMotion ? nil : .easeOut(duration: 0.14)
     }
-}
-
-enum LumenTheme {
-    private static func dynamic(
-        light: (CGFloat, CGFloat, CGFloat, CGFloat),
-        dark: (CGFloat, CGFloat, CGFloat, CGFloat)
-    ) -> Color {
-        Color(nsColor: NSColor(name: nil, dynamicProvider: { appearance in
-            let c = appearance.lumenIsDark ? dark : light
-            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: c.3)
-        }))
-    }
-
-    // Surfaces
-    // Dark-mode elevation ladder: sidebar (#141416) < canvas (#18181B) < recessed well (#1D1D21) < elevated card (#242429) < interactive input (#2C2C32)
-
-    /// Light: #F5F2ED | Dark: #141416
-    static let sidebarBackground = dynamic(
-        light: (0.9608, 0.9490, 0.9294, 1.0),
-        dark:  (0.0784, 0.0784, 0.0863, 1.0)
-    )
-    /// Light: #FAF8F5 | Dark: #18181B
-    static let canvasBackground = dynamic(
-        light: (0.9804, 0.9725, 0.9608, 1.0),
-        dark:  (0.0941, 0.0941, 0.1059, 1.0)
-    )
-    /// Light: #EFECE6 | Dark: #1D1D21 (recessed below cardBackground in both modes)
-    static let wellBackground = dynamic(
-        light: (0.9373, 0.9255, 0.9020, 1.0),
-        dark:  (0.1137, 0.1137, 0.1294, 1.0)
-    )
-    /// Light: #FFFFFF | Dark: #242429 (elevated above canvas and well)
-    static let cardBackground = dynamic(
-        light: (1.0, 1.0, 1.0, 1.0),
-        dark:  (0.1412, 0.1412, 0.1608, 1.0)
-    )
-    /// Light: #FFFFFF | Dark: #2C2C32 (interactive input surface, highest elevation step)
-    static let inputBackground = dynamic(
-        light: (1.0, 1.0, 1.0, 1.0),
-        dark:  (0.1725, 0.1725, 0.1961, 1.0)
-    )
-
-    // Borders & Hairlines (standard + Increase Contrast)
-
-    /// Light: rgba(28,25,23,0.085) | Dark: rgba(255,255,255,0.09)
-    static let cardBorder = dynamic(
-        light: (0.1098, 0.0980, 0.0902, 0.085),
-        dark:  (1.0, 1.0, 1.0, 0.09)
-    )
-    static let cardBorderHighContrast = dynamic(
-        light: (0.1098, 0.0980, 0.0902, 0.24),
-        dark:  (1.0, 1.0, 1.0, 0.26)
-    )
-    static let wellBorder = dynamic(
-        light: (0.1098, 0.0980, 0.0902, 0.07),
-        dark:  (1.0, 1.0, 1.0, 0.07)
-    )
-    static let wellBorderHighContrast = dynamic(
-        light: (0.1098, 0.0980, 0.0902, 0.20),
-        dark:  (1.0, 1.0, 1.0, 0.22)
-    )
-    static let inputBorder = dynamic(
-        light: (0.1098, 0.0980, 0.0902, 0.13),
-        dark:  (1.0, 1.0, 1.0, 0.12)
-    )
-    static let inputBorderHighContrast = dynamic(
-        light: (0.1098, 0.0980, 0.0902, 0.30),
-        dark:  (1.0, 1.0, 1.0, 0.30)
-    )
-
-    /// Unified warm stone wash in Light (#EAE4DC) and warm graphite wash in Dark (#2B2A30).
-    static let navActiveBackground = dynamic(
-        light: (0.9176, 0.8941, 0.8627, 1.0),
-        dark:  (0.1686, 0.1647, 0.1882, 1.0)
-    )
-    /// Warm amber 3pt indicator bar in both Light (#C47B29) and Dark (#E09843).
-    static let navActiveIndicator = dynamic(
-        light: (0.7686, 0.4824, 0.1608, 1.0),
-        dark:  (0.8784, 0.5961, 0.2627, 1.0)
-    )
-    static let navActiveTitle = textPrimary
-    static let navActiveSubtitle = textSecondary
-
-    // Accents & Status
-
-    /// Light: #C47B29 | Dark: #E09843
-    static let amber = dynamic(
-        light: (0.7686, 0.4824, 0.1608, 1.0),
-        dark:  (0.8784, 0.5961, 0.2627, 1.0)
-    )
-    /// Dedicated high-contrast fill for white-on-amber primary CTAs (WCAG AA in both themes).
-    static let primaryCtaFill = dynamic(
-        light: (0.7686, 0.4627, 0.0980, 1.0),
-        dark:  (0.7059, 0.3961, 0.0667, 1.0)
-    )
-    static let green = dynamic(
-        light: (0.1765, 0.5412, 0.3059, 1.0),
-        dark:  (0.3216, 0.7686, 0.4824, 1.0)
-    )
-    static let red = dynamic(
-        light: (0.7882, 0.2314, 0.1961, 1.0),
-        dark:  (0.9176, 0.4157, 0.3765, 1.0)
-    )
-
-    // Typography & Hairlines
-
-    static let textPrimary = dynamic(
-        light: (0.1098, 0.0980, 0.0902, 1.0),
-        dark:  (0.9569, 0.9569, 0.9647, 1.0)
-    )
-    static let textSecondary = dynamic(
-        light: (0.3412, 0.3255, 0.3059, 1.0),
-        dark:  (0.6902, 0.6902, 0.7294, 1.0)
-    )
-    static let textTertiary = dynamic(
-        light: (0.4706, 0.4431, 0.4235, 1.0),
-        dark:  (0.5176, 0.5176, 0.5647, 1.0)
-    )
-    static let hairline = dynamic(
-        light: (0.1098, 0.0980, 0.0902, 0.08),
-        dark:  (1.0, 1.0, 1.0, 0.085)
-    )
-    static let hairlineHighContrast = dynamic(
-        light: (0.1098, 0.0980, 0.0902, 0.22),
-        dark:  (1.0, 1.0, 1.0, 0.24)
-    )
-
-    static func cardBorder(contrast: ColorSchemeContrast) -> Color {
-        contrast == .increased ? cardBorderHighContrast : cardBorder
-    }
-
-    static func wellBorder(contrast: ColorSchemeContrast) -> Color {
-        contrast == .increased ? wellBorderHighContrast : wellBorder
-    }
-
-    static func inputBorder(contrast: ColorSchemeContrast) -> Color {
-        contrast == .increased ? inputBorderHighContrast : inputBorder
-    }
-
-    static func hairline(contrast: ColorSchemeContrast) -> Color {
-        contrast == .increased ? hairlineHighContrast : hairline
-    }
-
-    // Spacing & Geometry
-
-    static let spacingXS: CGFloat = 4
-    static let spacingSM: CGFloat = 8
-    static let spacingMD: CGFloat = 12
-    static let spacingLG: CGFloat = 16
-    static let spacingXL: CGFloat = 24
-
-    static let cornerSM: CGFloat = 6
-    static let cornerMD: CGFloat = 8
-    static let cornerLG: CGFloat = 12
 }
 
 // MARK: - Editorial Header

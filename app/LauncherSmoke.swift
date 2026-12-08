@@ -2540,11 +2540,37 @@ final class LauncherSmoke {
             (#"/Projects path:"/Archive Reports/" /Projects report"#, #"/Projects "/Archive Reports/" /Projects report"#),
             ("KIND:Directory kind:folder KIND:Doc report", "kind:folder kind:folder kind:doc report"),
             ("EXT:.TXT ext:txt EXT:.PDF report", "ext:txt ext:txt ext:pdf report"),
+            ("s:>10mb m:today report", "s:>10mb m:today report"),
+            ("sz:1mb..50mb modified:7d budget", "sz:1mb..50mb modified:7d budget"),
+            ("size:<500kb mod:week date:2026-01-01..2026-12-31", "size:<500kb mod:week date:2026-01-01..2026-12-31"),
         ] {
             let query = LauncherFileQuery(raw)
             try check(query.isFiltered && query.engineQuery == expected,
                       "repeated qualifiers were not preserved in the engine query: \(query.engineQuery)")
         }
+        let sizeModQuery = LauncherFileQuery("s:>10mb m:7d quarterly report")
+        try check(sizeModQuery.isFiltered && sizeModQuery.words == "quarterly report",
+                  "LauncherFileQuery did not strip s:/m: filters out of words: \(sizeModQuery.words)")
+        let invalidSizeQuery = LauncherFileQuery("s:bogus m:nope notes")
+        try check(!invalidSizeQuery.isFiltered && invalidSizeQuery.words == "s:bogus m:nope notes",
+                  "LauncherFileQuery misclassified invalid filter tokens: \(invalidSizeQuery.words)")
+        let scopedCatalog = LumenCommandCatalog(includeOptionalLinks: false, additionalLinks: [], chinese: false)
+        let scopedImg = CommandRouter.resolve(raw: "img red sailboat", literalCommand: nil, inDirectoryScope: true, activeContext: nil, catalog: scopedCatalog)
+        let scopedTr = CommandRouter.resolve(raw: "tr hello", literalCommand: nil, inDirectoryScope: true, activeContext: nil, catalog: scopedCatalog)
+        let scopedQa = CommandRouter.resolve(raw: "qa summarize", literalCommand: nil, inDirectoryScope: true, activeContext: nil, catalog: scopedCatalog)
+        try check(scopedImg.command == .image("red sailboat") && scopedImg.preservesDirectoryScope &&
+                  scopedTr.command == .translation && scopedTr.preservesDirectoryScope &&
+                  scopedQa.command == .question("summarize") && scopedQa.preservesDirectoryScope,
+                  "CommandRouter did not preserve Tab directory scoping for img/tr/qa")
+        try check(CommandRouter.looksLikeNaturalQuestion("How does hybrid RRF work?") &&
+                  CommandRouter.looksLikeNaturalQuestion("帮我总结这份报告") &&
+                  !CommandRouter.looksLikeNaturalQuestion("report.pdf") &&
+                  !CommandRouter.looksLikeNaturalQuestion("s:>10mb report?"),
+                  "CommandRouter.looksLikeNaturalQuestion misclassified input")
+        try check(!OnboardingWindowController.shouldPresentOnLaunch(defaults: nil, hasExistingDatabase: false, hasConfiguredContentRoots: false, isSmokeRun: true) &&
+                  !OnboardingWindowController.shouldPresentOnLaunch(defaults: nil, hasExistingDatabase: true, hasConfiguredContentRoots: false, isSmokeRun: false) &&
+                  OnboardingWindowController.shouldPresentOnLaunch(defaults: nil, hasExistingDatabase: false, hasConfiguredContentRoots: false, isSmokeRun: false),
+                  "OnboardingWindowController launch gating failed")
         let root = directory.appendingPathComponent("engine-regressions", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let executable = root.appendingPathComponent("engine")
@@ -3020,8 +3046,8 @@ final class LauncherSmoke {
                 try await until("\(id) did not deliver the first chunk before completion") {
                     guard working(), output() == "第一段 🦌" else { return false }
                     if isTranslation { return true }
-                    let display = self.answerScroll(in: app.panel.contentView)?.documentView as? NSTextView
-                    return display?.string == output()
+                    let doc = self.answerScroll(in: app.panel.contentView)?.documentView as? LauncherMarkdownDocumentView
+                    return doc?.renderedMarkdown == output()
                 }
                 try key(kVK_Return, "\r", in: app)
                 try check(working() && filePasteboard.string(forType: .string) == pasteboardText,
@@ -10426,27 +10452,23 @@ final class LauncherSmoke {
         ```swift
         let x = 1
         """
-        let mdRendered = QaMarkdownRenderer.attributedString(from: mdSample)
-        let mdPlain = mdRendered.string
-        try check(!mdPlain.contains("## ") && !mdPlain.contains("**") && !mdPlain.contains("```") &&
-                  !mdPlain.contains("example.invalid") &&
-                  mdPlain.contains("补充材料目录总结") &&
-                  mdPlain.contains("港高才申请") &&
-                  mdPlain.contains("1 个子文件夹") &&
-                  mdPlain.contains("[1]") &&
-                  mdPlain.contains("let x = 1") &&
-                  mdPlain.contains("示例链接"),
-                  "QaMarkdownRenderer failed to render Markdown cleanly: \(mdPlain.debugDescription)")
-        let headingRange = (mdPlain as NSString).range(of: "补充材料目录总结")
-        let boldRange = (mdPlain as NSString).range(of: "1 个子文件夹")
-        let codeRange = (mdPlain as NSString).range(of: "scan.pdf")
-        let headingFont = mdRendered.attribute(.font, at: headingRange.location, effectiveRange: nil) as? NSFont
-        let boldFont = mdRendered.attribute(.font, at: boldRange.location, effectiveRange: nil) as? NSFont
-        let codeFont = mdRendered.attribute(.font, at: codeRange.location, effectiveRange: nil) as? NSFont
-        try check((headingFont?.pointSize ?? 0) > 13.5 &&
-                  NSFontManager.shared.traits(of: boldFont ?? .systemFont(ofSize: 13)).contains(.boldFontMask) &&
-                  (codeFont?.fontDescriptor.symbolicTraits.contains(.monoSpace) == true),
-                  "QaMarkdownRenderer did not apply heading/bold/monospace attributes")
+        let mdBlocks = AgentMarkdownBlockCache.shared.blocks(for: mdSample)
+        let hasHeading = mdBlocks.contains { if case .heading(_, 2, let t) = $0 { return t.contains("补充材料目录总结") }; return false }
+        let hasParagraph = mdBlocks.contains { if case .paragraph(_, let t) = $0 { return t.contains("港高才申请") && t.contains("scan.pdf") && t.contains("[1]") }; return false }
+        let hasDivider = mdBlocks.contains { if case .divider = $0 { return true }; return false }
+        let hasList = mdBlocks.contains { if case .bulletList(_, let items) = $0 { return items.count == 2 && items.contains(where: { $0.text.contains("示例链接") }) }; return false }
+        let hasTable = mdBlocks.contains { if case .table(_, let h, let r) = $0 { return h == ["类型", "数量"] && r == [["PDF", "4"]] }; return false }
+        let hasCode = mdBlocks.contains { if case .codeBlock(_, let lang, let code) = $0 { return lang == "swift" && code.contains("let x = 1") }; return false }
+        try check(hasHeading && hasParagraph && hasDivider && hasList && hasTable && hasCode,
+                  "AgentMarkdownView block parser failed to parse structured Markdown blocks: \(mdBlocks)")
+        let streamingNext = mdSample + "\nlet y = 2\n```"
+        let incrementalBlocks = AgentMarkdownBlockCache.shared.blocks(for: streamingNext)
+        try check(incrementalBlocks.count == mdBlocks.count &&
+                  incrementalBlocks.prefix(mdBlocks.count - 1).map(\.id) == mdBlocks.prefix(mdBlocks.count - 1).map(\.id),
+                  "AgentMarkdownBlockCache did not preserve stable prefix block IDs during incremental streaming")
+        let highlighted = AgentCodeSyntaxHighlighter.highlight("let x = 1 // comment", language: "swift", colorScheme: .dark)
+        try check(highlighted.runs.count >= 3,
+                  "AgentCodeSyntaxHighlighter did not tokenize keywords/numbers/comments")
 
         // Electron / Chromium NativeSelectionAXAdapter regressions (AXManualAccessibility wake-up,
         // AXSelectedTextMarkerRange, AXSelectedTextRange, ancestor & window AXWebArea fallback, AXSecureTextField guard).

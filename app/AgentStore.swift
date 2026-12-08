@@ -124,8 +124,12 @@ final class AgentStore: ObservableObject {
     @Published private(set) var activeSessionID: String?
     @Published private(set) var messages: [AgentStoredMessage] = []
     @Published private(set) var toolRuns: [AgentStoredToolRun] = []
+    /// Memoized grouped turns — rebuilt only when `messages` or `toolRuns` change so
+    /// historical `JSONSerialization` never re-runs per streaming token.
+    @Published private(set) var groupedTurns: [AgentConversationTurn] = []
 
     @Published var composerText = ""
+    @Published var attachedFiles: [String] = []
     @Published var workspaceDir: String = NSHomeDirectory()
     @Published var activeSkillSlug: String?
 
@@ -144,6 +148,21 @@ final class AgentStore: ObservableObject {
     @Published private(set) var memorySavedNotice = false
     @Published private(set) var skills: [AgentSkillSummary] = []
 
+    /// Per-run live state so background sessions never bleed events into the active session.
+    private struct LiveRunState {
+        let runID: String
+        var sessionID: String?
+        var streamingText: String = ""
+        var streamingThinking: String = ""
+        var liveTools: [LiveToolActivity] = []
+        var pendingApproval: AgentApprovalPrompt? = nil
+    }
+
+    private var runsByID: [String: LiveRunState] = [:]
+    private var pendingTextDelta = ""
+    private var pendingThinkingDelta = ""
+    private var deltaFlushTask: Task<Void, Never>?
+
     private let bridge: AgentBridge
     private let resolveProvider: (UUID?, String?) -> AgentProviderPayload?
     private let listProviders: () -> [TranslationProvider]
@@ -151,6 +170,7 @@ final class AgentStore: ObservableObject {
     var onRequestOpenWindow: (() -> Void)?
     var onOpenCitation: ((RagCitationPayload) -> Void)?
     var onReloadScripts: (() -> Void)?
+    var searchIndexFiles: ((String, @escaping ([SearchHit]) -> Void) -> Void)?
 
     // Quick-run hooks for floating launcher (`ai <prompt>` / `qa <prompt>`).
     private var quickRunID: String?
@@ -235,24 +255,115 @@ final class AgentStore: ObservableObject {
         }
     }
 
+    func attachFiles(_ paths: [String]) {
+        for raw in paths {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !attachedFiles.contains(trimmed) else { continue }
+            attachedFiles.append(trimmed)
+        }
+    }
+
+    func removeAttachedFile(_ path: String) {
+        attachedFiles.removeAll { $0 == path }
+    }
+
+    func clearAttachedFiles() {
+        attachedFiles.removeAll()
+    }
+
+    func openWithSelectedFiles(_ paths: [String], prompt: String? = nil, workspace: String? = nil) {
+        startNewSession(workspace: workspace)
+        attachFiles(paths)
+        if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            composerText = prompt
+        }
+        onRequestOpenWindow?()
+    }
+
+    private func rebuildGroupedTurns() {
+        groupedTurns = groupConversationTurns(messages: messages, toolRuns: toolRuns)
+    }
+
+    private func flushPendingDeltas() {
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        if !pendingTextDelta.isEmpty {
+            let chunk = pendingTextDelta
+            pendingTextDelta = ""
+            streamingText += chunk
+            if let rid = activeRunID, var run = runsByID[rid] {
+                run.streamingText = streamingText
+                runsByID[rid] = run
+            }
+        }
+        if !pendingThinkingDelta.isEmpty {
+            let chunk = pendingThinkingDelta
+            pendingThinkingDelta = ""
+            streamingThinking += chunk
+            if let rid = activeRunID, var run = runsByID[rid] {
+                run.streamingThinking = streamingThinking
+                runsByID[rid] = run
+            }
+        }
+    }
+
+    private func scheduleDeltaFlush() {
+        guard deltaFlushTask == nil else { return }
+        deltaFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(33))
+            guard !Task.isCancelled, let self else { return }
+            self.flushPendingDeltas()
+        }
+    }
+
+    private func syncVisibleLiveState(forSessionID sessionID: String?) {
+        flushPendingDeltas()
+        if let sid = sessionID,
+           let matching = runsByID.values.first(where: { $0.sessionID == sid }) {
+            activeRunID = matching.runID
+            streamingText = matching.streamingText
+            streamingThinking = matching.streamingThinking
+            liveTools = matching.liveTools
+            pendingApproval = matching.pendingApproval
+        } else {
+            activeRunID = nil
+            streamingText = ""
+            streamingThinking = ""
+            liveTools = []
+            pendingApproval = nil
+        }
+    }
+
     func selectSession(_ id: String) {
+        flushPendingDeltas()
         struct Reply: Decodable { let detail: AgentSessionDetail? }
         guard let reply = try? bridge.rpc(["op": "get_session", "session_id": id], decode: Reply.self),
               let detail = reply.detail else { return }
         activeSessionID = detail.session.id
         messages = detail.messages
         toolRuns = detail.tool_runs
+        rebuildGroupedTurns()
         if let ws = detail.session.workspace_dir, !ws.isEmpty {
             workspaceDir = ws
         }
+        syncVisibleLiveState(forSessionID: detail.session.id)
         errorBanner = nil
         statusBanner = nil
     }
 
     func startNewSession(workspace: String? = nil) {
+        flushPendingDeltas()
+        // If a run is still in-flight without a persisted session ID yet, cancel it cleanly
+        // so its events can never bleed into the fresh draft.
+        if let rid = activeRunID, let run = runsByID[rid], run.sessionID == nil {
+            bridge.cancelRun(rid)
+            runsByID.removeValue(forKey: rid)
+        }
         activeSessionID = nil
+        activeRunID = nil
         messages = []
         toolRuns = []
+        groupedTurns = []
         streamingText = ""
         streamingThinking = ""
         liveTools = []
@@ -348,6 +459,8 @@ final class AgentStore: ObservableObject {
             activeSessionID = reply.detail.session.id
             messages = reply.detail.messages
             toolRuns = reply.detail.tool_runs
+            rebuildGroupedTurns()
+            syncVisibleLiveState(forSessionID: reply.detail.session.id)
             if let ws = reply.detail.session.workspace_dir, !ws.isEmpty {
                 workspaceDir = ws
             }
@@ -374,6 +487,14 @@ final class AgentStore: ObservableObject {
         var enrichedCtx = context
         if enrichedCtx.active_skill == nil {
             enrichedCtx.active_skill = activeSkillSlug
+        }
+        if !attachedFiles.isEmpty {
+            var merged = enrichedCtx.selected_files
+            for path in attachedFiles where !merged.contains(path) {
+                merged.append(path)
+            }
+            enrichedCtx.selected_files = merged
+            attachedFiles = []
         }
 
         let req = AgentRunRequestPayload(
@@ -403,6 +524,7 @@ final class AgentStore: ObservableObject {
             usage_json: nil,
             created_at: Int64(Date().timeIntervalSince1970 * 1000)
         ))
+        rebuildGroupedTurns()
 
         do {
             let runID = try bridge.startRun(req) { [weak self] event in
@@ -410,6 +532,7 @@ final class AgentStore: ObservableObject {
                     self?.handleWorkspaceEvent(event)
                 }
             }
+            runsByID[runID] = LiveRunState(runID: runID, sessionID: activeSessionID)
             activeRunID = runID
         } catch {
             errorBanner = error.localizedDescription
@@ -483,6 +606,7 @@ final class AgentStore: ObservableObject {
     func submitApproval(_ decision: String, note: String? = nil) {
         guard let prompt = pendingApproval else { return }
         pendingApproval = nil
+        runsByID[prompt.run_id]?.pendingApproval = nil
         terminalHandoffCopied = false
         _ = bridge.submitApproval(runID: prompt.run_id, approvalID: prompt.approval_id, decision: decision, note: note)
     }
@@ -501,7 +625,13 @@ final class AgentStore: ObservableObject {
     }
 
     func shutdown() {
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
         cancelLauncherQuickRun()
+        for rid in runsByID.keys {
+            bridge.cancelRun(rid)
+        }
+        runsByID.removeAll()
         cancelActiveRun()
         bridge.close()
     }
@@ -510,7 +640,7 @@ final class AgentStore: ObservableObject {
 
     private func handleQuickOrEscalatedEvent(_ event: AgentEventPayload) {
         // Once escalated to window, hand off all subsequent events cleanly to workspace handler.
-        if activeRunID != nil, quickRunID == nil {
+        if quickRunID == nil {
             handleWorkspaceEvent(event)
             return
         }
@@ -521,6 +651,7 @@ final class AgentStore: ObservableObject {
             guard runID == quickRunID else { return }
             quickRunID = nil
             clearQuickCallbacks()
+            runsByID[runID] = LiveRunState(runID: runID, sessionID: sessionID)
             activeRunID = runID
             activeSessionID = sessionID
             streamingText = ""
@@ -539,7 +670,7 @@ final class AgentStore: ObservableObject {
         case .toolStart(let runID, _, _, let toolName, _, let summary):
             guard runID == quickRunID else { return }
             quickOnToolHint?("\(toolName): \(summary)")
-        case .toolDone(let runID, _, _):
+        case .toolDone(let runID, _, _, _):
             guard runID == quickRunID else { return }
             quickOnToolHint?(nil)
         case .turnDone(let runID, _, let answer, let cites, _, let transient, let cancelled):
@@ -563,28 +694,51 @@ final class AgentStore: ObservableObject {
     private func handleWorkspaceEvent(_ event: AgentEventPayload) {
         switch event {
         case .runStarted(let runID, let sid, _):
-            guard runID == activeRunID else { return }
+            guard var run = runsByID[runID] else { return }
             if let sid {
-                activeSessionID = sid
+                run.sessionID = sid
+                runsByID[runID] = run
+                if runID == activeRunID {
+                    activeSessionID = sid
+                }
                 loadSessions()
             }
         case .textDelta(let runID, let sid, let delta):
-            guard runID == activeRunID else { return }
-            if let sid, activeSessionID == nil { activeSessionID = sid }
-            streamingText += delta
-        case .thinkingDelta(let runID, _, let delta):
-            guard runID == activeRunID else { return }
-            streamingThinking += delta
-        case .toolStart(let runID, _, let callID, let name, let risk, let summary):
-            guard runID == activeRunID else { return }
-            // Any text streamed immediately before a tool call is intermediate planning/thinking, not final reply.
-            let preTool = streamingText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !preTool.isEmpty {
-                if !streamingThinking.isEmpty { streamingThinking += "\n\n" }
-                streamingThinking += preTool
-                streamingText = ""
+            guard var run = runsByID[runID] else { return }
+            if let sid, run.sessionID == nil {
+                run.sessionID = sid
+                if runID == activeRunID && activeSessionID == nil {
+                    activeSessionID = sid
+                }
             }
-            liveTools.append(LiveToolActivity(
+            if runID == activeRunID {
+                runsByID[runID] = run
+                pendingTextDelta += delta
+                scheduleDeltaFlush()
+            } else {
+                run.streamingText += delta
+                runsByID[runID] = run
+            }
+        case .thinkingDelta(let runID, _, let delta):
+            guard var run = runsByID[runID] else { return }
+            if runID == activeRunID {
+                pendingThinkingDelta += delta
+                scheduleDeltaFlush()
+            } else {
+                run.streamingThinking += delta
+                runsByID[runID] = run
+            }
+        case .toolStart(let runID, _, let callID, let name, let risk, let summary):
+            guard var run = runsByID[runID] else { return }
+            if runID == activeRunID { flushPendingDeltas(); run = runsByID[runID] ?? run }
+            // Any text streamed immediately before a tool call is intermediate planning/thinking, not final reply.
+            let preTool = run.streamingText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !preTool.isEmpty {
+                if !run.streamingThinking.isEmpty { run.streamingThinking += "\n\n" }
+                run.streamingThinking += preTool
+                run.streamingText = ""
+            }
+            run.liveTools.append(LiveToolActivity(
                 id: callID,
                 toolName: name,
                 riskLevel: risk,
@@ -596,56 +750,98 @@ final class AgentStore: ObservableObject {
                 toolRunID: nil,
                 durationMs: 0
             ))
+            runsByID[runID] = run
+            if runID == activeRunID {
+                streamingThinking = run.streamingThinking
+                streamingText = run.streamingText
+                liveTools = run.liveTools
+            }
         case .approvalRequired(let prompt):
-            guard prompt.run_id == activeRunID else { return }
-            pendingApproval = prompt
-            terminalHandoffCopied = false
+            guard var run = runsByID[prompt.run_id] else { return }
+            run.pendingApproval = prompt
+            runsByID[prompt.run_id] = run
+            if prompt.run_id == activeRunID {
+                pendingApproval = prompt
+                terminalHandoffCopied = false
+            } else if !prompt.session_id.isEmpty {
+                selectSession(prompt.session_id)
+            }
             onRequestOpenWindow?()
         case .toolOutputDelta(let runID, _, let callID, let chunk):
-            guard runID == activeRunID else { return }
-            if let idx = liveTools.firstIndex(where: { $0.id == callID }) {
-                liveTools[idx].output += chunk
+            guard var run = runsByID[runID] else { return }
+            if let idx = run.liveTools.firstIndex(where: { $0.id == callID }) {
+                run.liveTools[idx].output += chunk
+                runsByID[runID] = run
+                if runID == activeRunID {
+                    liveTools = run.liveTools
+                }
             }
-        case .toolDone(let runID, _, let tr):
-            guard runID == activeRunID else { return }
-            if let idx = liveTools.lastIndex(where: { $0.toolName == tr.tool_name && $0.status == "running" }) {
-                liveTools[idx].status = tr.status
-                liveTools[idx].diffPreview = tr.diff_preview
-                liveTools[idx].backupPath = tr.backup_path
-                liveTools[idx].toolRunID = tr.id
-                liveTools[idx].durationMs = tr.duration_ms
-                if liveTools[idx].output.isEmpty {
-                    liveTools[idx].output = tr.output_summary
+        case .toolDone(let runID, _, let toolCallID, let tr):
+            guard var run = runsByID[runID] else { return }
+            let matchIdx: Int? = {
+                if let cid = toolCallID, !cid.isEmpty,
+                   let exact = run.liveTools.firstIndex(where: { $0.id == cid }) {
+                    return exact
+                }
+                if let byRunID = run.liveTools.firstIndex(where: { !$0.id.isEmpty && $0.id == tr.id }) {
+                    return byRunID
+                }
+                return run.liveTools.lastIndex(where: { $0.toolName == tr.tool_name && $0.status == "running" })
+            }()
+            if let idx = matchIdx {
+                run.liveTools[idx].status = tr.status
+                run.liveTools[idx].diffPreview = tr.diff_preview
+                run.liveTools[idx].backupPath = tr.backup_path
+                run.liveTools[idx].toolRunID = tr.id
+                run.liveTools[idx].durationMs = tr.duration_ms
+                if run.liveTools[idx].output.isEmpty {
+                    run.liveTools[idx].output = tr.output_summary
+                }
+                runsByID[runID] = run
+                if runID == activeRunID {
+                    liveTools = run.liveTools
                 }
             }
         case .memoryUpdated(let runID, _):
-            guard runID == activeRunID else { return }
+            guard runsByID[runID] != nil else { return }
             loadMemory()
         case .workflowSaved(let runID, let kind, let name, _):
-            guard runID == activeRunID else { return }
+            guard runsByID[runID] != nil else { return }
             loadSkills()
             if kind == "lumen_script" {
                 onReloadScripts?()
             }
-            statusBanner = L10n.t("agent.workflow_saved", ["name": name])
+            if runID == activeRunID {
+                statusBanner = L10n.t("agent.workflow_saved", ["name": name])
+            }
         case .turnDone(let runID, let sid, _, _, _, _, _):
-            guard runID == activeRunID else { return }
-            activeRunID = nil
-            pendingApproval = nil
-            streamingText = ""
-            streamingThinking = ""
-            liveTools = []
-            if let sid = sid ?? activeSessionID {
-                selectSession(sid)
+            guard let finished = runsByID.removeValue(forKey: runID) else { return }
+            let targetSID = sid ?? finished.sessionID
+            if runID == activeRunID {
+                flushPendingDeltas()
+                activeRunID = nil
+                pendingApproval = nil
+                streamingText = ""
+                streamingThinking = ""
+                liveTools = []
+                if let targetSID {
+                    selectSession(targetSID)
+                }
+            } else if let targetSID, targetSID == activeSessionID {
+                selectSession(targetSID)
             }
             loadSessions()
-        case .error(let runID, _, _, let message):
-            guard runID == activeRunID else { return }
-            activeRunID = nil
-            pendingApproval = nil
-            errorBanner = message
-            if let sid = activeSessionID {
-                selectSession(sid)
+        case .error(let runID, let sid, _, let message):
+            guard let failed = runsByID.removeValue(forKey: runID) else { return }
+            let targetSID = sid ?? failed.sessionID
+            if runID == activeRunID {
+                flushPendingDeltas()
+                activeRunID = nil
+                pendingApproval = nil
+                errorBanner = message
+                if let targetSID {
+                    selectSession(targetSID)
+                }
             }
             loadSessions()
         default:

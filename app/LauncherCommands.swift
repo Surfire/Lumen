@@ -102,6 +102,7 @@ struct PanelState: Equatable {
                     case .contact(let contact): return contact.fullName
                     case .calendarEvent(let event): return event.title
                     case .reminder(let reminder): return reminder.title
+                    case .askAI(let prompt): return prompt
                     case .none: return ""
                     }
                 }()
@@ -139,6 +140,8 @@ enum PanelGeometry {
         needsAccessibility: Bool = false,
         hasFileDialogBanner: Bool = false,
         hasContextBanner: Bool = false,
+        hasContextQuickActions: Bool? = nil,
+        hasMultiSelectBar: Bool = false,
         hasFilterHintBar: Bool = false,
         hasExpandedCommandCard: Bool = false
     ) -> CGSize {
@@ -146,10 +149,15 @@ enum PanelGeometry {
         if state.overlay.isInlinePreview { width = previewWidth }
         else { width = defaultWidth }
 
+        let showsContextQuickActions = hasContextQuickActions
+            ?? (hasContextBanner && state.mode == .search && state.overlay == .none)
+
         let shell = headerHeight + footerHeight
             + (needsAccessibility ? WindowAccessibilityBanner.launcherHeight : 0)
             + (hasFileDialogBanner ? FileDialogBanner.launcherHeight : 0)
             + (hasContextBanner ? SelectionContextBanner.launcherHeight : 0)
+            + (showsContextQuickActions ? ContextQuickActionsBar.launcherHeight : 0)
+            + (hasMultiSelectBar ? MultiSelectActionBar.launcherHeight : 0)
             + (hasFilterHintBar ? QueryFilterHintBar.launcherHeight : 0)
 
         let bodyHeight: CGFloat
@@ -697,8 +705,12 @@ struct LauncherCommandCard: View {
                     .background(.primary.opacity(0.05), in: Capsule())
                 }
                 if !commands.answerText.isEmpty {
-                    LauncherScrollableText(text: commands.answerText, label: t("模型回答", "Model Answer"),
-                                           identifier: "qa-answer-scroll", page: commands.answerPage, markdown: true)
+                    LauncherMarkdownScrollView(
+                        markdown: commands.answerText,
+                        label: t("模型回答", "Model Answer"),
+                        identifier: "qa-answer-scroll",
+                        page: commands.answerPage
+                    )
                     if !commands.ragCitations.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
@@ -922,20 +934,17 @@ struct LauncherCommandCard: View {
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
 }
 
-// A native non-editable text view preserves wrapping and text selection.
-// The QA card also uses it to scroll from the search field on Page Up/Down.
+// A native non-editable text view preserves wrapping and text selection for plain output & definitions.
 @MainActor
 struct LauncherScrollableText: NSViewRepresentable {
     let text: String
     let label: String
     let identifier: String
     var page = 0
-    var markdown = false
 
     final class Coordinator {
         var page = 0
         var lastText: String?
-        var lastMarkdown: Bool?
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -947,7 +956,7 @@ struct LauncherScrollableText: NSViewRepresentable {
         scroll.drawsBackground = false
         let display = NSTextView(frame: .zero)
         display.isEditable = false
-        display.isRichText = markdown
+        display.isRichText = false
         display.isAutomaticLinkDetectionEnabled = false
         display.isVerticallyResizable = true
         display.autoresizingMask = [.width]
@@ -963,14 +972,10 @@ struct LauncherScrollableText: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let display = scroll.documentView as? NSTextView else { return }
         display.setAccessibilityLabel(label)
-        if context.coordinator.lastText != text || context.coordinator.lastMarkdown != markdown {
+        if context.coordinator.lastText != text {
             let savedOrigin = scroll.contentView.bounds.origin
             context.coordinator.lastText = text
-            context.coordinator.lastMarkdown = markdown
-            display.isRichText = markdown
-            if markdown {
-                display.textStorage?.setAttributedString(QaMarkdownRenderer.attributedString(from: text))
-            } else if display.string != text {
+            if display.string != text {
                 display.string = text
             }
             if savedOrigin.y > 0 {

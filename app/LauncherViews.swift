@@ -42,6 +42,10 @@ struct SearchWindow: View {
     var openCitation: (RagCitationPayload) -> Void = { _ in }
     var applyFilterHint: (String) -> Void = { _ in }
     var openAgentWindow: () -> Void = {}
+    var runContextQuickAction: (ContextQuickAction) -> Void = { _ in }
+    var toggleFileSelection: (String) -> Void = { _ in }
+    var askAIWithSelectedFiles: () -> Void = {}
+    var clearSelectedFiles: () -> Void = {}
 
     static let headerHeight: CGFloat = PanelGeometry.headerHeight
     static let footerHeight: CGFloat = PanelGeometry.footerHeight
@@ -67,6 +71,23 @@ struct SearchWindow: View {
             if let context = model.activeContext {
                 SelectionContextBanner(context: context, chinese: model.zh, dismiss: dismissContext)
                     .frame(height: SelectionContextBanner.launcherHeight)
+                if state.mode == .search, case .none = state.overlay, !model.hasQuery {
+                    ContextQuickActionsBar(
+                        context: context,
+                        chinese: model.zh,
+                        onAction: runContextQuickAction
+                    )
+                    .frame(height: ContextQuickActionsBar.launcherHeight)
+                }
+            }
+            if state.mode == .search, case .none = state.overlay, !model.selectedFilePaths.isEmpty {
+                MultiSelectActionBar(
+                    count: model.selectedFilePaths.count,
+                    chinese: model.zh,
+                    onAskAI: askAIWithSelectedFiles,
+                    onClear: clearSelectedFiles
+                )
+                .frame(height: MultiSelectActionBar.launcherHeight)
             }
             if state.mode == .search,
                case .none = state.overlay,
@@ -363,6 +384,8 @@ struct SearchWindow: View {
                     keyHint("↵", event.meetingURL != nil ? model.t("入会", "Join") : model.t("打开", "Open"))
                 case .reminder:
                     keyHint("↵", model.t("完成", "Complete"))
+                case .askAI:
+                    keyHint("↵", model.t("问本机 AI", "Ask Local AI"))
                 case .contact, .action, .none:
                     keyHint("↵", fileActionTitle(.open))
                 }
@@ -374,6 +397,7 @@ struct SearchWindow: View {
                         keyHint("⇥", model.t("目录内搜索", "Search Inside"))
                     } else if file.kind == "file" {
                         keyHint("⌘Y", model.t("预览", "Preview"))
+                        keyHint("⇧↓", model.t("多选", "Multi-Select"))
                     }
                 case .finderFolder:
                     keyHint("↵", fileActionTitle(.open))
@@ -395,6 +419,8 @@ struct SearchWindow: View {
                     keyHint("↵", event.meetingURL != nil ? model.t("入会", "Join") : model.t("打开", "Open"))
                 case .reminder:
                     keyHint("↵", model.t("完成", "Complete"))
+                case .askAI:
+                    keyHint("↵", model.t("问本机 AI", "Ask Local AI"))
                 case .contact, .action, .none:
                     keyHint("↵", fileActionTitle(.open))
                 }
@@ -513,6 +539,12 @@ struct SearchWindow: View {
                                        detail: (folder.path as NSString).abbreviatingWithTildeInPath,
                                        symbol: "folder.fill", highlight: highlight, selected: selected,
                                        badge: (model.t("访达窗口", "Finder"), "macwindow", true)).id(result.id)
+                        case .askAI(let prompt):
+                            utilityRow(result, title: prompt,
+                                       detail: model.t("↵ 问本机 AI（智能问答）", "↵ Ask Local AI"),
+                                       symbol: "sparkles", highlight: nil, highlightDetail: false, selected: selected,
+                                       detailTruncation: .tail,
+                                       badge: (model.t("AI 问答", "Ask AI"), "sparkles", true)).id(result.id)
                         }
                     }
                 }
@@ -773,7 +805,21 @@ struct SearchWindow: View {
 
     private func fileRow(_ hit: SearchHit, highlight: LauncherHighlight, selected: Bool) -> some View {
         let folder = hit.kind == "directory"
+        let isMultiSelected = model.isFileSelected(hit.path)
         return HStack(spacing: 10) {
+            if isMultiSelected || !model.selectedFilePaths.isEmpty {
+                Button {
+                    toggleFileSelection(hit.path)
+                } label: {
+                    Image(systemName: isMultiSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 14))
+                        .foregroundStyle(isMultiSelected ? LumenTheme.amber : LumenTheme.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isMultiSelected
+                                    ? model.t("取消勾选 \(hit.name)", "Deselect \(hit.name)")
+                                    : model.t("勾选 \(hit.name) 用于 AI 问答", "Select \(hit.name) for AI"))
+            }
             FileTypeIcon(hit: hit, directory: folder, size: hit.hasPreview ? 32 : 28)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
@@ -831,6 +877,11 @@ struct SearchWindow: View {
                 Button(fileActionTitle(.searchInFolder)) { fileAction(.searchInFolder, hit) }
             }
             Divider()
+            Button(isMultiSelected
+                   ? model.t("取消勾选（多选）", "Deselect File")
+                   : model.t("勾选用于 AI 问答 · ⇧↓", "Select for AI · ⇧↓")) {
+                toggleFileSelection(hit.path)
+            }
             Button(model.t("复制名称 · ⇧⌘C", "Copy Name · ⇧⌘C")) { fileAction(.copyName, hit) }
             Button(model.t("复制路径 · ⌥⌘C", "Copy Path · ⌥⌘C")) { fileAction(.copyPath, hit) }
             Button(fileActionTitle(.copyFile)) { fileAction(.copyFile, hit) }
@@ -1553,4 +1604,134 @@ struct QueryFilterHintBar: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("query-filter-hint-bar")
     }
+}
+
+enum ContextQuickAction: Equatable {
+    case translate
+    case askAI
+    case summarize
+    case saveAsSnippet
+}
+
+/// Proactive 1-click & shortcut-bound action pills rendered inside the empty-state body
+/// whenever `activeContext` (selected text / Finder files / fresh clipboard) is present.
+struct ContextQuickActionsBar: View {
+    static let launcherHeight: CGFloat = 42
+    @Environment(\.colorSchemeContrast) private var contrast
+    let context: CapturedContext
+    let chinese: Bool
+    let onAction: (ContextQuickAction) -> Void
+
+    private var pills: [(action: ContextQuickAction, title: String, symbol: String, shortcut: String)] {
+        if context.textPayload != nil {
+            return [
+                (.translate, t("翻译", "Translate"), "translate", "⌘1"),
+                (.askAI, t("问 AI", "Ask AI"), "sparkles", "⌘2"),
+                (.summarize, t("总结要点", "Summarize"), "text.alignleft", "⌘3"),
+                (.saveAsSnippet, t("存为短语", "Save as Snippet"), "text.badge.plus", "⌘4"),
+            ]
+        }
+        return [
+            (.askAI, t("用这些文件问 AI", "Ask AI"), "sparkles", "⌘1"),
+            (.summarize, t("总结这些文件", "Summarize"), "doc.text.magnifyingglass", "⌘2"),
+        ]
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(Array(pills.enumerated()), id: \.offset) { _, pill in
+                    Button {
+                        onAction(pill.action)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: pill.symbol)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(LumenTheme.amber)
+                                .accessibilityHidden(true)
+                            Text(verbatim: pill.title)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(LumenTheme.textPrimary)
+                            Text(verbatim: pill.shortcut)
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(LumenTheme.textTertiary)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(LumenTheme.wellBackground, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(LumenTheme.cardBackground.opacity(0.82), in: Capsule())
+                        .overlay(Capsule().strokeBorder(LumenTheme.cardBorder(contrast: contrast), lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(pill.title) (\(pill.shortcut))")
+                }
+            }
+            .padding(.horizontal, 14)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(LumenTheme.wellBackground.opacity(0.35))
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("context-quick-actions-bar")
+    }
+
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+}
+
+/// Multi-select action bar enabling 1-key handoff of N selected files directly into `AgentStore`.
+struct MultiSelectActionBar: View {
+    static let launcherHeight: CGFloat = 34
+    let count: Int
+    let chinese: Bool
+    let onAskAI: () -> Void
+    let onClear: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(LumenTheme.amber)
+                .accessibilityHidden(true)
+            Text(t("已选择 \(count) 个文件", "\(count) \(count == 1 ? "file" : "files") selected"))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(LumenTheme.textPrimary)
+            Spacer(minLength: 8)
+            Button(action: onAskAI) {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text(t("用已选 \(count) 个文件问 AI", "Ask AI with \(count) selected \(count == 1 ? "file" : "files")"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(verbatim: "⌘⇧A")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .opacity(0.85)
+                }
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3.5)
+                .background(LumenTheme.primaryCtaFill, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("multi-select-ask-ai")
+
+            Button(action: onClear) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(LumenTheme.textSecondary)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(t("清除多选", "Clear selection"))
+        }
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(LumenTheme.amber.opacity(0.09))
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("multi-select-action-bar")
+    }
+
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
 }

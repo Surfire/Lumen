@@ -2372,10 +2372,40 @@ impl HostCore {
                             .map(|p| p.to_string_lossy().into_owned())
                     })
                     .unwrap_or_default();
+                let active_id = self.settings.active_ai_provider().map(|p| p.id.as_str());
+                let providers = self
+                    .settings
+                    .ai_providers
+                    .iter()
+                    .map(|p| TranslationProviderView {
+                        id: p.id.clone(),
+                        name: p.name.clone(),
+                        base_url: p.base_url.clone(),
+                        model: p.model.clone(),
+                        api_format: p.resolved_api_format().to_string(),
+                        has_api_key: self.secrets.has_secret(&ai_provider_secret_key(&p.id)),
+                        active: active_id == Some(p.id.as_str()),
+                    })
+                    .collect();
                 vec![HostEffect::SendToAgent(HostToUi::AgentInitState {
                     dark_mode: self.effective_dark_mode(),
                     locale: self.locale.clone(),
                     workspace_dir: ws,
+                    approval_policy: crate::settings::normalize_agent_approval_policy(
+                        &self.settings.agent_approval_policy,
+                    )
+                    .to_string(),
+                    thinking_level: crate::settings::normalize_agent_thinking_level(
+                        &self.settings.agent_thinking_level,
+                    )
+                    .to_string(),
+                    providers,
+                    selected_provider_id: self
+                        .settings
+                        .agent_provider_id
+                        .clone()
+                        .or_else(|| active_id.map(str::to_owned)),
+                    selected_model_override: self.settings.agent_model_override.clone(),
                     select_session_id: self.pending_agent_session_id.take(),
                 })]
             }
@@ -2421,6 +2451,7 @@ impl HostCore {
                 if let Ok(rt) = self.ensure_agent_runtime() {
                     let kind = match decision.as_str() {
                         "allow_once" => lumen::agent::types::ApprovalDecisionKind::AllowOnce,
+                        "allow_session" => lumen::agent::types::ApprovalDecisionKind::AllowSession,
                         "ran_in_terminal" => {
                             lumen::agent::types::ApprovalDecisionKind::RanInTerminal
                         }
@@ -2442,6 +2473,28 @@ impl HostCore {
                 Vec::new()
             }
             UiToHost::AgentPickWorkspace => vec![HostEffect::PickAgentWorkspaceFolder],
+            UiToHost::AgentSetApprovalPolicy { policy } => {
+                self.settings.agent_approval_policy =
+                    crate::settings::normalize_agent_approval_policy(&policy).to_string();
+                self.persist_settings()
+            }
+            UiToHost::AgentSetThinkingLevel { level } => {
+                self.settings.agent_thinking_level =
+                    crate::settings::normalize_agent_thinking_level(&level).to_string();
+                self.persist_settings()
+            }
+            UiToHost::AgentSelectModel {
+                provider_id,
+                model_override,
+            } => {
+                self.settings.agent_provider_id = provider_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                self.settings.agent_model_override = model_override
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                self.persist_settings()
+            }
             UiToHost::AgentOpenTerminal { command, cwd } => {
                 vec![HostEffect::LaunchAgentTerminal { command, cwd }]
             }
@@ -2469,14 +2522,27 @@ impl HostCore {
     }
 
     pub fn active_agent_provider(&self) -> Option<lumen::agent::types::AgentProviderConfig> {
-        let cfg = self.settings.active_ai_provider()?;
+        let cfg = self
+            .settings
+            .agent_provider_id
+            .as_deref()
+            .and_then(|pid| self.settings.ai_providers.iter().find(|p| p.id == pid))
+            .or_else(|| self.settings.active_ai_provider())?;
         let secret_key = ai_provider_secret_key(&cfg.id);
         let api_key = self.secrets.get_secret(&secret_key).ok().flatten();
+        let model = self
+            .settings
+            .agent_model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.model)
+            .to_string();
         Some(lumen::agent::types::AgentProviderConfig {
             id: cfg.id.clone(),
             name: cfg.name.clone(),
             base_url: cfg.base_url.clone(),
-            model: cfg.model.clone(),
+            model,
             api_key,
             api_format: crate::settings::parse_provider_api_format(&cfg.api_format),
         })
@@ -7228,12 +7294,18 @@ mod windows_host {
             workspace_dir: Option<String>,
             active_skill: Option<String>,
         ) {
-            let (rt_res, provider_opt, locale) = {
+            let (rt_res, provider_opt, locale, approval_policy, thinking_level) = {
                 let mut core = self.core.borrow_mut();
                 (
                     core.ensure_agent_runtime(),
                     core.active_agent_provider(),
                     core.locale().to_string(),
+                    crate::settings::parse_agent_approval_policy(
+                        &core.settings.agent_approval_policy,
+                    ),
+                    crate::settings::parse_agent_thinking_level(
+                        &core.settings.agent_thinking_level,
+                    ),
                 )
             };
             let Some(provider) = provider_opt else {
@@ -7256,6 +7328,8 @@ mod windows_host {
                 session_id,
                 prompt,
                 mode: lumen::agent::types::AgentRunMode::WorkspaceAgent,
+                approval_policy,
+                thinking_level,
                 workspace_dir: workspace_dir.map(PathBuf::from),
                 provider,
                 context: lumen::agent::types::ContextAttachment {
@@ -8504,10 +8578,23 @@ mod windows_host {
                             matched_by: "rag".to_string(),
                         })
                         .collect();
+                    let (approval_policy, thinking_level) = {
+                        let core = self.core.borrow();
+                        (
+                            crate::settings::parse_agent_approval_policy(
+                                &core.settings.agent_approval_policy,
+                            ),
+                            crate::settings::parse_agent_thinking_level(
+                                &core.settings.agent_thinking_level,
+                            ),
+                        )
+                    };
                     let req = lumen::agent::types::RunRequest {
                         session_id: None,
                         prompt: text.clone(),
                         mode: lumen::agent::types::AgentRunMode::LauncherQuick,
+                        approval_policy,
+                        thinking_level,
                         workspace_dir: scope_dir.clone(),
                         provider: lumen::agent::types::AgentProviderConfig {
                             id: provider.id.clone(),
@@ -8525,7 +8612,7 @@ mod windows_host {
                             grounded_context,
                             ..Default::default()
                         },
-                        max_steps: Some(4),
+                        max_steps: None,
                         locale: Some(locale),
                     };
                     let agent_tx = self.agent_tx.clone();
@@ -16155,6 +16242,35 @@ mod tests {
                 result_json: Some(raw),
                 error: None
             }) if request_id == "r-sess" && raw.contains("Summarize project structure")
+        )));
+
+        // 6. AgentSetApprovalPolicy, AgentSetThinkingLevel, and AgentSelectModel persist and surface in AgentInitState.
+        let _ = core.handle_ui_message(UiToHost::AgentSetApprovalPolicy {
+            policy: "auto_all".to_string(),
+        });
+        let _ = core.handle_ui_message(UiToHost::AgentSetThinkingLevel {
+            level: "off".to_string(),
+        });
+        let _ = core.handle_ui_message(UiToHost::AgentSelectModel {
+            provider_id: Some("claude-local".to_string()),
+            model_override: Some("claude-opus".to_string()),
+        });
+        assert_eq!(core.settings.agent_approval_policy, "auto_all");
+        assert_eq!(core.settings.agent_thinking_level, "off");
+        assert_eq!(core.active_agent_provider().unwrap().model, "claude-opus");
+        let ready_effs = core.handle_ui_message(UiToHost::AgentWindowReady);
+        assert!(ready_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToAgent(HostToUi::AgentInitState {
+                approval_policy,
+                thinking_level,
+                selected_provider_id,
+                selected_model_override,
+                ..
+            }) if approval_policy == "auto_all"
+                && thinking_level == "off"
+                && selected_provider_id.as_deref() == Some("claude-local")
+                && selected_model_override.as_deref() == Some("claude-opus")
         )));
 
         core.shutdown_agent_runtime();

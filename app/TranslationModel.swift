@@ -133,11 +133,29 @@ final class TranslationPanelModel: ObservableObject {
     var provider: TranslationProvider? { providers.first { $0.id == selected } }
     typealias StreamingAnswer = @MainActor (String, @escaping TranslationClient.Delta) async throws -> String
 
-    func resolvedProviderCredentials() -> (provider: TranslationProvider, endpointURL: String, apiKey: String?)? {
-        guard let provider, TranslationClient.isValidModel(provider.model),
-              let endpoint = try? TranslationEndpoint(provider.endpoint) else { return nil }
-        let key = try? client.secrets.key(provider: provider.id, endpoint: endpoint)
-        return (provider, endpoint.url.absoluteString, key)
+    func resolvedProviderCredentials(
+        providerID: UUID? = nil,
+        modelOverride: String? = nil
+    ) -> (provider: TranslationProvider, endpointURL: String, apiKey: String?)? {
+        let chosen: TranslationProvider? = if let providerID {
+            providers.first(where: { $0.id == providerID }) ?? provider
+        } else {
+            provider
+        }
+        guard var chosen else { return nil }
+        if let modelOverride {
+            let trimmed = modelOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { chosen.model = trimmed }
+        }
+        guard TranslationClient.isValidModel(chosen.model),
+              let endpoint = try? TranslationEndpoint(chosen.endpoint) else { return nil }
+        let key = try? client.secrets.key(provider: chosen.id, endpoint: endpoint)
+        return (chosen, endpoint.url.absoluteString, key)
+    }
+
+    func fetchAvailableModels(providerID: UUID) async -> [String] {
+        guard let target = providers.first(where: { $0.id == providerID }) else { return [] }
+        return (try? await client.models(target)) ?? []
     }
 
     func answerWithSavedProvider(groundedContext: String? = nil) -> StreamingAnswer? {

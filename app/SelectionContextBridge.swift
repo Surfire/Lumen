@@ -417,7 +417,7 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
             if role == Self.webAreaRole || role == kAXTextAreaRole || role == kAXTextFieldRole {
                 selectedText = extractSelectedText(from: parent)
             } else if let direct = bridge.stringAttribute(kAXSelectedTextAttribute as String, of: parent),
-                      !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                      SelectionContextBridge.hasVisibleSelectionText(direct) {
                 selectedText = direct
             } else {
                 selectedText = nil
@@ -483,7 +483,7 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
 
     private func extractSelectedText(from element: SelectionAXNode) -> String? {
         if let direct = bridge.stringAttribute(kAXSelectedTextAttribute as String, of: element),
-           !direct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           SelectionContextBridge.hasVisibleSelectionText(direct) {
             return direct
         }
         if let markerText = bridge.parameterizedStringAttribute(
@@ -491,7 +491,7 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
             parameterAttribute: Self.selectedTextMarkerRangeAttribute,
             of: element
         ),
-           !markerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           SelectionContextBridge.hasVisibleSelectionText(markerText) {
             return markerText
         }
         if let rangedText = bridge.parameterizedStringAttribute(
@@ -499,7 +499,7 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
             parameterAttribute: kAXSelectedTextRangeAttribute as String,
             of: element
         ),
-           !rangedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           SelectionContextBridge.hasVisibleSelectionText(rangedText) {
             return rangedText
         }
         return nil
@@ -883,10 +883,31 @@ final class SelectionContextBridge {
         return text
     }
 
+    /// Rejects whitespace-only text as well as invisible AX/WebKit placeholders such as
+    /// `U+FFFC` (Object Replacement Character), zero-width format scalars (`Cf`), and control codes (`Cc`).
+    nonisolated static func isInvisibleOrControlScalar(_ scalar: UnicodeScalar) -> Bool {
+        if scalar == "\u{FFFC}" || scalar == "\u{034F}" || scalar == "\u{FEFF}" {
+            return true
+        }
+        if scalar.properties.isWhitespace {
+            return true
+        }
+        switch scalar.properties.generalCategory {
+        case .control, .format, .spaceSeparator, .lineSeparator, .paragraphSeparator, .surrogate, .unassigned:
+            return true
+        default:
+            return false
+        }
+    }
+
+    nonisolated static func hasVisibleSelectionText(_ text: String) -> Bool {
+        text.unicodeScalars.contains { !isInvisibleOrControlScalar($0) }
+    }
+
     private static func boundedNonEmptyText(_ text: String, maxBytes: Int) -> String? {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard hasVisibleSelectionText(text) else { return nil }
         let truncated = truncateUTF8(text, maxBytes: maxBytes)
-        guard !truncated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard hasVisibleSelectionText(truncated) else { return nil }
         return truncated
     }
 

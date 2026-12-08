@@ -22,7 +22,103 @@ final class AgentStore: ObservableObject {
         case skills
     }
 
+    enum ApprovalPolicy: String, CaseIterable, Identifiable {
+        case autoSafe = "auto_safe"
+        case autoAll = "auto_all"
+        case ask = "ask"
+
+        var id: String { rawValue }
+
+        var labelKey: String {
+            switch self {
+            case .autoSafe: return "agent.policy_auto_safe"
+            case .autoAll: return "agent.policy_auto_all"
+            case .ask: return "agent.policy_ask"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .autoSafe: return "checkmark.shield"
+            case .autoAll: return "bolt.shield"
+            case .ask: return "lock.shield"
+            }
+        }
+    }
+
+    enum ThinkingLevel: String, CaseIterable, Identifiable {
+        case auto = "auto"
+        case off = "off"
+        case low = "low"
+        case medium = "medium"
+        case high = "high"
+
+        var id: String { rawValue }
+
+        var labelKey: String {
+            switch self {
+            case .auto: return "agent.thinking_auto"
+            case .off: return "agent.thinking_off"
+            case .low: return "agent.thinking_low"
+            case .medium: return "agent.thinking_medium"
+            case .high: return "agent.thinking_high"
+            }
+        }
+    }
+
+    private static let approvalPolicyDefaultsKey = "agent.approvalPolicy.v1"
+    private static let thinkingLevelDefaultsKey = "agent.thinkingLevel.v1"
+    private static let selectedProviderDefaultsKey = "agent.selectedProviderID.v1"
+    private static let selectedModelDefaultsKey = "agent.selectedModelOverride.v1"
+
     @Published var sidebarTab: SidebarTab = .sessions
+    @Published var approvalPolicy: ApprovalPolicy = {
+        if let raw = UserDefaults.standard.string(forKey: "agent.approvalPolicy.v1"),
+           let parsed = ApprovalPolicy(rawValue: raw) {
+            return parsed
+        }
+        return .autoSafe
+    }() {
+        didSet {
+            UserDefaults.standard.set(approvalPolicy.rawValue, forKey: Self.approvalPolicyDefaultsKey)
+        }
+    }
+    @Published var thinkingLevel: ThinkingLevel = {
+        if let raw = UserDefaults.standard.string(forKey: "agent.thinkingLevel.v1"),
+           let parsed = ThinkingLevel(rawValue: raw) {
+            return parsed
+        }
+        return .auto
+    }() {
+        didSet {
+            UserDefaults.standard.set(thinkingLevel.rawValue, forKey: Self.thinkingLevelDefaultsKey)
+        }
+    }
+    @Published var selectedProviderID: UUID? = {
+        UserDefaults.standard.string(forKey: "agent.selectedProviderID.v1").flatMap(UUID.init(uuidString:))
+    }() {
+        didSet {
+            if let id = selectedProviderID {
+                UserDefaults.standard.set(id.uuidString, forKey: Self.selectedProviderDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.selectedProviderDefaultsKey)
+            }
+        }
+    }
+    @Published var selectedModelOverride: String? = {
+        UserDefaults.standard.string(forKey: "agent.selectedModelOverride.v1")
+    }() {
+        didSet {
+            if let model = selectedModelOverride, !model.isEmpty {
+                UserDefaults.standard.set(model, forKey: Self.selectedModelDefaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.selectedModelDefaultsKey)
+            }
+        }
+    }
+    @Published private(set) var availableProviders: [TranslationProvider] = []
+    @Published private(set) var discoveredModelsByProvider: [UUID: [String]] = [:]
+    @Published private(set) var fetchingModels = false
     @Published private(set) var sessions: [AgentSessionSummary] = []
     @Published var searchQuery = ""
     @Published private(set) var activeSessionID: String?
@@ -49,7 +145,9 @@ final class AgentStore: ObservableObject {
     @Published private(set) var skills: [AgentSkillSummary] = []
 
     private let bridge: AgentBridge
-    private let resolveProvider: () -> AgentProviderPayload?
+    private let resolveProvider: (UUID?, String?) -> AgentProviderPayload?
+    private let listProviders: () -> [TranslationProvider]
+    private let fetchModels: (UUID) async -> [String]
     var onRequestOpenWindow: (() -> Void)?
     var onOpenCitation: ((RagCitationPayload) -> Void)?
     var onReloadScripts: (() -> Void)?
@@ -64,15 +162,64 @@ final class AgentStore: ObservableObject {
 
     init(
         bridge: AgentBridge,
-        resolveProvider: @escaping () -> AgentProviderPayload?
+        resolveProvider: @escaping (UUID?, String?) -> AgentProviderPayload?,
+        listProviders: @escaping () -> [TranslationProvider] = { [] },
+        fetchModels: @escaping (UUID) async -> [String] = { _ in [] }
     ) {
         self.bridge = bridge
         self.resolveProvider = resolveProvider
+        self.listProviders = listProviders
+        self.fetchModels = fetchModels
     }
 
     var isRunning: Bool { activeRunID != nil }
 
+    var activeProviderRecord: TranslationProvider? {
+        if let id = selectedProviderID, let found = availableProviders.first(where: { $0.id == id }) {
+            return found
+        }
+        return availableProviders.first
+    }
+
+    var currentProviderLabel: String {
+        if let resolved = resolveProvider(selectedProviderID, selectedModelOverride) {
+            let shortModel = resolved.model.split(separator: "/").last.map(String.init) ?? resolved.model
+            return "\(resolved.name) · \(shortModel)"
+        }
+        return L10n.t("agent.select_model")
+    }
+
+    func refreshProviders() {
+        let listed = listProviders()
+        availableProviders = listed
+        if let sid = selectedProviderID, !listed.contains(where: { $0.id == sid }) {
+            selectedProviderID = nil
+            selectedModelOverride = nil
+        }
+    }
+
+    func selectProvider(_ providerID: UUID, model: String? = nil) {
+        selectedProviderID = providerID
+        selectedModelOverride = model
+    }
+
+    func refreshModelsForCurrentProvider() {
+        refreshProviders()
+        guard let target = activeProviderRecord, !fetchingModels else { return }
+        fetchingModels = true
+        let targetID = target.id
+        Task { [weak self] in
+            guard let self else { return }
+            let models = await self.fetchModels(targetID)
+            self.fetchingModels = false
+            if !models.isEmpty {
+                self.discoveredModelsByProvider[targetID] = models
+            }
+        }
+    }
+
     func refreshAll() {
+        refreshProviders()
         loadSessions()
         loadMemory()
         loadSkills()
@@ -212,7 +359,7 @@ final class AgentStore: ObservableObject {
     func sendMessage(overridePrompt: String? = nil, context: AgentContextPayload = .init()) {
         let prompt = (overridePrompt ?? composerText).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, activeRunID == nil else { return }
-        guard let provider = resolveProvider() else {
+        guard let provider = resolveProvider(selectedProviderID, selectedModelOverride) else {
             errorBanner = L10n.t("agent.configure_provider_hint")
             return
         }
@@ -233,6 +380,8 @@ final class AgentStore: ObservableObject {
             session_id: activeSessionID,
             prompt: prompt,
             mode: "workspace_agent",
+            approval_policy: approvalPolicy.rawValue,
+            thinking_level: thinkingLevel.rawValue,
             workspace_dir: workspaceDir,
             provider: provider,
             context: enrichedCtx,
@@ -280,7 +429,7 @@ final class AgentStore: ObservableObject {
         onError: @escaping (String) -> Void
     ) -> Bool {
         cancelLauncherQuickRun()
-        guard let provider = resolveProvider() else {
+        guard let provider = resolveProvider(selectedProviderID, selectedModelOverride) else {
             onError(L10n.t("agent.configure_provider_hint"))
             return false
         }
@@ -288,10 +437,12 @@ final class AgentStore: ObservableObject {
             session_id: nil,
             prompt: prompt,
             mode: "launcher_quick",
+            approval_policy: approvalPolicy.rawValue,
+            thinking_level: thinkingLevel.rawValue,
             workspace_dir: context.scope_dir ?? workspaceDir,
             provider: provider,
             context: context,
-            max_steps: 4,
+            max_steps: nil,
             locale: L10n.current.rawValue
         )
         quickOnDelta = onDelta
@@ -426,6 +577,13 @@ final class AgentStore: ObservableObject {
             streamingThinking += delta
         case .toolStart(let runID, _, let callID, let name, let risk, let summary):
             guard runID == activeRunID else { return }
+            // Any text streamed immediately before a tool call is intermediate planning/thinking, not final reply.
+            let preTool = streamingText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !preTool.isEmpty {
+                if !streamingThinking.isEmpty { streamingThinking += "\n\n" }
+                streamingThinking += preTool
+                streamingText = ""
+            }
             liveTools.append(LiveToolActivity(
                 id: callID,
                 toolName: name,

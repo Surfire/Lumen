@@ -67,13 +67,32 @@ pub(crate) fn truncate_utf8_boundary(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Returns a bounded, whitespace-non-empty owned copy of `text`.
+/// Returns true for whitespace, control codes, zero-width format chars, and object replacement
+/// placeholders (`U+FFFC`) that Accessibility / UIA may report when no visible text is selected.
+fn is_invisible_or_control_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFFC}'
+        )
+}
+
+/// Returns a bounded copy of `text` that contains at least one visible non-control character.
 pub(crate) fn bounded_non_empty_text(text: &str, max_bytes: usize) -> Option<String> {
-    if text.trim().is_empty() {
+    if !text.chars().any(|ch| !is_invisible_or_control_char(ch)) {
         return None;
     }
     let bounded = truncate_utf8_boundary(text, max_bytes);
-    if bounded.trim().is_empty() {
+    if !bounded.chars().any(|ch| !is_invisible_or_control_char(ch)) {
         None
     } else {
         Some(bounded.to_string())
@@ -2479,5 +2498,13 @@ mod tests {
         assert!(items[0].sha256.is_none());
 
         let _ = fs::remove_dir_all(store_path.parent().unwrap());
+    }
+
+    #[test]
+    fn bounded_non_empty_text_rejects_invisible_ax_placeholders() {
+        assert_eq!(bounded_non_empty_text("\u{FFFC}", 64), None);
+        assert_eq!(bounded_non_empty_text("\u{200B}", 64), None);
+        assert_eq!(bounded_non_empty_text(" \u{FEFF}\n\u{0007}", 64), None);
+        assert_eq!(bounded_non_empty_text("好", 64).as_deref(), Some("好"));
     }
 }

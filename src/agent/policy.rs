@@ -5,8 +5,9 @@
 //! until the UI submits a matching `(run_id, approval_id)` decision or cancellation fires.
 //! Untrusted model text or file contents can never bypass this barrier.
 
-use crate::agent::types::{ApprovalDecisionKind, RiskLevel};
+use crate::agent::types::{ApprovalDecisionKind, ApprovalPolicy, RiskLevel};
 use anyhow::{Result, bail, ensure};
+use serde_json::Value;
 use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
@@ -23,6 +24,252 @@ pub fn classify_tool_risk(tool_name: &str) -> RiskLevel {
         "write_file" | "edit_file" | "update_memory" | "save_workflow" => RiskLevel::L1,
         "run_shell" => RiskLevel::L2,
         _ => RiskLevel::L2,
+    }
+}
+
+/// Computes effective risk level taking concrete tool arguments into account
+/// (e.g. pure read-only shell inspections such as `git log` / `git status` / `ls` are `L0`).
+pub fn effective_tool_risk(tool_name: &str, args: &Value) -> RiskLevel {
+    if tool_name == "run_shell"
+        && let Some(cmd) = args.get("command").and_then(Value::as_str)
+        && is_readonly_shell_command(cmd)
+    {
+        return RiskLevel::L0;
+    }
+    classify_tool_risk(tool_name)
+}
+
+/// Decides whether a tool invocation must block for explicit human approval under `policy`.
+///
+/// Hard invariant: commands requiring interactive elevation/login (`handoff == true`) ALWAYS
+/// require human intervention regardless of `ApprovalPolicy`.
+pub fn requires_human_approval(policy: ApprovalPolicy, risk: RiskLevel, handoff: bool) -> bool {
+    if handoff {
+        return true;
+    }
+    match policy {
+        ApprovalPolicy::Ask => risk != RiskLevel::L0,
+        ApprovalPolicy::AutoSafe => risk == RiskLevel::L2,
+        ApprovalPolicy::AutoAll => false,
+    }
+}
+
+/// Conservative classifier for strictly read-only shell inspection commands (e.g. `git log`,
+/// `git status`, `cd repo && git diff`, `ls`, `rg`, `find` without `-exec`/`-delete`).
+/// Rejects file redirections, command substitution, elevation, and any mutating flags.
+pub fn is_readonly_shell_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || needs_terminal_handoff(trimmed) {
+        return false;
+    }
+    // Reject command substitutions and backticks which could hide arbitrary writes.
+    if trimmed.contains("$(")
+        || trimmed.contains('`')
+        || trimmed.contains("<(")
+        || trimmed.contains(">(")
+    {
+        return false;
+    }
+    // Normalize harmless stderr redirections (`2>/dev/null`, `2>&1`) before checking for output redirections.
+    let scrubbed = trimmed
+        .replace("2>/dev/null", "")
+        .replace("2> /dev/null", "")
+        .replace("2>&1", "");
+    if scrubbed.contains('>') {
+        return false;
+    }
+
+    // Split on shell control operators `&&`, `||`, `|`, `;` (outside quotes) and require every segment to be read-only.
+    let segments = split_shell_segments(&scrubbed);
+    if segments.is_empty() {
+        return false;
+    }
+    segments.iter().all(|seg| is_readonly_segment(seg))
+}
+
+fn split_shell_segments(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !in_single {
+            cur.push(ch);
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            }
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+            continue;
+        }
+        if !in_single && !in_double {
+            if ch == ';' {
+                let s = cur.trim().to_owned();
+                if !s.is_empty() {
+                    out.push(s);
+                }
+                cur.clear();
+                continue;
+            }
+            if ch == '|' {
+                if chars.peek() == Some(&'|') {
+                    let _ = chars.next();
+                }
+                let s = cur.trim().to_owned();
+                if !s.is_empty() {
+                    out.push(s);
+                }
+                cur.clear();
+                continue;
+            }
+            if ch == '&' {
+                if chars.peek() == Some(&'&') {
+                    let _ = chars.next();
+                    let s = cur.trim().to_owned();
+                    if !s.is_empty() {
+                        out.push(s);
+                    }
+                    cur.clear();
+                    continue;
+                }
+                // Background `&` is not allowed in read-only auto-approval.
+                return Vec::new();
+            }
+        }
+        cur.push(ch);
+    }
+    if in_single || in_double {
+        return Vec::new();
+    }
+    let tail = cur.trim().to_owned();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn is_readonly_segment(segment: &str) -> bool {
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    // Skip leading `VAR=value` inline env assignments.
+    let mut idx = 0usize;
+    while idx < tokens.len()
+        && tokens[idx].contains('=')
+        && !tokens[idx].starts_with('-')
+        && !tokens[idx].starts_with('/')
+    {
+        idx += 1;
+    }
+    if idx >= tokens.len() {
+        return false;
+    }
+    let cmd = tokens[idx]
+        .rsplit('/')
+        .next()
+        .unwrap_or(tokens[idx])
+        .to_ascii_lowercase();
+    let args = &tokens[idx + 1..];
+
+    // Never allow read-only shell commands to touch blocked credential/secret filenames.
+    for tok in args {
+        let stripped = tok.trim_matches(|c| c == '\'' || c == '"');
+        if !stripped.starts_with('-') && is_blocked_agent_path(Path::new(stripped)) {
+            return false;
+        }
+    }
+
+    match cmd.as_str() {
+        "cd" | "ls" | "ll" | "pwd" | "echo" | "printf" | "cat" | "head" | "tail" | "wc"
+        | "which" | "where" | "type" | "file" | "stat" | "du" | "df" | "uname" | "sw_vers"
+        | "whoami" | "id" | "hostname" | "date" | "ps" | "pgrep" | "rg" | "grep" | "egrep"
+        | "fgrep" | "cut" | "sort" | "uniq" | "tr" | "jq" | "tree" | "realpath" | "readlink"
+        | "dirname" | "basename" | "md5" | "shasum" | "sha256sum" | "sysctl" | "uptime"
+        | "system_profiler" => true,
+        "sed" => !args
+            .iter()
+            .any(|a| *a == "-i" || a.starts_with("-i") || *a == "--in-place"),
+        "awk" => !args.iter().any(|a| a.contains("system(") || *a == "-i"),
+        "find" => !args.iter().any(|a| {
+            matches!(
+                *a,
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf"
+            )
+        }),
+        "git" => is_readonly_git(args),
+        "brew" => args.first().is_some_and(|sub| {
+            matches!(
+                *sub,
+                "list" | "ls" | "info" | "search" | "--version" | "-v" | "--prefix" | "outdated"
+            )
+        }),
+        "cargo" => args.first().is_some_and(|sub| {
+            matches!(
+                *sub,
+                "--version" | "-V" | "metadata" | "tree" | "locate-project"
+            )
+        }),
+        "winget" => args
+            .first()
+            .is_some_and(|sub| matches!(*sub, "list" | "search" | "show" | "--version" | "-v")),
+        "rustc" | "node" | "npm" | "pnpm" | "python" | "python3" | "uv" | "go" | "swift" => args
+            .first()
+            .is_some_and(|sub| matches!(*sub, "--version" | "-v" | "-V" | "version")),
+        "xcode-select" => args == ["-p"] || args == ["--print-path"] || args == ["--version"],
+        _ => false,
+    }
+}
+
+fn is_readonly_git(args: &[&str]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i];
+        match a {
+            "-C" | "-c" | "--git-dir" | "--work-tree" => {
+                i += 2;
+            }
+            "--no-pager" | "--bare" | "--literal-pathspecs" => {
+                i += 1;
+            }
+            _ if a.starts_with("--git-dir=") || a.starts_with("--work-tree=") => {
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    let Some(&sub) = args.get(i) else {
+        return false;
+    };
+    let rest = &args[i + 1..];
+    match sub {
+        "status" | "log" | "diff" | "show" | "rev-parse" | "describe" | "shortlog" | "ls-files"
+        | "ls-tree" | "blame" | "reflog" | "grep" | "rev-list" | "cat-file" | "name-rev"
+        | "--version" => true,
+        "branch" => !rest.iter().any(|a| {
+            matches!(
+                *a,
+                "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f" | "--delete" | "--move" | "--copy"
+            )
+        }),
+        "tag" => !rest
+            .iter()
+            .any(|a| matches!(*a, "-d" | "--delete" | "-a" | "-s" | "-f" | "-m")),
+        "remote" => rest.is_empty() || rest == ["-v"] || rest == ["--verbose"],
+        "worktree" => rest.first() == Some(&"list"),
+        "config" => rest
+            .iter()
+            .any(|a| matches!(*a, "--get" | "--get-all" | "--list" | "-l")),
+        _ => false,
     }
 }
 

@@ -59,6 +59,37 @@ pub struct ContextAttachment {
     pub active_skill: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// Always require explicit human approval for every L1/L2 tool.
+    Ask,
+    /// Auto-approve L0 read-only tools, safe read-only shell inspections (`git log/status/diff`, `ls`, `rg`, etc.),
+    /// and L1 workspace edits/memory writes (with automatic pre-edit backup). Still asks before mutating shell commands
+    /// and always uses Terminal Handoff for `sudo`/UAC.
+    #[default]
+    AutoSafe,
+    /// Auto-approve all non-elevated L0/L1/L2 tools while still enforcing hard security guardrails
+    /// (credentials/system dirs/cloud placeholders) and Terminal Handoff for `sudo`/UAC.
+    AutoAll,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingLevel {
+    /// Leave thinking/reasoning effort to the model/server default.
+    #[default]
+    Auto,
+    /// Disable extended thinking / reasoning where supported.
+    Off,
+    /// Lightweight reasoning budget.
+    Low,
+    /// Balanced reasoning budget.
+    Medium,
+    /// Deep reasoning budget.
+    High,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunRequest {
     #[serde(default)]
@@ -66,6 +97,10 @@ pub struct RunRequest {
     pub prompt: String,
     #[serde(default)]
     pub mode: AgentRunMode,
+    #[serde(default)]
+    pub approval_policy: ApprovalPolicy,
+    #[serde(default)]
+    pub thinking_level: ThinkingLevel,
     #[serde(default)]
     pub workspace_dir: Option<PathBuf>,
     pub provider: AgentProviderConfig,
@@ -99,6 +134,8 @@ impl RiskLevel {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionKind {
     AllowOnce,
+    /// Allow this call and auto-approve subsequent non-elevated calls in the current run.
+    AllowSession,
     Deny,
     /// User executed the reviewed command visibly in their own terminal (e.g. `sudo` / UAC)
     /// and wants the agent to verify the result and continue.

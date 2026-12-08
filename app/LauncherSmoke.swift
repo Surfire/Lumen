@@ -10164,6 +10164,54 @@ final class LauncherSmoke {
         try check(ctxFiles == .selectedFiles(paths: [spaceDoc.standardizedFileURL.path], appName: "Finder"),
                   "Finder selected files did not beat clipboard fallback: \(String(describing: ctxFiles))")
 
+        // Invisible AX placeholders (Object Replacement Character U+FFFC, zero-width space, BOM, control chars)
+        // must never trigger phantom "Selected 1 char" banners; real 1-char visible selections still capture.
+        contextPB.clearContents()
+        for phantom in ["\u{FFFC}", "\u{200B}", "\u{FEFF}", "\u{0007}", " \u{FFFC}\n"] {
+            selectionAXAdapter.focusedByPID[testPID] = SelectionAXElementState(
+                role: "AXWebArea", subrole: nil, selectedText: phantom,
+                isSelectedTextSettable: false, isEditable: false
+            )
+            try check(
+                isoContextBridge.capture(pid: testPID, bundleIdentifier: "com.test.app", appName: "App", pasteboard: contextPB) == nil,
+                "SelectionContextBridge captured invisible placeholder scalar \(phantom.unicodeScalars.map(\.value))"
+            )
+        }
+        selectionAXAdapter.focusedByPID[testPID] = SelectionAXElementState(
+            role: "AXTextArea", subrole: nil, selectedText: "好",
+            isSelectedTextSettable: true, isEditable: true
+        )
+        try check(
+            isoContextBridge.capture(pid: testPID, bundleIdentifier: "com.test.app", appName: "App", pasteboard: contextPB)
+                == .selectedText(text: "好", appName: "App", canReplace: true),
+            "SelectionContextBridge rejected legitimate 1-character visible selection"
+        )
+
+        // Promoted launcher QA turns attach tool_runs directly to the final assistant message (tool_calls_json == nil);
+        // groupConversationTurns must keep the final answer visible alongside the collapsed tool steps.
+        let promotedUser = AgentStoredMessage(
+            id: 1, session_id: "s1", seq: 1, role: "user", content: "Check mira",
+            tool_calls_json: nil, tool_call_id: nil, context_json: nil, usage_json: nil, created_at: 1
+        )
+        let promotedAssistant = AgentStoredMessage(
+            id: 2, session_id: "s1", seq: 2, role: "assistant", content: "## Summary\n\nMira updates.",
+            tool_calls_json: nil, tool_call_id: nil, context_json: nil, usage_json: nil, created_at: 2
+        )
+        let promotedTool = AgentStoredToolRun(
+            id: "tr_1", session_id: "s1", message_id: 2, tool_name: "lumen_search",
+            risk_level: "L0", args_json: "{\"query\":\"mira\"}", approval_state: "auto",
+            status: "ok", exit_code: nil, output_summary: "found", diff_preview: nil,
+            backup_path: nil, duration_ms: 16, created_at: 2
+        )
+        let groupedPromoted = groupConversationTurns(messages: [promotedUser, promotedAssistant], toolRuns: [promotedTool])
+        try check(
+            groupedPromoted.count == 1 &&
+            groupedPromoted[0].toolRuns.count == 1 &&
+            groupedPromoted[0].finalAnswers.count == 1 &&
+            groupedPromoted[0].finalAnswers[0].content.contains("Mira updates."),
+            "groupConversationTurns hid promoted launcher QA final answer inside process card"
+        )
+
         // Concealed / transient pasteboard rejection.
         selectionAXAdapter.focusedByPID.removeValue(forKey: testPID)
         for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "com.agilebits.onepassword"] {

@@ -40,6 +40,8 @@ struct AgentRunRequestPayload: Codable, Sendable {
     var session_id: String?
     var prompt: String
     var mode: String
+    var approval_policy: String
+    var thinking_level: String
     var workspace_dir: String?
     var provider: AgentProviderPayload
     var context: AgentContextPayload

@@ -15,7 +15,12 @@
     memoryMaxBytes: 12288,
     activeRunId: null,
     streamingText: "",
+    streamingThinking: "",
     liveTools: [],
+    thinkingLevel: "auto",
+    providers: [],
+    selectedProviderId: null,
+    selectedModelOverride: null,
     pendingApproval: null,
     terminalHandoffOpened: false,
     nextRpcId: 1,
@@ -36,6 +41,7 @@
     btnWorkspace: document.getElementById("btn-workspace"),
     workspaceLabel: document.getElementById("workspace-label"),
     activeSkillPill: document.getElementById("active-skill-pill"),
+    approvalPolicySelect: document.getElementById("approval-policy-select"),
     btnAiSettings: document.getElementById("btn-ai-settings"),
     timeline: document.getElementById("timeline"),
     errorBanner: document.getElementById("error-banner"),
@@ -52,8 +58,11 @@
     btnOpenTerminal: document.getElementById("btn-open-terminal"),
     btnRanTerminal: document.getElementById("btn-ran-terminal"),
     btnDeny: document.getElementById("btn-deny"),
+    btnAllowSession: document.getElementById("btn-allow-session"),
     btnAllow: document.getElementById("btn-allow"),
     composerInput: document.getElementById("composer-input"),
+    providerSelect: document.getElementById("provider-select"),
+    thinkingLevelSelect: document.getElementById("thinking-level-select"),
     btnSend: document.getElementById("btn-send"),
     btnStop: document.getElementById("btn-stop"),
   };
@@ -249,10 +258,334 @@
     }
   }
 
+  function renderProviderSelect() {
+    if (!dom.providerSelect) return;
+    dom.providerSelect.innerHTML = "";
+    if (!state.providers.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = tKey("agent.select_model");
+      dom.providerSelect.appendChild(opt);
+      return;
+    }
+    const currentId =
+      state.selectedProviderId ||
+      (state.providers.find((p) => p.active) || state.providers[0]).id;
+    for (const p of state.providers) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      const modelLabel =
+        p.id === currentId && state.selectedModelOverride
+          ? state.selectedModelOverride
+          : p.model || p.name;
+      opt.textContent = p.name + " · " + modelLabel;
+      if (p.id === currentId) opt.selected = true;
+      dom.providerSelect.appendChild(opt);
+    }
+  }
+
+  function extractThinking(msg) {
+    if (!msg || !msg.context_json) return "";
+    try {
+      const parsed = JSON.parse(msg.context_json);
+      if (parsed && typeof parsed.thinking === "string") {
+        return parsed.thinking.trim();
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function groupConversationTurns(messages, toolRuns) {
+    const runsByMsg = new Map();
+    for (const tr of toolRuns || []) {
+      const key = tr.message_id;
+      if (!runsByMsg.has(key)) runsByMsg.set(key, []);
+      runsByMsg.get(key).push(tr);
+    }
+    const turns = [];
+    let current = null;
+    for (const m of messages || []) {
+      if (m.role === "user") {
+        if (current) turns.push(current);
+        current = {
+          userMessage: m,
+          thinkingBlocks: [],
+          toolRuns: [],
+          finalAnswers: [],
+        };
+      } else if (m.role === "assistant") {
+        if (!current) {
+          current = {
+            userMessage: null,
+            thinkingBlocks: [],
+            toolRuns: [],
+            finalAnswers: [],
+          };
+        }
+        const t = extractThinking(m);
+        if (t) current.thinkingBlocks.push(t);
+        const runs = runsByMsg.get(m.id) || [];
+        for (const r of runs) current.toolRuns.push(r);
+
+        // Only intermediate tool-calling steps carry `tool_calls_json`.
+        // Promoted launcher QA turns attach `tool_runs` to the final assistant message (`tool_calls_json == null`).
+        const trimmedCalls = (m.tool_calls_json || "").trim();
+        const isIntermediate = Boolean(trimmedCalls) && trimmedCalls !== "[]";
+        const body = (m.content || "").trim();
+        if (isIntermediate) {
+          if (body) current.thinkingBlocks.push(body);
+        } else if (body) {
+          current.finalAnswers.push(body);
+        }
+      }
+    }
+    if (current) turns.push(current);
+    return turns;
+  }
+
+  function appendInlineMarkdown(container, text) {
+    const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*\n]+\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
+    let lastIndex = 0;
+    let match;
+    while ((match = pattern.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        container.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+      }
+      const token = match[0];
+      if (token.startsWith("**") && token.endsWith("**")) {
+        const strong = document.createElement("strong");
+        strong.textContent = token.slice(2, -2);
+        container.appendChild(strong);
+      } else if (token.startsWith("`") && token.endsWith("`")) {
+        const code = document.createElement("code");
+        code.textContent = token.slice(1, -1);
+        container.appendChild(code);
+      } else if (token.startsWith("*") && token.endsWith("*")) {
+        const em = document.createElement("em");
+        em.textContent = token.slice(1, -1);
+        container.appendChild(em);
+      } else if (token.startsWith("[")) {
+        const linkMatch = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(token);
+        if (linkMatch) {
+          const a = document.createElement("a");
+          a.textContent = linkMatch[1];
+          a.href = linkMatch[2];
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          container.appendChild(a);
+        } else {
+          container.appendChild(document.createTextNode(token));
+        }
+      }
+      lastIndex = pattern.lastIndex;
+    }
+    if (lastIndex < text.length) {
+      container.appendChild(document.createTextNode(text.slice(lastIndex)));
+    }
+  }
+
+  function parseTableRow(line) {
+    let trimmed = line.trim();
+    if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+    return trimmed.split("|").map((c) => c.trim());
+  }
+
+  function isTableSeparator(line) {
+    const t = line.trim();
+    if (!t.includes("|") || !t.includes("-")) return false;
+    const cells = parseTableRow(t);
+    return cells.length >= 2 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+  }
+
+  function renderMarkdown(rawText) {
+    const root = document.createElement("div");
+    root.className = "md-body";
+    const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        i++;
+        continue;
+      }
+
+      // Fenced code block
+      if (trimmed.startsWith("```")) {
+        i++;
+        const codeLines = [];
+        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeLines.join("\n");
+        pre.appendChild(code);
+        root.appendChild(pre);
+        continue;
+      }
+
+      // Heading
+      const heading = /^(#{1,4})\s+(.*)$/.exec(trimmed);
+      if (heading) {
+        const level = Math.min(3, heading[1].length);
+        const h = document.createElement("h" + level);
+        appendInlineMarkdown(h, heading[2]);
+        root.appendChild(h);
+        i++;
+        continue;
+      }
+
+      // Markdown table
+      if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+        const headers = parseTableRow(lines[i]);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim()) {
+          rows.push(parseTableRow(lines[i]));
+          i++;
+        }
+        const wrap = document.createElement("div");
+        wrap.className = "md-table-wrap";
+        const table = document.createElement("table");
+        table.className = "md-table";
+        const thead = document.createElement("thead");
+        const trHead = document.createElement("tr");
+        for (const hCell of headers) {
+          const th = document.createElement("th");
+          appendInlineMarkdown(th, hCell);
+          trHead.appendChild(th);
+        }
+        thead.appendChild(trHead);
+        table.appendChild(thead);
+        const tbody = document.createElement("tbody");
+        for (const row of rows) {
+          const tr = document.createElement("tr");
+          for (let c = 0; c < headers.length; c++) {
+            const td = document.createElement("td");
+            appendInlineMarkdown(td, row[c] || "");
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        root.appendChild(wrap);
+        continue;
+      }
+
+      // Blockquote
+      if (trimmed.startsWith(">")) {
+        const qLines = [];
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i++;
+        }
+        const bq = document.createElement("blockquote");
+        appendInlineMarkdown(bq, qLines.join("\n"));
+        root.appendChild(bq);
+        continue;
+      }
+
+      // Unordered list
+      if (/^[-*+]\s+/.test(trimmed)) {
+        const ul = document.createElement("ul");
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          appendInlineMarkdown(li, lines[i].trim().replace(/^[-*+]\s+/, ""));
+          ul.appendChild(li);
+          i++;
+        }
+        root.appendChild(ul);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\d+[.)]\s+/.test(trimmed)) {
+        const ol = document.createElement("ol");
+        while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+          const li = document.createElement("li");
+          appendInlineMarkdown(li, lines[i].trim().replace(/^\d+[.)]\s+/, ""));
+          ol.appendChild(li);
+          i++;
+        }
+        root.appendChild(ol);
+        continue;
+      }
+
+      // Paragraph
+      const para = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !lines[i].trim().startsWith("```") &&
+        !/^#{1,4}\s+/.test(lines[i].trim()) &&
+        !lines[i].trim().startsWith(">") &&
+        !/^[-*+]\s+/.test(lines[i].trim()) &&
+        !/^\d+[.)]\s+/.test(lines[i].trim()) &&
+        !(lines[i].trim().includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+      ) {
+        para.push(lines[i].trim());
+        i++;
+      }
+      const p = document.createElement("p");
+      appendInlineMarkdown(p, para.join(" "));
+      root.appendChild(p);
+    }
+    return root;
+  }
+
+  function buildProcessCard(thinkingBlocks, tools, isRunning) {
+    const details = document.createElement("details");
+    details.className = "process-card";
+    const summary = document.createElement("summary");
+    summary.className = "process-summary";
+    const toolCount = tools.length;
+    const hasThinking = thinkingBlocks.length > 0;
+    if (isRunning) {
+      const activeTool = [...tools].reverse().find((t) => t.status === "running");
+      if (activeTool) {
+        summary.textContent = "⏳ " + tKey("agent.running_step") + " " + activeTool.tool_name + "…";
+      } else if (hasThinking) {
+        summary.textContent = "⏳ " + tKey("agent.thinking_live");
+      } else {
+        summary.textContent = "⏳ " + tKey("agent.working_live");
+      }
+    } else if (toolCount > 0 && hasThinking) {
+      summary.textContent = tKey("agent.process_thinking_and_tools", { count: String(toolCount) });
+    } else if (toolCount > 0) {
+      summary.textContent = tKey("agent.process_tools_only", { count: String(toolCount) });
+    } else {
+      summary.textContent = tKey("agent.process_thinking_only");
+    }
+    details.appendChild(summary);
+
+    const body = document.createElement("div");
+    body.className = "process-body";
+    if (hasThinking) {
+      const think = document.createElement("div");
+      think.className = "thinking-box";
+      think.textContent = thinkingBlocks.join("\n\n");
+      body.appendChild(think);
+    }
+    for (const tr of tools) {
+      body.appendChild(buildToolCard(tr));
+    }
+    details.appendChild(body);
+    return details;
+  }
+
   function renderTimeline() {
     dom.timeline.innerHTML = "";
-    const visible = state.messages.filter((m) => m.role === "user" || m.role === "assistant");
-    if (!visible.length && !state.streamingText && !state.liveTools.length) {
+    const turns = groupConversationTurns(state.messages, state.toolRuns);
+    const hasLive = Boolean(
+      state.streamingText || state.streamingThinking || state.liveTools.length || state.activeRunId
+    );
+    if (!turns.length && !hasLive) {
       const box = document.createElement("div");
       box.className = "welcome-box";
       const h2 = document.createElement("h2");
@@ -275,25 +608,24 @@
       return;
     }
 
-    for (const m of visible) {
-      if (m.role === "user") {
+    for (const turn of turns) {
+      if (turn.userMessage) {
         const el = document.createElement("div");
         el.className = "msg-user";
-        el.textContent = m.content;
+        el.textContent = turn.userMessage.content;
         dom.timeline.appendChild(el);
-      } else {
-        const runs = state.toolRuns.filter((tr) => tr.message_id === m.id);
-        for (const tr of runs) {
-          dom.timeline.appendChild(buildToolCard(tr));
-        }
-        if ((m.content || "").trim()) {
-          dom.timeline.appendChild(buildAssistantBubble(m.content, false));
-        }
+      }
+      if (turn.thinkingBlocks.length || turn.toolRuns.length) {
+        dom.timeline.appendChild(buildProcessCard(turn.thinkingBlocks, turn.toolRuns, false));
+      }
+      for (const answer of turn.finalAnswers) {
+        dom.timeline.appendChild(buildAssistantBubble(answer, false));
       }
     }
 
-    for (const lt of state.liveTools) {
-      dom.timeline.appendChild(buildToolCard(lt));
+    if (state.streamingThinking || state.liveTools.length || (state.activeRunId && !state.streamingText)) {
+      const liveThink = state.streamingThinking.trim() ? [state.streamingThinking.trim()] : [];
+      dom.timeline.appendChild(buildProcessCard(liveThink, state.liveTools, Boolean(state.activeRunId)));
     }
     if (state.streamingText) {
       dom.timeline.appendChild(buildAssistantBubble(state.streamingText, true));
@@ -306,11 +638,25 @@
     el.className = "msg-assistant";
     const meta = document.createElement("div");
     meta.className = "msg-meta";
-    meta.textContent = streaming ? "✦ Lumen AI …" : "✦ Lumen AI";
-    const body = document.createElement("div");
-    body.textContent = text;
+    const title = document.createElement("span");
+    title.textContent = streaming ? "✦ Lumen AI …" : "✦ Lumen AI";
+    meta.appendChild(title);
+    if (!streaming) {
+      const copyBtn = document.createElement("button");
+      copyBtn.className = "mini-btn";
+      copyBtn.textContent = tKey("agent.copy_reply");
+      copyBtn.addEventListener("click", () => {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => {
+            copyBtn.textContent = tKey("agent.copied");
+            setTimeout(() => { copyBtn.textContent = tKey("agent.copy_reply"); }, 1400);
+          }).catch(() => {});
+        }
+      });
+      meta.appendChild(copyBtn);
+    }
     el.appendChild(meta);
-    el.appendChild(body);
+    el.appendChild(renderMarkdown(text));
     return el;
   }
 
@@ -342,7 +688,6 @@
     if (tr.backup_path && tr.id) {
       const btn = document.createElement("button");
       btn.className = "btn-secondary-sm";
-      btn.style.marginTop = "6px";
       btn.textContent = tKey("agent.restore_backup");
       btn.addEventListener("click", async () => {
         try {
@@ -383,6 +728,9 @@
     const isShell = p.tool_name === "run_shell";
     dom.btnOpenTerminal.hidden = !isShell;
     dom.btnRanTerminal.hidden = !(isShell && (p.requires_terminal_handoff || state.terminalHandoffOpened));
+    if (dom.btnAllowSession) {
+      dom.btnAllowSession.hidden = Boolean(p.requires_terminal_handoff);
+    }
   }
 
   function updateRunControls() {
@@ -398,6 +746,7 @@
     showError("");
     showStatus("");
     state.streamingText = "";
+    state.streamingThinking = "";
     state.liveTools = [];
     state.pendingApproval = null;
     state.messages.push({
@@ -429,6 +778,7 @@
         state.activeRunId = ev.run_id;
         state.activeSessionId = ev.session_id;
         state.streamingText = "";
+        state.streamingThinking = "";
         state.liveTools = [];
         updateRunControls();
         selectSession(ev.session_id);
@@ -438,7 +788,18 @@
         state.streamingText += ev.delta || "";
         renderTimeline();
         break;
+      case "thinking_delta":
+        state.streamingThinking += ev.delta || "";
+        renderTimeline();
+        break;
       case "tool_start":
+        if (state.streamingText.trim()) {
+          if (state.streamingThinking && !state.streamingThinking.endsWith("\n")) {
+            state.streamingThinking += "\n\n";
+          }
+          state.streamingThinking += state.streamingText.trim();
+          state.streamingText = "";
+        }
         state.liveTools.push({
           id: ev.tool_call_id,
           tool_name: ev.tool_name,
@@ -479,6 +840,7 @@
       case "turn_done":
         state.activeRunId = null;
         state.streamingText = "";
+        state.streamingThinking = "";
         state.liveTools = [];
         state.pendingApproval = null;
         updateRunControls();
@@ -510,8 +872,22 @@
           state.workspaceDir = msg.workspace_dir;
           updateWorkspaceLabel();
         }
+        if (msg.approval_policy && dom.approvalPolicySelect) {
+          dom.approvalPolicySelect.value = msg.approval_policy;
+        }
+        if (msg.thinking_level && dom.thinkingLevelSelect) {
+          state.thinkingLevel = msg.thinking_level;
+          dom.thinkingLevelSelect.value = msg.thinking_level;
+        }
+        if (Array.isArray(msg.providers)) {
+          state.providers = msg.providers;
+        }
+        state.selectedProviderId = msg.selected_provider_id || null;
+        state.selectedModelOverride = msg.selected_model_override || null;
+        renderProviderSelect();
         if (msg.locale && window.LumenI18n && window.LumenI18n.setLocale) {
           window.LumenI18n.setLocale(msg.locale).then(() => {
+            renderProviderSelect();
             renderSessions();
             renderSkills();
             renderTimeline();
@@ -568,6 +944,7 @@
     state.messages = [];
     state.toolRuns = [];
     state.streamingText = "";
+    state.streamingThinking = "";
     state.liveTools = [];
     renderSessions();
     renderTimeline();
@@ -590,6 +967,31 @@
     renderSkills();
   });
   dom.btnAiSettings.addEventListener("click", () => postToHost({ type: "open_settings", tab: "ai" }));
+  if (dom.approvalPolicySelect) {
+    dom.approvalPolicySelect.addEventListener("change", () => {
+      postToHost({ type: "agent_set_approval_policy", policy: dom.approvalPolicySelect.value });
+    });
+  }
+  if (dom.providerSelect) {
+    dom.providerSelect.addEventListener("change", () => {
+      state.selectedProviderId = dom.providerSelect.value || null;
+      state.selectedModelOverride = null;
+      postToHost({
+        type: "agent_select_model",
+        provider_id: state.selectedProviderId,
+        model_override: null,
+      });
+    });
+  }
+  if (dom.thinkingLevelSelect) {
+    dom.thinkingLevelSelect.addEventListener("change", () => {
+      state.thinkingLevel = dom.thinkingLevelSelect.value || "auto";
+      postToHost({
+        type: "agent_set_thinking_level",
+        level: state.thinkingLevel,
+      });
+    });
+  }
   dom.btnErrorSettings.addEventListener("click", () => postToHost({ type: "open_settings", tab: "ai" }));
   dom.btnSend.addEventListener("click", () => sendPrompt());
   dom.btnStop.addEventListener("click", () => {
@@ -611,6 +1013,15 @@
     renderApproval();
     postToHost({ type: "agent_approve", run_id: p.run_id, approval_id: p.approval_id, decision: "allow_once", note: null });
   });
+  if (dom.btnAllowSession) {
+    dom.btnAllowSession.addEventListener("click", () => {
+      if (!state.pendingApproval) return;
+      const p = state.pendingApproval;
+      state.pendingApproval = null;
+      renderApproval();
+      postToHost({ type: "agent_approve", run_id: p.run_id, approval_id: p.approval_id, decision: "allow_session", note: null });
+    });
+  }
   dom.btnDeny.addEventListener("click", () => {
     if (!state.pendingApproval) return;
     const p = state.pendingApproval;

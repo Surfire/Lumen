@@ -98,17 +98,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         )
     }()
     private(set) lazy var agentStore: AgentStore = {
-        let store = AgentStore(bridge: agentBridge) { [weak self] in
-            guard let self, let resolved = self.translation.resolvedProviderCredentials() else { return nil }
-            return AgentProviderPayload(
-                id: resolved.provider.id.uuidString,
-                name: resolved.provider.name,
-                base_url: resolved.endpointURL,
-                model: resolved.provider.model,
-                api_key: resolved.apiKey,
-                api_format: resolved.provider.resolvedApiFormat
-            )
-        }
+        let store = AgentStore(
+            bridge: agentBridge,
+            resolveProvider: { [weak self] providerID, modelOverride in
+                guard let self,
+                      let resolved = self.translation.resolvedProviderCredentials(
+                        providerID: providerID,
+                        modelOverride: modelOverride
+                      ) else { return nil }
+                return AgentProviderPayload(
+                    id: resolved.provider.id.uuidString,
+                    name: resolved.provider.name,
+                    base_url: resolved.endpointURL,
+                    model: resolved.provider.model,
+                    api_key: resolved.apiKey,
+                    api_format: resolved.provider.resolvedApiFormat
+                )
+            },
+            listProviders: { [weak self] in
+                self?.translation.providers ?? []
+            },
+            fetchModels: { [weak self] providerID in
+                guard let self else { return [] }
+                return await self.translation.fetchAvailableModels(providerID: providerID)
+            }
+        )
         store.onRequestOpenWindow = { [weak self] in
             guard let self else { return }
             if self.searchPresented { self.dismissSearch() }
@@ -768,9 +782,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if firstShow {
             windowManagement.captureTarget()
             #if LUMEN_SMOKE
-            let frontmostApp = smoke?.simulatedFrontmostApp ?? (smoke == nil ? NSWorkspace.shared.frontmostApplication : nil)
+            let rawFrontmostApp = smoke?.simulatedFrontmostApp ?? (smoke == nil ? NSWorkspace.shared.frontmostApplication : nil)
+            let frontmostApp = (smoke == nil && rawFrontmostApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier)
+                ? nil
+                : rawFrontmostApp
             #else
-            let frontmostApp = NSWorkspace.shared.frontmostApplication
+            let rawFrontmostApp = NSWorkspace.shared.frontmostApplication
+            let frontmostApp = rawFrontmostApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+                ? nil
+                : rawFrontmostApp
             #endif
             if let dialog = fileDialogBridge.detectActiveDialog(frontmostApp: frontmostApp) {
                 let finderFolders = fileDialogBridge.openFinderFolders()

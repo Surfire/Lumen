@@ -8,7 +8,7 @@
 
 use crate::agent::{
     compaction::ModelMessage,
-    types::{AgentProviderConfig, ProviderApiFormat, TokenUsage, ToolCallSpec},
+    types::{AgentProviderConfig, ProviderApiFormat, ThinkingLevel, TokenUsage, ToolCallSpec},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -175,6 +175,7 @@ pub fn stream_model_turn(
     system_prompt: &str,
     history: &[ModelMessage],
     tools: &[ToolSchema],
+    thinking_level: ThinkingLevel,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(StreamDelta<'_>),
 ) -> Result<ModelTurnResult> {
@@ -190,6 +191,7 @@ pub fn stream_model_turn(
             system_prompt,
             history,
             tools,
+            thinking_level,
             cancel,
             on_delta,
         ),
@@ -200,6 +202,7 @@ pub fn stream_model_turn(
             system_prompt,
             history,
             tools,
+            thinking_level,
             cancel,
             on_delta,
         ),
@@ -214,6 +217,7 @@ fn stream_openai_turn(
     system_prompt: &str,
     history: &[ModelMessage],
     tools: &[ToolSchema],
+    thinking_level: ThinkingLevel,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(StreamDelta<'_>),
 ) -> Result<ModelTurnResult> {
@@ -284,6 +288,33 @@ fn stream_openai_turn(
         payload["tools"] = Value::Array(tool_defs);
         payload["tool_choice"] = Value::String("auto".to_owned());
     }
+    match thinking_level {
+        ThinkingLevel::Auto => {}
+        ThinkingLevel::Off => {
+            payload["reasoning_effort"] = Value::String("none".to_owned());
+            if is_loopback_base_url(&provider.base_url) {
+                payload["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            }
+        }
+        ThinkingLevel::Low => {
+            payload["reasoning_effort"] = Value::String("low".to_owned());
+            if is_loopback_base_url(&provider.base_url) {
+                payload["chat_template_kwargs"] = json!({ "enable_thinking": true });
+            }
+        }
+        ThinkingLevel::Medium => {
+            payload["reasoning_effort"] = Value::String("medium".to_owned());
+            if is_loopback_base_url(&provider.base_url) {
+                payload["chat_template_kwargs"] = json!({ "enable_thinking": true });
+            }
+        }
+        ThinkingLevel::High => {
+            payload["reasoning_effort"] = Value::String("high".to_owned());
+            if is_loopback_base_url(&provider.base_url) {
+                payload["chat_template_kwargs"] = json!({ "enable_thinking": true });
+            }
+        }
+    }
 
     let mut headers = vec![
         ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -309,6 +340,7 @@ fn stream_openai_turn(
     };
 
     let mut sse = SseParser::new();
+    let mut think_splitter = ThinkTagSplitter::new();
     let mut sniffing_sse: Option<bool> = None;
     let mut raw_buf = Vec::new();
     let mut total_bytes = 0usize;
@@ -353,6 +385,7 @@ fn stream_openai_turn(
                 &event.data,
                 &mut out,
                 &mut partial_calls,
+                &mut think_splitter,
                 &mut done_seen,
                 on_delta,
             )? {
@@ -378,10 +411,12 @@ fn stream_openai_turn(
             &tail.data,
             &mut out,
             &mut partial_calls,
+            &mut think_splitter,
             &mut done_seen,
             on_delta,
         )?;
     }
+    think_splitter.finish(&mut out, on_delta);
 
     if !partial_calls.is_empty() {
         out.tool_calls = partial_calls.into_values().collect();
@@ -393,6 +428,7 @@ fn process_openai_sse_event(
     data: &[u8],
     out: &mut ModelTurnResult,
     partial_calls: &mut BTreeMap<usize, ToolCallSpec>,
+    think_splitter: &mut ThinkTagSplitter,
     done_seen: &mut bool,
     on_delta: &mut dyn FnMut(StreamDelta<'_>),
 ) -> Result<bool> {
@@ -422,6 +458,8 @@ fn process_openai_sse_event(
     if let Some(delta) = choice.get("delta") {
         if let Some(reasoning) = delta
             .get("reasoning_content")
+            .or_else(|| delta.get("reasoning"))
+            .or_else(|| delta.get("thinking"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
@@ -433,8 +471,7 @@ fn process_openai_sse_event(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            out.text.push_str(content);
-            on_delta(StreamDelta::Text(content));
+            think_splitter.push(content, out, on_delta);
         }
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for (pos, tc) in calls.iter().enumerate() {
@@ -496,6 +533,8 @@ fn parse_openai_json_reply(
     if let Some(msg) = choice.get("message") {
         if let Some(reasoning) = msg
             .get("reasoning_content")
+            .or_else(|| msg.get("reasoning"))
+            .or_else(|| msg.get("thinking"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
@@ -507,8 +546,9 @@ fn parse_openai_json_reply(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            out.text.push_str(content);
-            on_delta(StreamDelta::Text(content));
+            let mut splitter = ThinkTagSplitter::new();
+            splitter.push(content, out, on_delta);
+            splitter.finish(out, on_delta);
         }
         if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
             for (idx, tc) in calls.iter().enumerate() {
@@ -555,6 +595,7 @@ fn stream_anthropic_turn(
     system_prompt: &str,
     history: &[ModelMessage],
     tools: &[ToolSchema],
+    thinking_level: ThinkingLevel,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(StreamDelta<'_>),
 ) -> Result<ModelTurnResult> {
@@ -607,13 +648,32 @@ fn stream_anthropic_turn(
     }
     flush_tool_results(&mut pending_tool_results, &mut messages);
 
+    let (max_tokens, thinking_cfg) = match thinking_level {
+        ThinkingLevel::Auto => (4096u64, None),
+        ThinkingLevel::Off => (4096u64, Some(json!({ "type": "disabled" }))),
+        ThinkingLevel::Low => (
+            8192u64,
+            Some(json!({ "type": "enabled", "budget_tokens": 2048 })),
+        ),
+        ThinkingLevel::Medium => (
+            16384u64,
+            Some(json!({ "type": "enabled", "budget_tokens": 8192 })),
+        ),
+        ThinkingLevel::High => (
+            24576u64,
+            Some(json!({ "type": "enabled", "budget_tokens": 16384 })),
+        ),
+    };
     let mut payload = json!({
         "model": provider.model.trim(),
-        "max_tokens": 4096,
+        "max_tokens": max_tokens,
         "system": system_prompt,
         "messages": messages,
         "stream": true,
     });
+    if let Some(thinking) = thinking_cfg {
+        payload["thinking"] = thinking;
+    }
     if !tools.is_empty() {
         let tool_defs: Vec<Value> = tools
             .iter()
@@ -876,6 +936,181 @@ fn parse_anthropic_json_reply(
         .and_then(Value::as_str)
         .map(str::to_owned);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Streaming <think>...</think> / <thought>...</thought> splitter
+// ---------------------------------------------------------------------------
+
+struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+}
+
+impl ThinkTagSplitter {
+    fn new() -> Self {
+        Self {
+            in_think: false,
+            pending: String::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        chunk: &str,
+        out: &mut ModelTurnResult,
+        on_delta: &mut dyn FnMut(StreamDelta<'_>),
+    ) {
+        self.pending.push_str(chunk);
+        loop {
+            if self.in_think {
+                if let Some((pos, len)) = find_close_think_tag(&self.pending) {
+                    let thought = &self.pending[..pos];
+                    if !thought.is_empty() {
+                        out.thinking.push_str(thought);
+                        on_delta(StreamDelta::Thinking(thought));
+                    }
+                    self.pending.drain(..pos + len);
+                    if out.text.is_empty() {
+                        let trimmed_start = self
+                            .pending
+                            .len()
+                            .saturating_sub(self.pending.trim_start_matches(['\r', '\n']).len());
+                        if trimmed_start > 0 {
+                            self.pending.drain(..trimmed_start);
+                        }
+                    }
+                    self.in_think = false;
+                    continue;
+                }
+                let keep = partial_tag_suffix_len(&self.pending);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 {
+                    let slice = &self.pending[..flush_len];
+                    out.thinking.push_str(slice);
+                    on_delta(StreamDelta::Thinking(slice));
+                    self.pending.drain(..flush_len);
+                }
+                break;
+            } else {
+                let open = find_open_think_tag(&self.pending);
+                let close = find_close_think_tag(&self.pending);
+                match (open, close) {
+                    (Some((opos, _)), Some((cpos, clen))) if cpos < opos => {
+                        self.handle_orphan_close(cpos, clen, out, on_delta);
+                        continue;
+                    }
+                    (Some((opos, olen)), _) => {
+                        let before = &self.pending[..opos];
+                        if !before.is_empty() {
+                            out.text.push_str(before);
+                            on_delta(StreamDelta::Text(before));
+                        }
+                        self.pending.drain(..opos + olen);
+                        self.in_think = true;
+                        continue;
+                    }
+                    (None, Some((cpos, clen))) => {
+                        self.handle_orphan_close(cpos, clen, out, on_delta);
+                        continue;
+                    }
+                    (None, None) => {
+                        let keep = partial_tag_suffix_len(&self.pending);
+                        let flush_len = self.pending.len().saturating_sub(keep);
+                        if flush_len > 0 {
+                            let slice = &self.pending[..flush_len];
+                            out.text.push_str(slice);
+                            on_delta(StreamDelta::Text(slice));
+                            self.pending.drain(..flush_len);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_orphan_close(
+        &mut self,
+        cpos: usize,
+        clen: usize,
+        out: &mut ModelTurnResult,
+        on_delta: &mut dyn FnMut(StreamDelta<'_>),
+    ) {
+        // Prompt prefilled `<think>`: everything emitted before `</think>` belongs in `thinking`.
+        if !out.text.is_empty() {
+            let prev = std::mem::take(&mut out.text);
+            out.thinking.push_str(&prev);
+        }
+        let before = &self.pending[..cpos];
+        if !before.is_empty() {
+            out.thinking.push_str(before);
+            on_delta(StreamDelta::Thinking(before));
+        }
+        self.pending.drain(..cpos + clen);
+        let trimmed_start = self
+            .pending
+            .len()
+            .saturating_sub(self.pending.trim_start_matches(['\r', '\n']).len());
+        if trimmed_start > 0 {
+            self.pending.drain(..trimmed_start);
+        }
+    }
+
+    fn finish(&mut self, out: &mut ModelTurnResult, on_delta: &mut dyn FnMut(StreamDelta<'_>)) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let tail = std::mem::take(&mut self.pending);
+        if self.in_think {
+            out.thinking.push_str(&tail);
+            on_delta(StreamDelta::Thinking(&tail));
+        } else {
+            out.text.push_str(&tail);
+            on_delta(StreamDelta::Text(&tail));
+        }
+    }
+}
+
+fn find_open_think_tag(s: &str) -> Option<(usize, usize)> {
+    let lower = s.to_ascii_lowercase();
+    let a = lower.find("<think>").map(|i| (i, 7));
+    let b = lower.find("<thought>").map(|i| (i, 9));
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn find_close_think_tag(s: &str) -> Option<(usize, usize)> {
+    let lower = s.to_ascii_lowercase();
+    let a = lower.find("</think>").map(|i| (i, 8));
+    let b = lower.find("</thought>").map(|i| (i, 10));
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn partial_tag_suffix_len(s: &str) -> usize {
+    let lower = s.to_ascii_lowercase();
+    const TAGS: [&str; 4] = ["<think>", "</think>", "<thought>", "</thought>"];
+    let max_check = lower.len().min(10);
+    for len in (1..=max_check).rev() {
+        let start = lower.len() - len;
+        if !lower.is_char_boundary(start) {
+            continue;
+        }
+        let suffix = &lower[start..];
+        if TAGS.iter().any(|tag| tag.starts_with(suffix)) {
+            return len;
+        }
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------

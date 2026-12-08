@@ -52,6 +52,11 @@
           <span id="active-skill-pill" class="skill-pill" hidden></span>
         </div>
         <div class="topbar-right">
+          <select id="approval-policy-select" class="policy-select" data-i18n-title="agent.policy_help" title="Default permission policy">
+            <option value="auto_safe" data-i18n="agent.policy_auto_safe">Auto (Safe)</option>
+            <option value="auto_all" data-i18n="agent.policy_auto_all">Auto (All)</option>
+            <option value="ask" data-i18n="agent.policy_ask">Always Ask</option>
+          </select>
           <button id="btn-ai-settings" class="pill-btn" data-i18n="agent.provider_settings">AI Settings</button>
         </div>
       </header>
@@ -81,6 +86,7 @@
           </div>
           <div class="approval-actions-right">
             <button id="btn-deny" class="btn-danger-sm" data-i18n="agent.deny">Deny</button>
+            <button id="btn-allow-session" class="btn-secondary-sm" data-i18n="agent.allow_session">Auto This Run</button>
             <button id="btn-allow" class="btn-primary-sm" data-i18n="agent.allow_once">Allow Once</button>
           </div>
         </div>
@@ -88,8 +94,22 @@
 
       <footer class="composer">
         <textarea id="composer-input" rows="2" data-i18n-placeholder="agent.composer_placeholder" placeholder="Ask anything, inspect files, run scripts, or install &amp; configure tools…"></textarea>
-        <button id="btn-send" class="btn-primary" data-i18n="agent.send">Send</button>
-        <button id="btn-stop" class="btn-danger" hidden data-i18n="agent.stop">Stop</button>
+        <div class="composer-controls">
+          <div class="composer-controls-left">
+            <select id="provider-select" class="policy-select" data-i18n-title="agent.select_model" title="Select provider &amp; model"></select>
+            <select id="thinking-level-select" class="policy-select" data-i18n-title="agent.thinking_help" title="Thinking level">
+              <option value="auto" data-i18n="agent.thinking_auto">Thinking: Auto</option>
+              <option value="off" data-i18n="agent.thinking_off">Thinking: Off</option>
+              <option value="low" data-i18n="agent.thinking_low">Thinking: Low</option>
+              <option value="medium" data-i18n="agent.thinking_medium">Thinking: Medium</option>
+              <option value="high" data-i18n="agent.thinking_high">Thinking: High</option>
+            </select>
+          </div>
+          <div class="composer-controls-right">
+            <button id="btn-send" class="btn-primary" data-i18n="agent.send">Send</button>
+            <button id="btn-stop" class="btn-danger" hidden data-i18n="agent.stop">Stop</button>
+          </div>
+        </div>
       </footer>
     </main>
   </div>

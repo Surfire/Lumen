@@ -340,6 +340,18 @@ pub enum UiToHost {
         run_id: String,
     },
     AgentPickWorkspace,
+    AgentSetApprovalPolicy {
+        policy: String,
+    },
+    AgentSetThinkingLevel {
+        level: String,
+    },
+    AgentSelectModel {
+        #[serde(default)]
+        provider_id: Option<String>,
+        #[serde(default)]
+        model_override: Option<String>,
+    },
     AgentOpenTerminal {
         command: String,
         #[serde(default)]
@@ -429,6 +441,16 @@ pub enum HostToUi {
         dark_mode: bool,
         locale: String,
         workspace_dir: String,
+        #[serde(default)]
+        approval_policy: String,
+        #[serde(default)]
+        thinking_level: String,
+        #[serde(default)]
+        providers: Vec<TranslationProviderView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_provider_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_model_override: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         select_session_id: Option<String>,
     },

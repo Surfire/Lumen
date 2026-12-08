@@ -50,6 +50,54 @@ pub enum UpdateChannel {
     Prerelease,
 }
 
+fn default_agent_thinking_level() -> String {
+    "auto".to_string()
+}
+
+/// Normalizes the persisted Agent thinking level (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
+pub fn normalize_agent_thinking_level(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => "off",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        _ => "auto",
+    }
+}
+
+/// Maps a persisted thinking level string to the shared Rust agent enum.
+pub fn parse_agent_thinking_level(raw: &str) -> lumen::agent::types::ThinkingLevel {
+    match normalize_agent_thinking_level(raw) {
+        "off" => lumen::agent::types::ThinkingLevel::Off,
+        "low" => lumen::agent::types::ThinkingLevel::Low,
+        "medium" => lumen::agent::types::ThinkingLevel::Medium,
+        "high" => lumen::agent::types::ThinkingLevel::High,
+        _ => lumen::agent::types::ThinkingLevel::Auto,
+    }
+}
+
+fn default_agent_approval_policy() -> String {
+    "auto_safe".to_string()
+}
+
+/// Normalizes the persisted Agent approval policy (`"ask"`, `"auto_safe"`, or `"auto_all"`).
+pub fn normalize_agent_approval_policy(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ask" => "ask",
+        "auto_all" => "auto_all",
+        _ => "auto_safe",
+    }
+}
+
+/// Maps a persisted approval policy string to the shared Rust agent enum.
+pub fn parse_agent_approval_policy(raw: &str) -> lumen::agent::types::ApprovalPolicy {
+    match normalize_agent_approval_policy(raw) {
+        "ask" => lumen::agent::types::ApprovalPolicy::Ask,
+        "auto_all" => lumen::agent::types::ApprovalPolicy::AutoAll,
+        _ => lumen::agent::types::ApprovalPolicy::AutoSafe,
+    }
+}
+
 fn default_ai_api_format() -> String {
     "openai_chat".to_string()
 }
@@ -216,6 +264,14 @@ pub struct WinSettings {
     pub active_ai_provider_id: Option<String>,
     #[serde(default = "default_translation_target_lang")]
     pub translation_target_lang: String,
+    #[serde(default = "default_agent_approval_policy")]
+    pub agent_approval_policy: String,
+    #[serde(default = "default_agent_thinking_level")]
+    pub agent_thinking_level: String,
+    #[serde(default)]
+    pub agent_provider_id: Option<String>,
+    #[serde(default)]
+    pub agent_model_override: Option<String>,
     #[serde(default = "default_true")]
     pub mft_acceleration_enabled: bool,
     #[serde(default)]
@@ -263,6 +319,10 @@ impl Default for WinSettings {
             ai_providers: Vec::new(),
             active_ai_provider_id: None,
             translation_target_lang: default_translation_target_lang(),
+            agent_approval_policy: default_agent_approval_policy(),
+            agent_thinking_level: default_agent_thinking_level(),
+            agent_provider_id: None,
+            agent_model_override: None,
             mft_acceleration_enabled: true,
             gemma_semantic_enabled: false,
             embedding_backend: default_embedding_backend(),

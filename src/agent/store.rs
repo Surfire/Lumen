@@ -167,7 +167,10 @@ impl AgentStore {
             "SELECT s.id, s.title, s.workspace_dir, s.provider_id, s.model_id,
                     s.pinned, s.archived, s.created_at, s.updated_at,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.role IN ('user','assistant')) AS msg_count,
-                    (SELECT m.content FROM messages m WHERE m.session_id = s.id AND m.role IN ('user','assistant') AND m.content != '' ORDER BY m.seq DESC LIMIT 1) AS preview
+                    COALESCE(
+                        (SELECT m.content FROM messages m WHERE m.session_id = s.id AND m.role = 'assistant' AND m.tool_calls_json IS NULL AND m.content != '' ORDER BY m.seq DESC LIMIT 1),
+                        (SELECT m.content FROM messages m WHERE m.session_id = s.id AND m.role = 'user' AND m.content != '' ORDER BY m.seq DESC LIMIT 1)
+                    ) AS preview
              FROM sessions s
              ORDER BY s.pinned DESC, s.updated_at DESC
              LIMIT ?1"
@@ -175,7 +178,10 @@ impl AgentStore {
             "SELECT s.id, s.title, s.workspace_dir, s.provider_id, s.model_id,
                     s.pinned, s.archived, s.created_at, s.updated_at,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id AND m.role IN ('user','assistant')) AS msg_count,
-                    (SELECT m.content FROM messages m WHERE m.session_id = s.id AND m.role IN ('user','assistant') AND m.content != '' ORDER BY m.seq DESC LIMIT 1) AS preview
+                    COALESCE(
+                        (SELECT m.content FROM messages m WHERE m.session_id = s.id AND m.role = 'assistant' AND m.tool_calls_json IS NULL AND m.content != '' ORDER BY m.seq DESC LIMIT 1),
+                        (SELECT m.content FROM messages m WHERE m.session_id = s.id AND m.role = 'user' AND m.content != '' ORDER BY m.seq DESC LIMIT 1)
+                    ) AS preview
              FROM sessions s
              WHERE s.archived = 0
              ORDER BY s.pinned DESC, s.updated_at DESC

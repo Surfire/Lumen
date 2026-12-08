@@ -3,10 +3,11 @@ use lumen::{
     agent::{
         AgentRuntime, AgentRuntimeConfig,
         compaction::{build_model_history, truncate_tool_output},
-        policy::{is_blocked_agent_path, needs_terminal_handoff},
+        policy::{is_blocked_agent_path, is_readonly_shell_command, needs_terminal_handoff},
         types::{
-            AgentEvent, AgentProviderConfig, AgentRunMode, ApprovalDecisionKind,
+            AgentEvent, AgentProviderConfig, AgentRunMode, ApprovalDecisionKind, ApprovalPolicy,
             ApprovalSubmission, ContextAttachment, ProviderApiFormat, RunRequest, StoredMessage,
+            ThinkingLevel,
         },
     },
     scan,
@@ -206,6 +207,8 @@ fn launcher_quick_readonly_tools_no_db_junk_and_promote_to_session() {
         session_id: None,
         prompt: "What is the server budget?".to_owned(),
         mode: AgentRunMode::LauncherQuick,
+        approval_policy: ApprovalPolicy::Ask,
+        thinking_level: ThinkingLevel::Auto,
         workspace_dir: Some(docs),
         provider: AgentProviderConfig {
             id: "local".to_owned(),
@@ -320,6 +323,8 @@ fn launcher_auto_escalates_on_l1_edit_with_approval_diff_backup_and_restore() {
         session_id: None,
         prompt: "Change port to 9090".to_owned(),
         mode: AgentRunMode::LauncherQuick,
+        approval_policy: ApprovalPolicy::Ask,
+        thinking_level: ThinkingLevel::Auto,
         workspace_dir: Some(ws),
         provider: AgentProviderConfig {
             id: "local".to_owned(),
@@ -440,6 +445,8 @@ fn run_shell_supports_streaming_deny_terminal_handoff_and_cancel_cleanup() {
                 session_id: None,
                 prompt: "Run echo".to_owned(),
                 mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::Ask,
+                thinking_level: ThinkingLevel::Auto,
                 workspace_dir: Some(ws.clone()),
                 provider: AgentProviderConfig {
                     id: "local".to_owned(),
@@ -502,6 +509,8 @@ fn run_shell_supports_streaming_deny_terminal_handoff_and_cancel_cleanup() {
                 session_id: None,
                 prompt: "Sleep long".to_owned(),
                 mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::Ask,
+                thinking_level: ThinkingLevel::Auto,
                 workspace_dir: Some(ws),
                 provider: AgentProviderConfig {
                     id: "local".to_owned(),
@@ -620,6 +629,8 @@ fn anthropic_protocol_personal_memory_workflow_and_security_blocks() {
                 session_id: None,
                 prompt: "Remember uv preference and export script".to_owned(),
                 mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::Ask,
+                thinking_level: ThinkingLevel::Auto,
                 workspace_dir: Some(ws.clone()),
                 provider: AgentProviderConfig {
                     id: "anth".to_owned(),
@@ -678,6 +689,8 @@ fn anthropic_protocol_personal_memory_workflow_and_security_blocks() {
                 session_id: None,
                 prompt: "Check memory".to_owned(),
                 mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::Ask,
+                thinking_level: ThinkingLevel::Auto,
                 workspace_dir: Some(ws),
                 provider: AgentProviderConfig {
                     id: "anth".to_owned(),
@@ -748,5 +761,514 @@ fn compaction_preserves_utf8_and_drops_orphan_tools() {
         compacted.first().unwrap().role,
         "tool",
         "compacted history must never begin with an orphan tool message"
+    );
+}
+
+#[test]
+fn escalated_quick_run_gets_full_step_budget_and_max_steps_synthesizes_persisted_answer() {
+    let tmp = TempDir::new("step-budget-synthesis");
+    let ws = tmp.0.join("proj");
+    fs::create_dir(&ws).unwrap();
+    fs::write(ws.join("notes.txt"), "hello lumen").unwrap();
+
+    // Part 1: LauncherQuick given a small cap (2) escalates on L1 write_file at step 1,
+    // then performs 3 more tool rounds (total 4 tool steps > 2!) and MUST still reach step 5 answer!
+    let target = ws.join("out.txt");
+    let s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"write_file","arguments":json!({"path":target.to_string_lossy(),"content":"v1"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","type":"function","function":{"name":"list_dir","arguments":json!({"path":"."}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s3 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c3","type":"function","function":{"name":"read_file","arguments":json!({"path":"out.txt"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s4 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Escalated run finished after 4 steps cleanly."},"finish_reason":"stop"}]}),
+    ]);
+    let server = MockLlmServer::start(vec![
+        ("text/event-stream", s1),
+        ("text/event-stream", s2),
+        ("text/event-stream", s3),
+        ("text/event-stream", s4),
+    ]);
+    let rt = open_runtime(&tmp, None);
+    let (tx, rx) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Write and inspect out.txt".to_owned(),
+                mode: AgentRunMode::LauncherQuick,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: server.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: Some(2),
+                locale: Some("zh-Hans".to_owned()),
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut escalated_sid = None;
+    let mut final_ans = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            AgentEvent::EscalatedToWindow { session_id, .. } => escalated_sid = Some(session_id),
+            AgentEvent::ApprovalRequired { .. } => {
+                panic!("AutoSafe must auto-approve L1 write_file without blocking");
+            }
+            AgentEvent::TurnDone { answer, .. } => {
+                final_ans = answer;
+                break;
+            }
+            AgentEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    let sid = escalated_sid.expect("L1 write_file must escalate to window");
+    assert!(
+        final_ans.contains("Escalated run finished after 4 steps cleanly."),
+        "escalated quick run got truncated at cap=2: {final_ans:?}"
+    );
+    let detail = rt.store().get_session(&sid).unwrap().unwrap();
+    assert!(
+        detail
+            .messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.content.contains("Escalated run finished")),
+        "final answer must be persisted in agent.db"
+    );
+
+    // Part 2: When WorkspaceAgent hits max_steps (2), it MUST run a final tool-free synthesis turn
+    // and persist that final answer into agent.db (never leaving a blank conversation!).
+    let t1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"k1","type":"function","function":{"name":"list_dir","arguments":json!({"path":"."}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let t2 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"k2","type":"function","function":{"name":"read_file","arguments":json!({"path":"notes.txt"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let t_synth = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Final synthesized summary from gathered tools."},"finish_reason":"stop"}]}),
+    ]);
+    let server2 = MockLlmServer::start(vec![
+        ("text/event-stream", t1),
+        ("text/event-stream", t2),
+        ("text/event-stream", t_synth),
+    ]);
+    let (tx2, rx2) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Summarize project".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: server2.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: Some(2),
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx2.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut sid2 = None;
+    let mut ans2 = String::new();
+    while Instant::now() < Instant::now() + Duration::from_secs(10) {
+        match rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
+            AgentEvent::TurnDone {
+                session_id, answer, ..
+            } => {
+                sid2 = session_id;
+                ans2 = answer;
+                break;
+            }
+            AgentEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    assert!(ans2.contains("Final synthesized summary from gathered tools."));
+    let reqs = server2.seen_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "expected 2 tool rounds + 1 synthesis turn");
+    assert!(
+        reqs[2].get("tools").is_none(),
+        "final synthesis turn must omit tools so model cannot loop again"
+    );
+    let detail2 = rt
+        .store()
+        .get_session(sid2.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        detail2
+            .messages
+            .iter()
+            .any(|m| m.role == "assistant" && m.content.contains("Final synthesized summary")),
+        "synthesized reply at step limit MUST be persisted to agent.db"
+    );
+}
+
+#[test]
+fn approval_policies_readonly_shell_auto_safe_auto_all_and_allow_session() {
+    // 1. Read-only shell classifier accuracy.
+    assert!(is_readonly_shell_command(
+        "cd /Users/alice/Lumen && git log --oneline -20"
+    ));
+    assert!(is_readonly_shell_command(
+        "git -C /Users/alice/Lumen log --oneline -20 2>/dev/null || git status"
+    ));
+    assert!(is_readonly_shell_command(
+        "ls -la && rg TODO src | head -n 20"
+    ));
+    assert!(!is_readonly_shell_command("echo hi > /tmp/out.txt"));
+    assert!(!is_readonly_shell_command("rm -rf /tmp/foo"));
+    assert!(!is_readonly_shell_command("sudo ls -la"));
+    assert!(!is_readonly_shell_command("sed -i '' 's/a/b/' foo.txt"));
+    assert!(!is_readonly_shell_command("cat ~/.ssh/id_rsa"));
+    assert!(!is_readonly_shell_command("git reset --hard HEAD~1"));
+    assert!(!is_readonly_shell_command("brew install ripgrep"));
+
+    let tmp = TempDir::new("approval-policies");
+    let ws = tmp.0.join("ws");
+    fs::create_dir(&ws).unwrap();
+    let rt = open_runtime(&tmp, None);
+
+    // 2. AutoAll runs non-elevated mutating shell without prompting,
+    //    but STILL triggers ApprovalRequired + Terminal Handoff for `sudo`.
+    let mut_cmd = if cfg!(windows) {
+        "Set-Content -Path flag.txt -Value ok"
+    } else {
+        "printf ok > flag.txt"
+    };
+    let s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"m1","type":"function","function":{"name":"run_shell","arguments":json!({"command":mut_cmd}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"m2","type":"function","function":{"name":"run_shell","arguments":json!({"command":"sudo echo hi"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s3 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Done with policies."},"finish_reason":"stop"}]}),
+    ]);
+    let server = MockLlmServer::start(vec![
+        ("text/event-stream", s1),
+        ("text/event-stream", s2),
+        ("text/event-stream", s3),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    let run_id = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Write flag and test sudo guard".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoAll,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: server.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut approval_cmds = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            AgentEvent::ApprovalRequired { prompt } => {
+                approval_cmds.push((
+                    prompt.command_preview.clone(),
+                    prompt.requires_terminal_handoff,
+                ));
+                assert!(rt.submit_approval(&ApprovalSubmission {
+                    run_id: run_id.clone(),
+                    approval_id: prompt.approval_id,
+                    decision: ApprovalDecisionKind::Deny,
+                    note: Some("blocked sudo in test".to_owned()),
+                }));
+            }
+            AgentEvent::TurnDone { .. } => break,
+            AgentEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    assert!(
+        ws.join("flag.txt").exists(),
+        "AutoAll must execute non-elevated shell without blocking"
+    );
+    assert_eq!(
+        approval_cmds.len(),
+        1,
+        "only sudo must prompt under AutoAll"
+    );
+    assert!(
+        approval_cmds[0].1,
+        "sudo prompt must require terminal handoff"
+    );
+
+    // 3. AllowSession upgrades an Ask run so the 2nd mutating shell executes without a 2nd prompt.
+    let mut_cmd2 = if cfg!(windows) {
+        "Set-Content -Path s1.txt -Value a"
+    } else {
+        "printf a > s1.txt"
+    };
+    let mut_cmd3 = if cfg!(windows) {
+        "Set-Content -Path s2.txt -Value b"
+    } else {
+        "printf b > s2.txt"
+    };
+    let a1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a1","type":"function","function":{"name":"run_shell","arguments":json!({"command":mut_cmd2}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let a2 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a2","type":"function","function":{"name":"run_shell","arguments":json!({"command":mut_cmd3}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let a3 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Both completed."},"finish_reason":"stop"}]}),
+    ]);
+    let server2 = MockLlmServer::start(vec![
+        ("text/event-stream", a1),
+        ("text/event-stream", a2),
+        ("text/event-stream", a3),
+    ]);
+    let (tx2, rx2) = mpsc::channel();
+    let run_id2 = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Two mutating commands".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::Ask,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: server2.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx2.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut prompt_count = 0usize;
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline2 {
+        match rx2.recv_timeout(Duration::from_secs(2)).unwrap() {
+            AgentEvent::ApprovalRequired { prompt } => {
+                prompt_count += 1;
+                assert!(rt.submit_approval(&ApprovalSubmission {
+                    run_id: run_id2.clone(),
+                    approval_id: prompt.approval_id,
+                    decision: ApprovalDecisionKind::AllowSession,
+                    note: None,
+                }));
+            }
+            AgentEvent::TurnDone { .. } => break,
+            AgentEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        prompt_count, 1,
+        "AllowSession must prevent prompting on subsequent non-elevated tools"
+    );
+    assert!(ws.join("s1.txt").exists() && ws.join("s2.txt").exists());
+}
+
+#[test]
+fn thinking_level_and_think_tag_splitter_keep_final_answer_clean() {
+    let tmp = TempDir::new("thinking-clean");
+    let ws = tmp.0.join("proj");
+    fs::create_dir(&ws).unwrap();
+    fs::write(ws.join("readme.md"), "Lumen Agent").unwrap();
+
+    // Step 1: intermediate tool call with inline scratchpad prose (must NOT leak into final answer).
+    let step1 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Let me inspect the directory first."}}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","type":"function","function":{"name":"list_dir","arguments":"{\"path\":\".\"}"}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    // Step 2: final answer splits `<think>...</think>` across SSE chunk boundaries AND emits clean Markdown.
+    let step2 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"<thi"}}]}),
+        json!({"choices":[{"delta":{"content":"nk>Internal plan here</thi"}}]}),
+        json!({"choices":[{"delta":{"content":"nk>\n\n## Summary\n\nFound `readme.md`."},"finish_reason":"stop"}]}),
+    ]);
+    let server = MockLlmServer::start(vec![
+        ("text/event-stream", step1),
+        ("text/event-stream", step2),
+    ]);
+    let rt = open_runtime(&tmp, None);
+    let (tx, rx) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Check project".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Off,
+                workspace_dir: Some(ws),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: server.base_url.clone(),
+                    model: "qwen-test".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: Some(6),
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut thinking_seen = String::new();
+    let mut final_ans = String::new();
+    let mut sid = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            AgentEvent::ThinkingDelta { delta, .. } => thinking_seen.push_str(&delta),
+            AgentEvent::TurnDone {
+                session_id, answer, ..
+            } => {
+                sid = session_id;
+                final_ans = answer;
+                break;
+            }
+            AgentEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+
+    // 1. ThinkingLevel::Off sent reasoning_effort=none and loopback chat_template_kwargs.
+    let reqs = server.seen_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["reasoning_effort"], json!("none"));
+    assert_eq!(
+        reqs[0]["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
+
+    // 2. Final answer excludes BOTH intermediate tool prose AND `<think>` content.
+    assert!(
+        final_ans.contains("## Summary") && final_ans.contains("readme.md"),
+        "clean answer missing: {final_ans:?}"
+    );
+    assert!(
+        !final_ans.contains("Let me inspect") && !final_ans.contains("Internal plan here"),
+        "thinking leaked into final answer: {final_ans:?}"
+    );
+    assert!(
+        thinking_seen.contains("Internal plan here"),
+        "expected ThinkingDelta from <think> tag, got: {thinking_seen:?}"
+    );
+
+    // 3. Persisted messages isolate intermediate thinking in context_json and keep final preview clean.
+    let detail = rt
+        .store()
+        .get_session(sid.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    let tool_msg = detail
+        .messages
+        .iter()
+        .find(|m| m.role == "assistant" && m.tool_calls_json.is_some())
+        .expect("intermediate tool assistant message missing");
+    assert!(
+        tool_msg.content.is_empty(),
+        "intermediate tool message content should stay empty, got: {:?}",
+        tool_msg.content
+    );
+    assert!(
+        tool_msg
+            .context_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("Let me inspect"),
+        "intermediate prose should be stored in context_json.thinking"
+    );
+    let final_msg = detail
+        .messages
+        .iter()
+        .find(|m| m.role == "assistant" && m.tool_calls_json.is_none())
+        .expect("final assistant message missing");
+    assert!(!final_msg.content.contains("Internal plan here"));
+    assert!(
+        final_msg
+            .context_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("Internal plan here")
+    );
+
+    let sessions = rt.store().list_sessions(10, false).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert!(
+        sessions[0]
+            .preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("Summary"),
+        "sidebar preview should show final answer, not thinking: {:?}",
+        sessions[0].preview
     );
 }

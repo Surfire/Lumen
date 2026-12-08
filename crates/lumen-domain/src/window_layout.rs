@@ -210,7 +210,9 @@ impl WindowSplitRatio {
 }
 
 fn strip_win_prefix(s: &str) -> Option<&str> {
-    if s.len() >= 4 && s[..3].eq_ignore_ascii_case("win") && s.as_bytes()[3].is_ascii_whitespace() {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"win") && bytes[3].is_ascii_whitespace()
+    {
         return Some(&s[4..]);
     }
     None

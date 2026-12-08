@@ -34,11 +34,14 @@ pub fn escape_html(value: &str) -> String {
     out
 }
 
-/// Tags whose opening tag AND inner contents are dropped completely by [`HTMLSanitizer`].
+/// Void elements whose tag itself is dropped completely by [`HTMLSanitizer`] without
+/// scanning for a matching closing tag (so unclosed void tags never swallow sibling HTML).
+pub const DROPPED_VOID_TAGS: &[&str] = &["embed", "input", "meta", "link", "base", "frame"];
+
+/// Container tags whose opening tag AND inner contents are dropped completely by [`HTMLSanitizer`].
 pub const DROPPED_CONTAINER_TAGS: &[&str] = &[
-    "script", "style", "iframe", "frame", "frameset", "object", "embed", "applet", "svg", "math",
-    "noscript", "template", "form", "input", "button", "textarea", "select", "option", "meta",
-    "link", "base", "title", "head",
+    "script", "style", "iframe", "frameset", "object", "applet", "svg", "math", "noscript",
+    "template", "form", "button", "textarea", "select", "option", "title", "head",
 ];
 
 const ALLOWED_TAGS: &[&str] = &[
@@ -109,6 +112,10 @@ impl HTMLSanitizer {
         DROPPED_CONTAINER_TAGS.contains(&lower_tag)
     }
 
+    pub fn is_dropped_void_tag(lower_tag: &str) -> bool {
+        DROPPED_VOID_TAGS.contains(&lower_tag)
+    }
+
     /// Sanitizes embedded HTML using a strict tag/attribute allowlist and lazy 3-state
     /// `dead_mask` memoization so pathological unclosed `<` or quotes remain strictly $O(N)$ (`INV-79`).
     pub fn sanitize<F>(html: &str, allow_classes: bool, mut resolve_image: F) -> String
@@ -169,6 +176,10 @@ impl HTMLSanitizer {
             let (tag_name, attr_slice) = split_tag_name_and_attrs(body);
             let lower_tag = tag_name.to_ascii_lowercase();
             if lower_tag.is_empty() {
+                continue;
+            }
+
+            if Self::is_dropped_void_tag(&lower_tag) {
                 continue;
             }
 

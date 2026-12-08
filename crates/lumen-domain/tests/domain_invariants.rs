@@ -309,6 +309,22 @@ fn window_layout_ratio_parser_inv71_water_filling_and_inv72_six_window_cap() {
         WindowSplitRatio::parse("win 70：30").unwrap().weights(),
         &[70, 30]
     );
+    // Bare fullwidth & multi-byte UTF-8 inputs where byte index 3 falls mid-scalar must never panic!
+    assert_eq!(
+        WindowSplitRatio::parse("70：30").unwrap().weights(),
+        &[70, 30]
+    );
+    assert_eq!(WindowSplitRatio::parse("2：1").unwrap().weights(), &[2, 1]);
+    assert_eq!(WindowSplitRatio::parse("窗口左半"), None);
+    assert_eq!(parse_window_command("70：30"), None);
+    assert_eq!(parse_window_command("窗口 21"), None);
+    assert_eq!(parse_window_command("🚀✨"), None);
+    assert_eq!(
+        parse_window_command("WIN 70：30"),
+        Some(WindowCommand::AutoTileRatio {
+            ratio: WindowSplitRatio::new(vec![70, 30]).unwrap()
+        })
+    );
     assert!(WindowSplitRatio::parse("win 2/1").is_none());
     assert!(WindowSplitRatio::parse("win 95:5").is_none()); // < 10% minimum share
     assert_eq!(

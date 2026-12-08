@@ -386,6 +386,30 @@ fn inv78_exhaustive_rcdata_and_inv80_backslash_parity_sweep() {
     assert!(!clean.contains("<script"));
     assert!(clean.contains("<strong>safe</strong>"));
 
+    // Unclosed dropped void tags (meta/link/base/input/embed/frame) must drop only their own
+    // tag and NEVER swallow trailing sibling content.
+    for void_tag in [
+        r#"<meta http-equiv="refresh" content="0;url=https://evil.test">"#,
+        r#"<link rel="stylesheet" href="https://evil.test/a.css">"#,
+        r#"<base href="https://evil.test/">"#,
+        r#"<input type="text" value="secret">"#,
+        r#"<embed src="https://evil.test/x.swf">"#,
+        r#"<frame src="https://evil.test/f.html">"#,
+    ] {
+        let html = format!("{void_tag}<p>keep</p><strong>after</strong>");
+        let sanitized = HTMLSanitizer::sanitize(&html, false, |_, _| None);
+        assert_eq!(
+            sanitized, "<p>keep</p><strong>after</strong>",
+            "dropped void tag swallowed trailing HTML: {void_tag}"
+        );
+    }
+    // Container dropped tags still drop their inner content while preserving content after closing tag.
+    let container_html = "<script>evil()</script><style>.x{color:red}</style><iframe src=\"x\">fallback</iframe><p>survived</p>";
+    assert_eq!(
+        HTMLSanitizer::sanitize(container_html, false, |_, _| None),
+        "<p>survived</p>"
+    );
+
     // INV-80: Exact parity sweep for 0..=10 trailing backslashes before newline.
     let mut parser = MarkdownParser::new();
     for k in 0..=10usize {

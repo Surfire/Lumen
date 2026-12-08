@@ -2,6 +2,7 @@
 import AppKit
 import Carbon
 import Combine
+import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
@@ -251,13 +252,25 @@ final class LauncherSmoke {
         self.usesOffscreenWindows = usesOffscreenWindows
     }
 
+    private struct UpdaterSmokeMirrorSpec: Decodable {
+        let cdnBases: [String]?
+        let mirrorPrefixes: [String]?
+        let stableMirrorTarget: String?
+        let prereleaseAPI: String?
+        let publicKeyBase64: String?
+        let channel: String?
+        let install: Bool?
+    }
+
     static func runUpdaterIfRequested() {
         let args = Array(CommandLine.arguments.dropFirst())
         guard args.first == "--updater-smoke" else { return }
         let bundle = Bundle.main.bundleURL.resolvingSymlinksInPath()
         let temp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
-        guard (2...3).contains(args.count),
-              args.count == 2 || args[2] == "fail-after-swap" || args[2] == "relaunch-hook" || args[2] == "ad-hoc-fallback" || args[2] == "ad-hoc-in-place",
+        let validMode = args.count == 2
+            || (args.count == 3 && ["fail-after-swap", "relaunch-hook", "ad-hoc-fallback", "ad-hoc-in-place"].contains(args[2]))
+            || (args.count == 4 && args[2] == "mirror-fallback")
+        guard validMode,
               bundle.path.hasPrefix(temp + "/"), bundle.lastPathComponent == "Lumen.app",
               bundle.deletingLastPathComponent().lastPathComponent == "Applications",
               let feed = URL(string: args[1]) else {
@@ -273,6 +286,45 @@ final class LauncherSmoke {
                       !production.allows(URL(string: "http://127.0.0.1/")!),
                       smoke.allows(feed), !smoke.allows(URL(string: "https://github.com/")!) else {
                     throw Failure("Incorrect updater URL policy")
+                }
+                if args.count == 4, args[2] == "mirror-fallback" {
+                    let specURL = URL(fileURLWithPath: args[3]).resolvingSymlinksInPath()
+                    guard specURL.path.hasPrefix(temp + "/") else {
+                        throw Failure("Mirror smoke config must reside in temporary directory")
+                    }
+                    let spec = try JSONDecoder().decode(UpdaterSmokeMirrorSpec.self, from: Data(contentsOf: specURL))
+                    let pubKey: Data?
+                    if let rawKey = spec.publicKeyBase64 {
+                        guard let decoded = Data(base64Encoded: rawKey) else {
+                            throw Failure("Invalid smoke publicKeyBase64")
+                        }
+                        pubKey = decoded
+                    } else {
+                        pubKey = nil
+                    }
+                    let prereleaseAPI = spec.prereleaseAPI.flatMap(URL.init(string:))
+                    let mirrorConfig = LauncherUpdater.SmokeMirrorConfig(
+                        cdnBases: spec.cdnBases ?? [],
+                        mirrorPrefixes: spec.mirrorPrefixes ?? [],
+                        stableMirrorTarget: spec.stableMirrorTarget,
+                        prereleaseAPI: prereleaseAPI,
+                        publicKeyX963: pubKey
+                    )
+                    let updater = LauncherUpdater(smokeFeed: feed, smokeMirrors: mirrorConfig)
+                    let channel = UpdateChannel(rawValue: spec.channel ?? "stable") ?? .stable
+                    let result = try await updater.checkForUpdates(channel: channel)
+                    if spec.install == true {
+                        guard result.installableInPlace, let release = result.release else {
+                            throw Failure("Mirror fallback release did not allow in-place install")
+                        }
+                        let backup = try await updater.install(release)
+                        print("Installed via mirror \(release.version) (build \(release.build)); backup: \(backup.path)")
+                    } else if let release = result.release {
+                        print("Mirror release \(release.version) (build \(release.build)); installableInPlace=\(result.installableInPlace)")
+                    } else {
+                        print("No newer release")
+                    }
+                    exit(0)
                 }
                 let updater = LauncherUpdater(smokeFeed: feed)
                 if args.count == 3, args[2] == "relaunch-hook" {
@@ -471,6 +523,53 @@ final class LauncherSmoke {
             currentBuild: "10"
         )?.version == "0.8.0-rc.3" else {
             throw Failure("Prerelease channel rejected a newer pre-release manifest in parseAndCompareManifest")
+        }
+
+        // Verify embedded ECDSA P-256 production public key and signature verification contract.
+        guard LauncherUpdater.updateSigningPublicKeyX963.count == 65,
+              LauncherUpdater.updateSigningPublicKeyX963.first == 0x04,
+              (try? P256.Signing.PublicKey(x963Representation: LauncherUpdater.updateSigningPublicKeyX963)) != nil else {
+            throw Failure("Embedded update signing P-256 public key is invalid")
+        }
+        let testKey = P256.Signing.PrivateKey()
+        let testPub = testKey.publicKey.x963Representation
+        let otherPub = P256.Signing.PrivateKey().publicKey.x963Representation
+        let samplePayload = Data(#"{"version":"0.9.0","build":"99"}"#.utf8)
+        let sampleSig = try testKey.signature(for: samplePayload)
+        let rawBase64 = sampleSig.rawRepresentation.base64EncodedString()
+        let derBase64 = sampleSig.derRepresentation.base64EncodedString()
+        guard LauncherUpdater.verifyUpdateSignature(payload: samplePayload, signatureBase64: rawBase64, publicKeyX963: testPub),
+              LauncherUpdater.verifyUpdateSignature(payload: samplePayload, signatureBase64: "  \(rawBase64)\r\n", publicKeyX963: testPub),
+              LauncherUpdater.verifyUpdateSignature(payload: samplePayload, signatureBase64: derBase64, publicKeyX963: testPub),
+              !LauncherUpdater.verifyUpdateSignature(payload: Data(#"{"version":"0.9.1","build":"99"}"#.utf8), signatureBase64: rawBase64, publicKeyX963: testPub),
+              !LauncherUpdater.verifyUpdateSignature(payload: samplePayload, signatureBase64: rawBase64, publicKeyX963: otherPub),
+              !LauncherUpdater.verifyUpdateSignature(payload: samplePayload, signatureBase64: "not-valid-base64!!!", publicKeyX963: testPub),
+              !LauncherUpdater.verifyUpdateSignature(payload: Data(), signatureBase64: rawBase64, publicKeyX963: testPub) else {
+            throw Failure("ECDSA P-256 update signature verification failed unit assertions")
+        }
+
+        let loopbackTransport = UpdateTransport(loopbackOnly: true)
+        guard LauncherUpdater.validatedMirrorPrefix("https://gh-proxy.org", transport: transport) == "https://gh-proxy.org/",
+              LauncherUpdater.validatedMirrorPrefix("https://gh-proxy.org/sub", transport: transport) == "https://gh-proxy.org/sub/",
+              LauncherUpdater.validatedMirrorPrefix("http://gh-proxy.org/", transport: transport) == nil,
+              LauncherUpdater.validatedMirrorPrefix("https://user:pass@gh-proxy.org/", transport: transport) == nil,
+              LauncherUpdater.validatedMirrorPrefix("https://gh-proxy.org/?x=1", transport: transport) == nil,
+              LauncherUpdater.validatedMirrorPrefix("https://gh-proxy.org/?", transport: transport) == nil,
+              LauncherUpdater.validatedMirrorPrefix("https://gh-proxy.org/#frag", transport: transport) == nil,
+              LauncherUpdater.validatedMirrorPrefix("https://gh-proxy.org/#", transport: transport) == nil,
+              LauncherUpdater.validatedMirrorPrefix("http://127.0.0.1:8080/m", transport: loopbackTransport) == "http://127.0.0.1:8080/m/",
+              LauncherUpdater.validatedMirrorPrefix("http://127.0.0.1:8080/m", transport: transport) == nil else {
+            throw Failure("Mirror prefix validation failed unit assertions")
+        }
+        let validMirrorsJSON = Data(#"""
+        {"version":1,"updated_at":"2026-01-01T00:00:00Z","github_mirrors":["https://gh-proxy.org","http://bad.example/","https://gh-proxy.org/","https://ghfast.top/"]}
+        """#.utf8)
+        let badVersionMirrorsJSON = Data(#"""
+        {"version":2,"updated_at":"2026-01-01T00:00:00Z","github_mirrors":["https://gh-proxy.org/"]}
+        """#.utf8)
+        guard LauncherUpdater.parseMirrorsManifest(validMirrorsJSON, transport: transport) == ["https://gh-proxy.org/", "https://ghfast.top/"],
+              LauncherUpdater.parseMirrorsManifest(badVersionMirrorsJSON, transport: transport) == nil else {
+            throw Failure("mirrors.json parsing failed unit assertions")
         }
     }
 

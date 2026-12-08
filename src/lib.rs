@@ -48,6 +48,7 @@ pub use local_openai::{
     LocalOpenAiConfig, LocalOpenAiWorker, ValidatedEndpoint, validate_loopback_url,
 };
 pub use model::{Model, ModelBackend};
+pub use name_fast::NameIndexStats;
 pub(crate) use name_fast::bucket_generation;
 pub use platform::{
     MemoryTier, effective_memory_gib, idle_matrix_ttl, low_power_mode, memory_tier,
@@ -882,11 +883,13 @@ fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Optio
     conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
     conn.pragma_update(None, "journal_size_limit", 67_108_864)?;
     conn.pragma_update(None, "cache_size", -16_000)?;
+    let _ = conn.pragma_update(None, "mmap_size", 67_108_864_i64);
     match catalog_schema(&conn)? {
         (DATABASE_APPLICATION_ID, SCHEMA_VERSION) => {
             if !name_fast::has_mtime(&conn)?
                 || !name_fast::has_generation_buckets(&conn)?
                 || !name_fast::has_item_size(&conn)?
+                || !name_fast::has_item_delta(&conn)?
             {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let added_mtime = if !name_fast::has_mtime(&tx)? {
@@ -903,7 +906,11 @@ fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Optio
                 } else {
                     false
                 };
-                if added_mtime || added_size || !name_fast::has_generation_buckets(&tx)? {
+                if added_mtime
+                    || added_size
+                    || !name_fast::has_generation_buckets(&tx)?
+                    || !name_fast::has_item_delta(&tx)?
+                {
                     name_fast::install_generation(&tx)?;
                     tx.commit()?;
                 }
@@ -1010,6 +1017,7 @@ pub fn open_read(path: &Path) -> Result<Connection> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(Duration::from_secs(3))?;
     connection.pragma_update(None, "cache_size", -8_000)?;
+    let _ = connection.pragma_update(None, "mmap_size", 67_108_864_i64);
     let (application, version) = catalog_schema(&connection)?;
     if application != DATABASE_APPLICATION_ID
         || (version != SCHEMA_VERSION && !LEGACY_SCHEMA_VERSIONS.contains(&version))
@@ -1554,6 +1562,10 @@ impl SearchSession {
         } else {
             name_fast::recent_files_sql(&self.conn, limit)
         }
+    }
+
+    pub fn name_index_stats(&self) -> Option<NameIndexStats> {
+        self.names.as_ref().map(name_fast::NameFast::stats)
     }
 
     pub fn search(&mut self, query: &str, mode: Mode, limit: usize) -> Result<Vec<Hit>> {

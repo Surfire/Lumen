@@ -947,6 +947,7 @@ pub(super) fn reconcile_tracked(
     if !failed && let Some(now) = epoch_seconds() {
         write_info(&tx, "watch_reconciled_at", &now)?;
     }
+    crate::name_fast::prune_item_delta(&tx)?;
     tx.commit()?;
     if failed {
         bail!(
@@ -1080,6 +1081,7 @@ pub(super) fn apply_changes_tracked(
     let hidden = hide_unverified(&tx)?;
     walk.stats.entries_visited = walk.entries;
     let (stats, changed) = (walk.stats, walk.changed || removed != 0 || hidden != 0);
+    crate::name_fast::prune_item_delta(&tx)?;
     tx.commit()?;
     Ok(ApplyChangesOutcome {
         stats,

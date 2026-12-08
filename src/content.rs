@@ -1502,6 +1502,7 @@ fn exchange_batch_frame(
     Ok((hdr[0], body))
 }
 
+#[cfg(not(windows))]
 fn is_app_resource_helper(path: &Path, helper_name: &str) -> bool {
     path.file_name().and_then(|n| n.to_str()) == Some(helper_name)
         && path

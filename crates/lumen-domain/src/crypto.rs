@@ -92,7 +92,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         for (i, word) in w[..16].iter_mut().enumerate() {
             let off = i * 4;
             *word =
@@ -215,9 +215,9 @@ pub fn base64_decode_strict(raw: &str) -> Result<Vec<u8>> {
     );
 
     let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    let chunks = cleaned.chunks_exact(4);
+    let (chunks, _) = cleaned.as_chunks::<4>();
     let total_chunks = chunks.len();
-    for (idx, chunk) in chunks.enumerate() {
+    for (idx, chunk) in chunks.iter().enumerate() {
         let is_last = idx + 1 == total_chunks;
         let pad_count = chunk.iter().rev().take_while(|&&b| b == b'=').count();
         ensure!(

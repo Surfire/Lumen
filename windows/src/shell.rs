@@ -8614,12 +8614,13 @@ mod windows_host {
                         context: lumen::agent::types::ContextAttachment {
                             scope_dir,
                             rag_citations: rag_cites,
-                            grounded_context,
+                            grounded_context: grounded_context.clone(),
                             ..Default::default()
                         },
                         max_steps: None,
                         locale: Some(locale),
                     };
+                    let quick_tx = tx.clone();
                     let agent_tx = self.agent_tx.clone();
                     let escalated = Arc::new(AtomicBool::new(false));
                     let escalated_cb = Arc::clone(&escalated);
@@ -8678,7 +8679,7 @@ mod windows_host {
                                 out.push_str(&delta);
                                 let cur_cites =
                                     cites_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let _ = tx.send(AiStreamMsg {
+                                let _ = quick_tx.send(AiStreamMsg {
                                     generation,
                                     state: TranslationStateView {
                                         mode: m_clone.clone(),
@@ -8718,7 +8719,7 @@ mod windows_host {
                             } => {
                                 let cur_cites =
                                     cites_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let _ = tx.send(AiStreamMsg {
+                                let _ = quick_tx.send(AiStreamMsg {
                                     generation,
                                     state: TranslationStateView {
                                         mode: m_clone.clone(),
@@ -8744,7 +8745,7 @@ mod windows_host {
                             lumen::agent::types::AgentEvent::Error { message, .. } => {
                                 let cur_cites =
                                     cites_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let _ = tx.send(AiStreamMsg {
+                                let _ = quick_tx.send(AiStreamMsg {
                                     generation,
                                     state: TranslationStateView {
                                         mode: m_clone.clone(),

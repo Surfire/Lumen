@@ -1197,6 +1197,41 @@ fn replace_file_windows(tmp_path: &Path, dest_path: &Path) -> Result<()> {
     })
 }
 
+/// WinHTTP timeout configuration (in milliseconds) for resolve, connect, send, and receive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WinHttpTimeouts {
+    pub resolve_ms: i32,
+    pub connect_ms: i32,
+    pub send_ms: i32,
+    pub receive_ms: i32,
+}
+
+impl WinHttpTimeouts {
+    /// Default WinHTTP timeouts suitable for standard requests and large binary streaming.
+    pub(crate) const DEFAULT: Self = Self {
+        resolve_ms: 5_000,
+        connect_ms: 10_000,
+        send_ms: 15_000,
+        receive_ms: 60_000,
+    };
+
+    /// Short probe timeouts (~5-6s) for direct GitHub checks before mirror/CDN fallback.
+    pub(crate) const FAST_PROBE: Self = Self {
+        resolve_ms: 4_000,
+        connect_ms: 5_000,
+        send_ms: 5_000,
+        receive_ms: 6_000,
+    };
+
+    fn validate(self) -> Result<()> {
+        ensure!(
+            self.resolve_ms > 0 && self.connect_ms > 0 && self.send_ms > 0 && self.receive_ms > 0,
+            "WinHTTP timeouts must be positive milliseconds"
+        );
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 struct WinHttpRequestSession {
     _session: WinHttpHandle,
@@ -1223,6 +1258,7 @@ impl Drop for WinHttpHandle {
 fn winhttp_open_request(
     parsed: &ValidatedDownloadUrl,
     allow_loopback_http: bool,
+    timeouts: WinHttpTimeouts,
 ) -> Result<WinHttpRequestSession> {
     use windows::Win32::Networking::WinHttp::{
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
@@ -1233,6 +1269,8 @@ fn winhttp_open_request(
         WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
     };
     use windows_core::PCWSTR;
+
+    timeouts.validate()?;
 
     let agent_w = to_wide_null("Lumen/1.0");
     let session_raw = unsafe {
@@ -1246,8 +1284,16 @@ fn winhttp_open_request(
     };
     ensure!(!session_raw.is_null(), "WinHttpOpen failed");
     let session = WinHttpHandle(session_raw);
-    unsafe { WinHttpSetTimeouts(session.0, 5_000, 10_000, 15_000, 60_000) }
-        .context("WinHttpSetTimeouts failed")?;
+    unsafe {
+        WinHttpSetTimeouts(
+            session.0,
+            timeouts.resolve_ms,
+            timeouts.connect_ms,
+            timeouts.send_ms,
+            timeouts.receive_ms,
+        )
+    }
+    .context("WinHttpSetTimeouts failed")?;
 
     let host_clean = parsed.host.trim_start_matches('[').trim_end_matches(']');
     let host_w = to_wide_null(host_clean);
@@ -1374,12 +1420,28 @@ fn winhttp_open_request(
     })
 }
 
-#[cfg(windows)]
 pub(crate) fn winhttp_download_bytes(
     parsed: &ValidatedDownloadUrl,
     max_bytes: usize,
     cancel: &AtomicBool,
     allow_loopback_http: bool,
+) -> Result<Vec<u8>> {
+    winhttp_download_bytes_with_timeouts(
+        parsed,
+        max_bytes,
+        cancel,
+        allow_loopback_http,
+        WinHttpTimeouts::DEFAULT,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn winhttp_download_bytes_with_timeouts(
+    parsed: &ValidatedDownloadUrl,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+    allow_loopback_http: bool,
+    timeouts: WinHttpTimeouts,
 ) -> Result<Vec<u8>> {
     use windows::Win32::Networking::WinHttp::{WinHttpQueryDataAvailable, WinHttpReadData};
 
@@ -1387,7 +1449,7 @@ pub(crate) fn winhttp_download_bytes(
         !cancel.load(Ordering::Relaxed),
         "download cancelled before request"
     );
-    let session = winhttp_open_request(parsed, allow_loopback_http)?;
+    let session = winhttp_open_request(parsed, allow_loopback_http, timeouts)?;
     if let Some(cl) = session.content_length {
         ensure!(
             cl <= max_bytes as u64,
@@ -1424,31 +1486,66 @@ pub(crate) fn winhttp_download_bytes(
 }
 
 #[cfg(not(windows))]
-pub(crate) fn winhttp_download_bytes(
+pub(crate) fn winhttp_download_bytes_with_timeouts(
     _parsed: &ValidatedDownloadUrl,
     _max_bytes: usize,
     cancel: &AtomicBool,
     _allow_loopback_http: bool,
+    timeouts: WinHttpTimeouts,
 ) -> Result<Vec<u8>> {
+    timeouts.validate()?;
     ensure!(!cancel.load(Ordering::Relaxed), "download cancelled");
     bail!("WinHTTP downloads are only supported on Windows")
 }
 
-#[cfg(windows)]
 pub(crate) fn winhttp_stream_download(
     parsed: &ValidatedDownloadUrl,
-    mut spec: StreamWriteSpec<'_>,
+    spec: StreamWriteSpec<'_>,
     cancel: &AtomicBool,
     allow_loopback_http: bool,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
-    use windows::Win32::Networking::WinHttp::{WinHttpQueryDataAvailable, WinHttpReadData};
+    winhttp_stream_download_with_timeouts(
+        parsed,
+        spec,
+        cancel,
+        allow_loopback_http,
+        WinHttpTimeouts::DEFAULT,
+        on_progress,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn winhttp_stream_download_with_timeouts(
+    parsed: &ValidatedDownloadUrl,
+    mut spec: StreamWriteSpec<'_>,
+    cancel: &AtomicBool,
+    allow_loopback_http: bool,
+    connect_timeouts: WinHttpTimeouts,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpQueryDataAvailable, WinHttpReadData, WinHttpSetTimeouts,
+    };
 
     ensure!(
         !cancel.load(Ordering::Relaxed),
         "download cancelled before request"
     );
-    let session = winhttp_open_request(parsed, allow_loopback_http)?;
+    let session = winhttp_open_request(parsed, allow_loopback_http, connect_timeouts)?;
+    // Once connected and response headers have arrived, restore full receive timeout for large binary streaming.
+    if connect_timeouts.receive_ms < WinHttpTimeouts::DEFAULT.receive_ms {
+        unsafe {
+            WinHttpSetTimeouts(
+                session.req.0,
+                WinHttpTimeouts::DEFAULT.resolve_ms,
+                WinHttpTimeouts::DEFAULT.connect_ms,
+                WinHttpTimeouts::DEFAULT.send_ms,
+                WinHttpTimeouts::DEFAULT.receive_ms,
+            )
+        }
+        .context("WinHttpSetTimeouts(streaming) failed")?;
+    }
     if let Some(cl) = session.content_length {
         ensure!(
             cl <= spec.max_bytes,
@@ -1484,13 +1581,15 @@ pub(crate) fn winhttp_stream_download(
 }
 
 #[cfg(not(windows))]
-pub(crate) fn winhttp_stream_download(
+pub(crate) fn winhttp_stream_download_with_timeouts(
     _parsed: &ValidatedDownloadUrl,
     spec: StreamWriteSpec<'_>,
     cancel: &AtomicBool,
     _allow_loopback_http: bool,
+    connect_timeouts: WinHttpTimeouts,
     _on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
+    connect_timeouts.validate()?;
     ensure!(!cancel.load(Ordering::Relaxed), "download cancelled");
     let _ = validate_dest_path(spec.dest)?;
     let _ = normalize_sha256_hex(spec.expected_sha256)?;

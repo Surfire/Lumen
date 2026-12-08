@@ -15,7 +15,9 @@ use std::{
     fs,
     io::{self, ErrorKind},
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 pub(super) const SCHEMA: &str = "
@@ -406,7 +408,14 @@ struct BatchOutcome {
 fn with_content_session<T>(
     database: &Path,
     max: usize,
-    run: impl FnOnce(&mut Connection, &Coverage, Option<&ImageOcrExtractor>, &str, usize) -> Result<T>,
+    run: impl FnOnce(
+        &mut Connection,
+        &Coverage,
+        Option<&ImageOcrExtractor>,
+        &mut ContentWorkerPool,
+        &str,
+        usize,
+    ) -> Result<T>,
 ) -> Result<T> {
     #[cfg(target_os = "macos")]
     let _io = platform::NoMaterialization::enter()?;
@@ -425,16 +434,24 @@ fn with_content_session<T>(
         .image_ocr
         .then(ImageOcrExtractor::bundled)
         .transpose()?;
+    let mut pool = ContentWorkerPool::for_session(&configured, ocr.is_some());
     let limit = max.clamp(1, MAX_CONTENT_BATCH);
-    run(&mut conn, &configured, ocr.as_ref(), &scope_identity, limit)
+    run(
+        &mut conn,
+        &configured,
+        ocr.as_ref(),
+        &mut pool,
+        &scope_identity,
+        limit,
+    )
 }
 
 pub fn index_content(database: &Path, max: usize) -> Result<ContentBatch> {
     with_content_session(
         database,
         max,
-        |conn, configured, ocr, scope_identity, limit| {
-            Ok(run_content_batch(conn, configured, ocr, scope_identity, limit, None)?.batch)
+        |conn, configured, ocr, pool, scope_identity, limit| {
+            Ok(run_content_batch(conn, configured, ocr, pool, scope_identity, limit, None)?.batch)
         },
     )
 }
@@ -450,7 +467,7 @@ pub fn stream_content(
     with_content_session(
         database,
         max,
-        |conn, configured, ocr, scope_identity, limit| {
+        |conn, configured, ocr, pool, scope_identity, limit| {
             if coverage(conn)?.pending == 0 {
                 emit(&ContentBatch::default())?;
                 return Ok(());
@@ -461,8 +478,15 @@ pub fn stream_content(
                     break;
                 }
                 let started = std::time::Instant::now();
-                let outcome =
-                    run_content_batch(conn, configured, ocr, scope_identity, limit, Some(stop))?;
+                let outcome = run_content_batch(
+                    conn,
+                    configured,
+                    ocr,
+                    pool,
+                    scope_identity,
+                    limit,
+                    Some(stop),
+                )?;
                 if (outcome.stopped || outcome.scope_changed)
                     && outcome.batch.processed == 0
                     && outcome.batch.skipped == 0
@@ -497,6 +521,7 @@ fn run_content_batch(
     conn: &mut Connection,
     configured: &Coverage,
     ocr: Option<&ImageOcrExtractor>,
+    pool: &mut ContentWorkerPool,
     scope_identity: &str,
     limit: usize,
     stop: Option<&AtomicBool>,
@@ -626,6 +651,7 @@ fn run_content_batch(
                 let update = resolve_prepared_update(prepare_update(
                     configured,
                     ocr,
+                    Some(pool),
                     Path::new(&job.path),
                     job.cached_stamp.as_deref(),
                 ))?;
@@ -813,6 +839,7 @@ fn extract_parallel(coverage: &Coverage, jobs: &[Job]) -> Vec<Result<Option<Upda
                     let result = prepare_update(
                         coverage,
                         None,
+                        None,
                         Path::new(&job.path),
                         job.cached_stamp.as_deref(),
                     );
@@ -887,6 +914,7 @@ enum Update {
 fn prepare_update(
     coverage: &Coverage,
     ocr: Option<&ImageOcrExtractor>,
+    pool: Option<&mut ContentWorkerPool>,
     path: &Path,
     cached: Option<&str>,
 ) -> Result<Option<Update>> {
@@ -915,8 +943,24 @@ fn prepare_update(
         false
     };
     let extracted = if let Some(meta) = before.as_ref().filter(|_| !unchanged) {
-        let extracted = match kind {
-            DocumentKind::Image => ocr.context("image OCR is not enabled")?.extract(path, meta),
+        let extracted = match (kind, pool) {
+            (DocumentKind::Pdf, Some(pool)) if pool.has_pdf() => {
+                match pool.extract_pdf_local(path, meta)? {
+                    PoolOutcome::Extracted(res) => res,
+                    PoolOutcome::FallbackSingleShot => extract_document(coverage, path, kind, meta),
+                }
+            }
+            (DocumentKind::Image, Some(pool)) if pool.has_ocr() => {
+                match pool.extract_ocr_local(path, meta)? {
+                    PoolOutcome::Extracted(res) => res,
+                    PoolOutcome::FallbackSingleShot => {
+                        ocr.context("image OCR is not enabled")?.extract(path, meta)
+                    }
+                }
+            }
+            (DocumentKind::Image, _) => {
+                ocr.context("image OCR is not enabled")?.extract(path, meta)
+            }
             _ => extract_document(coverage, path, kind, meta),
         };
         match extracted {
@@ -941,6 +985,688 @@ fn prepare_update(
         unchanged,
         extracted,
     }))
+}
+
+const BATCH_HANDSHAKE: &[u8; 8] = b"LUMNBT01";
+const PDF_MAX_INPUT_BYTES: u64 = 24 * 1024 * 1024;
+const PDF_BATCH_MAX_RESPONSE_BYTES: usize = (3 * MAX_DOCUMENT) as usize;
+const OCR_BATCH_MAX_RESPONSE_BYTES: usize = MAX_DOCUMENT as usize;
+const BATCH_STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Reply from a persistent length-prefixed `--batch` extractor worker.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BatchWorkerReply {
+    /// Successful extraction (`status == 0`) with payload bytes.
+    Ok(Vec<u8>),
+    /// Worker rejected the file (`status != 0`) while remaining healthy.
+    Rejected(u8),
+    /// Binary does not speak the `--batch` handshake; caller should fall back to single-shot.
+    UnsupportedBatch,
+}
+
+enum PoolOutcome {
+    Extracted(Result<Extracted>),
+    FallbackSingleShot,
+}
+
+/// Persistent length-prefixed stdio worker for multi-file PDF/OCR extraction batches.
+/// Enforces process-group cleanup on Drop, strict per-file deadlines, binary stamp pinning,
+/// and 1-attempt automatic crash-restart without touching `src/index.rs`.
+pub(crate) struct PersistentExtractorWorker {
+    executable: PathBuf,
+    args: Vec<String>,
+    binary_stamp: Option<String>,
+    max_response_bytes: usize,
+    default_timeout: Duration,
+    child: Option<Child>,
+    batch_supported: bool,
+    restarts: usize,
+}
+
+impl PersistentExtractorWorker {
+    pub(crate) fn new(
+        executable: PathBuf,
+        args: Vec<String>,
+        binary_stamp: Option<String>,
+        max_response_bytes: usize,
+        default_timeout: Duration,
+    ) -> Self {
+        Self {
+            executable,
+            args,
+            binary_stamp,
+            max_response_bytes,
+            default_timeout,
+            child: None,
+            batch_supported: true,
+            restarts: 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn restart_count(&self) -> usize {
+        self.restarts
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_running(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+
+    fn verify_binary(&self) -> Result<()> {
+        if let Some(expected) = &self.binary_stamp {
+            let live = helper_binary_stamp(&self.executable)?;
+            ensure!(
+                *expected == live,
+                "bundled extractor binary changed while running; restart from the current app"
+            );
+        }
+        Ok(())
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.stdin.take());
+            drop(child.stdout.take());
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            }
+            #[cfg(not(unix))]
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn ensure_started(&mut self) -> Result<bool> {
+        if !self.batch_supported {
+            return Ok(false);
+        }
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return Ok(true),
+                _ => {
+                    self.kill_and_reap();
+                    self.restarts += 1;
+                }
+            }
+        }
+        let mut command = Command::new(&self.executable);
+        command.args(&self.args);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        let deadline = Instant::now() + BATCH_STARTUP_TIMEOUT;
+        let mut banner = [0_u8; 8];
+        let handshake_ok = {
+            let stdout = child.stdout.as_mut().context("batch worker stdout")?;
+            read_exact_with_deadline(stdout, &mut banner, deadline)
+                .map(|ok| ok && &banner == BATCH_HANDSHAKE)
+                .unwrap_or(false)
+        };
+        if !handshake_ok {
+            self.child = Some(child);
+            self.kill_and_reap();
+            self.batch_supported = false;
+            return Ok(false);
+        }
+        self.child = Some(child);
+        Ok(true)
+    }
+
+    pub(crate) fn extract_bytes(
+        &mut self,
+        payload: &[u8],
+        timeout: Option<Duration>,
+    ) -> Result<BatchWorkerReply> {
+        #[cfg(target_os = "macos")]
+        let _io = platform::NoMaterialization::enter()?;
+        self.verify_binary()?;
+        let timeout = timeout.unwrap_or(self.default_timeout);
+        let len_u32 = u32::try_from(payload.len())
+            .map_err(|_| anyhow::anyhow!("batch payload exceeded 4 GiB"))?;
+        ensure!(len_u32 > 0, "empty batch payload");
+
+        for attempt in 0..2 {
+            if !self.ensure_started()? {
+                return Ok(BatchWorkerReply::UnsupportedBatch);
+            }
+            let deadline = Instant::now() + timeout;
+            let exchange = {
+                let child = self.child.as_mut().expect("started child");
+                let stdin = child.stdin.as_mut().context("batch worker stdin")?;
+                let stdout = child.stdout.as_mut().context("batch worker stdout")?;
+                exchange_batch_frame(stdin, stdout, payload, self.max_response_bytes, deadline)
+            };
+            match exchange {
+                Ok((0, data)) => return Ok(BatchWorkerReply::Ok(data)),
+                Ok((status, _)) => return Ok(BatchWorkerReply::Rejected(status)),
+                Err(err) if has_io_error(&err, ErrorKind::TimedOut) => {
+                    self.kill_and_reap();
+                    return Err(err);
+                }
+                Err(err) => {
+                    self.kill_and_reap();
+                    if attempt == 0 {
+                        self.restarts += 1;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        unreachable!("loop returns on attempt 1")
+    }
+}
+
+impl Drop for PersistentExtractorWorker {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(&0_u32.to_be_bytes());
+                let _ = stdin.flush();
+            }
+            let deadline = Instant::now() + Duration::from_millis(50);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => break,
+                }
+            }
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            }
+            #[cfg(not(unix))]
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: libc::c_int, nonblocking: bool) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let next = if nonblocking {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, next) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn poll_remaining_ms(deadline: Instant) -> io::Result<libc::c_int> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err(io::Error::new(
+            ErrorKind::TimedOut,
+            "batch extractor timed out",
+        ));
+    }
+    Ok(rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int)
+}
+
+#[cfg(unix)]
+fn read_exact_with_deadline(
+    stdout: &mut std::process::ChildStdout,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    let fd = stdout.as_raw_fd();
+    set_nonblocking(fd, true)?;
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = unsafe { libc::read(fd, buf[filled..].as_mut_ptr().cast(), buf.len() - filled) };
+        if n > 0 {
+            filled += n as usize;
+            continue;
+        }
+        if n == 0 {
+            return Ok(false);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() != ErrorKind::WouldBlock {
+            return Err(err.into());
+        }
+        let timeout_ms = poll_remaining_ms(deadline)?;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc == 0 {
+            return Err(io::Error::new(ErrorKind::TimedOut, "batch extractor timed out").into());
+        }
+        if rc < 0 {
+            let poll_err = io::Error::last_os_error();
+            if poll_err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(poll_err.into());
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn read_exact_with_deadline(
+    stdout: &mut std::process::ChildStdout,
+    buf: &mut [u8],
+    _deadline: Instant,
+) -> Result<bool> {
+    use std::io::Read;
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match stdout.read(&mut buf[filled..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn exchange_batch_frame(
+    stdin: &mut std::process::ChildStdin,
+    stdout: &mut std::process::ChildStdout,
+    payload: &[u8],
+    max_response_bytes: usize,
+    deadline: Instant,
+) -> Result<(u8, Vec<u8>)> {
+    use std::os::fd::AsRawFd;
+    let in_fd = stdin.as_raw_fd();
+    let out_fd = stdout.as_raw_fd();
+    set_nonblocking(in_fd, true)?;
+    set_nonblocking(out_fd, true)?;
+
+    let len_hdr = (payload.len() as u32).to_be_bytes();
+    let total_write = 4 + payload.len();
+    let mut written = 0usize;
+
+    let mut resp_hdr = [0_u8; 5];
+    let mut hdr_read = 0usize;
+    let mut resp_body: Vec<u8> = Vec::new();
+    let mut resp_len = 0usize;
+    let mut body_read = 0usize;
+
+    loop {
+        // 1. Progress writing request header + payload without blocking.
+        while written < total_write {
+            let (ptr, rem) = if written < 4 {
+                (len_hdr[written..].as_ptr(), 4 - written)
+            } else {
+                let off = written - 4;
+                (payload[off..].as_ptr(), payload.len() - off)
+            };
+            let n = unsafe { libc::write(in_fd, ptr.cast(), rem) };
+            if n > 0 {
+                written += n as usize;
+                continue;
+            }
+            if n == 0 {
+                return Err(
+                    io::Error::new(ErrorKind::WriteZero, "batch worker closed stdin").into(),
+                );
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == ErrorKind::WouldBlock {
+                break;
+            }
+            return Err(err.into());
+        }
+
+        // 2. Progress reading response header + body without blocking.
+        loop {
+            if hdr_read < 5 {
+                let n = unsafe {
+                    libc::read(
+                        out_fd,
+                        resp_hdr[hdr_read..].as_mut_ptr().cast(),
+                        5 - hdr_read,
+                    )
+                };
+                if n > 0 {
+                    hdr_read += n as usize;
+                    if hdr_read == 5 {
+                        resp_len = u32::from_be_bytes([
+                            resp_hdr[1],
+                            resp_hdr[2],
+                            resp_hdr[3],
+                            resp_hdr[4],
+                        ]) as usize;
+                        ensure!(
+                            resp_len <= max_response_bytes,
+                            "batch extractor response exceeded limit"
+                        );
+                        resp_body.resize(resp_len, 0);
+                        if resp_len == 0 && written == total_write {
+                            return Ok((resp_hdr[0], resp_body));
+                        }
+                    }
+                    continue;
+                }
+                if n == 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "batch worker exited early",
+                    )
+                    .into());
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == ErrorKind::WouldBlock {
+                    break;
+                }
+                return Err(err.into());
+            } else if body_read < resp_len {
+                let n = unsafe {
+                    libc::read(
+                        out_fd,
+                        resp_body[body_read..].as_mut_ptr().cast(),
+                        resp_len - body_read,
+                    )
+                };
+                if n > 0 {
+                    body_read += n as usize;
+                    if body_read == resp_len && written == total_write {
+                        return Ok((resp_hdr[0], resp_body));
+                    }
+                    continue;
+                }
+                if n == 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "batch worker truncated response",
+                    )
+                    .into());
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == ErrorKind::WouldBlock {
+                    break;
+                }
+                return Err(err.into());
+            } else if written == total_write {
+                return Ok((resp_hdr[0], resp_body));
+            } else {
+                break;
+            }
+        }
+
+        let timeout_ms = poll_remaining_ms(deadline)?;
+        let mut pfds = [
+            libc::pollfd {
+                fd: out_fd,
+                events: if hdr_read < 5 || body_read < resp_len {
+                    libc::POLLIN
+                } else {
+                    0
+                },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: in_fd,
+                events: if written < total_write {
+                    libc::POLLOUT
+                } else {
+                    0
+                },
+                revents: 0,
+            },
+        ];
+        let nfds = if written < total_write { 2 } else { 1 };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+        if rc == 0 {
+            return Err(io::Error::new(ErrorKind::TimedOut, "batch extractor timed out").into());
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn exchange_batch_frame(
+    stdin: &mut std::process::ChildStdin,
+    stdout: &mut std::process::ChildStdout,
+    payload: &[u8],
+    max_response_bytes: usize,
+    deadline: Instant,
+) -> Result<(u8, Vec<u8>)> {
+    use std::io::Write;
+    stdin.write_all(&(payload.len() as u32).to_be_bytes())?;
+    stdin.write_all(payload)?;
+    stdin.flush()?;
+    let mut hdr = [0_u8; 5];
+    ensure!(
+        read_exact_with_deadline(stdout, &mut hdr, deadline)?,
+        "batch worker exited early"
+    );
+    let resp_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    ensure!(
+        resp_len <= max_response_bytes,
+        "batch extractor response exceeded limit"
+    );
+    let mut body = vec![0_u8; resp_len];
+    if resp_len > 0 {
+        ensure!(
+            read_exact_with_deadline(stdout, &mut body, deadline)?,
+            "batch worker truncated response"
+        );
+    }
+    Ok((hdr[0], body))
+}
+
+fn is_app_resource_helper(path: &Path, helper_name: &str) -> bool {
+    path.file_name().and_then(|n| n.to_str()) == Some(helper_name)
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("Resources"))
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("Contents"))
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::extension)
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+}
+
+fn helper_binary_stamp(path: &Path) -> Result<String> {
+    let meta = fs::symlink_metadata(path).context("read bundled extractor metadata")?;
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = meta.is_file();
+    ensure!(
+        executable,
+        "bundled extractor must be an executable regular file"
+    );
+    Ok(crate::index::stamp(&meta))
+}
+
+fn resolve_bundled_helper(helper_name: &str) -> Option<(PathBuf, String)> {
+    #[cfg(windows)]
+    {
+        let _ = helper_name;
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let engine = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+        let executable = engine.with_file_name(helper_name);
+        if !is_app_resource_helper(&executable, helper_name) {
+            return None;
+        }
+        let stamp = helper_binary_stamp(&executable).ok()?;
+        Some((executable, stamp))
+    }
+}
+
+struct ContentWorkerPool {
+    pdf: Option<PersistentExtractorWorker>,
+    ocr: Option<PersistentExtractorWorker>,
+}
+
+impl ContentWorkerPool {
+    fn for_session(coverage: &Coverage, ocr_enabled: bool) -> Self {
+        let pdf = if coverage.scope.pdf_helper_policy == Some(PdfHelperPolicy::Bundled) {
+            resolve_bundled_helper("LumenPdfExtractor").map(|(exe, stamp)| {
+                PersistentExtractorWorker::new(
+                    exe,
+                    vec!["--pages-v1".into(), "--batch".into()],
+                    Some(stamp),
+                    PDF_BATCH_MAX_RESPONSE_BYTES,
+                    Duration::from_secs(15),
+                )
+            })
+        } else {
+            None
+        };
+        let ocr = if ocr_enabled {
+            resolve_bundled_helper("LumenImageOcrExtractor").map(|(exe, stamp)| {
+                PersistentExtractorWorker::new(
+                    exe,
+                    vec!["--batch".into()],
+                    Some(stamp),
+                    OCR_BATCH_MAX_RESPONSE_BYTES,
+                    Duration::from_secs(30),
+                )
+            })
+        } else {
+            None
+        };
+        Self { pdf, ocr }
+    }
+
+    fn has_pdf(&self) -> bool {
+        self.pdf.as_ref().is_some_and(|w| w.batch_supported)
+    }
+
+    fn has_ocr(&self) -> bool {
+        self.ocr.as_ref().is_some_and(|w| w.batch_supported)
+    }
+
+    fn extract_pdf_local(&mut self, path: &Path, meta: &fs::Metadata) -> Result<PoolOutcome> {
+        let Some(worker) = self.pdf.as_mut() else {
+            return Ok(PoolOutcome::FallbackSingleShot);
+        };
+        if !meta.is_file()
+            || platform::availability(path, meta) == "placeholder"
+            || meta.len() > PDF_MAX_INPUT_BYTES
+        {
+            return Ok(PoolOutcome::Extracted(Err(anyhow::anyhow!(
+                "PDF exceeded size limit or is not resident"
+            ))));
+        }
+        let expected_stamp = crate::index::stamp(meta);
+        let bytes =
+            match platform::read_local_checked(path, PDF_MAX_INPUT_BYTES, Some(&expected_stamp)) {
+                Ok(b) => b,
+                Err(err) => return Ok(PoolOutcome::Extracted(Err(err))),
+            };
+        match worker.extract_bytes(&bytes, None) {
+            Ok(BatchWorkerReply::Ok(json)) => Ok(PoolOutcome::Extracted(parse_pages(&json))),
+            Ok(BatchWorkerReply::Rejected(_)) => Ok(PoolOutcome::Extracted(Err(anyhow::anyhow!(
+                "PDF batch extractor rejected file"
+            )))),
+            Ok(BatchWorkerReply::UnsupportedBatch) => Ok(PoolOutcome::FallbackSingleShot),
+            Err(err) => Ok(PoolOutcome::Extracted(Err(err))),
+        }
+    }
+
+    fn extract_ocr_local(&mut self, path: &Path, meta: &fs::Metadata) -> Result<PoolOutcome> {
+        let Some(worker) = self.ocr.as_mut() else {
+            return Ok(PoolOutcome::FallbackSingleShot);
+        };
+        if !meta.is_file()
+            || platform::availability(path, meta) == "placeholder"
+            || meta.len() > crate::image_decode::MAX_FILE_BYTES
+        {
+            return Ok(PoolOutcome::Extracted(Err(anyhow::anyhow!(
+                "image exceeded size limit or is not resident"
+            ))));
+        }
+        let expected_stamp = crate::index::stamp(meta);
+        let bytes = match platform::read_local_checked(
+            path,
+            crate::image_decode::MAX_FILE_BYTES,
+            Some(&expected_stamp),
+        ) {
+            Ok(b) => b,
+            Err(err) => return Ok(PoolOutcome::Extracted(Err(err))),
+        };
+        match worker.extract_bytes(&bytes, None) {
+            Ok(BatchWorkerReply::Ok(text)) => Ok(PoolOutcome::Extracted(
+                String::from_utf8(text)
+                    .map(|body| Extracted {
+                        body,
+                        pages: Vec::new(),
+                    })
+                    .map_err(Into::into),
+            )),
+            Ok(BatchWorkerReply::Rejected(_)) => Ok(PoolOutcome::Extracted(Err(anyhow::anyhow!(
+                "OCR batch extractor rejected image"
+            )))),
+            Ok(BatchWorkerReply::UnsupportedBatch) => Ok(PoolOutcome::FallbackSingleShot),
+            Err(err) => Ok(PoolOutcome::Extracted(Err(err))),
+        }
+    }
 }
 
 fn has_io_error(error: &anyhow::Error, kind: ErrorKind) -> bool {
@@ -1001,17 +1727,33 @@ pub(super) fn parse_pages(bytes: &[u8]) -> Result<Extracted> {
         );
         previous = page.page;
         let start = output.body.len();
-        ensure!(
-            start + page.text.len() < MAX_DOCUMENT as usize,
-            "PDF output exceeded text limit"
-        );
-        output.body.push_str(&page.text);
+        let remaining = (MAX_DOCUMENT as usize).saturating_sub(start + 1);
+        if remaining == 0 {
+            break;
+        }
+        let slice = if page.text.len() <= remaining {
+            page.text.as_str()
+        } else {
+            let mut cut = remaining.min(page.text.len());
+            while cut > 0 && !page.text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let prefix = page.text[..cut].trim_end();
+            if prefix.is_empty() {
+                break;
+            }
+            prefix
+        };
+        output.body.push_str(slice);
         output.pages.push(PageSpan {
             number: page.page,
             start,
             end: output.body.len(),
         });
         output.body.push('\n');
+        if page.text.len() > remaining {
+            break;
+        }
     }
     Ok(output)
 }

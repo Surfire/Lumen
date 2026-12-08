@@ -6,7 +6,11 @@ use crate::{
     local_openai::{LocalOpenAiConfig, LocalOpenAiWorker, canonical_model_prefix},
     model::{Role, Unencodable},
     open_write, read_document_stamp, row_hit, saved_index_scope,
-    vector::{Matrix, MatrixCache, adaptive_floor, pack},
+    vector::{
+        DeltaOutcome, DeltaWatermark, Matrix, QuantizedMatrix, QuantizedMatrixCache, SidecarRow,
+        adaptive_floor, dot_blob_f32, fnv1a_64, pack, quantized_row_bytes, read_i64_le,
+        read_sidecar_str, read_u64_le, sidecar_path_for, write_sidecar_str,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -18,9 +22,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CHUNK_CHARS: usize = 480;
-const EARLIEST_BREAK: usize = 300;
-const MAX_DOCUMENT_CHUNKS: usize = 128;
+const CHUNK_CHARS: usize = 512;
+const OVERLAP_CHARS: usize = 96;
+const EARLIEST_BREAK: usize = 320;
+const MAX_DOCUMENT_CHUNKS: usize = 512;
 const LOW_RAM_MIN_TEXT_VECTOR_BYTES: u64 = 32 * 1024 * 1024;
 const LOW_RAM_MAX_TEXT_VECTOR_BYTES: u64 = 64 * 1024 * 1024;
 const BALANCED_MAX_TEXT_VECTOR_BYTES: u64 = 512 * 1024 * 1024;
@@ -1603,7 +1608,7 @@ pub type SemanticSearchSession = GemmaSearchSession;
 pub struct GemmaSearchSession {
     conn: Connection,
     worker: GemmaQuery,
-    matrix: MatrixCache<Paragraph>,
+    matrix: QuantizedMatrixCache<Paragraph>,
     /// Present when the Gemma image projector is installed: stored image
     /// vectors are blended into unified semantic results for built-in Gemma,
     /// and queried independently via `search_images` for Local OpenAI sessions.
@@ -1670,7 +1675,7 @@ impl GemmaSearchSession {
         Ok(Self {
             conn,
             worker: GemmaQuery::Worker(worker),
-            matrix: MatrixCache::default(),
+            matrix: QuantizedMatrixCache::default(),
             images: has_projector.then(Default::default),
         })
     }
@@ -1714,7 +1719,7 @@ impl GemmaSearchSession {
                 dims,
                 image_backend,
             },
-            matrix: MatrixCache::default(),
+            matrix: QuantizedMatrixCache::default(),
             images,
         })
     }
@@ -1751,7 +1756,7 @@ impl GemmaSearchSession {
                 dims,
                 image_backend,
             },
-            matrix: MatrixCache::default(),
+            matrix: QuantizedMatrixCache::default(),
             images: has_projector.then(Default::default),
         })
     }
@@ -1777,7 +1782,7 @@ impl GemmaSearchSession {
             + self
                 .images
                 .as_ref()
-                .map_or(0, crate::vector::MatrixCache::approx_bytes)
+                .map_or(0, QuantizedMatrixCache::approx_bytes)
     }
 
     pub fn search(&mut self, query: &str, limit: usize) -> Result<Vec<Hit>> {
@@ -1949,7 +1954,7 @@ pub(crate) fn vector_limit_for_memory(dimensions: i64, ram_bytes: u64) -> i64 {
             (ram_bytes / 40).clamp(MIN_TEXT_VECTOR_BYTES, MAX_TEXT_VECTOR_BYTES)
         }
     };
-    let bytes_per_vec = (dimensions as u64).saturating_mul(2).max(16);
+    let bytes_per_vec = (quantized_row_bytes(dimensions as usize) as u64).max(16);
     (budget / bytes_per_vec) as i64
 }
 
@@ -2487,7 +2492,7 @@ pub(super) fn search(
             query,
             limit,
             &mut GemmaQuery::Worker(model.start()?),
-            &mut MatrixCache::default(),
+            &mut QuantizedMatrixCache::default(),
         );
     }
     if let ModelBackend::LocalOpenAi(config) = model {
@@ -2514,7 +2519,7 @@ pub(super) fn search(
                 dims,
                 &vector,
                 limit,
-                &mut MatrixCache::default(),
+                &mut QuantizedMatrixCache::default(),
             )
         });
     }
@@ -2549,7 +2554,7 @@ pub(super) fn search(
         })?;
         rank(
             snapshot,
-            &matrix,
+            &matrix.rows,
             matrix.scores(&vector),
             limit,
             encoder.match_reason(),
@@ -2563,7 +2568,7 @@ fn search_gemma(
     query: &str,
     limit: usize,
     worker: &mut GemmaQuery,
-    matrix: &mut MatrixCache<Paragraph>,
+    matrix: &mut QuantizedMatrixCache<Paragraph>,
 ) -> Result<Vec<Hit>> {
     let vector = match worker.encode(query) {
         Ok(vector) => vector,
@@ -2583,6 +2588,28 @@ struct Paragraph {
     chunk: i64,
     path: Box<str>,
     bytes: usize,
+}
+
+impl SidecarRow for Paragraph {
+    fn write_sidecar(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.document.to_le_bytes());
+        out.extend_from_slice(&self.chunk.to_le_bytes());
+        out.extend_from_slice(&(self.bytes as u64).to_le_bytes());
+        write_sidecar_str(out, &self.path);
+    }
+
+    fn read_sidecar(cur: &mut &[u8]) -> Option<Self> {
+        let document = read_i64_le(cur)?;
+        let chunk = read_i64_le(cur)?;
+        let bytes = usize::try_from(read_u64_le(cur)?).ok()?;
+        let path = read_sidecar_str(cur)?;
+        Some(Self {
+            document,
+            chunk,
+            path,
+            bytes,
+        })
+    }
 }
 
 fn load_paragraphs(
@@ -2615,6 +2642,113 @@ fn load_paragraphs(
     Ok(matrix)
 }
 
+fn load_quantized_paragraphs(
+    snapshot: &Connection,
+    dims: usize,
+    model_id: &str,
+    allows: impl Fn(&Path) -> bool,
+) -> Result<(QuantizedMatrix<Paragraph>, DeltaWatermark)> {
+    let mut matrix = QuantizedMatrix::new(dims);
+    let mut watermark = DeltaWatermark::default();
+    let sql = format!(
+        "SELECT c.document_id,c.id,i.path,v.vector,c.end_byte-c.start_byte \
+         {GEMMA_LIVE} AND {GEMMA_VECTOR} AND i.kind='file' ORDER BY v.chunk_id ASC"
+    );
+    let mut statement = snapshot.prepare_cached(&sql)?;
+    let mut rows = statement.query(params![model_id, vector_bytes(dims)])?;
+    while let Some(row) = rows.next()? {
+        let chunk_id: i64 = row.get(1)?;
+        watermark.sql_count_le += 1;
+        watermark.sql_sum_le = watermark.sql_sum_le.wrapping_add(chunk_id);
+        let path = row.get_ref(2)?.as_str()?;
+        if !allows(Path::new(path)) {
+            continue;
+        }
+        let bytes = row.get::<_, i64>(4)?.max(0) as usize;
+        let meta = Paragraph {
+            document: row.get(0)?,
+            chunk: chunk_id,
+            path: path.into(),
+            bytes,
+        };
+        ensure!(
+            matrix.push_with_id(chunk_id, meta, row.get_ref(3)?.as_blob()?),
+            "invalid stored paragraph vector"
+        );
+    }
+    Ok((matrix, watermark))
+}
+
+fn try_append_quantized_paragraphs(
+    snapshot: &Connection,
+    model_id: &str,
+    dims: usize,
+    scope: &Scope,
+    matrix: &mut QuantizedMatrix<Paragraph>,
+    watermark: &mut DeltaWatermark,
+) -> Result<DeltaOutcome> {
+    let max_id = matrix.max_row_id();
+    let agg_sql = format!(
+        "SELECT count(*) FILTER (WHERE v.chunk_id <= ?3), \
+                coalesce(sum(v.chunk_id) FILTER (WHERE v.chunk_id <= ?3), 0), \
+                count(*) FILTER (WHERE v.chunk_id > ?3) \
+         {GEMMA_LIVE} AND {GEMMA_VECTOR} AND i.kind='file'"
+    );
+    let (count_le, sum_le, count_gt): (i64, i64, i64) = snapshot
+        .prepare_cached(&agg_sql)?
+        .query_row(params![model_id, vector_bytes(dims), max_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if count_le != watermark.sql_count_le || sum_le != watermark.sql_sum_le || count_gt <= 0 {
+        return Ok(DeltaOutcome::NeedFullReload);
+    }
+
+    let delta_sql = format!(
+        "SELECT c.document_id,c.id,i.path,v.vector,c.end_byte-c.start_byte \
+         {GEMMA_LIVE} AND {GEMMA_VECTOR} AND i.kind='file' AND v.chunk_id > ?3 \
+         ORDER BY v.chunk_id ASC"
+    );
+    let mut stmt = snapshot.prepare_cached(&delta_sql)?;
+    let mut rows = stmt.query(params![model_id, vector_bytes(dims), max_id])?;
+    let mut batch: Vec<(i64, Paragraph, Vec<u8>)> = Vec::new();
+    let mut added_sql_count = 0_i64;
+    let mut added_sql_sum = 0_i64;
+    while let Some(row) = rows.next()? {
+        let chunk_id: i64 = row.get(1)?;
+        added_sql_count += 1;
+        added_sql_sum = added_sql_sum.wrapping_add(chunk_id);
+        let path = row.get_ref(2)?.as_str()?;
+        if !paragraph_path_allowed(scope, Path::new(path)) {
+            continue;
+        }
+        let bytes = row.get::<_, i64>(4)?.max(0) as usize;
+        let meta = Paragraph {
+            document: row.get(0)?,
+            chunk: chunk_id,
+            path: path.into(),
+            bytes,
+        };
+        let blob = row.get_ref(3)?.as_blob()?.to_vec();
+        batch.push((chunk_id, meta, blob));
+    }
+    let expected = batch.len();
+    let appended = matrix.append_rows(batch);
+    ensure!(appended == expected, "invalid stored paragraph vector");
+    watermark.sql_count_le += added_sql_count;
+    watermark.sql_sum_le = watermark.sql_sum_le.wrapping_add(added_sql_sum);
+    Ok(DeltaOutcome::Applied(appended))
+}
+
+fn scope_fingerprint(model_id: &str, scope_raw: Option<&str>) -> u64 {
+    let mut buf = Vec::with_capacity(model_id.len() + 1 + scope_raw.map_or(0, str::len));
+    buf.extend_from_slice(model_id.as_bytes());
+    buf.push(0);
+    if let Some(raw) = scope_raw {
+        buf.extend_from_slice(raw.as_bytes());
+    }
+    fnv1a_64(&buf)
+}
+
 fn paragraph_path_allowed(scope: &Scope, path: &Path) -> bool {
     let filter = &scope.content_filter;
     let filter_roots = scope.content_roots.as_deref().unwrap_or(&scope.roots);
@@ -2638,7 +2772,7 @@ fn rank_gemma(
     snapshot: &Connection,
     query: &[f32],
     limit: usize,
-    cache: &mut MatrixCache<Paragraph>,
+    cache: &mut QuantizedMatrixCache<Paragraph>,
 ) -> Result<Vec<Hit>> {
     rank_model(snapshot, gemma::ID, gemma::DIMENSIONS, query, limit, cache)
 }
@@ -2649,35 +2783,54 @@ fn rank_model(
     dims: usize,
     query: &[f32],
     limit: usize,
-    cache: &mut MatrixCache<Paragraph>,
+    cache: &mut QuantizedMatrixCache<Paragraph>,
 ) -> Result<Vec<Hit>> {
     ensure!(
         query.len() == dims,
         "stored and query embedding dimensions differ ({} vs {dims})",
         query.len()
     );
-    let matrix = cache.get_for_bucket(snapshot, "vec_generation", |snapshot| {
-        let Some(scope) = saved_index_scope(snapshot)?.filter(|scope| scope.documents) else {
-            return Ok(Matrix::new(dims));
-        };
-        if !has_gemma_store(snapshot)? {
-            return Ok(Matrix::new(dims));
-        }
-        load_paragraphs(
-            snapshot,
-            dims,
-            &format!("SELECT c.document_id,c.id,i.path,v.vector,c.end_byte-c.start_byte {GEMMA_LIVE} AND {GEMMA_VECTOR} AND i.kind='file'"),
-            params![model_id, vector_bytes(dims)],
-            |path| paragraph_path_allowed(&scope, path),
-        )
-    })?;
+    let (scope_raw, docs_enabled) = scope_state(snapshot)?;
+    let scope_hash = scope_fingerprint(model_id, scope_raw.as_deref());
+    let sidecar = sidecar_path_for(snapshot, model_id);
+    let matrix = cache.get_or_update(
+        snapshot,
+        "vec_generation",
+        model_id,
+        dims,
+        scope_hash,
+        sidecar.as_deref(),
+        |snapshot, matrix, watermark| {
+            if !docs_enabled || !has_gemma_store(snapshot)? {
+                return Ok(DeltaOutcome::NeedFullReload);
+            }
+            let Some(scope) = saved_index_scope(snapshot)?.filter(|s| s.documents) else {
+                return Ok(DeltaOutcome::NeedFullReload);
+            };
+            try_append_quantized_paragraphs(snapshot, model_id, dims, &scope, matrix, watermark)
+        },
+        |snapshot| {
+            if !docs_enabled || !has_gemma_store(snapshot)? {
+                return Ok((QuantizedMatrix::new(dims), DeltaWatermark::default()));
+            }
+            let Some(scope) = saved_index_scope(snapshot)?.filter(|s| s.documents) else {
+                return Ok((QuantizedMatrix::new(dims), DeltaWatermark::default()));
+            };
+            load_quantized_paragraphs(snapshot, dims, model_id, |path| {
+                paragraph_path_allowed(&scope, path)
+            })
+        },
+    )?;
+
     let mut substantive_docs = std::collections::HashSet::new();
     for row in &matrix.rows {
         if row.bytes >= GEMMA_MIN_CHUNK_BYTES {
             substantive_docs.insert(row.document);
         }
     }
-    let scores: Vec<f32> = matrix
+
+    // Stage 1: Fast quantized Int8 SIMD scoring over the compact in-RAM matrix.
+    let mut scores: Vec<f32> = matrix
         .rows
         .iter()
         .zip(matrix.scores(query))
@@ -2689,6 +2842,7 @@ fn rank_model(
             }
         })
         .collect();
+
     let finite_count = scores.iter().filter(|s| s.is_finite()).count();
     let (corpus_min_cosine, z_threshold) = if model_id == gemma::ID {
         (GEMMA_CORPUS_MIN_COSINE, GEMMA_Z_THRESHOLD)
@@ -2700,10 +2854,41 @@ fn rank_model(
     } else {
         GEMMA_MIN_COSINE
     };
+    let stage1_floor = adaptive_floor(&scores, min_cosine, z_threshold);
+
+    // Stage 2: Exact f16/f32 dot-product rescore for top shortlist candidates from SQLite PK.
+    let shortlist_cap = (limit.saturating_mul(16)).clamp(64, 256).min(scores.len());
+    let mut shortlist: Vec<(usize, f32)> = scores
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.is_finite() && (scores.len() <= 64 || f64::from(**s) >= stage1_floor - 0.04)
+        })
+        .map(|(idx, &s)| (idx, s))
+        .collect();
+    if shortlist.len() > shortlist_cap {
+        shortlist.select_nth_unstable_by(shortlist_cap - 1, |a, b| b.1.total_cmp(&a.1));
+        shortlist.truncate(shortlist_cap);
+    }
+    if !shortlist.is_empty() && has_gemma_store(snapshot)? {
+        let mut exact_stmt = snapshot
+            .prepare_cached("SELECT vector FROM semantic_vector WHERE model=?1 AND chunk_id=?2")?;
+        for (idx, _) in shortlist {
+            let chunk_id = matrix.rows[idx].chunk;
+            if let Ok(Some(blob)) = exact_stmt
+                .query_row(params![model_id, chunk_id], |r| r.get::<_, Vec<u8>>(0))
+                .optional()
+                && let Some(exact) = dot_blob_f32(&blob, query)
+            {
+                scores[idx] = exact;
+            }
+        }
+    }
+
     let floor = adaptive_floor(&scores, min_cosine, z_threshold);
     rank(
         snapshot,
-        matrix,
+        &matrix.rows,
         scores,
         limit,
         "semantic_candidate",
@@ -2711,16 +2896,113 @@ fn rank_model(
     )
 }
 
+/// Default Reciprocal Rank Fusion smoothing constant (`1 / (k + rank)`).
+pub(crate) const DEFAULT_RRF_K: f64 = 60.0;
+
+/// Fuse two ranked key lists (lexical + dense semantic) via weighted Reciprocal Rank Fusion:
+/// `score(key) = lex_weight / (k + lex_rank) + vec_weight / (k + vec_rank)` (1-based ranks).
+/// Returns `(key, fused_score)` sorted by score DESC, preferring lexical matches on exact ties.
+pub(crate) fn fuse_rrf_keys<K: Eq + std::hash::Hash + Ord + Clone>(
+    lexical: &[K],
+    semantic: &[K],
+    k: f64,
+    lex_weight: f64,
+    vec_weight: f64,
+) -> Vec<(K, f64)> {
+    let k = k.max(1.0);
+    let mut scores: HashMap<K, (f64, bool, usize)> =
+        HashMap::with_capacity(lexical.len().saturating_add(semantic.len()));
+    for (idx, key) in lexical.iter().enumerate() {
+        let contrib = lex_weight / (k + (idx + 1) as f64);
+        let entry = scores.entry(key.clone()).or_insert((0.0, false, idx));
+        entry.0 += contrib;
+        entry.1 = true;
+    }
+    for (idx, key) in semantic.iter().enumerate() {
+        let contrib = vec_weight / (k + (idx + 1) as f64);
+        let entry = scores
+            .entry(key.clone())
+            .or_insert((0.0, false, lexical.len() + idx));
+        entry.0 += contrib;
+    }
+    let mut ranked: Vec<(K, f64, bool, usize)> = scores
+        .into_iter()
+        .map(|(key, (score, in_lex, first_rank))| (key, score, in_lex, first_rank))
+        .collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked.into_iter().map(|(k, s, _, _)| (k, s)).collect()
+}
+
+/// Fuse lexical (`Hit`) and dense semantic (`Hit`) result lists via Reciprocal Rank Fusion
+/// (`1 / (k + rank)`), deduplicating by `path` and boosting dual-evidence hits.
+/// Ready for `Mode::All` hybrid wiring in Wave 2.
+#[allow(dead_code)]
+pub(crate) fn fuse_hybrid_rrf(
+    lexical: Vec<Hit>,
+    semantic: Vec<Hit>,
+    limit: usize,
+    k: f64,
+) -> Vec<Hit> {
+    if limit == 0 || (lexical.is_empty() && semantic.is_empty()) {
+        return Vec::new();
+    }
+    let k = k.max(1.0);
+    let mut by_path: HashMap<String, Hit> =
+        HashMap::with_capacity(lexical.len().saturating_add(semantic.len()));
+    let mut lex_keys: Vec<String> = Vec::with_capacity(lexical.len());
+    let mut sem_keys: Vec<String> = Vec::with_capacity(semantic.len());
+    let mut seen_lex = std::collections::HashSet::with_capacity(lexical.len());
+    let mut seen_sem = std::collections::HashSet::with_capacity(semantic.len());
+
+    for hit in lexical {
+        if seen_lex.insert(hit.path.clone()) {
+            lex_keys.push(hit.path.clone());
+            by_path.insert(hit.path.clone(), hit);
+        }
+    }
+    for hit in semantic {
+        if seen_sem.insert(hit.path.clone()) {
+            sem_keys.push(hit.path.clone());
+            by_path
+                .entry(hit.path.clone())
+                .and_modify(|existing| {
+                    if existing.snippet.is_none() {
+                        existing.snippet = hit.snippet.clone();
+                    }
+                    if existing.pdf_page.is_none() {
+                        existing.pdf_page = hit.pdf_page;
+                    }
+                })
+                .or_insert(hit);
+        }
+    }
+
+    let fused = fuse_rrf_keys(&lex_keys, &sem_keys, k, 1.0, 1.0);
+    let mut out = Vec::with_capacity(limit.min(fused.len()));
+    for (path, score) in fused.into_iter().take(limit) {
+        if let Some(mut hit) = by_path.remove(&path) {
+            hit.score = Some(score);
+            out.push(hit);
+        }
+    }
+    out
+}
+
 fn rank(
     snapshot: &Connection,
-    matrix: &Matrix<Paragraph>,
+    rows: &[Paragraph],
     scores: impl IntoIterator<Item = f32>,
     limit: usize,
     reason: &str,
     includes: impl Fn(f32) -> bool,
 ) -> Result<Vec<Hit>> {
     let mut best = HashMap::<i64, (f32, &Paragraph)>::new();
-    for (row, score) in matrix.rows.iter().zip(scores) {
+    for (row, score) in rows.iter().zip(scores) {
         if score.is_finite()
             && includes(score)
             && best.get(&row.document).is_none_or(|(prior, meta)| {
@@ -2772,7 +3054,17 @@ fn rank(
     Ok(hits)
 }
 
-fn chunk_ranges(body: &str) -> Vec<Range<usize>> {
+fn is_heading_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && trimmed
+            .as_bytes()
+            .get(hashes)
+            .is_some_and(|&b| b == b' ' || b == b'\t')
+}
+
+pub(crate) fn chunk_ranges(body: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut offset = 0;
     let mut paragraph_start = 0;
@@ -2780,6 +3072,9 @@ fn chunk_ranges(body: &str) -> Vec<Range<usize>> {
         if line.trim().is_empty() {
             split_paragraph(&body[paragraph_start..offset], paragraph_start, &mut ranges);
             paragraph_start = offset + line.len();
+        } else if is_heading_line(line) && paragraph_start < offset {
+            split_paragraph(&body[paragraph_start..offset], paragraph_start, &mut ranges);
+            paragraph_start = offset;
         }
         offset += line.len();
     }
@@ -2798,12 +3093,15 @@ fn sample_ranges(ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
         .collect()
 }
 
-fn split_paragraph(mut text: &str, mut offset: usize, ranges: &mut Vec<Range<usize>>) {
-    while !text.is_empty() {
-        let mut boundary = text.len();
+fn split_paragraph(text: &str, base_offset: usize, ranges: &mut Vec<Range<usize>>) {
+    let mut pos = 0usize;
+    let mut last_emitted_start: Option<usize> = ranges.last().map(|r| r.start);
+    while pos < text.len() {
+        let rem = &text[pos..];
+        let mut boundary = rem.len();
         let mut sentence = None;
         let mut word = None;
-        for (count, (byte, ch)) in text.char_indices().enumerate() {
+        for (count, (byte, ch)) in rem.char_indices().enumerate() {
             if count == CHUNK_CHARS {
                 boundary = sentence.or(word).unwrap_or(byte);
                 break;
@@ -2817,14 +3115,62 @@ fn split_paragraph(mut text: &str, mut offset: usize, ranges: &mut Vec<Range<usi
                 }
             }
         }
-        let chunk = &text[..boundary];
+        let chunk = &rem[..boundary];
         let end = chunk.trim_end().len();
         let start = chunk.len() - chunk.trim_start().len();
         if start < end {
-            ranges.push(offset + start..offset + end);
+            let abs_start = base_offset + pos + start;
+            let abs_end = base_offset + pos + end;
+            if last_emitted_start.is_none_or(|prev| abs_start > prev) {
+                ranges.push(abs_start..abs_end);
+                last_emitted_start = Some(abs_start);
+            }
         }
-        offset += boundary;
-        text = &text[boundary..];
+        let next_end = pos + boundary;
+        if next_end >= text.len() {
+            break;
+        }
+        // Step back by OVERLAP_CHARS characters from `next_end` while guaranteeing
+        // strictly increasing UTF-8 `start_byte` offsets per document (INV-47).
+        let mut next_pos = text[pos..next_end]
+            .char_indices()
+            .rev()
+            .nth(OVERLAP_CHARS.saturating_sub(1))
+            .map_or(next_end, |(rel, _)| pos + rel);
+        if next_pos > pos && next_pos < next_end {
+            let mut window_limit = (next_pos + 24).min(next_end);
+            while window_limit < next_end && !text.is_char_boundary(window_limit) {
+                window_limit += 1;
+            }
+            if let Some(ws_rel) = text[next_pos..window_limit].find(char::is_whitespace) {
+                let after_ws = next_pos
+                    + ws_rel
+                    + text[next_pos + ws_rel..]
+                        .chars()
+                        .next()
+                        .map_or(0, char::len_utf8);
+                if after_ws > pos && after_ws < next_end {
+                    next_pos = after_ws;
+                }
+            }
+        }
+        let min_advance = pos + rem.chars().next().map_or(1, char::len_utf8);
+        if next_pos <= pos {
+            next_pos = min_advance.min(next_end);
+        }
+        if let Some(prev) = last_emitted_start {
+            while next_pos < next_end {
+                let lead = text[next_pos..].len() - text[next_pos..].trim_start().len();
+                if base_offset + next_pos + lead > prev {
+                    break;
+                }
+                next_pos += text[next_pos..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        if next_pos >= text.len() {
+            break;
+        }
+        pos = next_pos;
     }
 }
 
@@ -2941,7 +3287,7 @@ mod tests {
         let mut without_projector = GemmaSearchSession {
             conn: crate::open_read(&database).unwrap(),
             worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: MatrixCache::default(),
+            matrix: QuantizedMatrixCache::default(),
             images: None,
         };
         assert!(
@@ -2954,7 +3300,7 @@ mod tests {
         let mut with_projector = GemmaSearchSession {
             conn: crate::open_read(&database).unwrap(),
             worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: MatrixCache::default(),
+            matrix: QuantizedMatrixCache::default(),
             images: Some(Default::default()),
         };
         let hits = with_projector.search_images("sunset beach", 10).unwrap();
@@ -3068,7 +3414,7 @@ mod tests {
         let mut session = GemmaSearchSession {
             conn: crate::open_read(&database).unwrap(),
             worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: MatrixCache::default(),
+            matrix: QuantizedMatrixCache::default(),
             images: None,
         };
         let lookup = |session: &mut GemmaSearchSession| {
@@ -3263,51 +3609,62 @@ mod tests {
 
         let single_paragraph = "句".repeat(CHUNK_CHARS * 3 + 1);
         let spans = chunk_ranges(&single_paragraph);
-        assert_eq!(spans.len(), 4);
-        assert_eq!(
-            spans.iter().map(|r| r.len()).sum::<usize>(),
-            single_paragraph.len()
-        );
+        assert!(spans.len() >= 4);
+        assert_eq!(spans.first().unwrap().start, 0);
+        assert_eq!(spans.last().unwrap().end, single_paragraph.len());
+        for pair in spans.windows(2) {
+            assert!(
+                pair[1].start > pair[0].start && pair[1].start < pair[0].end,
+                "overlapping chunks must advance start strictly while overlapping prior window: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+            assert!(single_paragraph.get(pair[0].clone()).is_some());
+            assert!(single_paragraph.get(pair[1].clone()).is_some());
+        }
         const GIB: u64 = 1024 * 1024 * 1024;
+        let b512 = quantized_row_bytes(512) as u64;
+        let b768 = quantized_row_bytes(768) as u64;
+        let b4096 = quantized_row_bytes(4096) as u64;
         assert_eq!(vector_limit_for_memory(0, 16 * GIB), 0);
         assert_eq!(vector_limit_for_memory(-768, 16 * GIB), 0);
         assert_eq!(
             vector_limit_for_memory(512, 2 * GIB),
-            (LOW_RAM_MIN_TEXT_VECTOR_BYTES / (512 * 2)) as i64
+            (LOW_RAM_MIN_TEXT_VECTOR_BYTES / b512) as i64
         );
         assert_eq!(
             vector_limit_for_memory(512, 8 * GIB),
-            (LOW_RAM_MAX_TEXT_VECTOR_BYTES / (512 * 2)) as i64
+            (LOW_RAM_MAX_TEXT_VECTOR_BYTES / b512) as i64
         );
         assert_eq!(
             vector_limit_for_memory(768, 8 * GIB),
-            (LOW_RAM_MAX_TEXT_VECTOR_BYTES / (768 * 2)) as i64
+            (LOW_RAM_MAX_TEXT_VECTOR_BYTES / b768) as i64
         );
         assert_eq!(
             vector_limit_for_memory(768, 16 * GIB),
-            ((16 * GIB / 48) / (768 * 2)) as i64
+            ((16 * GIB / 48) / b768) as i64
         );
         assert_eq!(
             vector_limit_for_memory(4096, 16 * GIB),
-            ((16 * GIB / 48) / (4096 * 2)) as i64
+            ((16 * GIB / 48) / b4096) as i64
         );
         assert_eq!(
             vector_limit_for_memory(768, 32 * GIB),
-            (BALANCED_MAX_TEXT_VECTOR_BYTES / (768 * 2)) as i64
+            (BALANCED_MAX_TEXT_VECTOR_BYTES / b768) as i64
         );
         assert_eq!(
             vector_limit_for_memory(768, 64 * GIB),
-            (MAX_TEXT_VECTOR_BYTES / (768 * 2)) as i64
+            (MAX_TEXT_VECTOR_BYTES / b768) as i64
         );
         assert_eq!(
             vector_limit_for_memory(4096, 128 * GIB),
-            (MAX_TEXT_VECTOR_BYTES / (4096 * 2)) as i64
+            (MAX_TEXT_VECTOR_BYTES / b4096) as i64
         );
         assert_eq!(
             vector_limit_for_memory(768, 64 * GIB),
             vector_limit_for_memory(768, 128 * GIB)
         );
-        assert!(vector_limit(768) >= (LOW_RAM_MIN_TEXT_VECTOR_BYTES / (768 * 2)) as i64);
+        assert!(vector_limit(768) >= (LOW_RAM_MIN_TEXT_VECTOR_BYTES / b768) as i64);
     }
 
     #[test]
@@ -3599,7 +3956,7 @@ mod tests {
         let mut session = GemmaSearchSession {
             conn: crate::open_read(&database).unwrap(),
             worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: MatrixCache::default(),
+            matrix: QuantizedMatrixCache::default(),
             images: None,
         };
         let hits = session.search("临床受试者筛选", 12).unwrap();
@@ -4171,7 +4528,7 @@ mod tests {
                     v
                 })),
             },
-            matrix: MatrixCache::default(),
+            matrix: QuantizedMatrixCache::default(),
             images: Some(Default::default()),
         };
 
@@ -4574,7 +4931,7 @@ mod tests {
         let mut session = GemmaSearchSession {
             conn: crate::open_read(&database).unwrap(),
             worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: MatrixCache::default(),
+            matrix: QuantizedMatrixCache::default(),
             images: Some(Default::default()),
         };
 
@@ -4600,7 +4957,7 @@ mod tests {
                 )
                 .unwrap();
             if cold {
-                session.matrix = MatrixCache::default();
+                session.matrix = QuantizedMatrixCache::default();
                 session.images = Some(Default::default());
             } else {
                 assert_eq!(names(&mut session), ["doc.txt"]);
@@ -4721,7 +5078,7 @@ mod tests {
         let mut session = GemmaSearchSession {
             conn: crate::open_read(&database).unwrap(),
             worker: GemmaQuery::Fixture(Box::new(query_vector)),
-            matrix: MatrixCache::default(),
+            matrix: QuantizedMatrixCache::default(),
             images: None,
         };
         let hits = |session: &mut GemmaSearchSession| -> Vec<String> {

@@ -4,7 +4,13 @@
 //! or explicitly selected local resident files (`open_local_checked`), honoring
 //! `SF_DATALESS` / OneDrive placeholder boundaries and low-RAM byte caps.
 
-use crate::{Result, content, docx, index::DocumentKind, legacy_office, norm, pdf_text, platform};
+use crate::{
+    Result, content, docx,
+    index::DocumentKind,
+    legacy_office, norm, pdf_text, platform,
+    semantic::{DEFAULT_RRF_K, fuse_rrf_keys},
+    vector::{QuantizedMatrix, dot_blob_f32},
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
+use unicode_normalization::UnicodeNormalization;
 
 const DEFAULT_MAX_EXCERPTS: usize = 6;
 const MAX_EXCERPTS_PER_FILE: usize = 2;
@@ -563,23 +570,89 @@ fn is_en_stopword(w: &str) -> bool {
     )
 }
 
-/// Scores and extracts the highest-density excerpt window from `body` for `terms`.
-fn best_excerpt_window(body: &str, terms: &[String], max_chars: usize) -> (String, usize) {
-    let body_trimmed = body.trim();
-    if body_trimmed.is_empty() {
-        return (String::new(), 0);
+fn is_norm_starter(ch: char) -> bool {
+    ch.is_ascii()
+        || (!unicode_normalization::char::is_combining_mark(ch)
+            && !matches!(
+                ch,
+                '\u{1100}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FF}' | '\u{FF9E}' | '\u{FF9F}'
+            ))
+}
+
+/// Normalize `text` (NFKC + lowercase, identical to `crate::norm`) while recording exact
+/// `(norm_byte, orig_byte)` mappings at every UTF-8 starter boundary so offsets map cleanly
+/// back onto `text` even when NFKC expands or shrinks byte lengths (fullwidth, ligatures, CJK).
+fn normalize_with_offsets(text: &str) -> (String, Vec<(usize, usize)>) {
+    if text.is_ascii() {
+        return (text.to_ascii_lowercase(), Vec::new());
     }
-    let lowered = norm(body_trimmed);
-    let mut best_pos = 0usize;
+    let mut norm_buf = String::with_capacity(text.len());
+    let mut map: Vec<(usize, usize)> = Vec::new();
+    let mut cluster_start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if idx > cluster_start && is_norm_starter(ch) {
+            map.push((norm_buf.len(), cluster_start));
+            norm_buf.extend(text[cluster_start..idx].nfkc().flat_map(char::to_lowercase));
+            cluster_start = idx;
+        }
+    }
+    if cluster_start < text.len() {
+        map.push((norm_buf.len(), cluster_start));
+        norm_buf.extend(text[cluster_start..].nfkc().flat_map(char::to_lowercase));
+    }
+    map.push((norm_buf.len(), text.len()));
+    (norm_buf, map)
+}
+
+fn map_norm_byte_to_orig(text: &str, map: &[(usize, usize)], norm_byte: usize) -> usize {
+    if text.is_ascii() {
+        return norm_byte.min(text.len());
+    }
+    if map.is_empty() || norm_byte == 0 {
+        return 0;
+    }
+    let idx = map.partition_point(|&(nb, _)| nb <= norm_byte);
+    let orig = if idx == 0 { 0 } else { map[idx - 1].1 };
+    debug_assert!(text.is_char_boundary(orig));
+    orig
+}
+
+fn advance_chars_byte(s: &str, start_byte: usize, count: usize) -> usize {
+    debug_assert!(s.is_char_boundary(start_byte));
+    s[start_byte..]
+        .char_indices()
+        .nth(count)
+        .map_or(s.len(), |(rel, _)| start_byte + rel)
+}
+
+/// Scores and extracts the highest-density excerpt window from `body` for `terms`,
+/// returning `(excerpt, hit_count, start_byte, end_byte)` where `start_byte..end_byte`
+/// are exact valid UTF-8 char-boundary offsets on `body` (`&body[start_byte..end_byte] == excerpt`).
+pub(crate) fn best_excerpt_window_with_offsets(
+    body: &str,
+    terms: &[String],
+    max_chars: usize,
+) -> (String, usize, usize, usize) {
+    let lead_trimmed = body.len() - body.trim_start().len();
+    let body_trimmed = body.trim();
+    if body_trimmed.is_empty() || max_chars == 0 {
+        return (String::new(), 0, 0, 0);
+    }
+    let (lowered, offset_map) = normalize_with_offsets(body_trimmed);
+    let mut best_orig_pos = 0usize;
     let mut best_hits = 0usize;
 
     let mut positions: Vec<usize> = Vec::new();
     for term in terms {
+        if term.is_empty() {
+            continue;
+        }
         let mut offset = 0usize;
         let mut found_for_term = 0usize;
         while let Some(rel) = lowered[offset..].find(term.as_str()) {
             let abs = offset + rel;
-            positions.push(abs);
+            let orig = map_norm_byte_to_orig(body_trimmed, &offset_map, abs);
+            positions.push(orig);
             offset = abs + term.len().max(1);
             found_for_term += 1;
             if found_for_term >= 8 {
@@ -589,9 +662,9 @@ fn best_excerpt_window(body: &str, terms: &[String], max_chars: usize) -> (Strin
     }
     positions.sort_unstable();
 
-    // Pick the anchor position maximizing distinct/total term hits within a ~max_chars window.
+    // Pick the anchor position maximizing term hits within a `max_chars` character window on `body_trimmed`.
     for (idx, &start_pos) in positions.iter().enumerate() {
-        let window_end = start_pos.saturating_add(max_chars);
+        let window_end = advance_chars_byte(body_trimmed, start_pos, max_chars);
         let mut count = 1usize;
         for &next_pos in &positions[idx + 1..] {
             if next_pos <= window_end {
@@ -602,34 +675,51 @@ fn best_excerpt_window(body: &str, terms: &[String], max_chars: usize) -> (Strin
         }
         if count > best_hits {
             best_hits = count;
-            best_pos = start_pos;
+            best_orig_pos = start_pos;
         }
     }
 
-    // Center window around best_pos on safe UTF-8 char boundaries in `body_trimmed`.
-    let approx_ratio = if lowered.is_empty() {
-        0.0
+    // Center window around `best_orig_pos` using exact character counts on `body_trimmed`.
+    let lead_chars = max_chars / 3;
+    let mut start = if best_orig_pos == 0 || lead_chars == 0 {
+        0
     } else {
-        (best_pos as f64) / (lowered.len() as f64)
+        body_trimmed[..best_orig_pos]
+            .char_indices()
+            .rev()
+            .nth(lead_chars.saturating_sub(1))
+            .map_or(0, |(idx, _)| idx)
     };
-    let anchor_byte = ((body_trimmed.len() as f64) * approx_ratio) as usize;
-    let mut start = anchor_byte.saturating_sub(max_chars / 3);
-    while start > 0 && !body_trimmed.is_char_boundary(start) {
-        start -= 1;
-    }
     if start > 0 {
-        // Snap forward to next whitespace/newline if close, for cleaner readability.
-        if let Some(rel) = body_trimmed[start..].find(|c: char| c.is_whitespace())
-            && rel < 48
-        {
-            start += rel + 1;
-            while start < body_trimmed.len() && !body_trimmed.is_char_boundary(start) {
-                start += 1;
+        // Snap forward to next whitespace/newline if close and strictly before the match anchor.
+        let snap_limit = advance_chars_byte(body_trimmed, start, 48).min(best_orig_pos);
+        if let Some(rel) = body_trimmed[start..snap_limit].find(|c: char| c.is_whitespace()) {
+            let ws_len = body_trimmed[start + rel..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+            let snapped = start + rel + ws_len;
+            if snapped <= best_orig_pos && body_trimmed.is_char_boundary(snapped) {
+                start = snapped;
             }
         }
     }
-    let slice: String = body_trimmed[start..].chars().take(max_chars).collect();
-    (slice.trim().to_string(), best_hits)
+    let end = advance_chars_byte(body_trimmed, start, max_chars);
+    let raw_slice = &body_trimmed[start..end];
+    let trim_head = raw_slice.len() - raw_slice.trim_start().len();
+    let trimmed = raw_slice.trim();
+    let abs_start = lead_trimmed + start + trim_head;
+    let abs_end = abs_start + trimmed.len();
+    debug_assert!(body.is_char_boundary(abs_start));
+    debug_assert!(body.is_char_boundary(abs_end));
+    debug_assert_eq!(&body[abs_start..abs_end], trimmed);
+    (trimmed.to_string(), best_hits, abs_start, abs_end)
+}
+
+/// Scores and extracts the highest-density excerpt window from `body` for `terms`.
+fn best_excerpt_window(body: &str, terms: &[String], max_chars: usize) -> (String, usize) {
+    let (excerpt, hits, _, _) = best_excerpt_window_with_offsets(body, terms, max_chars);
+    (excerpt, hits)
 }
 
 /// Picks the highest-density PDF page for natural-language query terms (supports partial multi-term matches).
@@ -991,9 +1081,437 @@ struct CandidateExcerpt {
     mtime: i64,
 }
 
+struct SemanticDocMatch {
+    doc_id: i64,
+    path: String,
+    name: String,
+    body: String,
+    mtime: i64,
+    chunk_start: usize,
+    chunk_end: usize,
+}
+
+const MAX_RAG_VECTOR_SCAN_CHUNKS: usize = 20_000;
+const RAG_EXPLICIT_VEC_MIN_COSINE: f32 = 0.25;
+const RAG_PRF_VEC_MIN_COSINE: f32 = 0.72;
+const RAG_RRF_LEX_WEIGHT: f64 = 1.15;
+const RAG_RRF_VEC_WEIGHT: f64 = 1.0;
+
+fn has_semantic_vector_tables(conn: &Connection) -> bool {
+    content::has_table(conn, "semantic_vector").unwrap_or(false)
+        && content::has_table(conn, "semantic_chunk").unwrap_or(false)
+}
+
+fn infer_model_dims(model_id: &str) -> Option<usize> {
+    if model_id == crate::gemma::ID {
+        return Some(crate::gemma::DIMENSIONS);
+    }
+    let suffix = model_id.rsplit_once('@')?.1;
+    let dims: usize = suffix.parse().ok()?;
+    (8..=4096).contains(&dims).then_some(dims)
+}
+
+fn decode_stored_vector(model_id: &str, bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    if let Some(dims) = infer_model_dims(model_id) {
+        if bytes.len() == dims * 2 {
+            return Some(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| decode_half(u16::from_le_bytes(*b)))
+                    .collect(),
+            );
+        }
+        if bytes.len() == dims * 4 {
+            return Some(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect(),
+            );
+        }
+        return None;
+    }
+    // Default canonical storage format is packed IEEE-754 binary16 (2 bytes/dim).
+    Some(
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| decode_half(u16::from_le_bytes(*b)))
+            .collect(),
+    )
+}
+
+fn decode_half(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let fraction = u32::from(bits & 0x03ff);
+    let magnitude = match (bits >> 10) & 0x1f {
+        0 if fraction == 0 => 0,
+        0 => {
+            let shift = fraction.leading_zeros() - 21;
+            ((113 - shift) << 23) | (((fraction << shift) & 0x03ff) << 13)
+        }
+        31 => 0x7f800000 | (fraction << 13),
+        exponent => ((u32::from(exponent) + 112) << 23) | (fraction << 13),
+    };
+    f32::from_bits(sign | magnitude)
+}
+
+fn resolve_scope_vector_model(
+    conn: &Connection,
+    scope_prefix: &str,
+    dims: usize,
+    preferred: Option<&str>,
+) -> Option<String> {
+    if !has_semantic_vector_tables(conn) || dims == 0 {
+        return None;
+    }
+    let vec_bytes_f32 = (dims * 4) as i64;
+    if let Some(model) = preferred {
+        let exists: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM semantic_vector v
+                    JOIN semantic_chunk c ON c.id=v.chunk_id
+                    JOIN item i ON i.id=c.document_id
+                    WHERE v.model=?1
+                      AND i.availability IN ('local','provider_metadata_only')
+                      AND instr(i.searchable_path, ?2)=1
+                      AND typeof(v.vector)='blob'
+                      AND length(v.vector) IN (?3/2, ?3)
+                 )",
+            )
+            .and_then(|mut s| {
+                s.query_row(params![model, scope_prefix, vec_bytes_f32], |r| r.get(0))
+            })
+            .unwrap_or(false);
+        return exists.then(|| model.to_owned());
+    }
+    if dims == crate::gemma::DIMENSIONS {
+        let has_gemma: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM semantic_vector v
+                    JOIN semantic_chunk c ON c.id=v.chunk_id
+                    JOIN item i ON i.id=c.document_id
+                    WHERE v.model=?1
+                      AND i.availability IN ('local','provider_metadata_only')
+                      AND instr(i.searchable_path, ?2)=1
+                      AND typeof(v.vector)='blob'
+                      AND length(v.vector) IN (?3/2, ?3)
+                 )",
+            )
+            .and_then(|mut s| {
+                s.query_row(
+                    params![crate::gemma::ID, scope_prefix, vec_bytes_f32],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap_or(false);
+        if has_gemma {
+            return Some(crate::gemma::ID.to_owned());
+        }
+    }
+    conn.prepare_cached(
+        "SELECT v.model FROM semantic_vector v
+         JOIN semantic_chunk c ON c.id=v.chunk_id
+         JOIN item i ON i.id=c.document_id
+         WHERE i.availability IN ('local','provider_metadata_only')
+           AND instr(i.searchable_path, ?1)=1
+           AND typeof(v.vector)='blob'
+           AND length(v.vector) IN (?2/2, ?2)
+         LIMIT 1",
+    )
+    .and_then(|mut s| {
+        s.query_row(params![scope_prefix, vec_bytes_f32], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+    })
+    .ok()
+    .flatten()
+}
+
+/// Build an in-process Pseudo-Relevance Feedback (PRF) query vector from the top lexical
+/// hits when local `semantic_vector` entries exist and no explicit query vector was provided.
+fn build_prf_query_vector(conn: &Connection, seed_doc_ids: &[i64]) -> Option<(String, Vec<f32>)> {
+    if seed_doc_ids.is_empty() || !has_semantic_vector_tables(conn) {
+        return None;
+    }
+    let mut model_id: Option<String> = None;
+    let mut accum: Vec<f32> = Vec::new();
+    let mut count = 0usize;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT v.model, v.vector
+             FROM semantic_chunk c
+             JOIN semantic_vector v ON v.chunk_id=c.id
+             WHERE c.document_id=?1 AND typeof(v.vector)='blob'
+             ORDER BY c.id ASC
+             LIMIT 2",
+        )
+        .ok()?;
+    for &doc_id in seed_doc_ids.iter().take(1) {
+        let Ok(rows) = stmt.query_map([doc_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        }) else {
+            continue;
+        };
+        for (m, blob) in rows.flatten() {
+            if let Some(ref active) = model_id
+                && active != &m
+            {
+                continue;
+            }
+            let Some(vec) = decode_stored_vector(&m, &blob) else {
+                continue;
+            };
+            if accum.is_empty() {
+                model_id = Some(m);
+                accum = vec;
+                count = 1;
+            } else if accum.len() == vec.len() {
+                for (a, b) in accum.iter_mut().zip(&vec) {
+                    *a += *b;
+                }
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let norm = accum.iter().map(|&v| v * v).sum::<f32>().sqrt();
+    if !norm.is_finite() || norm <= 1e-6 {
+        return None;
+    }
+    for v in &mut accum {
+        *v /= norm;
+    }
+    Some((model_id?, accum))
+}
+
+fn retrieve_semantic_scope_matches(
+    conn: &Connection,
+    scope_prefix: &str,
+    model_id: &str,
+    query_vec: &[f32],
+    min_cosine: f32,
+    max_docs: usize,
+) -> Vec<SemanticDocMatch> {
+    let dims = query_vec.len();
+    if dims == 0 || max_docs == 0 || !has_semantic_vector_tables(conn) {
+        return Vec::new();
+    }
+    let vec_bytes_f32 = (dims * 4) as i64;
+    struct ChunkRow {
+        doc_id: i64,
+        chunk_id: i64,
+        start_byte: usize,
+        end_byte: usize,
+    }
+    let mut matrix = QuantizedMatrix::<ChunkRow>::new(dims);
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT c.document_id, c.id, c.start_byte, c.end_byte, v.vector
+         FROM semantic_vector v
+         JOIN semantic_chunk c ON c.id=v.chunk_id
+         JOIN item i ON i.id=c.document_id
+         WHERE v.model=?1
+           AND i.availability IN ('local','provider_metadata_only')
+           AND i.kind='file'
+           AND instr(i.searchable_path, ?2)=1
+           AND typeof(v.vector)='blob'
+           AND length(v.vector) IN (?3/2, ?3)
+         ORDER BY v.chunk_id ASC
+         LIMIT ?4",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut rows) = stmt.query(params![
+        model_id,
+        scope_prefix,
+        vec_bytes_f32,
+        MAX_RAG_VECTOR_SCAN_CHUNKS as i64
+    ]) else {
+        return Vec::new();
+    };
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(doc_id) = row.get::<_, i64>(0) else {
+            continue;
+        };
+        let Ok(chunk_id) = row.get::<_, i64>(1) else {
+            continue;
+        };
+        let Ok(start_byte) = row.get::<_, i64>(2) else {
+            continue;
+        };
+        let Ok(end_byte) = row.get::<_, i64>(3) else {
+            continue;
+        };
+        let Ok(blob_ref) = row.get_ref(4) else {
+            continue;
+        };
+        let Ok(blob) = blob_ref.as_blob() else {
+            continue;
+        };
+        matrix.push_with_id(
+            chunk_id,
+            ChunkRow {
+                doc_id,
+                chunk_id,
+                start_byte: start_byte.max(0) as usize,
+                end_byte: end_byte.max(0) as usize,
+            },
+            blob,
+        );
+    }
+    if matrix.is_empty() {
+        return Vec::new();
+    }
+    matrix.ensure_ivf();
+    let shortlist_k = (max_docs * 8).clamp(32, 128).min(matrix.len());
+    let mut exact_stmt = conn
+        .prepare_cached("SELECT vector FROM semantic_vector WHERE model=?1 AND chunk_id=?2")
+        .ok();
+    let top_chunks = matrix.two_stage_top_k(query_vec, shortlist_k, shortlist_k, |idx| {
+        let chunk_id = matrix.rows[idx].chunk_id;
+        let stmt = exact_stmt.as_mut()?;
+        let blob = stmt
+            .query_row(params![model_id, chunk_id], |r| r.get::<_, Vec<u8>>(0))
+            .optional()
+            .ok()??;
+        dot_blob_f32(&blob, query_vec)
+    });
+
+    let mut best_by_doc: HashMap<i64, (f32, usize, usize)> = HashMap::new();
+    for (idx, score) in top_chunks {
+        if !score.is_finite() || score < min_cosine {
+            continue;
+        }
+        let meta = &matrix.rows[idx];
+        best_by_doc
+            .entry(meta.doc_id)
+            .and_modify(|prior| {
+                if score > prior.0 {
+                    *prior = (score, meta.start_byte, meta.end_byte);
+                }
+            })
+            .or_insert((score, meta.start_byte, meta.end_byte));
+    }
+    let mut ranked_docs: Vec<(i64, f32, usize, usize)> = best_by_doc
+        .into_iter()
+        .map(|(doc_id, (score, s, e))| (doc_id, score, s, e))
+        .collect();
+    ranked_docs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked_docs.truncate(max_docs);
+
+    let Ok(mut doc_stmt) = conn.prepare_cached(
+        "SELECT i.path, i.display, d.body, coalesce(i.mtime, 0)
+         FROM item i JOIN document d ON d.id=i.id
+         WHERE i.id=?1 AND i.availability IN ('local','provider_metadata_only')",
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(ranked_docs.len());
+    for (doc_id, _, chunk_start, chunk_end) in ranked_docs {
+        if let Ok(Some((path, name, body, mtime))) = doc_stmt
+            .query_row([doc_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })
+            .optional()
+        {
+            out.push(SemanticDocMatch {
+                doc_id,
+                path,
+                name,
+                body,
+                mtime,
+                chunk_start,
+                chunk_end,
+            });
+        }
+    }
+    out
+}
+
+fn excerpt_around_byte_span(
+    body: &str,
+    chunk_start: usize,
+    chunk_end: usize,
+    max_chars: usize,
+) -> String {
+    if body.trim().is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let mut anchor = chunk_start.min(body.len());
+    while anchor > 0 && !body.is_char_boundary(anchor) {
+        anchor -= 1;
+    }
+    let mut end_hint = chunk_end.min(body.len()).max(anchor);
+    while end_hint < body.len() && !body.is_char_boundary(end_hint) {
+        end_hint += 1;
+    }
+    let chunk_chars = body[anchor..end_hint].chars().count();
+    let pad_before = max_chars.saturating_sub(chunk_chars) / 3;
+    let start = if pad_before == 0 || anchor == 0 {
+        anchor
+    } else {
+        body[..anchor]
+            .char_indices()
+            .rev()
+            .nth(pad_before.saturating_sub(1))
+            .map_or(0, |(idx, _)| idx)
+    };
+    let end = advance_chars_byte(body, start, max_chars);
+    body[start..end].trim().to_string()
+}
+
+fn pdf_page_for_byte_span(
+    conn: &Connection,
+    doc_id: i64,
+    start_byte: usize,
+    end_byte: usize,
+) -> Option<u32> {
+    let spans = content::pages(conn, doc_id).ok()?;
+    spans
+        .iter()
+        .find(|p| p.start <= start_byte && end_byte <= p.end)
+        .or_else(|| {
+            spans
+                .iter()
+                .find(|p| p.start <= start_byte && start_byte < p.end)
+        })
+        .map(|p| p.number)
+}
+
 /// Retrieves grounded local excerpts for `qa` strictly respecting `SF_DATALESS` / cloud boundaries
-/// and hardware-adaptive low-RAM byte caps.
+/// and hardware-adaptive low-RAM byte caps. Fuses FTS5 lexical candidates with local dense
+/// `semantic_vector` matches via Reciprocal Rank Fusion (`RRF`) whenever local vectors exist.
 pub fn retrieve(conn: Option<&Connection>, req: &RagRequest) -> Result<RagContext> {
+    retrieve_with_query_vector(conn, req, None, None)
+}
+
+/// Hybrid BM25 + dense vector RRF retrieval accepting an optional pre-encoded query vector
+/// (and optional `semantic_vector.model` identifier). Falls back cleanly to lexical-only
+/// retrieval when unindexed, offline, or when no local vectors exist.
+pub fn retrieve_with_query_vector(
+    conn: Option<&Connection>,
+    req: &RagRequest,
+    query_vector: Option<&[f32]>,
+    model_id: Option<&str>,
+) -> Result<RagContext> {
     let max_excerpts = req
         .max_excerpts
         .unwrap_or(DEFAULT_MAX_EXCERPTS)
@@ -1182,58 +1700,249 @@ pub fn retrieve(conn: Option<&Connection>, req: &RagRequest) -> Result<RagContex
                 }
             }
 
-            // Pass 2c: Overview/summary questions (0 literal keyword hits, or explicit overview intent
-            // that only matched 1-2 docs casually containing words like "目录"/"内容") top up with
-            // the most recently modified indexed documents in this folder so `qa 总结一下目录内容` works.
-            if (rows_found.is_empty() || (overview_query && rows_found.len() < max_excerpts))
-                && let Ok(mut stmt) = conn.prepare_cached(
-                    "SELECT i.id, i.path, i.display, d.body, coalesce(i.mtime, 0)
-                     FROM document d
-                     JOIN item i ON i.id=d.id
-                     WHERE i.availability IN ('local','provider_metadata_only')
-                       AND instr(i.searchable_path, ?1)=1
-                     ORDER BY i.mtime DESC
-                     LIMIT ?2",
-                )
-                && let Ok(mapped) =
-                    stmt.query_map(params![&scope_prefix, (max_excerpts * 2) as i64], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, i64>(4)?,
-                        ))
-                    })
-            {
-                for row in mapped.flatten() {
-                    if rows_found.len() >= max_excerpts {
-                        break;
-                    }
-                    if seen_ids.insert(row.0) {
-                        rows_found.push((row.0, row.1, row.2, row.3, row.4, "scope_recent"));
+            // Pass 2v: Local dense vector retrieval (`semantic_vector`) fused with lexical hits via RRF.
+            let semantic_matches: Vec<SemanticDocMatch> = if let Some(qv) = query_vector {
+                if let Some(active_model) =
+                    resolve_scope_vector_model(conn, &scope_prefix, qv.len(), model_id)
+                {
+                    retrieve_semantic_scope_matches(
+                        conn,
+                        &scope_prefix,
+                        &active_model,
+                        qv,
+                        RAG_EXPLICIT_VEC_MIN_COSINE,
+                        max_excerpts * 3,
+                    )
+                } else {
+                    Vec::new()
+                }
+            } else if !rows_found.is_empty() {
+                let seed_ids: Vec<i64> = rows_found.iter().map(|r| r.0).collect();
+                if let Some((prf_model, prf_vec)) = build_prf_query_vector(conn, &seed_ids) {
+                    retrieve_semantic_scope_matches(
+                        conn,
+                        &scope_prefix,
+                        &prf_model,
+                        &prf_vec,
+                        RAG_PRF_VEC_MIN_COSINE,
+                        max_excerpts * 2,
+                    )
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            if !semantic_matches.is_empty() {
+                let lexical_ids: Vec<i64> = rows_found.iter().map(|r| r.0).collect();
+                let semantic_ids: Vec<i64> = semantic_matches.iter().map(|m| m.doc_id).collect();
+                let fused = fuse_rrf_keys(
+                    &lexical_ids,
+                    &semantic_ids,
+                    DEFAULT_RRF_K,
+                    RAG_RRF_LEX_WEIGHT,
+                    RAG_RRF_VEC_WEIGHT,
+                );
+                let mut lex_map: HashMap<i64, (String, String, String, i64, &'static str)> =
+                    rows_found
+                        .into_iter()
+                        .map(|(id, p, n, b, m, by)| (id, (p, n, b, m, by)))
+                        .collect();
+                let mut sem_map: HashMap<i64, SemanticDocMatch> = semantic_matches
+                    .into_iter()
+                    .map(|m| (m.doc_id, m))
+                    .collect();
+
+                for (doc_id, rrf_score) in fused {
+                    let score_int = (rrf_score * 1_000_000.0).round().max(1.0) as usize;
+                    let lex = lex_map.remove(&doc_id);
+                    let sem = sem_map.remove(&doc_id);
+                    match (lex, sem) {
+                        (Some((path, name, body, mtime, lex_by)), Some(_)) => {
+                            let page = if DocumentKind::for_path(Path::new(&path))
+                                == Some(DocumentKind::Pdf)
+                            {
+                                best_pdf_page(conn, doc_id, &body, &terms)
+                            } else {
+                                None
+                            };
+                            let source_text = page.map_or(body.as_str(), |(_, p)| p);
+                            let (excerpt, _) =
+                                best_excerpt_window(source_text, &terms, MAX_EXCERPT_CHARS);
+                            if !excerpt.is_empty() {
+                                candidates.push(CandidateExcerpt {
+                                    path,
+                                    name,
+                                    pdf_page: page.map(|(n, _)| n),
+                                    excerpt,
+                                    matched_by: if lex_by == "fts5" || lex_by == "scope_scan" {
+                                        "hybrid_rrf"
+                                    } else {
+                                        lex_by
+                                    },
+                                    score: score_int,
+                                    mtime,
+                                });
+                            }
+                        }
+                        (Some((path, name, body, mtime, matched_by)), None) => {
+                            let page = if DocumentKind::for_path(Path::new(&path))
+                                == Some(DocumentKind::Pdf)
+                            {
+                                best_pdf_page(conn, doc_id, &body, &terms)
+                            } else {
+                                None
+                            };
+                            let source_text = page.map_or(body.as_str(), |(_, p)| p);
+                            let (excerpt, _) =
+                                best_excerpt_window(source_text, &terms, MAX_EXCERPT_CHARS);
+                            if !excerpt.is_empty() {
+                                candidates.push(CandidateExcerpt {
+                                    path,
+                                    name,
+                                    pdf_page: page.map(|(n, _)| n),
+                                    excerpt,
+                                    matched_by,
+                                    score: score_int,
+                                    mtime,
+                                });
+                            }
+                        }
+                        (None, Some(sem)) => {
+                            let pdf_page = if DocumentKind::for_path(Path::new(&sem.path))
+                                == Some(DocumentKind::Pdf)
+                            {
+                                pdf_page_for_byte_span(
+                                    conn,
+                                    sem.doc_id,
+                                    sem.chunk_start,
+                                    sem.chunk_end,
+                                )
+                            } else {
+                                None
+                            };
+                            let excerpt = excerpt_around_byte_span(
+                                &sem.body,
+                                sem.chunk_start,
+                                sem.chunk_end,
+                                MAX_EXCERPT_CHARS,
+                            );
+                            if !excerpt.is_empty() {
+                                seen_ids.insert(sem.doc_id);
+                                candidates.push(CandidateExcerpt {
+                                    path: sem.path,
+                                    name: sem.name,
+                                    pdf_page,
+                                    excerpt,
+                                    matched_by: "semantic_vector",
+                                    score: score_int,
+                                    mtime: sem.mtime,
+                                });
+                            }
+                        }
+                        (None, None) => {}
                     }
                 }
-            }
+                if overview_query
+                    && candidates.len() < max_excerpts
+                    && let Ok(mut stmt) = conn.prepare_cached(
+                        "SELECT i.id, i.path, i.display, d.body, coalesce(i.mtime, 0)
+                         FROM document d
+                         JOIN item i ON i.id=d.id
+                         WHERE i.availability IN ('local','provider_metadata_only')
+                           AND instr(i.searchable_path, ?1)=1
+                         ORDER BY i.mtime DESC
+                         LIMIT ?2",
+                    )
+                    && let Ok(mapped) =
+                        stmt.query_map(params![&scope_prefix, (max_excerpts * 2) as i64], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, i64>(4)?,
+                            ))
+                        })
+                {
+                    for (doc_id, path, name, body, mtime) in mapped.flatten() {
+                        if candidates.len() >= max_excerpts {
+                            break;
+                        }
+                        if !seen_ids.insert(doc_id) {
+                            continue;
+                        }
+                        let (excerpt, _) = best_excerpt_window(&body, &terms, MAX_EXCERPT_CHARS);
+                        if !excerpt.is_empty() {
+                            candidates.push(CandidateExcerpt {
+                                path,
+                                name,
+                                pdf_page: None,
+                                excerpt,
+                                matched_by: "scope_recent",
+                                score: 1,
+                                mtime,
+                            });
+                        }
+                    }
+                }
+            } else {
+                // Pass 2c: Overview/summary questions (0 literal keyword hits, or explicit overview intent
+                // that only matched 1-2 docs casually containing words like "目录"/"内容") top up with
+                // the most recently modified indexed documents in this folder so `qa 总结一下目录内容` works.
+                if (rows_found.is_empty() || (overview_query && rows_found.len() < max_excerpts))
+                    && let Ok(mut stmt) = conn.prepare_cached(
+                        "SELECT i.id, i.path, i.display, d.body, coalesce(i.mtime, 0)
+                         FROM document d
+                         JOIN item i ON i.id=d.id
+                         WHERE i.availability IN ('local','provider_metadata_only')
+                           AND instr(i.searchable_path, ?1)=1
+                         ORDER BY i.mtime DESC
+                         LIMIT ?2",
+                    )
+                    && let Ok(mapped) =
+                        stmt.query_map(params![&scope_prefix, (max_excerpts * 2) as i64], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, i64>(4)?,
+                            ))
+                        })
+                {
+                    for row in mapped.flatten() {
+                        if rows_found.len() >= max_excerpts {
+                            break;
+                        }
+                        if seen_ids.insert(row.0) {
+                            rows_found.push((row.0, row.1, row.2, row.3, row.4, "scope_recent"));
+                        }
+                    }
+                }
 
-            for (doc_id, path, name, body, mtime, matched_by) in rows_found {
-                let page = if DocumentKind::for_path(Path::new(&path)) == Some(DocumentKind::Pdf) {
-                    best_pdf_page(conn, doc_id, &body, &terms)
-                } else {
-                    None
-                };
-                let source_text = page.map_or(body.as_str(), |(_, p)| p);
-                let (excerpt, hits) = best_excerpt_window(source_text, &terms, MAX_EXCERPT_CHARS);
-                if !excerpt.is_empty() {
-                    candidates.push(CandidateExcerpt {
-                        path,
-                        name,
-                        pdf_page: page.map(|(n, _)| n),
-                        excerpt,
-                        matched_by,
-                        score: hits,
-                        mtime,
-                    });
+                for (doc_id, path, name, body, mtime, matched_by) in rows_found {
+                    let page =
+                        if DocumentKind::for_path(Path::new(&path)) == Some(DocumentKind::Pdf) {
+                            best_pdf_page(conn, doc_id, &body, &terms)
+                        } else {
+                            None
+                        };
+                    let source_text = page.map_or(body.as_str(), |(_, p)| p);
+                    let (excerpt, hits) =
+                        best_excerpt_window(source_text, &terms, MAX_EXCERPT_CHARS);
+                    if !excerpt.is_empty() {
+                        candidates.push(CandidateExcerpt {
+                            path,
+                            name,
+                            pdf_page: page.map(|(n, _)| n),
+                            excerpt,
+                            matched_by,
+                            score: hits,
+                            mtime,
+                        });
+                    }
                 }
             }
         }
@@ -1405,6 +2114,325 @@ pub fn retrieve(conn: Option<&Connection>, req: &RagRequest) -> Result<RagContex
         skipped_cloud,
         truncated,
     })
+}
+
+#[doc(hidden)]
+pub mod perf_support {
+    use crate::{
+        Hit, Result,
+        content::{BatchWorkerReply, PersistentExtractorWorker},
+        pdf_text,
+        semantic::{self, DEFAULT_RRF_K},
+        vector::{
+            DeltaOutcome, DeltaWatermark, Matrix, QuantizedMatrix, QuantizedMatrixCache,
+            dot_blob_f32, dot_i8_i8, dot_i8_i8_scalar, fnv1a_64, pack, quantized_row_bytes,
+            sidecar_path_for,
+        },
+    };
+    use rusqlite::{Connection, params};
+    use std::{
+        ops::Range,
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+
+    pub struct QuantizedBenchResult {
+        pub total_top10_overlap: usize,
+        pub queries_run: usize,
+        pub ivf_clusters: usize,
+        pub quantized_payload_bytes: usize,
+        pub f16_payload_bytes: usize,
+        pub quantized_row_bytes_768: usize,
+    }
+
+    pub fn bench_quantized_two_stage_vs_f16(
+        vectors: &[Vec<f32>],
+        queries: &[Vec<f32>],
+        shortlist_k: usize,
+    ) -> QuantizedBenchResult {
+        let dims = queries[0].len();
+        let mut exact = Matrix::<usize>::new(dims);
+        let mut quant = QuantizedMatrix::<usize>::new(dims);
+        let mut packed_blobs = Vec::with_capacity(vectors.len());
+        for (i, v) in vectors.iter().enumerate() {
+            let blob = pack(v);
+            assert!(exact.push(i, &blob));
+            assert!(quant.push(i, &blob));
+            packed_blobs.push(blob);
+        }
+        assert_eq!(quant.dims(), dims);
+        quant.ensure_ivf();
+
+        let mut total_top10_overlap = 0usize;
+        for query in queries {
+            let mut exact_scores: Vec<(usize, f32)> = exact.scores(query).enumerate().collect();
+            exact_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let exact_top10: std::collections::HashSet<usize> =
+                exact_scores.iter().take(10).map(|&(i, _)| i).collect();
+
+            let two_stage = quant.two_stage_top_k(query, 10, shortlist_k, |idx| {
+                dot_blob_f32(&packed_blobs[idx], query)
+            });
+            total_top10_overlap += two_stage
+                .iter()
+                .filter(|&&(idx, _)| exact_top10.contains(&idx))
+                .count();
+        }
+
+        QuantizedBenchResult {
+            total_top10_overlap,
+            queries_run: queries.len(),
+            ivf_clusters: quant.ivf_cluster_count(),
+            quantized_payload_bytes: quant.vector_payload_bytes(),
+            f16_payload_bytes: vectors.len() * dims * 2,
+            quantized_row_bytes_768: quantized_row_bytes(768),
+        }
+    }
+
+    pub struct IncrementalCacheStats {
+        pub initial_rows: usize,
+        pub after_append_rows: usize,
+        pub full_loads: usize,
+        pub delta_appends: usize,
+        pub warm_sidecar_hits: usize,
+        pub warm_full_loads: usize,
+        pub sidecar_path: Option<PathBuf>,
+        pub top_row_id_after_append: i64,
+    }
+
+    pub fn verify_incremental_append_and_sidecar(
+        db_path: &Path,
+        dims: usize,
+        initial_vectors: &[Vec<f32>],
+        appended_vectors: &[Vec<f32>],
+        query: &[f32],
+    ) -> Result<IncrementalCacheStats> {
+        let model_id = "test-quant-model@v1";
+        let (writer, _lease) = crate::open_write(db_path, false)?;
+        let insert_vec = |conn: &Connection, id: i64, vec: &[f32]| -> Result<()> {
+            let path = format!("/tmp/inc-{id}.txt");
+            conn.execute(
+                "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                 VALUES(?1,?2,?3,'file','local',?3,'','',?2,?1)",
+                params![id, path, format!("inc-{id}.txt")],
+            )?;
+            conn.execute(
+                "INSERT INTO document(id,body,normalized) VALUES(?1,'body text','body text')",
+                [id],
+            )?;
+            conn.execute(
+                "INSERT INTO document_state(id,stamp) VALUES(?1,'0:0:9:1:0:text-v1')",
+                [id],
+            )?;
+            conn.execute(
+                "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?1,0,9)",
+                [id],
+            )?;
+            conn.execute(
+                "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
+                params![model_id, id, pack(vec)],
+            )?;
+            Ok(())
+        };
+
+        for (i, v) in initial_vectors.iter().enumerate() {
+            insert_vec(&writer, (i + 1) as i64, v)?;
+        }
+
+        let reader = crate::open_read(db_path)?;
+        let scope_hash = fnv1a_64(model_id.as_bytes());
+        let sidecar = sidecar_path_for(&reader, model_id);
+        let mut cache = QuantizedMatrixCache::<i64>::default();
+
+        let load_fn = |snapshot: &Connection| -> Result<(QuantizedMatrix<i64>, DeltaWatermark)> {
+            let mut m = QuantizedMatrix::new(dims);
+            let mut wm = DeltaWatermark::default();
+            let mut stmt = snapshot.prepare_cached(
+                "SELECT chunk_id, vector FROM semantic_vector WHERE model=?1 ORDER BY chunk_id ASC",
+            )?;
+            let mut rows = stmt.query([model_id])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                wm.sql_count_le += 1;
+                wm.sql_sum_le = wm.sql_sum_le.wrapping_add(id);
+                let blob = row.get_ref(1)?.as_blob()?;
+                m.push_with_id(id, id, blob);
+            }
+            Ok((m, wm))
+        };
+        let delta_fn = |snapshot: &Connection,
+                        matrix: &mut QuantizedMatrix<i64>,
+                        wm: &mut DeltaWatermark|
+         -> Result<DeltaOutcome> {
+            let max_id = matrix.max_row_id();
+            let (c_le, s_le, c_gt): (i64, i64, i64) = snapshot.query_row(
+                "SELECT count(*) FILTER (WHERE chunk_id<=?2),
+                        coalesce(sum(chunk_id) FILTER (WHERE chunk_id<=?2), 0),
+                        count(*) FILTER (WHERE chunk_id>?2)
+                 FROM semantic_vector WHERE model=?1",
+                params![model_id, max_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            if c_le != wm.sql_count_le || s_le != wm.sql_sum_le || c_gt <= 0 {
+                return Ok(DeltaOutcome::NeedFullReload);
+            }
+            let mut stmt = snapshot.prepare_cached(
+                "SELECT chunk_id, vector FROM semantic_vector WHERE model=?1 AND chunk_id>?2 ORDER BY chunk_id ASC",
+            )?;
+            let mut rows = stmt.query(params![model_id, max_id])?;
+            let mut batch = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let blob: Vec<u8> = row.get(1)?;
+                wm.sql_count_le += 1;
+                wm.sql_sum_le = wm.sql_sum_le.wrapping_add(id);
+                batch.push((id, id, blob));
+            }
+            let added = matrix.append_rows(batch);
+            Ok(DeltaOutcome::Applied(added))
+        };
+
+        let initial_rows = {
+            let tx = reader.unchecked_transaction()?;
+            let m = cache.get_or_update(
+                &tx,
+                "vec_generation",
+                model_id,
+                dims,
+                scope_hash,
+                sidecar.as_deref(),
+                delta_fn,
+                load_fn,
+            )?;
+            let n = m.len();
+            tx.commit()?;
+            n
+        };
+
+        // Insert delta vectors into SQLite (advancing vec_generation).
+        let base_id = initial_vectors.len() as i64;
+        for (i, v) in appended_vectors.iter().enumerate() {
+            insert_vec(&writer, base_id + (i + 1) as i64, v)?;
+        }
+
+        let (after_append_rows, top_row_id_after_append) = {
+            let tx = reader.unchecked_transaction()?;
+            let m = cache.get_or_update(
+                &tx,
+                "vec_generation",
+                model_id,
+                dims,
+                scope_hash,
+                sidecar.as_deref(),
+                delta_fn,
+                load_fn,
+            )?;
+            let top = m.shortlist(query, 1);
+            let top_id = top.first().map_or(0, |&(idx, _)| m.rows[idx]);
+            let n = m.len();
+            tx.commit()?;
+            (n, top_id)
+        };
+
+        // Cold cache warm-start from private 0o600 binary sidecar (zero SQLite full load!).
+        let mut warm_cache = QuantizedMatrixCache::<i64>::default();
+        {
+            let tx = reader.unchecked_transaction()?;
+            let m = warm_cache.get_or_update(
+                &tx,
+                "vec_generation",
+                model_id,
+                dims,
+                scope_hash,
+                sidecar.as_deref(),
+                delta_fn,
+                load_fn,
+            )?;
+            assert_eq!(m.len(), after_append_rows);
+            tx.commit()?;
+        }
+
+        drop((reader, writer, _lease));
+        Ok(IncrementalCacheStats {
+            initial_rows,
+            after_append_rows,
+            full_loads: cache.full_load_count(),
+            delta_appends: cache.delta_append_count(),
+            warm_sidecar_hits: warm_cache.sidecar_hit_count(),
+            warm_full_loads: warm_cache.full_load_count(),
+            sidecar_path: sidecar,
+            top_row_id_after_append,
+        })
+    }
+
+    pub fn pack_vector(values: &[f32]) -> Vec<u8> {
+        pack(values)
+    }
+
+    pub fn dot_i8_pair(a: &[i8], b: &[i8]) -> (i32, i32) {
+        (dot_i8_i8(a, b), dot_i8_i8_scalar(a, b))
+    }
+
+    pub fn vector_limit_for_memory(dims: i64, ram_bytes: u64) -> i64 {
+        semantic::vector_limit_for_memory(dims, ram_bytes)
+    }
+
+    pub fn chunk_ranges(body: &str) -> Vec<Range<usize>> {
+        semantic::chunk_ranges(body)
+    }
+
+    pub fn fuse_hybrid_rrf(lexical: Vec<Hit>, semantic: Vec<Hit>, limit: usize) -> Vec<Hit> {
+        semantic::fuse_hybrid_rrf(lexical, semantic, limit, DEFAULT_RRF_K)
+    }
+
+    pub fn best_excerpt_with_offsets(
+        body: &str,
+        terms: &[String],
+        max_chars: usize,
+    ) -> (String, usize, usize, usize) {
+        super::best_excerpt_window_with_offsets(body, terms, max_chars)
+    }
+
+    pub type PdfPagesOut = (String, Vec<(u32, usize, usize)>);
+    pub type WorkerBatchOut = (Vec<Result<Option<Vec<u8>>>>, usize);
+
+    pub fn extract_pdf_pages(bytes: &[u8]) -> Result<PdfPagesOut> {
+        let ext = pdf_text::extract(bytes)?;
+        let pages = ext
+            .pages
+            .into_iter()
+            .map(|p| (p.number, p.start, p.end))
+            .collect();
+        Ok((ext.body, pages))
+    }
+
+    pub fn run_persistent_worker_requests(
+        executable: &Path,
+        args: &[&str],
+        payloads: &[&[u8]],
+        timeout: Duration,
+    ) -> Result<WorkerBatchOut> {
+        let mut worker = PersistentExtractorWorker::new(
+            executable.to_path_buf(),
+            args.iter().map(|s| (*s).to_owned()).collect(),
+            None,
+            4 * 1024 * 1024,
+            timeout,
+        );
+        let mut results = Vec::with_capacity(payloads.len());
+        for p in payloads {
+            match worker.extract_bytes(p, Some(timeout)) {
+                Ok(BatchWorkerReply::Ok(data)) => results.push(Ok(Some(data))),
+                Ok(BatchWorkerReply::Rejected(_) | BatchWorkerReply::UnsupportedBatch) => {
+                    results.push(Ok(None))
+                }
+                Err(err) => results.push(Err(err)),
+            }
+        }
+        let restarts = worker.restart_count();
+        drop(worker);
+        Ok((results, restarts))
+    }
 }
 
 #[cfg(test)]

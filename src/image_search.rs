@@ -6,7 +6,11 @@ use crate::{
     image_decode::{MAX_FILE_BYTES, supported_path, thumbnail},
     open_read, open_write, platform, saved_index_scope,
     semantic::GemmaQuery,
-    vector::{Matrix, MatrixCache, adaptive_floor, pack},
+    vector::{
+        DeltaOutcome, DeltaWatermark, QuantizedMatrix, QuantizedMatrixCache, SidecarRow,
+        adaptive_floor, dot_blob_f32, fnv1a_64, pack, quantized_row_bytes, read_sidecar_str,
+        sidecar_path_for, write_sidecar_str,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -69,7 +73,7 @@ pub(crate) fn image_limit_for_memory(ram_bytes: u64) -> i64 {
             (ram_bytes / 100).clamp(MIN_IMAGE_VECTOR_BYTES, MAX_IMAGE_VECTOR_BYTES)
         }
     };
-    (budget / ((DIMENSIONS as u64) * 2)) as i64
+    (budget / (quantized_row_bytes(DIMENSIONS) as u64)) as i64
 }
 
 pub fn image_limit() -> i64 {
@@ -1173,7 +1177,7 @@ pub struct ImageSearchSession<'a> {
     model: &'a GemmaModel,
     projector: PathBuf,
     worker: Option<GemmaQuery>,
-    matrix: MatrixCache<ImageRow>,
+    matrix: QuantizedMatrixCache<ImageRow>,
 }
 
 impl<'a> ImageSearchSession<'a> {
@@ -1203,7 +1207,7 @@ impl<'a> ImageSearchSession<'a> {
             model,
             projector,
             worker: None,
-            matrix: MatrixCache::default(),
+            matrix: QuantizedMatrixCache::default(),
         })
     }
 
@@ -1248,18 +1252,13 @@ impl<'a> ImageSearchSession<'a> {
         };
         let query = worker.encode(text)?;
         read_snapshot(&self.conn, |snapshot| {
-            Ok(rank_images(
-                self.matrix
-                    .get_for_bucket(snapshot, "img_generation", load_images)?,
-                &query,
-                limit,
-            ))
+            rank_with_query_in_snapshot(snapshot, &mut self.matrix, &query, limit)
         })
     }
 }
 
 /// Image vectors cached for blending into unified semantic results.
-pub(crate) type ImageCache = MatrixCache<ImageRow>;
+pub(crate) type ImageCache = QuantizedMatrixCache<ImageRow>;
 
 /// Rank stored image vectors against an already encoded text query. The text
 /// tower is shared, so semantic search needs no extra worker for this.
@@ -1274,6 +1273,20 @@ pub(crate) fn rank_with_query(
     })
 }
 
+fn image_scope_fingerprint(snapshot: &Connection) -> Result<u64> {
+    let raw: Option<String> = snapshot
+        .prepare_cached("SELECT value FROM info WHERE key='scope'")?
+        .query_row([], |r| r.get(0))
+        .optional()?;
+    let mut buf = Vec::with_capacity(MODEL_ID.len() + 1 + raw.as_deref().map_or(0, str::len));
+    buf.extend_from_slice(MODEL_ID.as_bytes());
+    buf.push(0);
+    if let Some(s) = raw {
+        buf.extend_from_slice(s.as_bytes());
+    }
+    Ok(fnv1a_64(&buf))
+}
+
 /// Rank stored image vectors inside a caller-held WAL snapshot so callers
 /// blending text and image hits observe a single consistent database view.
 pub(crate) fn rank_with_query_in_snapshot(
@@ -1282,50 +1295,194 @@ pub(crate) fn rank_with_query_in_snapshot(
     query: &[f32],
     limit: usize,
 ) -> Result<Vec<Hit>> {
-    Ok(rank_images(
-        cache.get_for_bucket(snapshot, "img_generation", load_images)?,
-        query,
-        limit,
-    ))
+    let scope_hash = image_scope_fingerprint(snapshot)?;
+    let sidecar = sidecar_path_for(snapshot, MODEL_ID);
+    let matrix = cache.get_or_update(
+        snapshot,
+        "img_generation",
+        MODEL_ID,
+        DIMENSIONS,
+        scope_hash,
+        sidecar.as_deref(),
+        try_append_images,
+        load_images_with_watermark,
+    )?;
+    Ok(rank_images(snapshot, matrix, query, limit))
 }
 
 pub(crate) struct ImageRow {
+    id: i64,
     path: Box<str>,
     name: Box<str>,
     availability: Box<str>,
     stamp: Box<str>,
 }
 
-fn load_images(snapshot: &Connection) -> Result<Matrix<ImageRow>> {
-    let mut matrix = Matrix::new(DIMENSIONS);
+impl SidecarRow for ImageRow {
+    fn write_sidecar(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.id.to_le_bytes());
+        write_sidecar_str(out, &self.path);
+        write_sidecar_str(out, &self.name);
+        write_sidecar_str(out, &self.availability);
+        write_sidecar_str(out, &self.stamp);
+    }
+
+    fn read_sidecar(cur: &mut &[u8]) -> Option<Self> {
+        let id = crate::vector::read_i64_le(cur)?;
+        let path = read_sidecar_str(cur)?;
+        let name = read_sidecar_str(cur)?;
+        let availability = read_sidecar_str(cur)?;
+        let stamp = read_sidecar_str(cur)?;
+        Some(Self {
+            id,
+            path,
+            name,
+            availability,
+            stamp,
+        })
+    }
+}
+
+fn load_images_with_watermark(
+    snapshot: &Connection,
+) -> Result<(QuantizedMatrix<ImageRow>, DeltaWatermark)> {
+    let mut matrix = QuantizedMatrix::new(DIMENSIONS);
+    let mut watermark = DeltaWatermark::default();
     let Some(rules) = Rules::read(snapshot)? else {
-        return Ok(matrix);
+        return Ok((matrix, watermark));
     };
     let mut stmt = snapshot.prepare_cached(&format!(
-        "SELECT i.path,i.display,i.availability,e.stamp,e.vector {IMAGE_LIVE}"
+        "SELECT i.id,i.path,i.display,i.availability,e.stamp,e.vector {IMAGE_LIVE} ORDER BY i.id ASC"
     ))?;
     for (lower, upper) in rules.bounds() {
         let mut rows = stmt.query(params![MODEL_ID, lower, upper, LEGACY_VECTOR_BYTES])?;
         while let Some(row) = rows.next()? {
-            let path = row.get_ref(0)?.as_str()?;
+            let id: i64 = row.get(0)?;
+            watermark.sql_count_le += 1;
+            watermark.sql_sum_le = watermark.sql_sum_le.wrapping_add(id);
+            let path = row.get_ref(1)?.as_str()?;
             if rules.allows(Path::new(path)) {
-                matrix.push(
+                matrix.push_with_id(
+                    id,
                     ImageRow {
+                        id,
                         path: path.into(),
-                        name: row.get_ref(1)?.as_str()?.into(),
-                        availability: row.get_ref(2)?.as_str()?.into(),
-                        stamp: row.get_ref(3)?.as_str()?.into(),
+                        name: row.get_ref(2)?.as_str()?.into(),
+                        availability: row.get_ref(3)?.as_str()?.into(),
+                        stamp: row.get_ref(4)?.as_str()?.into(),
                     },
-                    row.get_ref(4)?.as_blob()?,
+                    row.get_ref(5)?.as_blob()?,
                 );
             }
         }
     }
-    Ok(matrix)
+    Ok((matrix, watermark))
 }
 
-fn rank_images(matrix: &Matrix<ImageRow>, query: &[f32], limit: usize) -> Vec<Hit> {
-    let scores: Vec<_> = matrix.scores(query).collect();
+fn try_append_images(
+    snapshot: &Connection,
+    matrix: &mut QuantizedMatrix<ImageRow>,
+    watermark: &mut DeltaWatermark,
+) -> Result<DeltaOutcome> {
+    let Some(rules) = Rules::read(snapshot)? else {
+        return Ok(DeltaOutcome::NeedFullReload);
+    };
+    let max_id = matrix.max_row_id();
+    let mut agg_stmt = snapshot.prepare_cached(&format!(
+        "SELECT count(*) FILTER (WHERE i.id <= ?5), \
+                coalesce(sum(i.id) FILTER (WHERE i.id <= ?5), 0), \
+                count(*) FILTER (WHERE i.id > ?5) {IMAGE_LIVE}"
+    ))?;
+    let mut count_le = 0_i64;
+    let mut sum_le = 0_i64;
+    let mut count_gt = 0_i64;
+    for (lower, upper) in rules.bounds() {
+        let (c_le, s_le, c_gt): (i64, i64, i64) = agg_stmt.query_row(
+            params![MODEL_ID, lower, upper, LEGACY_VECTOR_BYTES, max_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        count_le += c_le;
+        sum_le = sum_le.wrapping_add(s_le);
+        count_gt += c_gt;
+    }
+    if count_le != watermark.sql_count_le || sum_le != watermark.sql_sum_le || count_gt <= 0 {
+        return Ok(DeltaOutcome::NeedFullReload);
+    }
+
+    let mut delta_stmt = snapshot.prepare_cached(&format!(
+        "SELECT i.id,i.path,i.display,i.availability,e.stamp,e.vector {IMAGE_LIVE} AND i.id > ?5 ORDER BY i.id ASC"
+    ))?;
+    let mut batch: Vec<(i64, ImageRow, Vec<u8>)> = Vec::new();
+    let mut added_sql_count = 0_i64;
+    let mut added_sql_sum = 0_i64;
+    for (lower, upper) in rules.bounds() {
+        let mut rows =
+            delta_stmt.query(params![MODEL_ID, lower, upper, LEGACY_VECTOR_BYTES, max_id])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            added_sql_count += 1;
+            added_sql_sum = added_sql_sum.wrapping_add(id);
+            let path = row.get_ref(1)?.as_str()?;
+            if rules.allows(Path::new(path)) {
+                batch.push((
+                    id,
+                    ImageRow {
+                        id,
+                        path: path.into(),
+                        name: row.get_ref(2)?.as_str()?.into(),
+                        availability: row.get_ref(3)?.as_str()?.into(),
+                        stamp: row.get_ref(4)?.as_str()?.into(),
+                    },
+                    row.get_ref(5)?.as_blob()?.to_vec(),
+                ));
+            }
+        }
+    }
+    let appended = matrix.append_rows(batch);
+    watermark.sql_count_le += added_sql_count;
+    watermark.sql_sum_le = watermark.sql_sum_le.wrapping_add(added_sql_sum);
+    Ok(DeltaOutcome::Applied(appended))
+}
+
+fn rank_images(
+    snapshot: &Connection,
+    matrix: &QuantizedMatrix<ImageRow>,
+    query: &[f32],
+    limit: usize,
+) -> Vec<Hit> {
+    let mut scores: Vec<_> = matrix.scores(query).collect();
+    let stage1_floor = adaptive_floor(&scores, MIN_COSINE, Z_THRESHOLD);
+
+    // Stage 2: Exact f16/f32 dot-product rescore for top shortlist candidates.
+    let shortlist_cap = (limit.saturating_mul(16)).clamp(64, 256).min(scores.len());
+    let mut shortlist: Vec<(usize, f32)> = scores
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.is_finite() && (scores.len() <= 64 || f64::from(**s) >= stage1_floor - 0.04)
+        })
+        .map(|(idx, &s)| (idx, s))
+        .collect();
+    if shortlist.len() > shortlist_cap {
+        shortlist.select_nth_unstable_by(shortlist_cap - 1, |a, b| b.1.total_cmp(&a.1));
+        shortlist.truncate(shortlist_cap);
+    }
+    if !shortlist.is_empty()
+        && let Ok(mut exact_stmt) =
+            snapshot.prepare_cached("SELECT vector FROM image_embedding WHERE id=?1 AND model=?2")
+    {
+        for (idx, _) in shortlist {
+            let id = matrix.rows[idx].id;
+            if let Ok(Some(blob)) = exact_stmt
+                .query_row(params![id, MODEL_ID], |r| r.get::<_, Vec<u8>>(0))
+                .optional()
+                && let Some(exact) = dot_blob_f32(&blob, query)
+            {
+                scores[idx] = exact;
+            }
+        }
+    }
+
     let floor = adaptive_floor(&scores, MIN_COSINE, Z_THRESHOLD);
     let mut hits: Vec<_> = scores
         .into_iter()
@@ -1913,7 +2070,7 @@ mod tests {
     #[test]
     fn image_limit_scales_with_physical_memory_and_clamps_bounds() {
         const GIB: u64 = 1024 * 1024 * 1024;
-        const BYTES_PER_VEC: u64 = (DIMENSIONS as u64) * 2;
+        const BYTES_PER_VEC: u64 = quantized_row_bytes(DIMENSIONS) as u64;
         assert!(SCHEMA.contains(CREATE_IMAGE_MTIME_INDEX));
         assert_eq!(
             image_limit_for_memory(2 * GIB),

@@ -11,7 +11,10 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -34,6 +37,7 @@ pub fn new_id(prefix: &str) -> String {
 
 pub struct AgentStore {
     path: PathBuf,
+    conn: Mutex<Connection>,
 }
 
 impl AgentStore {
@@ -53,29 +57,20 @@ impl AgentStore {
         };
         // Pre-create with 0o600 / no-symlink / no-reparse invariants before SQLite touches WAL files.
         let _ = crate::open_private_file(&path).context("open private agent database file")?;
-        let store = Self { path };
-        let conn = store.connect()?;
+        let conn = open_persistent_connection(&path)?;
         init_schema(&conn)?;
-        Ok(store)
+        Ok(Self {
+            path,
+            conn: Mutex::new(conn),
+        })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    fn connect(&self) -> Result<Connection> {
-        let conn = Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-        )
-        .with_context(|| format!("open agent.db at {}", self.path.display()))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
-        )?;
-        Ok(conn)
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn create_session(
@@ -85,7 +80,7 @@ impl AgentStore {
         provider_id: Option<&str>,
         model_id: Option<&str>,
     ) -> Result<SessionSummary> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         let id = new_id("sess");
         let ts = now_ms();
         let clean_title = sanitize_title(title);
@@ -117,7 +112,7 @@ impl AgentStore {
         provider_id: Option<&str>,
         model_id: Option<&str>,
     ) -> Result<()> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         let ts = now_ms();
         conn.execute(
             "UPDATE sessions
@@ -132,7 +127,7 @@ impl AgentStore {
     }
 
     pub fn rename_session(&self, session_id: &str, title: &str) -> Result<bool> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         let clean = sanitize_title(title);
         let changed = conn.execute(
             "UPDATE sessions SET title = ?2, updated_at = ?3 WHERE id = ?1",
@@ -142,7 +137,7 @@ impl AgentStore {
     }
 
     pub fn set_pinned(&self, session_id: &str, pinned: bool) -> Result<bool> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         let changed = conn.execute(
             "UPDATE sessions SET pinned = ?2 WHERE id = ?1",
             params![session_id, i32::from(pinned)],
@@ -151,7 +146,7 @@ impl AgentStore {
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<bool> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         let changed = conn.execute("DELETE FROM sessions WHERE id = ?1", [session_id])?;
         Ok(changed > 0)
     }
@@ -161,7 +156,7 @@ impl AgentStore {
         limit: usize,
         include_archived: bool,
     ) -> Result<Vec<SessionSummary>> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         let cap = limit.clamp(1, 200) as i64;
         let sql = if include_archived {
             "SELECT s.id, s.title, s.workspace_dir, s.provider_id, s.model_id,
@@ -199,7 +194,7 @@ impl AgentStore {
         if trimmed.is_empty() {
             return self.list_sessions(limit, false);
         }
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         let cap = limit.clamp(1, 100) as i64;
         let like = format!("%{}%", trimmed.replace('%', "\\%").replace('_', "\\_"));
         let mut results: Vec<SessionSummary> = Vec::new();
@@ -263,7 +258,7 @@ impl AgentStore {
     }
 
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionDetail>> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         let session = conn
             .query_row(
                 "SELECT s.id, s.title, s.workspace_dir, s.provider_id, s.model_id,
@@ -333,7 +328,7 @@ impl AgentStore {
         context_json: Option<&str>,
         usage_json: Option<&str>,
     ) -> Result<StoredMessage> {
-        let mut conn = self.connect()?;
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?1",
@@ -378,7 +373,7 @@ impl AgentStore {
     }
 
     pub fn record_tool_run(&self, run: &StoredToolRun) -> Result<()> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT OR REPLACE INTO tool_runs
              (id, session_id, message_id, tool_name, risk_level, args_json, approval_state,
@@ -405,7 +400,7 @@ impl AgentStore {
     }
 
     pub fn get_tool_run(&self, tool_run_id: &str) -> Result<Option<StoredToolRun>> {
-        let conn = self.connect()?;
+        let conn = self.lock_conn();
         let row = conn
             .query_row(
                 "SELECT id, session_id, message_id, tool_name, risk_level, args_json,
@@ -502,6 +497,21 @@ impl AgentStore {
         }
         Ok(out)
     }
+}
+
+fn open_persistent_connection(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )
+    .with_context(|| format!("open agent.db at {}", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;",
+    )?;
+    Ok(conn)
 }
 
 fn init_schema(conn: &Connection) -> Result<()> {

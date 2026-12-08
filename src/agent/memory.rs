@@ -4,18 +4,31 @@
 //! - `<agent_home>/backups/` (automatic pre-edit snapshots with one-click restore)
 //! - Export of deterministic workflows into Lumen's native script directory.
 
-use crate::agent::types::{MemoryDocument, RestoreBackupResult, SkillSummary};
+use crate::agent::{
+    policy::{is_blocked_agent_path, user_home_dir},
+    types::{MemoryDocument, RestoreBackupResult, SkillSummary},
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::HashSet,
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
 pub const MAX_MEMORY_BYTES: usize = 12 * 1024;
 pub const MAX_SKILL_BYTES: usize = 32 * 1024;
+const MAX_MEMORY_ON_DISK_CAP: u64 = 1024 * 1024;
 const MAX_BACKUP_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_SINGLE_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PORTABLE_ENTRIES_PER_ROOT: usize = 64;
+const MAX_TOTAL_SKILLS: usize = 128;
+
+const PORTABLE_SKILL_ROOTS: &[(&str, &str)] = &[
+    (".agents/skills", "agents"),
+    (".claude/skills", "claude"),
+    (".codex/skills", "codex"),
+];
 
 #[derive(Clone, Debug)]
 pub struct AgentHome {
@@ -24,8 +37,9 @@ pub struct AgentHome {
 
 impl AgentHome {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        let root = root.as_ref().to_path_buf();
-        crate::secure_dir(&root)?;
+        let raw_root = root.as_ref().to_path_buf();
+        crate::secure_dir(&raw_root)?;
+        let root = fs::canonicalize(&raw_root).unwrap_or(raw_root);
         crate::secure_dir(&root.join("skills"))?;
         crate::secure_dir(&root.join("backups"))?;
         Ok(Self { root })
@@ -55,9 +69,21 @@ impl AgentHome {
                     meta.is_file() && !meta.file_type().is_symlink(),
                     "MEMORY.md must be a regular file"
                 );
-                let bytes =
-                    crate::platform::read_local_checked(&path, MAX_MEMORY_BYTES as u64, None)
-                        .or_else(|_| fs::read(&path).map_err(anyhow::Error::from))?;
+                ensure!(
+                    crate::platform::availability(&path, &meta) != "placeholder",
+                    "MEMORY.md is a cloud-only placeholder file (skipped to avoid hydration)"
+                );
+                let mut file =
+                    crate::platform::open_local_checked(&path, MAX_MEMORY_ON_DISK_CAP, None)
+                        .with_context(|| {
+                            format!(
+                                "refused unsafe or non-resident MEMORY.md at '{}'",
+                                path.display()
+                            )
+                        })?;
+                let mut bytes = Vec::new();
+                Read::take(&mut file, MAX_MEMORY_BYTES as u64).read_to_end(&mut bytes)?;
+                file.verify_unchanged()?;
                 let mut s = String::from_utf8_lossy(&bytes).into_owned();
                 if s.len() > MAX_MEMORY_BYTES {
                     s = truncate_utf8(&s, MAX_MEMORY_BYTES);
@@ -92,64 +118,131 @@ impl AgentHome {
     }
 
     pub fn list_skills(&self) -> Result<Vec<SkillSummary>> {
-        let dir = self.skills_dir();
+        self.list_skills_in(None)
+    }
+
+    /// Lists native writable skills from `<agent_home>/skills/*.md` alongside
+    /// read-only portable `SKILL.md` skills discovered from `.agents/skills`,
+    /// `.claude/skills`, and `.codex/skills` (bounded scan, `O_NOFOLLOW_ANY`/cloud-safe).
+    pub fn list_skills_in(&self, workspace_dir: Option<&Path>) -> Result<Vec<SkillSummary>> {
         let mut out = Vec::new();
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Ok(out);
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("md") {
-                continue;
+        let mut seen_slugs: HashSet<String> = HashSet::new();
+
+        // 1. Native writable Lumen skills take precedence.
+        let dir = self.skills_dir();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if out.len() >= MAX_TOTAL_SKILLS {
+                    break;
+                }
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                    continue;
+                }
+                if is_blocked_agent_path(&path) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file()
+                    || meta.file_type().is_symlink()
+                    || meta.len() > MAX_SKILL_BYTES as u64
+                    || crate::platform::availability(&path, &meta) == "placeholder"
+                {
+                    continue;
+                }
+                let Ok(bytes) =
+                    crate::platform::read_local_checked(&path, MAX_SKILL_BYTES as u64, None)
+                else {
+                    continue;
+                };
+                let raw = String::from_utf8_lossy(&bytes);
+                let slug = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if slug.is_empty() || !seen_slugs.insert(slug.clone()) {
+                    continue;
+                }
+                let (title, description, body) = parse_skill_markdown(&slug, &raw);
+                out.push(SkillSummary {
+                    slug,
+                    title,
+                    description,
+                    path: path.to_string_lossy().into_owned(),
+                    body,
+                    source: Some("lumen".to_owned()),
+                    read_only: false,
+                });
             }
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.is_file()
-                || meta.file_type().is_symlink()
-                || meta.len() > MAX_SKILL_BYTES as u64
-            {
-                continue;
-            }
-            let Ok(raw) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let slug = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_string();
-            if slug.is_empty() {
-                continue;
-            }
-            let (title, description, body) = parse_skill_markdown(&slug, &raw);
-            out.push(SkillSummary {
-                slug,
-                title,
-                description,
-                path: path.to_string_lossy().into_owned(),
-                body,
-            });
         }
+
+        // 2. Discover read-only portable `SKILL.md` skills from workspace + user home.
+        let mut base_dirs: Vec<PathBuf> = Vec::new();
+        let mut seen_bases: HashSet<PathBuf> = HashSet::new();
+        for candidate in [workspace_dir.map(Path::to_path_buf), user_home_dir()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(canon) = fs::canonicalize(&candidate)
+                && seen_bases.insert(canon.clone())
+            {
+                base_dirs.push(canon);
+            }
+        }
+
+        for base in base_dirs {
+            for (rel_root, source_tag) in PORTABLE_SKILL_ROOTS {
+                if out.len() >= MAX_TOTAL_SKILLS {
+                    break;
+                }
+                discover_portable_skills_under(
+                    &base,
+                    rel_root,
+                    source_tag,
+                    &mut seen_slugs,
+                    &mut out,
+                );
+            }
+        }
+
         out.sort_by(|a, b| a.slug.cmp(&b.slug));
         Ok(out)
     }
 
     pub fn load_skill(&self, slug: &str) -> Result<Option<SkillSummary>> {
+        self.load_skill_in(slug, None)
+    }
+
+    pub fn load_skill_in(
+        &self,
+        slug: &str,
+        workspace_dir: Option<&Path>,
+    ) -> Result<Option<SkillSummary>> {
         let clean = sanitize_slug(slug)?;
         let path = self.skills_dir().join(format!("{clean}.md"));
-        if !path.is_file() {
-            return Ok(None);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+            && crate::platform::availability(&path, &meta) != "placeholder"
+        {
+            let bytes = crate::platform::read_local_checked(&path, MAX_SKILL_BYTES as u64, None)?;
+            let raw = String::from_utf8_lossy(&bytes);
+            let (title, description, body) = parse_skill_markdown(&clean, &raw);
+            return Ok(Some(SkillSummary {
+                slug: clean,
+                title,
+                description,
+                path: path.to_string_lossy().into_owned(),
+                body,
+                source: Some("lumen".to_owned()),
+                read_only: false,
+            }));
         }
-        let raw = fs::read_to_string(&path)?;
-        let (title, description, body) = parse_skill_markdown(&clean, &raw);
-        Ok(Some(SkillSummary {
-            slug: clean,
-            title,
-            description,
-            path: path.to_string_lossy().into_owned(),
-            body,
-        }))
+        let all = self.list_skills_in(workspace_dir)?;
+        Ok(all.into_iter().find(|s| s.slug == clean))
     }
 
     pub fn save_skill(
@@ -183,6 +276,8 @@ impl AgentHome {
             description: clean_desc.to_owned(),
             path: path.to_string_lossy().into_owned(),
             body: body.trim().to_owned(),
+            source: Some("lumen".to_owned()),
+            read_only: false,
         })
     }
 
@@ -364,10 +459,114 @@ pub fn sanitize_slug(raw: &str) -> Result<String> {
     Ok(slug)
 }
 
+/// Discovers read-only `SKILL.md` files under `<base>/<rel_root>` (depth <= 2),
+/// strictly refusing symlinks, cloud-only placeholders, and blocked credential paths.
+fn discover_portable_skills_under(
+    base: &Path,
+    rel_root: &str,
+    source_tag: &str,
+    seen_slugs: &mut HashSet<String>,
+    out: &mut Vec<SkillSummary>,
+) {
+    // Walk each component of `rel_root` without following symlinks or cloud placeholders.
+    let mut current = base.to_path_buf();
+    for part in rel_root.split('/') {
+        current.push(part);
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            return;
+        };
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || crate::platform::availability(&current, &meta) == "placeholder"
+        {
+            return;
+        }
+    }
+
+    let mut scanned = 0usize;
+    scan_portable_skill_dir(&current, 0, source_tag, &mut scanned, seen_slugs, out);
+}
+
+fn scan_portable_skill_dir(
+    dir: &Path,
+    depth: usize,
+    source_tag: &str,
+    scanned: &mut usize,
+    seen_slugs: &mut HashSet<String>,
+    out: &mut Vec<SkillSummary>,
+) {
+    if depth > 2 || *scanned >= MAX_PORTABLE_ENTRIES_PER_ROOT || out.len() >= MAX_TOTAL_SKILLS {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+
+    for path in children {
+        if *scanned >= MAX_PORTABLE_ENTRIES_PER_ROOT || out.len() >= MAX_TOTAL_SKILLS {
+            break;
+        }
+        *scanned += 1;
+
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || crate::platform::availability(&path, &meta) == "placeholder"
+        {
+            continue;
+        }
+
+        if meta.is_dir() {
+            // Check direct `<dir>/SKILL.md` first.
+            let skill_file = path.join("SKILL.md");
+            if let Ok(smeta) = fs::symlink_metadata(&skill_file)
+                && smeta.is_file()
+                && !smeta.file_type().is_symlink()
+                && smeta.len() <= MAX_SKILL_BYTES as u64
+                && crate::platform::availability(&skill_file, &smeta) != "placeholder"
+                && !is_blocked_agent_path(&skill_file)
+                && let Ok(bytes) =
+                    crate::platform::read_local_checked(&skill_file, MAX_SKILL_BYTES as u64, None)
+            {
+                let raw = String::from_utf8_lossy(&bytes);
+                let dir_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let (title, description, body) = parse_skill_markdown(dir_name, &raw);
+                let candidate_slug = sanitize_slug(dir_name)
+                    .or_else(|_| sanitize_slug(&title))
+                    .ok();
+                if let Some(slug) = candidate_slug
+                    && seen_slugs.insert(slug.clone())
+                {
+                    out.push(SkillSummary {
+                        slug,
+                        title,
+                        description,
+                        path: skill_file.to_string_lossy().into_owned(),
+                        body,
+                        source: Some(source_tag.to_owned()),
+                        read_only: true,
+                    });
+                }
+            } else if depth < 1 {
+                // Allow one nested grouping directory (`<root>/<group>/<skill>/SKILL.md`).
+                scan_portable_skill_dir(&path, depth + 1, source_tag, scanned, seen_slugs, out);
+            }
+        }
+    }
+}
+
 fn parse_skill_markdown(slug: &str, raw: &str) -> (String, String, String) {
-    let mut title = slug.to_owned();
+    let mut title: Option<String> = None;
+    let mut name: Option<String> = None;
     let mut description = String::new();
-    let trimmed = raw.trim_start();
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim_start();
     if let Some(rest) = trimmed.strip_prefix("---\n")
         && let Some(end) = rest.find("\n---")
     {
@@ -375,16 +574,19 @@ fn parse_skill_markdown(slug: &str, raw: &str) -> (String, String, String) {
         let body = rest[end + 4..].trim().to_owned();
         for line in front.lines() {
             if let Some((k, v)) = line.split_once(':') {
+                let val = v.trim().trim_matches(|c| c == '"' || c == '\'').trim();
                 match k.trim().to_ascii_lowercase().as_str() {
-                    "title" if !v.trim().is_empty() => title = v.trim().to_owned(),
-                    "description" => description = v.trim().to_owned(),
+                    "title" if !val.is_empty() => title = Some(val.to_owned()),
+                    "name" if !val.is_empty() => name = Some(val.to_owned()),
+                    "description" => description = val.to_owned(),
                     _ => {}
                 }
             }
         }
-        return (title, description, body);
+        let final_title = title.or(name).unwrap_or_else(|| slug.to_owned());
+        return (final_title, description, body);
     }
-    (title, description, raw.trim().to_owned())
+    (slug.to_owned(), description, normalized.trim().to_owned())
 }
 
 pub fn atomic_write_private(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {

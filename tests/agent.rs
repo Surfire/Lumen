@@ -726,7 +726,17 @@ fn anthropic_protocol_personal_memory_workflow_and_security_blocks() {
     }
 
     let reqs = server.seen_requests.lock().unwrap();
-    let last_sys = reqs.last().unwrap()["system"].as_str().unwrap();
+    let last_sys_val = &reqs.last().unwrap()["system"];
+    let last_sys = last_sys_val
+        .as_str()
+        .or_else(|| {
+            last_sys_val
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|b| b.get("text"))
+                .and_then(Value::as_str)
+        })
+        .expect("system prompt missing");
     assert!(
         last_sys.contains("Prefer uv for Python projects"),
         "MEMORY.md was not injected into subsequent session system prompt: {last_sys}"

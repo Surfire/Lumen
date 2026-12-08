@@ -1,6 +1,7 @@
-//! Tool registry for Lumen's Pi-style Rust agent (7 core + 2 personal tools).
+//! Tool registry for Lumen's Pi-style Rust agent (7 core + 2 personal tools + optional MCP tools).
 
 pub mod fs;
+pub mod mcp;
 pub mod personal;
 pub mod search;
 pub mod system;
@@ -12,12 +13,12 @@ pub fn all_tool_schemas() -> Vec<ToolSchema> {
     vec![
         ToolSchema {
             name: "lumen_search".to_owned(),
-            description: "Search the user's local files by filename, pinyin, or indexed full-text contents using Lumen's millisecond local index (read-only, zero cloud download).".to_owned(),
+            description: "Search the user's local files by filename, pinyin, full-text, quantized semantic vectors, or local image index using Lumen's local index (read-only, zero cloud download).".to_owned(),
             parameters: search::schema(),
         },
         ToolSchema {
             name: "read_file".to_owned(),
-            description: "Safely read a local resident text, code, Office (.docx/.xlsx/.pptx), RTF, or PDF file (with line range or PDF page selection). Skips cloud-only placeholders and blocks credential files.".to_owned(),
+            description: "Safely read a local resident text, code, Office (.docx/.xlsx/.pptx), RTF, PDF (with line/page selection and scanned PDF fallback), or local image (multimodal). Skips cloud-only placeholders and blocks credential files.".to_owned(),
             parameters: fs::read_file_schema(),
         },
         ToolSchema {
@@ -37,7 +38,7 @@ pub fn all_tool_schemas() -> Vec<ToolSchema> {
         },
         ToolSchema {
             name: "edit_file".to_owned(),
-            description: "Apply a surgical exact search-and-replace edit to an existing UTF-8 text, code, or config file (requires user approval with diff preview; backs up original automatically).".to_owned(),
+            description: "Apply a surgical single-hunk or atomic multi-hunk (`edits`) exact search-and-replace edit to an existing UTF-8 text, code, or config file (requires user approval with diff preview; backs up original automatically).".to_owned(),
             parameters: fs::edit_file_schema(),
         },
         ToolSchema {

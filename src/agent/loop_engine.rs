@@ -5,21 +5,24 @@ use crate::{
     agent::{
         compaction::{
             DEFAULT_TOOL_OUTPUT_CAP_BYTES, LOCAL_CONTEXT_BUDGET_BYTES, ModelMessage,
-            REMOTE_CONTEXT_BUDGET_BYTES, build_model_history, truncate_tool_output,
+            REMOTE_CONTEXT_BUDGET_BYTES, build_model_history, compact_live_history,
+            truncate_tool_output,
         },
         memory::AgentHome,
         policy::{
-            ApprovalBroker, effective_tool_risk, needs_terminal_handoff, requires_human_approval,
+            ApprovalBroker, SessionApprovalState, effective_tool_risk, needs_terminal_handoff,
             resolve_tool_path, suggested_shell_timeout_secs, user_home_dir,
         },
-        provider::{HttpTransport, StreamDelta, is_loopback_base_url, stream_model_turn},
+        provider::{
+            HttpTransport, StreamDelta, is_loopback_base_url, stream_model_turn_with_cache_key,
+        },
         shell::run_controlled_shell,
         store::{AgentStore, new_id, now_ms},
-        tools::{self, all_tool_schemas},
+        tools::{self, all_tool_schemas, mcp::McpRegistry},
         types::{
-            AgentEvent, AgentRunMode, ApprovalDecisionKind, ApprovalPolicy, ApprovalPrompt,
-            ContextAttachment, RiskLevel, RunRequest, StoredToolRun, TokenUsage,
-            TransientTurnSnapshot,
+            AgentEvent, AgentRunMode, ApprovalDecisionKind, ApprovalPrompt, ContextAttachment,
+            ImageAttachment, RiskLevel, RunRequest, StoredToolRun, ThinkingBlock, TokenUsage,
+            ToolCallSpec, TransientTurnSnapshot,
         },
     },
     rag::RagCitation,
@@ -83,7 +86,7 @@ fn execute_run_inner(
 
     let mut active_mode = req.mode;
     let mut escalated_from_quick = false;
-    let mut effective_policy = req.approval_policy;
+    let mut approval_state = SessionApprovalState::new(req.approval_policy);
     let mut session_id: Option<String> = match active_mode {
         AgentRunMode::WorkspaceAgent => {
             if let Some(existing) = req
@@ -163,23 +166,19 @@ fn execute_run_inner(
         )?;
     }
 
-    history.push(ModelMessage {
-        role: "user".to_owned(),
-        content: enriched_user_message,
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    });
+    history.push(ModelMessage::text("user", enriched_user_message));
 
     let memory_text = deps
         .home
         .load_memory()
         .map(|m| m.content)
         .unwrap_or_default();
-    let active_skill_doc = req
-        .context
-        .active_skill
-        .as_deref()
-        .and_then(|slug| deps.home.load_skill(slug).ok().flatten());
+    let active_skill_doc = req.context.active_skill.as_deref().and_then(|slug| {
+        deps.home
+            .load_skill_in(slug, workspace_dir.as_deref())
+            .ok()
+            .flatten()
+    });
     let system_prompt = build_system_prompt(
         workspace_dir.as_deref(),
         &memory_text,
@@ -187,7 +186,9 @@ fn execute_run_inner(
         req.locale.as_deref(),
     );
 
-    let schemas = all_tool_schemas();
+    let mcp_registry = McpRegistry::discover(deps.home.root(), deps.transport.as_ref(), &cancel);
+    let mut schemas = all_tool_schemas();
+    schemas.extend(mcp_registry.tool_schemas());
     let mut citations: Vec<RagCitation> = req.context.rag_citations.clone();
     let mut seen_citation_keys: HashSet<(String, Option<u32>)> = citations
         .iter()
@@ -221,6 +222,45 @@ fn execute_run_inner(
             return Ok(());
         }
 
+        let cache_key = session_id
+            .as_deref()
+            .map(|sid| format!("lumen:{sid}"))
+            .unwrap_or_else(|| format!("lumen:{run_id}"));
+
+        // Rolling compaction: if live history exceeds context budget, fold older prefix into
+        // a structured checkpoint and persist it as `role = "compaction"` in `agent.db`.
+        if let Some(checkpoint_summary) = compact_live_history(&mut history, context_budget)
+            && let Some(sid) = session_id.as_deref()
+        {
+            let kept_tail_count = history.len().saturating_sub(2);
+            let through_seq = deps
+                .store
+                .get_session(sid)
+                .ok()
+                .flatten()
+                .and_then(|detail| {
+                    let non_comp: Vec<i64> = detail
+                        .messages
+                        .iter()
+                        .filter(|m| m.role != "compaction")
+                        .map(|m| m.seq)
+                        .collect();
+                    let cut = non_comp.len().saturating_sub(kept_tail_count);
+                    cut.checked_sub(1).and_then(|i| non_comp.get(i).copied())
+                });
+            let comp_ctx = through_seq
+                .map(|seq| serde_json::json!({ "compacted_through_seq": seq }).to_string());
+            let _ = deps.store.append_message(
+                sid,
+                "compaction",
+                &checkpoint_summary,
+                None,
+                None,
+                comp_ctx.as_deref(),
+                None,
+            );
+        }
+
         let max_steps = match active_mode {
             AgentRunMode::LauncherQuick => req.max_steps.unwrap_or(6).clamp(1, 12),
             AgentRunMode::WorkspaceAgent => {
@@ -234,26 +274,25 @@ fn execute_run_inner(
         if step >= max_steps {
             // Grant one final tool-free synthesis turn so the model always summarizes gathered results
             // and persists a real assistant reply into `agent.db` instead of stopping blank.
-            history.push(ModelMessage {
-                role: "user".to_owned(),
-                content: if req.locale.as_deref().is_some_and(|l| l.starts_with("zh")) {
-                    "已达到本轮工具调用步数上限。请不再调用任何工具，直接基于以上已获取的工具结果，完整、清晰地回答用户的问题。".to_owned()
+            history.push(ModelMessage::text(
+                "user",
+                if req.locale.as_deref().is_some_and(|l| l.starts_with("zh")) {
+                    "已达到本轮工具调用步数上限。请不再调用任何工具，直接基于以上已获取的工具结果，完整、清晰地回答用户的问题。"
                 } else {
-                    "You have reached the tool step limit for this turn. Do not call any more tools; directly synthesize a complete, clear final answer from the tool outputs already gathered above.".to_owned()
+                    "You have reached the tool step limit for this turn. Do not call any more tools; directly synthesize a complete, clear final answer from the tool outputs already gathered above."
                 },
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-            });
+            ));
             let run_id_ref = run_id.to_owned();
             let sid_ref = session_id.clone();
             let emit_delta = emit.clone();
-            let synth = stream_model_turn(
+            let synth = stream_model_turn_with_cache_key(
                 deps.transport.as_ref(),
                 &req.provider,
                 &system_prompt,
                 &history,
                 &[],
                 req.thinking_level,
+                Some(&cache_key),
                 &cancel,
                 &mut |delta| match delta {
                     StreamDelta::Text(t) => emit_delta(AgentEvent::TextDelta {
@@ -272,11 +311,7 @@ fn execute_run_inner(
                 Ok(t) => {
                     if let Some(u) = t.usage {
                         has_usage = true;
-                        total_usage.prompt_tokens =
-                            total_usage.prompt_tokens.saturating_add(u.prompt_tokens);
-                        total_usage.completion_tokens = total_usage
-                            .completion_tokens
-                            .saturating_add(u.completion_tokens);
+                        accumulate_usage(&mut total_usage, &u);
                     }
                     if !t.text.trim().is_empty() {
                         t.text
@@ -338,13 +373,14 @@ fn execute_run_inner(
         let sid_ref = session_id.clone();
         let emit_delta = emit.clone();
 
-        let turn = stream_model_turn(
+        let turn = stream_model_turn_with_cache_key(
             deps.transport.as_ref(),
             &req.provider,
             &system_prompt,
             &history,
             &schemas,
             req.thinking_level,
+            Some(&cache_key),
             &cancel,
             &mut |delta| match delta {
                 StreamDelta::Text(t) => emit_delta(AgentEvent::TextDelta {
@@ -375,10 +411,7 @@ fn execute_run_inner(
 
         if let Some(u) = turn.usage {
             has_usage = true;
-            total_usage.prompt_tokens = total_usage.prompt_tokens.saturating_add(u.prompt_tokens);
-            total_usage.completion_tokens = total_usage
-                .completion_tokens
-                .saturating_add(u.completion_tokens);
+            accumulate_usage(&mut total_usage, &u);
         }
 
         // Terminal assistant turn (no tool calls).
@@ -426,7 +459,8 @@ fn execute_run_inner(
                 let usage_json = has_usage
                     .then(|| serde_json::to_string(&total_usage).ok())
                     .flatten();
-                let ctx_json = build_assistant_context_json(&citations, &turn.thinking);
+                let ctx_json =
+                    build_assistant_context_json(&citations, &turn.thinking, &turn.thinking_blocks);
                 let _ = deps.store.append_message(
                     sid,
                     "assistant",
@@ -441,14 +475,15 @@ fn execute_run_inner(
         }
 
         // Assistant requested tool calls: keep intermediate thinking/planning cleanly out of `final_answer`
-        // and persist reasoning in `context_json` so the UI groups it into the collapsible process bar.
+        // and persist reasoning + Anthropic thinking_blocks in `context_json`.
         let calls_json = serde_json::to_string(&turn.tool_calls)?;
         let step_thinking = if !turn.thinking.trim().is_empty() {
             turn.thinking.clone()
         } else {
             turn.text.clone()
         };
-        let step_ctx_json = build_assistant_context_json(&[], &step_thinking);
+        let step_ctx_json =
+            build_assistant_context_json(&[], &step_thinking, &turn.thinking_blocks);
         let mut assistant_msg_id = if let Some(sid) = session_id.as_deref() {
             Some(
                 deps.store
@@ -472,15 +507,143 @@ fn execute_run_inner(
             content: turn.text.clone(),
             tool_calls: turn.tool_calls.clone(),
             tool_call_id: None,
+            images: Vec::new(),
+            thinking_blocks: turn.thinking_blocks.clone(),
         });
 
-        for call in &turn.tool_calls {
+        let mut in_batch_transient_outputs: Vec<(String, String)> = Vec::new();
+        let mut idx = 0usize;
+        while idx < turn.tool_calls.len() {
+            // Mid-batch cancellation: synthesize cancelled `tool` rows for every remaining
+            // unexecuted call.id so `agent.db` NEVER holds orphaned `assistant(tool_calls)`.
             if cancel.load(Ordering::Acquire) {
+                for rem_call in &turn.tool_calls[idx..] {
+                    let parsed_rem: Value =
+                        serde_json::from_str(&rem_call.arguments).unwrap_or(Value::Null);
+                    let rem_risk = resolve_call_risk(rem_call, &parsed_rem, &mcp_registry);
+                    let synthetic = cancelled_tool_outcome(
+                        new_id("tr"),
+                        session_id.as_deref().unwrap_or("transient").to_owned(),
+                        assistant_msg_id,
+                        rem_call,
+                        rem_risk,
+                        None,
+                        Instant::now(),
+                    );
+                    if let Some(sid) = session_id.as_deref() {
+                        let _ = deps.store.record_tool_run(&synthetic.stored_run);
+                        let _ = deps.store.append_message(
+                            sid,
+                            "tool",
+                            &synthetic.model_output,
+                            None,
+                            Some(&rem_call.id),
+                            None,
+                            None,
+                        );
+                    } else {
+                        transient_tool_runs.push(synthetic.stored_run.clone());
+                    }
+                    emit(AgentEvent::ToolDone {
+                        run_id: run_id.to_owned(),
+                        session_id: session_id.clone(),
+                        tool_call_id: Some(rem_call.id.clone()),
+                        tool_run: synthetic.stored_run,
+                    });
+                    history.push(ModelMessage {
+                        role: "tool".to_owned(),
+                        content: synthetic.model_output,
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(rem_call.id.clone()),
+                        images: Vec::new(),
+                        thinking_blocks: Vec::new(),
+                    });
+                }
                 break;
             }
+
+            // Partition contiguous L0 read-only tool calls for parallel execution via std::thread::scope.
+            let mut l0_end = idx;
+            while l0_end < turn.tool_calls.len() {
+                let parsed_check: Value =
+                    serde_json::from_str(&turn.tool_calls[l0_end].arguments).unwrap_or(Value::Null);
+                if resolve_call_risk(&turn.tool_calls[l0_end], &parsed_check, &mcp_registry)
+                    == RiskLevel::L0
+                {
+                    l0_end += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if l0_end - idx >= 2 {
+                let batch_end = (idx + 8).min(l0_end);
+                let slice = &turn.tool_calls[idx..batch_end];
+                let sid_opt = session_id.as_deref();
+                let ws_opt = workspace_dir.as_deref();
+                let outcomes: Vec<SingleToolOutcome> = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(slice.len());
+                    for call in slice {
+                        let mcp_ref = &mcp_registry;
+                        let cancel_ref = &cancel;
+                        let emit_ref = &emit;
+                        handles.push(scope.spawn(move || {
+                            run_l0_tool(
+                                deps,
+                                run_id,
+                                sid_opt,
+                                assistant_msg_id,
+                                ws_opt,
+                                call,
+                                mcp_ref,
+                                cancel_ref,
+                                emit_ref,
+                            )
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .zip(slice.iter())
+                        .map(|(h, call)| match h.join() {
+                            Ok(outcome) => outcome,
+                            Err(_) => err_tool_outcome(
+                                new_id("tr"),
+                                sid_opt.unwrap_or("transient").to_owned(),
+                                assistant_msg_id,
+                                call,
+                                RiskLevel::L0,
+                                "auto",
+                                anyhow::anyhow!("parallel L0 tool worker panicked"),
+                                Instant::now(),
+                            ),
+                        })
+                        .collect()
+                });
+
+                // Merge outputs & citations deterministically in original `turn.tool_calls` order.
+                for (call, outcome) in slice.iter().zip(outcomes) {
+                    merge_tool_outcome(
+                        deps,
+                        run_id,
+                        session_id.as_deref(),
+                        call,
+                        outcome,
+                        &mut citations,
+                        &mut seen_citation_keys,
+                        &mut transient_tool_runs,
+                        &mut in_batch_transient_outputs,
+                        &mut history,
+                        &emit,
+                    );
+                }
+                idx = batch_end;
+                continue;
+            }
+
+            let call = &turn.tool_calls[idx];
             let parsed_preview: Value =
                 serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-            let risk = effective_tool_risk(&call.name, &parsed_preview);
+            let risk = resolve_call_risk(call, &parsed_preview, &mcp_registry);
 
             // Auto-escalate LauncherQuick -> WorkspaceAgent when any non-L0 tool is requested!
             if active_mode == AgentRunMode::LauncherQuick && risk != RiskLevel::L0 {
@@ -515,6 +678,17 @@ fn execute_run_inner(
                     owned.message_id = Some(promoted_msg.id);
                     let _ = deps.store.record_tool_run(&owned);
                 }
+                for (prev_cid, prev_out) in in_batch_transient_outputs.drain(..) {
+                    let _ = deps.store.append_message(
+                        &promoted_sid,
+                        "tool",
+                        &prev_out,
+                        None,
+                        Some(&prev_cid),
+                        None,
+                        None,
+                    );
+                }
                 transient_tool_runs.clear();
                 session_id = Some(promoted_sid.clone());
                 assistant_msg_id = Some(promoted_msg.id);
@@ -537,58 +711,26 @@ fn execute_run_inner(
                 workspace_dir.as_deref(),
                 call,
                 risk,
-                &mut effective_policy,
+                &mut approval_state,
+                &mcp_registry,
                 &cancel,
                 &emit,
             );
 
-            // Merge citations returned by read-only tools.
-            if !outcome.citations.is_empty() {
-                let mut added = false;
-                for mut c in outcome.citations {
-                    let key = (c.path.clone(), c.pdf_page);
-                    if seen_citation_keys.insert(key) {
-                        c.index = citations.len() + 1;
-                        citations.push(c);
-                        added = true;
-                    }
-                }
-                if added {
-                    emit(AgentEvent::Citations {
-                        run_id: run_id.to_owned(),
-                        session_id: session_id.clone(),
-                        citations: citations.clone(),
-                    });
-                }
-            }
-
-            if let Some(sid) = session_id.as_deref() {
-                let _ = deps.store.record_tool_run(&outcome.stored_run);
-                let _ = deps.store.append_message(
-                    sid,
-                    "tool",
-                    &outcome.model_output,
-                    None,
-                    Some(&call.id),
-                    None,
-                    None,
-                );
-            } else {
-                transient_tool_runs.push(outcome.stored_run.clone());
-            }
-
-            emit(AgentEvent::ToolDone {
-                run_id: run_id.to_owned(),
-                session_id: session_id.clone(),
-                tool_run: outcome.stored_run,
-            });
-
-            history.push(ModelMessage {
-                role: "tool".to_owned(),
-                content: outcome.model_output,
-                tool_calls: Vec::new(),
-                tool_call_id: Some(call.id.clone()),
-            });
+            merge_tool_outcome(
+                deps,
+                run_id,
+                session_id.as_deref(),
+                call,
+                outcome,
+                &mut citations,
+                &mut seen_citation_keys,
+                &mut transient_tool_runs,
+                &mut in_batch_transient_outputs,
+                &mut history,
+                &emit,
+            );
+            idx += 1;
         }
     }
 
@@ -624,6 +766,126 @@ struct SingleToolOutcome {
     model_output: String,
     stored_run: StoredToolRun,
     citations: Vec<RagCitation>,
+    images: Vec<ImageAttachment>,
+}
+
+fn accumulate_usage(total: &mut TokenUsage, delta: &TokenUsage) {
+    total.prompt_tokens = total.prompt_tokens.saturating_add(delta.prompt_tokens);
+    total.completion_tokens = total
+        .completion_tokens
+        .saturating_add(delta.completion_tokens);
+    total.cache_read_input_tokens = total
+        .cache_read_input_tokens
+        .saturating_add(delta.cache_read_input_tokens);
+    total.cache_creation_input_tokens = total
+        .cache_creation_input_tokens
+        .saturating_add(delta.cache_creation_input_tokens);
+}
+
+fn resolve_call_risk(
+    call: &ToolCallSpec,
+    parsed_args: &Value,
+    mcp_registry: &McpRegistry,
+) -> RiskLevel {
+    if let Some(mcp_tool) = mcp_registry.lookup(&call.name) {
+        return mcp_tool.risk_level();
+    }
+    effective_tool_risk(&call.name, parsed_args)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_tool_outcome(
+    deps: &LoopDeps,
+    run_id: &str,
+    session_id: Option<&str>,
+    call: &ToolCallSpec,
+    outcome: SingleToolOutcome,
+    citations: &mut Vec<RagCitation>,
+    seen_citation_keys: &mut HashSet<(String, Option<u32>)>,
+    transient_tool_runs: &mut Vec<StoredToolRun>,
+    in_batch_transient_outputs: &mut Vec<(String, String)>,
+    history: &mut Vec<ModelMessage>,
+    emit: &Arc<dyn Fn(AgentEvent) + Send + Sync>,
+) {
+    if !outcome.citations.is_empty() {
+        let mut added = false;
+        for mut c in outcome.citations {
+            let key = (c.path.clone(), c.pdf_page);
+            if seen_citation_keys.insert(key) {
+                c.index = citations.len() + 1;
+                citations.push(c);
+                added = true;
+            }
+        }
+        if added {
+            emit(AgentEvent::Citations {
+                run_id: run_id.to_owned(),
+                session_id: session_id.map(str::to_owned),
+                citations: citations.clone(),
+            });
+        }
+    }
+
+    if let Some(sid) = session_id {
+        let _ = deps.store.record_tool_run(&outcome.stored_run);
+        let _ = deps.store.append_message(
+            sid,
+            "tool",
+            &outcome.model_output,
+            None,
+            Some(&call.id),
+            None,
+            None,
+        );
+    } else {
+        transient_tool_runs.push(outcome.stored_run.clone());
+        in_batch_transient_outputs.push((call.id.clone(), outcome.model_output.clone()));
+    }
+
+    emit(AgentEvent::ToolDone {
+        run_id: run_id.to_owned(),
+        session_id: session_id.map(str::to_owned),
+        tool_call_id: Some(call.id.clone()),
+        tool_run: outcome.stored_run,
+    });
+
+    history.push(ModelMessage {
+        role: "tool".to_owned(),
+        content: outcome.model_output,
+        tool_calls: Vec::new(),
+        tool_call_id: Some(call.id.clone()),
+        images: outcome.images,
+        thinking_blocks: Vec::new(),
+    });
+}
+
+/// Pure read-only L0 tool executor safe to invoke concurrently inside `std::thread::scope`.
+#[allow(clippy::too_many_arguments)]
+fn run_l0_tool(
+    deps: &LoopDeps,
+    run_id: &str,
+    session_id: Option<&str>,
+    assistant_msg_id: Option<i64>,
+    workspace_dir: Option<&Path>,
+    call: &ToolCallSpec,
+    mcp_registry: &McpRegistry,
+    cancel: &Arc<AtomicBool>,
+    emit: &Arc<dyn Fn(AgentEvent) + Send + Sync>,
+) -> SingleToolOutcome {
+    let mut dummy_approval = SessionApprovalState::new(crate::agent::types::ApprovalPolicy::Ask);
+    run_single_tool(
+        deps,
+        run_id,
+        session_id,
+        assistant_msg_id,
+        workspace_dir,
+        call,
+        RiskLevel::L0,
+        &mut dummy_approval,
+        mcp_registry,
+        cancel,
+        emit,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -633,9 +895,10 @@ fn run_single_tool(
     session_id: Option<&str>,
     assistant_msg_id: Option<i64>,
     workspace_dir: Option<&Path>,
-    call: &crate::agent::types::ToolCallSpec,
+    call: &ToolCallSpec,
     risk: RiskLevel,
-    effective_policy: &mut ApprovalPolicy,
+    approval_state: &mut SessionApprovalState,
+    mcp_registry: &McpRegistry,
     cancel: &Arc<AtomicBool>,
     emit: &Arc<dyn Fn(AgentEvent) + Send + Sync>,
 ) -> SingleToolOutcome {
@@ -666,6 +929,7 @@ fn run_single_tool(
                     created_at: now_ms(),
                 },
                 citations: Vec::new(),
+                images: Vec::new(),
             };
         }
     };
@@ -710,6 +974,7 @@ fn run_single_tool(
                             started,
                         ),
                         citations: res.citations,
+                        images: Vec::new(),
                     }
                 }
                 Err(err) => err_tool_outcome(
@@ -737,7 +1002,11 @@ fn run_single_tool(
                 risk_level: risk,
                 summary: format!("Read {path_preview}"),
             });
-            match tools::fs::execute_read_file(workspace_dir, &parsed_args) {
+            match tools::fs::execute_read_file_with_index(
+                deps.index_db.as_deref(),
+                workspace_dir,
+                &parsed_args,
+            ) {
                 Ok(res) => {
                     let capped = truncate_tool_output(&res.text, DEFAULT_TOOL_OUTPUT_CAP_BYTES);
                     let summary = res
@@ -762,6 +1031,7 @@ fn run_single_tool(
                             started,
                         ),
                         citations: res.citation.into_iter().collect(),
+                        images: res.image.into_iter().collect(),
                     }
                 }
                 Err(err) => err_tool_outcome(
@@ -810,6 +1080,7 @@ fn run_single_tool(
                             started,
                         ),
                         citations: Vec::new(),
+                        images: Vec::new(),
                     }
                 }
                 Err(err) => err_tool_outcome(
@@ -851,6 +1122,7 @@ fn run_single_tool(
                         started,
                     ),
                     citations: Vec::new(),
+                    images: Vec::new(),
                 },
                 Err(err) => err_tool_outcome(
                     tool_run_id,
@@ -887,7 +1159,7 @@ fn run_single_tool(
                     );
                 }
             };
-            let approval_state = if requires_human_approval(*effective_policy, risk, false) {
+            let approval_label = if approval_state.requires_approval(risk, false) {
                 let approval_id = new_id("appr");
                 emit(AgentEvent::ApprovalRequired {
                     prompt: ApprovalPrompt {
@@ -928,7 +1200,7 @@ fn run_single_tool(
                 match decision.decision {
                     ApprovalDecisionKind::AllowOnce => "approved",
                     ApprovalDecisionKind::AllowSession => {
-                        *effective_policy = ApprovalPolicy::AutoAll;
+                        approval_state.grant_session(risk);
                         "approved"
                     }
                     _ => {
@@ -952,6 +1224,7 @@ fn run_single_tool(
                                 started,
                             ),
                             citations: Vec::new(),
+                            images: Vec::new(),
                         };
                     }
                 }
@@ -975,7 +1248,7 @@ fn run_single_tool(
                         assistant_msg_id,
                         call,
                         risk,
-                        approval_state,
+                        approval_label,
                         "ok",
                         None,
                         applied.message,
@@ -984,6 +1257,7 @@ fn run_single_tool(
                         started,
                     ),
                     citations: Vec::new(),
+                    images: Vec::new(),
                 },
                 Err(err) => err_tool_outcome(
                     tool_run_id,
@@ -991,7 +1265,7 @@ fn run_single_tool(
                     assistant_msg_id,
                     call,
                     risk,
-                    approval_state,
+                    approval_label,
                     err,
                     started,
                 ),
@@ -1013,7 +1287,7 @@ fn run_single_tool(
                     );
                 }
             };
-            let approval_state = if requires_human_approval(*effective_policy, risk, false) {
+            let approval_label = if approval_state.requires_approval(risk, false) {
                 let approval_id = new_id("appr");
                 emit(AgentEvent::ApprovalRequired {
                     prompt: ApprovalPrompt {
@@ -1050,7 +1324,7 @@ fn run_single_tool(
                 match decision.decision {
                     ApprovalDecisionKind::AllowOnce => "approved",
                     ApprovalDecisionKind::AllowSession => {
-                        *effective_policy = ApprovalPolicy::AutoAll;
+                        approval_state.grant_session(risk);
                         "approved"
                     }
                     _ => {
@@ -1071,6 +1345,7 @@ fn run_single_tool(
                                 started,
                             ),
                             citations: Vec::new(),
+                            images: Vec::new(),
                         };
                     }
                 }
@@ -1092,7 +1367,7 @@ fn run_single_tool(
                             assistant_msg_id,
                             call,
                             risk,
-                            approval_state,
+                            approval_label,
                             "ok",
                             None,
                             msg,
@@ -1101,6 +1376,7 @@ fn run_single_tool(
                             started,
                         ),
                         citations: Vec::new(),
+                        images: Vec::new(),
                     }
                 }
                 Err(err) => err_tool_outcome(
@@ -1109,7 +1385,7 @@ fn run_single_tool(
                     assistant_msg_id,
                     call,
                     risk,
-                    approval_state,
+                    approval_label,
                     err,
                     started,
                 ),
@@ -1135,7 +1411,7 @@ fn run_single_tool(
                     );
                 }
             };
-            let approval_state = if requires_human_approval(*effective_policy, risk, false) {
+            let approval_label = if approval_state.requires_approval(risk, false) {
                 let approval_id = new_id("appr");
                 emit(AgentEvent::ApprovalRequired {
                     prompt: ApprovalPrompt {
@@ -1176,7 +1452,7 @@ fn run_single_tool(
                 match decision.decision {
                     ApprovalDecisionKind::AllowOnce => "approved",
                     ApprovalDecisionKind::AllowSession => {
-                        *effective_policy = ApprovalPolicy::AutoAll;
+                        approval_state.grant_session(risk);
                         "approved"
                     }
                     _ => {
@@ -1197,6 +1473,7 @@ fn run_single_tool(
                                 started,
                             ),
                             citations: Vec::new(),
+                            images: Vec::new(),
                         };
                     }
                 }
@@ -1228,7 +1505,7 @@ fn run_single_tool(
                             assistant_msg_id,
                             call,
                             risk,
-                            approval_state,
+                            approval_label,
                             "ok",
                             None,
                             msg,
@@ -1237,6 +1514,7 @@ fn run_single_tool(
                             started,
                         ),
                         citations: Vec::new(),
+                        images: Vec::new(),
                     }
                 }
                 Err(err) => err_tool_outcome(
@@ -1245,7 +1523,7 @@ fn run_single_tool(
                     assistant_msg_id,
                     call,
                     risk,
-                    approval_state,
+                    approval_label,
                     err,
                     started,
                 ),
@@ -1304,7 +1582,7 @@ fn run_single_tool(
                 parsed_args.get("timeout_secs").and_then(Value::as_u64),
             );
             let handoff = needs_terminal_handoff(&command);
-            let approval_state = if requires_human_approval(*effective_policy, risk, handoff) {
+            let approval_label = if approval_state.requires_approval(risk, handoff) {
                 let approval_id = new_id("appr");
                 emit(AgentEvent::ApprovalRequired {
                     prompt: ApprovalPrompt {
@@ -1365,6 +1643,7 @@ fn run_single_tool(
                                 started,
                             ),
                             citations: Vec::new(),
+                            images: Vec::new(),
                         };
                     }
                     ApprovalDecisionKind::RanInTerminal => {
@@ -1395,11 +1674,12 @@ fn run_single_tool(
                                 started,
                             ),
                             citations: Vec::new(),
+                            images: Vec::new(),
                         };
                     }
                     ApprovalDecisionKind::AllowOnce => "approved",
                     ApprovalDecisionKind::AllowSession => {
-                        *effective_policy = ApprovalPolicy::AutoAll;
+                        approval_state.grant_session(risk);
                         "approved"
                     }
                 }
@@ -1453,7 +1733,7 @@ fn run_single_tool(
                             assistant_msg_id,
                             call,
                             risk,
-                            approval_state,
+                            approval_label,
                             status,
                             res.exit_code,
                             truncate_tool_output(&res.output, 8 * 1024),
@@ -1462,6 +1742,7 @@ fn run_single_tool(
                             started,
                         ),
                         citations: Vec::new(),
+                        images: Vec::new(),
                     }
                 }
                 Err(err) => err_tool_outcome(
@@ -1470,23 +1751,156 @@ fn run_single_tool(
                     assistant_msg_id,
                     call,
                     risk,
-                    approval_state,
+                    approval_label,
                     err,
                     started,
                 ),
             }
         }
 
-        other => err_tool_outcome(
-            tool_run_id,
-            sid_owned,
-            assistant_msg_id,
-            call,
-            risk,
-            "denied",
-            anyhow::anyhow!("unknown tool '{other}'"),
-            started,
-        ),
+        other => {
+            if let Some(mcp_tool) = mcp_registry.lookup(other) {
+                let approval_label = if approval_state.requires_approval(risk, false) {
+                    let approval_id = new_id("appr");
+                    emit(AgentEvent::ApprovalRequired {
+                        prompt: ApprovalPrompt {
+                            approval_id: approval_id.clone(),
+                            run_id: run_id.to_owned(),
+                            session_id: sid_owned.clone(),
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            risk_level: risk,
+                            title: format!(
+                                "Run MCP Tool ({}/{})",
+                                mcp_tool.server_name, mcp_tool.original_name
+                            ),
+                            summary: format!(
+                                "MCP server '{}' -> {}",
+                                mcp_tool.server_name, mcp_tool.original_name
+                            ),
+                            args_json: call.arguments.clone(),
+                            diff_preview: None,
+                            command_preview: None,
+                            cwd: None,
+                            requires_terminal_handoff: false,
+                            timeout_secs: Some(mcp_tool.server.timeout().as_secs()),
+                        },
+                    });
+                    let Some(decision) =
+                        deps.approvals
+                            .wait_for_decision(run_id, &approval_id, cancel)
+                    else {
+                        return cancelled_tool_outcome(
+                            tool_run_id,
+                            sid_owned,
+                            assistant_msg_id,
+                            call,
+                            risk,
+                            None,
+                            started,
+                        );
+                    };
+                    match decision.decision {
+                        ApprovalDecisionKind::AllowOnce => "approved",
+                        ApprovalDecisionKind::AllowSession => {
+                            approval_state.grant_session(risk);
+                            "approved"
+                        }
+                        _ => {
+                            let reason = decision
+                                .note
+                                .unwrap_or_else(|| "User denied MCP tool execution.".to_owned());
+                            return SingleToolOutcome {
+                                model_output: format!("Denied by user: {reason}"),
+                                stored_run: make_tool_run(
+                                    tool_run_id,
+                                    sid_owned,
+                                    assistant_msg_id,
+                                    call,
+                                    risk,
+                                    "denied",
+                                    "error",
+                                    None,
+                                    reason,
+                                    None,
+                                    None,
+                                    started,
+                                ),
+                                citations: Vec::new(),
+                                images: Vec::new(),
+                            };
+                        }
+                    }
+                } else {
+                    "auto"
+                };
+
+                emit(AgentEvent::ToolStart {
+                    run_id: run_id.to_owned(),
+                    session_id: session_id.map(str::to_owned),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    risk_level: risk,
+                    summary: format!("MCP {}:{}", mcp_tool.server_name, mcp_tool.original_name),
+                });
+
+                match tools::mcp::call_mcp_tool(
+                    mcp_tool,
+                    &parsed_args,
+                    deps.transport.as_ref(),
+                    cancel,
+                ) {
+                    Ok(res) => {
+                        let wrapped = format!(
+                            "<untrusted_local_content source=\"mcp:{}/{}\">\n{}\n</untrusted_local_content>",
+                            mcp_tool.server_name, mcp_tool.original_name, res.text
+                        );
+                        let capped = truncate_tool_output(&wrapped, DEFAULT_TOOL_OUTPUT_CAP_BYTES);
+                        let status = if res.is_error { "error" } else { "ok" };
+                        SingleToolOutcome {
+                            model_output: capped,
+                            stored_run: make_tool_run(
+                                tool_run_id,
+                                sid_owned,
+                                assistant_msg_id,
+                                call,
+                                risk,
+                                approval_label,
+                                status,
+                                None,
+                                truncate_tool_output(&res.text, 4 * 1024),
+                                None,
+                                None,
+                                started,
+                            ),
+                            citations: Vec::new(),
+                            images: res.images,
+                        }
+                    }
+                    Err(err) => err_tool_outcome(
+                        tool_run_id,
+                        sid_owned,
+                        assistant_msg_id,
+                        call,
+                        risk,
+                        approval_label,
+                        err,
+                        started,
+                    ),
+                }
+            } else {
+                err_tool_outcome(
+                    tool_run_id,
+                    sid_owned,
+                    assistant_msg_id,
+                    call,
+                    risk,
+                    "denied",
+                    anyhow::anyhow!("unknown tool '{other}'"),
+                    started,
+                )
+            }
+        }
     }
 }
 
@@ -1552,6 +1966,7 @@ fn err_tool_outcome(
             started,
         ),
         citations: Vec::new(),
+        images: Vec::new(),
     }
 }
 
@@ -1581,6 +1996,7 @@ fn cancelled_tool_outcome(
             started,
         ),
         citations: Vec::new(),
+        images: Vec::new(),
     }
 }
 
@@ -1673,9 +2089,13 @@ fn build_user_prompt(prompt: &str, ctx: &ContextAttachment) -> String {
     }
 }
 
-fn build_assistant_context_json(citations: &[RagCitation], thinking: &str) -> Option<String> {
+fn build_assistant_context_json(
+    citations: &[RagCitation],
+    thinking: &str,
+    thinking_blocks: &[ThinkingBlock],
+) -> Option<String> {
     let trimmed_thinking = thinking.trim();
-    if citations.is_empty() && trimmed_thinking.is_empty() {
+    if citations.is_empty() && trimmed_thinking.is_empty() && thinking_blocks.is_empty() {
         return None;
     }
     let mut obj = serde_json::Map::new();
@@ -1689,6 +2109,11 @@ fn build_assistant_context_json(citations: &[RagCitation], thinking: &str) -> Op
             "thinking".to_owned(),
             Value::String(trimmed_thinking.to_owned()),
         );
+    }
+    if !thinking_blocks.is_empty()
+        && let Ok(val) = serde_json::to_value(thinking_blocks)
+    {
+        obj.insert("thinking_blocks".to_owned(), val);
     }
     serde_json::to_string(&Value::Object(obj)).ok()
 }

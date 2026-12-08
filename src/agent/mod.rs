@@ -301,7 +301,10 @@ impl AgentRuntime {
                 Ok(serde_json::to_value(doc)?)
             }
             "list_skills" => {
-                let skills = self.deps.home.list_skills()?;
+                let skills = self
+                    .deps
+                    .home
+                    .list_skills_in(rpc.workspace_dir.as_deref().map(Path::new))?;
                 Ok(json!({ "skills": skills }))
             }
             "save_skill" => {

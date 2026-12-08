@@ -2224,7 +2224,7 @@ pub(crate) fn match_command_discovery_for_locale(
 }
 
 fn is_qa_command(raw: &str) -> bool {
-    if split_command_prefix(raw, &["qa", "ask", "问"]).is_some() {
+    if split_command_prefix(raw, &["ai", "qa", "ask", "问"]).is_some() {
         return true;
     }
     let trimmed = raw.trim();

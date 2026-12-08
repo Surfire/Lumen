@@ -743,7 +743,7 @@ pub fn parse_ai_query(raw: &str, is_tr: bool, default_target: &str) -> (String, 
 }
 
 fn strip_qa_prefix(trimmed: &str) -> &str {
-    for prefix in ["qa", "ask", "问", "？", "?"] {
+    for prefix in ["ai", "qa", "ask", "问", "？", "?"] {
         let rest = if prefix.is_ascii() {
             trimmed
                 .get(..prefix.len())
@@ -1479,6 +1479,7 @@ mod tests {
             name: "Local".to_string(),
             base_url: base_url.clone(),
             model: "qwen3".to_string(),
+            api_format: "openai_chat".to_string(),
             has_api_key: false,
             active: true,
         };

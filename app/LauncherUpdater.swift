@@ -152,12 +152,45 @@ private enum DownloadError: LocalizedError {
     }
 }
 
+private enum SignatureError: LocalizedError {
+    case cmsMismatch
+    case p256Invalid
+
+    var errorDescription: String? {
+        switch self {
+        case .cmsMismatch:
+            "The release manifest's signature does not match this installation."
+        case .p256Invalid:
+            "The release manifest's ECDSA signature verification failed."
+        }
+    }
+}
+
 final class LauncherUpdater: Sendable {
     private static let feed = URL(string: "https://github.com/Surfire/Lumen/releases/latest/download/lumen-update.json.cms")!
     private static let adHocFeed = URL(string: "https://github.com/Surfire/Lumen/releases/latest/download/lumen-update.json")!
     private static let releasesAPI = URL(string: "https://api.github.com/repos/Surfire/Lumen/releases?per_page=10")!
+    static let updateSigningPublicKeyBase64 = "BCnxfVqwqDBabQ+UkCd/sHLYGkk2NGVBlyBCzZ8UGrbGymUoaCD/ZFjfieSBeVd7RtxhqT/kz3QxLQjHACZbVuo="
+    static let updateSigningPublicKeyX963 = Data(base64Encoded: updateSigningPublicKeyBase64)!
+    static let defaultMirrorPrefixes: [String] = [
+        "https://gh-proxy.org/",
+        "https://ghfast.top/",
+        "https://gh-proxy.com/",
+        "https://hk.gh-proxy.com/",
+    ]
+    static let defaultUpdateFeedCDNBases: [String] = [
+        "https://fastly.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
+        "https://gcore.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
+        "https://cdn.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
+    ]
     private static let manifestByteLimit = 256 * 1024
+    private static let signatureByteLimit = 4 * 1024
+    private static let mirrorsByteLimit = 64 * 1024
     private static let releasesByteLimit = 1024 * 1024
+    private static let directProbeTimeout: TimeInterval = 6
+    private static let directArchiveRequestTimeout: TimeInterval = 8
+    private static let fallbackMetadataTimeout: TimeInterval = 10
+    private static let mirrorArchiveRequestTimeout: TimeInterval = 15
     private static let bundleIdentifier = "io.github.surfire.lumen"
     static let localSignerCommonName = "Lumen Local Code Signing"
     static let localSignerCommonNames: Set<String> = [
@@ -183,30 +216,93 @@ final class LauncherUpdater: Sendable {
         let tag_name: String
         let assets: [Asset]
     }
+
+    private struct MirrorsManifest: Decodable {
+        let version: Int
+        let updated_at: String?
+        let github_mirrors: [String]
+    }
+
     private let feed: URL
     private let session: URLSession
     private let transport: UpdateTransport
     private let bundle: URL
+    private let mirrorFallbackEnabled: Bool
+    private let cdnBases: [String]
+    private let mirrorPrefixes: [String]
+    private let stableMirrorTarget: String
+    private let prereleaseAPI: URL
+    private let updateSigningPublicKeyX963: Data
 
     var bundleURL: URL { bundle }
 
-    private init(feed: URL, loopbackOnly: Bool) {
+    private init(
+        feed: URL,
+        loopbackOnly: Bool,
+        mirrorFallbackEnabled: Bool,
+        cdnBases: [String] = LauncherUpdater.defaultUpdateFeedCDNBases,
+        mirrorPrefixes: [String] = LauncherUpdater.defaultMirrorPrefixes,
+        stableMirrorTarget: String = LauncherUpdater.adHocFeed.absoluteString,
+        prereleaseAPI: URL = LauncherUpdater.releasesAPI,
+        updateSigningPublicKeyX963: Data = LauncherUpdater.updateSigningPublicKeyX963
+    ) {
         self.feed = feed
+        self.mirrorFallbackEnabled = mirrorFallbackEnabled
+        self.cdnBases = cdnBases
+        self.mirrorPrefixes = mirrorPrefixes
+        self.stableMirrorTarget = stableMirrorTarget
+        self.prereleaseAPI = prereleaseAPI
+        self.updateSigningPublicKeyX963 = updateSigningPublicKeyX963
         transport = UpdateTransport(loopbackOnly: loopbackOnly)
         let config = URLSessionConfiguration.default
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 300
         session = URLSession(configuration: config, delegate: transport, delegateQueue: nil)
         bundle = Bundle.main.bundleURL
     }
 
     #if LUMEN_SMOKE
-    convenience init(smokeFeed: URL? = nil) {
-        self.init(feed: smokeFeed ?? Self.feed, loopbackOnly: smokeFeed != nil)
+    struct SmokeMirrorConfig: Sendable {
+        let cdnBases: [String]
+        let mirrorPrefixes: [String]
+        let stableMirrorTarget: String?
+        let prereleaseAPI: URL?
+        let publicKeyX963: Data?
+
+        init(
+            cdnBases: [String] = [],
+            mirrorPrefixes: [String] = [],
+            stableMirrorTarget: String? = nil,
+            prereleaseAPI: URL? = nil,
+            publicKeyX963: Data? = nil
+        ) {
+            self.cdnBases = cdnBases
+            self.mirrorPrefixes = mirrorPrefixes
+            self.stableMirrorTarget = stableMirrorTarget
+            self.prereleaseAPI = prereleaseAPI
+            self.publicKeyX963 = publicKeyX963
+        }
+    }
+
+    convenience init(smokeFeed: URL? = nil, smokeMirrors: SmokeMirrorConfig? = nil) {
+        let isLoopback = smokeFeed != nil
+        let effectiveFeed = smokeFeed ?? Self.feed
+        self.init(
+            feed: effectiveFeed,
+            loopbackOnly: isLoopback,
+            mirrorFallbackEnabled: !isLoopback || smokeMirrors != nil,
+            cdnBases: smokeMirrors?.cdnBases ?? Self.defaultUpdateFeedCDNBases,
+            mirrorPrefixes: smokeMirrors?.mirrorPrefixes ?? Self.defaultMirrorPrefixes,
+            stableMirrorTarget: smokeMirrors?.stableMirrorTarget
+                ?? (effectiveFeed == Self.feed ? Self.adHocFeed.absoluteString : effectiveFeed.absoluteString),
+            prereleaseAPI: smokeMirrors?.prereleaseAPI ?? Self.releasesAPI,
+            updateSigningPublicKeyX963: smokeMirrors?.publicKeyX963 ?? Self.updateSigningPublicKeyX963
+        )
     }
     #else
     convenience init() {
-        self.init(feed: Self.feed, loopbackOnly: false)
+        self.init(feed: Self.feed, loopbackOnly: false, mirrorFallbackEnabled: true)
     }
     #endif
 
@@ -236,14 +332,96 @@ final class LauncherUpdater: Sendable {
             && url.path.hasPrefix("/Surfire/Lumen/releases/")
     }
 
-    func check(from url: URL? = nil, channel: UpdateChannel = .stable) async throws -> LumenRelease? {
+    static func verifyUpdateSignature(
+        payload: Data,
+        signatureBase64: String,
+        publicKeyX963: Data = updateSigningPublicKeyX963
+    ) -> Bool {
+        guard !payload.isEmpty,
+              let publicKey = try? P256.Signing.PublicKey(x963Representation: publicKeyX963) else {
+            return false
+        }
+        let trimmed = signatureBase64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.utf8.allSatisfy({ byte in
+                  (byte >= 0x41 && byte <= 0x5A)
+                      || (byte >= 0x61 && byte <= 0x7A)
+                      || (byte >= 0x30 && byte <= 0x39)
+                      || byte == 0x2B
+                      || byte == 0x2F
+                      || byte == 0x3D
+                      || byte == 0x0A
+                      || byte == 0x0D
+              }) else {
+            return false
+        }
+        let compact = trimmed
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        guard let signatureBytes = Data(base64Encoded: compact) else {
+            return false
+        }
+        let signature: P256.Signing.ECDSASignature
+        if let raw = try? P256.Signing.ECDSASignature(rawRepresentation: signatureBytes) {
+            signature = raw
+        } else if let der = try? P256.Signing.ECDSASignature(derRepresentation: signatureBytes) {
+            signature = der
+        } else {
+            return false
+        }
+        return publicKey.isValidSignature(signature, for: payload)
+    }
+
+    static func validatedMirrorPrefix(_ raw: String, transport: UpdateTransport) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil,
+              let url = components.url,
+              transport.allows(url) else {
+            return nil
+        }
+        let absolute = url.absoluteString
+        return absolute.hasSuffix("/") ? absolute : absolute + "/"
+    }
+
+    static func parseMirrorsManifest(_ data: Data, transport: UpdateTransport) -> [String]? {
+        guard let manifest = try? JSONDecoder().decode(MirrorsManifest.self, from: data),
+              manifest.version == 1 else {
+            return nil
+        }
+        var prefixes: [String] = []
+        var seen = Set<String>()
+        for raw in manifest.github_mirrors {
+            if let valid = validatedMirrorPrefix(raw, transport: transport),
+               seen.insert(valid).inserted {
+                prefixes.append(valid)
+            }
+        }
+        return prefixes.isEmpty ? nil : prefixes
+    }
+
+    func check(from url: URL? = nil, channel: UpdateChannel = .stable, timeout: TimeInterval? = nil) async throws -> LumenRelease? {
         let (_, certificate) = try runningIdentity()
-        let cms = try await downloadBytes(url ?? feed, limit: Self.manifestByteLimit, message: "Invalid release manifest size.")
+        let cms = try await downloadBytes(
+            url ?? feed,
+            limit: Self.manifestByteLimit,
+            message: "Invalid release manifest size.",
+            timeout: timeout
+        )
         return try Self.parseAndCompareManifest(Self.signedContent(cms, certificate), transport: transport, channel: channel)
     }
 
-    func checkAdHoc(from url: URL? = nil, channel: UpdateChannel = .stable) async throws -> LumenRelease? {
-        let payload = try await downloadBytes(url ?? Self.adHocFeed, limit: Self.manifestByteLimit, message: "Invalid release manifest size.")
+    func checkAdHoc(from url: URL? = nil, channel: UpdateChannel = .stable, timeout: TimeInterval? = nil) async throws -> LumenRelease? {
+        let payload = try await downloadBytes(
+            url ?? Self.adHocFeed,
+            limit: Self.manifestByteLimit,
+            message: "Invalid release manifest size.",
+            timeout: timeout
+        )
         return try Self.parseAndCompareManifest(payload, transport: transport, channel: channel)
     }
 
@@ -257,27 +435,175 @@ final class LauncherUpdater: Sendable {
         return nil
     }
 
+    private func fetchSignedPayload(
+        payloadURL: URL,
+        signatureURL: URL,
+        limit: Int,
+        sizeErrorMessage: String,
+        timeout: TimeInterval
+    ) async throws -> Data {
+        let payload = try await downloadBytes(
+            payloadURL,
+            limit: limit,
+            message: sizeErrorMessage,
+            timeout: timeout
+        )
+        let signatureData = try await downloadBytes(
+            signatureURL,
+            limit: Self.signatureByteLimit,
+            message: "Invalid release signature size.",
+            timeout: timeout
+        )
+        guard let signatureBase64 = String(data: signatureData, encoding: .utf8),
+              Self.verifyUpdateSignature(
+                  payload: payload,
+                  signatureBase64: signatureBase64,
+                  publicKeyX963: updateSigningPublicKeyX963
+              ) else {
+            throw SignatureError.p256Invalid
+        }
+        return payload
+    }
+
+    private func fetchVerifiedManifest(
+        manifestURL: URL,
+        signatureURL: URL,
+        channel: UpdateChannel
+    ) async throws -> LumenRelease? {
+        let payload = try await fetchSignedPayload(
+            payloadURL: manifestURL,
+            signatureURL: signatureURL,
+            limit: Self.manifestByteLimit,
+            sizeErrorMessage: "Invalid release manifest size.",
+            timeout: Self.fallbackMetadataTimeout
+        )
+        let decoded = try JSONDecoder().decode(LumenRelease.self, from: payload)
+        guard isPinnedCommunityReleaseURL(decoded.url) else {
+            throw UpdateError("Release download URL must point to official GitHub Releases.")
+        }
+        return try Self.parseAndCompareManifest(payload, transport: transport, channel: channel)
+    }
+
+    private func checkStableFallback(isReleaseSigned: Bool) async throws -> UpdateCheckResult {
+        var signatureFailure: Error?
+        var lastError: Error?
+
+        for rawBase in cdnBases {
+            guard let base = Self.validatedMirrorPrefix(rawBase, transport: transport),
+                  let manifestURL = URL(string: base + "macos-stable.json"),
+                  let signatureURL = URL(string: base + "macos-stable.json.sig") else {
+                continue
+            }
+            do {
+                let found = try await fetchVerifiedManifest(
+                    manifestURL: manifestURL,
+                    signatureURL: signatureURL,
+                    channel: .stable
+                )
+                return UpdateCheckResult(release: found, installableInPlace: !isReleaseSigned)
+            } catch let error as SignatureError {
+                signatureFailure = error
+                lastError = error
+            } catch {
+                lastError = error
+            }
+        }
+
+        for rawPrefix in mirrorPrefixes {
+            guard let prefix = Self.validatedMirrorPrefix(rawPrefix, transport: transport),
+                  let manifestURL = URL(string: prefix + stableMirrorTarget),
+                  let signatureURL = URL(string: prefix + stableMirrorTarget + ".sig") else {
+                continue
+            }
+            do {
+                let found = try await fetchVerifiedManifest(
+                    manifestURL: manifestURL,
+                    signatureURL: signatureURL,
+                    channel: .stable
+                )
+                return UpdateCheckResult(release: found, installableInPlace: !isReleaseSigned)
+            } catch let error as SignatureError {
+                signatureFailure = error
+                lastError = error
+            } catch {
+                lastError = error
+            }
+        }
+
+        throw signatureFailure ?? lastError ?? DownloadError.message("The update server did not return a download.")
+    }
+
+    private func checkPrereleaseFallback(isReleaseSigned: Bool) async throws -> UpdateCheckResult {
+        var signatureFailure: Error?
+        var lastError: Error?
+
+        for rawBase in cdnBases {
+            guard let base = Self.validatedMirrorPrefix(rawBase, transport: transport),
+                  let manifestURL = URL(string: base + "macos-prerelease.json"),
+                  let signatureURL = URL(string: base + "macos-prerelease.json.sig") else {
+                continue
+            }
+            do {
+                let found = try await fetchVerifiedManifest(
+                    manifestURL: manifestURL,
+                    signatureURL: signatureURL,
+                    channel: .prerelease
+                )
+                return UpdateCheckResult(release: found, installableInPlace: !isReleaseSigned)
+            } catch let error as SignatureError {
+                signatureFailure = error
+                lastError = error
+            } catch {
+                lastError = error
+            }
+        }
+
+        throw signatureFailure ?? lastError ?? DownloadError.message("The update server did not return a download.")
+    }
+
     func checkForUpdates(channel: UpdateChannel = .stable) async throws -> UpdateCheckResult {
-        if channel == .prerelease, feed == Self.feed {
+        if channel == .prerelease, mirrorFallbackEnabled {
             return try await checkForPrereleaseUpdates()
         }
+        let directTimeout: TimeInterval? = mirrorFallbackEnabled ? Self.directProbeTimeout : nil
         switch runningSigningMode() {
         case .releaseSigned:
             do {
-                let found = try await check(channel: channel)
+                let found = try await check(channel: channel, timeout: directTimeout)
                 return UpdateCheckResult(release: found, installableInPlace: true)
+            } catch SignatureError.cmsMismatch {
+                throw SignatureError.cmsMismatch
             } catch DownloadError.notFound {
                 guard let fallback = adHocFallbackFeed else {
+                    if mirrorFallbackEnabled {
+                        return try await checkStableFallback(isReleaseSigned: true)
+                    }
                     throw DownloadError.notFound
                 }
-                return UpdateCheckResult(release: try await checkAdHoc(from: fallback, channel: channel), installableInPlace: false)
+                do {
+                    return UpdateCheckResult(
+                        release: try await checkAdHoc(from: fallback, channel: channel, timeout: directTimeout),
+                        installableInPlace: false
+                    )
+                } catch {
+                    guard mirrorFallbackEnabled else { throw error }
+                    return try await checkStableFallback(isReleaseSigned: true)
+                }
+            } catch {
+                guard mirrorFallbackEnabled else { throw error }
+                return try await checkStableFallback(isReleaseSigned: true)
             }
         case .localSigner, .adHoc:
             let manifestURL = adHocFallbackFeed ?? (feed.pathExtension == "json" ? feed : Self.adHocFeed)
-            let found = try await checkAdHoc(from: manifestURL, channel: channel)
-            let canInstall = isPinnedCommunityReleaseURL(manifestURL)
-                && (found.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
-            return UpdateCheckResult(release: found, installableInPlace: canInstall)
+            do {
+                let found = try await checkAdHoc(from: manifestURL, channel: channel, timeout: directTimeout)
+                let canInstall = isPinnedCommunityReleaseURL(manifestURL)
+                    && (found.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
+                return UpdateCheckResult(release: found, installableInPlace: canInstall)
+            } catch {
+                guard mirrorFallbackEnabled else { throw error }
+                return try await checkStableFallback(isReleaseSigned: false)
+            }
         }
     }
 
@@ -295,32 +621,40 @@ final class LauncherUpdater: Sendable {
             "User-Agent": "Lumen/\(shortVersion)",
             "Accept": "application/vnd.github+json",
         ]
-        let releasesData = try await downloadBytes(
-            Self.releasesAPI,
-            limit: Self.releasesByteLimit,
-            message: "Invalid release feed size.",
-            headers: headers
-        )
-        guard let manifestURL = Self.selectReleaseManifestURL(
-            fromReleasesJSON: releasesData,
-            channel: .prerelease,
-            preferSignedCMS: isRelease,
-            transport: transport
-        ) else {
-            return UpdateCheckResult(release: nil, installableInPlace: true)
+        do {
+            let releasesData = try await downloadBytes(
+                prereleaseAPI,
+                limit: Self.releasesByteLimit,
+                message: "Invalid release feed size.",
+                headers: headers,
+                timeout: Self.directProbeTimeout
+            )
+            guard let manifestURL = Self.selectReleaseManifestURL(
+                fromReleasesJSON: releasesData,
+                channel: .prerelease,
+                preferSignedCMS: isRelease,
+                transport: transport
+            ) else {
+                return UpdateCheckResult(release: nil, installableInPlace: true)
+            }
+            let isSignedCMS = manifestURL.lastPathComponent == "lumen-update.json.cms"
+            if isSignedCMS && isRelease {
+                let found = try await check(from: manifestURL, channel: .prerelease, timeout: Self.directProbeTimeout)
+                return UpdateCheckResult(release: found, installableInPlace: true)
+            }
+            let found = try await checkAdHoc(from: manifestURL, channel: .prerelease, timeout: Self.directProbeTimeout)
+            if isRelease {
+                return UpdateCheckResult(release: found, installableInPlace: false)
+            }
+            let canInstall = isPinnedCommunityReleaseURL(manifestURL)
+                && (found.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
+            return UpdateCheckResult(release: found, installableInPlace: canInstall)
+        } catch SignatureError.cmsMismatch {
+            throw SignatureError.cmsMismatch
+        } catch {
+            guard mirrorFallbackEnabled else { throw error }
+            return try await checkPrereleaseFallback(isReleaseSigned: isRelease)
         }
-        let isSignedCMS = manifestURL.lastPathComponent == "lumen-update.json.cms"
-        if isSignedCMS && isRelease {
-            let found = try await check(from: manifestURL, channel: .prerelease)
-            return UpdateCheckResult(release: found, installableInPlace: true)
-        }
-        let found = try await checkAdHoc(from: manifestURL, channel: .prerelease)
-        if isRelease {
-            return UpdateCheckResult(release: found, installableInPlace: false)
-        }
-        let canInstall = isPinnedCommunityReleaseURL(manifestURL)
-            && (found.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
-        return UpdateCheckResult(release: found, installableInPlace: canInstall)
     }
 
     static func selectReleaseManifestURL(
@@ -472,9 +806,13 @@ final class LauncherUpdater: Sendable {
         _ url: URL,
         limit: Int,
         message: String,
-        headers: [String: String] = [:]
+        headers: [String: String] = [:],
+        timeout: TimeInterval? = nil
     ) async throws -> Data {
         var request = URLRequest(url: url)
+        if let timeout {
+            request.timeoutInterval = timeout
+        }
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
         }
@@ -486,6 +824,80 @@ final class LauncherUpdater: Sendable {
             throw UpdateError(message)
         }
         return bytes
+    }
+
+    private func resolveMirrorPrefixes() async -> [String] {
+        for rawBase in cdnBases {
+            guard let base = Self.validatedMirrorPrefix(rawBase, transport: transport),
+                  let mirrorsURL = URL(string: base + "mirrors.json"),
+                  let sigURL = URL(string: base + "mirrors.json.sig") else {
+                continue
+            }
+            if let payload = try? await fetchSignedPayload(
+                payloadURL: mirrorsURL,
+                signatureURL: sigURL,
+                limit: Self.mirrorsByteLimit,
+                sizeErrorMessage: "Invalid mirrors manifest size.",
+                timeout: Self.directProbeTimeout
+            ),
+               let parsed = Self.parseMirrorsManifest(payload, transport: transport),
+               !parsed.isEmpty {
+                return parsed
+            }
+        }
+        var fallback: [String] = []
+        var seen = Set<String>()
+        for raw in mirrorPrefixes {
+            if let valid = Self.validatedMirrorPrefix(raw, transport: transport),
+               seen.insert(valid).inserted {
+                fallback.append(valid)
+            }
+        }
+        return fallback
+    }
+
+    private func downloadVerifiedArchive(for release: LumenRelease) async throws -> URL {
+        let expectedSHA = release.sha256.lowercased()
+        let directTimeout: TimeInterval? = mirrorFallbackEnabled ? Self.directArchiveRequestTimeout : nil
+        do {
+            let archive = try await download(release.url, timeout: directTimeout)
+            if try Self.digest(archive) == expectedSHA {
+                return archive
+            }
+            try? FileManager.default.removeItem(at: archive)
+            throw UpdateError("The download's SHA-256 does not match the signed manifest.")
+        } catch let directError {
+            if let updateError = directError as? UpdateError,
+               updateError.errorDescription == "The download's SHA-256 does not match the signed manifest." {
+                throw directError
+            }
+            guard mirrorFallbackEnabled && isPinnedCommunityReleaseURL(release.url) else {
+                throw directError
+            }
+
+            let prefixes = await resolveMirrorPrefixes()
+            var shaMismatchError: Error?
+            var lastError: Error?
+
+            for prefix in prefixes {
+                guard let mirrorURL = URL(string: prefix + release.url.absoluteString),
+                      transport.allows(mirrorURL) else {
+                    continue
+                }
+                do {
+                    let archive = try await download(mirrorURL, timeout: Self.mirrorArchiveRequestTimeout)
+                    if try Self.digest(archive) == expectedSHA {
+                        return archive
+                    }
+                    try? FileManager.default.removeItem(at: archive)
+                    shaMismatchError = UpdateError("The download's SHA-256 does not match the signed manifest.")
+                } catch {
+                    lastError = error
+                }
+            }
+
+            throw shaMismatchError ?? lastError ?? directError
+        }
     }
 
     #if LUMEN_SMOKE
@@ -513,11 +925,8 @@ final class LauncherUpdater: Sendable {
             }
         }
 
-        let archive = try await download(release.url)
+        let archive = try await downloadVerifiedArchive(for: release)
         defer { try? FileManager.default.removeItem(at: archive) }
-        guard try Self.digest(archive) == release.sha256.lowercased() else {
-            throw UpdateError("The download's SHA-256 does not match the signed manifest.")
-        }
 
         // realpath retains /private on macOS, so libarchive sees no system symlink in the staging prefix.
         guard let resolved = realpath(bundle.path, nil) else { throw Self.fileError() }
@@ -571,8 +980,12 @@ final class LauncherUpdater: Sendable {
         return staged
     }
 
-    private func download(_ url: URL) async throws -> URL {
-        try await download(URLRequest(url: url))
+    private func download(_ url: URL, timeout: TimeInterval? = nil) async throws -> URL {
+        var request = URLRequest(url: url)
+        if let timeout {
+            request.timeoutInterval = timeout
+        }
+        return try await download(request)
     }
 
     private func download(_ request: URLRequest) async throws -> URL {
@@ -635,7 +1048,7 @@ final class LauncherUpdater: Sendable {
               CMSDecoderCopySignerCert(decoder, 0, &signer) == errSecSuccess, let signer,
               SecCertificateCopyData(signer) as Data == SecCertificateCopyData(certificate) as Data,
               CMSDecoderCopyContent(decoder, &content) == errSecSuccess, let content else {
-            throw UpdateError("The release manifest's signature does not match this installation.")
+            throw SignatureError.cmsMismatch
         }
         return content as Data
     }

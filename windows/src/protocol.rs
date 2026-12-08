@@ -190,6 +190,8 @@ pub enum UiToHost {
         base_url: String,
         model: String,
         #[serde(default)]
+        api_format: Option<String>,
+        #[serde(default)]
         api_key: Option<String>,
         #[serde(default)]
         clear_api_key: bool,
@@ -308,6 +310,53 @@ pub enum UiToHost {
     UnpinApp {
         path: String,
     },
+    OpenAgentWindow {
+        #[serde(default)]
+        initial_prompt: Option<String>,
+    },
+    PromoteQaToAgent,
+    AgentWindowReady,
+    AgentRpc {
+        request_id: String,
+        payload_json: String,
+    },
+    AgentStartRun {
+        #[serde(default)]
+        session_id: Option<String>,
+        prompt: String,
+        #[serde(default)]
+        workspace_dir: Option<String>,
+        #[serde(default)]
+        active_skill: Option<String>,
+    },
+    AgentApprove {
+        run_id: String,
+        approval_id: String,
+        decision: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    AgentCancel {
+        run_id: String,
+    },
+    AgentPickWorkspace,
+    AgentSetApprovalPolicy {
+        policy: String,
+    },
+    AgentSetThinkingLevel {
+        level: String,
+    },
+    AgentSelectModel {
+        #[serde(default)]
+        provider_id: Option<String>,
+        #[serde(default)]
+        model_override: Option<String>,
+    },
+    AgentOpenTerminal {
+        command: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
 }
 
 /// Messages pushed from the native Rust host to the WebView2 UI.
@@ -387,6 +436,33 @@ pub enum HostToUi {
     PickedFolder {
         target: String,
         path: String,
+    },
+    AgentInitState {
+        dark_mode: bool,
+        locale: String,
+        workspace_dir: String,
+        #[serde(default)]
+        approval_policy: String,
+        #[serde(default)]
+        thinking_level: String,
+        #[serde(default)]
+        providers: Vec<TranslationProviderView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_provider_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_model_override: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        select_session_id: Option<String>,
+    },
+    AgentRpcReply {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    AgentEvent {
+        event_json: String,
     },
 }
 
@@ -663,13 +739,15 @@ pub struct ExternalVolumeView {
     pub needs_refresh: bool,
 }
 
-/// Configured OpenAI-compatible AI/translation provider metadata (never exposes secret keys).
+/// Configured AI/translation provider metadata (never exposes secret keys).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranslationProviderView {
     pub id: String,
     pub name: String,
     pub base_url: String,
     pub model: String,
+    #[serde(default)]
+    pub api_format: String,
     #[serde(default)]
     pub has_api_key: bool,
     #[serde(default)]
@@ -1258,6 +1336,7 @@ mod tests {
                 name: "Local oMLX".to_string(),
                 base_url: "http://127.0.0.1:8000/v1".to_string(),
                 model: "qwen3".to_string(),
+                api_format: Some("openai_chat".to_string()),
                 api_key: Some("sk-secret".to_string()),
                 clear_api_key: false,
                 set_active: true,
@@ -1599,6 +1678,7 @@ mod tests {
                 name: "oMLX".to_string(),
                 base_url: "http://127.0.0.1:8000/v1".to_string(),
                 model: "qwen3".to_string(),
+                api_format: "openai_chat".to_string(),
                 has_api_key: true,
                 active: true,
             }],

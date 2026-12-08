@@ -1,6 +1,7 @@
 //! Native Windows launcher crate (`lumen-win`) for Lumen.
 
 pub mod actions;
+pub mod agent_window;
 pub mod ai_tools;
 pub mod apps;
 pub mod bookmarks;

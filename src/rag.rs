@@ -687,7 +687,7 @@ fn best_pdf_page_from_spans<'a>(
         .map(|page| (first.number, page))
 }
 
-enum DirectReadOutcome {
+pub(crate) enum DirectReadOutcome {
     CloudPlaceholder,
     Text {
         body: String,
@@ -695,7 +695,7 @@ enum DirectReadOutcome {
     },
 }
 
-fn is_blocked_direct_path(path: &Path) -> bool {
+pub(crate) fn is_blocked_direct_path(path: &Path) -> bool {
     if crate::is_sensitive_credential_file(path) {
         return true;
     }
@@ -746,7 +746,7 @@ fn is_blocked_direct_path(path: &Path) -> bool {
             })
 }
 
-fn read_local_file_text_safe(
+pub(crate) fn read_local_file_text_safe(
     path: &Path,
     require_doc_kind: bool,
 ) -> Result<Option<DirectReadOutcome>> {

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https://lumen-local.invalid data:; style-src 'self'; script-src 'self'; frame-src https://lumen-local.invalid; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />
+  <title>Lumen AI</title>
+  <link rel="stylesheet" href="agent.css" />
+  <script defer src="locales/en.js"></script>
+  <script defer src="i18n.js"></script>
+  <script defer src="agent.js"></script>
+</head>
+<body>
+  <div id="agent-app" class="agent-shell">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-header">
+        <span class="sidebar-title" data-i18n="agent.window_title">Lumen AI</span>
+        <button id="btn-new-session" class="icon-btn" data-i18n-title="agent.new_session" title="New Session">+</button>
+      </div>
+      <div class="tab-bar">
+        <button class="tab-btn active" data-tab="sessions" data-i18n="agent.tab_sessions">Chats</button>
+        <button class="tab-btn" data-tab="memory" data-i18n="agent.tab_memory">Memory</button>
+        <button class="tab-btn" data-tab="skills" data-i18n="agent.tab_skills">Skills</button>
+      </div>
+
+      <section id="pane-sessions" class="sidebar-pane">
+        <input id="session-search" class="search-input" type="search" data-i18n-placeholder="agent.search_sessions" placeholder="Search conversations…" />
+        <div id="session-list" class="session-list"></div>
+      </section>
+
+      <section id="pane-memory" class="sidebar-pane" hidden>
+        <p class="pane-hint" data-i18n="agent.memory_hint">Editable personal profile &amp; local environment notes (MEMORY.md), injected into every AI session.</p>
+        <textarea id="memory-editor" class="memory-editor" spellcheck="false"></textarea>
+        <div class="memory-footer">
+          <span id="memory-bytes" class="mono-muted">0 / 12288 B</span>
+          <span id="memory-saved" class="saved-badge" hidden data-i18n="agent.saved">Saved</span>
+          <button id="btn-save-memory" class="btn-primary-sm" data-i18n="agent.save_memory">Save</button>
+        </div>
+      </section>
+
+      <section id="pane-skills" class="sidebar-pane" hidden>
+        <p class="pane-hint" data-i18n="agent.skills_hint">Reusable multi-step workflows saved in skills/. Click a skill to attach it to your next prompt.</p>
+        <div id="skills-list" class="skills-list"></div>
+      </section>
+    </aside>
+
+    <main class="main-pane">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-toggle-sidebar" class="icon-btn" title="Sidebar">☰</button>
+          <button id="btn-workspace" class="pill-btn">📁 <span id="workspace-label">Home</span></button>
+          <span id="active-skill-pill" class="skill-pill" hidden></span>
+        </div>
+        <div class="topbar-right">
+          <select id="approval-policy-select" class="policy-select" data-i18n-title="agent.policy_help" title="Default permission policy">
+            <option value="auto_safe" data-i18n="agent.policy_auto_safe">Auto (Safe)</option>
+            <option value="auto_all" data-i18n="agent.policy_auto_all">Auto (All)</option>
+            <option value="ask" data-i18n="agent.policy_ask">Always Ask</option>
+          </select>
+          <button id="btn-ai-settings" class="pill-btn" data-i18n="agent.provider_settings">AI Settings</button>
+        </div>
+      </header>
+
+      <div id="timeline" class="timeline"></div>
+
+      <div id="error-banner" class="banner error-banner" hidden>
+        <span id="error-text"></span>
+        <button id="btn-error-settings" class="btn-secondary-sm" data-i18n="agent.provider_settings">AI Settings</button>
+      </div>
+      <div id="status-banner" class="banner status-banner" hidden>
+        <span id="status-text"></span>
+      </div>
+
+      <section id="approval-card" class="approval-card" hidden>
+        <div class="approval-head">
+          <span id="approval-risk" class="risk-badge">L2</span>
+          <strong id="approval-title">Run Shell Command</strong>
+          <span id="approval-timeout" class="mono-muted"></span>
+        </div>
+        <div id="approval-cwd" class="mono-muted" hidden></div>
+        <pre id="approval-code" class="approval-code" hidden></pre>
+        <div class="approval-actions">
+          <div class="approval-actions-left">
+            <button id="btn-open-terminal" class="btn-secondary-sm" hidden data-i18n="agent.open_in_terminal">Open in Terminal</button>
+            <button id="btn-ran-terminal" class="btn-secondary-sm" hidden data-i18n="agent.ran_in_terminal_verify">I Ran It, Verify</button>
+          </div>
+          <div class="approval-actions-right">
+            <button id="btn-deny" class="btn-danger-sm" data-i18n="agent.deny">Deny</button>
+            <button id="btn-allow-session" class="btn-secondary-sm" data-i18n="agent.allow_session">Auto This Run</button>
+            <button id="btn-allow" class="btn-primary-sm" data-i18n="agent.allow_once">Allow Once</button>
+          </div>
+        </div>
+      </section>
+
+      <footer class="composer">
+        <textarea id="composer-input" rows="2" data-i18n-placeholder="agent.composer_placeholder" placeholder="Ask anything, inspect files, run scripts, or install &amp; configure tools…"></textarea>
+        <div class="composer-controls">
+          <div class="composer-controls-left">
+            <select id="provider-select" class="policy-select" data-i18n-title="agent.select_model" title="Select provider &amp; model"></select>
+            <select id="thinking-level-select" class="policy-select" data-i18n-title="agent.thinking_help" title="Thinking level">
+              <option value="auto" data-i18n="agent.thinking_auto">Thinking: Auto</option>
+              <option value="off" data-i18n="agent.thinking_off">Thinking: Off</option>
+              <option value="low" data-i18n="agent.thinking_low">Thinking: Low</option>
+              <option value="medium" data-i18n="agent.thinking_medium">Thinking: Medium</option>
+              <option value="high" data-i18n="agent.thinking_high">Thinking: High</option>
+            </select>
+          </div>
+          <div class="composer-controls-right">
+            <button id="btn-send" class="btn-primary" data-i18n="agent.send">Send</button>
+            <button id="btn-stop" class="btn-danger" hidden data-i18n="agent.stop">Stop</button>
+          </div>
+        </div>
+      </footer>
+    </main>
+  </div>
+</body>
+</html>

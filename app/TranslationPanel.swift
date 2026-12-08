@@ -152,6 +152,24 @@ struct TranslationSettingsView: View {
 
                 field(t("API 基址", "API Base URL"), field: \.endpoint, identifier: "translation-provider-url")
 
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(t("API 协议格式", "API FORMAT").uppercased())
+                        .font(.system(size: 10, weight: .semibold))
+                        .tracking(0.8)
+                        .foregroundStyle(TranslationTheme.textTertiary)
+                    Picker(t("API 协议格式", "API Format"), selection: Binding(
+                        get: { model.draft.resolvedApiFormat },
+                        set: { model.editDraft(\.resolvedApiFormat, value: $0) }
+                    )) {
+                        Text(t("OpenAI 兼容（OpenAI / DeepSeek / Qwen / oMLX）", "OpenAI Compatible (OpenAI / DeepSeek / oMLX)"))
+                            .tag("openai_chat")
+                        Text(t("Anthropic Messages（Claude）", "Anthropic Messages (Claude)"))
+                            .tag("anthropic_messages")
+                    }
+                    .labelsHidden()
+                    .accessibilityIdentifier("translation-provider-format")
+                }
+
                 if !model.availableModels.isEmpty {
                     HStack {
                         Menu(t("使用发现的模型 (\(model.availableModels.count))",

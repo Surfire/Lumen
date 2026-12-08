@@ -49,6 +49,7 @@ xcrun swiftc -O -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGE
     app/FileDialogBridge.swift app/SelectionContextBridge.swift \
     app/LauncherViews.swift app/SettingsDesignSystem.swift app/LocalEmbeddingSettings.swift app/LauncherSettingsViews.swift app/LauncherHighlight.swift app/LauncherActions.swift app/LauncherSystemActions.swift app/LauncherFileQuery.swift app/LauncherPreview.swift app/LauncherAITools.swift app/LauncherShortcuts.swift app/SnippetLibrary.swift app/LauncherCalculation.swift app/LauncherCurrencyRates.swift app/LauncherBookmarks.swift app/LauncherPersonalData.swift $SMOKE_SOURCE \
     app/LumenCommandCatalog.swift app/LumenQuickAnswer.swift app/QaMarkdownRenderer.swift app/LauncherCommands.swift app/LauncherScripts.swift app/LauncherImageSearch.swift \
+    app/AgentBridge.swift app/AgentStore.swift app/AgentMarkdownView.swift app/AgentWindow.swift \
     app/ClipboardStore.swift app/ClipboardManager.swift app/ClipboardViews.swift \
     app/InlinePreview.swift app/MacPreview.swift app/DocumentPreviewRenderer.swift app/DocumentWebPreviewView.swift app/MacInlinePreviewView.swift app/LauncherInlinePreview.swift \
     app/TranslationClient.swift app/TranslationModel.swift app/TranslationPanel.swift app/LauncherExternalVolumes.swift app/GemmaAssetManager.swift -o "$APP/Contents/MacOS/Lumen"
@@ -68,8 +69,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
  <key>CFBundleName</key><string>Lumen</string>
  <key>CFBundleIconFile</key><string>Lumen.icns</string>
  <key>CFBundlePackageType</key><string>APPL</string>
- <key>CFBundleShortVersionString</key><string>0.9.1</string>
- <key>CFBundleVersion</key><string>67</string>
+ <key>CFBundleShortVersionString</key><string>0.10.0-rc.1</string>
+ <key>CFBundleVersion</key><string>68</string>
  <key>LSMinimumSystemVersion</key><string>14.0</string>
  <key>LSUIElement</key><true/>
  <key>NSAppleEventsUsageDescription</key><string>Lumen uses macOS automation only when you run a system action such as Empty Trash or Toggle Dark Mode.</string>

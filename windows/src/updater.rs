@@ -1,11 +1,12 @@
 //! Signed-URL HTTPS Windows release checking, SHA-256 installer download, and verified launch.
 
 use crate::gemma_runtime::{
-    StreamWriteSpec, is_non_resident_or_reparse, normalize_sha256_hex, sha256_file_stream,
-    verify_file_size_and_sha256, winhttp_download_bytes, winhttp_stream_download,
+    StreamWriteSpec, WinHttpTimeouts, is_non_resident_or_reparse, normalize_sha256_hex,
+    sha256_file_stream, verify_file_size_and_sha256, winhttp_download_bytes_with_timeouts,
+    winhttp_stream_download_with_timeouts,
 };
 use crate::settings::UpdateChannel;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering as CmpOrdering;
 use std::fs;
@@ -20,13 +21,45 @@ pub const DEFAULT_UPDATE_FEED_URL: &str =
 /// GitHub Releases API URL used to discover prerelease manifests when `UpdateChannel::Prerelease` is selected.
 pub const DEFAULT_RELEASES_API_URL: &str =
     "https://api.github.com/repos/Surfire/Lumen/releases?per_page=10";
+/// Required URL prefix for release binaries referenced by CDN/mirror fallback manifests.
+pub const GITHUB_RELEASES_URL_PREFIX: &str = "https://github.com/Surfire/Lumen/releases/";
 /// Maximum update manifest payload size (`256 KiB`).
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Maximum GitHub Releases API JSON payload size (`1 MiB`).
 pub const MAX_RELEASES_API_BYTES: usize = 1024 * 1024;
+/// Maximum `mirrors.json` payload size (`64 KiB`).
+pub const MAX_MIRRORS_JSON_BYTES: usize = 64 * 1024;
+/// Maximum detached `.sig` payload size (`1 KiB`).
+pub const MAX_SIGNATURE_BYTES: usize = 1024;
+/// Maximum number of mirror prefixes accepted from `mirrors.json`.
+pub const MAX_MIRROR_COUNT: usize = 16;
 /// Maximum verified Windows installer payload size (`256 MiB`).
 pub const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
 const WINDOWS_MANIFEST_ASSET_NAME: &str = "lumen-update-windows.json";
+
+/// Built-in HTTPS GitHub Releases mirror prefixes (trailing `/`) used when direct GitHub fails.
+pub const DEFAULT_GITHUB_MIRROR_PREFIXES: &[&str] = &[
+    "https://gh-proxy.org/",
+    "https://ghfast.top/",
+    "https://gh-proxy.com/",
+    "https://hk.gh-proxy.com/",
+];
+
+/// CDN base URLs mirroring the signed `update-feed` branch.
+pub const UPDATE_FEED_CDN_BASES: &[&str] = &[
+    "https://fastly.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
+    "https://gcore.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
+    "https://cdn.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
+];
+
+/// Embedded ECDSA P-256 public key (65-byte uncompressed X9.63: `0x04 || X(32) || Y(32)`).
+pub const EMBEDDED_UPDATE_PUBKEY_X963: [u8; 65] = [
+    0x04, 0x29, 0xf1, 0x7d, 0x5a, 0xb0, 0xa8, 0x30, 0x5a, 0x6d, 0x0f, 0x94, 0x90, 0x27, 0x7f, 0xb0,
+    0x72, 0xd8, 0x1a, 0x49, 0x36, 0x34, 0x65, 0x41, 0x97, 0x20, 0x42, 0xcd, 0x9f, 0x14, 0x1a, 0xb6,
+    0xc6, 0xca, 0x65, 0x28, 0x68, 0x20, 0xff, 0x64, 0x58, 0xdf, 0x89, 0xe4, 0x81, 0x79, 0x57, 0x7b,
+    0x46, 0xdc, 0x61, 0xa9, 0x3f, 0xe4, 0xcf, 0x74, 0x31, 0x2d, 0x08, 0xc7, 0x00, 0x26, 0x5b, 0x56,
+    0xea,
+];
 
 /// Windows release manifest published alongside GitHub Release artifacts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +132,8 @@ pub fn localize_updater_error(err: &str, is_zh: bool) -> String {
         "已取消更新下载".to_string()
     } else if lower.contains("sha-256 mismatch") {
         "安装包 SHA-256 校验不匹配，已拒绝执行".to_string()
+    } else if lower.contains("signature") {
+        "更新签名校验失败，已拒绝使用".to_string()
     } else if lower.contains("missing installer") {
         "找不到已下载的安装包".to_string()
     } else if lower.contains("symlinked")
@@ -263,10 +298,490 @@ pub fn extract_safe_installer_filename(parsed: &ValidatedDownloadUrl) -> Result<
     Ok(leaf.to_string())
 }
 
-/// Parses and validates a Windows release manifest JSON payload.
-pub fn parse_release_manifest(
+/// Returns `true` when `url` is a valid HTTPS URL pinned to [`GITHUB_RELEASES_URL_PREFIX`].
+pub fn is_pinned_github_releases_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !trimmed.starts_with(GITHUB_RELEASES_URL_PREFIX) {
+        return false;
+    }
+    validate_download_url(trimmed, false)
+        .is_ok_and(|parsed| parsed.is_https && parsed.host == "github.com" && parsed.port == 443)
+}
+
+/// Strictly decodes standard Base64 (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`) after trimming outer
+/// whitespace and ignoring `\r`/`\n` line breaks.
+pub fn decode_base64_strict(raw: &str) -> Result<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let cleaned: Vec<u8> = raw
+        .trim()
+        .bytes()
+        .filter(|&b| b != b'\r' && b != b'\n')
+        .collect();
+    ensure!(!cleaned.is_empty(), "base64 input is empty");
+    ensure!(
+        cleaned.len().is_multiple_of(4),
+        "base64 input length ({}) must be a multiple of 4",
+        cleaned.len()
+    );
+
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    let (chunks, _) = cleaned.as_chunks::<4>();
+    let total_chunks = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let pad_count = chunk.iter().rev().take_while(|&&b| b == b'=').count();
+        ensure!(
+            pad_count <= 2 && (pad_count == 0 || is_last),
+            "invalid base64 padding position"
+        );
+        ensure!(
+            !chunk[..4 - pad_count].contains(&b'='),
+            "unexpected '=' inside base64 quantum"
+        );
+
+        let v0 = val(chunk[0]).context("invalid base64 character")?;
+        let v1 = val(chunk[1]).context("invalid base64 character")?;
+        match pad_count {
+            0 => {
+                let v2 = val(chunk[2]).context("invalid base64 character")?;
+                let v3 = val(chunk[3]).context("invalid base64 character")?;
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+                out.push((v2 << 6) | v3);
+            }
+            1 => {
+                let v2 = val(chunk[2]).context("invalid base64 character")?;
+                ensure!(
+                    (v2 & 0x03) == 0,
+                    "non-canonical trailing bits in base64 padding"
+                );
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+            }
+            2 => {
+                ensure!(
+                    (v1 & 0x0f) == 0,
+                    "non-canonical trailing bits in base64 padding"
+                );
+                out.push((v0 << 2) | (v1 >> 4));
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(out)
+}
+
+/// Verifies a Base64-encoded 64-byte raw IEEE P1363 ECDSA-P256-SHA256 signature (`r(32) || s(32)`)
+/// against `payload` and an uncompressed 65-byte X9.63 public key (`0x04 || X(32) || Y(32)`).
+pub fn verify_p256_signature(
+    payload: &[u8],
+    sig_base64: &str,
+    pubkey_x963: &[u8; 65],
+) -> Result<()> {
+    ensure!(
+        pubkey_x963[0] == 0x04,
+        "ECDSA P-256 public key must be uncompressed X9.63 (leading 0x04)"
+    );
+    let sig_bytes = decode_base64_strict(sig_base64)
+        .context("failed to decode Base64 ECDSA P-256 signature")?;
+    ensure!(
+        sig_bytes.len() == 64,
+        "ECDSA P-256 signature must be 64 raw bytes (r || s), got {} bytes",
+        sig_bytes.len()
+    );
+    let mut sig_raw = [0u8; 64];
+    sig_raw.copy_from_slice(&sig_bytes);
+    ensure!(
+        sig_raw[..32].iter().any(|&b| b != 0) && sig_raw[32..].iter().any(|&b| b != 0),
+        "ECDSA P-256 signature components must be non-zero"
+    );
+    verify_p256_signature_platform(payload, &sig_raw, pubkey_x963)
+}
+
+/// Verifies a detached ECDSA P-256 signature using the embedded Lumen release public key.
+pub fn verify_embedded_update_signature(payload: &[u8], sig_base64: &str) -> Result<()> {
+    verify_p256_signature(payload, sig_base64, &EMBEDDED_UPDATE_PUBKEY_X963)
+}
+
+#[cfg(windows)]
+fn verify_p256_signature_platform(
+    payload: &[u8],
+    sig_raw: &[u8; 64],
+    pubkey_x963: &[u8; 65],
+) -> Result<()> {
+    use crate::gemma_runtime::Sha256;
+    use windows::Win32::Foundation::STATUS_SUCCESS;
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_ALG_HANDLE, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM,
+        BCRYPT_ECDSA_PUBLIC_P256_MAGIC, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE,
+        BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCryptCloseAlgorithmProvider, BCryptDestroyKey,
+        BCryptImportKeyPair, BCryptOpenAlgorithmProvider, BCryptVerifySignature,
+    };
+    use windows_core::PCWSTR;
+
+    struct AlgHandleGuard(BCRYPT_ALG_HANDLE);
+    impl Drop for AlgHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = BCryptCloseAlgorithmProvider(self.0, 0);
+                }
+            }
+        }
+    }
+
+    struct KeyHandleGuard(BCRYPT_KEY_HANDLE);
+    impl Drop for KeyHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = BCryptDestroyKey(self.0);
+                }
+            }
+        }
+    }
+
+    let mut alg = BCRYPT_ALG_HANDLE::default();
+    let open_status = unsafe {
+        BCryptOpenAlgorithmProvider(
+            &mut alg,
+            BCRYPT_ECDSA_P256_ALGORITHM,
+            PCWSTR::null(),
+            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+        )
+    };
+    ensure!(
+        open_status == STATUS_SUCCESS && !alg.is_invalid(),
+        "BCryptOpenAlgorithmProvider(ECDSA_P256) failed: NTSTATUS(0x{:08x})",
+        open_status.0 as u32
+    );
+    let _alg_guard = AlgHandleGuard(alg);
+
+    // 72-byte BCRYPT_ECCKEY_BLOB header (dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC LE, cbKey = 32 LE) + X(32) + Y(32).
+    let mut key_blob = [0u8; 72];
+    key_blob[0..4].copy_from_slice(&BCRYPT_ECDSA_PUBLIC_P256_MAGIC.to_le_bytes());
+    key_blob[4..8].copy_from_slice(&32u32.to_le_bytes());
+    key_blob[8..72].copy_from_slice(&pubkey_x963[1..65]);
+
+    let mut key = BCRYPT_KEY_HANDLE::default();
+    let import_status =
+        unsafe { BCryptImportKeyPair(alg, None, BCRYPT_ECCPUBLIC_BLOB, &mut key, &key_blob, 0) };
+    ensure!(
+        import_status == STATUS_SUCCESS && !key.is_invalid(),
+        "BCryptImportKeyPair(ECCPUBLICBLOB) failed: NTSTATUS(0x{:08x})",
+        import_status.0 as u32
+    );
+    let _key_guard = KeyHandleGuard(key);
+
+    let mut hasher = Sha256::new();
+    hasher.update(payload);
+    let digest = hasher.finalize_bytes();
+
+    let verify_status =
+        unsafe { BCryptVerifySignature(key, None, &digest, sig_raw, BCRYPT_FLAGS(0)) };
+    ensure!(
+        verify_status == STATUS_SUCCESS,
+        "ECDSA P-256 signature verification failed: NTSTATUS(0x{:08x})",
+        verify_status.0 as u32
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn encode_asn1_unsigned_integer(bytes: &[u8]) -> Vec<u8> {
+    let first_nz = bytes
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(bytes.len() - 1);
+    let trimmed = &bytes[first_nz..];
+    let needs_pad = (trimmed[0] & 0x80) != 0;
+    let mut out = Vec::with_capacity(2 + usize::from(needs_pad) + trimmed.len());
+    out.push(0x02);
+    out.push((trimmed.len() + usize::from(needs_pad)) as u8);
+    if needs_pad {
+        out.push(0x00);
+    }
+    out.extend_from_slice(trimmed);
+    out
+}
+
+#[cfg(not(windows))]
+fn encode_p256_raw_sig_to_der(sig_raw: &[u8; 64]) -> Vec<u8> {
+    let r_der = encode_asn1_unsigned_integer(&sig_raw[..32]);
+    let s_der = encode_asn1_unsigned_integer(&sig_raw[32..]);
+    let seq_len = r_der.len() + s_der.len();
+    let mut out = Vec::with_capacity(2 + seq_len);
+    out.push(0x30);
+    out.push(seq_len as u8);
+    out.extend_from_slice(&r_der);
+    out.extend_from_slice(&s_der);
+    out
+}
+
+#[cfg(not(windows))]
+fn encode_p256_spki_pem(pubkey_x963: &[u8; 65]) -> String {
+    const P256_SPKI_PREFIX: [u8; 26] = [
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+    let mut spki_der = [0u8; 91];
+    spki_der[..26].copy_from_slice(&P256_SPKI_PREFIX);
+    spki_der[26..].copy_from_slice(pubkey_x963);
+    let b64 = crate::apps::base64_encode(&spki_der);
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        pem.push('\n');
+    }
+    pem.push_str("-----END PUBLIC KEY-----\n");
+    pem
+}
+
+#[cfg(not(windows))]
+fn verify_p256_signature_platform(
+    payload: &[u8],
+    sig_raw: &[u8; 64],
+    pubkey_x963: &[u8; 65],
+) -> Result<()> {
+    use std::process::Command;
+    use std::sync::atomic::AtomicU64;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static VERIFY_NONCE: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = VERIFY_NONCE.fetch_add(1, Ordering::Relaxed);
+    let temp_dir = std::env::temp_dir().join(format!(
+        "lumen-win-p256-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&temp_dir)
+        .with_context(|| format!("failed to create temp dir {}", temp_dir.display()))?;
+    let _guard = TempDirGuard(temp_dir.clone());
+
+    let pub_path = temp_dir.join("pub.pem");
+    let sig_path = temp_dir.join("sig.der");
+    let payload_path = temp_dir.join("payload.bin");
+    fs::write(&pub_path, encode_p256_spki_pem(pubkey_x963))?;
+    fs::write(&sig_path, encode_p256_raw_sig_to_der(sig_raw))?;
+    fs::write(&payload_path, payload)?;
+
+    let output = Command::new("/usr/bin/openssl")
+        .arg("dgst")
+        .arg("-sha256")
+        .arg("-verify")
+        .arg(&pub_path)
+        .arg("-signature")
+        .arg(&sig_path)
+        .arg(&payload_path)
+        .output()
+        .context("failed to execute /usr/bin/openssl for ECDSA P-256 verification")?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success() && stdout.contains("Verified OK"),
+        "ECDSA P-256 signature verification failed: stdout='{}' stderr='{}'",
+        stdout.trim(),
+        stderr.trim()
+    );
+    Ok(())
+}
+
+/// Signed `mirrors.json` schema hosted on the `update-feed` CDN branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorsConfig {
+    pub version: u32,
+    #[serde(default)]
+    pub updated_at: String,
+    pub github_mirrors: Vec<String>,
+}
+
+/// Validates and normalizes an HTTPS GitHub mirror prefix (rejecting HTTP, userinfo, queries,
+/// fragments, and path traversal, and ensuring a single trailing `/`).
+pub fn sanitize_mirror_prefix(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.len() <= 256,
+        "mirror prefix length is invalid"
+    );
+    ensure!(
+        !trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\'),
+        "mirror prefix contains disallowed characters"
+    );
+    ensure!(
+        !trimmed.contains('?') && !trimmed.contains('#'),
+        "mirror prefix must not contain query or fragment components"
+    );
+
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .context("mirror prefix must include https:// scheme")?;
+    ensure!(
+        scheme.eq_ignore_ascii_case("https"),
+        "mirror prefix must use https:// scheme"
+    );
+
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    ensure!(!authority.is_empty(), "mirror prefix is missing a host");
+    ensure!(
+        !authority.contains('@'),
+        "mirror prefix must not contain userinfo"
+    );
+    ensure!(
+        !authority.contains('[') && !authority.contains(']'),
+        "mirror prefix authority must be a hostname"
+    );
+
+    let (raw_host, port_part) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host = raw_host.to_ascii_lowercase();
+    ensure!(
+        !host.is_empty()
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && !host.contains("..")
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')),
+        "mirror prefix contains invalid host '{raw_host}'"
+    );
+    let port_suffix = if let Some(p) = port_part {
+        ensure!(
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()),
+            "mirror prefix contains invalid port '{p}'"
+        );
+        let port: u16 = p.parse().context("mirror prefix port out of range")?;
+        ensure!(port != 0, "mirror prefix port must not be 0");
+        if port == 443 {
+            String::new()
+        } else {
+            format!(":{port}")
+        }
+    } else {
+        String::new()
+    };
+
+    let lower_path = raw_path.to_ascii_lowercase();
+    for forbidden in ["%2e", "%2f", "%5c", "%00"] {
+        ensure!(
+            !lower_path.contains(forbidden),
+            "mirror prefix path contains forbidden encoded sequence '{forbidden}'"
+        );
+    }
+
+    let trimmed_path = raw_path.trim_end_matches('/');
+    if !trimmed_path.is_empty() {
+        ensure!(
+            !trimmed_path.contains("//"),
+            "mirror prefix path must not contain empty segments"
+        );
+        for seg in trimmed_path.trim_start_matches('/').split('/') {
+            ensure!(
+                !seg.is_empty() && seg != "." && seg != "..",
+                "mirror prefix path contains unsafe segment '{seg}'"
+            );
+        }
+    }
+
+    let normalized = format!("https://{host}{port_suffix}{trimmed_path}/");
+    // Cross-check that combining the normalized prefix with a GitHub Releases URL stays valid.
+    validate_download_url(
+        &format!("{normalized}{GITHUB_RELEASES_URL_PREFIX}download/v1.0.0/setup.exe"),
+        false,
+    )
+    .context("mirror prefix failed composite URL validation")?;
+    Ok(normalized)
+}
+
+/// Verifies the detached ECDSA P-256 signature on `mirrors.json`, parses its schema, rejects
+/// unsafe mirror entries (HTTP/userinfo/query/fragment), and returns normalized HTTPS prefixes.
+pub fn parse_and_verify_mirrors_json(
+    json_bytes: &[u8],
+    sig_base64: &str,
+    pubkey_x963: &[u8; 65],
+) -> Result<Vec<String>> {
+    ensure!(
+        json_bytes.len() <= MAX_MIRRORS_JSON_BYTES,
+        "mirrors.json exceeded {MAX_MIRRORS_JSON_BYTES} bytes limit"
+    );
+    verify_p256_signature(json_bytes, sig_base64, pubkey_x963)
+        .context("mirrors.json failed ECDSA P-256 signature verification")?;
+    let cfg: MirrorsConfig =
+        serde_json::from_slice(json_bytes).context("invalid mirrors.json payload")?;
+    ensure!(
+        cfg.version == 1,
+        "unsupported mirrors.json schema version {}",
+        cfg.version
+    );
+
+    let mut sanitized = Vec::new();
+    for raw in &cfg.github_mirrors {
+        if let Ok(prefix) = sanitize_mirror_prefix(raw)
+            && !sanitized.contains(&prefix)
+        {
+            sanitized.push(prefix);
+            if sanitized.len() >= MAX_MIRROR_COUNT {
+                break;
+            }
+        }
+    }
+    ensure!(
+        !sanitized.is_empty(),
+        "mirrors.json contains no valid HTTPS mirror prefixes"
+    );
+    Ok(sanitized)
+}
+
+/// Builds ordered installer download candidates: `[manifest_url]` first, followed by
+/// `<mirrorPrefix><manifest_url>` only when `manifest_url` starts with [`GITHUB_RELEASES_URL_PREFIX`].
+pub fn build_download_candidates(manifest_url: &str, mirrors: &[String]) -> Vec<String> {
+    let trimmed = manifest_url.trim();
+    let mut candidates = vec![trimmed.to_string()];
+    if is_pinned_github_releases_url(trimmed) {
+        for mirror in mirrors {
+            if let Ok(prefix) = sanitize_mirror_prefix(mirror) {
+                let candidate = format!("{prefix}{trimmed}");
+                if !candidates.contains(&candidate) {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
+    candidates
+}
+
+fn parse_release_manifest_with_policy(
     bytes: &[u8],
     allow_loopback_http: bool,
+    require_pinned_release_url: bool,
 ) -> Result<WindowsReleaseManifest> {
     ensure!(
         bytes.len() <= MAX_MANIFEST_BYTES,
@@ -285,8 +800,22 @@ pub fn parse_release_manifest(
     );
     let parsed_url = validate_download_url(&manifest.url, allow_loopback_http)
         .context("manifest download URL failed security validation")?;
+    if require_pinned_release_url && (!allow_loopback_http || parsed_url.is_https) {
+        ensure!(
+            is_pinned_github_releases_url(&parsed_url.original),
+            "manifest download URL failed security validation: fallback manifest must pin to {GITHUB_RELEASES_URL_PREFIX}"
+        );
+    }
     extract_safe_installer_filename(&parsed_url)?;
     Ok(manifest)
+}
+
+/// Parses and validates a Windows release manifest JSON payload.
+pub fn parse_release_manifest(
+    bytes: &[u8],
+    allow_loopback_http: bool,
+) -> Result<WindowsReleaseManifest> {
+    parse_release_manifest_with_policy(bytes, allow_loopback_http, false)
 }
 
 #[derive(Deserialize)]
@@ -348,20 +877,11 @@ pub fn select_manifest_url_from_releases_json(
     Ok(best.map(|(_, url)| url))
 }
 
-/// Evaluates manifest JSON bytes against `current_version` using the specified [`UpdateChannel`].
-pub fn evaluate_manifest_bytes_for_channel(
-    bytes: &[u8],
+fn evaluate_parsed_manifest_for_channel(
+    manifest: WindowsReleaseManifest,
     current_version: &str,
     channel: UpdateChannel,
-    allow_loopback_http: bool,
 ) -> UpdateCheckOutcome {
-    if let Err(err) = parse_semver(current_version) {
-        return UpdateCheckOutcome::Error(format!("invalid current version: {err}"));
-    }
-    let manifest = match parse_release_manifest(bytes, allow_loopback_http) {
-        Ok(m) => m,
-        Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
-    };
     if channel == UpdateChannel::Stable
         && let Ok(manifest_ver) = parse_semver(&manifest.version)
         && !manifest_ver.pre.is_empty()
@@ -379,6 +899,23 @@ pub fn evaluate_manifest_bytes_for_channel(
             latest: manifest.version,
         }
     }
+}
+
+/// Evaluates manifest JSON bytes against `current_version` using the specified [`UpdateChannel`].
+pub fn evaluate_manifest_bytes_for_channel(
+    bytes: &[u8],
+    current_version: &str,
+    channel: UpdateChannel,
+    allow_loopback_http: bool,
+) -> UpdateCheckOutcome {
+    if let Err(err) = parse_semver(current_version) {
+        return UpdateCheckOutcome::Error(format!("invalid current version: {err}"));
+    }
+    let manifest = match parse_release_manifest(bytes, allow_loopback_http) {
+        Ok(m) => m,
+        Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
+    };
+    evaluate_parsed_manifest_for_channel(manifest, current_version, channel)
 }
 
 /// Evaluates manifest JSON bytes against `current_version` on the stable channel.
@@ -417,6 +954,186 @@ pub fn validate_downloaded_installer(path: &Path, manifest: &WindowsReleaseManif
     verify_file_size_and_sha256(path, manifest.size, &manifest.sha256)
 }
 
+/// Configuration for [`fetch_manifest_with_fallback`].
+#[derive(Clone, Debug)]
+pub struct ManifestFallbackConfig<'a> {
+    pub channel: UpdateChannel,
+    pub allow_loopback_http: bool,
+    pub direct_stable_url: &'a str,
+    pub direct_releases_api_url: &'a str,
+    pub cdn_bases: &'a [&'a str],
+    pub mirror_prefixes: &'a [&'a str],
+    pub pubkey_x963: &'a [u8; 65],
+}
+
+impl ManifestFallbackConfig<'static> {
+    /// Returns the production fallback configuration for `channel`.
+    pub fn default_for_channel(channel: UpdateChannel, allow_loopback_http: bool) -> Self {
+        Self {
+            channel,
+            allow_loopback_http,
+            direct_stable_url: DEFAULT_UPDATE_FEED_URL,
+            direct_releases_api_url: DEFAULT_RELEASES_API_URL,
+            cdn_bases: UPDATE_FEED_CDN_BASES,
+            mirror_prefixes: DEFAULT_GITHUB_MIRROR_PREFIXES,
+            pubkey_x963: &EMBEDDED_UPDATE_PUBKEY_X963,
+        }
+    }
+}
+
+fn try_fetch_signed_manifest<F>(
+    manifest_url: &str,
+    sig_url: &str,
+    allow_loopback_http: bool,
+    pubkey_x963: &[u8; 65],
+    fetch_bytes: &mut F,
+) -> Result<WindowsReleaseManifest>
+where
+    F: FnMut(&str, usize, bool) -> Result<Vec<u8>>,
+{
+    let manifest_bytes = fetch_bytes(manifest_url, MAX_MANIFEST_BYTES, true)
+        .with_context(|| format!("fetch signed manifest {manifest_url}"))?;
+    let sig_bytes = fetch_bytes(sig_url, MAX_SIGNATURE_BYTES, true)
+        .with_context(|| format!("fetch signature {sig_url}"))?;
+    let sig_str =
+        std::str::from_utf8(&sig_bytes).context("detached signature is not valid UTF-8")?;
+    verify_p256_signature(&manifest_bytes, sig_str, pubkey_x963)
+        .with_context(|| format!("signature verification failed for {manifest_url}"))?;
+    parse_release_manifest_with_policy(&manifest_bytes, allow_loopback_http, true)
+        .with_context(|| format!("invalid signed manifest from {manifest_url}"))
+}
+
+/// Fetches a Windows release manifest using direct GitHub first (short timeout), then signed
+/// `update-feed` CDN bases (requiring valid ECDSA P-256 signatures and pinned release URLs),
+/// and on the stable channel also signed GitHub mirror prefixes.
+///
+/// Returns `Ok(None)` only when the direct GitHub Releases API for prereleases succeeded with no
+/// eligible Windows manifest asset.
+pub fn fetch_manifest_with_fallback<F>(
+    config: &ManifestFallbackConfig<'_>,
+    mut fetch_bytes: F,
+) -> Result<Option<WindowsReleaseManifest>>
+where
+    F: FnMut(&str, usize, bool) -> Result<Vec<u8>>,
+{
+    let mut errors = Vec::new();
+
+    if config.channel == UpdateChannel::Stable {
+        match fetch_bytes(config.direct_stable_url, MAX_MANIFEST_BYTES, true)
+            .and_then(|bytes| parse_release_manifest(&bytes, config.allow_loopback_http))
+        {
+            Ok(manifest) => return Ok(Some(manifest)),
+            Err(err) => errors.push(format!("direct: {err}")),
+        }
+
+        for base in config.cdn_bases {
+            let trimmed_base = base.trim();
+            let normalized_base = if trimmed_base.ends_with('/') {
+                trimmed_base.to_string()
+            } else {
+                format!("{trimmed_base}/")
+            };
+            let manifest_url = format!("{normalized_base}windows-stable.json");
+            let sig_url = format!("{normalized_base}windows-stable.json.sig");
+            match try_fetch_signed_manifest(
+                &manifest_url,
+                &sig_url,
+                config.allow_loopback_http,
+                config.pubkey_x963,
+                &mut fetch_bytes,
+            ) {
+                Ok(manifest) => return Ok(Some(manifest)),
+                Err(err) => errors.push(format!("cdn({trimmed_base}): {err}")),
+            }
+        }
+
+        for mirror in config.mirror_prefixes {
+            let Ok(prefix) = sanitize_mirror_prefix(mirror) else {
+                continue;
+            };
+            let manifest_url = format!("{prefix}{}", config.direct_stable_url);
+            let sig_url = format!("{prefix}{}.sig", config.direct_stable_url);
+            match try_fetch_signed_manifest(
+                &manifest_url,
+                &sig_url,
+                config.allow_loopback_http,
+                config.pubkey_x963,
+                &mut fetch_bytes,
+            ) {
+                Ok(manifest) => return Ok(Some(manifest)),
+                Err(err) => errors.push(format!("mirror({prefix}): {err}")),
+            }
+        }
+
+        bail!("all update sources failed: {}", errors.join("; "));
+    }
+
+    // Prerelease channel: try direct GitHub Releases API first (short timeout), then signed CDN.
+    match fetch_bytes(config.direct_releases_api_url, MAX_RELEASES_API_BYTES, true).and_then(
+        |releases_bytes| {
+            select_manifest_url_from_releases_json(
+                &releases_bytes,
+                config.channel,
+                WINDOWS_MANIFEST_ASSET_NAME,
+                config.allow_loopback_http,
+            )
+        },
+    ) {
+        Ok(Some(manifest_url)) => {
+            match fetch_bytes(&manifest_url, MAX_MANIFEST_BYTES, true)
+                .and_then(|bytes| parse_release_manifest(&bytes, config.allow_loopback_http))
+            {
+                Ok(manifest) => return Ok(Some(manifest)),
+                Err(err) => errors.push(format!("direct-manifest: {err}")),
+            }
+        }
+        Ok(None) => return Ok(None),
+        Err(err) => errors.push(format!("direct-api: {err}")),
+    }
+
+    for base in config.cdn_bases {
+        let trimmed_base = base.trim();
+        let normalized_base = if trimmed_base.ends_with('/') {
+            trimmed_base.to_string()
+        } else {
+            format!("{trimmed_base}/")
+        };
+        let manifest_url = format!("{normalized_base}windows-prerelease.json");
+        let sig_url = format!("{normalized_base}windows-prerelease.json.sig");
+        match try_fetch_signed_manifest(
+            &manifest_url,
+            &sig_url,
+            config.allow_loopback_http,
+            config.pubkey_x963,
+            &mut fetch_bytes,
+        ) {
+            Ok(manifest) => return Ok(Some(manifest)),
+            Err(err) => errors.push(format!("cdn({trimmed_base}): {err}")),
+        }
+    }
+
+    bail!(
+        "all prerelease update sources failed: {}",
+        errors.join("; ")
+    )
+}
+
+fn fetch_bytes_via_winhttp(
+    url: &str,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+    allow_loopback_http: bool,
+    fast_probe: bool,
+) -> Result<Vec<u8>> {
+    let parsed = validate_download_url(url, allow_loopback_http)?;
+    let timeouts = if fast_probe {
+        WinHttpTimeouts::FAST_PROBE
+    } else {
+        WinHttpTimeouts::DEFAULT
+    };
+    winhttp_download_bytes_with_timeouts(&parsed, max_bytes, cancel, allow_loopback_http, timeouts)
+}
+
 fn fetch_and_evaluate_manifest(
     url: &str,
     current_version: &str,
@@ -424,11 +1141,7 @@ fn fetch_and_evaluate_manifest(
     cancel: &AtomicBool,
     allow_loopback_http: bool,
 ) -> UpdateCheckOutcome {
-    let parsed = match validate_download_url(url, allow_loopback_http) {
-        Ok(u) => u,
-        Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
-    };
-    match winhttp_download_bytes(&parsed, MAX_MANIFEST_BYTES, cancel, allow_loopback_http) {
+    match fetch_bytes_via_winhttp(url, MAX_MANIFEST_BYTES, cancel, allow_loopback_http, false) {
         Ok(bytes) => evaluate_manifest_bytes_for_channel(
             &bytes,
             current_version,
@@ -458,7 +1171,8 @@ pub fn check_for_updates_with_options(
     )
 }
 
-/// Checks for updates on `channel` (`Stable` manifest feed or `Prerelease` GitHub Releases API).
+/// Checks for updates on `channel` (`Stable` manifest feed or `Prerelease` GitHub Releases API),
+/// automatically falling back to signed CDN/mirror sources when `feed_override` is `None`.
 pub fn check_for_updates_for_channel(
     feed_override: Option<&str>,
     current_version: &str,
@@ -478,61 +1192,88 @@ pub fn check_for_updates_for_channel(
             allow_loopback_http,
         );
     }
-    if channel == UpdateChannel::Stable {
-        return fetch_and_evaluate_manifest(
-            DEFAULT_UPDATE_FEED_URL,
-            current_version,
-            channel,
-            &cancel,
-            allow_loopback_http,
-        );
-    }
 
-    let api_parsed = match validate_download_url(DEFAULT_RELEASES_API_URL, allow_loopback_http) {
-        Ok(u) => u,
-        Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
-    };
-    let releases_bytes = match winhttp_download_bytes(
-        &api_parsed,
-        MAX_RELEASES_API_BYTES,
-        &cancel,
-        allow_loopback_http,
-    ) {
-        Ok(bytes) => bytes,
-        Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
-    };
-    let manifest_url = match select_manifest_url_from_releases_json(
-        &releases_bytes,
-        channel,
-        WINDOWS_MANIFEST_ASSET_NAME,
-        allow_loopback_http,
-    ) {
-        Ok(Some(url)) => url,
-        Ok(None) => {
-            return UpdateCheckOutcome::UpToDate {
-                current: current_version.to_string(),
-                latest: current_version.to_string(),
-            };
+    let config = ManifestFallbackConfig::default_for_channel(channel, allow_loopback_http);
+    match fetch_manifest_with_fallback(&config, |url, max_bytes, fast_probe| {
+        fetch_bytes_via_winhttp(url, max_bytes, &cancel, allow_loopback_http, fast_probe)
+    }) {
+        Ok(Some(manifest)) => {
+            evaluate_parsed_manifest_for_channel(manifest, current_version, channel)
         }
-        Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
-    };
-    fetch_and_evaluate_manifest(
-        &manifest_url,
-        current_version,
-        channel,
-        &cancel,
-        allow_loopback_http,
-    )
+        Ok(None) => UpdateCheckOutcome::UpToDate {
+            current: current_version.to_string(),
+            latest: current_version.to_string(),
+        },
+        Err(err) => UpdateCheckOutcome::Error(err.to_string()),
+    }
 }
 
-/// Downloads the Windows installer described by `manifest` into `dest_dir` using WinHTTP
-/// (`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`), verifying exact size and SHA-256 before atomic publish.
-pub fn download_verified_installer(
+fn fetch_verified_mirrors_with_fetcher<F>(
+    cdn_bases: &[&str],
+    pubkey_x963: &[u8; 65],
+    cancel: &AtomicBool,
+    mut fetch_bytes: F,
+) -> Option<Vec<String>>
+where
+    F: FnMut(&str, usize, bool) -> Result<Vec<u8>>,
+{
+    for base in cdn_bases {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let trimmed_base = base.trim();
+        let normalized_base = if trimmed_base.ends_with('/') {
+            trimmed_base.to_string()
+        } else {
+            format!("{trimmed_base}/")
+        };
+        let mirrors_url = format!("{normalized_base}mirrors.json");
+        let sig_url = format!("{normalized_base}mirrors.json.sig");
+        let Ok(json_bytes) = fetch_bytes(&mirrors_url, MAX_MIRRORS_JSON_BYTES, true) else {
+            continue;
+        };
+        let Ok(sig_bytes) = fetch_bytes(&sig_url, MAX_SIGNATURE_BYTES, true) else {
+            continue;
+        };
+        let Ok(sig_str) = std::str::from_utf8(&sig_bytes) else {
+            continue;
+        };
+        if let Ok(mirrors) = parse_and_verify_mirrors_json(&json_bytes, sig_str, pubkey_x963) {
+            return Some(mirrors);
+        }
+    }
+    None
+}
+
+fn fetch_verified_mirrors_or_default(cancel: &AtomicBool) -> Vec<String> {
+    fetch_verified_mirrors_with_fetcher(
+        UPDATE_FEED_CDN_BASES,
+        &EMBEDDED_UPDATE_PUBKEY_X963,
+        cancel,
+        |url, max_bytes, fast_probe| {
+            fetch_bytes_via_winhttp(url, max_bytes, cancel, false, fast_probe)
+        },
+    )
+    .unwrap_or_else(|| {
+        DEFAULT_GITHUB_MIRROR_PREFIXES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    })
+}
+
+fn download_verified_installer_with_hooks<FResolveMirrors, FDownload>(
     manifest: &WindowsReleaseManifest,
     dest_dir: &Path,
     cancel: &AtomicBool,
     allow_loopback_http: bool,
-) -> Result<PathBuf> {
+    resolve_mirrors_on_fallback: FResolveMirrors,
+    mut attempt_download: FDownload,
+) -> Result<PathBuf>
+where
+    FResolveMirrors: FnOnce() -> Vec<String>,
+    FDownload: FnMut(&ValidatedDownloadUrl, StreamWriteSpec<'_>, bool) -> Result<()>,
+{
     parse_semver(&manifest.version)
         .with_context(|| format!("invalid manifest version '{}'", manifest.version))?;
     let expected_sha = normalize_sha256_hex(&manifest.sha256)?;
@@ -552,20 +1293,104 @@ pub fn download_verified_installer(
         "installer download cancelled before start"
     );
 
-    let parsed = validate_download_url(&manifest.url, allow_loopback_http)?;
-    let filename = extract_safe_installer_filename(&parsed)?;
+    let parsed_primary = validate_download_url(&manifest.url, allow_loopback_http)?;
+    let filename = extract_safe_installer_filename(&parsed_primary)?;
     let dest = dest_dir.join(filename);
 
-    let spec = StreamWriteSpec {
+    let make_spec = || StreamWriteSpec {
         dest: &dest,
         expected_size: Some(manifest.size),
         max_bytes: MAX_INSTALLER_BYTES,
         expected_sha256: &expected_sha,
         total_hint: Some(manifest.size),
     };
-    winhttp_stream_download(&parsed, spec, cancel, allow_loopback_http, &mut |_, _| {})?;
-    validate_downloaded_installer(&dest, manifest)?;
-    Ok(dest)
+
+    // Attempt 1: direct download (short connect/header probe timeout; full streaming timeout once connected).
+    let primary_err = match attempt_download(&parsed_primary, make_spec(), true)
+        .and_then(|()| validate_downloaded_installer(&dest, manifest))
+    {
+        Ok(()) => return Ok(dest),
+        Err(err) => {
+            let _ = fs::remove_file(&dest);
+            err
+        }
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        bail!("installer download cancelled");
+    }
+
+    // Only apply third-party mirror prefixes to pinned GitHub Releases URLs.
+    if !is_pinned_github_releases_url(&manifest.url) {
+        return Err(primary_err);
+    }
+
+    let mirrors = resolve_mirrors_on_fallback();
+    let candidates = build_download_candidates(&manifest.url, &mirrors);
+    let mut errors = vec![format!("direct: {primary_err}")];
+
+    for candidate_url in candidates.iter().skip(1) {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("installer download cancelled");
+        }
+        let parsed_candidate = match validate_download_url(candidate_url, allow_loopback_http) {
+            Ok(u) => u,
+            Err(err) => {
+                errors.push(format!("{candidate_url}: {err}"));
+                continue;
+            }
+        };
+        match attempt_download(&parsed_candidate, make_spec(), false)
+            .and_then(|()| validate_downloaded_installer(&dest, manifest))
+        {
+            Ok(()) => return Ok(dest),
+            Err(err) => {
+                let _ = fs::remove_file(&dest);
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("installer download cancelled");
+                }
+                errors.push(format!("{candidate_url}: {err}"));
+            }
+        }
+    }
+
+    bail!(
+        "failed to download verified installer from all sources: {}",
+        errors.join("; ")
+    )
+}
+
+/// Downloads the Windows installer described by `manifest` into `dest_dir` using WinHTTP
+/// (`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`), trying direct GitHub first (short connect timeout)
+/// and falling back through verified/default GitHub mirrors while enforcing exact size and SHA-256.
+pub fn download_verified_installer(
+    manifest: &WindowsReleaseManifest,
+    dest_dir: &Path,
+    cancel: &AtomicBool,
+    allow_loopback_http: bool,
+) -> Result<PathBuf> {
+    download_verified_installer_with_hooks(
+        manifest,
+        dest_dir,
+        cancel,
+        allow_loopback_http,
+        || fetch_verified_mirrors_or_default(cancel),
+        |parsed, spec, is_primary_direct| {
+            let timeouts = if is_primary_direct {
+                WinHttpTimeouts::FAST_PROBE
+            } else {
+                WinHttpTimeouts::DEFAULT
+            };
+            winhttp_stream_download_with_timeouts(
+                parsed,
+                spec,
+                cancel,
+                allow_loopback_http,
+                timeouts,
+                &mut |_, _| {},
+            )
+        },
+    )
 }
 
 /// Re-verifies `path` against `expected_sha256` immediately before launching via `ShellExecuteExW`.
@@ -1097,5 +1922,590 @@ mod tests {
             ),
             UpdateCheckOutcome::Available(_)
         ));
+    }
+
+    // Dedicated test-only ECDSA P-256 public key (uncompressed X9.63) and real signatures
+    // so identical cryptographic tests run via Win32 CNG on Windows and OpenSSL on macOS/Linux.
+    const TEST_P256_PUBKEY_X963: [u8; 65] = [
+        0x04, 0x2a, 0x9e, 0xdc, 0x54, 0x98, 0xc7, 0xc1, 0x4f, 0xc2, 0x5d, 0x6c, 0xd6, 0x80, 0x4f,
+        0x57, 0xd5, 0x76, 0xe5, 0x0e, 0x32, 0x6f, 0xd0, 0xf1, 0xe3, 0xdd, 0x51, 0x72, 0x19, 0xf3,
+        0x83, 0x08, 0xe9, 0x56, 0x41, 0x39, 0x24, 0xd7, 0xa9, 0x6d, 0x03, 0xdf, 0x5d, 0x52, 0x06,
+        0x19, 0x1a, 0xb3, 0xec, 0xa5, 0x3b, 0x1a, 0x6c, 0xb2, 0xcf, 0xdf, 0xe5, 0x24, 0x53, 0x08,
+        0x32, 0x45, 0xe1, 0x8e, 0xd7,
+    ];
+    const TEST_BASIC_PAYLOAD: &[u8] = b"lumen-windows-updater-p256-test-payload";
+    const TEST_BASIC_SIG_B64: &str =
+        "KjFI5KgeH31MshfHoZC302vFy3VArr98H0E/ff9ZeNI9Q9Mf1Tph7pxa5L/RN3FcbWGV3W/p9tG8JdEhjiXdRA==";
+
+    const TEST_SIGNED_STABLE_MANIFEST: &[u8] = br#"{"version":"1.2.0","build":"120","url":"https://github.com/Surfire/Lumen/releases/download/v1.2.0/Lumen-1.2.0-win64-setup.exe","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":1048576,"notes":"Signed CDN stable release"}"#;
+    const TEST_SIGNED_STABLE_SIG_B64: &str =
+        "N8CM+OwXXCUgNA2fzNhxxDLFFqy5/ofpx6ebkd4uOlKpxEhTB/tJPKXC1Ref9T+JSjLiT0DGL17EEL0bKI1PRA==";
+
+    const TEST_SIGNED_PRERELEASE_MANIFEST: &[u8] = br#"{"version":"1.3.0-rc.1","build":"130","url":"https://github.com/Surfire/Lumen/releases/download/v1.3.0-rc.1/Lumen-1.3.0-rc.1-win64-setup.exe","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","size":2097152,"notes":"Signed CDN prerelease"}"#;
+    const TEST_SIGNED_PRERELEASE_SIG_B64: &str =
+        "UBoF+UIuIdJ203D7rGgKCQCO522rbCNRTjQFRzLOWPTRo0FfUX4TwO4Uk2O3Bymjp4UvIW5uyyFyX/VZWUr5oQ==";
+
+    const TEST_SIGNED_UNPINNED_MANIFEST: &[u8] = br#"{"version":"1.9.0","build":"190","url":"https://evil.example.com/Lumen-1.9.0-win64-setup.exe","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","size":1048576,"notes":"Signed but unpinned URL"}"#;
+    const TEST_SIGNED_UNPINNED_SIG_B64: &str =
+        "+BN8YjoIjSO0B1kB6Sjvc6eRDXmFVtxA+uVGs3OmMB6yWYKxXmE3HVT6tcUZqDG3acPYApoi9/VLJGu1rarwFw==";
+
+    const TEST_MIRRORS_MIXED_JSON: &[u8] = br#"{"version":1,"updated_at":"2026-12-08T00:00:00Z","github_mirrors":["http://insecure.example.com/","https://user:pass@proxy.example.com/","https://query.example.com/?x=1","https://frag.example.com/#top","https://gh-proxy.org","https://ghfast.top/","https://GH-PROXY.ORG/"]}"#;
+    const TEST_MIRRORS_MIXED_SIG_B64: &str =
+        "vAaZg3pzJq+YLdgVGD2Qi0FYGMlA2S/MrY9YroQJMVEoc8IVl9t6xN/MTUuWRrMMf10SSCPg8gpCd+f5bYmwlg==";
+
+    const TEST_MIRRORS_ALL_BAD_JSON: &[u8] = br#"{"version":1,"updated_at":"2026-12-08T00:00:00Z","github_mirrors":["http://insecure.example.com/","https://user@proxy.example.com/","https://proxy.example.com/?token=1"]}"#;
+    const TEST_MIRRORS_ALL_BAD_SIG_B64: &str =
+        "k3IpTz8vfQGbpclzqMAMwKrXSxb6jOGMw/MiLv9aImKzyaV4Owr3RZhsirDEmHtw5UJFf2gx0zFADnHKDbZDlg==";
+
+    #[test]
+    fn embedded_update_pubkey_and_constants_match_shared_contract() {
+        const EXPECTED_HEX: &str = "0429f17d5ab0a8305a6d0f9490277fb072d81a4936346541972042cd9f141ab6c6ca65286820ff6458df89e48179577b46dc61a93fe4cf74312d08c700265b56ea";
+        const EXPECTED_B64: &str = "BCnxfVqwqDBabQ+UkCd/sHLYGkk2NGVBlyBCzZ8UGrbGymUoaCD/ZFjfieSBeVd7RtxhqT/kz3QxLQjHACZbVuo=";
+
+        let mut actual_hex = String::with_capacity(130);
+        for b in EMBEDDED_UPDATE_PUBKEY_X963 {
+            use std::fmt::Write as _;
+            let _ = write!(actual_hex, "{b:02x}");
+        }
+        assert_eq!(actual_hex, EXPECTED_HEX);
+        assert_eq!(
+            crate::apps::base64_encode(&EMBEDDED_UPDATE_PUBKEY_X963),
+            EXPECTED_B64
+        );
+        assert_eq!(
+            decode_base64_strict(EXPECTED_B64).unwrap(),
+            EMBEDDED_UPDATE_PUBKEY_X963
+        );
+        assert_eq!(
+            DEFAULT_GITHUB_MIRROR_PREFIXES,
+            &[
+                "https://gh-proxy.org/",
+                "https://ghfast.top/",
+                "https://gh-proxy.com/",
+                "https://hk.gh-proxy.com/",
+            ]
+        );
+        assert_eq!(
+            UPDATE_FEED_CDN_BASES,
+            &[
+                "https://fastly.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
+                "https://gcore.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
+                "https://cdn.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
+            ]
+        );
+    }
+
+    #[test]
+    fn strict_base64_decoder_validates_format_and_padding() {
+        assert_eq!(decode_base64_strict("Zm9vYmFy\n").unwrap(), b"foobar");
+        assert_eq!(decode_base64_strict("  Zm9v\r\nYmFy  ").unwrap(), b"foobar");
+        assert_eq!(decode_base64_strict("Zg==").unwrap(), b"f");
+        assert_eq!(decode_base64_strict("Zm8=").unwrap(), b"fo");
+
+        assert!(decode_base64_strict("").is_err());
+        assert!(decode_base64_strict("   \n\t").is_err());
+        assert!(decode_base64_strict("abc").is_err());
+        assert!(decode_base64_strict("Zm9v===").is_err());
+        assert!(decode_base64_strict("Zm=v").is_err());
+        assert!(decode_base64_strict("Zm 9v").is_err());
+        assert!(decode_base64_strict("Zh==").is_err()); // non-zero trailing padding bits
+        assert!(decode_base64_strict("Zm9=").is_err()); // non-zero trailing padding bits
+    }
+
+    #[test]
+    fn ecdsa_p256_signature_verification_accepts_valid_and_rejects_tampering() {
+        // Valid signature passes, including outer whitespace and line wrapping.
+        verify_p256_signature(
+            TEST_BASIC_PAYLOAD,
+            TEST_BASIC_SIG_B64,
+            &TEST_P256_PUBKEY_X963,
+        )
+        .expect("valid P-256 signature must verify");
+        let wrapped_sig = format!(
+            "  {}\r\n{}  \n",
+            &TEST_BASIC_SIG_B64[..44],
+            &TEST_BASIC_SIG_B64[44..]
+        );
+        verify_p256_signature(TEST_BASIC_PAYLOAD, &wrapped_sig, &TEST_P256_PUBKEY_X963)
+            .expect("line-wrapped P-256 signature must verify");
+
+        // 1-bit flipped payload fails.
+        let mut flipped_payload = TEST_BASIC_PAYLOAD.to_vec();
+        flipped_payload[0] ^= 0x01;
+        assert!(
+            verify_p256_signature(&flipped_payload, TEST_BASIC_SIG_B64, &TEST_P256_PUBKEY_X963)
+                .is_err()
+        );
+
+        // 1-bit flipped signature fails (in r and in s).
+        let raw_sig = decode_base64_strict(TEST_BASIC_SIG_B64).unwrap();
+        assert_eq!(raw_sig.len(), 64);
+        let mut flipped_r = raw_sig.clone();
+        flipped_r[0] ^= 0x01;
+        assert!(
+            verify_p256_signature(
+                TEST_BASIC_PAYLOAD,
+                &crate::apps::base64_encode(&flipped_r),
+                &TEST_P256_PUBKEY_X963,
+            )
+            .is_err()
+        );
+        let mut flipped_s = raw_sig.clone();
+        flipped_s[63] ^= 0x01;
+        assert!(
+            verify_p256_signature(
+                TEST_BASIC_PAYLOAD,
+                &crate::apps::base64_encode(&flipped_s),
+                &TEST_P256_PUBKEY_X963,
+            )
+            .is_err()
+        );
+
+        // Wrong lengths (63 bytes, 65 bytes, empty, all-zero r) fail.
+        let short_sig = crate::apps::base64_encode(&raw_sig[..63]);
+        assert!(
+            verify_p256_signature(TEST_BASIC_PAYLOAD, &short_sig, &TEST_P256_PUBKEY_X963).is_err()
+        );
+        let mut long_bytes = raw_sig.clone();
+        long_bytes.push(0x00);
+        let long_sig = crate::apps::base64_encode(&long_bytes);
+        assert!(
+            verify_p256_signature(TEST_BASIC_PAYLOAD, &long_sig, &TEST_P256_PUBKEY_X963).is_err()
+        );
+        assert!(verify_p256_signature(TEST_BASIC_PAYLOAD, "", &TEST_P256_PUBKEY_X963).is_err());
+        let zero_sig = crate::apps::base64_encode(&[0u8; 64]);
+        assert!(
+            verify_p256_signature(TEST_BASIC_PAYLOAD, &zero_sig, &TEST_P256_PUBKEY_X963).is_err()
+        );
+
+        // Wrong public key (production key vs test key) and invalid X9.63 header fail.
+        assert!(verify_embedded_update_signature(TEST_BASIC_PAYLOAD, TEST_BASIC_SIG_B64).is_err());
+        let mut bad_pubkey = TEST_P256_PUBKEY_X963;
+        bad_pubkey[0] = 0x02;
+        assert!(
+            verify_p256_signature(TEST_BASIC_PAYLOAD, TEST_BASIC_SIG_B64, &bad_pubkey).is_err()
+        );
+    }
+
+    #[test]
+    fn parse_and_verify_mirrors_json_rejects_unsafe_entries_and_normalizes_https() {
+        // Mixed signed mirrors.json drops HTTP, userinfo, query, and fragment entries,
+        // normalizes trailing '/' and host casing, and deduplicates.
+        let mirrors = parse_and_verify_mirrors_json(
+            TEST_MIRRORS_MIXED_JSON,
+            TEST_MIRRORS_MIXED_SIG_B64,
+            &TEST_P256_PUBKEY_X963,
+        )
+        .expect("signed mixed mirrors.json should succeed with safe entries");
+        assert_eq!(
+            mirrors,
+            vec![
+                "https://gh-proxy.org/".to_string(),
+                "https://ghfast.top/".to_string(),
+            ]
+        );
+
+        // Signed mirrors.json containing ONLY HTTP/userinfo/query mirrors is rejected.
+        assert!(
+            parse_and_verify_mirrors_json(
+                TEST_MIRRORS_ALL_BAD_JSON,
+                TEST_MIRRORS_ALL_BAD_SIG_B64,
+                &TEST_P256_PUBKEY_X963,
+            )
+            .is_err()
+        );
+
+        // Tampered payload or wrong signature is rejected.
+        let mut tampered_json = TEST_MIRRORS_MIXED_JSON.to_vec();
+        tampered_json[2] ^= 0x01;
+        assert!(
+            parse_and_verify_mirrors_json(
+                &tampered_json,
+                TEST_MIRRORS_MIXED_SIG_B64,
+                &TEST_P256_PUBKEY_X963,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_and_verify_mirrors_json(
+                TEST_MIRRORS_MIXED_JSON,
+                TEST_BASIC_SIG_B64,
+                &TEST_P256_PUBKEY_X963,
+            )
+            .is_err()
+        );
+
+        // Direct sanitizer checks.
+        assert_eq!(
+            sanitize_mirror_prefix("https://Mirror.Example.com:443/proxy").unwrap(),
+            "https://mirror.example.com/proxy/"
+        );
+        assert_eq!(
+            sanitize_mirror_prefix("https://mirror.example.com:8443").unwrap(),
+            "https://mirror.example.com:8443/"
+        );
+        assert!(sanitize_mirror_prefix("http://gh-proxy.org/").is_err());
+        assert!(sanitize_mirror_prefix("https://user:pass@gh-proxy.org/").is_err());
+        assert!(sanitize_mirror_prefix("https://gh-proxy.org/?token=1").is_err());
+        assert!(sanitize_mirror_prefix("https://gh-proxy.org/#frag").is_err());
+        assert!(sanitize_mirror_prefix("https://gh-proxy.org/../escape/").is_err());
+    }
+
+    #[test]
+    fn build_download_candidates_prefixes_only_pinned_github_releases_urls() {
+        let release_url =
+            "https://github.com/Surfire/Lumen/releases/download/v1.2.0/Lumen-1.2.0-win64-setup.exe";
+        let mirrors = vec![
+            "http://insecure.example.com/".to_string(),
+            "https://gh-proxy.org".to_string(),
+            "https://user@bad.example.com/".to_string(),
+            "https://ghfast.top/".to_string(),
+            "https://gh-proxy.org/".to_string(),
+        ];
+        assert_eq!(
+            build_download_candidates(release_url, &mirrors),
+            vec![
+                release_url.to_string(),
+                format!("https://gh-proxy.org/{release_url}"),
+                format!("https://ghfast.top/{release_url}"),
+            ]
+        );
+
+        // Non-GitHub-Releases URLs (e.g. loopback or custom hosts) are never wrapped in mirrors.
+        let loopback = "http://127.0.0.1:41234/Lumen-1.2.0-win64-setup.exe";
+        assert_eq!(
+            build_download_candidates(loopback, &mirrors),
+            vec![loopback.to_string()]
+        );
+        let custom = "https://releases.internal.example.com/Lumen-1.2.0-win64-setup.exe";
+        assert_eq!(
+            build_download_candidates(custom, &mirrors),
+            vec![custom.to_string()]
+        );
+    }
+
+    #[test]
+    fn fetch_manifest_with_fallback_stable_handles_direct_cdn_and_mirror_verification() {
+        let cdn_bases = [
+            "https://cdn1.example.com/feed/",
+            "https://cdn2.example.com/feed/",
+            "https://cdn3.example.com/feed/",
+        ];
+        let mirrors = ["https://gh-proxy.org/", "https://ghfast.top/"];
+        let cfg = ManifestFallbackConfig {
+            channel: UpdateChannel::Stable,
+            allow_loopback_http: false,
+            direct_stable_url: DEFAULT_UPDATE_FEED_URL,
+            direct_releases_api_url: DEFAULT_RELEASES_API_URL,
+            cdn_bases: &cdn_bases,
+            mirror_prefixes: &mirrors,
+            pubkey_x963: &TEST_P256_PUBKEY_X963,
+        };
+
+        // Case 1: Direct fails; CDN1 missing .sig; CDN2 tampered sig; CDN3 valid signed manifest.
+        let mut requested_urls = Vec::new();
+        let manifest = fetch_manifest_with_fallback(&cfg, |url, _max_bytes, fast_probe| {
+            assert!(
+                fast_probe,
+                "manifest fallback probes should use fast timeout"
+            );
+            requested_urls.push(url.to_string());
+            match url {
+                u if u == DEFAULT_UPDATE_FEED_URL => anyhow::bail!("direct timeout"),
+                "https://cdn1.example.com/feed/windows-stable.json" => {
+                    Ok(TEST_SIGNED_STABLE_MANIFEST.to_vec())
+                }
+                "https://cdn1.example.com/feed/windows-stable.json.sig" => {
+                    anyhow::bail!("HTTP 404 missing sig")
+                }
+                "https://cdn2.example.com/feed/windows-stable.json" => {
+                    Ok(TEST_SIGNED_STABLE_MANIFEST.to_vec())
+                }
+                "https://cdn2.example.com/feed/windows-stable.json.sig" => {
+                    // Valid Base64 64-byte signature, but for the wrong payload!
+                    Ok(TEST_BASIC_SIG_B64.as_bytes().to_vec())
+                }
+                "https://cdn3.example.com/feed/windows-stable.json" => {
+                    Ok(TEST_SIGNED_STABLE_MANIFEST.to_vec())
+                }
+                "https://cdn3.example.com/feed/windows-stable.json.sig" => {
+                    Ok(TEST_SIGNED_STABLE_SIG_B64.as_bytes().to_vec())
+                }
+                other => anyhow::bail!("unexpected url: {other}"),
+            }
+        })
+        .expect("should recover from CDN3")
+        .expect("stable manifest should be Some");
+        assert_eq!(manifest.version, "1.2.0");
+        assert!(
+            requested_urls
+                .iter()
+                .all(|u| !u.starts_with("https://gh-proxy.org/"))
+        );
+
+        // Case 2: Direct fails; CDN returns a validly-signed manifest whose URL is NOT pinned to
+        // GitHub Releases -> rejected! Falls through to mirror #1 with valid signed manifest.
+        let mirror1_manifest = format!("https://gh-proxy.org/{DEFAULT_UPDATE_FEED_URL}");
+        let mirror1_sig = format!("https://gh-proxy.org/{DEFAULT_UPDATE_FEED_URL}.sig");
+        let cfg_unpinned = ManifestFallbackConfig {
+            cdn_bases: &["https://cdn1.example.com/feed/"],
+            ..cfg.clone()
+        };
+        let manifest_from_mirror = fetch_manifest_with_fallback(&cfg_unpinned, |url, _, _| {
+            if url == DEFAULT_UPDATE_FEED_URL {
+                anyhow::bail!("direct reset");
+            } else if url == "https://cdn1.example.com/feed/windows-stable.json" {
+                Ok(TEST_SIGNED_UNPINNED_MANIFEST.to_vec())
+            } else if url == "https://cdn1.example.com/feed/windows-stable.json.sig" {
+                Ok(TEST_SIGNED_UNPINNED_SIG_B64.as_bytes().to_vec())
+            } else if url == mirror1_manifest {
+                Ok(TEST_SIGNED_STABLE_MANIFEST.to_vec())
+            } else if url == mirror1_sig {
+                Ok(TEST_SIGNED_STABLE_SIG_B64.as_bytes().to_vec())
+            } else {
+                anyhow::bail!("unexpected url: {url}")
+            }
+        })
+        .expect("should reject unpinned CDN manifest and recover via signed mirror")
+        .expect("manifest should be Some");
+        assert_eq!(manifest_from_mirror.version, "1.2.0");
+        assert!(is_pinned_github_releases_url(&manifest_from_mirror.url));
+    }
+
+    #[test]
+    fn fetch_manifest_with_fallback_prerelease_recovers_via_signed_cdn() {
+        let cdn_bases = [
+            "https://cdn1.example.com/feed/",
+            "https://cdn2.example.com/feed/",
+        ];
+        let cfg = ManifestFallbackConfig {
+            channel: UpdateChannel::Prerelease,
+            allow_loopback_http: false,
+            direct_stable_url: DEFAULT_UPDATE_FEED_URL,
+            direct_releases_api_url: DEFAULT_RELEASES_API_URL,
+            cdn_bases: &cdn_bases,
+            mirror_prefixes: DEFAULT_GITHUB_MIRROR_PREFIXES,
+            pubkey_x963: &TEST_P256_PUBKEY_X963,
+        };
+
+        // Direct Releases API rate-limited (HTTP 403) -> CDN1 tampered -> CDN2 valid signed prerelease.
+        let manifest = fetch_manifest_with_fallback(&cfg, |url, _, _| match url {
+            u if u == DEFAULT_RELEASES_API_URL => {
+                anyhow::bail!("download server returned HTTP 403")
+            }
+            "https://cdn1.example.com/feed/windows-prerelease.json" => {
+                let mut tampered = TEST_SIGNED_PRERELEASE_MANIFEST.to_vec();
+                tampered[0] ^= 0x01;
+                Ok(tampered)
+            }
+            "https://cdn1.example.com/feed/windows-prerelease.json.sig" => {
+                Ok(TEST_SIGNED_PRERELEASE_SIG_B64.as_bytes().to_vec())
+            }
+            "https://cdn2.example.com/feed/windows-prerelease.json" => {
+                Ok(TEST_SIGNED_PRERELEASE_MANIFEST.to_vec())
+            }
+            "https://cdn2.example.com/feed/windows-prerelease.json.sig" => {
+                Ok(TEST_SIGNED_PRERELEASE_SIG_B64.as_bytes().to_vec())
+            }
+            other => anyhow::bail!("unexpected url: {other}"),
+        })
+        .expect("prerelease should recover from signed CDN2")
+        .expect("prerelease manifest should be Some");
+        assert_eq!(manifest.version, "1.3.0-rc.1");
+
+        // Direct Releases API succeeds with empty list -> returns Ok(None) without hitting CDN.
+        let none_result = fetch_manifest_with_fallback(&cfg, |url, _, _| {
+            assert_eq!(url, DEFAULT_RELEASES_API_URL);
+            Ok(b"[]".to_vec())
+        })
+        .expect("empty releases list is valid");
+        assert_eq!(none_result, None);
+    }
+
+    #[test]
+    fn download_verified_installer_fallback_recovers_and_rejects_tampered_mirror_bytes() {
+        let dir = unique_temp_dir("fallback-download");
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid_payload = b"MZ-verified-lumen-windows-installer-binary-payload-v1.2.0";
+        let mut tampered_payload = valid_payload.to_vec();
+        tampered_payload[10] ^= 0xFF;
+
+        let manifest = WindowsReleaseManifest {
+            version: "1.2.0".to_string(),
+            build: "120".to_string(),
+            url: "https://github.com/Surfire/Lumen/releases/download/v1.2.0/Lumen-1.2.0-win64-setup.exe"
+                .to_string(),
+            sha256: sha256_hex(valid_payload),
+            size: valid_payload.len() as u64,
+            notes: "test fallback".to_string(),
+        };
+
+        // 1) Primary fails -> resolve verified mirrors from CDN -> mirror1 serves tampered bytes
+        //    (rejected via SHA-256!) -> mirror2 serves valid bytes -> succeeds!
+        let cancel = AtomicBool::new(false);
+        let mut attempts: Vec<(String, bool)> = Vec::new();
+        let mut mirror_resolver_called = false;
+        let downloaded = download_verified_installer_with_hooks(
+            &manifest,
+            &dir,
+            &cancel,
+            false,
+            || {
+                mirror_resolver_called = true;
+                fetch_verified_mirrors_with_fetcher(
+                    &["https://cdn1.example.com/feed/"],
+                    &TEST_P256_PUBKEY_X963,
+                    &cancel,
+                    |url, _, _| match url {
+                        "https://cdn1.example.com/feed/mirrors.json" => {
+                            Ok(TEST_MIRRORS_MIXED_JSON.to_vec())
+                        }
+                        "https://cdn1.example.com/feed/mirrors.json.sig" => {
+                            Ok(TEST_MIRRORS_MIXED_SIG_B64.as_bytes().to_vec())
+                        }
+                        other => anyhow::bail!("unexpected url: {other}"),
+                    },
+                )
+                .expect("verified mirrors from CDN")
+            },
+            |parsed, spec, is_primary| {
+                attempts.push((parsed.original.clone(), is_primary));
+                if is_primary {
+                    anyhow::bail!("direct github connect timeout");
+                }
+                let bytes: &[u8] = if parsed.original.starts_with("https://gh-proxy.org/") {
+                    &tampered_payload
+                } else if parsed.original.starts_with("https://ghfast.top/") {
+                    valid_payload
+                } else {
+                    anyhow::bail!("unexpected candidate: {}", parsed.original);
+                };
+                let mut offset = 0usize;
+                let mut reader = |buf: &mut [u8]| -> Result<usize> {
+                    if offset >= bytes.len() {
+                        return Ok(0);
+                    }
+                    let n = (bytes.len() - offset).min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[offset..offset + n]);
+                    offset += n;
+                    Ok(n)
+                };
+                crate::gemma_runtime::stream_verified_to_file(
+                    spec,
+                    &cancel,
+                    &mut reader,
+                    &mut |_, _| {},
+                )
+            },
+        )
+        .expect("should recover on mirror2 after mirror1 SHA-256 tamper rejection");
+
+        assert!(mirror_resolver_called);
+        assert_eq!(attempts.len(), 3);
+        assert!(attempts[0].1);
+        assert!(!attempts[1].1 && attempts[1].0.starts_with("https://gh-proxy.org/"));
+        assert!(!attempts[2].1 && attempts[2].0.starts_with("https://ghfast.top/"));
+        assert_eq!(fs::read(&downloaded).unwrap(), valid_payload);
+        assert!(
+            !dir.join("Lumen-1.2.0-win64-setup.exe.part").exists(),
+            "staging .part file should be cleaned up"
+        );
+
+        // 2) Healthy direct download never triggers CDN mirror resolution.
+        let _ = fs::remove_file(&downloaded);
+        let mut resolver_called_on_direct = false;
+        download_verified_installer_with_hooks(
+            &manifest,
+            &dir,
+            &cancel,
+            false,
+            || {
+                resolver_called_on_direct = true;
+                vec![]
+            },
+            |_parsed, spec, is_primary| {
+                assert!(is_primary);
+                let mut sent = false;
+                let mut reader = |buf: &mut [u8]| -> Result<usize> {
+                    if sent {
+                        return Ok(0);
+                    }
+                    sent = true;
+                    buf[..valid_payload.len()].copy_from_slice(valid_payload);
+                    Ok(valid_payload.len())
+                };
+                crate::gemma_runtime::stream_verified_to_file(
+                    spec,
+                    &cancel,
+                    &mut reader,
+                    &mut |_, _| {},
+                )
+            },
+        )
+        .expect("direct download should succeed");
+        assert!(!resolver_called_on_direct);
+
+        // 3) All mirrors tampered -> fails cleanly and leaves no tampered installer on disk.
+        let _ = fs::remove_file(&downloaded);
+        let all_tampered_err = download_verified_installer_with_hooks(
+            &manifest,
+            &dir,
+            &cancel,
+            false,
+            || vec!["https://gh-proxy.org/".to_string()],
+            |_parsed, spec, is_primary| {
+                if is_primary {
+                    anyhow::bail!("direct reset");
+                }
+                let mut sent = false;
+                let mut reader = |buf: &mut [u8]| -> Result<usize> {
+                    if sent {
+                        return Ok(0);
+                    }
+                    sent = true;
+                    buf[..tampered_payload.len()].copy_from_slice(&tampered_payload);
+                    Ok(tampered_payload.len())
+                };
+                crate::gemma_runtime::stream_verified_to_file(
+                    spec,
+                    &cancel,
+                    &mut reader,
+                    &mut |_, _| {},
+                )
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            all_tampered_err.contains("SHA-256"),
+            "unexpected error: {all_tampered_err}"
+        );
+        assert!(!downloaded.exists());
+
+        // 4) Cancellation flipped during direct failure stops immediately before mirrors.
+        let cancel_mid = AtomicBool::new(false);
+        let mut mirror_attempts_after_cancel = 0usize;
+        let cancel_err = download_verified_installer_with_hooks(
+            &manifest,
+            &dir,
+            &cancel_mid,
+            false,
+            || vec!["https://gh-proxy.org/".to_string()],
+            |_parsed, _spec, is_primary| {
+                if is_primary {
+                    cancel_mid.store(true, Ordering::Relaxed);
+                    anyhow::bail!("aborted");
+                }
+                mirror_attempts_after_cancel += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(cancel_err.contains("cancelled"));
+        assert_eq!(mirror_attempts_after_cancel, 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

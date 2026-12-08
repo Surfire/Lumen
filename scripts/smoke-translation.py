@@ -77,13 +77,16 @@ class StreamingHandler(Handler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert self.path == "/stream/v1/chat/completions"
-        assert set(request) == {"messages", "model", "stream"}
+        assert {"messages", "model", "stream"} <= set(request)
         assert request["model"] == "fixture-chat" and request["stream"] is True
         system, user = request["messages"]
         assert system["role"] == "system" and user["role"] == "user"
-        verb = "qa" if "You have no live sources" in system["content"] else "tr"
+        verb = "qa" if ("You are Lumen AI" in system["content"] or "You have no live sources" in system["content"]) else "tr"
         if verb == "tr":
+            assert set(request) == {"messages", "model", "stream"}
             assert "English into Simplified Chinese" in system["content"]
+        else:
+            assert {"tools", "tool_choice"} <= set(request)
         mode = user["content"]
         case = f"{verb}-{mode}"
         self.server.requests.append(case)

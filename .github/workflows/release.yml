@@ -329,6 +329,13 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-macos, build-windows]
     steps:
+      - name: Checkout publisher scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build-macos.outputs.tag }}
+          path: repo
+          fetch-depth: 1
+
       - name: Download macOS artifacts
         uses: actions/download-artifact@v4
         with:
@@ -341,7 +348,7 @@ jobs:
           name: windows-dist
           path: stage/windows
 
-      - name: Assemble and verify combined release assets
+      - name: Assemble combined release assets
         run: |
           rm -rf release-assets
           mkdir -p release-assets
@@ -357,6 +364,27 @@ jobs:
               cp "$f" "release-assets/$base"
             done
           done
+
+      - name: Sign update manifests (ECDSA P-256)
+        env:
+          LUMEN_UPDATE_SIGNING_KEY_PEM: ${{ secrets.LUMEN_UPDATE_SIGNING_KEY_PEM }}
+        run: |
+          if [ -z "${LUMEN_UPDATE_SIGNING_KEY_PEM:-}" ]; then
+            echo "::notice::LUMEN_UPDATE_SIGNING_KEY_PEM is not set; skipping ECDSA P-256 update manifest signing."
+            exit 0
+          fi
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/lumen-update-sign.XXXXXXXX")"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          KEY_FILE="$WORK_DIR/update-signing-key.pem"
+          install -m 600 /dev/null "$KEY_FILE"
+          printf '%s\n' "$LUMEN_UPDATE_SIGNING_KEY_PEM" | tr -d '\r' > "$KEY_FILE"
+          python3 -B repo/scripts/publish-update-feed.py sign-assets \
+            --assets-dir release-assets \
+            --key-file "$KEY_FILE" \
+            --expected-pubkey-b64 "BCnxfVqwqDBabQ+UkCd/sHLYGkk2NGVBlyBCzZ8UGrbGymUoaCD/ZFjfieSBeVd7RtxhqT/kz3QxLQjHACZbVuo="
+
+      - name: Generate and verify combined SHA256SUMS.txt
+        run: |
           (
             cd release-assets
             python3 -c '
@@ -417,6 +445,66 @@ jobs:
               gh release create "$TAG" release-assets/* --title "Lumen $TAG" --notes-file /tmp/release-body.md -R "$GITHUB_REPOSITORY"
             fi
           fi
+
+      - name: Publish signed update-feed branch and purge jsDelivr CDN
+        env:
+          LUMEN_UPDATE_SIGNING_KEY_PEM: ${{ secrets.LUMEN_UPDATE_SIGNING_KEY_PEM }}
+          TAG: ${{ needs.build-macos.outputs.tag }}
+          VERSION: ${{ needs.build-macos.outputs.version }}
+        run: |
+          if [ -z "${LUMEN_UPDATE_SIGNING_KEY_PEM:-}" ]; then
+            echo "::notice::LUMEN_UPDATE_SIGNING_KEY_PEM is not set; skipping update-feed branch publish."
+            exit 0
+          fi
+          WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/lumen-update-sign.XXXXXXXX")"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          KEY_FILE="$WORK_DIR/update-signing-key.pem"
+          install -m 600 /dev/null "$KEY_FILE"
+          printf '%s\n' "$LUMEN_UPDATE_SIGNING_KEY_PEM" | tr -d '\r' > "$KEY_FILE"
+
+          EXISTING_ARGS=()
+          if git -C repo ls-remote --exit-code --heads origin update-feed >/dev/null 2>&1; then
+            git -C repo fetch --depth=1 origin +refs/heads/update-feed:refs/remotes/origin/update-feed
+            mkdir -p "$WORK_DIR/existing-feed"
+            git -C repo archive origin/update-feed | tar -x -C "$WORK_DIR/existing-feed"
+            EXISTING_ARGS=(--existing-feed-dir "$WORK_DIR/existing-feed")
+          fi
+
+          mkdir -p "$WORK_DIR/new-feed"
+          python3 -B repo/scripts/publish-update-feed.py build-feed \
+            --assets-dir release-assets \
+            --output-dir "$WORK_DIR/new-feed" \
+            --key-file "$KEY_FILE" \
+            --version "$VERSION" \
+            --expected-pubkey-b64 "BCnxfVqwqDBabQ+UkCd/sHLYGkk2NGVBlyBCzZ8UGrbGymUoaCD/ZFjfieSBeVd7RtxhqT/kz3QxLQjHACZbVuo=" \
+            "${EXISTING_ARGS[@]}"
+
+          COMMIT_SHA="$(
+            export GIT_DIR="$(pwd)/repo/.git"
+            export GIT_WORK_TREE="$WORK_DIR/new-feed"
+            export GIT_INDEX_FILE="$WORK_DIR/feed.index"
+            export GIT_AUTHOR_NAME="github-actions[bot]"
+            export GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+            export GIT_COMMITTER_NAME="github-actions[bot]"
+            export GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            TREE_SHA="$(git write-tree)"
+            printf 'chore(update-feed): publish %s signed manifests\n' "$TAG" | git commit-tree "$TREE_SHA"
+          )"
+          git -C repo push --force origin "${COMMIT_SHA}:refs/heads/update-feed"
+
+          mapfile -t FEED_FILES < <(cd "$WORK_DIR/new-feed" && ls -1)
+          if [ "${#FEED_FILES[@]}" -gt 0 ]; then
+            python3 -B repo/scripts/publish-update-feed.py purge-cdn \
+              --repo "$GITHUB_REPOSITORY" \
+              --branch update-feed \
+              --files "${FEED_FILES[@]}"
+          fi
+
+      - name: Cleanup temporary update signing material
+        if: always()
+        run: |
+          rm -rf "${RUNNER_TEMP:-/tmp}"/lumen-update-sign.*
 
       - name: Skip Homebrew tap sync on prerelease or unset token
         if: needs.build-macos.outputs.is_prerelease == 'true' || needs.build-macos.outputs.has_homebrew_tap_token != 'true'

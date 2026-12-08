@@ -7,6 +7,12 @@ struct TranslationProvider: Codable, Equatable, Identifiable, Sendable {
     var name = ""
     var endpoint = ""
     var model = ""
+    var apiFormat: String? = nil
+
+    var resolvedApiFormat: String {
+        get { apiFormat ?? "openai_chat" }
+        set { apiFormat = newValue == "openai_chat" ? nil : newValue }
+    }
 
     static var localOMLX: Self {
         Self(name: "oMLX", endpoint: "http://127.0.0.1:8000/v1")

@@ -6,11 +6,15 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, CString, c_char, c_void},
     mem::ManuallyDrop,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub struct LumenSessionHandle(SearchSession);
@@ -633,6 +637,295 @@ pub unsafe extern "C" fn lumen_string_free(string: *mut c_char) {
     if !string.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             drop(unsafe { CString::from_raw(string) })
+        }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Embedded Rust Pi-style Personal Agent C FFI
+// ---------------------------------------------------------------------------
+
+pub struct LumenAgentHandle(crate::agent::AgentRuntime);
+
+pub type LumenAgentEventCallback = unsafe extern "C" fn(*const c_char, *mut c_void);
+pub type LumenHttpChunkSink = unsafe extern "C" fn(*const u8, usize, *mut c_void) -> bool;
+pub type LumenCancelCheck = unsafe extern "C" fn(*mut c_void) -> bool;
+pub type LumenHttpPostStreamCallback = unsafe extern "C" fn(
+    *const c_char,
+    LumenHttpChunkSink,
+    *mut c_void,
+    LumenCancelCheck,
+    *mut c_void,
+    *mut c_char,
+    usize,
+    *mut c_void,
+) -> i32;
+
+#[derive(Clone, Copy)]
+struct SendVoidPtr(*mut c_void);
+unsafe impl Send for SendVoidPtr {}
+unsafe impl Sync for SendVoidPtr {}
+
+struct FfiHttpTransport {
+    cb: LumenHttpPostStreamCallback,
+    ctx: SendVoidPtr,
+}
+
+struct ChunkSinkState<'a> {
+    on_chunk: &'a mut dyn FnMut(&[u8]) -> Result<bool>,
+    err: Option<anyhow::Error>,
+}
+
+unsafe extern "C" fn ffi_chunk_sink_trampoline(
+    bytes: *const u8,
+    len: usize,
+    sink_ctx: *mut c_void,
+) -> bool {
+    if sink_ctx.is_null() {
+        return false;
+    }
+    let state = unsafe { &mut *sink_ctx.cast::<ChunkSinkState<'_>>() };
+    if bytes.is_null() || len == 0 {
+        return true;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+    match (state.on_chunk)(slice) {
+        Ok(keep_going) => keep_going,
+        Err(err) => {
+            state.err = Some(err);
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn ffi_cancel_check_trampoline(cancel_ctx: *mut c_void) -> bool {
+    if cancel_ctx.is_null() {
+        return false;
+    }
+    let flag = unsafe { &*cancel_ctx.cast::<AtomicBool>() };
+    flag.load(Ordering::Acquire)
+}
+
+impl crate::agent::provider::HttpTransport for FfiHttpTransport {
+    fn post_stream(
+        &self,
+        req: &crate::agent::provider::HttpStreamRequest,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<crate::agent::provider::HttpStreamOutcome> {
+        let body_utf8 = String::from_utf8_lossy(&req.body);
+        let req_json = serde_json::json!({
+            "url": req.url,
+            "headers": req.headers,
+            "body": body_utf8,
+            "timeout_secs": req.timeout_secs,
+        })
+        .to_string();
+        let c_req = CString::new(req_json).context("FFI HTTP request JSON contains NUL")?;
+        let mut sink_state = ChunkSinkState {
+            on_chunk,
+            err: None,
+        };
+        let mut err_buf = [0u8; 512];
+        let status = unsafe {
+            (self.cb)(
+                c_req.as_ptr(),
+                ffi_chunk_sink_trampoline,
+                (&mut sink_state as *mut ChunkSinkState<'_>).cast(),
+                ffi_cancel_check_trampoline,
+                (cancel as *const AtomicBool).cast_mut().cast(),
+                err_buf.as_mut_ptr().cast(),
+                err_buf.len(),
+                self.ctx.0,
+            )
+        };
+        if let Some(err) = sink_state.err {
+            return Err(err);
+        }
+        if status < 0 {
+            let nul_pos = err_buf
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(err_buf.len());
+            let msg = String::from_utf8_lossy(&err_buf[..nul_pos])
+                .trim()
+                .to_owned();
+            bail!(
+                "{}",
+                if msg.is_empty() {
+                    format!("host HTTPS transport failed (code {status})")
+                } else {
+                    msg
+                }
+            );
+        }
+        Ok(crate::agent::provider::HttpStreamOutcome {
+            status: status as u16,
+            content_type: None,
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_agent_open(
+    agent_db_path: *const c_char,
+    index_db_path: *const c_char,
+    agent_home_dir: *const c_char,
+    scripts_dir: *const c_char,
+    http_cb: Option<LumenHttpPostStreamCallback>,
+    http_ctx: *mut c_void,
+) -> *mut LumenAgentHandle {
+    catch_unwind(AssertUnwindSafe(|| -> Result<_> {
+        let db = if agent_db_path.is_null() {
+            crate::agent::default_agent_db()
+        } else {
+            let s = unsafe { input(agent_db_path)? };
+            if s.is_empty() {
+                crate::agent::default_agent_db()
+            } else {
+                PathBuf::from(s)
+            }
+        };
+        let home = if agent_home_dir.is_null() {
+            crate::agent::default_agent_home()
+        } else {
+            let s = unsafe { input(agent_home_dir)? };
+            if s.is_empty() {
+                crate::agent::default_agent_home()
+            } else {
+                PathBuf::from(s)
+            }
+        };
+        let index_db = if index_db_path.is_null() {
+            None
+        } else {
+            let s = unsafe { input(index_db_path)? };
+            (!s.is_empty()).then(|| PathBuf::from(s))
+        };
+        let scripts = if scripts_dir.is_null() {
+            None
+        } else {
+            let s = unsafe { input(scripts_dir)? };
+            (!s.is_empty()).then(|| PathBuf::from(s))
+        };
+        let remote_transport: Option<Arc<dyn crate::agent::provider::HttpTransport>> =
+            http_cb.map(|cb| {
+                Arc::new(FfiHttpTransport {
+                    cb,
+                    ctx: SendVoidPtr(http_ctx),
+                }) as Arc<dyn crate::agent::provider::HttpTransport>
+            });
+        let runtime = crate::agent::AgentRuntime::open(crate::agent::AgentRuntimeConfig {
+            agent_db_path: db,
+            index_db_path: index_db,
+            agent_home_dir: home,
+            scripts_dir: scripts,
+            remote_transport,
+        })?;
+        Ok(Box::into_raw(Box::new(LumenAgentHandle(runtime))))
+    }))
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or(ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_agent_rpc_json(
+    handle: *mut LumenAgentHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let result = (|| -> Result<CString> {
+            let agent = &unsafe { handle.as_ref() }.context("null agent handle")?.0;
+            let raw = unsafe { input(request_json)? };
+            let val = agent.handle_rpc_json(raw)?;
+            Ok(CString::new(serde_json::to_vec(
+                &serde_json::json!({ "result": val }),
+            )?)?)
+        })();
+        result.unwrap_or_else(|err| error_reply(None, &err.to_string()))
+    }))
+    .unwrap_or_else(|_| error_reply(None, "lumen agent RPC panicked"))
+    .into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_agent_start_run_json(
+    handle: *mut LumenAgentHandle,
+    request_json: *const c_char,
+    event_cb: Option<LumenAgentEventCallback>,
+    event_ctx: *mut c_void,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let result = (|| -> Result<CString> {
+            let agent = &unsafe { handle.as_ref() }.context("null agent handle")?.0;
+            let raw = unsafe { input(request_json)? };
+            let req: crate::agent::types::RunRequest =
+                serde_json::from_str(raw).context("invalid agent RunRequest JSON")?;
+            let cb_ctx = SendVoidPtr(event_ctx);
+            let run_id = agent.start_run(req, move |event| {
+                let ctx = cb_ctx;
+                if let Some(cb) = event_cb
+                    && let Ok(serialized) = serde_json::to_string(&event)
+                    && let Ok(c_str) = CString::new(serialized)
+                {
+                    unsafe { cb(c_str.as_ptr(), ctx.0) };
+                }
+            })?;
+            Ok(CString::new(
+                serde_json::json!({ "run_id": run_id }).to_string(),
+            )?)
+        })();
+        result.unwrap_or_else(|err| error_reply(None, &err.to_string()))
+    }))
+    .unwrap_or_else(|_| error_reply(None, "lumen agent start_run panicked"))
+    .into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_agent_approve_json(
+    handle: *mut LumenAgentHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let result = (|| -> Result<CString> {
+            let agent = &unsafe { handle.as_ref() }.context("null agent handle")?.0;
+            let raw = unsafe { input(request_json)? };
+            let sub: crate::agent::types::ApprovalSubmission =
+                serde_json::from_str(raw).context("invalid ApprovalSubmission JSON")?;
+            let accepted = agent.submit_approval(&sub);
+            Ok(CString::new(
+                serde_json::json!({ "accepted": accepted }).to_string(),
+            )?)
+        })();
+        result.unwrap_or_else(|err| error_reply(None, &err.to_string()))
+    }))
+    .unwrap_or_else(|_| error_reply(None, "lumen agent approve panicked"))
+    .into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_agent_cancel_run(
+    handle: *mut LumenAgentHandle,
+    run_id: *const c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(agent) = (unsafe { handle.as_ref() }).map(|h| &h.0) else {
+            return false;
+        };
+        let Ok(rid) = (unsafe { input(run_id) }) else {
+            return false;
+        };
+        agent.cancel_run(rid)
+    }))
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_agent_close(handle: *mut LumenAgentHandle) {
+    if !handle.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(handle) });
         }));
     }
 }
@@ -1655,6 +1948,104 @@ mod tests {
             ));
             assert_eq!(img_empty, json!({"id": 23, "hits": []}));
             lumen_semantic_close(img_handle);
+        }
+    }
+
+    #[test]
+    fn agent_ffi_lifecycle_and_http_callback() {
+        use std::sync::mpsc;
+
+        unsafe extern "C" fn mock_https_cb(
+            req_json: *const c_char,
+            sink: LumenHttpChunkSink,
+            sink_ctx: *mut c_void,
+            is_cancelled: LumenCancelCheck,
+            cancel_ctx: *mut c_void,
+            _err_buf: *mut c_char,
+            _err_buf_len: usize,
+            _ctx: *mut c_void,
+        ) -> i32 {
+            let raw = unsafe { CStr::from_ptr(req_json) }.to_str().unwrap();
+            let req: Value = serde_json::from_str(raw).unwrap();
+            assert!(
+                req["url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("https://mock.test/")
+            );
+            assert!(!unsafe { is_cancelled(cancel_ctx) });
+            let sse = b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello via HTTPS FFI\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            // Single chunk includes `data: [DONE]`, so sink returns false to signal clean stream end.
+            let keep_going = unsafe { sink(sse.as_ptr(), sse.len(), sink_ctx) };
+            assert!(!keep_going);
+            200
+        }
+
+        unsafe extern "C" fn event_cb(event_json: *const c_char, ctx: *mut c_void) {
+            let tx = unsafe { &*ctx.cast::<mpsc::Sender<Value>>() };
+            let raw = unsafe { CStr::from_ptr(event_json) }.to_str().unwrap();
+            let val: Value = serde_json::from_str(raw).unwrap();
+            let _ = tx.send(val);
+        }
+
+        let fixture = Fixture::new("agent-ffi");
+        let agent_db = cstr(&fixture.0.join("agent/agent.db").to_string_lossy());
+        let agent_home = cstr(&fixture.0.join("agent").to_string_lossy());
+        unsafe {
+            let handle = lumen_agent_open(
+                agent_db.as_ptr(),
+                ptr::null(),
+                agent_home.as_ptr(),
+                ptr::null(),
+                Some(mock_https_cb),
+                ptr::null_mut(),
+            );
+            assert!(!handle.is_null());
+
+            let listed = reply(lumen_agent_rpc_json(
+                handle,
+                cjson(&json!({"op": "list_sessions"})).as_ptr(),
+            ));
+            assert_eq!(listed["result"]["sessions"], json!([]));
+
+            let (tx, rx) = mpsc::channel::<Value>();
+            let tx_box = Box::into_raw(Box::new(tx));
+            let started = reply(lumen_agent_start_run_json(
+                handle,
+                cjson(&json!({
+                    "prompt": "Hi HTTPS",
+                    "mode": "workspace_agent",
+                    "provider": {
+                        "id": "https-test",
+                        "name": "HTTPS",
+                        "base_url": "https://mock.test/v1",
+                        "model": "gpt-test",
+                        "api_key": "sk-test"
+                    }
+                }))
+                .as_ptr(),
+                Some(event_cb),
+                tx_box.cast(),
+            ));
+            let run_id = started["run_id"].as_str().unwrap().to_owned();
+            assert!(!run_id.is_empty());
+
+            let final_answer = loop {
+                let ev = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                if ev["type"] == "turn_done" {
+                    break ev["answer"].as_str().unwrap().to_owned();
+                }
+            };
+            assert_eq!(final_answer, "Hello via HTTPS FFI");
+
+            let after = reply(lumen_agent_rpc_json(
+                handle,
+                cjson(&json!({"op": "list_sessions"})).as_ptr(),
+            ));
+            assert_eq!(after["result"]["sessions"].as_array().unwrap().len(), 1);
+
+            lumen_agent_close(handle);
+            drop(Box::from_raw(tx_box));
         }
     }
 }

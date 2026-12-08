@@ -50,7 +50,75 @@ pub enum UpdateChannel {
     Prerelease,
 }
 
-/// Configured OpenAI-compatible AI/translation provider metadata (API key lives in `SecretStore`).
+fn default_agent_thinking_level() -> String {
+    "auto".to_string()
+}
+
+/// Normalizes the persisted Agent thinking level (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
+pub fn normalize_agent_thinking_level(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => "off",
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        _ => "auto",
+    }
+}
+
+/// Maps a persisted thinking level string to the shared Rust agent enum.
+pub fn parse_agent_thinking_level(raw: &str) -> lumen::agent::types::ThinkingLevel {
+    match normalize_agent_thinking_level(raw) {
+        "off" => lumen::agent::types::ThinkingLevel::Off,
+        "low" => lumen::agent::types::ThinkingLevel::Low,
+        "medium" => lumen::agent::types::ThinkingLevel::Medium,
+        "high" => lumen::agent::types::ThinkingLevel::High,
+        _ => lumen::agent::types::ThinkingLevel::Auto,
+    }
+}
+
+fn default_agent_approval_policy() -> String {
+    "auto_safe".to_string()
+}
+
+/// Normalizes the persisted Agent approval policy (`"ask"`, `"auto_safe"`, or `"auto_all"`).
+pub fn normalize_agent_approval_policy(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ask" => "ask",
+        "auto_all" => "auto_all",
+        _ => "auto_safe",
+    }
+}
+
+/// Maps a persisted approval policy string to the shared Rust agent enum.
+pub fn parse_agent_approval_policy(raw: &str) -> lumen::agent::types::ApprovalPolicy {
+    match normalize_agent_approval_policy(raw) {
+        "ask" => lumen::agent::types::ApprovalPolicy::Ask,
+        "auto_all" => lumen::agent::types::ApprovalPolicy::AutoAll,
+        _ => lumen::agent::types::ApprovalPolicy::AutoSafe,
+    }
+}
+
+fn default_ai_api_format() -> String {
+    "openai_chat".to_string()
+}
+
+/// Normalizes an AI provider wire protocol (`"openai_chat"` or `"anthropic_messages"`).
+pub fn normalize_ai_api_format(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "anthropic_messages" | "anthropic" => "anthropic_messages",
+        _ => "openai_chat",
+    }
+}
+
+/// Maps a persisted API format string to the shared Rust agent enum.
+pub fn parse_provider_api_format(raw: &str) -> lumen::agent::types::ProviderApiFormat {
+    match normalize_ai_api_format(raw) {
+        "anthropic_messages" => lumen::agent::types::ProviderApiFormat::AnthropicMessages,
+        _ => lumen::agent::types::ProviderApiFormat::OpenAiChat,
+    }
+}
+
+/// Configured AI/translation provider metadata (API key lives in `SecretStore`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiProviderConfig {
@@ -58,6 +126,14 @@ pub struct AiProviderConfig {
     pub name: String,
     pub base_url: String,
     pub model: String,
+    #[serde(default = "default_ai_api_format")]
+    pub api_format: String,
+}
+
+impl AiProviderConfig {
+    pub fn resolved_api_format(&self) -> &'static str {
+        normalize_ai_api_format(&self.api_format)
+    }
 }
 
 fn default_true() -> bool {
@@ -188,6 +264,14 @@ pub struct WinSettings {
     pub active_ai_provider_id: Option<String>,
     #[serde(default = "default_translation_target_lang")]
     pub translation_target_lang: String,
+    #[serde(default = "default_agent_approval_policy")]
+    pub agent_approval_policy: String,
+    #[serde(default = "default_agent_thinking_level")]
+    pub agent_thinking_level: String,
+    #[serde(default)]
+    pub agent_provider_id: Option<String>,
+    #[serde(default)]
+    pub agent_model_override: Option<String>,
     #[serde(default = "default_true")]
     pub mft_acceleration_enabled: bool,
     #[serde(default)]
@@ -235,6 +319,10 @@ impl Default for WinSettings {
             ai_providers: Vec::new(),
             active_ai_provider_id: None,
             translation_target_lang: default_translation_target_lang(),
+            agent_approval_policy: default_agent_approval_policy(),
+            agent_thinking_level: default_agent_thinking_level(),
+            agent_provider_id: None,
+            agent_model_override: None,
             mft_acceleration_enabled: true,
             gemma_semantic_enabled: false,
             embedding_backend: default_embedding_backend(),
@@ -409,13 +497,14 @@ impl WinSettings {
         }
     }
 
-    /// Inserts or updates an OpenAI-compatible AI provider profile and optionally sets it active.
+    /// Inserts or updates an AI provider profile and optionally sets it active.
     pub fn upsert_ai_provider(
         &mut self,
         id: Option<&str>,
         name: &str,
         base_url: &str,
         model: &str,
+        api_format: Option<&str>,
         set_active: bool,
     ) -> AiProviderConfig {
         let trimmed_id = id.map(str::trim).filter(|s| !s.is_empty());
@@ -423,11 +512,22 @@ impl WinSettings {
             Some(existing) => existing.to_string(),
             None => self.next_provider_id(name),
         };
+        let existing_format = self
+            .ai_providers
+            .iter()
+            .find(|p| p.id == resolved_id)
+            .map(|p| p.resolved_api_format())
+            .unwrap_or("openai_chat");
+        let resolved_format = api_format
+            .map(normalize_ai_api_format)
+            .unwrap_or(existing_format)
+            .to_string();
         let entry = AiProviderConfig {
             id: resolved_id.clone(),
             name: name.trim().to_string(),
             base_url: base_url.trim().trim_end_matches('/').to_string(),
             model: model.trim().to_string(),
+            api_format: resolved_format,
         };
 
         if let Some(slot) = self.ai_providers.iter_mut().find(|p| p.id == resolved_id) {
@@ -1152,10 +1252,12 @@ mod tests {
             "OpenAI",
             "https://api.openai.com/v1/",
             "gpt-4o-mini",
+            None,
             true,
         );
         assert_eq!(p1.id, "openai");
         assert_eq!(p1.base_url, "https://api.openai.com/v1");
+        assert_eq!(p1.resolved_api_format(), "openai_chat");
         assert_eq!(
             clamped.active_ai_provider().map(|p| p.id.as_str()),
             Some("openai")
@@ -1166,9 +1268,11 @@ mod tests {
             "OpenAI",
             "http://127.0.0.1:11434/v1",
             "qwen2.5",
+            Some("anthropic_messages"),
             false,
         );
         assert_eq!(p2.id, "openai-2");
+        assert_eq!(p2.resolved_api_format(), "anthropic_messages");
         assert_eq!(
             clamped.active_ai_provider().map(|p| p.id.as_str()),
             Some("openai")

@@ -189,6 +189,22 @@ pub enum HostEffect {
     },
     EmptyRecycleBin,
     OpenSettingsWindow(Option<String>),
+    OpenAgentWindow {
+        select_session_id: Option<String>,
+        initial_prompt: Option<String>,
+    },
+    SendToAgent(HostToUi),
+    StartAgentWorkspaceRun {
+        session_id: Option<String>,
+        prompt: String,
+        workspace_dir: Option<String>,
+        active_skill: Option<String>,
+    },
+    PickAgentWorkspaceFolder,
+    LaunchAgentTerminal {
+        command: String,
+        cwd: Option<String>,
+    },
     RefreshSettingsProbes,
     UpdateTheme(bool),
     UpdateLocale(bool),
@@ -448,6 +464,9 @@ pub struct HostCore {
     settings_window_visible: bool,
     backdrop_active: bool,
     settings_backdrop_active: bool,
+    agent_runtime: Option<Arc<lumen::agent::AgentRuntime>>,
+    last_transient_qa: Option<lumen::agent::types::TransientTurnSnapshot>,
+    pending_agent_session_id: Option<String>,
 }
 
 impl HostCore {
@@ -632,6 +651,9 @@ impl HostCore {
             settings_window_visible: true,
             backdrop_active: false,
             settings_backdrop_active: false,
+            agent_runtime: None,
+            last_transient_qa: None,
+            pending_agent_session_id: None,
         };
         core.sync_engine_embedding_config();
         core.refresh_results();
@@ -1347,6 +1369,7 @@ impl HostCore {
                 name: p.name.clone(),
                 base_url: p.base_url.clone(),
                 model: p.model.clone(),
+                api_format: p.resolved_api_format().to_string(),
                 has_api_key: self.secrets.has_secret(&ai_provider_secret_key(&p.id)),
                 active: active_id == Some(p.id.as_str()),
             })
@@ -1402,7 +1425,7 @@ impl HostCore {
         SettingsSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             app_build: option_env!("LUMEN_BUILD_NUMBER")
-                .unwrap_or("67")
+                .unwrap_or("68")
                 .to_string(),
             theme_mode: self.settings.theme_mode.clone(),
             dark_mode: self.effective_dark_mode(),
@@ -1916,6 +1939,7 @@ impl HostCore {
                 name,
                 base_url,
                 model,
+                api_format,
                 api_key,
                 clear_api_key,
                 set_active,
@@ -1924,6 +1948,7 @@ impl HostCore {
                 name,
                 base_url,
                 model,
+                api_format,
                 api_key,
                 clear_api_key,
                 set_active,
@@ -2309,6 +2334,236 @@ impl HostCore {
                 self.handle_toggle_custom_quicklink_pin(&id)
             }
             UiToHost::UnpinApp { path } => self.handle_unpin_app(&path),
+            UiToHost::OpenAgentWindow { initial_prompt } => {
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::HidePanel,
+                    HostEffect::OpenAgentWindow {
+                        select_session_id: None,
+                        initial_prompt,
+                    },
+                ]
+            }
+            UiToHost::PromoteQaToAgent => {
+                let mut select_sid = None;
+                if let Some(snap) = self.last_transient_qa.take()
+                    && let Ok(rt) = self.ensure_agent_runtime()
+                    && let Ok(detail) = rt.store().promote_transient_turn(&snap)
+                {
+                    select_sid = Some(detail.session.id);
+                }
+                self.pending_agent_session_id = select_sid.clone();
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::HidePanel,
+                    HostEffect::OpenAgentWindow {
+                        select_session_id: select_sid,
+                        initial_prompt: None,
+                    },
+                ]
+            }
+            UiToHost::AgentWindowReady => {
+                let select_session_id = self.pending_agent_session_id.take();
+                vec![HostEffect::SendToAgent(
+                    self.build_agent_init_state(select_session_id),
+                )]
+            }
+            UiToHost::AgentRpc {
+                request_id,
+                payload_json,
+            } => match self.ensure_agent_runtime() {
+                Ok(rt) => match rt.handle_rpc_json(&payload_json) {
+                    Ok(val) => vec![HostEffect::SendToAgent(HostToUi::AgentRpcReply {
+                        request_id,
+                        result_json: Some(val.to_string()),
+                        error: None,
+                    })],
+                    Err(err) => vec![HostEffect::SendToAgent(HostToUi::AgentRpcReply {
+                        request_id,
+                        result_json: None,
+                        error: Some(err.to_string()),
+                    })],
+                },
+                Err(err) => vec![HostEffect::SendToAgent(HostToUi::AgentRpcReply {
+                    request_id,
+                    result_json: None,
+                    error: Some(err.to_string()),
+                })],
+            },
+            UiToHost::AgentStartRun {
+                session_id,
+                prompt,
+                workspace_dir,
+                active_skill,
+            } => vec![HostEffect::StartAgentWorkspaceRun {
+                session_id,
+                prompt,
+                workspace_dir,
+                active_skill,
+            }],
+            UiToHost::AgentApprove {
+                run_id,
+                approval_id,
+                decision,
+                note,
+            } => {
+                if let Ok(rt) = self.ensure_agent_runtime() {
+                    let kind = match decision.as_str() {
+                        "allow_once" => lumen::agent::types::ApprovalDecisionKind::AllowOnce,
+                        "allow_session" => lumen::agent::types::ApprovalDecisionKind::AllowSession,
+                        "ran_in_terminal" => {
+                            lumen::agent::types::ApprovalDecisionKind::RanInTerminal
+                        }
+                        _ => lumen::agent::types::ApprovalDecisionKind::Deny,
+                    };
+                    let _ = rt.submit_approval(&lumen::agent::types::ApprovalSubmission {
+                        run_id,
+                        approval_id,
+                        decision: kind,
+                        note,
+                    });
+                }
+                Vec::new()
+            }
+            UiToHost::AgentCancel { run_id } => {
+                if let Ok(rt) = self.ensure_agent_runtime() {
+                    let _ = rt.cancel_run(&run_id);
+                }
+                Vec::new()
+            }
+            UiToHost::AgentPickWorkspace => vec![HostEffect::PickAgentWorkspaceFolder],
+            UiToHost::AgentSetApprovalPolicy { policy } => {
+                self.settings.agent_approval_policy =
+                    crate::settings::normalize_agent_approval_policy(&policy).to_string();
+                self.persist_settings()
+            }
+            UiToHost::AgentSetThinkingLevel { level } => {
+                self.settings.agent_thinking_level =
+                    crate::settings::normalize_agent_thinking_level(&level).to_string();
+                self.persist_settings()
+            }
+            UiToHost::AgentSelectModel {
+                provider_id,
+                model_override,
+            } => {
+                self.settings.agent_provider_id = provider_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                self.settings.agent_model_override = model_override
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                self.persist_settings()
+            }
+            UiToHost::AgentOpenTerminal { command, cwd } => {
+                vec![HostEffect::LaunchAgentTerminal { command, cwd }]
+            }
+        }
+    }
+
+    pub(crate) fn build_agent_init_state(&self, select_session_id: Option<String>) -> HostToUi {
+        let ws = self
+            .scope_stack
+            .last()
+            .map(|s| s.path.clone())
+            .or_else(|| {
+                lumen::agent::policy::user_home_dir().map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let active_id = self.settings.active_ai_provider().map(|p| p.id.as_str());
+        let providers = self
+            .settings
+            .ai_providers
+            .iter()
+            .map(|p| TranslationProviderView {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                base_url: p.base_url.clone(),
+                model: p.model.clone(),
+                api_format: p.resolved_api_format().to_string(),
+                has_api_key: self.secrets.has_secret(&ai_provider_secret_key(&p.id)),
+                active: active_id == Some(p.id.as_str()),
+            })
+            .collect();
+        HostToUi::AgentInitState {
+            dark_mode: self.effective_dark_mode(),
+            locale: self.locale.clone(),
+            workspace_dir: ws,
+            approval_policy: crate::settings::normalize_agent_approval_policy(
+                &self.settings.agent_approval_policy,
+            )
+            .to_string(),
+            thinking_level: crate::settings::normalize_agent_thinking_level(
+                &self.settings.agent_thinking_level,
+            )
+            .to_string(),
+            providers,
+            selected_provider_id: self
+                .settings
+                .agent_provider_id
+                .clone()
+                .or_else(|| active_id.map(str::to_owned)),
+            selected_model_override: self.settings.agent_model_override.clone(),
+            select_session_id,
+        }
+    }
+
+    /// Lazily initializes the shared Rust Pi-style Agent runtime backed by `<data_dir>/agent/agent.db`.
+    pub fn ensure_agent_runtime(&mut self) -> anyhow::Result<Arc<lumen::agent::AgentRuntime>> {
+        if let Some(rt) = &self.agent_runtime {
+            return Ok(Arc::clone(rt));
+        }
+        let agent_home = self.data_dir.join("agent");
+        let agent_db = agent_home.join("agent.db");
+        let scripts_dir = self.settings.scripts_folder.as_ref().map(PathBuf::from);
+        let runtime = lumen::agent::AgentRuntime::open(lumen::agent::AgentRuntimeConfig {
+            agent_db_path: agent_db,
+            index_db_path: Some(self.engine.db_path().to_path_buf()),
+            agent_home_dir: agent_home,
+            scripts_dir,
+            remote_transport: Some(Arc::new(crate::agent_window::WinHttpAgentTransport)),
+        })?;
+        let arc = Arc::new(runtime);
+        self.agent_runtime = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    pub fn active_agent_provider(&self) -> Option<lumen::agent::types::AgentProviderConfig> {
+        let cfg = self
+            .settings
+            .agent_provider_id
+            .as_deref()
+            .and_then(|pid| self.settings.ai_providers.iter().find(|p| p.id == pid))
+            .or_else(|| self.settings.active_ai_provider())?;
+        let secret_key = ai_provider_secret_key(&cfg.id);
+        let api_key = self.secrets.get_secret(&secret_key).ok().flatten();
+        let model = self
+            .settings
+            .agent_model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg.model)
+            .to_string();
+        Some(lumen::agent::types::AgentProviderConfig {
+            id: cfg.id.clone(),
+            name: cfg.name.clone(),
+            base_url: cfg.base_url.clone(),
+            model,
+            api_key,
+            api_format: crate::settings::parse_provider_api_format(&cfg.api_format),
+        })
+    }
+
+    pub fn set_last_transient_qa(
+        &mut self,
+        snap: Option<lumen::agent::types::TransientTurnSnapshot>,
+    ) {
+        self.last_transient_qa = snap;
+    }
+
+    pub fn shutdown_agent_runtime(&mut self) {
+        if let Some(rt) = self.agent_runtime.take() {
+            rt.cancel_all_and_wait();
         }
     }
 
@@ -4702,6 +4957,7 @@ impl HostCore {
         name: String,
         base_url: String,
         model: String,
+        api_format: Option<String>,
         api_key: Option<String>,
         clear_api_key: bool,
         set_active: bool,
@@ -4715,9 +4971,14 @@ impl HostCore {
         if let Err(err) = validate_endpoint(&base_url) {
             return vec![toast_error(err.to_string())];
         }
-        let saved =
-            self.settings
-                .upsert_ai_provider(id.as_deref(), &name, &base_url, &model, set_active);
+        let saved = self.settings.upsert_ai_provider(
+            id.as_deref(),
+            &name,
+            &base_url,
+            &model,
+            api_format.as_deref(),
+            set_active,
+        );
         let secret_key = ai_provider_secret_key(&saved.id);
         if clear_api_key {
             if let Err(err) = self.secrets.remove_secret(&secret_key) {
@@ -4827,6 +5088,15 @@ impl HostCore {
             .and_then(|c| c.text_payload())
         {
             ctx_text.to_string()
+        } else if !is_tr {
+            self.dismiss_transient_state();
+            return vec![
+                HostEffect::HidePanel,
+                HostEffect::OpenAgentWindow {
+                    select_session_id: None,
+                    initial_prompt: None,
+                },
+            ];
         } else {
             return vec![toast_error(
                 self.t("请先输入或选中文本", "Enter or select text first"),
@@ -4893,11 +5163,13 @@ impl HostCore {
         self.script_card_open = false;
         self.overlay = OverlayState::None;
 
+        let provider_api_format = provider_cfg.resolved_api_format().to_string();
         let provider_view = TranslationProviderView {
             id: provider_cfg.id,
             name: provider_cfg.name,
             base_url: provider_cfg.base_url,
             model: provider_cfg.model,
+            api_format: provider_api_format,
             has_api_key,
             active: true,
         };
@@ -6006,6 +6278,7 @@ pub(crate) fn apply_dwm_window_theme_and_backdrop(
 mod windows_host {
     use super::*;
     use crate::actions::{RecycleBinOutcome, open_validated_url, perform_deferred_shell_action};
+    use crate::agent_window::AgentWindow;
     use crate::clipboard::{
         CapturedClipboardPayload, capture_clipboard_payload_if_safe,
         is_current_clipboard_sensitive, last_internal_clipboard_seq, read_clipboard_text_if_safe,
@@ -6132,6 +6405,7 @@ mod windows_host {
     const WM_APP_AUX_EVENT: u32 = WM_APP + 8;
     const WM_APP_SEARCH_EVENT: u32 = WM_APP + 9;
     const WM_APP_QUICKLOOK_TRIGGER: u32 = WM_APP + 10;
+    const WM_APP_AGENT_EVENT: u32 = WM_APP + 11;
 
     const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
     const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
@@ -6180,6 +6454,15 @@ mod windows_host {
     struct AiStreamMsg {
         generation: u64,
         state: TranslationStateView,
+        transient: Option<lumen::agent::types::TransientTurnSnapshot>,
+    }
+
+    enum AgentUiMsg {
+        ForwardEvent(String),
+        Escalate {
+            session_id: String,
+            event_json: String,
+        },
     }
 
     struct AiPromptTask {
@@ -6786,6 +7069,9 @@ mod windows_host {
         main_webview: RefCell<Option<WebViewHost>>,
         floating_webview: RefCell<Option<WebViewHost>>,
         settings_window: SettingsWindow,
+        agent_window: AgentWindow,
+        agent_rx: Receiver<AgentUiMsg>,
+        agent_tx: Sender<AgentUiMsg>,
         tray: RefCell<TrayController>,
         hotkey: RefCell<Option<HotKeyRegistration>>,
         window_controller: RefCell<WindowController>,
@@ -6944,6 +7230,138 @@ mod windows_host {
                 let snap = core.settings_snapshot();
                 self.settings_window
                     .send_to_ui(&HostToUi::SettingsSnapshot(Box::new(snap)));
+            }
+        }
+
+        fn open_agent_window(
+            &self,
+            select_session_id: Option<&str>,
+            initial_prompt: Option<String>,
+        ) {
+            self.hide_panel();
+            let (dark_mode, is_zh, locale, registry, ws) = {
+                let mut core = self.core.borrow_mut();
+                if let Some(sid) = select_session_id {
+                    core.pending_agent_session_id = Some(sid.to_string());
+                }
+                (
+                    core.effective_dark_mode(),
+                    core.is_zh(),
+                    core.locale().to_string(),
+                    core.preview_registry(),
+                    core.scope_stack
+                        .last()
+                        .map(|s| s.path.clone())
+                        .or_else(|| {
+                            lumen::agent::policy::user_home_dir()
+                                .map(|p| p.to_string_lossy().into_owned())
+                        })
+                        .unwrap_or_default(),
+                )
+            };
+            self.agent_window
+                .set_title(crate::i18n::t(&locale, "agent.window_title"));
+            match self.agent_window.show(
+                self.main_hwnd(),
+                &self.user_data_dir,
+                registry,
+                self.inbound_tx.clone(),
+                WM_APP_WEB_MESSAGE,
+                dark_mode,
+            ) {
+                Ok(()) => {
+                    let init_state = self
+                        .core
+                        .borrow()
+                        .build_agent_init_state(select_session_id.map(str::to_string));
+                    self.agent_window.send_to_ui(&init_state);
+                    if let Some(prompt) = initial_prompt
+                        && !prompt.trim().is_empty()
+                    {
+                        self.start_agent_workspace_run(None, prompt, Some(ws), None);
+                    }
+                }
+                Err(err) => {
+                    let msg = if is_zh {
+                        format!("打开 AI 窗口失败：{err}")
+                    } else {
+                        format!("Failed to open AI window: {err}")
+                    };
+                    self.send_toast(msg, true);
+                }
+            }
+        }
+
+        fn start_agent_workspace_run(
+            &self,
+            session_id: Option<String>,
+            prompt: String,
+            workspace_dir: Option<String>,
+            active_skill: Option<String>,
+        ) {
+            let (rt_res, provider_opt, locale, approval_policy, thinking_level) = {
+                let mut core = self.core.borrow_mut();
+                (
+                    core.ensure_agent_runtime(),
+                    core.active_agent_provider(),
+                    core.locale().to_string(),
+                    crate::settings::parse_agent_approval_policy(
+                        &core.settings.agent_approval_policy,
+                    ),
+                    crate::settings::parse_agent_thinking_level(
+                        &core.settings.agent_thinking_level,
+                    ),
+                )
+            };
+            let Some(provider) = provider_opt else {
+                let err_json = serde_json::json!({
+                    "type": "error",
+                    "run_id": "",
+                    "code": "no_provider",
+                    "message": crate::i18n::t(&locale, "agent.configure_provider_hint"),
+                })
+                .to_string();
+                self.agent_window.send_to_ui(&HostToUi::AgentEvent {
+                    event_json: err_json,
+                });
+                return;
+            };
+            let Ok(rt) = rt_res else {
+                return;
+            };
+            let req = lumen::agent::types::RunRequest {
+                session_id,
+                prompt,
+                mode: lumen::agent::types::AgentRunMode::WorkspaceAgent,
+                approval_policy,
+                thinking_level,
+                workspace_dir: workspace_dir.map(PathBuf::from),
+                provider,
+                context: lumen::agent::types::ContextAttachment {
+                    active_skill,
+                    ..Default::default()
+                },
+                max_steps: None,
+                locale: Some(locale),
+            };
+            let tx = self.agent_tx.clone();
+            let hwnd_raw = self.hwnd.get();
+            if let Err(err) = rt.start_run(req, move |ev| {
+                if let Ok(json) = serde_json::to_string(&ev) {
+                    let _ = tx.send(AgentUiMsg::ForwardEvent(json));
+                    post_wakeup(hwnd_raw, WM_APP_AGENT_EVENT);
+                }
+            }) {
+                let err_json = serde_json::json!({
+                    "type": "error",
+                    "run_id": "",
+                    "code": "start_failed",
+                    "message": err.to_string(),
+                })
+                .to_string();
+                self.agent_window.send_to_ui(&HostToUi::AgentEvent {
+                    event_json: err_json,
+                });
             }
         }
 
@@ -8137,8 +8555,236 @@ mod windows_host {
                 can_replace,
                 cancel,
             } = task;
+            let is_translation = matches!(
+                mode.trim().to_ascii_lowercase().as_str(),
+                "translation" | "translate" | "tr"
+            );
             let hwnd_raw = self.hwnd.get();
             let tx = self.ai_tx.clone();
+
+            if !is_translation {
+                let (rt_res, locale, scope_dir) = {
+                    let mut core = self.core.borrow_mut();
+                    (
+                        core.ensure_agent_runtime(),
+                        core.locale().to_string(),
+                        core.scope_stack.last().map(|s| PathBuf::from(&s.path)),
+                    )
+                };
+                if let Ok(rt) = rt_res {
+                    let rag_cites: Vec<lumen::rag::RagCitation> = citations
+                        .iter()
+                        .map(|c| lumen::rag::RagCitation {
+                            index: c.index,
+                            path: c.path.clone(),
+                            name: c.name.clone(),
+                            pdf_page: c.pdf_page,
+                            excerpt: c.excerpt.clone(),
+                            matched_by: "rag".to_string(),
+                        })
+                        .collect();
+                    let (approval_policy, thinking_level) = {
+                        let core = self.core.borrow();
+                        (
+                            crate::settings::parse_agent_approval_policy(
+                                &core.settings.agent_approval_policy,
+                            ),
+                            crate::settings::parse_agent_thinking_level(
+                                &core.settings.agent_thinking_level,
+                            ),
+                        )
+                    };
+                    let req = lumen::agent::types::RunRequest {
+                        session_id: None,
+                        prompt: text.clone(),
+                        mode: lumen::agent::types::AgentRunMode::LauncherQuick,
+                        approval_policy,
+                        thinking_level,
+                        workspace_dir: scope_dir.clone(),
+                        provider: lumen::agent::types::AgentProviderConfig {
+                            id: provider.id.clone(),
+                            name: provider.name.clone(),
+                            base_url: provider.base_url.clone(),
+                            model: provider.model.clone(),
+                            api_key: api_key.clone(),
+                            api_format: crate::settings::parse_provider_api_format(
+                                &provider.api_format,
+                            ),
+                        },
+                        context: lumen::agent::types::ContextAttachment {
+                            scope_dir,
+                            rag_citations: rag_cites,
+                            grounded_context: grounded_context.clone(),
+                            ..Default::default()
+                        },
+                        max_steps: None,
+                        locale: Some(locale),
+                    };
+                    let quick_tx = tx.clone();
+                    let agent_tx = self.agent_tx.clone();
+                    let escalated = Arc::new(AtomicBool::new(false));
+                    let escalated_cb = Arc::clone(&escalated);
+                    let output_buf = Arc::new(Mutex::new(String::new()));
+                    let cites_buf = Arc::new(Mutex::new(citations.clone()));
+                    let p_name = provider.name.clone();
+                    let p_model = provider.model.clone();
+                    let src_text = text.clone();
+                    let t_lang = target_lang.clone();
+                    let r_notice = rag_notice.clone();
+                    let m_clone = mode.clone();
+
+                    let _ = tx.send(AiStreamMsg {
+                        generation,
+                        state: TranslationStateView {
+                            mode: m_clone.clone(),
+                            status: "streaming".to_string(),
+                            source_text: src_text.clone(),
+                            target_lang: t_lang.clone(),
+                            output: String::new(),
+                            error: None,
+                            provider_name: Some(p_name.clone()),
+                            model: Some(p_model.clone()),
+                            can_replace: false,
+                            citations: citations.clone(),
+                            rag_notice: r_notice.clone(),
+                        },
+                        transient: None,
+                    });
+                    post_wakeup(hwnd_raw, WM_APP_AI_EVENT);
+
+                    if let Ok(run_id) = rt.start_run(req, move |ev| {
+                        if escalated_cb.load(Ordering::Acquire) {
+                            if let Ok(json) = serde_json::to_string(&ev) {
+                                let _ = agent_tx.send(AgentUiMsg::ForwardEvent(json));
+                                post_wakeup(hwnd_raw, WM_APP_AGENT_EVENT);
+                            }
+                            return;
+                        }
+                        match ev {
+                            lumen::agent::types::AgentEvent::EscalatedToWindow {
+                                ref session_id,
+                                ..
+                            } => {
+                                escalated_cb.store(true, Ordering::Release);
+                                if let Ok(json) = serde_json::to_string(&ev) {
+                                    let _ = agent_tx.send(AgentUiMsg::Escalate {
+                                        session_id: session_id.clone(),
+                                        event_json: json,
+                                    });
+                                    post_wakeup(hwnd_raw, WM_APP_AGENT_EVENT);
+                                }
+                            }
+                            lumen::agent::types::AgentEvent::TextDelta { delta, .. } => {
+                                let mut out = output_buf.lock().unwrap_or_else(|e| e.into_inner());
+                                out.push_str(&delta);
+                                let cur_cites =
+                                    cites_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let _ = quick_tx.send(AiStreamMsg {
+                                    generation,
+                                    state: TranslationStateView {
+                                        mode: m_clone.clone(),
+                                        status: "streaming".to_string(),
+                                        source_text: src_text.clone(),
+                                        target_lang: t_lang.clone(),
+                                        output: out.clone(),
+                                        error: None,
+                                        provider_name: Some(p_name.clone()),
+                                        model: Some(p_model.clone()),
+                                        can_replace: false,
+                                        citations: cur_cites,
+                                        rag_notice: r_notice.clone(),
+                                    },
+                                    transient: None,
+                                });
+                                post_wakeup(hwnd_raw, WM_APP_AI_EVENT);
+                            }
+                            lumen::agent::types::AgentEvent::Citations { citations: c, .. } => {
+                                let views: Vec<RagCitationView> = c
+                                    .into_iter()
+                                    .map(|x| RagCitationView {
+                                        index: x.index,
+                                        path: x.path,
+                                        name: x.name,
+                                        pdf_page: x.pdf_page,
+                                        excerpt: x.excerpt,
+                                    })
+                                    .collect();
+                                *cites_buf.lock().unwrap_or_else(|e| e.into_inner()) = views;
+                            }
+                            lumen::agent::types::AgentEvent::TurnDone {
+                                answer,
+                                transient,
+                                cancelled,
+                                ..
+                            } => {
+                                let cur_cites =
+                                    cites_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let _ = quick_tx.send(AiStreamMsg {
+                                    generation,
+                                    state: TranslationStateView {
+                                        mode: m_clone.clone(),
+                                        status: if cancelled {
+                                            "cancelled".to_string()
+                                        } else {
+                                            "done".to_string()
+                                        },
+                                        source_text: src_text.clone(),
+                                        target_lang: t_lang.clone(),
+                                        output: answer,
+                                        error: None,
+                                        provider_name: Some(p_name.clone()),
+                                        model: Some(p_model.clone()),
+                                        can_replace: false,
+                                        citations: cur_cites,
+                                        rag_notice: r_notice.clone(),
+                                    },
+                                    transient,
+                                });
+                                post_wakeup(hwnd_raw, WM_APP_AI_EVENT);
+                            }
+                            lumen::agent::types::AgentEvent::Error { message, .. } => {
+                                let cur_cites =
+                                    cites_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let _ = quick_tx.send(AiStreamMsg {
+                                    generation,
+                                    state: TranslationStateView {
+                                        mode: m_clone.clone(),
+                                        status: "error".to_string(),
+                                        source_text: src_text.clone(),
+                                        target_lang: t_lang.clone(),
+                                        output: String::new(),
+                                        error: Some(message),
+                                        provider_name: Some(p_name.clone()),
+                                        model: Some(p_model.clone()),
+                                        can_replace: false,
+                                        citations: cur_cites,
+                                        rag_notice: r_notice.clone(),
+                                    },
+                                    transient: None,
+                                });
+                                post_wakeup(hwnd_raw, WM_APP_AI_EVENT);
+                            }
+                            _ => {}
+                        }
+                    }) {
+                        let rt_cancel = Arc::clone(&rt);
+                        let cancel_watch = Arc::clone(&cancel);
+                        let _ = std::thread::Builder::new()
+                            .name("lumen-win-ai-cancel".to_string())
+                            .spawn(move || {
+                                while !cancel_watch.load(Ordering::Acquire) {
+                                    std::thread::sleep(Duration::from_millis(80));
+                                    if escalated.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                }
+                                let _ = rt_cancel.cancel_run(&run_id);
+                            });
+                        return;
+                    }
+                }
+            }
+
             let _ = std::thread::Builder::new()
                 .name("lumen-win-ai".to_string())
                 .spawn(move || {
@@ -8154,7 +8800,11 @@ mod windows_host {
                             state.can_replace = can_replace && state.status == "done";
                             state.citations = citations.clone();
                             state.rag_notice = rag_notice.clone();
-                            let _ = tx.send(AiStreamMsg { generation, state });
+                            let _ = tx.send(AiStreamMsg {
+                                generation,
+                                state,
+                                transient: None,
+                            });
                             post_wakeup(hwnd_raw, WM_APP_AI_EVENT);
                         },
                     );
@@ -8179,6 +8829,7 @@ mod windows_host {
                                 citations,
                                 rag_notice,
                             },
+                            transient: None,
                         });
                         post_wakeup(hwnd_raw, WM_APP_AI_EVENT);
                     }
@@ -8954,7 +9605,29 @@ mod windows_host {
         fn drain_ai_events(&self) {
             while let Ok(msg) = self.ai_rx.try_recv() {
                 if msg.generation == self.core.borrow().ai_request_gen() {
+                    if msg.transient.is_some() {
+                        self.core.borrow_mut().set_last_transient_qa(msg.transient);
+                    }
                     self.send_to_ui(HostToUi::AiStreamUpdate(msg.state));
+                }
+            }
+        }
+
+        fn drain_agent_events(&self) {
+            while let Ok(msg) = self.agent_rx.try_recv() {
+                match msg {
+                    AgentUiMsg::ForwardEvent(event_json) => {
+                        self.agent_window
+                            .send_to_ui(&HostToUi::AgentEvent { event_json });
+                    }
+                    AgentUiMsg::Escalate {
+                        session_id,
+                        event_json,
+                    } => {
+                        self.open_agent_window(Some(&session_id), None);
+                        self.agent_window
+                            .send_to_ui(&HostToUi::AgentEvent { event_json });
+                    }
                 }
             }
         }
@@ -9215,6 +9888,48 @@ mod windows_host {
                     HostEffect::OpenSettingsWindow(tab) => {
                         self.open_settings_window(tab.as_deref());
                     }
+                    HostEffect::OpenAgentWindow {
+                        select_session_id,
+                        initial_prompt,
+                    } => {
+                        self.open_agent_window(select_session_id.as_deref(), initial_prompt);
+                    }
+                    HostEffect::SendToAgent(msg) => {
+                        self.agent_window.send_to_ui(&msg);
+                    }
+                    HostEffect::StartAgentWorkspaceRun {
+                        session_id,
+                        prompt,
+                        workspace_dir,
+                        active_skill,
+                    } => {
+                        self.start_agent_workspace_run(
+                            session_id,
+                            prompt,
+                            workspace_dir,
+                            active_skill,
+                        );
+                    }
+                    HostEffect::PickAgentWorkspaceFolder => {
+                        let is_zh = self.core.borrow().is_zh();
+                        let title = if is_zh {
+                            "选择工作区目录"
+                        } else {
+                            "Select Workspace Folder"
+                        };
+                        if let Some(picked) =
+                            SettingsWindow::pick_folder_dialog(self.agent_window.hwnd(), title)
+                        {
+                            self.agent_window.send_to_ui(&HostToUi::PickedFolder {
+                                target: "agent_workspace".to_string(),
+                                path: picked.to_string_lossy().into_owned(),
+                            });
+                        }
+                    }
+                    HostEffect::LaunchAgentTerminal { command, cwd } => {
+                        let _ =
+                            crate::agent_window::launch_terminal_handoff(&command, cwd.as_deref());
+                    }
                     HostEffect::RefreshSettingsProbes => {
                         self.spawn_refresh_settings_probes();
                     }
@@ -9236,6 +9951,7 @@ mod windows_host {
                             apply_window_corners_and_dark_mode(fh, dark);
                         }
                         self.settings_window.set_dark_mode(dark);
+                        self.agent_window.set_dark_mode(dark);
                         let settings_backdrop = self.settings_window.is_backdrop_active();
                         let state_msg = {
                             let mut core = self.core.borrow_mut();
@@ -9250,6 +9966,8 @@ mod windows_host {
                         let locale = self.core.borrow().locale().to_string();
                         self.settings_window
                             .set_title(settings_window_title_for_locale(&locale));
+                        self.agent_window
+                            .set_title(crate::i18n::t(&locale, "agent.window_title"));
                         if let Some(fh) = self.floating_hwnd() {
                             let title = if is_zh {
                                 FLOATING_WINDOW_TITLE_ZH
@@ -9679,6 +10397,7 @@ mod windows_host {
                 core.cancel_preview_render();
                 core.next_search_gen();
                 core.cancel_ai_prompt();
+                core.shutdown_agent_runtime();
                 core.gemma_cancel.store(true, Ordering::Release);
                 core.update_cancel.store(true, Ordering::Release);
             }
@@ -9802,6 +10521,7 @@ mod windows_host {
         let (preview_tx, preview_rx) = mpsc::channel();
         let (search_tx, search_rx) = mpsc::channel();
         let (ai_tx, ai_rx) = mpsc::channel();
+        let (agent_tx, agent_rx) = mpsc::channel();
         let (script_tx, script_rx) = mpsc::channel();
         let (aux_tx, aux_rx) = mpsc::channel();
         let user_data_dir = crate::webview::default_user_data_dir();
@@ -9817,6 +10537,9 @@ mod windows_host {
             main_webview: RefCell::new(None),
             floating_webview: RefCell::new(None),
             settings_window: SettingsWindow::new(),
+            agent_window: AgentWindow::new(),
+            agent_rx,
+            agent_tx,
             tray: RefCell::new(TrayController::new()),
             hotkey: RefCell::new(None),
             window_controller: RefCell::new(WindowController::new()),
@@ -10209,6 +10932,10 @@ mod windows_host {
             }
             WM_APP_AI_EVENT => {
                 runtime.drain_ai_events();
+                LRESULT(0)
+            }
+            WM_APP_AGENT_EVENT => {
+                runtime.drain_agent_events();
                 LRESULT(0)
             }
             WM_APP_SCRIPT_EVENT => {
@@ -11265,6 +11992,7 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
         name: "Smoke OpenAI".to_string(),
         base_url: "https://api.openai.com/v1".to_string(),
         model: "gpt-4o-mini".to_string(),
+        api_format: Some("openai_chat".to_string()),
         api_key: Some("sk-smoke-secret".to_string()),
         clear_api_key: false,
         set_active: true,
@@ -11639,6 +12367,7 @@ fn run_smoke_with(onedrive_sample: Option<&Path>, require_placeholder: bool) -> 
         name: "Loopback".to_string(),
         base_url: format!("http://127.0.0.1:{}/v1", sse_addr.port()),
         model: "smoke-model".to_string(),
+        api_format: "openai_chat".to_string(),
         has_api_key: false,
         active: true,
     };
@@ -12543,6 +13272,7 @@ mod tests {
             name: "Test Provider".to_string(),
             base_url: "https://api.example.com/v1".to_string(),
             model: "gpt-test".to_string(),
+            api_format: Some("anthropic_messages".to_string()),
             api_key: Some("sk-secret-key-999".to_string()),
             clear_api_key: false,
             set_active: true,
@@ -12550,7 +13280,7 @@ mod tests {
         assert!(save_ai_eff.iter().any(|e| matches!(
             e,
             HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
-                if s.ai_providers.iter().any(|p| p.id == "p-test" && p.has_api_key)
+                if s.ai_providers.iter().any(|p| p.id == "p-test" && p.has_api_key && p.api_format == "anthropic_messages")
         )));
         let raw_settings = fs::read_to_string(temp.0.join("settings.json")).unwrap();
         assert!(!raw_settings.contains("sk-secret-key-999"));
@@ -14824,6 +15554,7 @@ mod tests {
                 name: "Local Test".to_string(),
                 base_url: "http://127.0.0.1:8000/v1".to_string(),
                 model: "qwen3".to_string(),
+                api_format: "openai_chat".to_string(),
             });
         core.settings.active_ai_provider_id = Some("local-test".to_string());
         core.scope_stack.push(ScopeBreadcrumb {
@@ -15393,5 +16124,161 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pi_agent_host_core_sessions_memory_skills_promote_and_ai_command() {
+        let temp = create_smoke_temp_dir().unwrap();
+        let mut core = make_host_core(&temp.0);
+
+        // 1. Unified `ai` command resolves identically to `qa` alias.
+        let _ = core.handle_ui_message(UiToHost::QueryChanged {
+            query: "ai inspect current workspace".to_string(),
+            scope_stack: Vec::new(),
+            mode: None,
+        });
+        assert!(
+            core.results.iter().any(|r| r.id == "ai:qa"),
+            "`ai <prompt>` must present the ai:qa command row"
+        );
+
+        // 2. Saving a provider with Anthropic Messages format propagates into active_agent_provider.
+        let _ = core.handle_ui_message(UiToHost::SaveAiProvider {
+            id: Some("claude-local".to_string()),
+            name: "Anthropic Proxy".to_string(),
+            base_url: "http://127.0.0.1:8787/v1".to_string(),
+            model: "claude-test".to_string(),
+            api_format: Some("anthropic_messages".to_string()),
+            api_key: Some("sk-ant-test".to_string()),
+            clear_api_key: false,
+            set_active: true,
+        });
+        let active = core
+            .active_agent_provider()
+            .expect("active_agent_provider should resolve");
+        assert_eq!(
+            active.api_format,
+            lumen::agent::types::ProviderApiFormat::AnthropicMessages
+        );
+        assert_eq!(active.api_key.as_deref(), Some("sk-ant-test"));
+
+        // 3. OpenAgentWindow emits HostEffect::OpenAgentWindow.
+        let open_effs = core.handle_ui_message(UiToHost::OpenAgentWindow {
+            initial_prompt: None,
+        });
+        assert!(
+            open_effs
+                .iter()
+                .any(|e| matches!(e, HostEffect::OpenAgentWindow { .. }))
+        );
+
+        // 4. Transparent file-based MEMORY.md and skills/*.md roundtrip via AgentRpc.
+        let save_mem = core.handle_ui_message(UiToHost::AgentRpc {
+            request_id: "r-mem".to_string(),
+            payload_json: serde_json::json!({
+                "op": "save_memory",
+                "content": "- Prefer ripgrep and concise Chinese summaries"
+            })
+            .to_string(),
+        });
+        assert!(save_mem.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToAgent(HostToUi::AgentRpcReply { request_id, error: None, .. })
+                if request_id == "r-mem"
+        )));
+        let get_mem = core.handle_ui_message(UiToHost::AgentRpc {
+            request_id: "r-mem-get".to_string(),
+            payload_json: serde_json::json!({ "op": "get_memory" }).to_string(),
+        });
+        assert!(get_mem.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToAgent(HostToUi::AgentRpcReply {
+                request_id,
+                result_json: Some(raw),
+                error: None
+            }) if request_id == "r-mem-get" && raw.contains("ripgrep")
+        )));
+
+        let save_skill = core.handle_ui_message(UiToHost::AgentRpc {
+            request_id: "r-skill".to_string(),
+            payload_json: serde_json::json!({
+                "op": "save_skill",
+                "slug": "rust-check",
+                "title": "Rust Check",
+                "description": "Run fmt and clippy",
+                "body": "Run cargo fmt --check && cargo clippy."
+            })
+            .to_string(),
+        });
+        assert!(save_skill.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToAgent(HostToUi::AgentRpcReply { request_id, error: None, .. })
+                if request_id == "r-skill"
+        )));
+
+        // 5. PromoteQaToAgent persists transient snapshot into agent.db and opens AI window.
+        core.set_last_transient_qa(Some(lumen::agent::types::TransientTurnSnapshot {
+            prompt: "Summarize project structure".to_string(),
+            answer: "The workspace contains src/, app/, and windows/.".to_string(),
+            workspace_dir: Some(temp.0.to_string_lossy().into_owned()),
+            provider_id: Some("claude-local".to_string()),
+            model_id: Some("claude-test".to_string()),
+            citations: Vec::new(),
+            tool_runs: Vec::new(),
+        }));
+        let promote_effs = core.handle_ui_message(UiToHost::PromoteQaToAgent);
+        assert!(
+            promote_effs.iter().any(|e| matches!(
+                e,
+                HostEffect::OpenAgentWindow {
+                    select_session_id: Some(_),
+                    ..
+                }
+            )),
+            "PromoteQaToAgent must open the AI window with the promoted session_id"
+        );
+        let list_sess = core.handle_ui_message(UiToHost::AgentRpc {
+            request_id: "r-sess".to_string(),
+            payload_json: serde_json::json!({ "op": "list_sessions" }).to_string(),
+        });
+        assert!(list_sess.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToAgent(HostToUi::AgentRpcReply {
+                request_id,
+                result_json: Some(raw),
+                error: None
+            }) if request_id == "r-sess" && raw.contains("Summarize project structure")
+        )));
+
+        // 6. AgentSetApprovalPolicy, AgentSetThinkingLevel, and AgentSelectModel persist and surface in AgentInitState.
+        let _ = core.handle_ui_message(UiToHost::AgentSetApprovalPolicy {
+            policy: "auto_all".to_string(),
+        });
+        let _ = core.handle_ui_message(UiToHost::AgentSetThinkingLevel {
+            level: "off".to_string(),
+        });
+        let _ = core.handle_ui_message(UiToHost::AgentSelectModel {
+            provider_id: Some("claude-local".to_string()),
+            model_override: Some("claude-opus".to_string()),
+        });
+        assert_eq!(core.settings.agent_approval_policy, "auto_all");
+        assert_eq!(core.settings.agent_thinking_level, "off");
+        assert_eq!(core.active_agent_provider().unwrap().model, "claude-opus");
+        let ready_effs = core.handle_ui_message(UiToHost::AgentWindowReady);
+        assert!(ready_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToAgent(HostToUi::AgentInitState {
+                approval_policy,
+                thinking_level,
+                selected_provider_id,
+                selected_model_override,
+                ..
+            }) if approval_policy == "auto_all"
+                && thinking_level == "off"
+                && selected_provider_id.as_deref() == Some("claude-local")
+                && selected_model_override.as_deref() == Some("claude-opus")
+        )));
+
+        core.shutdown_agent_runtime();
     }
 }

@@ -50,6 +50,7 @@
     aiCancelBtn: document.getElementById("ai-cancel-btn"),
     aiRetryBtn: document.getElementById("ai-retry-btn"),
     aiReplaceBtn: document.getElementById("ai-replace-btn"),
+    aiOpenWindowBtn: document.getElementById("ai-open-window-btn"),
     aiCopyBtn: document.getElementById("ai-copy-btn"),
     aiCloseBtn: document.getElementById("ai-close-btn"),
     aiSourceLine: document.getElementById("ai-source-line"),
@@ -2195,6 +2196,11 @@
     dom.aiReplaceBtn.hidden = isBusy || !hasOutput || !ai.can_replace;
     dom.aiReplaceBtn.textContent = t("替换原文本", "Replace");
 
+    if (dom.aiOpenWindowBtn) {
+      dom.aiOpenWindowBtn.hidden = isTranslate;
+      dom.aiOpenWindowBtn.textContent = tKey("agent.open_window_short");
+    }
+
     dom.aiCopyBtn.hidden = !hasOutput;
     dom.aiCopyBtn.textContent = t("复制", "Copy");
 
@@ -2983,7 +2989,7 @@
   }
 
   const FILTER_CMD_PREFIXES = new Set([
-    "tr", "qa", "?", "cb", "clip", "sn", "win", "img", "bm",
+    "ai", "tr", "qa", "?", "cb", "clip", "sn", "win", "img", "bm",
     "g", "bd", "zh", "gh", "wiki", "map", "译", "翻译", "问",
   ]);
 
@@ -3511,6 +3517,12 @@
       postToHost({ type: "apply_ai_result", action: "replace", text });
     }
   });
+
+  if (dom.aiOpenWindowBtn) {
+    dom.aiOpenWindowBtn.addEventListener("click", () => {
+      postToHost({ type: "promote_qa_to_agent" });
+    });
+  }
 
   dom.aiCopyBtn.addEventListener("click", () => {
     const text = state.aiStream && state.aiStream.output;

@@ -215,6 +215,9 @@ final class LauncherCommands: ObservableObject {
     @Published private(set) var ragTruncated = false
     @Published private(set) var ragQuery = ""
     @Published private(set) var ragEmptyNotice: String? = nil
+    @Published private(set) var agentToolHint: String? = nil
+    @Published private(set) var transientSnapshot: AgentTransientSnapshot? = nil
+    var onCancelQuickAgent: (() -> Void)?
     @Published private(set) var executableMatches: [ActionMatch] = []
     @Published private(set) var execution: CommandExecution?
     @Published var executionArgument = ""
@@ -412,6 +415,51 @@ final class LauncherCommands: ObservableObject {
         }
     }
 
+    func beginAgentQuickAnswer() {
+        partialAnswer = ""
+        agentToolHint = nil
+        transientSnapshot = nil
+        copied = false
+        answerPage = 0
+        answer = .loading
+    }
+
+    func appendAgentDelta(_ delta: String) {
+        guard answer == .loading else { return }
+        partialAnswer += delta
+    }
+
+    func setAgentToolHint(_ hint: String?) {
+        guard answer == .loading else { return }
+        agentToolHint = hint
+    }
+
+    func setAgentCitations(_ citations: [RagCitationPayload]) {
+        guard !citations.isEmpty else { return }
+        ragCitations = citations
+        ragEmptyNotice = nil
+    }
+
+    func finishAgentQuickAnswer(_ text: String, transient: AgentTransientSnapshot?, cancelled: Bool) {
+        agentToolHint = nil
+        if cancelled {
+            partialAnswer = ""
+            answer = .idle
+            return
+        }
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        transientSnapshot = transient
+        partialAnswer = ""
+        answer = cleaned.isEmpty ? .failed : .answer(cleaned)
+    }
+
+    func failAgentQuickAnswer() {
+        agentToolHint = nil
+        partialAnswer = ""
+        transientSnapshot = nil
+        answer = .failed
+    }
+
     var answerText: String {
         if case .answer(let output) = answer { return output }
         return partialAnswer
@@ -440,7 +488,12 @@ final class LauncherCommands: ObservableObject {
     }
 
     func invalidateAnswer() {
+        onCancelQuickAgent?()
         if answer != .idle { request.invalidate() }
+        if !partialAnswer.isEmpty { partialAnswer = "" }
+        if answer != .idle { answer = .idle }
+        if agentToolHint != nil { agentToolHint = nil }
+        if transientSnapshot != nil { transientSnapshot = nil }
         if copied { copied = false }
         if answerPage != 0 { answerPage = 0 }
         if !ragCitations.isEmpty { ragCitations = [] }
@@ -598,6 +651,7 @@ struct LauncherCommandCard: View {
     let openSettings: () -> Void
     var contextBadge: String? = nil
     var onOpenCitation: ((RagCitationPayload) -> Void)? = nil
+    var onOpenAgentWindow: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -616,12 +670,31 @@ struct LauncherCommandCard: View {
                             .accessibilityIdentifier("qa-context-badge")
                     }
                     Spacer(minLength: 8)
+                    if isQuestionCard, let onOpenAgentWindow {
+                        Button(L10n.t("agent.open_window_short"), action: onOpenAgentWindow)
+                            .accessibilityIdentifier("launcher-open-agent-window")
+                    }
                     if commands.answer == .loading {
                         ProgressView().controlSize(.small)
                         Button(t("取消", "Cancel"), action: commands.invalidateAnswer)
                     } else if canActivate {
                         Button(actionTitle, action: activate).accessibilityIdentifier("launcher-command-action")
                     }
+                }
+                if let hint = commands.agentToolHint, !hint.isEmpty {
+                    HStack(spacing: 5) {
+                        Image(systemName: "wrench.and.screwdriver")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        Text(verbatim: hint)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.primary.opacity(0.05), in: Capsule())
                 }
                 if !commands.answerText.isEmpty {
                     LauncherScrollableText(text: commands.answerText, label: t("模型回答", "Model Answer"),
@@ -752,7 +825,7 @@ struct LauncherCommandCard: View {
     private func localizedTitle(_ id: String, fallback: String) -> String {
         switch id {
         case "discover": return t("命令列表", "Browse Commands")
-        case "qa": return t("问模型", "Ask Model")
+        case "qa": return L10n.t("agent.command_title")
         case "translate": return t("翻译", "Translate")
         case "google": return t("搜索 Google", fallback)
         case "github": return t("搜索 GitHub", fallback)
@@ -777,15 +850,15 @@ struct LauncherCommandCard: View {
 
     var title: String {
         switch commands.resolution {
-        case .question: return t("问模型", "Ask Model")
-        case .missingArgument(let id) where id == "qa": return t("问模型", "Ask Model")
+        case .question: return L10n.t("agent.command_title")
+        case .missingArgument(let id) where id == "qa": return L10n.t("agent.command_title")
         case .web(let id, let title, _): return localizedTitle(id, fallback: title)
         default: return t("启动器命令", "Launcher Command")
         }
     }
 
     private var symbol: String {
-        if isQuestionCard { return "text.bubble" }
+        if isQuestionCard { return "sparkles" }
         return "globe"
     }
 
@@ -793,11 +866,15 @@ struct LauncherCommandCard: View {
         switch commands.resolution {
         case .web: return true
         case .question: return provider.answerWithSavedProvider() != nil
+        case .missingArgument(let id) where id == "qa": return true
         default: return false
         }
     }
 
     private var actionTitle: String {
+        if case .missingArgument(let id) = commands.resolution, id == "qa" {
+            return L10n.t("agent.open_window_action")
+        }
         if case .answer = commands.answer { return t("复制", "Copy") }
         if case .web = commands.resolution { return t("在浏览器中打开", "Open in Browser") }
         if commands.answer == .failed { return t("重试", "Retry") }
@@ -823,8 +900,7 @@ struct LauncherCommandCard: View {
             if let contextBadge, !contextBadge.isEmpty {
                 return L10n.t("rag.scoped_ready_hint", ["destination": destination])
             }
-            return t("按回车仅将输入的问题发送至 \(destination)，不会查找实时网页。",
-                     "Press Return to send only your question to \(destination). No live web lookup.")
+            return L10n.t("agent.quick_ready_hint", ["destination": destination])
         case .web(_, _, let url):
             if commands.webFailed { return t("未能打开浏览器。请检查默认浏览器后重试。", "Could not open the browser. Check your default browser and retry.") }
             return t("按回车将搜索词发送至 \(url.host() ?? "")。", "Press Return to send the search terms to \(url.host() ?? "").")
@@ -832,6 +908,9 @@ struct LauncherCommandCard: View {
             if id == "img" { return t("输入「img 红色帆船」按画面搜索。", "Try “img red sailboat” to search by image content.") }
             if id == "qa", let contextBadge, !contextBadge.isEmpty {
                 return L10n.t("rag.scoped_prompt_hint")
+            }
+            if id == "qa" {
+                return L10n.t("agent.empty_prompt_hint")
             }
             return t("在命令后输入内容。", "Enter text after the command.")
         case .argumentTooLong(_, let max):

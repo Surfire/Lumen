@@ -1,0 +1,3398 @@
+use super::smoke::{SmokeMockDialog, build_minimal_png, create_smoke_temp_dir, run_smoke_with};
+use super::*;
+use crate::protocol::DefaultFileAction;
+
+fn make_host_core(temp: &Path) -> HostCore {
+    let db = temp.join("test.sqlite");
+    let engine = EngineHandle::open(&db).unwrap();
+    let mut settings = WinSettings::default();
+    settings.quick_switch_folders.push(QuickSwitchFolder {
+        path: temp.display().to_string(),
+        name: "TempRoot".to_string(),
+        pinned: true,
+    });
+    HostCore::new(
+        engine,
+        AppCatalog::default(),
+        settings,
+        temp.join("settings.json"),
+        Box::new(SmokeMockDialog::default()),
+        true,
+        "zh-CN".to_string(),
+    )
+}
+
+#[test]
+fn compute_panel_window_rect_scales_and_clamps_to_work_area() {
+    let rect = compute_panel_window_rect((100, 40, 2020, 1120), (680, 400), 144);
+    // 680 * 1.5 = 1020; 400 * 1.5 = 600
+    assert_eq!(rect.2, 1020);
+    assert_eq!(rect.3, 600);
+    assert_eq!(rect.0, 100 + (1920 - 1020) / 2);
+    assert!(rect.1 >= 40 && rect.1 + rect.3 <= 1120);
+}
+
+#[test]
+fn host_core_handles_all_ui_to_host_transitions() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let show_effects = core.prepare_for_show();
+    assert!(show_effects.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate {
+            panel_mode,
+            file_dialog_banner: Some(_),
+            results,
+            ..
+        }) if panel_mode == "quick_switch" && !results.is_empty()
+    )));
+
+    let moved = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+    assert!(
+        moved
+            .iter()
+            .any(|e| matches!(e, HostEffect::PushSelectionUpdate(0)))
+    );
+    assert!(
+        !moved
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+    );
+
+    let inline = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+    assert!(inline.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { .. })
+    )));
+    let sheet = core.handle_ui_message(UiToHost::PreviewSheetSelect { index: 1 });
+    assert!(sheet.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate { .. })
+    )));
+    let close_inline = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+    assert!(close_inline.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+            state: PreviewUiState::Hidden
+        })
+    )));
+
+    let _ = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+    let close_float = core.handle_ui_message(UiToHost::CloseFloatingPreview);
+    assert!(
+        close_float
+            .iter()
+            .any(|e| matches!(e, HostEffect::HideFloatingPreview))
+    );
+
+    let ctx = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "scope_into".to_string(),
+        path: temp.0.display().to_string(),
+    });
+    assert!(ctx.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { scope_stack, .. }) if scope_stack.len() == 1
+    )));
+
+    let _ = core.handle_ui_message(UiToHost::ToggleContextMenu);
+    let query = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "budget".to_string(),
+        scope_stack: Vec::new(),
+        mode: Some("name".to_string()),
+    });
+    assert!(query.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { query, .. }) if query == "budget"
+    )));
+
+    let ready = core.handle_ui_message(UiToHost::Ready);
+    assert!(ready.iter().any(|e| matches!(e, HostEffect::ResizePanel)));
+
+    let push = core.handle_ui_message(UiToHost::PushFolderScope {
+        path: temp.0.display().to_string(),
+        name: "Smoke".to_string(),
+    });
+    assert!(push.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { scope_stack, .. }) if scope_stack.len() == 1
+    )));
+
+    let pop = core.handle_ui_message(UiToHost::PopFolderScope);
+    assert!(pop.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { scope_stack, .. }) if scope_stack.is_empty()
+    )));
+
+    core.handle_ui_message(UiToHost::ImeComposition { active: true });
+    assert!(core.ime_composing());
+    core.handle_ui_message(UiToHost::ImeComposition { active: false });
+    assert!(!core.ime_composing());
+
+    let alias_effects = core.handle_ui_message(UiToHost::SetFolderAlias {
+        alias: "docs".to_string(),
+        path: temp.0.display().to_string(),
+    });
+    assert!(alias_effects.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast {
+            is_error: false,
+            ..
+        })
+    )));
+    assert!(core.settings.folder_aliases.contains_key("docs"));
+
+    core.handle_ui_message(UiToHost::RemoveFolderAlias {
+        alias: "docs".to_string(),
+    });
+    assert!(!core.settings.folder_aliases.contains_key("docs"));
+
+    let hotkey_effects = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: 0x0006,
+        vk: 0x20,
+    });
+    assert!(hotkey_effects.iter().any(|e| matches!(
+        e,
+        HostEffect::RebindHotKey(cfg) if cfg.modifiers == 0x0006 && cfg.vk == 0x20
+    )));
+
+    let action_effects = core.handle_ui_message(UiToHost::SetDefaultFileAction {
+        action: DefaultFileAction::Reveal,
+    });
+    assert!(action_effects.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate {
+            default_file_action: DefaultFileAction::Reveal,
+            ..
+        })
+    )));
+
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: String::new(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    let activate_qs = core.handle_ui_message(UiToHost::Activate {
+        index: 0,
+        alternate: false,
+    });
+    assert!(
+        activate_qs
+            .iter()
+            .any(|e| matches!(e, HostEffect::HidePanel))
+    );
+
+    let _ = core.prepare_for_show();
+    let qs_select = core.handle_ui_message(UiToHost::QuickSwitchSelect {
+        path: temp.0.display().to_string(),
+        is_dir: true,
+    });
+    assert!(qs_select.iter().any(|e| matches!(e, HostEffect::HidePanel)));
+
+    let _ = core.prepare_for_show();
+    let dismiss_qs = core.handle_ui_message(UiToHost::QuickSwitchDismiss);
+    assert!(dismiss_qs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate {
+            file_dialog_banner: None,
+            ..
+        })
+    )));
+
+    let close = core.handle_ui_message(UiToHost::ClosePanel);
+    assert!(close.iter().any(|e| matches!(e, HostEffect::HidePanel)));
+}
+
+#[test]
+fn smoke_handles_onedrive_sample_without_mutation() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let sample = temp.0.join("cloud-placeholder.txt");
+    fs::write(&sample, b"placeholder-stub-bytes").unwrap();
+    run_smoke_with(Some(&sample), false).expect("smoke with sample path succeeds");
+}
+
+#[test]
+fn merge_quick_switch_folders_dedupes_case_insensitively() {
+    let pinned = vec![
+        QuickSwitchFolder {
+            path: r"C:\Users\Alice\Docs\".to_string(),
+            name: "Docs".to_string(),
+            pinned: true,
+        },
+        QuickSwitchFolder {
+            path: r"C:\".to_string(),
+            name: "C:".to_string(),
+            pinned: true,
+        },
+    ];
+    let explorer = vec![
+        QuickSwitchFolder {
+            path: r"c:\users\alice\docs".to_string(),
+            name: "docs".to_string(),
+            pinned: false,
+        },
+        QuickSwitchFolder {
+            path: r"c:\".to_string(),
+            name: "C:".to_string(),
+            pinned: false,
+        },
+        QuickSwitchFolder {
+            path: r"C:\Users\Alice\Downloads".to_string(),
+            name: "Downloads".to_string(),
+            pinned: false,
+        },
+    ];
+    let merged = merge_quick_switch_folders(&pinned, explorer);
+    assert_eq!(merged.len(), 3);
+    assert_eq!(merged[0].name, "Docs");
+    assert!(merged[0].pinned);
+    assert_eq!(merged[1].path, r"C:\");
+    assert_eq!(merged[2].name, "Downloads");
+    assert!(!merged[2].pinned);
+}
+
+#[test]
+fn phase3_host_core_settings_theme_locale_and_ai_secrets() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let open_eff = core.handle_ui_message(UiToHost::OpenSettings {
+        tab: Some("ai".to_string()),
+    });
+    assert!(open_eff.iter().any(|e| matches!(e, HostEffect::HidePanel)));
+    assert!(open_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::OpenSettingsWindow(Some(t)) if t == "ai"
+    )));
+
+    let dark_eff = core.handle_ui_message(UiToHost::SetThemeMode {
+        mode: "dark".to_string(),
+    });
+    assert!(
+        dark_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::UpdateTheme(true)))
+    );
+    let light_eff = core.handle_ui_message(UiToHost::SetThemeMode {
+        mode: "light".to_string(),
+    });
+    assert!(
+        light_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::UpdateTheme(false)))
+    );
+    let sys_eff = core.handle_ui_message(UiToHost::SetThemeMode {
+        mode: "system".to_string(),
+    });
+    assert!(
+        sys_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::UpdateTheme(true)))
+    );
+
+    let zh_eff = core.handle_ui_message(UiToHost::SetLocale {
+        locale: Some("en-US".to_string()),
+    });
+    assert!(zh_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { locale, .. }) if locale == "en-US"
+    )));
+    assert!(
+        zh_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::UpdateLocale(false)))
+    );
+    assert_eq!(settings_window_title(false), "Lumen Settings");
+    let auto_eff = core.handle_ui_message(UiToHost::SetLocale { locale: None });
+    assert!(auto_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { locale, .. }) if locale == "zh-CN"
+    )));
+    assert!(
+        auto_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::UpdateLocale(true)))
+    );
+    assert_eq!(settings_window_title(true), "Lumen 偏好设置");
+
+    let save_ai_eff = core.handle_ui_message(UiToHost::SaveAiProvider {
+        id: Some("p-test".to_string()),
+        name: "Test Provider".to_string(),
+        base_url: "https://api.example.com/v1".to_string(),
+        model: "gpt-test".to_string(),
+        api_format: Some("anthropic_messages".to_string()),
+        api_key: Some("sk-secret-key-999".to_string()),
+        clear_api_key: false,
+        set_active: true,
+    });
+    assert!(save_ai_eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.ai_providers.iter().any(|p| p.id == "p-test" && p.has_api_key && p.api_format == "anthropic_messages")
+        )));
+    let raw_settings = fs::read_to_string(temp.0.join("settings.json")).unwrap();
+    assert!(!raw_settings.contains("sk-secret-key-999"));
+
+    let del_ai_eff = core.handle_ui_message(UiToHost::DeleteAiProvider {
+        id: "p-test".to_string(),
+    });
+    assert!(del_ai_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if !s.ai_providers.iter().any(|p| p.id == "p-test")
+    )));
+}
+
+#[test]
+fn phase3_host_core_clipboard_and_snippets_lifecycle() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let cfg_eff = core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 25,
+    });
+    assert!(cfg_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if s.clipboard_limit == 25
+    )));
+
+    core.record_system_clipboard_change(
+        101,
+        false,
+        Some("alpha item".to_string()),
+        Some("Notepad".to_string()),
+    );
+    core.record_system_clipboard_change(
+        102,
+        false,
+        Some("beta item".to_string()),
+        Some("Terminal".to_string()),
+    );
+    let cb_ids: Vec<String> = core
+        .clipboard
+        .search("", 10)
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(cb_ids.len(), 2);
+    let first_id = cb_ids[0].clone();
+    let second_id = cb_ids[1].clone();
+
+    let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+        id: Some(first_id.clone()),
+        action: "pin".to_string(),
+    });
+    assert!(
+        core.clipboard
+            .search("", 10)
+            .into_iter()
+            .find(|c| c.id == first_id)
+            .is_some_and(|c| c.pinned)
+    );
+
+    let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+        id: Some(first_id.clone()),
+        action: "toggle_pin".to_string(),
+    });
+    assert!(
+        core.clipboard
+            .search("", 10)
+            .into_iter()
+            .find(|c| c.id == first_id)
+            .is_some_and(|c| !c.pinned)
+    );
+
+    let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+        id: Some(first_id.clone()),
+        action: "pin".to_string(),
+    });
+    let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+        id: Some(second_id.clone()),
+        action: "unpin".to_string(),
+    });
+    let copy_eff = core.handle_ui_message(UiToHost::ClipboardAction {
+        id: Some(first_id.clone()),
+        action: "copy".to_string(),
+    });
+    assert!(
+        copy_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::CopyText { .. }))
+    );
+    let paste_eff = core.handle_ui_message(UiToHost::ClipboardAction {
+        id: Some(first_id.clone()),
+        action: "paste".to_string(),
+    });
+    assert!(
+        paste_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::PasteText { .. }))
+    );
+
+    let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+        id: None,
+        action: "clear_unpinned".to_string(),
+    });
+    assert_eq!(core.clipboard.search("", 10).len(), 1);
+
+    let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+        id: Some(first_id.clone()),
+        action: "delete".to_string(),
+    });
+    assert!(core.clipboard.search("", 10).is_empty());
+
+    core.record_system_clipboard_change(103, false, Some("gamma item".to_string()), None);
+    let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+        id: None,
+        action: "clear_all".to_string(),
+    });
+    assert!(core.clipboard.search("", 10).is_empty());
+
+    let save_snip = core.handle_ui_message(UiToHost::SaveSnippet {
+        id: None,
+        title: "Greet".to_string(),
+        alias: "!hi".to_string(),
+        content: "Hello {{clipboard}}".to_string(),
+        pinned_to_home: false,
+    });
+    let snip_id = save_snip
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) => {
+                s.snippets.first().map(|sn| sn.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let _ = core.handle_ui_message(UiToHost::ToggleSnippetPin {
+        id: snip_id.clone(),
+    });
+    assert!(
+        core.snippets
+            .all_views()
+            .into_iter()
+            .find(|s| s.id == snip_id)
+            .is_some_and(|s| s.pinned_to_home)
+    );
+    let act_eff = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "activate_snippet".to_string(),
+        path: snip_id.clone(),
+    });
+    assert!(
+        act_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::PasteText { .. }))
+    );
+    let _ = core.handle_ui_message(UiToHost::DeleteSnippet {
+        id: snip_id.clone(),
+    });
+    assert!(core.snippets.all_views().is_empty());
+}
+
+#[test]
+fn phase3_host_core_hydration_ai_scripts_and_window_commands() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let cloud_stub = temp.0.join("cloud-doc.txt");
+    fs::write(&cloud_stub, b"preview body").unwrap();
+    let hyd_eff = core.begin_preview_hydration(
+        "cloud-doc.txt".to_string(),
+        cloud_stub.display().to_string(),
+        "OneDrive".to_string(),
+        true,
+    );
+    assert!(
+        hyd_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::StartPreviewHydration { floating: true, .. }))
+    );
+    let cancel_eff = core.handle_ui_message(UiToHost::CancelPreviewHydration);
+    assert!(cancel_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+            state: PreviewUiState::Placeholder { .. }
+        })
+    )));
+
+    core.handle_ui_message(UiToHost::QueryChanged {
+        query: "win ".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    let move_eff = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+    assert!(
+        !move_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::StartPreviewHydration { .. }))
+    );
+
+    let ai_req = core.handle_ui_message(UiToHost::RunAiPrompt {
+        mode: "translate".to_string(),
+        text: "Hello".to_string(),
+        target_lang: Some("japanese".to_string()),
+    });
+    assert!(ai_req.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::AiStreamUpdate(_)) | HostEffect::StartAiPrompt { .. }
+    )));
+    let ai_cancel = core.handle_ui_message(UiToHost::CancelAiPrompt);
+    assert!(
+        ai_cancel
+            .iter()
+            .any(|e| matches!(e, HostEffect::ResizePanel))
+    );
+
+    let script_dir = temp.0.join("scripts");
+    fs::create_dir_all(&script_dir).unwrap();
+    let script_file = script_dir.join("hello.bat");
+    fs::write(
+        &script_file,
+        "@echo off\r\nrem @lumen.title Hello Batch\r\necho hi-script\r\n",
+    )
+    .unwrap();
+    let sc_cfg = core.handle_ui_message(UiToHost::SetScriptsConfig {
+        enabled: true,
+        folder: Some(script_dir.display().to_string()),
+    });
+    assert!(sc_cfg.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if !s.scripts.is_empty()
+    )));
+    let refresh_eff = core.handle_ui_message(UiToHost::RefreshScripts);
+    let script_id = refresh_eff
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) => {
+                s.scripts.first().map(|sc| sc.id.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let run_sc = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: script_id.clone(),
+        path: script_id.clone(),
+    });
+    assert!(run_sc.iter().any(|e| matches!(
+        e,
+        HostEffect::RunScript { entry, .. } if entry.id == script_id
+    )));
+
+    let win_eff = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "window:left-half".to_string(),
+        path: "window:left-half".to_string(),
+    });
+    assert!(win_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::ExecuteWindowCommand { cmd_id, .. } if cmd_id == "window:left-half"
+    )));
+
+    let all_cmds = [
+        "window:left-half",
+        "window:right-half",
+        "window:top-half",
+        "window:bottom-half",
+        "window:top-third",
+        "window:middle-third",
+        "window:bottom-third",
+        "window:top-two-thirds",
+        "window:bottom-two-thirds",
+        "window:maximize",
+        "window:center",
+        "window:almost-maximize",
+        "window:next-display",
+        "window:previous-display",
+        "window:restore",
+        "window:auto-tile",
+        "window:auto-tile-2-1",
+        "window:auto-tile-1-2-1",
+    ];
+    for id in all_cmds {
+        let parsed = parse_window_command_id(id)
+            .unwrap_or_else(|| panic!("expected parse_window_command_id({id}) to succeed"));
+        assert_eq!(parsed.id(), id);
+    }
+}
+
+#[test]
+fn phase4_host_core_gemma_mft_ocr_and_updater_transitions() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // Snapshot defaults on Phase 4 fields.
+    let snap_eff = core.handle_ui_message(UiToHost::RequestSettingsSnapshot);
+    let initial_snap = snap_eff
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) => Some(s.as_ref()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(initial_snap.app_version, env!("CARGO_PKG_VERSION"));
+    assert!(initial_snap.mft_acceleration_enabled);
+    assert!(!initial_snap.gemma_semantic_enabled);
+    assert!(initial_snap.auto_check_updates);
+    assert_eq!(initial_snap.update_status.state, "idle");
+    assert!(!initial_snap.gemma_status.recommended_backend.is_empty());
+
+    // MFT + Gemma semantic toggles persist and reflect in snapshots.
+    let mft_eff = core.handle_ui_message(UiToHost::SetMftAcceleration { enabled: true });
+    assert!(mft_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.mft_acceleration_enabled && s.mft_status.enabled
+    )));
+    let sem_eff = core.handle_ui_message(UiToHost::SetGemmaSemanticEnabled { enabled: true });
+    assert!(sem_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if s.gemma_semantic_enabled
+    )));
+
+    // RefreshGemmaStatus & OpenGemmaDir
+    let refresh_eff = core.handle_ui_message(UiToHost::RefreshGemmaStatus);
+    assert!(
+        refresh_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToSettings(HostToUi::SettingsSnapshot(_))))
+    );
+    let open_dir_eff = core.handle_ui_message(UiToHost::OpenGemmaDir);
+    assert!(
+        open_dir_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::OpenGemmaDir(_)))
+    );
+
+    // Gemma download start -> progress -> cancel -> finish state transitions.
+    let dl_eff = core.handle_ui_message(UiToHost::DownloadGemmaAssets {
+        include_projector: true,
+    });
+    let dl_cancel = dl_eff
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartGemmaDownload {
+                include_projector: true,
+                mirror: _,
+                cancel,
+            } => Some(Arc::clone(cancel)),
+            _ => None,
+        })
+        .expect("expected StartGemmaDownload effect");
+    let prog_eff =
+        core.handle_gemma_download_progress(Some(45), "Downloading text model".to_string());
+    assert!(prog_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.gemma_status.downloading && s.gemma_status.download_progress_pct == Some(45)
+    )));
+    let _ = core.handle_ui_message(UiToHost::CancelGemmaDownload);
+    assert!(dl_cancel.load(Ordering::Acquire));
+    let done_eff = core.handle_gemma_download_finished(Err("cancelled".into()), true);
+    assert!(done_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if !s.gemma_status.downloading && s.gemma_status.download_progress_pct.is_none()
+    )));
+
+    // Gemma index start -> finish state transitions.
+    let idx_eff = core.handle_ui_message(UiToHost::TriggerGemmaIndex);
+    assert!(
+        idx_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::TriggerGemmaIndex))
+    );
+    let idx_done = core.handle_gemma_index_finished(Ok((12, 4)));
+    assert!(idx_done.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if !s.gemma_status.indexing
+                && s.gemma_status
+                    .status_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("12"))
+    )));
+
+    // Updater state machine: unverified launch blocked -> check -> download -> verified launch.
+    let blocked_launch = core.handle_ui_message(UiToHost::LaunchVerifiedUpdate);
+    assert!(blocked_launch.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    let check_eff = core.handle_ui_message(UiToHost::CheckForUpdates);
+    assert!(
+        check_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::CheckForUpdates))
+    );
+
+    let fake_installer = temp.0.join("Lumen-Setup-1.1.0.exe");
+    fs::write(&fake_installer, b"installer").unwrap();
+    let sha = "a".repeat(64);
+    let manifest = WindowsReleaseManifest {
+        version: "1.1.0".to_string(),
+        build: "1100".to_string(),
+        url: "https://github.com/Surfire/Lumen/releases/download/v1.1.0/Lumen-Setup-1.1.0.exe"
+            .to_string(),
+        sha256: sha.clone(),
+        size: 9,
+        notes: "Release notes".to_string(),
+    };
+    let avail_eff = core.handle_update_check_completed(UpdateCheckOutcome::Available(manifest));
+    assert!(avail_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.update_status.state == "available"
+                && s.update_status.latest_version.as_deref() == Some("1.1.0")
+    )));
+
+    let dl_upd = core.handle_ui_message(UiToHost::DownloadVerifiedUpdate);
+    assert!(dl_upd.iter().any(|e| matches!(
+        e,
+        HostEffect::DownloadVerifiedUpdate { dest_dir, .. } if dest_dir.ends_with("Updates")
+    )));
+    let dl_done = core.handle_update_download_completed(Ok(fake_installer.clone()));
+    assert!(dl_done.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.update_status.state == "downloaded" && s.update_status.sha256_verified
+    )));
+    let launch_ok = core.handle_ui_message(UiToHost::LaunchVerifiedUpdate);
+    assert!(launch_ok.iter().any(|e| matches!(
+        e,
+        HostEffect::LaunchVerifiedUpdate { path, expected_sha256 }
+            if *path == fake_installer && *expected_sha256 == sha
+    )));
+
+    let rel_eff = core.handle_ui_message(UiToHost::OpenReleasesPage);
+    assert!(rel_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::OpenUrl(url) if url == RELEASES_PAGE_URL
+    )));
+}
+
+#[test]
+fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l10n() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // 1. SetHotKey updates SettingsSnapshot immediately BEFORE RebindHotKey runs and rejects invalid hotkeys.
+    let invalid = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: 0,
+        vk: b'K' as u32,
+    });
+    assert!(invalid.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert!(
+        !invalid
+            .iter()
+            .any(|e| matches!(e, HostEffect::RebindHotKey(_)))
+    );
+
+    let valid = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: 0x0002,
+        vk: 0x20,
+    });
+    let snap_pos = valid
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                    if s.hotkey_modifiers == 0x0002
+                        && s.hotkey_vk == 0x20
+                        && s.hotkey_status.as_ref().is_some_and(|st| st.shortcut == "Ctrl+Space")
+            )
+        })
+        .expect("SetHotKey must push updated SettingsSnapshot with Ctrl+Space");
+    let rebind_pos = valid
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                HostEffect::RebindHotKey(cfg) if cfg.modifiers == 0x0002 && cfg.vk == 0x20
+            )
+        })
+        .expect("SetHotKey must emit RebindHotKey");
+    assert!(
+        snap_pos < rebind_pos,
+        "SettingsSnapshot must precede RebindHotKey so live registration has the final say"
+    );
+
+    // 2. Shell/taskbar/tray classes are filtered so tray clicks preserve previous user window.
+    for shell_cls in [
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "Progman",
+        "WorkerW",
+        "#32768",
+    ] {
+        assert!(
+            is_ignored_shell_window_class(shell_cls),
+            "expected ignored shell class {shell_cls}"
+        );
+    }
+    for app_cls in [
+        "#32770",
+        "Chrome_WidgetWin_1",
+        "Notepad",
+        "ApplicationFrameWindow",
+    ] {
+        assert!(
+            !is_ignored_shell_window_class(app_cls),
+            "unexpectedly ignored app class {app_cls}"
+        );
+    }
+
+    // 3. QuickSwitchSelect transfers dialog focus while Lumen still holds foreground lock, then hides Lumen.
+    let _ = core.prepare_for_show();
+    let qs = core.handle_ui_message(UiToHost::QuickSwitchSelect {
+        path: temp.0.display().to_string(),
+        is_dir: true,
+    });
+    let exec_pos = qs
+        .iter()
+        .position(|e| matches!(e, HostEffect::ExecuteQuickSwitch { .. }))
+        .expect("QuickSwitchSelect must emit ExecuteQuickSwitch");
+    let hide_pos = qs
+        .iter()
+        .position(|e| matches!(e, HostEffect::HidePanel))
+        .expect("QuickSwitchSelect must emit HidePanel");
+    assert!(
+        exec_pos < hide_pos,
+        "ExecuteQuickSwitch must hand off foreground lock BEFORE trailing HidePanel"
+    );
+
+    // 4. Ctrl+K context menu uses localized Chinese labels when locale is zh-CN.
+    let _ = core.handle_ui_message(UiToHost::SetLocale {
+        locale: Some("zh-CN".to_string()),
+    });
+    core.results = vec![ResultRow {
+        id: "f-zh".to_string(),
+        title: "note.txt".to_string(),
+        subtitle: r"C:\Users\alice\note.txt".to_string(),
+        path: Some(r"C:\Users\alice\note.txt".to_string()),
+        kind: ResultKind::File,
+        availability: Some("local".to_string()),
+        category_badge: Some("TXT".to_string()),
+        icon_data_uri: None,
+        symbol: None,
+        snippet: None,
+        has_preview: true,
+        highlight_ranges: Vec::new(),
+    }];
+    core.selected_index = 0;
+    let menu_zh = core.handle_ui_message(UiToHost::ToggleContextMenu);
+    assert!(menu_zh.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+            if items.iter().any(|i| i.label == "打开")
+                && items.iter().any(|i| i.label == "在资源管理器中显示")
+                && !items.iter().any(|i| i.label == "Reveal in Explorer")
+    )));
+}
+
+#[test]
+fn wave_a_regressions_zero_hydration_selection_ai_updates_and_layout() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // 1. CloseInlinePreview & ToggleInlinePreview on Placeholder NEVER hydrate.
+    let cloud_doc = temp.0.join("OneDrive").join("Specs.docx");
+    fs::create_dir_all(cloud_doc.parent().unwrap()).unwrap();
+    fs::write(&cloud_doc, b"placeholder").unwrap();
+    core.overlay = OverlayState::InlinePreview {
+        path: cloud_doc.display().to_string(),
+    };
+    core.preview_state = PreviewUiState::Placeholder {
+        name: "Specs.docx".to_string(),
+        path: cloud_doc.display().to_string(),
+        provider: "OneDrive".to_string(),
+    };
+    let toggled_placeholder = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+    assert!(
+        !toggled_placeholder
+            .iter()
+            .any(|e| matches!(e, HostEffect::StartPreviewHydration { .. })),
+        "ToggleInlinePreview on an open placeholder MUST NOT hydrate"
+    );
+    assert!(toggled_placeholder.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+            state: PreviewUiState::Hidden
+        })
+    )));
+
+    // CloseInlinePreview always closes safely without hydrating.
+    core.overlay = OverlayState::InlinePreview {
+        path: cloud_doc.display().to_string(),
+    };
+    core.preview_state = PreviewUiState::Placeholder {
+        name: "Specs.docx".to_string(),
+        path: cloud_doc.display().to_string(),
+        provider: "OneDrive".to_string(),
+    };
+    let closed_inline = core.handle_ui_message(UiToHost::CloseInlinePreview);
+    assert!(
+        !closed_inline
+            .iter()
+            .any(|e| matches!(e, HostEffect::StartPreviewHydration { .. }))
+    );
+    assert!(closed_inline.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+            state: PreviewUiState::Hidden
+        })
+    )));
+
+    // Opening inline preview via ToggleInlinePreview (Ctrl+Y) uses allow_cloud_download=true (explicit request).
+    let note_file = temp.0.join("local.txt");
+    fs::write(&note_file, b"hello").unwrap();
+    core.results = vec![
+        ResultRow {
+            id: "f1".to_string(),
+            title: "local.txt".to_string(),
+            subtitle: temp.0.display().to_string(),
+            path: Some(note_file.display().to_string()),
+            kind: ResultKind::File,
+            availability: Some("local".to_string()),
+            category_badge: Some("TXT".to_string()),
+            icon_data_uri: None,
+            symbol: None,
+            snippet: None,
+            has_preview: true,
+            highlight_ranges: Vec::new(),
+        },
+        ResultRow {
+            id: "f2".to_string(),
+            title: "disk.iso".to_string(),
+            subtitle: temp.0.display().to_string(),
+            path: Some(
+                temp.0
+                    .join("OneDrive")
+                    .join("disk.iso")
+                    .display()
+                    .to_string(),
+            ),
+            kind: ResultKind::File,
+            availability: Some("placeholder".to_string()),
+            category_badge: Some("ISO".to_string()),
+            icon_data_uri: None,
+            symbol: None,
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        },
+    ];
+    core.selected_index = 0;
+
+    // 2. MoveSelection emits lightweight PushSelectionUpdate (no StateUpdate rebuild).
+    let move_eff = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+    assert_eq!(core.selected_index, 1);
+    assert!(
+        move_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::PushSelectionUpdate(1)))
+    );
+    assert!(
+        !move_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+    );
+
+    // 3. OpenFloatingPreview on unsupported extension (.iso/.exe/.dll/.bin) returns Unavailable without hydration.
+    let float_iso = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+    assert!(
+        !float_iso
+            .iter()
+            .any(|e| matches!(e, HostEffect::StartPreviewHydration { .. }))
+    );
+    assert!(float_iso.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+            state: PreviewUiState::Unavailable { .. }
+        })
+    )));
+
+    // 4. EmptyRecycleBin emits off-borrow HostEffect::EmptyRecycleBin.
+    let trash_eff = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "system:empty_trash".to_string(),
+        path: "system:empty_trash".to_string(),
+    });
+    assert!(
+        trash_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::EmptyRecycleBin))
+    );
+    assert!(trash_eff.iter().any(|e| matches!(e, HostEffect::HidePanel)));
+
+    // 5. AI CancelAiPrompt emits "cancelled" + ResizePanel, and DismissCard resets card height.
+    let cancel_ai = core.handle_ui_message(UiToHost::CancelAiPrompt);
+    assert!(cancel_ai.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::AiStreamUpdate(st)) if st.status == "cancelled"
+    )));
+    assert!(
+        cancel_ai
+            .iter()
+            .any(|e| matches!(e, HostEffect::ResizePanel))
+    );
+
+    core.set_script_card_open(true);
+    let dismiss = core.handle_ui_message(UiToHost::DismissCard);
+    assert!(dismiss.iter().any(|e| matches!(e, HostEffect::ResizePanel)));
+
+    // 6. SetAutoCheckUpdates persists & silent startup update check stays quiet on UpToDate/Error.
+    let auto_off = core.handle_ui_message(UiToHost::SetAutoCheckUpdates { enabled: false });
+    assert!(!core.settings().auto_check_updates);
+    assert!(auto_off.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) if !s.auto_check_updates
+    )));
+    let silent_up_to_date = core.handle_update_check_completed_with_mode(
+        UpdateCheckOutcome::UpToDate {
+            latest: "0.8.0-rc.1".to_string(),
+            current: "0.8.0-rc.1".to_string(),
+        },
+        true,
+    );
+    assert!(
+        !silent_up_to_date
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::Toast { .. })))
+    );
+    let silent_err = core
+        .handle_update_check_completed_with_mode(UpdateCheckOutcome::Error("timeout".into()), true);
+    assert!(silent_err.is_empty());
+
+    // 7. Closed SettingsWindow skips SettingsSnapshot pushes; RequestSettingsSnapshot still responds.
+    core.set_settings_window_visible(false);
+    let hidden_prog = core.handle_gemma_download_finished(Ok(()), false);
+    assert!(
+        !hidden_prog
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToSettings(HostToUi::SettingsSnapshot(_))))
+    );
+
+    // 8. Hotkey rollback restores prior hotkey & emits error toast.
+    let prev_hk = HotKeyConfig {
+        modifiers: 0x0002,
+        vk: 0x20,
+    };
+    let rollback = core.handle_hotkey_rebind_failed(
+        prev_hk,
+        HotKeyStatus {
+            active: true,
+            shortcut: prev_hk.format_shortcut(),
+            conflict: None,
+        },
+        "Conflict".to_string(),
+    );
+    assert_eq!(core.hotkey_config(), prev_hk);
+    assert!(rollback.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+
+    // 9. Resize geometry preserves horizontal anchor and clamps inside rcWork, and launch command uses --background.
+    let (rx, ry, rw, rh) = compute_resized_window_rect(
+        (0, 0, 1280, 720),
+        Some(((1280 - 680) / 2, 600, 680)),
+        (860, 500),
+        96,
+    );
+    assert_eq!(rw, 860);
+    assert_eq!(rh, 500);
+    assert_eq!(rx, (1280 - 860) / 2);
+    assert!(rx >= 0 && rx + rw <= 1280);
+    assert!(ry >= 0 && ry + rh <= 720);
+    assert_eq!(
+        format_launch_at_login_command(Path::new(r"C:\Program Files\Lumen\lumen-win.exe")),
+        r#""C:\Program Files\Lumen\lumen-win.exe" --background"#
+    );
+}
+
+#[test]
+fn wave_b_async_two_lane_search_icons_patched_and_stale_gen_drops() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let sample_file = temp.0.join("quarterly-report.txt");
+    fs::write(&sample_file, b"quarterly revenue summary").unwrap();
+    core.engine().index_directory(&temp.0, true).unwrap();
+    let _ = core.engine().reload();
+
+    let eff = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "quarterly".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    let sched_gen = eff
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::ScheduleAsyncSearch { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("QueryChanged should schedule async Lane 2 / icon search");
+    assert_eq!(sched_gen, core.search_gen_handle().load(Ordering::Acquire));
+
+    let target_row_id = core
+        .results
+        .iter()
+        .find(|r| r.title.contains("quarterly-report.txt"))
+        .map(|r| r.id.clone())
+        .expect("Lane 1 NameFast should return matching file immediately");
+
+    // Stale icon patch and stale ResultsReady from an older generation MUST be ignored.
+    let stale_patch = core.handle_search_worker_event(SearchWorkerEvent::IconsPatched {
+        generation: sched_gen.saturating_sub(1),
+        icons: vec![(
+            target_row_id.clone(),
+            "data:image/png;base64,AAAA".to_string(),
+        )],
+    });
+    assert!(stale_patch.is_empty());
+
+    let stale_results = core.handle_search_worker_event(SearchWorkerEvent::ResultsReady {
+        generation: sched_gen.saturating_sub(1),
+        rows: Vec::new(),
+    });
+    assert!(stale_results.is_empty());
+    assert!(!core.results.is_empty());
+
+    // Matching generation IconsPatched updates row icon_data_uri in-place and emits HostToUi::IconsPatched.
+    let patched = core.handle_search_worker_event(SearchWorkerEvent::IconsPatched {
+        generation: sched_gen,
+        icons: vec![(
+            target_row_id.clone(),
+            "data:image/png;base64,BBBB".to_string(),
+        )],
+    });
+    assert!(patched.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::IconsPatched { icons })
+            if icons.len() == 1 && icons[0].0 == target_row_id
+    )));
+    assert_eq!(
+        core.results
+            .iter()
+            .find(|r| r.id == target_row_id)
+            .and_then(|r| r.icon_data_uri.as_deref()),
+        Some("data:image/png;base64,BBBB")
+    );
+}
+
+#[test]
+fn wave_b_async_preview_dispatch_pdf_page_and_floating_placeholder_guard() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let pdf_like = temp.0.join("handbook.pdf");
+    fs::write(&pdf_like, b"%PDF-1.4\n").unwrap();
+    core.results = vec![ResultRow {
+        id: "pdf1".to_string(),
+        title: "handbook.pdf".to_string(),
+        subtitle: temp.0.display().to_string(),
+        path: Some(pdf_like.display().to_string()),
+        kind: ResultKind::File,
+        availability: Some("placeholder".to_string()),
+        category_badge: Some("PDF".to_string()),
+        icon_data_uri: None,
+        symbol: None,
+        snippet: None,
+        has_preview: true,
+        highlight_ranges: Vec::new(),
+    }];
+    core.selected_index = 0;
+
+    // Explicit OpenFloatingPreview (Space) sets allow_cloud_download = true (macOS parity).
+    let float_effs = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+    let (float_gen, float_path, allow_dl) = float_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartPreviewRender {
+                generation,
+                path,
+                floating: true,
+                allow_cloud_download,
+                ..
+            } => Some((*generation, path.clone(), *allow_cloud_download)),
+            _ => None,
+        })
+        .expect("OpenFloatingPreview must emit async StartPreviewRender");
+    assert!(
+        allow_dl,
+        "Explicit Space/OpenFloatingPreview sets allow_cloud_download = true"
+    );
+    assert!(float_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+            state: PreviewUiState::Loading { .. }
+        })
+    )));
+
+    // When worker returns Placeholder with allow_cloud_download=false, HostCore MUST show confirmation, not hydrate.
+    let placeholder_effs = core.handle_preview_render_completed(PreviewRenderResultMsg {
+        generation: float_gen,
+        path: float_path.clone(),
+        floating: true,
+        allow_cloud_download: false,
+        outcome: PreviewOutcome::Placeholder {
+            name: "handbook.pdf".to_string(),
+            path: float_path,
+            provider: "OneDrive".to_string(),
+        },
+    });
+    assert!(
+        !placeholder_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::StartPreviewHydration { .. }))
+    );
+    assert!(placeholder_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+            state: PreviewUiState::Placeholder { .. }
+        })
+    )));
+
+    // PreviewPdfPage dispatches StartPreviewRender with the requested page and drops stale completions.
+    let page_effs = core.handle_ui_message(UiToHost::PreviewPdfPage { page: 4 });
+    let page_gen = page_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartPreviewRender {
+                generation,
+                page: 4,
+                ..
+            } => Some(*generation),
+            _ => None,
+        })
+        .expect("PreviewPdfPage must dispatch StartPreviewRender with page=4");
+    assert!(
+        core.handle_preview_render_completed(PreviewRenderResultMsg {
+            generation: page_gen.saturating_sub(1),
+            path: pdf_like.display().to_string(),
+            floating: false,
+            allow_cloud_download: false,
+            outcome: PreviewOutcome::Unavailable {
+                path: pdf_like.display().to_string(),
+                reason: "stale".to_string(),
+            },
+        })
+        .is_empty()
+    );
+}
+
+#[test]
+fn wave_b_deferred_startup_frecency_selection_passthrough_and_zh_l10n() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let db_path = temp.0.join("lumen.db");
+    let settings_path = temp.0.join("settings.json");
+    let settings = WinSettings {
+        locale: Some("zh-CN".to_string()),
+        scripts_enabled: true,
+        ..WinSettings::default()
+    };
+    let engine = EngineHandle::open(&db_path).unwrap();
+
+    let mut core = HostCore::new_deferred_discovery(
+        engine,
+        settings,
+        settings_path,
+        Box::new(NoopDialogAdapter),
+        false,
+        "zh-CN".to_string(),
+    );
+    assert!(core.apps_handle().entries().is_empty());
+
+    // Async startup discovery refreshes apps & scripts cleanly.
+    let catalog = AppCatalog::new(vec![crate::apps::AppEntry {
+        id: "wechat".to_string(),
+        name: "微信".to_string(),
+        launch_path: PathBuf::from(r"C:\Apps\WeChat.exe"),
+        ..Default::default()
+    }]);
+    core.refresh_apps(catalog);
+    assert_eq!(core.apps_handle().entries().len(), 1);
+
+    let script_dir = temp.0.join("scripts");
+    fs::create_dir_all(&script_dir).unwrap();
+    let script_file = script_dir.join("selected.bat");
+    fs::write(&script_file, "@echo off\r\necho %LUMEN_SELECTED_PATHS%\r\n").unwrap();
+    core.update_scripts_catalog(ScriptCatalog::scan(Some(&script_dir)));
+
+    // Captured SelectedFiles forwards into HostEffect::RunScript.selected_paths.
+    let file_a = temp.0.join("a.txt").display().to_string();
+    let file_b = temp.0.join("b.txt").display().to_string();
+    let _ = core.prepare_for_show_with_context(
+        0,
+        Some(CapturedContext::SelectedFiles {
+            paths: vec![file_a.clone(), file_b.clone()],
+            app_name: Some("Explorer".to_string()),
+        }),
+    );
+    let script_id = core.scripts.views()[0].id.clone();
+    let script_effs = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: script_id.clone(),
+        path: script_id,
+    });
+    assert!(script_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::RunScript { selected_paths, .. }
+            if selected_paths == &vec![file_a.clone(), file_b.clone()]
+    )));
+
+    // zh-CN localized toasts (e.g. missing snippet delete or AI provider remove).
+    let del_snip = core.handle_ui_message(UiToHost::DeleteSnippet {
+        id: "missing-id".to_string(),
+    });
+    assert!(del_snip.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { message, is_error: true })
+            if message == "未找到该短语"
+    )));
+}
+
+struct MockOfflineGemmaDialog {
+    selected: Option<PathBuf>,
+}
+
+impl OfflineGemmaDialogAdapter for MockOfflineGemmaDialog {
+    fn pick_offline_gemma_file(&self) -> Option<PathBuf> {
+        self.selected.clone()
+    }
+}
+
+#[test]
+fn wave_c_embedding_config_test_and_offline_import_transitions() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let isolated_gemma = temp.0.join("Gemma2");
+    core.gemma_home_override = Some(isolated_gemma.clone());
+
+    // 1. SetEmbeddingConfig updates settings, persists, and emits localized toast + snapshot.
+    let cfg_effs = core.handle_ui_message(UiToHost::SetEmbeddingConfig {
+        backend: "local_openai".to_string(),
+        local_openai_url: "http://127.0.0.1:11434/v1/".to_string(),
+        local_openai_model: "nomic-embed-text".to_string(),
+        gemma_mirror: "hf_mirror".to_string(),
+    });
+    assert!(cfg_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.embedding_backend == "local_openai"
+                && s.local_openai_url == "http://127.0.0.1:11434/v1"
+                && s.local_openai_model == "nomic-embed-text"
+                && s.gemma_mirror == "hf_mirror"
+    )));
+    assert!(cfg_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { message, is_error: false })
+            if message == "已更新语义模型设置"
+    )));
+
+    // DownloadGemmaAssets propagates configured mirror (`hf_mirror`) into StartGemmaDownload.
+    let dl_effs = core.handle_ui_message(UiToHost::DownloadGemmaAssets {
+        include_projector: false,
+    });
+    assert!(dl_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::StartGemmaDownload {
+            include_projector: false,
+            mirror,
+            ..
+        } if mirror == "hf_mirror"
+    )));
+    let _ = core.handle_gemma_download_finished(Err("cancelled".into()), true);
+
+    // 2. TestLocalOpenAiEmbedding transitions pending -> success / failure + snapshot + toast.
+    let test_req = core.handle_ui_message(UiToHost::TestLocalOpenAiEmbedding {
+        url: "http://127.0.0.1:11434/v1".to_string(),
+        model: "nomic-embed-text".to_string(),
+    });
+    assert!(test_req.iter().any(|e| matches!(
+        e,
+        HostEffect::TestLocalOpenAiEmbedding { url, model }
+            if url == "http://127.0.0.1:11434/v1" && model == "nomic-embed-text"
+    )));
+    assert!(test_req.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.local_openai_test_result.is_some()
+    )));
+
+    let test_ok = core.handle_local_openai_embedding_tested(Ok(768));
+    assert!(test_ok.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.local_openai_test_result
+                .as_deref()
+                .is_some_and(|m| m.contains("768"))
+    )));
+    assert!(test_ok.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { message, is_error: false })
+            if message.contains("768")
+    )));
+
+    let test_err = core.handle_local_openai_embedding_tested(Err("connection refused".into()));
+    assert!(test_err.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { message, is_error: true })
+            if message.contains("connection refused")
+    )));
+
+    // 3. Mockable OfflineGemmaDialogAdapter + ImportOfflineGemmaFile transitions.
+    let specs = parse_win32_filter_specs(OFFLINE_GEMMA_FILE_FILTER);
+    assert_eq!(
+        specs,
+        vec![
+            (
+                "Gemma Assets (*.gguf;*.zip)".to_string(),
+                "*.gguf;*.zip".to_string()
+            ),
+            ("All Files (*.*)".to_string(), "*.*".to_string()),
+        ]
+    );
+
+    let pick_effs = core.handle_ui_message(UiToHost::ImportOfflineGemmaFile);
+    assert!(
+        pick_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::PickOfflineGemmaFile))
+    );
+
+    let cancelled_pick =
+        core.pick_and_import_offline_gemma_with(&MockOfflineGemmaDialog { selected: None });
+    assert!(cancelled_pick.is_empty());
+
+    let chosen_src = temp.0.join("embeddinggemma-300M-Q4_K_M.gguf");
+    let import_start = core.pick_and_import_offline_gemma_with(&MockOfflineGemmaDialog {
+        selected: Some(chosen_src.clone()),
+    });
+    assert!(import_start.iter().any(|e| matches!(
+        e,
+        HostEffect::ImportOfflineGemmaFile { src_path, gemma_home }
+            if src_path == &chosen_src && gemma_home == &isolated_gemma
+    )));
+
+    let import_ok = core.handle_offline_gemma_imported(Ok(OfflineGemmaImportKind::Model));
+    assert!(import_ok.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.gemma_status.status_message.is_some()
+    )));
+    assert!(import_ok.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast {
+            is_error: false,
+            ..
+        })
+    )));
+
+    let import_err = core.handle_offline_gemma_imported(Err("SHA-256 mismatch".into()));
+    assert!(import_err.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { message, is_error: true })
+            if message.contains("SHA-256 mismatch")
+    )));
+}
+
+#[test]
+fn rc3_regressions_preview_toggle_deferred_shell_clear_query_discovery_quick_copy_and_update_channel()
+ {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let doc_a = temp.0.join("alpha.txt");
+    let doc_b = temp.0.join("beta.txt");
+    fs::write(&doc_a, b"alpha").unwrap();
+    fs::write(&doc_b, b"beta").unwrap();
+
+    let make_file_row = |id: &str, name: &str, path: &Path| ResultRow {
+        id: id.to_string(),
+        title: name.to_string(),
+        subtitle: temp.0.display().to_string(),
+        path: Some(path.display().to_string()),
+        kind: ResultKind::File,
+        availability: Some("local".to_string()),
+        category_badge: Some("TXT".to_string()),
+        icon_data_uri: None,
+        symbol: None,
+        snippet: None,
+        has_preview: true,
+        highlight_ranges: Vec::new(),
+    };
+
+    // 1. Ctrl+Y & Space set allow_cloud_download = true; passive MoveSelection stays false; second Space hides.
+    core.results = vec![
+        make_file_row("f1", "alpha.txt", &doc_a),
+        make_file_row("f2", "beta.txt", &doc_b),
+    ];
+    core.selected_index = 0;
+
+    let inline_effs = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+    assert!(inline_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::StartPreviewRender {
+            floating: false,
+            allow_cloud_download: true,
+            ..
+        }
+    )));
+
+    let move_inline_effs = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+    assert!(move_inline_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::StartPreviewRender {
+            floating: false,
+            allow_cloud_download: false,
+            ..
+        }
+    )));
+    let _ = core.handle_ui_message(UiToHost::CloseInlinePreview);
+
+    let float_open_effs = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+    assert!(float_open_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::StartPreviewRender {
+            floating: true,
+            allow_cloud_download: true,
+            ..
+        }
+    )));
+    core.set_floating_preview_open(true);
+    let move_float_effs = core.handle_ui_message(UiToHost::MoveSelection { delta: -1 });
+    assert!(move_float_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::StartPreviewRender {
+            floating: true,
+            allow_cloud_download: false,
+            ..
+        }
+    )));
+    let float_toggle_off = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+    assert!(!core.floating_preview_open());
+    assert!(
+        float_toggle_off
+            .iter()
+            .any(|e| matches!(e, HostEffect::HideFloatingPreview))
+    );
+
+    // 2. RunQuickAction copy_name / copy_path emits localized CopyText & keeps panel open.
+    core.selected_index = 0;
+    let copy_name_effs = core.handle_ui_message(UiToHost::RunQuickAction {
+        action_id: "copy_name".to_string(),
+    });
+    assert!(
+        !copy_name_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::HidePanel))
+    );
+    assert!(copy_name_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText {
+            text,
+            toast_message: Some(toast),
+        } if text == "alpha.txt" && toast == "已复制：alpha.txt"
+    )));
+
+    let copy_path_effs = core.handle_ui_message(UiToHost::RunQuickAction {
+        action_id: "copy_path".to_string(),
+    });
+    assert!(
+        !copy_path_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::HidePanel))
+    );
+    assert!(copy_path_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText {
+            text,
+            toast_message: Some(toast),
+        } if text == &doc_a.display().to_string() && toast.starts_with("已复制：")
+    )));
+
+    // 3. Ctrl+Enter (`alternate: true`) emits PerformShellAction("reveal") + HidePanel and clears query.
+    core.query = "alpha".to_string();
+    core.scope_stack = vec![ScopeBreadcrumb {
+        path: temp.0.display().to_string(),
+        name: "temp".to_string(),
+    }];
+    core.captured_context = Some(CapturedContext::ClipboardText {
+        text: "clip".to_string(),
+    });
+    let prev_gen = core.search_gen_handle().load(Ordering::Acquire);
+    let reveal_effs = core.handle_ui_message(UiToHost::Activate {
+        index: 0,
+        alternate: true,
+    });
+    assert!(reveal_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::PerformShellAction { action_id, path }
+            if action_id == "reveal" && path == &doc_a.display().to_string()
+    )));
+    assert!(
+        reveal_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::HidePanel))
+    );
+    assert!(core.query.is_empty());
+    assert!(core.scope_stack.is_empty());
+    assert!(core.results.is_empty());
+    assert!(core.captured_context.is_none());
+    assert!(core.search_gen_handle().load(Ordering::Acquire) > prev_gen);
+
+    // 4. ClosePanel / dismiss_transient_state also clears query & scope cleanly.
+    core.query = "stale".to_string();
+    core.scope_stack = vec![ScopeBreadcrumb {
+        path: temp.0.display().to_string(),
+        name: "temp".to_string(),
+    }];
+    let close_effs = core.handle_ui_message(UiToHost::ClosePanel);
+    assert!(close_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { query, scope_stack, .. })
+            if query.is_empty() && scope_stack.is_empty()
+    )));
+    assert!(core.query.is_empty());
+    assert!(core.scope_stack.is_empty());
+
+    // 5. `?` discovery & FillQuery sets query, refreshes results, and emits StateUpdate + ResizePanel.
+    let q_effs = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "？".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    assert!(
+        !q_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::ScheduleAsyncSearch { .. })),
+        "bare `？` must not schedule async Lane 2 file search"
+    );
+    let tr_idx = core
+        .results
+        .iter()
+        .position(|r| r.kind == ResultKind::CommandHint && r.path.as_deref() == Some("tr "))
+        .expect("expected `tr ` CommandHint row");
+    let fill_effs = core.handle_ui_message(UiToHost::Activate {
+        index: tr_idx,
+        alternate: false,
+    });
+    assert_eq!(core.query, "tr ");
+    assert_eq!(core.selected_index, 0);
+    assert!(
+        core.results
+            .iter()
+            .any(|r| r.kind == ResultKind::Translation)
+    );
+    assert!(fill_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { query, .. }) if query == "tr "
+    )));
+    assert!(
+        fill_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::ResizePanel))
+    );
+
+    // 6. SetUpdateChannel persists, resets update_status, and emits SettingsSnapshot + toast.
+    core.update_status = UpdateStatusView {
+        state: "available".to_string(),
+        latest_version: Some("0.9.0".to_string()),
+        ..UpdateStatusView::default()
+    };
+    let ch_effs = core.handle_ui_message(UiToHost::SetUpdateChannel {
+        channel: UpdateChannel::Prerelease,
+    });
+    assert_eq!(core.settings().update_channel, UpdateChannel::Prerelease);
+    assert_eq!(core.update_status, UpdateStatusView::default());
+    assert!(ch_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.update_channel == UpdateChannel::Prerelease
+                && s.update_status == UpdateStatusView::default()
+    )));
+    assert!(ch_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast {
+            is_error: false,
+            ..
+        })
+    )));
+    let reloaded = WinSettings::load(&core.settings_path).unwrap();
+    assert_eq!(reloaded.update_channel, UpdateChannel::Prerelease);
+}
+
+#[test]
+fn wave_rc4_shell_handlers_scripts_clipboard_and_gemma_snapshot_order() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // 1. handle_gemma_download_finished must set gemma_status_msg BEFORE pushing SettingsSnapshot.
+    core.gemma_downloading = true;
+    let dl_effs = core.handle_gemma_download_finished(Ok(()), false);
+    let pushed_msg = dl_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) => {
+                s.gemma_status.status_message.clone()
+            }
+            _ => None,
+        })
+        .expect("SettingsSnapshot pushed with gemma_status.status_message");
+    assert!(
+        pushed_msg.contains("automatically") || pushed_msg.contains("自动启用"),
+        "unexpected status_message: {pushed_msg}"
+    );
+    assert!(
+        core.settings.gemma_semantic_enabled,
+        "successful Gemma download should auto-enable semantic search"
+    );
+    assert!(
+        dl_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::TriggerGemmaIndex)),
+        "successful Gemma download should automatically kick off indexing"
+    );
+
+    let dl_err_effs =
+        core.handle_gemma_download_finished(Err("network timeout".to_string()), false);
+    let pushed_err_msg = dl_err_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s)) => {
+                s.gemma_status.status_message.clone()
+            }
+            _ => None,
+        })
+        .expect("SettingsSnapshot pushed with error status_message");
+    assert!(pushed_err_msg.contains("network timeout"));
+
+    // 2. SetExplorerQuicklookEnabled persists & updates SettingsSnapshot.
+    let ql_effs = core.handle_ui_message(UiToHost::SetExplorerQuicklookEnabled { enabled: false });
+    assert!(!core.settings().explorer_quicklook_enabled);
+    assert!(ql_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if !s.explorer_quicklook_enabled
+    )));
+    let reloaded = WinSettings::load(&core.settings_path).unwrap();
+    assert!(!reloaded.explorer_quicklook_enabled);
+
+    // 3. SetIndexingPaused & RestartWatcher update IndexStatusView.
+    let pause_effs = core.handle_ui_message(UiToHost::SetIndexingPaused { paused: true });
+    assert!(pause_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { index_status, .. })
+            if index_status.indexing_paused && index_status.watcher_state == "paused"
+    )));
+    let restart_effs = core.handle_ui_message(UiToHost::RestartWatcher);
+    assert!(restart_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { index_status, .. })
+            if !index_status.indexing_paused
+    )));
+
+    // 4. RequestContentScopePreview emits HostEffect::RequestContentScopePreview & updates snapshot on completion.
+    let preview_effs = core.handle_ui_message(UiToHost::RequestContentScopePreview {
+        scope: IndexScopeView::default(),
+    });
+    assert!(
+        preview_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::RequestContentScopePreview(_)))
+    );
+    let ready_effs = core.handle_content_scope_preview_ready(Ok(ContentScopePreviewView {
+        total_files: 42,
+        pdf: 12,
+        ..ContentScopePreviewView::default()
+    }));
+    assert!(ready_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.content_scope_preview.as_ref().is_some_and(|p| p.total_files == 42 && p.pdf == 12)
+    )));
+
+    // 5. OpenSnippetsWithPrefill populates pending_snippet_prefill and SaveSnippet clears it.
+    let snip_effs = core.handle_ui_message(UiToHost::OpenSnippetsWithPrefill {
+        content: "hello snippet".to_string(),
+    });
+    assert!(snip_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::OpenSettingsWindow(Some(tab)) if tab == "snippets"
+    )));
+    assert!(snip_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+            if s.pending_snippet_prefill.as_deref() == Some("hello snippet")
+    )));
+    let _ = core.handle_ui_message(UiToHost::SaveSnippet {
+        id: None,
+        title: "Greeting".to_string(),
+        alias: "!greet".to_string(),
+        content: "hello snippet".to_string(),
+        pinned_to_home: false,
+    });
+    assert_eq!(core.settings_snapshot().pending_snippet_prefill, None);
+
+    // 6. Clipboard StateUpdate includes clipboard_items only in clipboard mode.
+    core.record_system_clipboard_change(201, false, Some("clipboard-needle".to_string()), None);
+    let normal_effs = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "hello".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    assert!(normal_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { panel_mode, clipboard_items, .. })
+            if panel_mode == "search" && clipboard_items.is_empty()
+    )));
+    let cb_effs = core.handle_ui_message(UiToHost::QueryChanged {
+        query: String::new(),
+        scope_stack: Vec::new(),
+        mode: Some("clipboard".to_string()),
+    });
+    assert!(cb_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::StateUpdate { panel_mode, clipboard_items, .. })
+                if panel_mode == "clipboard" && clipboard_items.iter().any(|c| c.preview.contains("clipboard-needle"))
+        )));
+
+    // 6b. Clipboard image + single local image file auto-preview URL, split geometry, and Ctrl+Y/Space.
+    let clip_img_path = temp.0.join("sample-clip.png");
+    let clip_png = crate::clipboard::encode_png_rgba(4, 4, &[255u8; 64]).unwrap();
+    fs::write(&clip_img_path, &clip_png).unwrap();
+    core.record_system_clipboard_image(202, false, clip_png.clone(), None, None);
+    core.record_system_clipboard_files(
+        203,
+        false,
+        vec![clip_img_path.to_string_lossy().into_owned()],
+        Some("Explorer".to_string()),
+    );
+    let cb_media_effs = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    assert!(cb_media_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::StateUpdate { panel_mode, clipboard_items, .. })
+                if panel_mode == "clipboard"
+                    && clipboard_items.iter().any(|c| c.kind == "files" && c.image_data_uri.as_deref().is_some_and(|u| u.starts_with(PREVIEW_ORIGIN)))
+                    && clipboard_items.iter().any(|c| c.kind == "image" && c.image_data_uri.as_deref().is_some_and(|u| u.starts_with(PREVIEW_ORIGIN)))
+        )), "expected both image and single-image file clipboard items to get PREVIEW_ORIGIN preview URLs");
+
+    let (cb_w, cb_h) = core.current_logical_size();
+    assert!(
+        cb_w >= 760,
+        "clipboard split panel width should be >= 760, got {cb_w}"
+    );
+    assert!(cb_h >= PanelGeometry::HEADER_HEIGHT + PanelGeometry::FOOTER_HEIGHT + 340);
+
+    // Selected item 0 is the copied PNG file -> Ctrl+Y opens inline preview.
+    let cb_ctrl_y = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+    assert!(matches!(core.overlay, OverlayState::InlinePreview { .. }));
+    assert!(cb_ctrl_y.iter().any(|e| matches!(
+        e,
+        HostEffect::StartPreviewRender { path, floating: false, .. }
+            if path == &clip_img_path.to_string_lossy()
+    )));
+    let _ = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+    assert!(matches!(core.overlay, OverlayState::None));
+
+    // Move selection to clipboard image item and press Space (OpenFloatingPreview).
+    let _ = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+    let cb_space = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+    assert!(
+        cb_space
+            .iter()
+            .any(|e| matches!(e, HostEffect::StartPreviewRender { floating: true, .. }))
+    );
+    let _ = core.handle_ui_message(UiToHost::CloseFloatingPreview);
+
+    // 7. ScriptEntry.argument prompts via ScriptArgumentPrompt when no inline arg was typed;
+    //    SubmitScriptArgument dispatches RunScript; Silent & Compact modes do not force script_card_open.
+    let script_dir = temp.0.join("rc4-scripts");
+    fs::create_dir_all(&script_dir).unwrap();
+    fs::write(
+            script_dir.join("deploy.bat"),
+            "@echo off\r\nrem @lumen.title Deploy\r\nrem @lumen.alias dep\r\nrem @lumen.mode silent\r\nrem @lumen.argument1 target env\r\necho deployed\r\n",
+        )
+        .unwrap();
+    fs::write(
+        script_dir.join("compact.bat"),
+        "@echo off\r\nrem @lumen.title Compact\r\nrem @lumen.mode compact\r\necho ok-compact\r\n",
+    )
+    .unwrap();
+    core.update_scripts_catalog(ScriptCatalog::scan(Some(&script_dir)));
+    let deploy_id = core
+        .scripts
+        .entries()
+        .iter()
+        .find(|s| s.alias == "dep")
+        .unwrap()
+        .id
+        .clone();
+    let compact_id = core
+        .scripts
+        .entries()
+        .iter()
+        .find(|s| s.title == "Compact")
+        .unwrap()
+        .id
+        .clone();
+
+    core.query = "dep".to_string();
+    let prompt_effs = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: deploy_id.clone(),
+        path: deploy_id.clone(),
+    });
+    assert!(prompt_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ScriptArgumentPrompt { script_id, placeholder, .. })
+            if script_id == &deploy_id && placeholder == "target env"
+    )));
+    assert!(
+        !prompt_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::RunScript { .. }))
+    );
+
+    let submit_effs = core.handle_ui_message(UiToHost::SubmitScriptArgument {
+        script_id: deploy_id.clone(),
+        argument: "staging".to_string(),
+    });
+    assert!(submit_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::RunScript { entry, argument, .. }
+            if entry.id == deploy_id && argument.as_deref() == Some("staging")
+    )));
+    assert!(!core.script_card_open);
+
+    let silent_out_effs = core.handle_script_output(
+        ScriptMode::Silent,
+        ScriptOutputView {
+            script_id: deploy_id,
+            title: "Deploy".to_string(),
+            exit_code: 0,
+            stdout: "deployed to staging".to_string(),
+            stderr: String::new(),
+            truncated: false,
+        },
+    );
+    assert!(!core.script_card_open);
+    assert!(silent_out_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast {
+            is_error: false,
+            ..
+        })
+    )));
+    assert!(
+        !silent_out_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::ScriptOutput(_))))
+    );
+
+    let compact_ok_effs = core.handle_script_output(
+        ScriptMode::Compact,
+        ScriptOutputView {
+            script_id: compact_id.clone(),
+            title: "Compact".to_string(),
+            exit_code: 0,
+            stdout: "ok-compact".to_string(),
+            stderr: String::new(),
+            truncated: false,
+        },
+    );
+    assert!(!core.script_card_open);
+    assert!(compact_ok_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { message, is_error: false })
+            if message == "ok-compact"
+    )));
+
+    let compact_err_effs = core.handle_script_output(
+        ScriptMode::Compact,
+        ScriptOutputView {
+            script_id: compact_id,
+            title: "Compact".to_string(),
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "boom".to_string(),
+            truncated: false,
+        },
+    );
+    assert!(core.script_card_open);
+    assert!(
+        compact_err_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::ScriptOutput(_))))
+    );
+
+    // 8. OpenContextMenuAt selects index and opens context menu; FloatingPreviewReady emits FloatingPreviewUpdate.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "hello".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    if !core.results.is_empty() {
+        let ctx_effs = core.handle_ui_message(UiToHost::OpenContextMenuAt { index: 0 });
+        assert!(ctx_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, .. })
+        )));
+    }
+    let fp_effs = core.handle_ui_message(UiToHost::FloatingPreviewReady);
+    assert!(fp_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::FloatingPreviewUpdate { .. })
+    )));
+
+    // 9. Update check records last_update_check_at in SettingsSnapshot.
+    let _ = core.handle_update_check_completed_with_mode(
+        UpdateCheckOutcome::UpToDate {
+            current: "0.8.0".to_string(),
+            latest: "0.8.0".to_string(),
+        },
+        false,
+    );
+    assert!(core.settings_snapshot().last_update_check_at.is_some());
+}
+
+#[test]
+fn wave2a_quicklook_wiring_tray_state_and_context_actions() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // 1. Unified preview formats: inline & floating QuickLook accept .pptx/.zip/.mp4/.url/folders
+    //    and reject .iso/.exe/.dll/.bin without hydration.
+    let sample_dir = temp.0.join("DocsFolder");
+    fs::create_dir_all(&sample_dir).unwrap();
+    for name in [
+        "deck.pptx",
+        "bundle.zip",
+        "clip.mp4",
+        "link.url",
+        "song.mp3",
+    ] {
+        let p = sample_dir.join(name);
+        fs::write(&p, b"placeholder").unwrap();
+        core.results = vec![ResultRow {
+            id: format!("id-{name}"),
+            title: name.to_string(),
+            subtitle: sample_dir.display().to_string(),
+            path: Some(p.display().to_string()),
+            kind: ResultKind::File,
+            availability: Some("local".to_string()),
+            category_badge: None,
+            icon_data_uri: None,
+            symbol: None,
+            snippet: None,
+            has_preview: true,
+            highlight_ranges: Vec::new(),
+        }];
+        core.selected_index = 0;
+        let inline_effs = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+        assert!(
+            inline_effs.iter().any(|e| matches!(
+                e,
+                HostEffect::StartPreviewRender {
+                    floating: false,
+                    ..
+                }
+            )),
+            "{name} should trigger inline StartPreviewRender"
+        );
+        let _ = core.handle_ui_message(UiToHost::CloseInlinePreview);
+
+        let float_effs = core.handle_ui_message(UiToHost::OpenFloatingPreview);
+        assert!(
+            float_effs
+                .iter()
+                .any(|e| matches!(e, HostEffect::StartPreviewRender { floating: true, .. })),
+            "{name} should trigger floating StartPreviewRender"
+        );
+        let _ = core.handle_ui_message(UiToHost::CloseInlinePreview);
+        let _ = core.handle_ui_message(UiToHost::CloseFloatingPreview);
+    }
+    core.results = vec![ResultRow {
+        id: "dir-row".to_string(),
+        title: "DocsFolder".to_string(),
+        subtitle: temp.0.display().to_string(),
+        path: Some(sample_dir.display().to_string()),
+        kind: ResultKind::File,
+        availability: Some("local".to_string()),
+        category_badge: Some("Folder".to_string()),
+        icon_data_uri: None,
+        symbol: Some("folder".to_string()),
+        snippet: None,
+        has_preview: true,
+        highlight_ranges: Vec::new(),
+    }];
+    core.selected_index = 0;
+    assert!(
+        core.handle_ui_message(UiToHost::ToggleInlinePreview)
+            .iter()
+            .any(|e| matches!(
+                e,
+                HostEffect::StartPreviewRender {
+                    floating: false,
+                    ..
+                }
+            ))
+    );
+    let _ = core.handle_ui_message(UiToHost::CloseInlinePreview);
+
+    // 2. SetExplorerQuicklookEnabled emits SyncQuickLookHook(enabled).
+    let hook_off = core.handle_ui_message(UiToHost::SetExplorerQuicklookEnabled { enabled: false });
+    assert!(
+        hook_off
+            .iter()
+            .any(|e| matches!(e, HostEffect::SyncQuickLookHook(false)))
+    );
+    let hook_on = core.handle_ui_message(UiToHost::SetExplorerQuicklookEnabled { enabled: true });
+    assert!(
+        hook_on
+            .iter()
+            .any(|e| matches!(e, HostEffect::SyncQuickLookHook(true)))
+    );
+
+    // 3. Explorer QuickLook opens floating window immediately on Loading/Unavailable/Downloading/Ready
+    //    with from_explorer=true, without setting InlinePreview overlay.
+    let iso_path = sample_dir.join("disk.iso");
+    let ql_iso = core.open_explorer_quicklook_preview(iso_path.display().to_string());
+    assert!(core.floating_preview_open());
+    assert!(core.floating_preview_from_explorer());
+    assert!(matches!(core.overlay, OverlayState::None));
+    assert!(ql_iso.iter().any(|e| matches!(
+        e,
+        HostEffect::ShowFloatingPreview(PreviewUiState::Unavailable { .. })
+    )));
+    assert!(ql_iso.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::FloatingPreviewUpdate {
+            state: PreviewUiState::Unavailable { .. },
+            from_explorer: true,
+            ..
+        })
+    )));
+
+    let doc_path = sample_dir.join("report.pdf");
+    fs::write(&doc_path, b"%PDF-1.7\n").unwrap();
+    let ql_pdf = core.open_explorer_quicklook_preview(doc_path.display().to_string());
+    let render_gen = ql_pdf
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartPreviewRender {
+                generation,
+                floating: true,
+                allow_cloud_download: true,
+                ..
+            } => Some(*generation),
+            _ => None,
+        })
+        .expect("expected Explorer QuickLook StartPreviewRender");
+    assert!(ql_pdf.iter().any(|e| matches!(
+        e,
+        HostEffect::ShowFloatingPreview(PreviewUiState::Loading { .. })
+    )));
+    let ready_effs = core.handle_preview_render_completed(PreviewRenderResultMsg {
+        generation: render_gen,
+        path: doc_path.display().to_string(),
+        floating: true,
+        allow_cloud_download: true,
+        outcome: PreviewOutcome::Ready(crate::protocol::PreviewPayload {
+            title: "report.pdf".to_string(),
+            path: doc_path.display().to_string(),
+            format: "pdf".to_string(),
+            token: "tok".to_string(),
+            url: format!("{PREVIEW_ORIGIN}/doc/tok"),
+            csp_nonce: "nonce".to_string(),
+            viewport_height: 520,
+            match_count: 0,
+            sheet_names: Vec::new(),
+            active_sheet: 0,
+            current_page: 1,
+            total_pages: 3,
+        }),
+    });
+    assert!(ready_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::FloatingPreviewUpdate {
+            state: PreviewUiState::Ready(_),
+            from_explorer: true,
+            ..
+        })
+    )));
+    let page_effs = core.handle_ui_message(UiToHost::PreviewPdfPage { page: 2 });
+    assert!(page_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::StartPreviewRender {
+            path,
+            page: 2,
+            floating: true,
+            ..
+        } if path == &doc_path.display().to_string()
+    )));
+    let close_effs = core.handle_ui_message(UiToHost::CloseFloatingPreview);
+    assert!(
+        close_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::HideFloatingPreview))
+    );
+    assert!(!core.floating_preview_open());
+    assert!(!core.floating_preview_from_explorer());
+
+    // 4. TrayMenuState reflects locale, IndexStatusView, and available update version.
+    let idx_ready = crate::protocol::IndexStatusView {
+        ready: true,
+        total_items: 256,
+        documents: 42,
+        ..Default::default()
+    };
+    let upd_avail = UpdateStatusView {
+        state: "available".to_string(),
+        latest_version: Some("0.8.1".to_string()),
+        ..Default::default()
+    };
+    let tray_zh = build_tray_menu_state(true, &idx_ready, &upd_avail);
+    assert!(tray_zh.zh);
+    assert!(tray_zh.status_line.contains("256"));
+    assert_eq!(tray_zh.detail_line.as_deref(), Some("已索引正文 42 篇"));
+    assert_eq!(tray_zh.update_available_version.as_deref(), Some("0.8.1"));
+
+    let tray_en = build_tray_menu_state(
+        false,
+        &crate::protocol::IndexStatusView {
+            indexing_paused: true,
+            total_items: 10,
+            watcher_state: "failed".to_string(),
+            ..Default::default()
+        },
+        &UpdateStatusView::default(),
+    );
+    assert!(tray_en.status_line.contains("Indexing Paused"));
+    assert_eq!(tray_en.detail_line.as_deref(), Some("File watcher error"));
+    assert_eq!(tray_en.update_available_version, None);
+
+    // 5. New context actions: search_in_parent, pin_folder, clipboard actions, snippet actions.
+    let child_file = sample_dir.join("notes.txt");
+    fs::write(&child_file, b"hello").unwrap();
+    let parent_eff = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "search_in_parent".to_string(),
+        path: child_file.display().to_string(),
+    });
+    assert_eq!(
+        core.scope_stack.last().map(|s| s.path.as_str()),
+        Some(sample_dir.to_string_lossy().as_ref())
+    );
+    assert!(
+        parent_eff
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+    );
+
+    let pin_eff = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "pin_folder".to_string(),
+        path: sample_dir.display().to_string(),
+    });
+    assert!(
+        core.settings
+            .quick_switch_folders
+            .iter()
+            .any(|f| f.pinned && f.path == sample_dir.display().to_string())
+    );
+    assert!(pin_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast {
+            is_error: false,
+            ..
+        })
+    )));
+    let _unpin_eff = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "pin_folder".to_string(),
+        path: sample_dir.display().to_string(),
+    });
+    assert!(
+        !core
+            .settings
+            .quick_switch_folders
+            .iter()
+            .any(|f| f.path == sample_dir.display().to_string())
+    );
+
+    // Clipboard context actions: copy_clipboard, clipboard_toggle_pin, clipboard_save_snippet, clipboard_delete, clipboard_clear.
+    core.record_system_clipboard_change(
+        301,
+        false,
+        Some("first line\nsecond line".to_string()),
+        None,
+    );
+    core.record_system_clipboard_change(302, false, Some("another clip".to_string()), None);
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb ".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    assert!(core.results.len() >= 2);
+    core.selected_index = 0;
+    let first_id = core.results[0].id.clone();
+    let first_path_text = core.results[0].path.clone().unwrap_or_default();
+
+    let copy_cb = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "copy_clipboard".to_string(),
+        path: first_path_text.clone(),
+    });
+    assert!(copy_cb.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText { text, .. } if text == "another clip"
+    )));
+
+    let _ = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "clipboard_toggle_pin".to_string(),
+        path: first_path_text.clone(),
+    });
+    assert!(core.clipboard.get_item(&first_id).is_some_and(|i| i.pinned));
+
+    let save_snip = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "clipboard_save_snippet".to_string(),
+        path: first_path_text,
+    });
+    assert!(save_snip.iter().any(|e| matches!(
+        e,
+        HostEffect::OpenSettingsWindow(Some(tab)) if tab == "snippets"
+    )));
+    assert_eq!(
+        core.settings_snapshot().pending_snippet_prefill.as_deref(),
+        Some("another clip")
+    );
+
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb ".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    let unpinned_idx = core
+        .results
+        .iter()
+        .position(|r| r.id != first_id)
+        .expect("second unpinned clipboard row");
+    core.selected_index = unpinned_idx;
+    let unpinned_id = core.results[unpinned_idx].id.clone();
+    let _ = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "clipboard_delete".to_string(),
+        path: "first line\nsecond line".to_string(),
+    });
+    assert!(core.clipboard.get_item(&unpinned_id).is_none());
+
+    core.record_system_clipboard_change(303, false, Some("temp unpinned".to_string()), None);
+    let _ = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "clipboard_clear".to_string(),
+        path: String::new(),
+    });
+    assert!(core.clipboard.get_item(&first_id).is_some());
+    assert_eq!(core.clipboard.items.len(), 1);
+
+    // Snippet context actions: copy_snippet, toggle_snippet_pin, manage_snippets.
+    let _ = core.handle_ui_message(UiToHost::SaveSnippet {
+        id: None,
+        title: "Greeting".to_string(),
+        alias: "!hi".to_string(),
+        content: "Hello on {{date}}".to_string(),
+        pinned_to_home: false,
+    });
+    let snip_id = core.snippets.all_views()[0].id.clone();
+    let copy_snip = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "copy_snippet".to_string(),
+        path: snip_id.clone(),
+    });
+    assert!(copy_snip.iter().any(|e| matches!(
+            e,
+            HostEffect::CopyText { text, .. } if text.starts_with("Hello on ") && !text.contains("{{date}}")
+        )));
+
+    let _ = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "toggle_snippet_pin".to_string(),
+        path: snip_id.clone(),
+    });
+    assert!(
+        core.snippets
+            .get(&snip_id)
+            .is_some_and(|s| s.pinned_to_home)
+    );
+
+    let manage_eff = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "manage_snippets".to_string(),
+        path: snip_id,
+    });
+    assert!(manage_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::OpenSettingsWindow(Some(tab)) if tab == "snippets"
+    )));
+}
+
+#[test]
+fn inline_preview_selection_move_debounces_and_syncs_state_on_non_file_row() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let f1 = temp.0.join("a.docx");
+    let f2 = temp.0.join("b.docx");
+    fs::write(&f1, b"dummy").unwrap();
+    fs::write(&f2, b"dummy").unwrap();
+
+    core.results = vec![
+        ResultRow {
+            id: "f1".to_string(),
+            kind: ResultKind::File,
+            title: "a.docx".to_string(),
+            subtitle: temp.0.display().to_string(),
+            path: Some(f1.display().to_string()),
+            availability: Some("local".to_string()),
+            category_badge: None,
+            icon_data_uri: None,
+            symbol: None,
+            snippet: None,
+            has_preview: true,
+            highlight_ranges: Vec::new(),
+        },
+        ResultRow {
+            id: "f2".to_string(),
+            kind: ResultKind::File,
+            title: "b.docx".to_string(),
+            subtitle: temp.0.display().to_string(),
+            path: Some(f2.display().to_string()),
+            availability: Some("local".to_string()),
+            category_badge: None,
+            icon_data_uri: None,
+            symbol: None,
+            snippet: None,
+            has_preview: true,
+            highlight_ranges: Vec::new(),
+        },
+        ResultRow {
+            id: "app1".to_string(),
+            kind: ResultKind::App,
+            title: "Notepad".to_string(),
+            subtitle: "App".to_string(),
+            path: None,
+            availability: None,
+            category_badge: None,
+            icon_data_uri: None,
+            symbol: None,
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        },
+    ];
+    core.selected_index = 0;
+
+    // Direct Ctrl+Y toggle uses debounce_ms = 0 (instant open).
+    let open_effs = core.handle_ui_message(UiToHost::ToggleInlinePreview);
+    assert!(open_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::StartPreviewRender {
+            floating: false,
+            debounce_ms: 0,
+            ..
+        }
+    )));
+
+    // ArrowDown to next file uses debounce_ms > 0 to coalesce rapid Word switching.
+    let move_effs = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+    assert!(move_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::StartPreviewRender {
+            floating: false,
+            debounce_ms: 75,
+            ..
+        }
+    )));
+
+    // ArrowDown onto a non-file row emits Hidden + StateUpdate + ResizePanel so UI never spins.
+    let non_file_effs = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+    assert!(non_file_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::InlinePreviewUpdate {
+            state: PreviewUiState::Hidden
+        })
+    )));
+    assert!(
+        non_file_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+    );
+    assert!(
+        non_file_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::ResizePanel))
+    );
+}
+
+#[test]
+fn m5_rag_scoped_qa_emits_citations_and_citation_preview_jumps_to_pdf_page() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let project = temp.0.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let pdf_path = project.join("manual.pdf");
+    std::fs::write(&pdf_path, b"%PDF-1.4\n").unwrap();
+    let pdf_str = pdf_path.to_string_lossy().into_owned();
+    let pdf_norm = pdf_str.to_lowercase();
+
+    let mut core = make_host_core(&temp.0);
+    let db_path = core.engine.db_path().to_path_buf();
+    let _ = lumen::scan(
+        &db_path,
+        &lumen::Scope {
+            roots: vec![project.clone()],
+            ..Default::default()
+        },
+    );
+    let writer = rusqlite::Connection::open(&db_path).unwrap();
+    let p1 = "Overview page.\n";
+    let p2 = "Warranty page: battery replacement is covered for 24 months.\n";
+    let full = format!("{p1}{p2}");
+    let full_norm = full.to_lowercase();
+    writer
+            .execute(
+                "INSERT OR REPLACE INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                 VALUES(999,?1,'manual.pdf','file','local','manual.pdf','','',?2,500)",
+                rusqlite::params![pdf_str, pdf_norm],
+            )
+            .unwrap();
+    writer
+        .execute(
+            "INSERT OR REPLACE INTO document(id,body,normalized) VALUES(999,?1,?2)",
+            rusqlite::params![full, full_norm],
+        )
+        .unwrap();
+    writer
+        .execute(
+            "INSERT INTO content_fts(rowid,body) VALUES(999,?1)",
+            rusqlite::params![full_norm],
+        )
+        .unwrap();
+    writer
+            .execute(
+                "CREATE TABLE IF NOT EXISTS pdf_page(document_id INTEGER NOT NULL, page INTEGER NOT NULL, start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, PRIMARY KEY(document_id, page))",
+                [],
+            )
+            .unwrap();
+    writer
+        .execute(
+            "INSERT OR REPLACE INTO pdf_page VALUES(999,1,0,?1),(999,2,?1,?2)",
+            rusqlite::params![p1.len() as u32, full.len() as u32],
+        )
+        .unwrap();
+    drop(writer);
+
+    core.settings
+        .ai_providers
+        .push(crate::settings::AiProviderConfig {
+            id: "local-test".to_string(),
+            name: "Local Test".to_string(),
+            base_url: "http://127.0.0.1:8000/v1".to_string(),
+            model: "qwen3".to_string(),
+            api_format: "openai_chat".to_string(),
+        });
+    core.settings.active_ai_provider_id = Some("local-test".to_string());
+    core.scope_stack.push(ScopeBreadcrumb {
+        path: project.to_string_lossy().into_owned(),
+        name: "project".to_string(),
+    });
+
+    let effs = core.handle_ui_message(UiToHost::RunAiPrompt {
+        mode: "qa".to_string(),
+        text: "How long is battery replacement warranty?".to_string(),
+        target_lang: None,
+    });
+    let found = effs.iter().find_map(|e| match e {
+        HostEffect::StartAiPrompt {
+            grounded_context,
+            citations,
+            rag_notice,
+            ..
+        } => Some((
+            grounded_context.clone(),
+            citations.clone(),
+            rag_notice.clone(),
+        )),
+        _ => None,
+    });
+    let (grounded, citations, notice) = found.expect("must emit StartAiPrompt");
+    assert!(
+        grounded
+            .as_deref()
+            .unwrap_or("")
+            .contains("[1] manual.pdf (P.2)")
+    );
+    assert_eq!(citations.len(), 1);
+    assert_eq!(citations[0].pdf_page, Some(2));
+    assert!(notice.is_some());
+
+    let preview_effs = core.handle_ui_message(UiToHost::OpenCitationPreview {
+        path: citations[0].path.clone(),
+        query: "battery replacement".to_string(),
+        pdf_page: citations[0].pdf_page,
+    });
+    assert!(preview_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::StartPreviewRender {
+            path,
+            page: 2,
+            floating: false,
+            allow_cloud_download: false,
+            ..
+        } if *path == pdf_str
+    )));
+    assert!(
+        core.ai_card_open,
+        "AI card remains open beside citation inline preview"
+    );
+
+    // End-to-end UI flow: push_folder_scope -> query_changed("qa ...") -> activate(0)
+    // must route to `ai:qa`, skip Lane 2 file search, and retrieve local files even in
+    // an UNINDEXED folder with a summary question.
+    let unindexed = temp.0.join("notes-unindexed");
+    fs::create_dir_all(&unindexed).unwrap();
+    fs::write(
+        unindexed.join("plan.md"),
+        "Sprint 9 goal: ship zero-hydration folder RAG Q&A on Windows and macOS.",
+    )
+    .unwrap();
+    core.ai_card_open = false;
+    core.overlay = OverlayState::None;
+    core.scope_stack.clear();
+    let _ = core.handle_ui_message(UiToHost::PushFolderScope {
+        path: unindexed.to_string_lossy().into_owned(),
+        name: "notes-unindexed".to_string(),
+    });
+    let scope_stack = core.scope_stack.clone();
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "qa ".to_string(),
+        scope_stack: scope_stack.clone(),
+        mode: None,
+    });
+    assert_eq!(core.results.len(), 1);
+    assert_eq!(core.results[0].id, "ai:qa");
+    assert!(
+        core.results[0].title.contains("notes-unindexed"),
+        "scoped bare qa title should mention folder name: {:?}",
+        core.results[0].title
+    );
+
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "qa 总结一下这个目录的核心内容".to_string(),
+        scope_stack: scope_stack.clone(),
+        mode: None,
+    });
+    assert_eq!(core.results.len(), 1);
+    assert_eq!(core.results[0].id, "ai:qa");
+    assert!(
+        crate::search::plan_lane2_query(
+            &crate::search::QueryState {
+                query: "qa 总结一下这个目录的核心内容".to_string(),
+                scope_stack,
+                mode: None,
+            },
+            &core.settings,
+            None
+        )
+        .is_none(),
+        "Lane 2 file search must not run for folder-scoped qa queries"
+    );
+
+    let activate_effs = core.handle_ui_message(UiToHost::Activate {
+        index: 0,
+        alternate: false,
+    });
+    let (unidx_grounded, unidx_cites) = activate_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartAiPrompt {
+                grounded_context,
+                citations,
+                ..
+            } => Some((grounded_context.clone(), citations.clone())),
+            _ => None,
+        })
+        .expect("activating scoped ai:qa row must emit StartAiPrompt");
+    assert_eq!(unidx_cites.len(), 1);
+    assert_eq!(unidx_cites[0].name, "plan.md");
+    assert!(
+        unidx_grounded
+            .as_deref()
+            .unwrap_or("")
+            .contains("zero-hydration folder RAG")
+    );
+
+    // Folder with only scanned PDF (empty text layer) + image yields a directory inventory citation
+    // and clicking the citation opens the folder instead of failing preview.
+    let media_dir = temp.0.join("scanned-rag-dir");
+    fs::create_dir_all(&media_dir).unwrap();
+    fs::write(media_dir.join("scan-cert.pdf"), b"%PDF-1.4\n%%EOF\n").unwrap();
+    fs::write(media_dir.join("photo.jpg"), b"\xff\xd8\xff\xd9").unwrap();
+    core.ai_card_open = false;
+    core.scope_stack.clear();
+    let _ = core.handle_ui_message(UiToHost::PushFolderScope {
+        path: media_dir.to_string_lossy().into_owned(),
+        name: "scanned-rag-dir".to_string(),
+    });
+    let inv_effs = core.handle_ui_message(UiToHost::RunAiPrompt {
+        mode: "qa".to_string(),
+        text: "总结一下目录内容".to_string(),
+        target_lang: None,
+    });
+    let (inv_grounded, inv_cites) = inv_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartAiPrompt {
+                grounded_context,
+                citations,
+                ..
+            } => Some((grounded_context.clone(), citations.clone())),
+            _ => None,
+        })
+        .expect("scanned/image folder RAG must emit StartAiPrompt");
+    assert_eq!(inv_cites.len(), 1);
+    assert_eq!(inv_cites[0].name, "scanned-rag-dir");
+    assert!(
+        inv_grounded
+            .as_deref()
+            .unwrap_or("")
+            .contains("scan-cert.pdf")
+    );
+    let dir_click_effs = core.handle_ui_message(UiToHost::OpenCitationPreview {
+        path: inv_cites[0].path.clone(),
+        query: "总结一下目录内容".to_string(),
+        pdf_page: None,
+    });
+    assert!(
+        dir_click_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::PerformShellAction { action_id, .. } if action_id == "open"
+        )),
+        "clicking a directory inventory citation must open the folder"
+    );
+
+    // Empty folder yields an explicit rag_notice rather than silent fallback.
+    let empty_dir = temp.0.join("empty-rag-dir");
+    fs::create_dir_all(&empty_dir).unwrap();
+    core.ai_card_open = false;
+    core.scope_stack.clear();
+    let _ = core.handle_ui_message(UiToHost::PushFolderScope {
+        path: empty_dir.to_string_lossy().into_owned(),
+        name: "empty-rag-dir".to_string(),
+    });
+    let empty_effs = core.handle_ui_message(UiToHost::RunAiPrompt {
+        mode: "qa".to_string(),
+        text: "总结一下".to_string(),
+        target_lang: None,
+    });
+    let empty_notice = empty_effs.iter().find_map(|e| match e {
+        HostEffect::StartAiPrompt {
+            grounded_context,
+            citations,
+            rag_notice,
+            ..
+        } => {
+            assert!(grounded_context.is_none());
+            assert!(citations.is_empty());
+            rag_notice.clone()
+        }
+        _ => None,
+    });
+    assert!(
+        empty_notice
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "empty folder RAG must surface an explicit notice"
+    );
+}
+
+#[test]
+fn issue_31_run_as_admin_context_menu_dispatch_and_placeholder_guard() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let ps_path = r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Windows PowerShell\Windows PowerShell.lnk";
+    core.results = vec![ResultRow {
+        id: "app:powershell".to_string(),
+        kind: ResultKind::App,
+        title: "Windows PowerShell".to_string(),
+        subtitle: "App".to_string(),
+        path: Some(ps_path.to_string()),
+        category_badge: Some("App".to_string()),
+        availability: None,
+        icon_data_uri: None,
+        symbol: None,
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    }];
+    core.selected_index = 0;
+
+    let menu = core.handle_ui_message(UiToHost::OpenContextMenuAt { index: 0 });
+    assert!(
+            menu.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+                    if items.iter().any(|i| i.id == "run_as_admin" && i.shortcut.as_deref() == Some("Ctrl+Shift+Enter"))
+            )),
+            "right-clicking PowerShell app must expose run_as_admin context action"
+        );
+
+    let run_effs = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "run_as_admin".to_string(),
+        path: ps_path.to_string(),
+    });
+    assert!(
+        run_effs.iter().any(|e| matches!(e, HostEffect::HidePanel)),
+        "run_as_admin must hide the launcher panel before UAC"
+    );
+    assert!(
+        run_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::PerformShellAction { action_id, path }
+                if action_id == "run_as_admin" && path == ps_path
+        )),
+        "run_as_admin must dispatch PerformShellAction(run_as_admin)"
+    );
+
+    // Online-only cloud placeholder executable MUST be blocked with an error toast, never hydrated.
+    let cloud_exe = r"C:\Users\alice\OneDrive\setup.exe";
+    core.results = vec![ResultRow {
+        id: cloud_exe.to_string(),
+        kind: ResultKind::File,
+        title: "setup.exe".to_string(),
+        subtitle: r"C:\Users\alice\OneDrive".to_string(),
+        path: Some(cloud_exe.to_string()),
+        category_badge: Some("File".to_string()),
+        availability: Some("placeholder".to_string()),
+        icon_data_uri: None,
+        symbol: None,
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    }];
+    core.selected_index = 0;
+    let blocked = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "run_as_admin".to_string(),
+        path: cloud_exe.to_string(),
+    });
+    assert!(
+        !blocked
+            .iter()
+            .any(|e| matches!(e, HostEffect::PerformShellAction { .. })),
+        "cloud placeholder executable must never trigger PerformShellAction(run_as_admin)"
+    );
+    assert!(
+        blocked.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )),
+        "blocked placeholder run_as_admin must surface an error toast"
+    );
+}
+
+#[test]
+fn pr42_open_in_ai_lazy_submenu_back_and_copy_path_dispatch() {
+    let root = std::env::temp_dir().join(format!("lumen-pr42-ai-submenu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let project_dir = root.join("demo-project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let readme = project_dir.join("README.md");
+    std::fs::write(&readme, b"# demo\n").unwrap();
+
+    let mut core = make_host_core(&root);
+    core.settings.locale = Some("zh-Hans".to_string());
+    core.locale = "zh-Hans".to_string();
+    let readme_str = readme.to_string_lossy().into_owned();
+    core.results = vec![ResultRow {
+        id: readme_str.clone(),
+        kind: ResultKind::File,
+        title: "README.md".to_string(),
+        subtitle: project_dir.to_string_lossy().into_owned(),
+        path: Some(readme_str.clone()),
+        category_badge: Some("Markdown".to_string()),
+        availability: None,
+        icon_data_uri: None,
+        symbol: None,
+        snippet: None,
+        has_preview: true,
+        highlight_ranges: Vec::new(),
+    }];
+    core.selected_index = 0;
+
+    // 1. Main Ctrl+K menu shows a single lazy `open_in_ai_menu` entry instead of bloating top-level rows.
+    let main_menu = core.handle_ui_message(UiToHost::OpenContextMenuAt { index: 0 });
+    assert!(
+        main_menu.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+                if items.iter().any(|i| i.id == "open_in_ai_menu" && i.label == "在 AI 工具中打开…")
+                    && !items.iter().any(|i| i.id.starts_with("open_in_ai:"))
+        )),
+        "main context menu must show a single lazy open_in_ai_menu entry"
+    );
+
+    // 2. Activating `open_in_ai_menu` opens the secondary menu with `← 返回` at index 0.
+    let sub_menu = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "open_in_ai_menu".to_string(),
+        path: readme_str.clone(),
+    });
+    assert!(
+        sub_menu.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+                if items.first().is_some_and(|i| i.id == "open_in_ai_back" && i.label == "← 返回")
+        )),
+        "open_in_ai_menu must open secondary menu starting with ← 返回"
+    );
+
+    // 3. Activating `open_in_ai_back` restores the original main context menu.
+    let back_menu = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "open_in_ai_back".to_string(),
+        path: readme_str.clone(),
+    });
+    assert!(
+        back_menu.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+                if items.iter().any(|i| i.id == "open_in_ai_menu")
+        )),
+        "open_in_ai_back must restore main context menu"
+    );
+
+    // 4. Desktop copy-path AI client (`antigravity-app`) copies parent directory via internal CopyText + dispatches shell action.
+    let launch_effs = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "open_in_ai:antigravity-app".to_string(),
+        path: readme_str.clone(),
+    });
+    assert!(
+        launch_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::CopyText { text, .. }
+                if text.as_str() == project_dir.to_string_lossy().as_ref()
+        )),
+        "copy-path desktop AI tool must copy target parent directory via internal CopyText"
+    );
+    assert!(
+        launch_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::PerformShellAction { action_id, path }
+                if action_id == "open_in_ai:antigravity-app" && path.as_str() == readme_str.as_str()
+        )),
+        "open_in_ai:antigravity-app must dispatch PerformShellAction"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn per_monitor_panel_positions_restore_resize_and_reset_isolated() {
+    let root = std::env::temp_dir().join(format!("lumen-win-pos-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut core = make_host_core(&root);
+    let mon1 = r"display:\\.\DISPLAY1";
+    let mon2 = r"display:\\.\DISPLAY2";
+
+    let save1 = core.save_panel_position(mon1, 120, 160);
+    assert!(save1.is_empty());
+    let save2 = core.save_panel_position(mon2, 2240, 210);
+    assert!(save2.is_empty());
+
+    assert_eq!(core.saved_panel_position(mon1), Some((120, 160)));
+    assert_eq!(core.saved_panel_position(mon2), Some((2240, 210)));
+
+    // Restoring clamps saved positions safely inside target monitor work area.
+    assert_eq!(
+        compute_restored_panel_rect((0, 0, 1920, 1040), Some((120, 160)), (680, 400), 96),
+        (120, 160, 680, 400)
+    );
+    assert_eq!(
+        compute_restored_panel_rect((1920, 0, 3840, 1040), Some((5000, 210)), (680, 400), 96),
+        (3840 - 680, 210, 680, 400)
+    );
+
+    // Resizing from 680 -> 860 preserves dragged horizontal center and clamps inside rcWork.
+    // Center = 120 + 680 / 2 = 460 -> new left = 460 - 860 / 2 = 30.
+    assert_eq!(
+        compute_resized_window_rect((0, 0, 1920, 1040), Some((120, 160, 680)), (860, 460), 96),
+        (30, 160, 860, 460)
+    );
+    // Dragged near left edge (x=20): center = 360 -> 360 - 430 = -70 -> clamps to work.left (0).
+    assert_eq!(
+        compute_resized_window_rect((0, 0, 1920, 1040), Some((20, 160, 680)), (860, 460), 96),
+        (0, 160, 860, 460)
+    );
+    // Shrinking back from 860 -> 680 preserves center around x + 430.
+    assert_eq!(
+        compute_resized_window_rect((0, 0, 1920, 1040), Some((30, 160, 860)), (680, 400), 96),
+        (120, 160, 680, 400)
+    );
+
+    // Resetting mon1 leaves mon2 untouched and persists cleanly.
+    let _ = core.clear_panel_position(mon1);
+    assert_eq!(core.saved_panel_position(mon1), None);
+    assert_eq!(core.saved_panel_position(mon2), Some((2240, 210)));
+    let reloaded = WinSettings::load(root.join("settings.json").as_path()).unwrap();
+    assert!(!reloaded.saved_panel_positions.contains_key(mon1));
+    assert_eq!(
+        reloaded.saved_panel_positions.get(mon2),
+        Some(&SavedPanelPosition { x: 2240, y: 210 })
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn start_file_drag_blocks_cloud_placeholder_and_allows_resident_file() {
+    let root = std::env::temp_dir().join(format!("lumen-win-drag-core-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let local_file = root.join("design.pdf");
+    std::fs::write(&local_file, b"%PDF-1.4\n").unwrap();
+    let cloud_file = root.join("cloud-spec.pdf");
+    std::fs::write(&cloud_file, b"stub").unwrap();
+
+    let mut core = make_host_core(&root);
+    core.results = vec![
+        ResultRow {
+            id: "local-1".to_string(),
+            title: "design.pdf".to_string(),
+            subtitle: root.to_string_lossy().into_owned(),
+            path: Some(local_file.to_string_lossy().into_owned()),
+            kind: ResultKind::File,
+            availability: Some("local".to_string()),
+            category_badge: Some("PDF".to_string()),
+            icon_data_uri: None,
+            symbol: Some("doc".to_string()),
+            snippet: None,
+            has_preview: true,
+            highlight_ranges: Vec::new(),
+        },
+        ResultRow {
+            id: "cloud-1".to_string(),
+            title: "cloud-spec.pdf".to_string(),
+            subtitle: root.to_string_lossy().into_owned(),
+            path: Some(cloud_file.to_string_lossy().into_owned()),
+            kind: ResultKind::File,
+            availability: Some("placeholder".to_string()),
+            category_badge: Some("Cloud".to_string()),
+            icon_data_uri: None,
+            symbol: Some("doc".to_string()),
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        },
+    ];
+
+    let ok_effs = core.handle_ui_message(UiToHost::StartFileDrag { index: 0 });
+    assert!(
+        ok_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::StartFileDrag { path } if path == &local_file)),
+        "resident file must emit HostEffect::StartFileDrag"
+    );
+
+    let cloud_effs = core.handle_ui_message(UiToHost::StartFileDrag { index: 1 });
+    assert!(
+        !cloud_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::StartFileDrag { .. })),
+        "cloud placeholder MUST NOT emit StartFileDrag"
+    );
+    assert!(cloud_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn migration_bundle_imports_and_exports_custom_quicklinks_roundtrip() {
+    let root = std::env::temp_dir().join(format!("lumen-win-mig-ql-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut core = make_host_core(&root);
+    let import_path = root.join("raycast-quicklinks.json");
+    std::fs::write(
+        &import_path,
+        r#"[
+              {"name":"Rust Docs","link":"https://docs.rs/?q={query}","keyword":"rs"},
+              {"name":"Bad JS","link":"javascript:alert(1)","keyword":"evil"}
+            ]"#,
+    )
+    .unwrap();
+
+    let effs = core.handle_ui_message(UiToHost::ImportMigration {
+        path: Some(import_path.to_string_lossy().into_owned()),
+    });
+    assert!(
+        effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { message, is_error: false })
+                if message.contains("1 quicklinks") || message.contains("1 条快捷")
+        )),
+        "toast was: {effs:?}"
+    );
+    assert_eq!(core.settings.custom_quicklinks.len(), 1);
+    assert_eq!(core.settings.custom_quicklinks[0].keyword, "rs");
+
+    let export_path = root.join("exported-bundle.json");
+    let exp_effs = core.handle_ui_message(UiToHost::ExportConfigBundle {
+        path: Some(export_path.to_string_lossy().into_owned()),
+    });
+    assert!(exp_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast {
+            is_error: false,
+            ..
+        })
+    )));
+    let exported = lumen::migrate::import_auto(&export_path).expect("parse exported bundle");
+    assert_eq!(exported.quicklinks.len(), 1);
+    assert_eq!(exported.quicklinks[0].keyword, "rs");
+    assert_eq!(
+        exported.quicklinks[0].url_template,
+        "https://docs.rs/?q={query}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pi_agent_host_core_sessions_memory_skills_promote_and_ai_command() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // 1. Unified `ai` command resolves identically to `qa` alias.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "ai inspect current workspace".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    assert!(
+        core.results.iter().any(|r| r.id == "ai:qa"),
+        "`ai <prompt>` must present the ai:qa command row"
+    );
+
+    // 2. Saving a provider with Anthropic Messages format propagates into active_agent_provider.
+    let _ = core.handle_ui_message(UiToHost::SaveAiProvider {
+        id: Some("claude-local".to_string()),
+        name: "Anthropic Proxy".to_string(),
+        base_url: "http://127.0.0.1:8787/v1".to_string(),
+        model: "claude-test".to_string(),
+        api_format: Some("anthropic_messages".to_string()),
+        api_key: Some("sk-ant-test".to_string()),
+        clear_api_key: false,
+        set_active: true,
+    });
+    let active = core
+        .active_agent_provider()
+        .expect("active_agent_provider should resolve");
+    assert_eq!(
+        active.api_format,
+        lumen::agent::types::ProviderApiFormat::AnthropicMessages
+    );
+    assert_eq!(active.api_key.as_deref(), Some("sk-ant-test"));
+
+    // 3. OpenAgentWindow emits HostEffect::OpenAgentWindow.
+    let open_effs = core.handle_ui_message(UiToHost::OpenAgentWindow {
+        initial_prompt: None,
+    });
+    assert!(
+        open_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::OpenAgentWindow { .. }))
+    );
+
+    // 4. Transparent file-based MEMORY.md and skills/*.md roundtrip via AgentRpc.
+    let save_mem = core.handle_ui_message(UiToHost::AgentRpc {
+        request_id: "r-mem".to_string(),
+        payload_json: serde_json::json!({
+            "op": "save_memory",
+            "content": "- Prefer ripgrep and concise Chinese summaries"
+        })
+        .to_string(),
+    });
+    assert!(save_mem.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToAgent(HostToUi::AgentRpcReply { request_id, error: None, .. })
+            if request_id == "r-mem"
+    )));
+    let get_mem = core.handle_ui_message(UiToHost::AgentRpc {
+        request_id: "r-mem-get".to_string(),
+        payload_json: serde_json::json!({ "op": "get_memory" }).to_string(),
+    });
+    assert!(get_mem.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToAgent(HostToUi::AgentRpcReply {
+            request_id,
+            result_json: Some(raw),
+            error: None
+        }) if request_id == "r-mem-get" && raw.contains("ripgrep")
+    )));
+
+    let save_skill = core.handle_ui_message(UiToHost::AgentRpc {
+        request_id: "r-skill".to_string(),
+        payload_json: serde_json::json!({
+            "op": "save_skill",
+            "slug": "rust-check",
+            "title": "Rust Check",
+            "description": "Run fmt and clippy",
+            "body": "Run cargo fmt --check && cargo clippy."
+        })
+        .to_string(),
+    });
+    assert!(save_skill.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToAgent(HostToUi::AgentRpcReply { request_id, error: None, .. })
+            if request_id == "r-skill"
+    )));
+
+    // 5. PromoteQaToAgent persists transient snapshot into agent.db and opens AI window.
+    core.set_last_transient_qa(Some(lumen::agent::types::TransientTurnSnapshot {
+        prompt: "Summarize project structure".to_string(),
+        answer: "The workspace contains src/, app/, and windows/.".to_string(),
+        workspace_dir: Some(temp.0.to_string_lossy().into_owned()),
+        provider_id: Some("claude-local".to_string()),
+        model_id: Some("claude-test".to_string()),
+        citations: Vec::new(),
+        tool_runs: Vec::new(),
+    }));
+    let promote_effs = core.handle_ui_message(UiToHost::PromoteQaToAgent);
+    assert!(
+        promote_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::OpenAgentWindow {
+                select_session_id: Some(_),
+                ..
+            }
+        )),
+        "PromoteQaToAgent must open the AI window with the promoted session_id"
+    );
+    let list_sess = core.handle_ui_message(UiToHost::AgentRpc {
+        request_id: "r-sess".to_string(),
+        payload_json: serde_json::json!({ "op": "list_sessions" }).to_string(),
+    });
+    assert!(list_sess.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToAgent(HostToUi::AgentRpcReply {
+            request_id,
+            result_json: Some(raw),
+            error: None
+        }) if request_id == "r-sess" && raw.contains("Summarize project structure")
+    )));
+
+    // 6. AgentSetApprovalPolicy, AgentSetThinkingLevel, and AgentSelectModel persist and surface in AgentInitState.
+    let _ = core.handle_ui_message(UiToHost::AgentSetApprovalPolicy {
+        policy: "auto_all".to_string(),
+    });
+    let _ = core.handle_ui_message(UiToHost::AgentSetThinkingLevel {
+        level: "off".to_string(),
+    });
+    let _ = core.handle_ui_message(UiToHost::AgentSelectModel {
+        provider_id: Some("claude-local".to_string()),
+        model_override: Some("claude-opus".to_string()),
+    });
+    assert_eq!(core.settings.agent_approval_policy, "auto_all");
+    assert_eq!(core.settings.agent_thinking_level, "off");
+    assert_eq!(core.active_agent_provider().unwrap().model, "claude-opus");
+    let ready_effs = core.handle_ui_message(UiToHost::AgentWindowReady);
+    assert!(ready_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToAgent(HostToUi::AgentInitState {
+            approval_policy,
+            thinking_level,
+            selected_provider_id,
+            selected_model_override,
+            ..
+        }) if approval_policy == "auto_all"
+            && thinking_level == "off"
+            && selected_provider_id.as_deref() == Some("claude-local")
+            && selected_model_override.as_deref() == Some("claude-opus")
+    )));
+
+    core.shutdown_agent_runtime();
+}
+
+#[test]
+fn script_argument_prompt_emits_resize_panel_and_expands_height() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let script_dir = temp.0.join("scripts");
+    std::fs::create_dir_all(&script_dir).unwrap();
+    std::fs::write(
+            script_dir.join("greet.ps1"),
+            "# @lumen.title Greet User\n# @lumen.alias greet\n# @lumen.argument1 Name\nWrite-Output $args[0]\n",
+        )
+        .unwrap();
+    core.update_scripts_catalog(ScriptCatalog::scan(Some(&script_dir)));
+
+    let base_h = core.current_logical_size().1;
+    let script_id = core.scripts.entries()[0].id.clone();
+    let effects = core.handle_run_script(&script_id);
+    assert!(
+        effects.iter().any(|e| matches!(e, HostEffect::ResizePanel)),
+        "ScriptArgumentPrompt must emit HostEffect::ResizePanel"
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ScriptArgumentPrompt { .. })
+    )));
+    let prompt_h = core.current_logical_size().1;
+    assert!(
+        prompt_h >= base_h,
+        "panel logical height should accommodate ScriptArgumentPrompt ({prompt_h} >= {base_h})"
+    );
+}
+
+#[test]
+fn state_update_rewrites_png_data_uris_to_virtual_icon_urls() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let png_bytes = build_minimal_png(4, 4);
+    let data_uri = format!(
+        "data:image/png;base64,{}",
+        lumen_domain::crypto::base64_encode(&png_bytes)
+    );
+    core.results.push(ResultRow {
+        id: "app:virtual-icon-test".to_string(),
+        title: "Test App".to_string(),
+        subtitle: "C:\\Apps\\Test.exe".to_string(),
+        path: Some("C:\\Apps\\Test.exe".to_string()),
+        kind: ResultKind::App,
+        availability: None,
+        category_badge: None,
+        icon_data_uri: Some(data_uri),
+        symbol: None,
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    });
+
+    let HostToUi::StateUpdate { results, .. } = core.state_update_message() else {
+        panic!("expected StateUpdate");
+    };
+    let row = results
+        .iter()
+        .find(|r| r.id == "app:virtual-icon-test")
+        .expect("row present");
+    let icon_url = row.icon_data_uri.as_deref().expect("virtual icon url");
+    assert!(
+        icon_url.starts_with(&format!("{PREVIEW_ORIGIN}/icon/")),
+        "expected virtual icon URL, got {icon_url}"
+    );
+    let resp =
+        crate::webview::resolve_virtual_request_lazy(icon_url, None, &core.preview_registry());
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, png_bytes);
+}

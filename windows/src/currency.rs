@@ -1,233 +1,28 @@
 //! Offline fallback and WinHTTP-refreshed currency exchange rates.
+//!
+//! Delegates snapshot parsing and 31-currency math to [`lumen_domain::calc`] and
+//! HTTPS transport to [`crate::winhttp`].
 
 use crate::security::write_private_atomic;
-use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use crate::winhttp::{WinHttpTimeouts, get_https_bytes};
+use anyhow::Result;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Upstream public exchange rate JSON endpoint (HTTPS only).
-pub const ENDPOINT_URL: &str = "https://open.er-api.com/v6/latest/USD";
-/// Maximum allowed response payload bytes (`256 KiB`).
-pub const MAX_RESPONSE_BYTES: usize = 262_144;
-/// Cache staleness window (`24` hours).
-pub const STALE_INTERVAL_SECS: u64 = 86_400;
+pub use lumen_domain::calc::{
+    CURRENCY_ENDPOINT_URL as ENDPOINT_URL, CURRENCY_STALE_INTERVAL_SECS as STALE_INTERVAL_SECS,
+    CurrencyRateSnapshot, MAX_CURRENCY_RESPONSE_BYTES as MAX_RESPONSE_BYTES, parse_open_er_json,
+};
 
 const REQUIRED_CODES: [&str; 4] = ["USD", "CNY", "EUR", "JPY"];
-
-/// Point-in-time USD-anchored currency exchange rate snapshot.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CurrencyRateSnapshot {
-    pub base: String,
-    pub rates: BTreeMap<String, f64>,
-    pub updated_date: String,
-    pub fetched_at_secs: u64,
-    pub is_fallback: bool,
-}
-
-impl Default for CurrencyRateSnapshot {
-    fn default() -> Self {
-        Self::fallback()
-    }
-}
-
-impl CurrencyRateSnapshot {
-    /// Returns the built-in 31-currency offline fallback snapshot matching macOS Lumen.
-    pub fn fallback() -> Self {
-        let mut rates = BTreeMap::new();
-        for (code, rate) in [
-            ("USD", 1.0),
-            ("CNY", 7.24),
-            ("HKD", 7.78),
-            ("TWD", 32.50),
-            ("MOP", 8.01),
-            ("JPY", 154.50),
-            ("EUR", 0.95),
-            ("GBP", 0.79),
-            ("KRW", 1405.0),
-            ("SGD", 1.34),
-            ("AUD", 1.54),
-            ("CAD", 1.40),
-            ("CHF", 0.88),
-            ("NZD", 1.70),
-            ("INR", 84.40),
-            ("THB", 34.60),
-            ("MYR", 4.46),
-            ("VND", 25380.0),
-            ("PHP", 58.70),
-            ("IDR", 15850.0),
-            ("RUB", 100.0),
-            ("BRL", 5.80),
-            ("MXN", 20.30),
-            ("SEK", 10.90),
-            ("NOK", 11.05),
-            ("DKK", 7.08),
-            ("PLN", 4.10),
-            ("TRY", 34.50),
-            ("ZAR", 18.10),
-            ("AED", 3.6725),
-            ("SAR", 3.75),
-        ] {
-            rates.insert(code.to_string(), rate);
-        }
-        Self {
-            base: "USD".to_string(),
-            rates,
-            updated_date: "Built-in".to_string(),
-            fetched_at_secs: 0,
-            is_fallback: true,
-        }
-    }
-
-    /// Converts `amount` from `from` ISO code to `to` ISO code using `self.rates`.
-    pub fn convert(&self, amount: f64, from: &str, to: &str) -> Option<f64> {
-        if !amount.is_finite() {
-            return None;
-        }
-        let from_code = from.to_ascii_uppercase();
-        let to_code = to.to_ascii_uppercase();
-        let from_rate = *self.rates.get(&from_code)?;
-        let to_rate = *self.rates.get(&to_code)?;
-        if !from_rate.is_finite() || from_rate <= 0.0 || !to_rate.is_finite() || to_rate <= 0.0 {
-            return None;
-        }
-        let converted = (amount / from_rate) * to_rate;
-        converted.is_finite().then_some(converted)
-    }
-
-    /// Returns `true` when `self` is a fallback snapshot or older than `STALE_INTERVAL_SECS`.
-    pub fn is_stale_at(&self, now_secs: u64) -> bool {
-        self.is_fallback || now_secs.saturating_sub(self.fetched_at_secs) >= STALE_INTERVAL_SECS
-    }
-}
-
-#[derive(Deserialize)]
-struct OpenErPayload {
-    base_code: Option<String>,
-    base: Option<String>,
-    time_last_update_utc: Option<String>,
-    date: Option<String>,
-    rates: Option<BTreeMap<String, f64>>,
-}
-
-/// Parses and validates an `open.er-api.com` JSON response payload.
-pub fn parse_open_er_json(bytes: &[u8], fetched_at_secs: u64) -> Result<CurrencyRateSnapshot> {
-    ensure!(
-        bytes.len() <= MAX_RESPONSE_BYTES,
-        "Currency rate response exceeded 256 KiB limit."
-    );
-    let payload: OpenErPayload =
-        serde_json::from_slice(bytes).context("Currency rate response is not valid JSON.")?;
-    let raw_rates = payload
-        .rates
-        .context("Currency rate response is missing 'rates' object.")?;
-
-    let mut normalized = BTreeMap::new();
-    for (key, value) in raw_rates {
-        if value.is_finite() && value > 0.0 {
-            normalized.insert(key.to_ascii_uppercase(), value);
-        }
-    }
-
-    if !has_valid_required_rates(&normalized) {
-        bail!("Currency rate response is missing required baseline rates (USD/CNY/EUR/JPY).");
-    }
-
-    let base = payload
-        .base_code
-        .or(payload.base)
-        .unwrap_or_else(|| "USD".to_string())
-        .to_ascii_uppercase();
-    let updated_date = parse_updated_date(
-        payload
-            .time_last_update_utc
-            .as_deref()
-            .or(payload.date.as_deref()),
-        fetched_at_secs,
-    );
-
-    Ok(CurrencyRateSnapshot {
-        base,
-        rates: normalized,
-        updated_date,
-        fetched_at_secs,
-        is_fallback: false,
-    })
-}
 
 fn has_valid_required_rates(rates: &BTreeMap<String, f64>) -> bool {
     REQUIRED_CODES
         .iter()
         .all(|code| rates.get(*code).is_some_and(|v| v.is_finite() && *v > 0.0))
-}
-
-fn parse_updated_date(raw: Option<&str>, fallback_secs: u64) -> String {
-    if let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(prefix) = text.get(..10)
-            && is_yyyy_mm_dd(prefix)
-        {
-            return prefix.to_string();
-        }
-        if let Some(parsed) = parse_rfc2822_date(text) {
-            return parsed;
-        }
-    }
-    format_utc_date(fallback_secs)
-}
-
-fn is_yyyy_mm_dd(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[8..10].iter().all(u8::is_ascii_digit)
-}
-
-fn parse_rfc2822_date(raw: &str) -> Option<String> {
-    // Handles e.g. "Mon, 02 Dec 2026 00:00:01 +0000" or "02 Dec 2026 00:00:01 +0000".
-    let after_comma = raw.split_once(',').map_or(raw, |(_, rest)| rest).trim();
-    let mut parts = after_comma.split_whitespace();
-    let day: u32 = parts.next()?.parse().ok()?;
-    let month_str = parts.next()?;
-    let year: u32 = parts.next()?.parse().ok()?;
-    let month = match month_str.to_ascii_lowercase().as_str() {
-        "jan" => 1,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
-        "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
-        _ => return None,
-    };
-    if !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
-        return None;
-    }
-    Some(format!("{year:04}-{month:02}-{day:02}"))
-}
-
-fn format_utc_date(unix_secs: u64) -> String {
-    let days = (unix_secs / 86_400) as i64;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{year:04}-{m:02}-{d:02}")
 }
 
 fn now_unix_secs() -> u64 {
@@ -360,137 +155,15 @@ fn write_cached_snapshot(snapshot: &CurrencyRateSnapshot, path: &Path) -> Result
     write_private_atomic(path, &payload)
 }
 
-#[cfg(windows)]
 fn fetch_url_bytes(url: &str) -> Result<Vec<u8>> {
-    use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    let cancel = AtomicBool::new(false);
+    let timeouts = WinHttpTimeouts {
+        resolve_ms: 5_000,
+        connect_ms: 5_000,
+        send_ms: 10_000,
+        receive_ms: 10_000,
     };
-    use windows_core::PCWSTR;
-
-    struct WinHttpHandle(*mut core::ffi::c_void);
-    impl Drop for WinHttpHandle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = WinHttpCloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    let rest = url
-        .strip_prefix("https://")
-        .context("currency endpoint must use HTTPS")?;
-    let (host, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-
-    let agent_w = to_wide("Lumen/0.9");
-    let session = unsafe {
-        WinHttpOpen(
-            PCWSTR::from_raw(agent_w.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        )
-    };
-    ensure!(!session.is_null(), "WinHttpOpen failed");
-    let _session_guard = WinHttpHandle(session);
-    unsafe { WinHttpSetTimeouts(session, 5_000, 5_000, 10_000, 10_000) }
-        .context("WinHttpSetTimeouts failed")?;
-
-    let host_w = to_wide(host);
-    let conn = unsafe { WinHttpConnect(session, PCWSTR::from_raw(host_w.as_ptr()), 443, 0) };
-    ensure!(!conn.is_null(), "WinHttpConnect failed");
-    let _conn_guard = WinHttpHandle(conn);
-
-    let verb_w = to_wide("GET");
-    let path_w = to_wide(path);
-    let req = unsafe {
-        WinHttpOpenRequest(
-            conn,
-            PCWSTR::from_raw(verb_w.as_ptr()),
-            PCWSTR::from_raw(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    };
-    ensure!(!req.is_null(), "WinHttpOpenRequest failed");
-    let _req_guard = WinHttpHandle(req);
-
-    let disable_redirects = WINHTTP_DISABLE_REDIRECTS.to_le_bytes();
-    unsafe {
-        WinHttpSetOption(
-            Some(req),
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            Some(&disable_redirects),
-        )
-    }
-    .context("WinHttpSetOption(WINHTTP_DISABLE_REDIRECTS) failed")?;
-
-    unsafe { WinHttpSendRequest(req, None, None, 0, 0, 0) }.context("WinHttpSendRequest failed")?;
-    unsafe { WinHttpReceiveResponse(req, std::ptr::null_mut()) }
-        .context("WinHttpReceiveResponse failed")?;
-
-    let mut status: u32 = 0;
-    let mut status_len = std::mem::size_of::<u32>() as u32;
-    let mut index: u32 = 0;
-    unsafe {
-        WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&raw mut status).cast()),
-            &mut status_len,
-            &mut index,
-        )
-    }
-    .context("WinHttpQueryHeaders(STATUS_CODE) failed")?;
-    ensure!(
-        (200..300).contains(&status),
-        "Currency rate server returned HTTP {status}."
-    );
-
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let mut avail: u32 = 0;
-        unsafe { WinHttpQueryDataAvailable(req, &mut avail) }
-            .context("WinHttpQueryDataAvailable failed")?;
-        if avail == 0 {
-            break;
-        }
-        let to_read = (avail as usize).min(buf.len()) as u32;
-        let mut read: u32 = 0;
-        unsafe { WinHttpReadData(req, buf.as_mut_ptr().cast(), to_read, &mut read) }
-            .context("WinHttpReadData failed")?;
-        if read == 0 {
-            break;
-        }
-        ensure!(
-            out.len() + read as usize <= MAX_RESPONSE_BYTES,
-            "Currency rate response exceeded 256 KiB limit."
-        );
-        out.extend_from_slice(&buf[..read as usize]);
-    }
-    Ok(out)
-}
-
-#[cfg(not(windows))]
-fn fetch_url_bytes(_url: &str) -> Result<Vec<u8>> {
-    bail!("WinHTTP currency refresh is only supported on Windows")
+    get_https_bytes(url, MAX_RESPONSE_BYTES, "Lumen/0.10", timeouts, &cancel)
 }
 
 #[cfg(test)]

@@ -1,29 +1,66 @@
 :root {
-  --bg: #faf8f5;
-  --surface: #f2efe9;
-  --card: #ffffff;
-  --text: #1c1917;
-  --muted: #57534e;
-  --border: rgba(28, 25, 23, 0.1);
-  --accent: #c47b29;
-  --accent-soft: rgba(196, 123, 41, 0.14);
-  --danger: #c93b32;
-  --ok: #2d8a4e;
+  --bg: var(--lumen-canvas, #faf8f5);
+  --surface: var(--lumen-sidebar, #f5f2ed);
+  --card: var(--lumen-card, #ffffff);
+  --text: var(--lumen-text-primary, #1c1917);
+  --muted: var(--lumen-text-secondary, #57534e);
+  --border: var(--lumen-border-card, rgba(28, 25, 23, 0.1));
+  --accent: var(--lumen-amber, #c47b29);
+  --accent-soft: var(--lumen-amber-soft, rgba(196, 123, 41, 0.14));
+  --danger: var(--lumen-red, #c93b32);
+  --ok: var(--lumen-green, #2d8a4e);
   --warn-bg: rgba(217, 119, 6, 0.12);
+  --font-sans: var(--lumen-font-sans, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif);
+  --font-mono: var(--lumen-font-mono, "Cascadia Code", "Consolas", monospace);
+  --tok-kw: #9a3412;
+  --tok-str: #166534;
+  --tok-num: #1d4ed8;
+  --tok-com: #78716c;
+  --tok-fn: #6d28d9;
+  --tok-type: #0f766e;
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not(.theme-light) {
+    --bg: var(--lumen-canvas, #18181b);
+    --surface: var(--lumen-sidebar, #141416);
+    --card: var(--lumen-card, #242429);
+    --text: var(--lumen-text-primary, #f4f4f6);
+    --muted: var(--lumen-text-secondary, #b0b0ba);
+    --border: var(--lumen-border-card, rgba(255, 255, 255, 0.1));
+    --accent: var(--lumen-amber, #e09843);
+    --accent-soft: var(--lumen-amber-soft, rgba(224, 152, 67, 0.18));
+    --danger: var(--lumen-red, #ea6a60);
+    --ok: var(--lumen-green, #52c47b);
+    --warn-bg: rgba(224, 152, 67, 0.16);
+    --tok-kw: #f59e0b;
+    --tok-str: #86efac;
+    --tok-num: #93c5fd;
+    --tok-com: #848490;
+    --tok-fn: #c4b5fd;
+    --tok-type: #5eead4;
+  }
+}
+
+:root.dark,
 body.dark {
-  --bg: #1c1c1f;
-  --surface: #252529;
-  --card: #2c2c31;
-  --text: #f4f4f6;
-  --muted: #a1a1aa;
-  --border: rgba(255, 255, 255, 0.1);
-  --accent: #e09843;
-  --accent-soft: rgba(224, 152, 67, 0.18);
-  --danger: #ea6a60;
-  --ok: #52c47b;
+  --bg: var(--lumen-canvas, #18181b);
+  --surface: var(--lumen-sidebar, #141416);
+  --card: var(--lumen-card, #242429);
+  --text: var(--lumen-text-primary, #f4f4f6);
+  --muted: var(--lumen-text-secondary, #b0b0ba);
+  --border: var(--lumen-border-card, rgba(255, 255, 255, 0.1));
+  --accent: var(--lumen-amber, #e09843);
+  --accent-soft: var(--lumen-amber-soft, rgba(224, 152, 67, 0.18));
+  --danger: var(--lumen-red, #ea6a60);
+  --ok: var(--lumen-green, #52c47b);
   --warn-bg: rgba(224, 152, 67, 0.16);
+  --tok-kw: #f59e0b;
+  --tok-str: #86efac;
+  --tok-num: #93c5fd;
+  --tok-com: #848490;
+  --tok-fn: #c4b5fd;
+  --tok-type: #5eead4;
 }
 
 * { box-sizing: border-box; }
@@ -34,8 +71,9 @@ html, body {
   height: 100%;
   background: var(--bg);
   color: var(--text);
-  font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  font-family: var(--font-sans);
   font-size: 13px;
+  -webkit-font-smoothing: antialiased;
 }
 
 .agent-shell {
@@ -43,6 +81,7 @@ html, body {
   width: 100%;
   height: 100vh;
   overflow: hidden;
+  box-shadow: inset 0 1px 0 var(--lumen-rim-top, rgba(255, 255, 255, 0.72));
 }
 
 .sidebar {
@@ -186,6 +225,10 @@ html, body {
 .topbar-left, .topbar-right { display: flex; align-items: center; gap: 8px; }
 
 .icon-btn, .pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   border: 1px solid var(--border);
   background: var(--card);
   color: var(--text);
@@ -193,7 +236,95 @@ html, body {
   padding: 4px 9px;
   cursor: pointer;
   font-size: 12px;
+  font-family: inherit;
 }
+
+.ui-icon {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  display: inline-block;
+  vertical-align: -2px;
+}
+
+.ui-icon--sm {
+  width: 12px;
+  height: 12px;
+}
+
+.ui-icon--accent {
+  color: var(--accent);
+}
+
+.ui-icon--spin {
+  animation: lumen-spin 0.9s linear infinite;
+}
+
+@keyframes lumen-spin {
+  to { transform: rotate(360deg); }
+}
+
+.timeline-frozen,
+.timeline-live {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.timeline-live:empty {
+  display: none;
+}
+
+.session-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.process-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.code-block-wrap {
+  margin: 6px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.code-block-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.code-block-lang {
+  font-family: var(--font-mono);
+  text-transform: lowercase;
+  font-weight: 600;
+}
+
+.code-block-wrap pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+
+.tok-kw { color: var(--tok-kw); font-weight: 600; }
+.tok-str { color: var(--tok-str); }
+.tok-num { color: var(--tok-num); }
+.tok-com { color: var(--tok-com); font-style: italic; }
+.tok-fn { color: var(--tok-fn); }
+.tok-type { color: var(--tok-type); }
 
 .skill-pill {
   background: var(--accent-soft);
@@ -479,4 +610,51 @@ html, body {
   font-size: 12px;
   font-family: inherit;
   cursor: pointer;
+}
+
+/* Windows 11 Mica Backdrop Translucent Surfaces */
+html.backdrop-active,
+html.backdrop-active body {
+  background: transparent;
+}
+
+html.backdrop-active .sidebar {
+  background: rgba(245, 242, 237, 0.68);
+}
+
+html.backdrop-active .main-pane {
+  background: rgba(250, 248, 245, 0.74);
+}
+
+html.backdrop-active .msg-assistant,
+html.backdrop-active .composer {
+  background: rgba(255, 255, 255, 0.80);
+}
+
+@media (prefers-color-scheme: dark) {
+  html.backdrop-active:not(.theme-light) .sidebar {
+    background: rgba(20, 20, 22, 0.70);
+  }
+
+  html.backdrop-active:not(.theme-light) .main-pane {
+    background: rgba(24, 24, 27, 0.76);
+  }
+
+  html.backdrop-active:not(.theme-light) .msg-assistant,
+  html.backdrop-active:not(.theme-light) .composer {
+    background: rgba(36, 36, 41, 0.82);
+  }
+}
+
+html.backdrop-active.dark .sidebar {
+  background: rgba(20, 20, 22, 0.70);
+}
+
+html.backdrop-active.dark .main-pane {
+  background: rgba(24, 24, 27, 0.76);
+}
+
+html.backdrop-active.dark .msg-assistant,
+html.backdrop-active.dark .composer {
+  background: rgba(36, 36, 41, 0.82);
 }

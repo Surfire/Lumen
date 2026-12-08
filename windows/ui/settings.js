@@ -627,6 +627,8 @@
       }
     }
 
+    renderTabIfDirty(tab);
+
     if (tab === "index" && Array.isArray(scopeDraft.content_roots) && scopeDraft.content_roots.length > 0) {
       requestContentScopePreview(false);
     }
@@ -642,27 +644,32 @@
     const raw = snapshot.locale || navigator.language || "en";
     if (window.LumenI18n) {
       const resolved = window.LumenI18n.resolveLocale(raw);
+      const localeChanged = lastSettingsLocaleTag !== resolved;
       dom.root.lang = resolved;
-      if (lastSettingsLocaleTag !== resolved) {
+      if (localeChanged) {
         lastSettingsLocaleTag = resolved;
         window.LumenI18n.setLocale(raw, () => {
           applyLocale();
           renderAll();
         });
+        window.LumenI18n.applyToDocument(document);
       }
-      window.LumenI18n.applyToDocument(document);
     } else {
-      dom.root.lang = isZh() ? "zh-CN" : "en";
-      document.querySelectorAll("[data-i18n-zh]").forEach((el) => {
-        const zhVal = el.getAttribute("data-i18n-zh");
-        const enVal = el.getAttribute("data-i18n-en");
-        el.textContent = isZh() ? zhVal : enVal;
-      });
-      document.querySelectorAll("[data-aria-zh]").forEach((el) => {
-        const zhVal = el.getAttribute("data-aria-zh");
-        const enVal = el.getAttribute("data-aria-en");
-        el.setAttribute("aria-label", isZh() ? zhVal : enVal);
-      });
+      const fallbackLang = isZh() ? "zh-CN" : "en";
+      if (lastSettingsLocaleTag !== fallbackLang) {
+        lastSettingsLocaleTag = fallbackLang;
+        dom.root.lang = fallbackLang;
+        document.querySelectorAll("[data-i18n-zh]").forEach((el) => {
+          const zhVal = el.getAttribute("data-i18n-zh");
+          const enVal = el.getAttribute("data-i18n-en");
+          el.textContent = isZh() ? zhVal : enVal;
+        });
+        document.querySelectorAll("[data-aria-zh]").forEach((el) => {
+          const zhVal = el.getAttribute("data-aria-zh");
+          const enVal = el.getAttribute("data-aria-en");
+          el.setAttribute("aria-label", isZh() ? zhVal : enVal);
+        });
+      }
     }
     document.title = t("Lumen 偏好设置", "Lumen Settings");
     dom.sidebarHeading.textContent = t("偏好设置", "Preferences");
@@ -1010,6 +1017,28 @@
       : t(`最近更新：${formattedTime}`, `Last updated: ${formattedTime}`);
   }
 
+  function renderSidebarStatusDot() {
+    const idx = snapshot.index_status || { ready: true, indexing: false };
+    const contentCov = idx.content_coverage || null;
+    const semCov = idx.semantic_coverage || null;
+    const isPaused = Boolean(
+      idx.indexing_paused ||
+      (contentCov && contentCov.paused) ||
+      (semCov && semCov.paused)
+    );
+    const dotClass = isPaused
+      ? "is-pending"
+      : idx.indexing
+        ? "is-indexing"
+        : idx.ready
+          ? ""
+          : "is-pending";
+    if (dom.sidebarStatusDot) {
+      dom.sidebarStatusDot.className = "status-dot " + dotClass;
+    }
+    return dotClass;
+  }
+
   function renderIndexStatusUI() {
     const idx = snapshot.index_status || { ready: true, indexing: false, total_items: 0, message: null };
     const contentCov = idx.content_coverage || null;
@@ -1021,13 +1050,7 @@
       (semCov && semCov.paused)
     );
 
-    const dotClass = isPaused
-      ? "is-pending"
-      : idx.indexing
-        ? "is-indexing"
-        : idx.ready
-          ? ""
-          : "is-pending";
+    const dotClass = renderSidebarStatusDot();
     const summaryText = isPaused
       ? t("索引已暂停", "Indexing paused")
       : idx.indexing
@@ -1036,7 +1059,6 @@
           ? t("索引已就绪", "Index ready")
           : t("索引准备中", "Preparing index");
 
-    dom.sidebarStatusDot.className = "status-dot " + dotClass;
     dom.indexStatusDot.className = "status-dot " + dotClass;
     dom.indexStatusSummary.textContent = summaryText;
     dom.indexTotalPill.textContent = t(`${idx.total_items || 0} 项`, `${idx.total_items || 0} items`);
@@ -2590,15 +2612,51 @@
     }
   }
 
+  const dirtyTabs = new Set(VALID_TABS);
+
+  function renderTabByName(tabName) {
+    switch (tabName) {
+      case "general":
+        renderGeneralTab();
+        break;
+      case "index":
+        renderIndexTab();
+        break;
+      case "ai":
+        renderAiTab();
+        break;
+      case "quicklinks":
+        renderQuicklinksTab();
+        break;
+      case "snippets":
+        renderSnippetsTab();
+        break;
+      case "scripts":
+        renderScriptsTab();
+        break;
+      case "about":
+        renderAboutTab();
+        break;
+      default:
+        break;
+    }
+  }
+
+  function renderTabIfDirty(tabName) {
+    if (!dirtyTabs.has(tabName)) return;
+    dirtyTabs.delete(tabName);
+    renderTabByName(tabName);
+  }
+
+  function markAllTabsDirty() {
+    VALID_TABS.forEach((tabId) => dirtyTabs.add(tabId));
+  }
+
   function renderAll() {
     applyThemeAndLocale();
-    renderGeneralTab();
-    renderIndexTab();
-    renderAiTab();
-    renderQuicklinksTab();
-    renderSnippetsTab();
-    renderScriptsTab();
-    renderAboutTab();
+    renderSidebarStatusDot();
+    markAllTabsDirty();
+    renderTabIfDirty(activeTab);
   }
 
   function handleHostMessage(raw) {
@@ -2625,9 +2683,21 @@
             snapshot.gemma_status.image_vectors = msg.image_vectors;
           }
         }
-        renderIndexStatusUI();
+        renderSidebarStatusDot();
+        if (activeTab === "index") {
+          renderIndexStatusUI();
+        } else {
+          dirtyTabs.add("index");
+        }
+        if (activeTab === "about") {
+          renderAboutTab();
+        } else {
+          dirtyTabs.add("about");
+        }
         if (activeTab === "ai") {
           renderGemmaSection();
+        } else {
+          dirtyTabs.add("ai");
         }
         break;
       }

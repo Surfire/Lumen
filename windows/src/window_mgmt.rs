@@ -4,8 +4,7 @@
 use anyhow::Context;
 use anyhow::{Result, bail};
 #[cfg(any(windows, test))]
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Minimum width (in physical pixels) enforced for flexible panes during reflow.
 pub const DEFAULT_MIN_WIDTH: i32 = 360;
@@ -17,114 +16,41 @@ pub const DEFAULT_GAP_PX: i32 = 8;
 #[cfg(any(windows, test))]
 const HISTORY_CAPACITY: usize = 32;
 
-/// Validated multi-pane split ratio (`2..=4` weights, each `1..=99`, `min_weight * 10 >= sum`).
+/// Validated multi-pane split ratio backed by [`lumen_domain::window_layout::WindowSplitRatio`].
+///
+/// Normalizes fullwidth colons (`'：'`) before delegating to avoid UTF-8 slice boundaries
+/// on multi-byte characters in `strip_win_prefix`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct WindowSplitRatio {
-    weights: Vec<u8>,
-}
+pub struct WindowSplitRatio(lumen_domain::window_layout::WindowSplitRatio);
 
 impl WindowSplitRatio {
-    /// Constructs a validated split ratio from `2..=4` weights in `1..=99`.
-    pub fn new(weights: Vec<u8>) -> Option<Self> {
-        if !(2..=4).contains(&weights.len()) || !weights.iter().all(|w| (1..=99).contains(w)) {
-            return None;
-        }
-        let sum: u32 = weights.iter().map(|&w| u32::from(w)).sum();
-        let min_weight = u32::from(*weights.iter().min()?);
-        if min_weight * 10 < sum {
-            return None;
-        }
-        Some(Self { weights })
+    pub fn new(weights: Vec<u32>) -> Option<Self> {
+        lumen_domain::window_layout::WindowSplitRatio::new(weights).map(Self)
     }
 
-    /// Parses compact (`"21"`, `"121"`), colon (`"70:30"`, `"70：30"`), or spaced ratios.
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.contains('/') {
-            return None;
-        }
-
-        if (2..=4).contains(&trimmed.chars().count())
-            && trimmed.bytes().all(|b| (b'1'..=b'9').contains(&b))
-        {
-            let weights = trimmed.bytes().map(|b| b - b'0').collect();
-            return Self::new(weights);
-        }
-
-        if trimmed.contains(':') || trimmed.contains('：') {
-            let colon_parts: Vec<&str> = trimmed.split([':', '：']).collect();
-            if colon_parts.iter().any(|part| part.trim().is_empty()) {
-                return None;
-            }
-        }
-
-        let parts: Vec<&str> = trimmed
-            .split(|ch: char| ch == ':' || ch == '：' || ch.is_whitespace())
-            .filter(|part| !part.is_empty())
-            .collect();
-        if !(2..=4).contains(&parts.len()) {
-            return None;
-        }
-
-        let mut weights = Vec::with_capacity(parts.len());
-        for part in parts {
-            if !part.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            let val: u8 = part.parse().ok()?;
-            weights.push(val);
-        }
-        Self::new(weights)
+        let normalized = raw.replace('：', ":");
+        lumen_domain::window_layout::WindowSplitRatio::parse(&normalized).map(Self)
     }
 
-    /// Returns the raw integer weights.
-    pub fn weights(&self) -> &[u8] {
-        &self.weights
+    pub fn weights(&self) -> &[u32] {
+        self.0.weights()
     }
 
-    /// Returns the sum of all weights.
-    pub fn total(&self) -> u16 {
-        self.weights.iter().map(|&w| u16::from(w)).sum()
+    pub fn total(&self) -> u32 {
+        self.0.total()
     }
 
-    /// Formats the canonical colon-delimited label (e.g. `"2:1"`, `"70:30"`).
     pub fn label(&self) -> String {
-        self.weights
-            .iter()
-            .map(u8::to_string)
-            .collect::<Vec<_>>()
-            .join(":")
+        self.0.label()
     }
 
-    /// Returns integer percentages summing to `100` using largest-remainder allocation.
-    pub fn percentages(&self) -> Vec<u8> {
-        let sum = u32::from(self.total());
-        let mut result: Vec<u8> = self
-            .weights
-            .iter()
-            .map(|&w| ((u32::from(w) * 100) / sum) as u8)
-            .collect();
-        let allocated: u32 = result.iter().map(|&p| u32::from(p)).sum();
-        let deficit = 100u32.saturating_sub(allocated) as usize;
-        if deficit > 0 {
-            let mut order: Vec<usize> = (0..self.weights.len()).collect();
-            order.sort_by(|&lhs, &rhs| {
-                let rem_l = (u32::from(self.weights[lhs]) * 100) % sum;
-                let rem_r = (u32::from(self.weights[rhs]) * 100) % sum;
-                rem_r.cmp(&rem_l).then_with(|| lhs.cmp(&rhs))
-            });
-            for idx in order.into_iter().take(deficit) {
-                result[idx] += 1;
-            }
-        }
-        result
+    pub fn percentages(&self) -> Vec<u32> {
+        self.0.percentages()
     }
 
-    /// Returns the reversed ratio weights (e.g. `2:1` -> `1:2`).
     pub fn reversed(&self) -> Self {
-        let mut rev = self.weights.clone();
-        rev.reverse();
-        Self { weights: rev }
+        Self(self.0.reversed())
     }
 }
 
@@ -169,7 +95,7 @@ impl WindowCommand {
                 let suffix = ratio
                     .weights()
                     .iter()
-                    .map(u8::to_string)
+                    .map(u32::to_string)
                     .collect::<Vec<_>>()
                     .join("-");
                 format!("window:auto-tile-{suffix}")
@@ -1075,7 +1001,7 @@ impl WindowLayoutPlanner {
         is_portrait: bool,
         ratio: &WindowSplitRatio,
     ) -> AutoTileLayout {
-        let w: Vec<u32> = ratio.weights().iter().map(|&x| u32::from(x)).collect();
+        let w = ratio.weights();
         match window_count {
             1 => {
                 let total: u32 = w.iter().sum();
@@ -1445,58 +1371,15 @@ fn distribute_1d(
     actual: &[i32],
     min_flexible: i32,
 ) -> Option<Vec<i32>> {
-    if initial.len() != actual.len() || initial.is_empty() {
-        return None;
-    }
-    let mut constrained = HashSet::new();
-    for idx in 0..initial.len() {
-        if actual[idx] > initial[idx] + 4 {
-            constrained.insert(idx);
-        }
-    }
-    if constrained.is_empty() {
-        return None;
-    }
-
-    let mut result = vec![0i32; initial.len()];
-    let mut locked_sum = 0i32;
-    for &idx in &constrained {
-        let clamped = actual[idx].clamp(1, total.max(1));
-        result[idx] = clamped;
-        locked_sum += clamped;
-    }
-
-    let flexible: Vec<usize> = (0..initial.len())
-        .filter(|idx| !constrained.contains(idx))
-        .collect();
-    if flexible.is_empty() {
-        return Some(result);
-    }
-
-    let remaining = (total - locked_sum).max(0);
-    if remaining > 0 {
-        let floor_min = min_flexible.min((remaining / flexible.len() as i32).max(1));
-        let weight_sum: i64 = flexible
-            .iter()
-            .map(|&idx| i64::from(initial[idx].max(1)))
-            .sum();
-        let mut allocated = 0i32;
-        for (pos, &idx) in flexible.iter().enumerate() {
-            let share = if pos + 1 == flexible.len() {
-                (remaining - allocated).max(floor_min)
-            } else {
-                let raw = (i64::from(remaining) * i64::from(initial[idx].max(1))) / weight_sum;
-                (raw as i32).max(floor_min)
-            };
-            result[idx] = share;
-            allocated += share;
-        }
-    } else {
-        for &idx in &flexible {
-            result[idx] = min_flexible;
-        }
-    }
-    Some(result)
+    let init_f: Vec<f64> = initial.iter().map(|&v| f64::from(v)).collect();
+    let act_f: Vec<f64> = actual.iter().map(|&v| f64::from(v)).collect();
+    let solved = lumen_domain::window_layout::distribute_1d(
+        f64::from(total),
+        &init_f,
+        &act_f,
+        f64::from(min_flexible),
+    )?;
+    Some(solved.into_iter().map(|v| v.round() as i32).collect())
 }
 
 /// Summary of executing a [`WindowCommand`].

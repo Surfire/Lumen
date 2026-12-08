@@ -1197,228 +1197,7 @@ fn replace_file_windows(tmp_path: &Path, dest_path: &Path) -> Result<()> {
     })
 }
 
-/// WinHTTP timeout configuration (in milliseconds) for resolve, connect, send, and receive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WinHttpTimeouts {
-    pub resolve_ms: i32,
-    pub connect_ms: i32,
-    pub send_ms: i32,
-    pub receive_ms: i32,
-}
-
-impl WinHttpTimeouts {
-    /// Default WinHTTP timeouts suitable for standard requests and large binary streaming.
-    pub(crate) const DEFAULT: Self = Self {
-        resolve_ms: 5_000,
-        connect_ms: 10_000,
-        send_ms: 15_000,
-        receive_ms: 60_000,
-    };
-
-    /// Short probe timeouts (~5-6s) for direct GitHub checks before mirror/CDN fallback.
-    pub(crate) const FAST_PROBE: Self = Self {
-        resolve_ms: 4_000,
-        connect_ms: 5_000,
-        send_ms: 5_000,
-        receive_ms: 6_000,
-    };
-
-    fn validate(self) -> Result<()> {
-        ensure!(
-            self.resolve_ms > 0 && self.connect_ms > 0 && self.send_ms > 0 && self.receive_ms > 0,
-            "WinHTTP timeouts must be positive milliseconds"
-        );
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-struct WinHttpRequestSession {
-    _session: WinHttpHandle,
-    _conn: WinHttpHandle,
-    req: WinHttpHandle,
-    content_length: Option<u64>,
-}
-
-#[cfg(windows)]
-struct WinHttpHandle(*mut core::ffi::c_void);
-
-#[cfg(windows)]
-impl Drop for WinHttpHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = windows::Win32::Networking::WinHttp::WinHttpCloseHandle(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn winhttp_open_request(
-    parsed: &ValidatedDownloadUrl,
-    allow_loopback_http: bool,
-    timeouts: WinHttpTimeouts,
-) -> Result<WinHttpRequestSession> {
-    use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
-        WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_URL, WINHTTP_QUERY_CONTENT_LENGTH,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE,
-        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpQueryOption,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
-    };
-    use windows_core::PCWSTR;
-
-    timeouts.validate()?;
-
-    let agent_w = to_wide_null("Lumen/1.0");
-    let session_raw = unsafe {
-        WinHttpOpen(
-            PCWSTR::from_raw(agent_w.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        )
-    };
-    ensure!(!session_raw.is_null(), "WinHttpOpen failed");
-    let session = WinHttpHandle(session_raw);
-    unsafe {
-        WinHttpSetTimeouts(
-            session.0,
-            timeouts.resolve_ms,
-            timeouts.connect_ms,
-            timeouts.send_ms,
-            timeouts.receive_ms,
-        )
-    }
-    .context("WinHttpSetTimeouts failed")?;
-
-    let host_clean = parsed.host.trim_start_matches('[').trim_end_matches(']');
-    let host_w = to_wide_null(host_clean);
-    let conn_raw =
-        unsafe { WinHttpConnect(session.0, PCWSTR::from_raw(host_w.as_ptr()), parsed.port, 0) };
-    ensure!(!conn_raw.is_null(), "WinHttpConnect failed");
-    let conn = WinHttpHandle(conn_raw);
-
-    let verb_w = to_wide_null("GET");
-    let path_w = to_wide_null(&parsed.path_and_query);
-    let flags = if parsed.is_https {
-        WINHTTP_FLAG_SECURE
-    } else {
-        WINHTTP_OPEN_REQUEST_FLAGS(0)
-    };
-    let req_raw = unsafe {
-        WinHttpOpenRequest(
-            conn.0,
-            PCWSTR::from_raw(verb_w.as_ptr()),
-            PCWSTR::from_raw(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            flags,
-        )
-    };
-    ensure!(!req_raw.is_null(), "WinHttpOpenRequest failed");
-    let req = WinHttpHandle(req_raw);
-
-    let redirect_policy = if parsed.is_https {
-        WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_le_bytes()
-    } else {
-        WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes()
-    };
-    unsafe {
-        WinHttpSetOption(
-            Some(req.0),
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            Some(&redirect_policy),
-        )
-    }
-    .context("WinHttpSetOption(WINHTTP_OPTION_REDIRECT_POLICY) failed")?;
-
-    unsafe { WinHttpSendRequest(req.0, None, None, 0, 0, 0) }
-        .context("WinHttpSendRequest failed")?;
-    unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }
-        .context("WinHttpReceiveResponse failed")?;
-
-    // Verify final post-redirect URL respects HTTPS / loopback boundary.
-    let mut url_bytes: u32 = 0;
-    let _ = unsafe { WinHttpQueryOption(req.0, WINHTTP_OPTION_URL, None, &mut url_bytes) };
-    if url_bytes > 0 {
-        let words = (url_bytes as usize).div_ceil(2);
-        let mut wide = vec![0u16; words];
-        let mut actual_bytes = (words * 2) as u32;
-        if unsafe {
-            WinHttpQueryOption(
-                req.0,
-                WINHTTP_OPTION_URL,
-                Some(wide.as_mut_ptr().cast()),
-                &mut actual_bytes,
-            )
-        }
-        .is_ok()
-        {
-            let used = ((actual_bytes as usize) / 2).min(wide.len());
-            let end = wide[..used].iter().position(|&c| c == 0).unwrap_or(used);
-            let final_url = String::from_utf16_lossy(&wide[..end]);
-            let final_parsed = validate_download_url(&final_url, allow_loopback_http)
-                .with_context(|| format!("redirected to disallowed URL '{final_url}'"))?;
-            if parsed.is_https {
-                ensure!(
-                    final_parsed.is_https,
-                    "refusing HTTPS-to-HTTP downgrade redirect to '{final_url}'"
-                );
-            }
-        }
-    }
-
-    let mut status: u32 = 0;
-    let mut status_len = std::mem::size_of::<u32>() as u32;
-    let mut index: u32 = 0;
-    unsafe {
-        WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&raw mut status).cast()),
-            &mut status_len,
-            &mut index,
-        )
-    }
-    .context("WinHttpQueryHeaders(STATUS_CODE) failed")?;
-    ensure!(
-        (200..300).contains(&status),
-        "download server returned HTTP {status}"
-    );
-
-    let mut content_len: u64 = 0;
-    let mut content_len_size = std::mem::size_of::<u64>() as u32;
-    let mut cl_index: u32 = 0;
-    let content_length = if unsafe {
-        WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
-            PCWSTR::null(),
-            Some((&raw mut content_len).cast()),
-            &mut content_len_size,
-            &mut cl_index,
-        )
-    }
-    .is_ok()
-    {
-        Some(content_len)
-    } else {
-        None
-    };
-
-    Ok(WinHttpRequestSession {
-        _session: session,
-        _conn: conn,
-        req,
-        content_length,
-    })
-}
+pub(crate) use crate::winhttp::WinHttpTimeouts;
 
 pub(crate) fn winhttp_download_bytes(
     parsed: &ValidatedDownloadUrl,
@@ -1435,7 +1214,6 @@ pub(crate) fn winhttp_download_bytes(
     )
 }
 
-#[cfg(windows)]
 pub(crate) fn winhttp_download_bytes_with_timeouts(
     parsed: &ValidatedDownloadUrl,
     max_bytes: usize,
@@ -1443,59 +1221,56 @@ pub(crate) fn winhttp_download_bytes_with_timeouts(
     allow_loopback_http: bool,
     timeouts: WinHttpTimeouts,
 ) -> Result<Vec<u8>> {
-    use windows::Win32::Networking::WinHttp::{WinHttpQueryDataAvailable, WinHttpReadData};
+    use crate::winhttp::{RedirectPolicy, WinHttpRequest, send_request_stream};
 
+    timeouts.validate()?;
     ensure!(
         !cancel.load(Ordering::Relaxed),
         "download cancelled before request"
     );
-    let session = winhttp_open_request(parsed, allow_loopback_http, timeouts)?;
-    if let Some(cl) = session.content_length {
-        ensure!(
-            cl <= max_bytes as u64,
-            "response Content-Length ({cl}) exceeds {max_bytes} bytes limit"
-        );
-    }
-
+    let req = WinHttpRequest {
+        method: "GET",
+        host: &parsed.host,
+        port: parsed.port,
+        path: &parsed.path_and_query,
+        is_https: parsed.is_https,
+        user_agent: "Lumen/1.0",
+        headers: &[],
+        body: None,
+        timeouts,
+        streaming_receive_ms: None,
+        redirect_policy: RedirectPolicy::HttpsOnlyNoDowngrade,
+        allow_loopback_http,
+    };
     let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("download cancelled");
-        }
-        let mut avail: u32 = 0;
-        unsafe { WinHttpQueryDataAvailable(session.req.0, &mut avail) }
-            .context("WinHttpQueryDataAvailable failed")?;
-        if avail == 0 {
-            break;
-        }
-        let to_read = (avail as usize).min(buf.len()) as u32;
-        let mut read: u32 = 0;
-        unsafe { WinHttpReadData(session.req.0, buf.as_mut_ptr().cast(), to_read, &mut read) }
-            .context("WinHttpReadData failed")?;
-        if read == 0 {
-            break;
-        }
-        ensure!(
-            out.len() + read as usize <= max_bytes,
-            "response exceeded {max_bytes} bytes limit"
-        );
-        out.extend_from_slice(&buf[..read as usize]);
-    }
+    let meta = send_request_stream(
+        &req,
+        cancel,
+        |meta| {
+            ensure!(
+                (200..300).contains(&meta.status),
+                "download server returned HTTP {}",
+                meta.status
+            );
+            if let Some(cl) = meta.content_length {
+                ensure!(
+                    cl <= max_bytes as u64,
+                    "response Content-Length ({cl}) exceeds {max_bytes} bytes limit"
+                );
+            }
+            Ok(())
+        },
+        |chunk| {
+            ensure!(
+                out.len() + chunk.len() <= max_bytes,
+                "response exceeded {max_bytes} bytes limit"
+            );
+            out.extend_from_slice(chunk);
+            Ok(true)
+        },
+    )?;
+    ensure!(!meta.cancelled, "download cancelled");
     Ok(out)
-}
-
-#[cfg(not(windows))]
-pub(crate) fn winhttp_download_bytes_with_timeouts(
-    _parsed: &ValidatedDownloadUrl,
-    _max_bytes: usize,
-    cancel: &AtomicBool,
-    _allow_loopback_http: bool,
-    timeouts: WinHttpTimeouts,
-) -> Result<Vec<u8>> {
-    timeouts.validate()?;
-    ensure!(!cancel.load(Ordering::Relaxed), "download cancelled");
-    bail!("WinHTTP downloads are only supported on Windows")
 }
 
 pub(crate) fn winhttp_stream_download(
@@ -1515,90 +1290,147 @@ pub(crate) fn winhttp_stream_download(
     )
 }
 
-#[cfg(windows)]
 pub(crate) fn winhttp_stream_download_with_timeouts(
     parsed: &ValidatedDownloadUrl,
-    mut spec: StreamWriteSpec<'_>,
+    spec: StreamWriteSpec<'_>,
     cancel: &AtomicBool,
     allow_loopback_http: bool,
     connect_timeouts: WinHttpTimeouts,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
-    use windows::Win32::Networking::WinHttp::{
-        WinHttpQueryDataAvailable, WinHttpReadData, WinHttpSetTimeouts,
-    };
+    use crate::winhttp::{RedirectPolicy, WinHttpRequest, send_request_stream};
 
+    connect_timeouts.validate()?;
     ensure!(
         !cancel.load(Ordering::Relaxed),
         "download cancelled before request"
     );
-    let session = winhttp_open_request(parsed, allow_loopback_http, connect_timeouts)?;
-    // Once connected and response headers have arrived, restore full receive timeout for large binary streaming.
-    if connect_timeouts.receive_ms < WinHttpTimeouts::DEFAULT.receive_ms {
-        unsafe {
-            WinHttpSetTimeouts(
-                session.req.0,
-                WinHttpTimeouts::DEFAULT.resolve_ms,
-                WinHttpTimeouts::DEFAULT.connect_ms,
-                WinHttpTimeouts::DEFAULT.send_ms,
-                WinHttpTimeouts::DEFAULT.receive_ms,
-            )
-        }
-        .context("WinHttpSetTimeouts(streaming) failed")?;
-    }
-    if let Some(cl) = session.content_length {
-        ensure!(
-            cl <= spec.max_bytes,
-            "download Content-Length ({cl}) exceeds maximum allowed {} bytes",
-            spec.max_bytes
-        );
-        if let Some(expected_size) = spec.expected_size {
-            ensure!(
-                cl == expected_size,
-                "download Content-Length ({cl}) does not match expected size ({expected_size})"
-            );
-        }
-        if spec.total_hint.is_none() {
-            spec.total_hint = Some(cl);
-        }
-    }
-
-    let mut read_chunk = |buf: &mut [u8]| -> Result<usize> {
-        let mut avail: u32 = 0;
-        unsafe { WinHttpQueryDataAvailable(session.req.0, &mut avail) }
-            .context("WinHttpQueryDataAvailable failed")?;
-        if avail == 0 {
-            return Ok(0);
-        }
-        let to_read = (avail as usize).min(buf.len()) as u32;
-        let mut read: u32 = 0;
-        unsafe { WinHttpReadData(session.req.0, buf.as_mut_ptr().cast(), to_read, &mut read) }
-            .context("WinHttpReadData failed")?;
-        Ok(read as usize)
-    };
-
-    stream_verified_to_file(spec, cancel, &mut read_chunk, on_progress)
-}
-
-#[cfg(not(windows))]
-pub(crate) fn winhttp_stream_download_with_timeouts(
-    _parsed: &ValidatedDownloadUrl,
-    spec: StreamWriteSpec<'_>,
-    cancel: &AtomicBool,
-    _allow_loopback_http: bool,
-    connect_timeouts: WinHttpTimeouts,
-    _on_progress: &mut dyn FnMut(u64, u64),
-) -> Result<()> {
-    connect_timeouts.validate()?;
-    ensure!(!cancel.load(Ordering::Relaxed), "download cancelled");
-    let _ = validate_dest_path(spec.dest)?;
-    let _ = normalize_sha256_hex(spec.expected_sha256)?;
+    let (parent, file_name) = validate_dest_path(spec.dest)?;
+    let expected_sha = normalize_sha256_hex(spec.expected_sha256)?;
     ensure!(spec.max_bytes > 0, "max_bytes must be non-zero");
     if let Some(expected) = spec.expected_size {
         ensure!(expected <= spec.max_bytes, "expected size exceeds limit");
     }
-    let _ = spec.total_hint;
-    bail!("WinHTTP downloads are only supported on Windows")
+
+    let req = WinHttpRequest {
+        method: "GET",
+        host: &parsed.host,
+        port: parsed.port,
+        path: &parsed.path_and_query,
+        is_https: parsed.is_https,
+        user_agent: "Lumen/1.0",
+        headers: &[],
+        body: None,
+        timeouts: connect_timeouts,
+        streaming_receive_ms: Some(WinHttpTimeouts::DEFAULT.receive_ms),
+        redirect_policy: RedirectPolicy::HttpsOnlyNoDowngrade,
+        allow_loopback_http,
+    };
+
+    let total_hint = std::cell::Cell::new(spec.total_hint);
+    let mut part_guard: Option<PartFileGuard> = None;
+    let mut part_path_final: Option<PathBuf> = None;
+    let file: std::cell::RefCell<Option<std::fs::File>> = std::cell::RefCell::new(None);
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+
+    let meta = send_request_stream(
+        &req,
+        cancel,
+        |meta| {
+            ensure!(
+                (200..300).contains(&meta.status),
+                "download server returned HTTP {}",
+                meta.status
+            );
+            if let Some(cl) = meta.content_length {
+                ensure!(
+                    cl <= spec.max_bytes,
+                    "download Content-Length ({cl}) exceeds maximum allowed {} bytes",
+                    spec.max_bytes
+                );
+                if let Some(expected_size) = spec.expected_size {
+                    ensure!(
+                        cl == expected_size,
+                        "download Content-Length ({cl}) does not match expected size ({expected_size})"
+                    );
+                }
+                if total_hint.get().is_none() {
+                    total_hint.set(Some(cl));
+                }
+            }
+            crate::security::ensure_private_dir(&parent)?;
+            let mut part_name = file_name.clone();
+            part_name.push(".part");
+            let part_path = parent.join(part_name);
+            let created = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&part_path)
+                .with_context(|| format!("failed to open temp download {}", part_path.display()))?;
+            part_path_final = Some(part_path.clone());
+            part_guard = Some(PartFileGuard::new(part_path));
+            *file.borrow_mut() = Some(created);
+            Ok(())
+        },
+        |chunk| {
+            use std::io::Write;
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            let next_written = written
+                .checked_add(chunk.len() as u64)
+                .context("download size overflow")?;
+            ensure!(
+                next_written <= spec.max_bytes,
+                "download exceeded maximum allowed {} bytes",
+                spec.max_bytes
+            );
+            if let Some(expected_size) = spec.expected_size {
+                ensure!(
+                    next_written <= expected_size,
+                    "download exceeded expected size ({expected_size} bytes)"
+                );
+            }
+            if let Some(f) = file.borrow_mut().as_mut() {
+                f.write_all(chunk)
+                    .context("failed to write download chunk")?;
+            }
+            hasher.update(chunk);
+            written = next_written;
+            on_progress(written, total_hint.get().unwrap_or(written));
+            Ok(true)
+        },
+    )?;
+
+    ensure!(
+        !meta.cancelled && !cancel.load(Ordering::Relaxed),
+        "download cancelled"
+    );
+
+    if let Some(mut f) = file.into_inner() {
+        use std::io::Write;
+        f.flush()?;
+        f.sync_all()?;
+    }
+    if let Some(expected_size) = spec.expected_size {
+        ensure!(
+            written == expected_size,
+            "download truncated: expected {expected_size} bytes, got {written}"
+        );
+    }
+    let actual_sha = hasher.finalize_hex();
+    ensure!(
+        actual_sha == expected_sha,
+        "SHA-256 mismatch for {}: expected {expected_sha}, got {actual_sha}",
+        spec.dest.display()
+    );
+    if let (Some(mut guard), Some(part_path)) = (part_guard.take(), part_path_final.take()) {
+        apply_private_permissions_and_rename(&part_path, spec.dest)?;
+        guard.disarm();
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

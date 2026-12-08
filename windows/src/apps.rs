@@ -138,6 +138,38 @@ impl AppCatalog {
         guard.peek(id).flatten()
     }
 
+    /// Returns a cached virtual `PREVIEW_ORIGIN/icon/<key>` URL (falling back to data URI)
+    /// without touching Win32 Shell APIs.
+    pub fn cached_icon_url(
+        &self,
+        id: &str,
+        registry: &std::sync::Arc<std::sync::Mutex<crate::preview::PreviewResourceRegistry>>,
+    ) -> Option<String> {
+        let uri = self.cached_icon(id)?;
+        if let Ok(mut reg) = registry.lock()
+            && let Some(url) = reg.register_icon_data_uri(id, &uri)
+        {
+            return Some(url);
+        }
+        Some(uri)
+    }
+
+    /// Resolves and registers `entry`'s icon PNG in `registry`, returning a cacheable
+    /// `PREVIEW_ORIGIN/icon/<key>` URL (falling back to data URI if decoding fails).
+    pub fn icon_url_for(
+        &self,
+        entry: &AppEntry,
+        registry: &std::sync::Arc<std::sync::Mutex<crate::preview::PreviewResourceRegistry>>,
+    ) -> Option<String> {
+        let uri = self.icon_for(entry)?;
+        if let Ok(mut reg) = registry.lock()
+            && let Some(url) = reg.register_icon_data_uri(&entry.id, &uri)
+        {
+            return Some(url);
+        }
+        Some(uri)
+    }
+
     /// Resolves and caches a PNG `data:image/png;base64,...` icon URI for `entry`.
     pub fn icon_for(&self, entry: &AppEntry) -> Option<String> {
         if let Some(uri) = &entry.icon_data_uri {
@@ -953,7 +985,7 @@ mod windows_impl {
         let factory = item.cast::<IShellItemImageFactory>().ok()?;
         let hbm = unsafe {
             factory.GetImage(
-                SIZE { cx: 32, cy: 32 },
+                SIZE { cx: 64, cy: 64 },
                 SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
             )
         }

@@ -9,6 +9,9 @@ description = "Native Windows launcher and local file/document search UI for Lum
 
 [dependencies]
 lumen = { path = ".." }
+lumen-domain = { path = "../crates/lumen-domain" }
+lumen-preview = { path = "../crates/lumen-preview" }
+lumen-net = { path = "../crates/lumen-net" }
 anyhow = "1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

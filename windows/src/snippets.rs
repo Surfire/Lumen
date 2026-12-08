@@ -1,96 +1,43 @@
 //! User text snippets library and strictly single-pass template expansion.
 
-use crate::clipboard::{bounded_non_empty_text, current_unix_secs, truncate_utf8_boundary};
+use crate::clipboard::current_unix_secs;
 use crate::protocol::SnippetItemView;
 use crate::security::{ensure_private_dir, write_private_atomic};
 use anyhow::{Context, Result, bail};
+use lumen_domain::snippets::{LocalDateTime, bounded_non_empty_text};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Maximum UTF-8 byte cap applied to `{{clipboard}}` during template expansion (16 KiB).
-pub const MAX_TEMPLATE_CLIPBOARD_BYTES: usize = 16 * 1024;
-
-/// Maximum UTF-8 byte cap stored per saved snippet body (32 KiB).
-pub const MAX_SNIPPET_CONTENT_BYTES: usize = 32 * 1024;
-
-/// Built-in launcher command verbs reserved from use as snippet aliases.
-pub const RESERVED_VERBS: &[&str] = &["qa", "tr", "translate", "img", "cb", "clip", "win"];
+pub use lumen_domain::snippets::{
+    MAX_SNIPPET_CONTENT_BYTES, MAX_TEMPLATE_CLIPBOARD_BYTES, RESERVED_VERBS,
+    contains_template_variables, normalize_alias,
+};
 
 static SNIPPET_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Returns `true` when `text` contains at least one supported template variable token.
-pub fn contains_template_variables(text: &str) -> bool {
-    if !text.contains("{{") {
-        return false;
-    }
-    ["{{date}}", "{{time}}", "{{datetime}}", "{{clipboard}}"]
-        .iter()
-        .any(|token| text.contains(token))
-}
 
 /// Expands `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}` in a single
 /// strictly non-recursive pass using `(year, month, day, hour, minute)`.
 ///
-/// Any variable syntax present inside `clipboard_text` is copied verbatim and never
-/// re-expanded. `{{clipboard}}` is capped cleanly at 16 KiB on a UTF-8 char boundary.
+/// Delegates directly to [`lumen_domain::snippets::expand_template`].
 pub fn expand_template(
     template: &str,
     clipboard_text: Option<&str>,
     now_local: (i32, u32, u32, u32, u32),
 ) -> String {
-    if !template.contains("{{") {
-        return template.to_string();
-    }
-
     let (year, month, day, hour, minute) = now_local;
-    let mut date_cache: Option<String> = None;
-    let mut time_cache: Option<String> = None;
-    let mut datetime_cache: Option<String> = None;
-    let mut clipboard_cache: Option<&str> = None;
-
-    let mut out = String::with_capacity(template.len());
-    let mut idx = 0usize;
-    let bytes = template.as_bytes();
-
-    while idx < bytes.len() {
-        let Some(rel) = template[idx..].find("{{") else {
-            out.push_str(&template[idx..]);
-            break;
-        };
-        out.push_str(&template[idx..idx + rel]);
-        idx += rel;
-        let rest = &template[idx..];
-
-        if rest.starts_with("{{date}}") {
-            let val = date_cache.get_or_insert_with(|| format!("{year:04}-{month:02}-{day:02}"));
-            out.push_str(val);
-            idx += "{{date}}".len();
-        } else if rest.starts_with("{{time}}") {
-            let val = time_cache.get_or_insert_with(|| format!("{hour:02}:{minute:02}"));
-            out.push_str(val);
-            idx += "{{time}}".len();
-        } else if rest.starts_with("{{datetime}}") {
-            let val = datetime_cache.get_or_insert_with(|| {
-                format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
-            });
-            out.push_str(val);
-            idx += "{{datetime}}".len();
-        } else if rest.starts_with("{{clipboard}}") {
-            let val = *clipboard_cache.get_or_insert_with(|| {
-                truncate_utf8_boundary(clipboard_text.unwrap_or(""), MAX_TEMPLATE_CLIPBOARD_BYTES)
-            });
-            out.push_str(val);
-            idx += "{{clipboard}}".len();
-        } else {
-            // Advance by one '{' so sequences like "{{{date}}}" emit '{' then expand "{{date}}".
-            out.push('{');
-            idx += 1;
-        }
-    }
-
-    out
+    lumen_domain::snippets::expand_template(
+        template,
+        clipboard_text,
+        LocalDateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+        },
+    )
 }
 
 /// Expands `template` using the current OS local wall-clock time.
@@ -477,22 +424,6 @@ impl SnippetLibrary {
     pub fn get(&self, id: &str) -> Option<&SavedSnippet> {
         self.snippets.iter().find(|s| s.id == id)
     }
-}
-
-/// Normalizes a snippet alias (`trim` + `lowercase`, `1..=32` chars, no whitespace/control).
-pub fn normalize_alias(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().to_lowercase();
-    let len = trimmed.chars().count();
-    if len == 0 || len > 32 {
-        return None;
-    }
-    if trimmed
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return None;
-    }
-    Some(trimmed)
 }
 
 #[cfg(test)]

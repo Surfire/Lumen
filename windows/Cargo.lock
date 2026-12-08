@@ -308,11 +308,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-domain"
+version = "0.10.0-rc.1"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "lumen-net"
+version = "0.10.0-rc.1"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lumen-preview"
+version = "0.10.0-rc.1"
+dependencies = [
+ "anyhow",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "lumen-win"
 version = "0.10.0-rc.1"
 dependencies = [
  "anyhow",
  "lumen",
+ "lumen-domain",
+ "lumen-net",
+ "lumen-preview",
  "quick-xml",
  "rusqlite",
  "serde",

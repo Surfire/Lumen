@@ -14,8 +14,8 @@
   --kbd-border: rgba(31, 28, 24, 0.12);
   --cloud: #3f6d9c;
   --cloud-bg: rgba(63, 109, 156, 0.11);
-  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
-  --font-mono: "Cascadia Code", "Consolas", monospace;
+  --font-sans: var(--lumen-font-sans, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif);
+  --font-mono: var(--lumen-font-mono, "Cascadia Code", "Consolas", monospace);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -90,6 +90,8 @@ body {
   overflow: hidden;
   background: var(--bg);
   color: var(--text);
+  box-shadow: inset 0 1px 0 var(--lumen-rim-top, rgba(255, 255, 255, 0.72)),
+    inset 0 0 0 1px var(--lumen-rim-border, rgba(28, 25, 23, 0.10));
 }
 
 .ql-header {

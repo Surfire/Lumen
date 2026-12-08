@@ -26,8 +26,8 @@
   --status-ready: #2f7d4d;
   --status-indexing: #b45309;
   --scrollbar-thumb: rgba(31, 28, 24, 0.18);
-  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
-  --font-mono: "Cascadia Code", "Consolas", monospace;
+  --font-sans: var(--lumen-font-sans, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif);
+  --font-mono: var(--lumen-font-mono, "Cascadia Code", "Consolas", monospace);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -127,6 +127,8 @@ body {
   background: var(--bg);
   color: var(--text);
   position: relative;
+  box-shadow: inset 0 1px 0 var(--lumen-rim-top, rgba(255, 255, 255, 0.72)),
+    inset 0 0 0 1px var(--lumen-rim-border, rgba(28, 25, 23, 0.10));
 }
 
 /* Quick Switch Banner (34px) */
@@ -217,6 +219,13 @@ body {
 
 .qs-pill--pinned {
   border-color: var(--accent-border);
+}
+
+.qs-pill-star {
+  width: 11px;
+  height: 11px;
+  color: var(--accent);
+  flex: 0 0 auto;
 }
 
 /* Search Header (56px) */
@@ -482,6 +491,7 @@ kbd {
 
 .virtual-spacer {
   flex: 0 0 auto;
+  width: 100%;
   pointer-events: none;
 }
 
@@ -497,6 +507,7 @@ kbd {
   border: 1px solid transparent;
   cursor: pointer;
   min-width: 0;
+  contain: layout style paint;
 }
 
 .result-row.is-preview-row {

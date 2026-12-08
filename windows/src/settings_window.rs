@@ -176,10 +176,36 @@ impl SettingsWindow {
         dark_mode: bool,
         tab: Option<&str>,
     ) -> Result<()> {
+        self.show_with_env(
+            owner,
+            user_data_dir,
+            None,
+            registry,
+            inbound_tx,
+            notify_msg,
+            dark_mode,
+            tab,
+        )
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_env(
+        &self,
+        owner: Option<windows::Win32::Foundation::HWND>,
+        user_data_dir: &Path,
+        shared_env: Option<&crate::webview::SharedWebViewEnvironment>,
+        registry: Arc<Mutex<PreviewResourceRegistry>>,
+        inbound_tx: Sender<UiToHost>,
+        notify_msg: u32,
+        dark_mode: bool,
+        tab: Option<&str>,
+    ) -> Result<()> {
         windows_impl::show_settings_window(
             &self.inner,
             owner,
             user_data_dir,
+            shared_env,
             registry,
             inbound_tx,
             notify_msg,
@@ -428,6 +454,7 @@ mod windows_impl {
         inner: &Rc<SettingsWindowInner>,
         owner: Option<HWND>,
         user_data_dir: &Path,
+        shared_env: Option<&crate::webview::SharedWebViewEnvironment>,
         registry: Arc<Mutex<PreviewResourceRegistry>>,
         inbound_tx: Sender<UiToHost>,
         notify_msg: u32,
@@ -537,24 +564,26 @@ mod windows_impl {
 
         let needs_create = inner.webview.borrow().is_none();
         if needs_create {
-            let host = WebViewHost::create(WebViewConfig {
-                parent_hwnd: hwnd,
-                user_data_dir: user_data_dir.to_path_buf(),
-                initial_url: url,
-                enable_web_messages: true,
-                transparent_background: inner.backdrop_active.get(),
-                registry,
-                inbound_tx,
-                notify_msg,
-            })
+            let host = WebViewHost::create_with_env(
+                WebViewConfig {
+                    parent_hwnd: hwnd,
+                    user_data_dir: user_data_dir.to_path_buf(),
+                    initial_url: url,
+                    enable_web_messages: true,
+                    transparent_background: inner.backdrop_active.get(),
+                    registry,
+                    inbound_tx,
+                    notify_msg,
+                },
+                shared_env,
+            )
             .context("create Settings WebView2 host")?;
             *inner.webview.borrow_mut() = Some(host);
-        } else {
-            if let Some(wv) = inner.webview.borrow().as_ref() {
-                wv.set_transparent_background(inner.backdrop_active.get());
-                if tab.is_some() {
-                    let _ = wv.navigate(&url);
-                }
+        } else if let Some(wv) = inner.webview.borrow().as_ref() {
+            wv.set_transparent_background(inner.backdrop_active.get());
+            let _ = wv.set_normal_memory_target();
+            if tab.is_some() {
+                let _ = wv.navigate(&url);
             }
         }
 
@@ -646,6 +675,8 @@ mod windows_impl {
                     && let Some(wv) = guard.as_ref()
                 {
                     let _ = wv.set_visible(false);
+                    let _ = wv.set_low_memory_target();
+                    let _ = wv.try_suspend();
                 }
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);

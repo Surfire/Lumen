@@ -48,9 +48,9 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
+          cargo fmt --all --check
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked
           scripts/build-app.sh
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           TARGET_VERSION="${TAG#v}"
@@ -220,11 +220,11 @@ jobs:
             & $exe @cmdArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          Invoke-Checked @('cargo', 'fmt', '--check')
+          Invoke-Checked @('cargo', 'fmt', '--all', '--check')
           Invoke-Checked @('cargo', 'fmt', '--manifest-path', 'windows/Cargo.toml', '--check')
-          Invoke-Checked @('cargo', 'clippy', '--locked', '--all-targets', '--', '-D', 'warnings')
+          Invoke-Checked @('cargo', 'clippy', '--workspace', '--locked', '--all-targets', '--', '-D', 'warnings')
           Invoke-Checked @('cargo', 'clippy', '--manifest-path', 'windows/Cargo.toml', '--locked', '--all-targets', '--', '-D', 'warnings')
-          Invoke-Checked @('cargo', 'test', '--locked')
+          Invoke-Checked @('cargo', 'test', '--workspace', '--locked')
           Invoke-Checked @('cargo', 'test', '--manifest-path', 'windows/Cargo.toml', '--locked')
 
       - name: Ensure Inno Setup 6.5+ (with official CJK languages)

@@ -33,9 +33,9 @@ jobs:
 
       - name: Verify Rust formatting, lints, and tests
         run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
+          cargo fmt --all --check
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked
 
       - name: Verify shell and Python scripts
         run: |
@@ -76,19 +76,19 @@ jobs:
             windows -> target
 
       - name: Check Rust formatting
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Check Windows launcher formatting
         run: cargo fmt --manifest-path windows/Cargo.toml --check
 
       - name: Run Clippy lints
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Run Windows launcher Clippy lints
         run: cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Run Rust tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Run Windows launcher tests
         run: cargo test --manifest-path windows/Cargo.toml --locked

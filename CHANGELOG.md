@@ -1,5 +1,23 @@
 # 更新记录
 
+## 0.10.0-rc.2（build 69）
+
+- **百万级增量热索引、容错模糊/驼峰缩写与常驻线程池（`NameIndex` 全链路提速）**：
+  - 新增 SQLite `item_delta` 增量日志与内存墓碑位图/尾区追加结构：单文件及批量文件变动在 **`0.13–0.29 ms`** 内原地增量补丁生效且 **`disk_fallbacks == 0`**，彻底消除后台写盘触发 1.2s 回落磁盘查询与全表重载的尾部卡顿，仅当墓碑占比 >15% 时后台静默压缩；同步开启有界 `PRAGMA mmap_size = 64 MiB` 与跨父目录全局突发合并 `BurstCoalescer`。
+  - 内存检索引入常驻 `SearchPool` 线程池（消除每键动态起线程），新增 64 位词边界位图、驼峰/下划线缩写直达（如 `nf` 命中 `NameFast.rs`）与 Myers 位并行 1 字符拼写容错（如 `docment` 命中 `document.pdf`），严格排在精确/前缀/拼音命中之下。
+- **两阶段量化 ANN 向量引擎、混合 BM25/Dense RRF 与常驻 PDF/OCR 加速**：
+  - 新增 `QuantizedMatrix`（1-bit 符号签名 + 对称 `i8` + NEON `sdot`/AVX2 + 粗粒度 IVF 分区，768d 仅 **`872 B/条`**，较 `f16` 省 **43.2%** 内存、Top-10 召回 `>= 98%`），支持单调 `append_rows` 增量追加与私有 `0o600` 原子 Sidecar 热启动，同等内存档位语义容量提升约 `1.76×–3.5×`。
+  - `Mode::All` 主搜索与 `rag::retrieve` 全面升级为 **FTS5 + 语义向量混合 RRF 融合**（精确文件名保持首位），修复摘录偏移为精准 UTF-8 字符边界映射；语义分块升级为 `512/96` 重叠滑窗，`pdf_text.rs` 超页/超字节优雅截断保留前序页，macOS `ExtractPdf`/`ExtractImageOcr` 新增兼容单次模式的常驻 `--batch` 长连接 Worker 池。
+- **Personal Agent 2.0（安全加固、Prompt Caching、并发 L0、多模态与纯 Rust MCP 桥接）**：
+  - 严防 `git -c`/`--ext-diff`、`rg --pre`、`sed` `e`/`w` 绕过 L0 审批，`AllowSession` 严格按风险级别隔离（L1 放行绝不跳过 L2 Shell），批工具取消自动补写 `cancelled` 响应杜绝会话 HTTP 400 损毁，补齐 `load_memory` 云占位硬拦截与 4KB 管道流式 UTF-8 拼接。
+  - 接入 Anthropic `cache_control: ephemeral` + `thinking`/`signature_delta` 多轮保活、OpenAI `prompt_cache_key` + `stream_options.include_usage` + 非 2xx 错误体保留、连续 L0 工具并行执行与 `AgentStore` 持久连接池；解锁 `lumen_search` 语义/搜图、`read_file` 本地图片与扫描 PDF 回退、多 hunk 原子 `edit_file`、`256 KiB` 滚动持久化 `compaction` 检查点、Portable `SKILL.md`（`.agents`/`.claude`/`.codex`）以及零重依赖 **Stdio/HTTP MCP 客户端桥**。
+- **跨端共享 Rust 架构收敛与零拷贝二进制 FFI**：
+  - 统一根 Cargo Workspace 并新建 `crates/lumen-net`、`crates/lumen-domain`、`crates/lumen-preview` 共享核心（零重型依赖），移除 Windows 端 `unsafe` Rust→C FFI `lumen_preview_xlsx_json` 往返并将 1.6 万行 `shell.rs`、1.2 万行 `preview.rs` 及 4 套重复 WinHTTP 拆解收敛为模块化薄壳；新增零 JSON `#[repr(C)]` 二进制热路径 `lumen_session_search_bin`（release 实测提速 **2.51×**）与双端契约校验 `windows/ui/protocol.d.ts`。
+- **双端交互审美与 Windows WebView2 性能革命（严格延续现有品牌与折纸鹿标识）**：
+  - **macOS**：统一 `LumenTheme` / `LumenMotion`（Reduce Motion 全门控 `NSAnimationContext` 与 0.5pt 高光内描边），淘汰 `QaMarkdownRenderer` ASCII 字符画表格升级为分块增量语法高亮 Markdown，拓宽至 `960pt` `40/60` 透明无缝玻璃预览，清除常规文件 `[文件]` 胶囊与摘要 `**` 乱码，常驻 `?` 发现按钮；补齐 `s:`/`m:` 过滤识别、Agent 折叠侧栏交通灯避让与 `720pt` 阅读宽/`@file` 补全与拖拽、热键空态 `⌘1`–`⌘4` 上下文快捷动作、搜索多选直通 Agent、自然问句推荐与 3 步 60 秒首启轻引导；双端同步强化直连 GitHub ECDSA P-256 验签与已验签镜像回退。
+  - **Windows**：全局共享单一 `SharedWebViewEnvironment` + `--background` 延迟创建 + 5s 空闲 `TrySuspend` 与低内存目标、64×64 虚拟图标端点、修复 `AgentWindow` 审批队列死锁与 `lumen-win-ai-cancel` 线程泄漏；前端统一接入 `tokens.css`、真 Mica、内联 SVG 替换 Emoji、rAF 增量流式 + 跨会话 `run_id` 隔离、`localeChanged` 防全页重刷与真窗口虚拟列表。
+  - **官网**：延续既有品牌调性，首屏升级为可实时输入体验的 0.8ms 仿真搜索栏并补齐 Windows `winget`/`.exe` 直达安装入口。
+
 ## 0.10.0-rc.1（build 68）
 
 - **内置跨平台共享 Rust Pi-Style Personal Agent（`src/agent/`，零新增 Rust crate）**：

@@ -1,5 +1,19 @@
 # 更新记录
 
+## 0.10.0-rc.1（build 68）
+
+- **内置跨平台共享 Rust Pi-Style Personal Agent（`src/agent/`，零新增 Rust crate）**：
+  - 将原 `qa` 升级为统一入口 **`ai`**（完整兼容 `qa`、`问` 与 `?` 别名）：只读问答在悬浮搜索框内极速流式作答并支持按 **`⌘↩` / `Ctrl+Enter`** 或点击「AI 窗口」无损提升至持久化会话继续追问；一旦触发有副作用的文件写入或 Shell 命令，自动持久化并无缝升窗审批。
+  - **独立可驻留 AI 窗口（macOS 原生 SwiftUI + Windows 离线 WebView2，8 语言同步）**：内置「会话（独立私有 `agent.db` + FTS5 全文检索）/ 记忆（可编辑 `MEMORY.md`）/ 技能（`skills/*.md` 与一键导出 Lumen 脚本）」三栏管理。
+  - **分级权限与内核级安全护栏**：支持「智能放行（默认自动放行只读命令与工作区文件编辑，Shell 变更仍审批）/ 全部自动（提权命令仍强制拦截）/ 每次询问」三档默认策略及单轮「本轮自动放行」、文件修改自动备份与一键还原、`sudo`/UAC 透明终端交接，全链路严守 `SF_DATALESS`/云占位零拉取与凭据目录隔离；支持 OpenAI Chat Completions 与 Anthropic Messages 双流式协议，并在步数上限兜底执行无工具总结轮次确保持久化完整回答。
+  - **原生块级 Markdown 排版、过程折叠与窗口内模型/思考等级切换**：macOS 新增原生块级 `AgentMarkdownView`（含原生 `Grid` 表格、悬挂缩进列表与一键复制代码块，Windows 端纯 DOM 同等对齐）；自动切分 `<think>`/`<thought>` 与 `reasoning` 字段，将多步思考与工具执行收拢为默认折叠的「思考与执行过程」卡片；底部输入栏支持一键切换多服务商/在线刷新 `/v1/models` 模型及 5 档思考等级（`自动 / 关闭 / 低 / 中 / 高`，本地回环同步透传 `chat_template_kwargs.enable_thinking`）。
+- **国内免代理自动回退镜像更新与免费 ECDSA P-256 密码学验签（macOS & Windows 双端）**：
+  - 新增 `scripts/publish-update-feed.py` 与 `release.yml` 签名发布链路：发版时使用免费 ECDSA P-256 私钥签发 64 字节原始 IEEE P1363 Base64 `.sig` 签名，并将轻量多端清单（`macos/windows-stable/prerelease.json` 与可热维护的 `mirrors.json`）同步至独立孤儿分支 `update-feed` 并刷新多线 CDN 缓存，彻底摆脱国内易超时/限流的 `api.github.com` 依赖。
+  - macOS（`CryptoKit.P256`）与 Windows（Win32 CNG `BCryptVerifySignature`，零新增 crate）客户端内置公钥：检查更新与下载安装包默认短超时直连 GitHub，失败/超时/限流时自动静默回退至多线 CDN 与签名加速镜像，全链路强制校验 P-256 清单签名 + 安装包 SHA-256 与代码签名/体积完整性（防第三方镜像篡改），零新增用户配置开关。
+- **关键体验修复**：
+  - 修复从悬浮搜索框提升 `ai` 回答到 AI 窗口时 `groupConversationTurns` 将附带工具记录的最终回答误归为折叠中间过程的问题；
+  - 修复 macOS / Windows 选区捕获放行 `U+FFFC` 对象替换符、零宽格式符（`Cf`）与控制字符（`Cc`）导致搜索框凭空出现幽灵「已选 1 字」，以及 macOS 唤起搜索框时误捕获 Lumen 自身窗口文本的问题。
+
 ## 0.9.1（build 67 · 正式版）
 
 - **双端「在 AI 工具中打开（桌面端 & CLI）」（PR #42 / #45，感谢社区贡献者 `@dawangjiaowolaixunshan-dot`）**：

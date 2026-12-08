@@ -24,6 +24,8 @@
 
 欢迎使用 **Lumen v0.9.1**！如果你刚安装好 Lumen，建议先花 1 分钟浏览 **快速安装与上手**，然后按需查阅各项效率功能：
 
+> **新用户推荐先看（3 分钟上手）**：[**▶ Lumen v0.9.1 官方新手导览视频（B 站 · 作者原声）**](https://www.bilibili.com/video/BV1r3koznEvo/) — 23 秒全景速览 + 8 章手把手实操，看完只记 3 个键（热键 · `?` · `Tab`），也可在 [官网主页](https://surfire.github.io/Lumen/#demos) 免登录直接播放。
+
 | 主题分类 | 文档页面 | 你将了解 |
 | :--- | :--- | :--- |
 | **入门必读** | [快速安装与 1 分钟上手](zh-Getting-Started) | macOS / Windows（8 语安装版与便携版）、8 语界面、Alfred/Raycast 一键搬家、完全磁盘权限引导与自动更新 |

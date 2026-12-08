@@ -32,8 +32,8 @@
       platWinTag: "Windows 11 / 10 · x64",
       platWinTitle: "Windows 原生 Win32 + WebView2 体验",
       platWinBody: "告别 Electron 臃肿。支持 Win11 原生 Acrylic/Mica 毛玻璃、搜索框按屏拖动记忆、原生文件拖出、自定义网页快捷链接与迁移、在 AI 工具中打开、Ctrl+Shift+Enter 管理员运行、8 语安装器、零 UAC NTFS MFT 与资源管理器空格 QuickLook。",
-      demosTitle: "官方发布短片与真实桌面录屏",
-      demosLead: "先看全新 v0.9.0 30 秒苹果风发布短片与 60 秒全特性评测，再看未经剪辑的真实桌面录屏演示（macOS 与 Windows 保持一致的键盘心智模型）。",
+      demosTitle: "官方导览视频与真实桌面录屏",
+      demosLead: "新手建议先花 3 分钟看官方上手导览，也可快速浏览 30 秒发布短片、60 秒深度评测与未经剪辑的真实桌面录屏（macOS 与 Windows 保持一致的键盘心智模型）。",
       film1Badge: "30s · v0.9 发布快览",
       film1Title: "问问你的文件：v0.9.0 30 秒发布短片",
       film1Desc: "30 秒速览本地目录 RAG 问答与 PDF 原页直跳、<1 ms 召回与 0 云端下载、Alfred/Raycast 一键搬家、8 语原生体验、70 MB 低内存档与电池模式 265× 更安静（后台空闲 CPU 平均降低约 265 倍）。",
@@ -268,6 +268,12 @@
         video.load();
       }
     });
+
+    if (lang !== "zh") {
+      document.querySelectorAll('[data-lang-only="zh"] video').forEach(function (video) {
+        video.pause();
+      });
+    }
 
     document.querySelectorAll("[data-alt-zh][data-alt-en]").forEach(function (el) {
       var altText = lang === "zh" ? el.dataset.altZh : el.dataset.altEn;

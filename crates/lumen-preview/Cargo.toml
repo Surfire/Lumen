@@ -1,0 +1,13 @@
+[package]
+name = "lumen-preview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Single-source-of-truth linear Markdown AST/HTML, strict offline HTML/CSP sanitizer, CSV/TSV, DOCX, and XLSX preview core for Lumen"
+
+[dependencies]
+anyhow.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip.workspace = true

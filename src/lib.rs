@@ -1,4 +1,5 @@
 //! Independent local index. The CLI and native launcher share this implementation.
+pub mod agent;
 mod content;
 mod diagnose;
 mod docx;
@@ -742,11 +743,11 @@ fn norm(text: &str) -> String {
     }
 }
 
-fn fts_phrase(text: &str) -> String {
+pub(crate) fn fts_phrase(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
-fn secure_dir(path: &Path) -> Result<()> {
+pub(crate) fn secure_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt;
     if !path.exists() {
@@ -769,7 +770,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn open_private_file(path: &Path) -> Result<fs::File> {
+pub(crate) fn open_private_file(path: &Path) -> Result<fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     // Create with restrictive permissions before SQLite creates WAL side files.
     #[cfg(target_os = "macos")]
@@ -796,7 +797,7 @@ fn open_private_file(path: &Path) -> Result<fs::File> {
 }
 
 #[cfg(windows)]
-fn open_private_file(path: &Path) -> Result<fs::File> {
+pub(crate) fn open_private_file(path: &Path) -> Result<fs::File> {
     use std::os::windows::fs::MetadataExt;
     if let Ok(existing) = fs::symlink_metadata(path)
         && (!existing.is_file() || platform::is_windows_reparse_point(existing.file_attributes()))
@@ -817,7 +818,7 @@ fn open_private_file(path: &Path) -> Result<fs::File> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_private_file(path: &Path) -> Result<fs::File> {
+pub(crate) fn open_private_file(path: &Path) -> Result<fs::File> {
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)

@@ -133,6 +133,13 @@ final class TranslationPanelModel: ObservableObject {
     var provider: TranslationProvider? { providers.first { $0.id == selected } }
     typealias StreamingAnswer = @MainActor (String, @escaping TranslationClient.Delta) async throws -> String
 
+    func resolvedProviderCredentials() -> (provider: TranslationProvider, endpointURL: String, apiKey: String?)? {
+        guard let provider, TranslationClient.isValidModel(provider.model),
+              let endpoint = try? TranslationEndpoint(provider.endpoint) else { return nil }
+        let key = try? client.secrets.key(provider: provider.id, endpoint: endpoint)
+        return (provider, endpoint.url.absoluteString, key)
+    }
+
     func answerWithSavedProvider(groundedContext: String? = nil) -> StreamingAnswer? {
         guard let provider, TranslationClient.isValidModel(provider.model),
               (try? TranslationEndpoint(provider.endpoint)) != nil else { return nil }

@@ -80,6 +80,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var statusMenuUpdateScheduled = false
     let externalVolumes: ExternalVolumeCatalog
     let translation: TranslationPanelModel
+    private lazy var agentBridge: AgentBridge = {
+        #if LUMEN_SMOKE
+        if let root = smoke?.database.deletingLastPathComponent() {
+            let dir = root.appendingPathComponent("agent", isDirectory: true)
+            return AgentBridge(
+                agentDbPath: dir.appendingPathComponent("agent.db").path,
+                indexDbPath: engine.database.path,
+                agentHomeDir: dir.path,
+                scriptsDir: root.appendingPathComponent("scripts", isDirectory: true).path
+            )
+        }
+        #endif
+        return AgentBridge(
+            indexDbPath: engine.database.path,
+            scriptsDir: scriptCatalog.folder
+        )
+    }()
+    private(set) lazy var agentStore: AgentStore = {
+        let store = AgentStore(bridge: agentBridge) { [weak self] in
+            guard let self, let resolved = self.translation.resolvedProviderCredentials() else { return nil }
+            return AgentProviderPayload(
+                id: resolved.provider.id.uuidString,
+                name: resolved.provider.name,
+                base_url: resolved.endpointURL,
+                model: resolved.provider.model,
+                api_key: resolved.apiKey,
+                api_format: resolved.provider.resolvedApiFormat
+            )
+        }
+        store.onRequestOpenWindow = { [weak self] in
+            guard let self else { return }
+            if self.searchPresented { self.dismissSearch() }
+            self.agentWindow.show()
+        }
+        store.onReloadScripts = { [weak self] in
+            self?.scriptCatalog.reloadScripts()
+        }
+        return store
+    }()
+    private lazy var agentWindow = AgentWindowController(
+        store: agentStore,
+        openSettings: { [weak self] in self?.presentSettings(page: .translation) },
+        chinese: { [weak self] in self?.model.zh ?? true }
+    )
     private let fileDialogBridge: FileDialogBridge
     private let selectionContextBridge: SelectionContextBridge
     private var scopeChipHost: NSHostingView<DirectoryScopeHeaderChip>?
@@ -282,7 +326,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             dismissContext: { [weak self] in self?.dismissSelectionContext() },
             replaceTranslationSelection: { [weak self] in _ = self?.replaceTranslationSelectionIfAvailable() },
             openCitation: { [weak self] citation in self?.openCitationPreview(citation) },
-            applyFilterHint: { [weak self] replacement in self?.applyFilterHintCompletion(replacement) }
+            applyFilterHint: { [weak self] replacement in self?.applyFilterHintCompletion(replacement) },
+            openAgentWindow: { [weak self] in self?.escalateOrOpenAgentWindow() }
         ))
         results.translatesAutoresizingMaskIntoConstraints = false
         results.sizingOptions = []
@@ -429,6 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         inlinePreview.onQuickLookReady = { [weak self] in self?.updatePresentation() }
+        commands.onCancelQuickAgent = { [weak self] in self?.agentStore.cancelLauncherQuickRun() }
         inlinePreview.excerptProvider = { [weak self] path, query, snippet in
             await self?.engine.excerpt(path: path, query: query, snippet: snippet)
         }
@@ -703,6 +749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        agentStore.shutdown()
         localPreview?.close()
         translation.cancel()
         powerMonitor.stop()
@@ -1135,13 +1182,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             editor.insertText(item.fillText, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         case .clipboard:
             if let id = commands.clipboardSelection { copyClipboardItem(id) }
+        case .missingArgument(let id) where id == "qa":
+            let scope = model.activeScopedDirectory
+            dismissSearch()
+            agentWindow.show(workspace: scope)
         case .question(let question):
             if case .answer(let output) = commands.answer {
                 if ClipboardManager.writeInternalString(output, to: targetPasteboard) { commands.noteCopied() }
-            } else if commands.answer != .loading, translation.answerWithSavedProvider() != nil {
+            } else if commands.answer != .loading, translation.resolvedProviderCredentials() != nil {
                 selectionContextBridge.markClipboardContextHandled(for: model.activeContext, pasteboard: selectionContextPasteboard)
                 let scopeDir = model.activeScopedDirectory
                 let selectedFiles = model.activeContext?.filePaths ?? []
+                let selectedText = model.activeContext?.textPayload
+                let launchAgent: (RagContextPayload?) -> Void = { [weak self] rag in
+                    guard let self else { return }
+                    let ctx = AgentContextPayload(
+                        selectedText: selectedText,
+                        scopeDir: scopeDir,
+                        selectedFiles: selectedFiles,
+                        ragCitations: rag?.citations ?? [],
+                        groundedContext: rag?.prompt_context.isEmpty == false ? rag?.prompt_context : nil
+                    )
+                    self.commands.beginAgentQuickAnswer()
+                    _ = self.agentStore.startLauncherQuickRun(
+                        prompt: question,
+                        context: ctx,
+                        onDelta: { [weak self] delta in self?.commands.appendAgentDelta(delta) },
+                        onCitations: { [weak self] cites in self?.commands.setAgentCitations(cites) },
+                        onToolHint: { [weak self] hint in self?.commands.setAgentToolHint(hint) },
+                        onFinished: { [weak self] answer, transient, cancelled in
+                            self?.commands.finishAgentQuickAnswer(answer, transient: transient, cancelled: cancelled)
+                        },
+                        onError: { [weak self] _ in
+                            self?.commands.failAgentQuickAnswer()
+                        }
+                    )
+                }
                 if scopeDir != nil || !selectedFiles.isEmpty {
                     let expectedRaw = commands.raw
                     engine.retrieveRagContext(query: question, scopeDir: scopeDir, files: selectedFiles) { [weak self] rag in
@@ -1156,13 +1232,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                             emptyNotice = nil
                         }
                         self.commands.setRagContext(rag, query: question, emptyNotice: emptyNotice)
-                        let grounded = rag?.prompt_context.isEmpty == false ? rag?.prompt_context : nil
-                        guard let ask = self.translation.answerWithSavedProvider(groundedContext: grounded) else { return }
-                        self.commands.submit(question, using: ask)
+                        launchAgent(rag)
                     }
-                } else if let ask = translation.answerWithSavedProvider() {
+                } else {
                     commands.setRagContext(nil, query: question)
-                    commands.submit(question, using: ask)
+                    launchAgent(nil)
                 }
             }
         case .web(_, _, let url):
@@ -1214,6 +1288,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             updatePresentation()
             return true
         case #selector(NSResponder.insertNewline(_:)):
+            if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
+                if case .question = commands.resolution {
+                    escalateOrOpenAgentWindow()
+                    return true
+                }
+                if case .missingArgument(let id) = commands.resolution, id == "qa" {
+                    escalateOrOpenAgentWindow()
+                    return true
+                }
+            }
             searchFieldAction()
             openSelection()
         case #selector(NSResponder.cancelOperation(_:)): cancelCurrentPanelAction()
@@ -2891,6 +2975,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc func showSettings() { presentSettings(page: nil) }
 
+    @objc func showAgentWindow() {
+        if searchPresented { dismissSearch() }
+        agentWindow.show()
+    }
+
+    func escalateOrOpenAgentWindow() {
+        let scope = model.activeScopedDirectory
+        if let transient = commands.transientSnapshot {
+            dismissSearch()
+            agentStore.promoteTransientTurn(transient)
+            return
+        }
+        if case .question(let question) = commands.resolution {
+            dismissSearch()
+            agentWindow.show(initialPrompt: question, workspace: scope)
+            return
+        }
+        dismissSearch()
+        agentWindow.show(workspace: scope)
+    }
+
     @objc private func checkForUpdatesFromMenu() {
         presentSettings(page: .advanced)
         updateSettings.checkIfIdle()
@@ -3212,6 +3317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         activityItem = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
         metricsItem = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
         menu.addItem(.separator())
+        menu.addItem(withTitle: L10n.t("agent.menu_open"), action: #selector(showAgentWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: model.t("翻译…", "Translate…"), action: #selector(showTranslation), keyEquivalent: "").target = self
         menu.addItem(withTitle: model.t("设置…", "Settings…"), action: #selector(showSettings), keyEquivalent: "").target = self
         updateItem = menu.addItem(withTitle: model.t("检查更新…", "Check for Updates…"),

@@ -2761,7 +2761,7 @@ final class LauncherSmoke {
         try type("?", into: app)
         try check(portraitDisplayChecks == checksBeforeShow && !NSApp.isActive,
                   "showSearch or regular typing invoked CGWindowListCopyWindowInfo display orientation probe")
-        try check(commands.resolution == .discovery && commands.selectedEntry?.keyword == "qa" &&
+        try check(commands.resolution == .discovery && commands.selectedEntry?.keyword == "ai" &&
                   commands.entries.count == 10 &&
                   commands.entries.contains { $0.commandID == "window" } &&
                   ["filter:size", "filter:modified", "filter:kind", "filter:ext"].allSatisfy { id in
@@ -2783,7 +2783,7 @@ final class LauncherSmoke {
                   "activating filter:size from ? did not fill flush s: and open filter hints")
         // Clicking the empty-footer `? Commands & Filters` button opens discovery cleanly.
         app.applyFilterHintCompletion("?")
-        try check(commands.resolution == .discovery && commands.selectedEntry?.keyword == "qa",
+        try check(commands.resolution == .discovery && commands.selectedEntry?.keyword == "ai",
                   "footer ? trigger did not open command & filter discovery")
         if exists("capture-icons") {
             try capture("lumen-command-chooser.png", appearance: .aqua, window: panel)
@@ -3208,7 +3208,7 @@ final class LauncherSmoke {
             }
             try check(chineseCard.entryTitle(entry) == chineseTitle, "discovery did not localize \(alias) in Chinese")
         }
-        for alias in builtIns.map({ $0.0 }) + ["g", "qa", "tr", "translate", "img", "cb", "clip"] {
+        for alias in builtIns.map({ $0.0 }) + ["g", "ai", "qa", "tr", "translate", "img", "cb", "clip"] {
             let conflict = internalLink(" \(alias.uppercased()) ")
             try check(model.shortcuts.saveResult(conflict) == .aliasInUse(alias) &&
                       !model.shortcuts.entries.contains(where: { $0.id == conflict.id }),
@@ -6663,7 +6663,7 @@ final class LauncherSmoke {
         let field = try editor(app)
         try type("?", into: app)
         try key(kVK_Tab, "\t", in: app)
-        try check(field.string == "qa " && !field.string.contains("\t"),
+        try check(field.string == "ai " && !field.string.contains("\t"),
                   "Tab in discovery did not fill selected command: \(field.string.debugDescription)")
         try type("im", into: app)
         try key(kVK_Tab, "\t", in: app)

@@ -225,6 +225,7 @@
     aiModelInput: document.getElementById("ai-model-input"),
     aiModelsDatalist: document.getElementById("ai-models-datalist"),
     aiBaseurlInput: document.getElementById("ai-baseurl-input"),
+    aiApiFormatSelect: document.getElementById("ai-apiformat-select"),
     aiDiscoveredWrap: document.getElementById("ai-discovered-wrap"),
     aiDiscoveredSelect: document.getElementById("ai-discovered-select"),
     aiApikeyInput: document.getElementById("ai-apikey-input"),
@@ -1698,6 +1699,11 @@
       : t("添加提供商", "Add Provider");
     dom.aiNameInput.value = prov ? prov.name || "" : "";
     dom.aiBaseurlInput.value = prov ? prov.base_url || "" : "";
+    if (dom.aiApiFormatSelect) {
+      dom.aiApiFormatSelect.value = prov && prov.api_format === "anthropic_messages"
+        ? "anthropic_messages"
+        : "openai_chat";
+    }
     dom.aiModelInput.value = prov ? prov.model || "" : "";
     dom.aiApikeyInput.value = "";
     dom.aiSetActiveCheck.checked = prov ? Boolean(prov.active) : true;
@@ -1959,6 +1965,7 @@
               name: p.name,
               base_url: p.base_url,
               model: p.model,
+              api_format: p.api_format || "openai_chat",
               api_key: null,
               clear_api_key: false,
               set_active: true,
@@ -3320,6 +3327,7 @@
         name,
         base_url: baseUrl,
         model,
+        api_format: dom.aiApiFormatSelect ? dom.aiApiFormatSelect.value : "openai_chat",
         api_key: apiKey || null,
         clear_api_key: Boolean(editingProviderId && dom.aiClearKeyCheck.checked),
         set_active: dom.aiSetActiveCheck.checked,

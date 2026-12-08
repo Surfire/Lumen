@@ -27,7 +27,7 @@ class GuiTranslationFixture(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         source = request["messages"][1]["content"]
         root = self.server.root
-        if "You have no live sources" in request["messages"][0]["content"]:
+        if "You are Lumen AI" in request["messages"][0]["content"] or "You have no live sources" in request["messages"][0]["content"]:
             self.reply_qa(request, source, root)
             return
         self.server.requests.append((self.path, request))
@@ -60,7 +60,7 @@ class GuiTranslationFixture(BaseHTTPRequestHandler):
     def reply_qa(self, request, source, root):
         assert self.headers["Authorization"] == "Bearer synthetic-smoke-key"
         assert self.path == "/translated/v1/chat/completions"
-        assert set(request) == {"model", "messages", "stream"}
+        assert {"model", "messages", "stream", "tools", "tool_choice"} <= set(request), request
         assert len(request["messages"]) == 2 and request["messages"][1]["role"] == "user"
         self.server.qa_requests.append(source)
         (root / "qa-request").touch()

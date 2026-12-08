@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-struct RagCitationPayload: Decodable, Equatable, Identifiable, Sendable {
+struct RagCitationPayload: Codable, Equatable, Identifiable, Sendable {
     let index: Int
     let path: String
     let name: String

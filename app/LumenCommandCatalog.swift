@@ -102,7 +102,7 @@ public struct LumenCommandCatalog: Sendable {
 
     public static let maximumURLArgumentBytes = 2_048
     public static let maximumQuestionBytes = 16_384
-    private static let reservedVerbs: Set<String> = ["qa", "tr", "translate", "img", "cb", "clip", "win"]
+    private static let reservedVerbs: Set<String> = ["ai", "qa", "tr", "translate", "img", "cb", "clip", "win"]
     private static let defaultLinks = builtInLinks([
         ("google", "g", "Search Google", "https://www.google.com/search", "q")
     ])
@@ -140,7 +140,7 @@ public struct LumenCommandCatalog: Sendable {
 
     public var entries: [Entry] {
         [.init(keyword: "?", title: "Browse Commands", commandID: "discover", destinationHost: nil),
-         .init(keyword: "qa", title: "Ask Model", commandID: "qa", destinationHost: nil),
+         .init(keyword: "ai", title: "AI Assistant", commandID: "qa", destinationHost: nil),
          .init(keyword: "tr", title: "Translate", commandID: "translate", destinationHost: nil),
          .init(keyword: "img", title: "Search Images", commandID: "img", destinationHost: nil),
          .init(keyword: "cb", title: "Clipboard History", commandID: "clipboard", destinationHost: nil),
@@ -174,7 +174,7 @@ public struct LumenCommandCatalog: Sendable {
             if payload.utf8.count > 8192 { return .argumentTooLong(commandID: "img", maximumUTF8Bytes: 8192) }
             return .image(payload)
         }
-        if keyword == "qa" {
+        if keyword == "ai" || keyword == "qa" {
             if payload.isEmpty { return .missingArgument(commandID: "qa") }
             if payload.utf8.count > Self.maximumQuestionBytes {
                 return .argumentTooLong(commandID: "qa", maximumUTF8Bytes: Self.maximumQuestionBytes)

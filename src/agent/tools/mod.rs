@@ -1,0 +1,67 @@
+//! Tool registry for Lumen's Pi-style Rust agent (7 core + 2 personal tools).
+
+pub mod fs;
+pub mod personal;
+pub mod search;
+pub mod system;
+
+use crate::agent::provider::ToolSchema;
+use serde_json::json;
+
+pub fn all_tool_schemas() -> Vec<ToolSchema> {
+    vec![
+        ToolSchema {
+            name: "lumen_search".to_owned(),
+            description: "Search the user's local files by filename, pinyin, or indexed full-text contents using Lumen's millisecond local index (read-only, zero cloud download).".to_owned(),
+            parameters: search::schema(),
+        },
+        ToolSchema {
+            name: "read_file".to_owned(),
+            description: "Safely read a local resident text, code, Office (.docx/.xlsx/.pptx), RTF, or PDF file (with line range or PDF page selection). Skips cloud-only placeholders and blocks credential files.".to_owned(),
+            parameters: fs::read_file_schema(),
+        },
+        ToolSchema {
+            name: "list_dir".to_owned(),
+            description: "List files and subdirectories in a local directory without following symlinks or downloading cloud-only placeholders.".to_owned(),
+            parameters: fs::list_dir_schema(),
+        },
+        ToolSchema {
+            name: "system_inspect".to_owned(),
+            description: "Inspect local OS, architecture, shell, proxy status, and installed package managers / developer tools (brew, winget, git, python3, uv, node, cargo, etc.) read-only.".to_owned(),
+            parameters: system::schema(),
+        },
+        ToolSchema {
+            name: "write_file".to_owned(),
+            description: "Create a new UTF-8 file or overwrite an existing local file (requires user approval with diff preview; backs up existing files automatically).".to_owned(),
+            parameters: fs::write_file_schema(),
+        },
+        ToolSchema {
+            name: "edit_file".to_owned(),
+            description: "Apply a surgical exact search-and-replace edit to an existing UTF-8 text, code, or config file (requires user approval with diff preview; backs up original automatically).".to_owned(),
+            parameters: fs::edit_file_schema(),
+        },
+        ToolSchema {
+            name: "run_shell".to_owned(),
+            description: "Run a local shell command (zsh on macOS, PowerShell on Windows) to execute code, tests, scripts, or install/configure software (requires explicit user approval). Prefer non-interactive flags for package installs.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command line to execute." },
+                    "cwd": { "type": "string", "description": "Optional working directory (defaults to session workspace or home)." },
+                    "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 600, "description": "Optional timeout in seconds (default 30s; 300s auto-suggested for package installs)." }
+                },
+                "required": ["command"]
+            }),
+        },
+        ToolSchema {
+            name: "update_memory".to_owned(),
+            description: "Propose a durable update to the user's editable personal MEMORY.md file (preferences, environment setup, conventions). Requires user approval.".to_owned(),
+            parameters: personal::update_memory_schema(),
+        },
+        ToolSchema {
+            name: "save_workflow".to_owned(),
+            description: "Save a proven multi-step procedure as a reusable Markdown skill or export a deterministic script into Lumen's native script commands. Requires user approval.".to_owned(),
+            parameters: personal::save_workflow_schema(),
+        },
+    ]
+}

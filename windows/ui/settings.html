@@ -679,6 +679,14 @@
                   <input id="ai-baseurl-input" class="field-input" type="url" placeholder="http://127.0.0.1:8000/v1" required />
                 </div>
 
+                <div class="field-group">
+                  <label for="ai-apiformat-select" class="field-label" data-i18n-zh="接口协议" data-i18n-en="API Protocol">接口协议</label>
+                  <select id="ai-apiformat-select" class="field-select">
+                    <option value="openai_chat" data-i18n-zh="OpenAI 兼容 (/v1/chat/completions)" data-i18n-en="OpenAI Compatible (/v1/chat/completions)">OpenAI 兼容 (/v1/chat/completions)</option>
+                    <option value="anthropic_messages" data-i18n-zh="Anthropic Messages (/v1/messages)" data-i18n-en="Anthropic Messages (/v1/messages)">Anthropic Messages (/v1/messages)</option>
+                  </select>
+                </div>
+
                 <div id="ai-discovered-wrap" class="field-group" hidden>
                   <label for="ai-discovered-select" class="field-label" data-i18n-zh="快速选择已发现模型" data-i18n-en="Select Discovered Model">快速选择已发现模型</label>
                   <select id="ai-discovered-select" class="field-select"></select>

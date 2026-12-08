@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct LumenSessionHandle LumenSessionHandle;
 typedef struct LumenSemanticHandle LumenSemanticHandle;
+typedef struct LumenAgentHandle LumenAgentHandle;
 
 /* Open a read-only catalog. Paths must be nonempty NUL-terminated UTF-8. root_path may
  * be NULL; the saved catalog scope is authoritative, as with lumen serve.
@@ -71,6 +72,58 @@ int32_t lumen_semantic_trim_idle(LumenSemanticHandle *handle, uint64_t max_idle_
 void lumen_session_close(LumenSessionHandle *handle);
 void lumen_semantic_close(LumenSemanticHandle *handle);
 void lumen_string_free(char *ptr);
+
+/* Embedded Rust Pi-style Personal Agent C ABI.
+ * All callbacks may fire on a background worker thread; do not assume main-thread delivery. */
+typedef void (*LumenAgentEventCallback)(const char *event_json, void *ctx);
+typedef bool (*LumenHttpChunkSink)(const uint8_t *bytes, size_t len, void *sink_ctx);
+typedef bool (*LumenCancelCheck)(void *cancel_ctx);
+
+/* Host HTTPS POST streaming callback (e.g. macOS URLSession honoring system proxies & root CAs).
+ * request_json: {"url":str,"headers":[[k,v],...],"body":str,"timeout_secs":u64}
+ * Return HTTP status code (e.g. 200), 0 if cancelled, or negative on transport error. */
+typedef int32_t (*LumenHttpPostStreamCallback)(
+    const char *request_json,
+    LumenHttpChunkSink sink,
+    void *sink_ctx,
+    LumenCancelCheck is_cancelled,
+    void *cancel_ctx,
+    char *err_buf,
+    size_t err_buf_len,
+    void *ctx
+);
+
+/* Open a lazy agent handle backed by private agent_db_path and agent_home_dir.
+ * index_db_path, scripts_dir, and http_cb may be NULL. Free with lumen_agent_close. */
+LumenAgentHandle *lumen_agent_open(
+    const char *agent_db_path,
+    const char *index_db_path,
+    const char *agent_home_dir,
+    const char *scripts_dir,
+    LumenHttpPostStreamCallback http_cb,
+    void *http_ctx
+);
+
+/* Synchronous session/memory/skill/backup RPC. Free reply with lumen_string_free. */
+char *lumen_agent_rpc_json(LumenAgentHandle *handle, const char *request_json);
+
+/* Start a background agent turn. Streams AgentEvent JSON via event_cb.
+ * Returns {"run_id":str} or {"error":str}. Free reply with lumen_string_free. */
+char *lumen_agent_start_run_json(
+    LumenAgentHandle *handle,
+    const char *request_json,
+    LumenAgentEventCallback event_cb,
+    void *event_ctx
+);
+
+/* Submit an L1/L2 approval decision: {"run_id":str,"approval_id":str,"decision":"allow_once"|"deny"|"ran_in_terminal","note"?:str}. */
+char *lumen_agent_approve_json(LumenAgentHandle *handle, const char *request_json);
+
+/* Cancel an active run (interrupts streaming, wakes pending approvals, kills child process tree). */
+bool lumen_agent_cancel_run(LumenAgentHandle *handle, const char *run_id);
+
+/* Cancel all active runs, wait for worker threads, and release the handle. NULL is a no-op. */
+void lumen_agent_close(LumenAgentHandle *handle);
 
 /* macOS ships libarchive without SDK headers; expose only the ZIP reader ABI used by LauncherUpdater. */
 struct archive;

@@ -38,6 +38,7 @@ struct SearchWindow: View {
     let replaceTranslationSelection: () -> Void
     var openCitation: (RagCitationPayload) -> Void = { _ in }
     var applyFilterHint: (String) -> Void = { _ in }
+    var openAgentWindow: () -> Void = {}
 
     static let headerHeight: CGFloat = PanelGeometry.headerHeight
     static let footerHeight: CGFloat = PanelGeometry.footerHeight
@@ -117,7 +118,8 @@ struct SearchWindow: View {
                         activate: activateCommand,
                         openSettings: showSettings,
                         contextBadge: commandContextBadge,
-                        onOpenCitation: openCitation
+                        onOpenCitation: openCitation,
+                        onOpenAgentWindow: openAgentWindow
                     )
                     Divider()
                     inlinePreviewColumn(for: state)
@@ -130,7 +132,8 @@ struct SearchWindow: View {
                     activate: activateCommand,
                     openSettings: showSettings,
                     contextBadge: commandContextBadge,
-                    onOpenCitation: openCitation
+                    onOpenCitation: openCitation,
+                    onOpenAgentWindow: openAgentWindow
                 )
             case (.definition(let word, let text, let loading), _):
                 LauncherDefinitionCard(commands: commands, word: word, text: text, loading: loading,

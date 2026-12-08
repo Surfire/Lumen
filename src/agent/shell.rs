@@ -1,0 +1,380 @@
+//! Controlled cross-platform shell execution (`run_shell`, L2).
+//!
+//! Safety guarantees:
+//! - Strips Lumen internal secrets from child environment; never passes LLM API keys.
+//! - macOS: sets `setpgid(0, 0)` for clean subtree kill AND Darwin kernel
+//!   `setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, OFF)`
+//!   in `pre_exec` so subprocesses never silently hydrate iCloud/OneDrive placeholders.
+//! - Windows: spawns with `CREATE_NO_WINDOW` (zero stray console flashes) and binds
+//!   the child to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so cancellation
+//!   or timeout terminates the entire process tree.
+
+use anyhow::{Context, Result, ensure};
+use std::{
+    io::Read,
+    path::Path,
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const MAX_CAPTURED_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct ShellExecResult {
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub truncated: bool,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn setiopolicy_np(kind: i32, scope: i32, policy: i32) -> i32;
+}
+
+pub fn run_controlled_shell<F>(
+    command: &str,
+    cwd: &Path,
+    timeout_secs: u64,
+    cancel: &AtomicBool,
+    on_output: F,
+) -> Result<ShellExecResult>
+where
+    F: Fn(&str) + Send + Sync + 'static,
+{
+    let trimmed = command.trim();
+    ensure!(!trimmed.is_empty(), "shell command must not be empty");
+    ensure!(
+        !trimmed.bytes().any(|b| b == 0),
+        "shell command contains interior NUL byte"
+    );
+    let cwd_meta = std::fs::symlink_metadata(cwd)
+        .with_context(|| format!("working directory does not exist: {}", cwd.display()))?;
+    ensure!(
+        cwd_meta.is_dir() && !cwd_meta.file_type().is_symlink(),
+        "working directory must be a regular local directory: {}",
+        cwd.display()
+    );
+    ensure!(
+        crate::platform::availability(cwd, &cwd_meta) != "placeholder",
+        "working directory is a cloud-only placeholder: {}",
+        cwd.display()
+    );
+
+    let mut cmd = build_platform_shell(trimmed, cwd);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_remove("LUMEN_EMBEDDING_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("ANTHROPIC_API_KEY");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setpgid` and `setiopolicy_np` are async-signal-safe syscalls executed
+        // inside the forked child immediately before `exec`.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setpgid(0, 0);
+                #[cfg(target_os = "macos")]
+                {
+                    // IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES (3), IOPOL_SCOPE_PROCESS (0), OFF (1).
+                    let _ = setiopolicy_np(3, 0, 1);
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = cmd.spawn().context("failed to spawn shell command")?;
+    let child_pid = child.id();
+
+    #[cfg(windows)]
+    let _win_job = win_job::JobGuard::attach(&child);
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let captured = Arc::new(Mutex::new((String::new(), false)));
+    let callback = Arc::new(on_output);
+
+    let spawn_reader = |reader: Option<Box<dyn Read + Send>>,
+                        captured: Arc<Mutex<(String, bool)>>,
+                        callback: Arc<F>| {
+        reader.map(|mut r| {
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match r.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            callback(&text);
+                            let mut guard = captured.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.0.len() < MAX_CAPTURED_BYTES {
+                                let remaining = MAX_CAPTURED_BYTES - guard.0.len();
+                                if text.len() <= remaining {
+                                    guard.0.push_str(&text);
+                                } else {
+                                    let mut cut = remaining;
+                                    while cut > 0 && !text.is_char_boundary(cut) {
+                                        cut -= 1;
+                                    }
+                                    guard.0.push_str(&text[..cut]);
+                                    guard.1 = true;
+                                }
+                            } else {
+                                guard.1 = true;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+        })
+    };
+
+    let t_out = spawn_reader(
+        stdout.map(|s| Box::new(s) as Box<dyn Read + Send>),
+        captured.clone(),
+        callback.clone(),
+    );
+    let t_err = spawn_reader(
+        stderr.map(|s| Box::new(s) as Box<dyn Read + Send>),
+        captured.clone(),
+        callback,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(5, 600));
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let mut exit_code: Option<i32> = None;
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            cancelled = true;
+            terminate_process_tree(child_pid, &mut child);
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_code = status.code();
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    terminate_process_tree(child_pid, &mut child);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            Err(_) => {
+                terminate_process_tree(child_pid, &mut child);
+                break;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    drop(_win_job);
+
+    if let Some(h) = t_out {
+        let _ = h.join();
+    }
+    if let Some(h) = t_err {
+        let _ = h.join();
+    }
+
+    let (output, truncated) = {
+        let guard = captured.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.0.clone(), guard.1)
+    };
+
+    Ok(ShellExecResult {
+        output,
+        exit_code,
+        timed_out,
+        cancelled,
+        truncated,
+    })
+}
+
+fn build_platform_shell(command: &str, cwd: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", command])
+            .current_dir(cwd)
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let shell = if Path::new("/bin/zsh").is_file() {
+            "/bin/zsh"
+        } else {
+            "/bin/sh"
+        };
+        let mut cmd = Command::new(shell);
+        cmd.args(["-c", command]);
+        cmd.current_dir(cwd);
+        // Ensure standard Homebrew & user bin paths are visible even from GUI-launched .app bundles.
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let mut parts: Vec<String> = Vec::new();
+        for dir in [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ] {
+            if !existing_path.split(':').any(|p| p == dir) {
+                parts.push(dir.to_owned());
+            }
+        }
+        if !existing_path.is_empty() {
+            parts.push(existing_path);
+        }
+        cmd.env("PATH", parts.join(":"));
+        cmd.env("HOMEBREW_NO_AUTO_UPDATE", "1");
+        cmd.env("DEBIAN_FRONTEND", "noninteractive");
+        cmd
+    }
+}
+
+fn terminate_process_tree(pid: u32, child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = -(pid as libc::pid_t);
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGTERM);
+        }
+        let grace = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < grace {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::{
+        ffi::c_void,
+        mem::{size_of, zeroed},
+        os::windows::io::AsRawHandle,
+        process::Child,
+        ptr::null,
+    };
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct ExtendedLimitInformation {
+        basic_limit_information: BasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: u32,
+            info: *const c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub struct JobGuard(*mut c_void);
+
+    impl JobGuard {
+        pub fn attach(child: &Child) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(null(), null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut info: ExtendedLimitInformation = zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok_set = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&info as *const ExtendedLimitInformation).cast(),
+                    size_of::<ExtendedLimitInformation>() as u32,
+                );
+                let ok_assign = AssignProcessToJobObject(job, child.as_raw_handle().cast());
+                if ok_set == 0 || ok_assign == 0 {
+                    CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+}

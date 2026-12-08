@@ -10,6 +10,9 @@ const SETTINGS_JS: &str = include_str!("../ui/settings.js");
 const PREVIEW_HTML: &str = include_str!("../ui/preview.html");
 const PREVIEW_CSS: &str = include_str!("../ui/preview.css");
 const PREVIEW_JS: &str = include_str!("../ui/preview.js");
+const AGENT_HTML: &str = include_str!("../ui/agent.html");
+const AGENT_CSS: &str = include_str!("../ui/agent.css");
+const AGENT_JS: &str = include_str!("../ui/agent.js");
 const LUMEN_ICON_PNG: &[u8] = include_bytes!("../assets/lumen-64.png");
 
 const UI_CSP_HEADER: &str = "default-src 'self'; img-src 'self' https://lumen-local.invalid data:; style-src 'self'; script-src 'self'; frame-src https://lumen-local.invalid; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
@@ -34,6 +37,9 @@ pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "preview" | "preview.html" => Some(("text/html; charset=utf-8", PREVIEW_HTML.as_bytes())),
         "preview.css" => Some(("text/css; charset=utf-8", PREVIEW_CSS.as_bytes())),
         "preview.js" => Some(("text/javascript; charset=utf-8", PREVIEW_JS.as_bytes())),
+        "agent" | "agent.html" => Some(("text/html; charset=utf-8", AGENT_HTML.as_bytes())),
+        "agent.css" => Some(("text/css; charset=utf-8", AGENT_CSS.as_bytes())),
+        "agent.js" => Some(("text/javascript; charset=utf-8", AGENT_JS.as_bytes())),
         "lumen-icon.png" => Some(("image/png", LUMEN_ICON_PNG)),
         rest if rest.starts_with("locales/") => {
             let filename = rest.trim_start_matches("locales/");
@@ -171,6 +177,7 @@ mod tests {
                 "settings.js",
             ),
             ("preview.html", PREVIEW_HTML, "preview.css", "preview.js"),
+            ("agent.html", AGENT_HTML, "agent.css", "agent.js"),
         ] {
             assert!(html.contains("http-equiv=\"Content-Security-Policy\""));
             assert!(html.contains(csp), "{name} missing strict CSP");
@@ -195,6 +202,7 @@ mod tests {
             ("styles.css", STYLES_CSS),
             ("settings.css", SETTINGS_CSS),
             ("preview.css", PREVIEW_CSS),
+            ("agent.css", AGENT_CSS),
         ] {
             let lower_css = css.to_ascii_lowercase();
             assert!(!lower_css.contains("@import"), "{name} must not @import");
@@ -219,6 +227,7 @@ mod tests {
         assert_no_external_http_urls("app.js", APP_JS);
         assert_no_external_http_urls("settings.js", SETTINGS_JS);
         assert_no_external_http_urls("preview.js", PREVIEW_JS);
+        assert_no_external_http_urls("agent.js", AGENT_JS);
         assert!(PREVIEW_CSS.to_ascii_lowercase().contains("#f7f3ec"));
         assert!(PREVIEW_CSS.to_ascii_lowercase().contains("#1c1b18"));
     }

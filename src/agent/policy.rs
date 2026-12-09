@@ -6,7 +6,7 @@
 //! Untrusted model text or file contents can never bypass this barrier.
 
 use crate::agent::types::{ApprovalDecisionKind, ApprovalPolicy, RiskLevel};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -95,29 +95,79 @@ impl SessionApprovalState {
     }
 }
 
-/// Conservative classifier for strictly read-only shell inspection commands (e.g. `git log`,
-/// `git status`, `cd repo && git diff`, `ls`, `rg`, `find` without `-exec`/`-delete`).
-/// Rejects file redirections, command substitution, elevation, and any mutating/exec flags.
-pub fn is_readonly_shell_command(command: &str) -> bool {
+/// Parsed single-segment read-only command eligible for direct `Command::new(program).args(args)`
+/// execution without any shell interpreter (`/bin/zsh` or `powershell.exe`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectReadonlyCommand {
+    pub env_overrides: Vec<(String, String)>,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// Attempts to parse `command` into a strictly safe, single-segment direct executable
+/// invocation (`Command::new(program).args(args)`) that never touches a shell interpreter.
+///
+/// Rejects pipelines, control operators, redirections, process/command substitutions,
+/// unquoted parentheses/braces, and any non-single-quoted `$`, `*`, `?`, `[`, `~`.
+pub fn parse_direct_readonly_command(command: &str) -> Option<DirectReadonlyCommand> {
     let trimmed = command.trim();
     if trimmed.is_empty()
         || trimmed.contains('\n')
         || trimmed.contains('\r')
+        || trimmed.contains('\0')
+        || needs_terminal_handoff(trimmed)
+        || has_forbidden_readonly_syntax(trimmed, false)
+    {
+        return None;
+    }
+    let tokens = tokenize_shell_segment(trimmed)?;
+    let parsed = parse_readonly_tokens(&tokens)?;
+    if !is_direct_readonly_binary(&parsed.cmd_lower, parsed.args) {
+        return None;
+    }
+    Some(DirectReadonlyCommand {
+        env_overrides: parsed.env_overrides,
+        program: parsed.program.to_owned(),
+        args: parsed.args.to_vec(),
+    })
+}
+
+/// Conservative classifier for strictly read-only shell inspection commands (e.g. `git log`,
+/// `git status`, `cd repo && git diff`, `ls`, `rg`, `find` without `-exec`/`-delete`).
+///
+/// - Safe single-segment commands are executed directly via `Command::new(bin).args(argv)`
+///   without any shell interpreter and are L0 on all platforms.
+/// - Shell-channel fallbacks (pipelines, `&&`, `||`, `;`, `2>/dev/null`) are NEVER downgraded
+///   to L0 on Windows (PowerShell stays L2), and on Unix strictly reject `=(` process
+///   substitution, non-single-quoted `$`/`*`/`?`/`[`/`~`, unquoted `(`/`}`, `sort -o`/`--output`,
+///   and 2-argument `uniq`.
+pub fn is_readonly_shell_command(command: &str) -> bool {
+    is_readonly_shell_command_for_platform(command, cfg!(windows))
+}
+
+pub(crate) fn is_readonly_shell_command_for_platform(command: &str, is_windows: bool) -> bool {
+    if parse_direct_readonly_command(command).is_some() {
+        return true;
+    }
+    if is_windows {
+        return false;
+    }
+    is_readonly_unix_shell_command(command)
+}
+
+fn is_readonly_unix_shell_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
         || needs_terminal_handoff(trimmed)
     {
         return false;
     }
-    // Reject command substitutions and backticks which could hide arbitrary writes.
-    if trimmed.contains("$(")
-        || trimmed.contains('`')
-        || trimmed.contains("<(")
-        || trimmed.contains(">(")
-    {
-        return false;
-    }
-    // Normalize harmless stderr redirections (`2>/dev/null`, `2>&1`) outside quotes before checking for redirections.
+    // Normalize harmless stderr redirections (`2>/dev/null`, `2>&1`) outside quotes before checking syntax/redirections.
     let scrubbed = strip_harmless_stderr_redirects(trimmed);
-    if has_unquoted_redirection(&scrubbed) {
+    if has_forbidden_readonly_syntax(&scrubbed, true) || has_unquoted_redirection(&scrubbed) {
         return false;
     }
 
@@ -127,6 +177,61 @@ pub fn is_readonly_shell_command(command: &str) -> bool {
         return false;
     }
     segments.iter().all(|seg| is_readonly_segment(seg))
+}
+
+/// Quote-aware syntax guard for read-only commands:
+/// - Rejects command/process substitutions (`$(`, `` ` ``, `<(`, `>(`, `=(`).
+/// - Rejects any `$`, `*`, `?`, `[`, `~` outside single quotes (including inside double quotes)
+///   so env/glob/tilde expansion and PowerShell type expressions cannot bypass path or safety rules.
+/// - Rejects unquoted `(`, `)`, `{`, `}`, `<`.
+/// - When `allow_shell_operators` is `false` (direct exec), also rejects unquoted `>`, `;`, `|`, `&`.
+fn has_forbidden_readonly_syntax(input: &str, allow_shell_operators: bool) -> bool {
+    if input.contains("$(")
+        || input.contains('`')
+        || input.contains("<(")
+        || input.contains(">(")
+        || input.contains("=(")
+    {
+        return true;
+    }
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        // Outside single quotes (unquoted OR double-quoted), reject expansion/glob/tilde chars.
+        if matches!(ch, '$' | '*' | '?' | '[' | '~') {
+            return true;
+        }
+        if ch == '\\' {
+            let Some(next) = chars.next() else {
+                return true;
+            };
+            if matches!(next, '$' | '*' | '?' | '[' | '~' | '`') {
+                return true;
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '(' | ')' | '{' | '}' | '<' => return true,
+            '>' | ';' | '|' | '&' if !allow_shell_operators => return true,
+            _ => {}
+        }
+    }
+    in_single || in_double
 }
 
 fn strip_harmless_stderr_redirects(input: &str) -> String {
@@ -376,14 +481,45 @@ fn token_references_blocked_path(tok: &str) -> bool {
     false
 }
 
-fn is_readonly_segment(segment: &str) -> bool {
-    let Some(tokens) = tokenize_shell_segment(segment) else {
-        return false;
-    };
-    if tokens.is_empty() {
+fn is_trusted_readonly_command_path(raw: &str) -> bool {
+    if raw.is_empty() {
         return false;
     }
+    if !raw.contains('/') && !raw.contains('\\') {
+        return true;
+    }
+    #[cfg(not(windows))]
+    {
+        let trusted_prefixes = [
+            "/usr/bin/",
+            "/bin/",
+            "/usr/local/bin/",
+            "/opt/homebrew/bin/",
+        ];
+        trusted_prefixes.iter().any(|prefix| {
+            raw.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/') && !rest.contains('\\'))
+        })
+    }
+    #[cfg(windows)]
+    {
+        false
+    }
+}
+
+struct ParsedReadonlyTokens<'a> {
+    env_overrides: Vec<(String, String)>,
+    program: &'a str,
+    cmd_lower: String,
+    args: &'a [String],
+}
+
+fn parse_readonly_tokens(tokens: &[String]) -> Option<ParsedReadonlyTokens<'_>> {
+    if tokens.is_empty() {
+        return None;
+    }
     // Only allow a small strict allowlist of benign inline env assignments (forbid GIT_EXTERNAL_DIFF, LD_PRELOAD, etc.).
+    let mut env_overrides = Vec::new();
     let mut idx = 0usize;
     while idx < tokens.len()
         && tokens[idx].contains('=')
@@ -391,50 +527,56 @@ fn is_readonly_segment(segment: &str) -> bool {
         && !tokens[idx].starts_with('/')
     {
         if !is_safe_inline_env_assignment(&tokens[idx]) {
-            return false;
+            return None;
+        }
+        if let Some((k, v)) = tokens[idx].split_once('=') {
+            env_overrides.push((k.to_owned(), v.to_owned()));
         }
         idx += 1;
     }
     if idx >= tokens.len() {
-        return false;
+        return None;
     }
-    let cmd = tokens[idx]
+    let raw_program = tokens[idx].as_str();
+    if !is_trusted_readonly_command_path(raw_program) {
+        return None;
+    }
+    let cmd_base = raw_program
         .rsplit(['/', '\\'])
         .next()
-        .unwrap_or(&tokens[idx])
+        .unwrap_or(raw_program)
         .to_ascii_lowercase();
+    let cmd = cmd_base
+        .strip_suffix(".exe")
+        .unwrap_or(&cmd_base)
+        .to_owned();
     let args = &tokens[idx + 1..];
 
     // Never allow read-only shell commands to touch blocked credential/secret filenames.
     if args.iter().any(|tok| token_references_blocked_path(tok)) {
-        return false;
+        return None;
     }
+    Some(ParsedReadonlyTokens {
+        env_overrides,
+        program: raw_program,
+        cmd_lower: cmd,
+        args,
+    })
+}
 
-    match cmd.as_str() {
-        "cd" | "ls" | "ll" | "pwd" | "echo" | "printf" | "cat" | "head" | "tail" | "wc"
-        | "which" | "where" | "type" | "file" | "stat" | "du" | "df" | "uname" | "sw_vers"
-        | "whoami" | "id" | "hostname" | "date" | "ps" | "pgrep" | "grep" | "egrep" | "fgrep"
-        | "cut" | "sort" | "uniq" | "tr" | "jq" | "tree" | "realpath" | "readlink" | "dirname"
-        | "basename" | "md5" | "shasum" | "sha256sum" | "sysctl" | "uptime" | "system_profiler" => {
-            true
-        }
+fn is_direct_readonly_binary(cmd: &str, args: &[String]) -> bool {
+    match cmd {
+        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "which" | "where" | "file" | "stat"
+        | "du" | "df" | "uname" | "sw_vers" | "whoami" | "id" | "hostname" | "date" | "ps"
+        | "pgrep" | "grep" | "egrep" | "fgrep" | "cut" | "tr" | "jq" | "tree" | "realpath"
+        | "readlink" | "dirname" | "basename" | "md5" | "shasum" | "sha256sum" | "sysctl"
+        | "uptime" | "system_profiler" => true,
+        "sort" => is_readonly_sort(args),
+        "uniq" => is_readonly_uniq(args),
         "rg" => is_readonly_rg(args),
         "sed" => is_readonly_sed(args),
         "awk" => is_readonly_awk(args),
-        "find" => !args.iter().any(|a| {
-            matches!(
-                a.as_str(),
-                "-delete"
-                    | "-exec"
-                    | "-execdir"
-                    | "-ok"
-                    | "-okdir"
-                    | "-fprint"
-                    | "-fprint0"
-                    | "-fprintf"
-                    | "-fls"
-            )
-        }),
+        "find" => is_readonly_find(args),
         "git" => is_readonly_git(args),
         "brew" => args.first().map(String::as_str).is_some_and(|sub| {
             matches!(
@@ -461,6 +603,111 @@ fn is_readonly_segment(segment: &str) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_readonly_segment(segment: &str) -> bool {
+    let Some(tokens) = tokenize_shell_segment(segment) else {
+        return false;
+    };
+    let Some(parsed) = parse_readonly_tokens(&tokens) else {
+        return false;
+    };
+    if is_direct_readonly_binary(&parsed.cmd_lower, parsed.args) {
+        return true;
+    }
+    matches!(
+        parsed.cmd_lower.as_str(),
+        "cd" | "ll" | "echo" | "printf" | "type"
+    )
+}
+
+fn is_readonly_find(args: &[String]) -> bool {
+    !args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "-delete"
+                | "-exec"
+                | "-execdir"
+                | "-ok"
+                | "-okdir"
+                | "-fprint"
+                | "-fprint0"
+                | "-fprintf"
+                | "-fls"
+        )
+    })
+}
+
+fn is_readonly_sort(args: &[String]) -> bool {
+    for a in args {
+        let s = a.as_str();
+        if s == "--" {
+            break;
+        }
+        if s == "-o"
+            || s == "--output"
+            || s.starts_with("--output=")
+            || s == "--compress-program"
+            || s.starts_with("--compress-program=")
+        {
+            return false;
+        }
+        if let Some(short) = s.strip_prefix('-').filter(|r| !r.starts_with('-'))
+            && short.contains('o')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_readonly_uniq(args: &[String]) -> bool {
+    let mut positional = 0usize;
+    let mut after_double_dash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let s = args[i].as_str();
+        if !after_double_dash && s == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && s.starts_with('-') && s.len() > 1 {
+            if matches!(
+                s,
+                "-f" | "-s" | "-w" | "--skip-fields" | "--skip-chars" | "--check-chars"
+            ) {
+                if i + 1 >= args.len() {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(short) = s.strip_prefix('-').filter(|r| !r.starts_with('-')) {
+                let chars: Vec<char> = short.chars().collect();
+                if let Some(&last) = chars.last()
+                    && matches!(last, 'f' | 's' | 'w')
+                    && chars[..chars.len() - 1]
+                        .iter()
+                        .all(|c| matches!(c, 'c' | 'd' | 'D' | 'i' | 'u' | 'z'))
+                {
+                    if i + 1 >= args.len() {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        positional += 1;
+        if positional >= 2 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn is_readonly_rg(args: &[String]) -> bool {
@@ -1111,8 +1358,21 @@ pub fn validate_read_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Validates that a path is safe for write/edit operations (blocks credentials, OS system dirs, symlinks, and cloud placeholders).
+/// Validates that a path is safe for write/edit operations:
+/// - Rejects blocked credential/secret paths and protected OS system directories.
+/// - Walks every existing ancestor from root to leaf with `symlink_metadata`, refusing
+///   any symlink, Windows reparse point, or `SF_DATALESS` cloud-only placeholder.
+/// - Canonicalizes the deepest existing ancestor, appends any not-yet-created suffix, and
+///   re-validates against `is_blocked_agent_path` and `is_protected_system_path`.
 pub fn validate_write_path(path: &Path) -> Result<()> {
+    ensure!(
+        !path.as_os_str().is_empty(),
+        "write denied: target path must not be empty"
+    );
+    ensure!(
+        !path.to_string_lossy().bytes().any(|b| b == 0),
+        "write denied: target path contains NUL byte"
+    );
     if is_blocked_agent_path(path) {
         bail!(
             "write denied: '{}' is a protected credential or private Lumen secret path",
@@ -1125,28 +1385,99 @@ pub fn validate_write_path(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "write denied: refusing to write through symlink '{}'",
-                path.display()
-            );
+
+    let mut cur = PathBuf::new();
+    let mut deepest_existing: Option<PathBuf> = None;
+    let mut remaining: Vec<std::ffi::OsString> = Vec::new();
+    let mut missing_seen = false;
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+            }
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+                deepest_existing = Some(cur.clone());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!(
+                    "write denied: refusing unnormalized '..' component in '{}'",
+                    path.display()
+                );
+            }
+            Component::Normal(part) => {
+                if missing_seen {
+                    remaining.push(part.to_os_string());
+                    continue;
+                }
+                cur.push(part);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            bail!(
+                                "write denied: refusing to write through symlink '{}'",
+                                cur.display()
+                            );
+                        }
+                        if crate::platform::availability(&cur, &meta) == "placeholder" {
+                            bail!(
+                                "write denied: '{}' is a cloud-only placeholder path",
+                                cur.display()
+                            );
+                        }
+                        #[cfg(windows)]
+                        if crate::platform::is_windows_reparse_point(
+                            std::os::windows::fs::MetadataExt::file_attributes(&meta),
+                        ) {
+                            bail!(
+                                "write denied: refusing to write through reparse point '{}'",
+                                cur.display()
+                            );
+                        }
+                        deepest_existing = Some(cur.clone());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        missing_seen = true;
+                        remaining.push(part.to_os_string());
+                    }
+                    Err(err) => {
+                        return Err(anyhow::Error::new(err).context(format!(
+                            "write denied: failed to inspect ancestor '{}'",
+                            cur.display()
+                        )));
+                    }
+                }
+            }
         }
-        if crate::platform::availability(path, &meta) == "placeholder" {
-            bail!(
-                "write denied: '{}' is a cloud-only placeholder file",
-                path.display()
-            );
-        }
-        #[cfg(windows)]
-        if crate::platform::is_windows_reparse_point(
-            std::os::windows::fs::MetadataExt::file_attributes(&meta),
-        ) {
-            bail!(
-                "write denied: refusing to write through reparse point '{}'",
-                path.display()
-            );
-        }
+    }
+
+    let anchor = match deepest_existing {
+        Some(p) => p,
+        None => std::env::current_dir()
+            .context("write denied: failed to resolve current working directory")?,
+    };
+    let mut resolved = std::fs::canonicalize(&anchor).with_context(|| {
+        format!(
+            "write denied: failed to canonicalize existing ancestor '{}'",
+            anchor.display()
+        )
+    })?;
+    for part in &remaining {
+        resolved.push(part);
+    }
+    if is_blocked_agent_path(&resolved) {
+        bail!(
+            "write denied: resolved path '{}' is a protected credential or private Lumen secret path",
+            resolved.display()
+        );
+    }
+    if is_protected_system_path(&resolved) {
+        bail!(
+            "write denied: resolved path '{}' is inside a protected operating system directory",
+            resolved.display()
+        );
     }
     Ok(())
 }
@@ -1185,15 +1516,20 @@ fn is_protected_system_path(path: &Path) -> bool {
             "/sbin",
             "/Library/Keychains",
             "/etc/sudoers",
+            "/etc/sudoers.d",
             "/etc/passwd",
             "/etc/shadow",
             "/private/etc/sudoers",
+            "/private/etc/sudoers.d",
+            "/private/etc/passwd",
+            "/private/etc/shadow",
         ];
         blocked.iter().any(|p| path.starts_with(p))
     }
     #[cfg(windows)]
     {
-        let lower = path.to_string_lossy().to_ascii_lowercase();
+        let raw = path.to_string_lossy().to_ascii_lowercase();
+        let lower = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
         lower.starts_with(r"c:\windows")
             || lower.starts_with(r"c:\program files")
             || lower.starts_with(r"c:\programdata\microsoft")
@@ -1426,5 +1762,89 @@ mod approval_broker_tests {
         let dec = resolved.expect("must return immediately resolved approval");
         assert_eq!(dec.decision, ApprovalDecisionKind::AllowSession);
         assert_eq!(dec.note.as_deref(), Some("instant"));
+    }
+
+    #[test]
+    fn readonly_shell_blocks_powershell_zsh_process_sub_globs_sort_output_and_uniq_two_args() {
+        let bypass_cases = [
+            "echo (Remove-Item -Recurse -Force foo)",
+            "echo ([IO.File]::WriteAllText('pwn','1'))",
+            "cat =(touch /tmp/pwn)",
+            "sort -o out in",
+            "sort --output=out in",
+            "sort --output out in",
+            "sort -uo out in",
+            "uniq in out",
+            "uniq -c in out",
+            "uniq -f 1 in out",
+            "uniq - out",
+            "cat ~/.ssh/id_*",
+            "cat $HOME/.ssh/id_ed25519",
+            "cat \"$HOME/.ssh/id_ed25519\"",
+            "ls *.rs",
+            "cat file?.txt",
+            "cat file[0-9].txt",
+            "cat ~/notes.txt",
+            "/tmp/evil/git status",
+        ];
+        for cmd in bypass_cases {
+            assert!(
+                !is_readonly_shell_command_for_platform(cmd, false),
+                "Unix must reject L0 for: {cmd}"
+            );
+            assert!(
+                !is_readonly_shell_command_for_platform(cmd, true),
+                "Windows must reject L0 for: {cmd}"
+            );
+            assert!(
+                parse_direct_readonly_command(cmd).is_none(),
+                "direct parser must reject: {cmd}"
+            );
+        }
+
+        // Direct single-segment read-only binaries bypass the shell interpreter and stay L0 on both OSes.
+        let direct = parse_direct_readonly_command("git -C /tmp/repo log --oneline -5")
+            .expect("safe single-segment git command must parse for direct exec");
+        assert_eq!(direct.program, "git");
+        assert_eq!(
+            direct.args,
+            vec!["-C", "/tmp/repo", "log", "--oneline", "-5"]
+        );
+        assert!(is_readonly_shell_command_for_platform(
+            "git status -s",
+            true
+        ));
+        assert!(is_readonly_shell_command_for_platform(
+            "rg -n 'TODO|FIXME' src",
+            true
+        ));
+        assert!(is_readonly_shell_command_for_platform(
+            "sort -u Cargo.toml",
+            false
+        ));
+        assert!(is_readonly_shell_command_for_platform(
+            "uniq -c Cargo.toml",
+            false
+        ));
+
+        // Shell-channel commands (pipelines, &&, ||, PowerShell builtins) MUST stay L2 on Windows.
+        assert!(!is_readonly_shell_command_for_platform(
+            "cd /repo && git status",
+            true
+        ));
+        assert!(!is_readonly_shell_command_for_platform(
+            "ls -la | head -n 10",
+            true
+        ));
+        assert!(!is_readonly_shell_command_for_platform("echo hello", true));
+        // On Unix, benign pipelines without forbidden expansion syntax remain L0.
+        assert!(is_readonly_shell_command_for_platform(
+            "cd /repo && git status",
+            false
+        ));
+        assert!(is_readonly_shell_command_for_platform(
+            "ls -la | head -n 10",
+            false
+        ));
     }
 }

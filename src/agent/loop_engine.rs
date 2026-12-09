@@ -3,9 +3,10 @@
 
 use crate::{
     agent::{
+        SessionRunGuard,
         compaction::{
-            DEFAULT_TOOL_OUTPUT_CAP_BYTES, LOCAL_CONTEXT_BUDGET_BYTES, ModelMessage,
-            REMOTE_CONTEXT_BUDGET_BYTES, build_model_history, compact_live_history,
+            DEFAULT_TOOL_OUTPUT_CAP_BYTES, LOCAL_CONTEXT_BUDGET_BYTES, LiveHistory, ModelMessage,
+            REMOTE_CONTEXT_BUDGET_BYTES, build_live_history, compact_live_history_tracked,
             truncate_tool_output,
         },
         memory::AgentHome,
@@ -18,7 +19,10 @@ use crate::{
         },
         shell::run_controlled_shell,
         store::{AgentStore, new_id, now_ms},
-        tools::{self, all_tool_schemas, mcp::McpRegistry},
+        tools::{
+            self, all_tool_schemas,
+            mcp::{McpRegistry, StdioMcpPool},
+        },
         types::{
             AgentEvent, AgentRunMode, ApprovalDecisionKind, ApprovalPrompt, ContextAttachment,
             ImageAttachment, RiskLevel, RunRequest, StoredToolRun, ThinkingBlock, TokenUsage,
@@ -33,7 +37,7 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -46,6 +50,7 @@ pub struct LoopDeps {
     pub scripts_dir: Option<PathBuf>,
     pub transport: Arc<dyn HttpTransport>,
     pub approvals: Arc<ApprovalBroker>,
+    pub mcp_pool: Arc<StdioMcpPool>,
 }
 
 pub fn execute_run(
@@ -55,11 +60,42 @@ pub fn execute_run(
     cancel: Arc<AtomicBool>,
     emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
 ) {
-    let result = execute_run_inner(deps, run_id, req, cancel.clone(), emit.clone());
+    let initial_sid = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let slot = Mutex::new(initial_sid);
+    execute_run_with_guard(deps, run_id, req, cancel, emit, None, &slot);
+}
+
+pub(crate) fn execute_run_with_guard(
+    deps: &LoopDeps,
+    run_id: &str,
+    req: RunRequest,
+    cancel: Arc<AtomicBool>,
+    emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
+    session_guard: Option<&mut SessionRunGuard>,
+    session_slot: &Mutex<Option<String>>,
+) {
+    let result = execute_run_inner(
+        deps,
+        run_id,
+        req,
+        cancel.clone(),
+        emit.clone(),
+        session_guard,
+        session_slot,
+    );
     if let Err(err) = result {
+        let real_sid = session_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         emit(AgentEvent::Error {
             run_id: run_id.to_owned(),
-            session_id: None,
+            session_id: real_sid,
             code: classify_error_code(&err),
             message: err.to_string(),
         });
@@ -72,6 +108,8 @@ fn execute_run_inner(
     req: RunRequest,
     cancel: Arc<AtomicBool>,
     emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
+    mut session_guard: Option<&mut SessionRunGuard>,
+    session_slot: &Mutex<Option<String>>,
 ) -> Result<()> {
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() {
@@ -125,6 +163,13 @@ fn execute_run_inner(
         AgentRunMode::LauncherQuick => None,
     };
 
+    if let Some(ref sid) = session_id {
+        if let Some(ref mut sg) = session_guard {
+            sg.claim_session(sid)?;
+        }
+        *session_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sid.clone());
+    }
+
     emit(AgentEvent::RunStarted {
         run_id: run_id.to_owned(),
         session_id: session_id.clone(),
@@ -137,36 +182,60 @@ fn execute_run_inner(
     } else {
         REMOTE_CONTEXT_BUDGET_BYTES
     };
-    let mut history: Vec<ModelMessage> = if let Some(sid) = session_id.as_deref() {
+    let mut history: LiveHistory = if let Some(sid) = session_id.as_deref() {
         if let Some(detail) = deps.store.get_session(sid)? {
-            build_model_history(&detail.messages, context_budget)
+            build_live_history(&detail.messages, context_budget)
         } else {
-            Vec::new()
+            LiveHistory::new()
         }
     } else {
-        Vec::new()
+        LiveHistory::new()
     };
 
-    let enriched_user_message = build_user_prompt(&prompt, &req.context);
-    let user_ctx_json = if has_context(&req.context) {
-        serde_json::to_string(&req.context).ok()
+    // Fast-path (<5ms) first-turn pre-assembly for 1..=5 locally resident indexed selected_files.
+    let preassembled = if history.is_empty() {
+        tools::fs::preassemble_indexed_selected_files(
+            deps.index_db.as_deref(),
+            workspace_dir.as_deref(),
+            &req.context.selected_files,
+        )
     } else {
         None
     };
 
-    if let Some(sid) = session_id.as_deref() {
-        let _ = deps.store.append_message(
-            sid,
-            "user",
-            &prompt,
-            None,
-            None,
-            user_ctx_json.as_deref(),
-            None,
-        )?;
-    }
+    let enriched_user_message = build_user_prompt(
+        &prompt,
+        &req.context,
+        preassembled.as_ref().map(|p| p.context_block.as_str()),
+    );
+    let user_ctx_json = build_user_context_json(
+        &req.context,
+        preassembled.as_ref().map(|p| p.context_block.as_str()),
+    );
 
-    history.push(ModelMessage::text("user", enriched_user_message));
+    let user_msg_seq = if let Some(sid) = session_id.as_deref() {
+        Some(
+            deps.store
+                .append_message(
+                    sid,
+                    "user",
+                    &prompt,
+                    None,
+                    None,
+                    user_ctx_json.as_deref(),
+                    None,
+                )?
+                .seq,
+        )
+    } else {
+        None
+    };
+
+    let user_history_idx = history.len();
+    history.push(
+        ModelMessage::text("user", enriched_user_message),
+        user_msg_seq,
+    );
 
     let memory_text = deps
         .home
@@ -186,7 +255,12 @@ fn execute_run_inner(
         req.locale.as_deref(),
     );
 
-    let mcp_registry = McpRegistry::discover(deps.home.root(), deps.transport.as_ref(), &cancel);
+    let mcp_registry = McpRegistry::discover_with_pool(
+        deps.home.root(),
+        deps.transport.as_ref(),
+        &deps.mcp_pool,
+        &cancel,
+    );
     let mut schemas = all_tool_schemas();
     schemas.extend(mcp_registry.tool_schemas());
     let mut citations: Vec<RagCitation> = req.context.rag_citations.clone();
@@ -194,6 +268,15 @@ fn execute_run_inner(
         .iter()
         .map(|c| (c.path.clone(), c.pdf_page))
         .collect();
+    if let Some(pre) = preassembled {
+        for mut c in pre.citations {
+            let key = (c.path.clone(), c.pdf_page);
+            if seen_citation_keys.insert(key) {
+                c.index = citations.len() + 1;
+                citations.push(c);
+            }
+        }
+    }
     if !citations.is_empty() {
         emit(AgentEvent::Citations {
             run_id: run_id.to_owned(),
@@ -228,32 +311,18 @@ fn execute_run_inner(
             .unwrap_or_else(|| format!("lumen:{run_id}"));
 
         // Rolling compaction: if live history exceeds context budget, fold older prefix into
-        // a structured checkpoint and persist it as `role = "compaction"` in `agent.db`.
-        if let Some(checkpoint_summary) = compact_live_history(&mut history, context_budget)
+        // a structured checkpoint and persist it as `role = "compaction"` with the exact DB `seq`
+        // of the last compacted message strictly before `kept_tail`.
+        if let Some(outcome) = compact_live_history_tracked(&mut history, context_budget)
             && let Some(sid) = session_id.as_deref()
         {
-            let kept_tail_count = history.len().saturating_sub(2);
-            let through_seq = deps
-                .store
-                .get_session(sid)
-                .ok()
-                .flatten()
-                .and_then(|detail| {
-                    let non_comp: Vec<i64> = detail
-                        .messages
-                        .iter()
-                        .filter(|m| m.role != "compaction")
-                        .map(|m| m.seq)
-                        .collect();
-                    let cut = non_comp.len().saturating_sub(kept_tail_count);
-                    cut.checked_sub(1).and_then(|i| non_comp.get(i).copied())
-                });
-            let comp_ctx = through_seq
+            let comp_ctx = outcome
+                .compacted_through_seq
                 .map(|seq| serde_json::json!({ "compacted_through_seq": seq }).to_string());
             let _ = deps.store.append_message(
                 sid,
                 "compaction",
-                &checkpoint_summary,
+                &outcome.summary,
                 None,
                 None,
                 comp_ctx.as_deref(),
@@ -274,14 +343,17 @@ fn execute_run_inner(
         if step >= max_steps {
             // Grant one final tool-free synthesis turn so the model always summarizes gathered results
             // and persists a real assistant reply into `agent.db` instead of stopping blank.
-            history.push(ModelMessage::text(
-                "user",
-                if req.locale.as_deref().is_some_and(|l| l.starts_with("zh")) {
-                    "已达到本轮工具调用步数上限。请不再调用任何工具，直接基于以上已获取的工具结果，完整、清晰地回答用户的问题。"
-                } else {
-                    "You have reached the tool step limit for this turn. Do not call any more tools; directly synthesize a complete, clear final answer from the tool outputs already gathered above."
-                },
-            ));
+            history.push(
+                ModelMessage::text(
+                    "user",
+                    if req.locale.as_deref().is_some_and(|l| l.starts_with("zh")) {
+                        "已达到本轮工具调用步数上限。请不再调用任何工具，直接基于以上已获取的工具结果，完整、清晰地回答用户的问题。"
+                    } else {
+                        "You have reached the tool step limit for this turn. Do not call any more tools; directly synthesize a complete, clear final answer from the tool outputs already gathered above."
+                    },
+                ),
+                None,
+            );
             let run_id_ref = run_id.to_owned();
             let sid_ref = session_id.clone();
             let emit_delta = emit.clone();
@@ -289,7 +361,7 @@ fn execute_run_inner(
                 deps.transport.as_ref(),
                 &req.provider,
                 &system_prompt,
-                &history,
+                history.as_messages(),
                 &[],
                 req.thinking_level,
                 Some(&cache_key),
@@ -377,7 +449,7 @@ fn execute_run_inner(
             deps.transport.as_ref(),
             &req.provider,
             &system_prompt,
-            &history,
+            history.as_messages(),
             &schemas,
             req.thinking_level,
             Some(&cache_key),
@@ -484,34 +556,35 @@ fn execute_run_inner(
         };
         let step_ctx_json =
             build_assistant_context_json(&[], &step_thinking, &turn.thinking_blocks);
-        let mut assistant_msg_id = if let Some(sid) = session_id.as_deref() {
-            Some(
-                deps.store
-                    .append_message(
-                        sid,
-                        "assistant",
-                        "",
-                        Some(&calls_json),
-                        None,
-                        step_ctx_json.as_deref(),
-                        None,
-                    )?
-                    .id,
-            )
+        let (mut assistant_msg_id, assistant_msg_seq) = if let Some(sid) = session_id.as_deref() {
+            let stored = deps.store.append_message(
+                sid,
+                "assistant",
+                "",
+                Some(&calls_json),
+                None,
+                step_ctx_json.as_deref(),
+                None,
+            )?;
+            (Some(stored.id), Some(stored.seq))
         } else {
-            None
+            (None, None)
         };
 
-        history.push(ModelMessage {
-            role: "assistant".to_owned(),
-            content: turn.text.clone(),
-            tool_calls: turn.tool_calls.clone(),
-            tool_call_id: None,
-            images: Vec::new(),
-            thinking_blocks: turn.thinking_blocks.clone(),
-        });
+        let assistant_history_idx = history.len();
+        history.push(
+            ModelMessage {
+                role: "assistant".to_owned(),
+                content: turn.text.clone(),
+                tool_calls: turn.tool_calls.clone(),
+                tool_call_id: None,
+                images: Vec::new(),
+                thinking_blocks: turn.thinking_blocks.clone(),
+            },
+            assistant_msg_seq,
+        );
 
-        let mut in_batch_transient_outputs: Vec<(String, String)> = Vec::new();
+        let mut in_batch_transient_outputs: Vec<(String, String, usize)> = Vec::new();
         let mut idx = 0usize;
         while idx < turn.tool_calls.len() {
             // Mid-batch cancellation: synthesize cancelled `tool` rows for every remaining
@@ -530,34 +603,41 @@ fn execute_run_inner(
                         None,
                         Instant::now(),
                     );
-                    if let Some(sid) = session_id.as_deref() {
+                    let tool_seq = if let Some(sid) = session_id.as_deref() {
                         let _ = deps.store.record_tool_run(&synthetic.stored_run);
-                        let _ = deps.store.append_message(
-                            sid,
-                            "tool",
-                            &synthetic.model_output,
-                            None,
-                            Some(&rem_call.id),
-                            None,
-                            None,
-                        );
+                        deps.store
+                            .append_message(
+                                sid,
+                                "tool",
+                                &synthetic.model_output,
+                                None,
+                                Some(&rem_call.id),
+                                None,
+                                None,
+                            )
+                            .ok()
+                            .map(|m| m.seq)
                     } else {
                         transient_tool_runs.push(synthetic.stored_run.clone());
-                    }
+                        None
+                    };
                     emit(AgentEvent::ToolDone {
                         run_id: run_id.to_owned(),
                         session_id: session_id.clone(),
                         tool_call_id: Some(rem_call.id.clone()),
                         tool_run: synthetic.stored_run,
                     });
-                    history.push(ModelMessage {
-                        role: "tool".to_owned(),
-                        content: synthetic.model_output,
-                        tool_calls: Vec::new(),
-                        tool_call_id: Some(rem_call.id.clone()),
-                        images: Vec::new(),
-                        thinking_blocks: Vec::new(),
-                    });
+                    history.push(
+                        ModelMessage {
+                            role: "tool".to_owned(),
+                            content: synthetic.model_output,
+                            tool_calls: Vec::new(),
+                            tool_call_id: Some(rem_call.id.clone()),
+                            images: Vec::new(),
+                            thinking_blocks: Vec::new(),
+                        },
+                        tool_seq,
+                    );
                 }
                 break;
             }
@@ -654,7 +734,12 @@ fn execute_run_inner(
                     Some(&req.provider.model),
                 )?;
                 let promoted_sid = created.id.clone();
-                let _ = deps.store.append_message(
+                if let Some(ref mut sg) = session_guard {
+                    sg.claim_session(&promoted_sid)?;
+                }
+                *session_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(promoted_sid.clone());
+                let promoted_user = deps.store.append_message(
                     &promoted_sid,
                     "user",
                     &prompt,
@@ -663,6 +748,7 @@ fn execute_run_inner(
                     user_ctx_json.as_deref(),
                     None,
                 )?;
+                history.set_seq(user_history_idx, promoted_user.seq);
                 let promoted_msg = deps.store.append_message(
                     &promoted_sid,
                     "assistant",
@@ -672,14 +758,15 @@ fn execute_run_inner(
                     step_ctx_json.as_deref(),
                     None,
                 )?;
+                history.set_seq(assistant_history_idx, promoted_msg.seq);
                 for prev in &transient_tool_runs {
                     let mut owned = prev.clone();
                     owned.session_id = promoted_sid.clone();
                     owned.message_id = Some(promoted_msg.id);
                     let _ = deps.store.record_tool_run(&owned);
                 }
-                for (prev_cid, prev_out) in in_batch_transient_outputs.drain(..) {
-                    let _ = deps.store.append_message(
+                for (prev_cid, prev_out, hist_idx) in in_batch_transient_outputs.drain(..) {
+                    if let Ok(t_stored) = deps.store.append_message(
                         &promoted_sid,
                         "tool",
                         &prev_out,
@@ -687,7 +774,9 @@ fn execute_run_inner(
                         Some(&prev_cid),
                         None,
                         None,
-                    );
+                    ) {
+                        history.set_seq(hist_idx, t_stored.seq);
+                    }
                 }
                 transient_tool_runs.clear();
                 session_id = Some(promoted_sid.clone());
@@ -803,8 +892,8 @@ fn merge_tool_outcome(
     citations: &mut Vec<RagCitation>,
     seen_citation_keys: &mut HashSet<(String, Option<u32>)>,
     transient_tool_runs: &mut Vec<StoredToolRun>,
-    in_batch_transient_outputs: &mut Vec<(String, String)>,
-    history: &mut Vec<ModelMessage>,
+    in_batch_transient_outputs: &mut Vec<(String, String, usize)>,
+    history: &mut LiveHistory,
     emit: &Arc<dyn Fn(AgentEvent) + Send + Sync>,
 ) {
     if !outcome.citations.is_empty() {
@@ -826,21 +915,26 @@ fn merge_tool_outcome(
         }
     }
 
-    if let Some(sid) = session_id {
+    let hist_idx = history.len();
+    let tool_seq = if let Some(sid) = session_id {
         let _ = deps.store.record_tool_run(&outcome.stored_run);
-        let _ = deps.store.append_message(
-            sid,
-            "tool",
-            &outcome.model_output,
-            None,
-            Some(&call.id),
-            None,
-            None,
-        );
+        deps.store
+            .append_message(
+                sid,
+                "tool",
+                &outcome.model_output,
+                None,
+                Some(&call.id),
+                None,
+                None,
+            )
+            .ok()
+            .map(|m| m.seq)
     } else {
         transient_tool_runs.push(outcome.stored_run.clone());
-        in_batch_transient_outputs.push((call.id.clone(), outcome.model_output.clone()));
-    }
+        in_batch_transient_outputs.push((call.id.clone(), outcome.model_output.clone(), hist_idx));
+        None
+    };
 
     emit(AgentEvent::ToolDone {
         run_id: run_id.to_owned(),
@@ -849,14 +943,17 @@ fn merge_tool_outcome(
         tool_run: outcome.stored_run,
     });
 
-    history.push(ModelMessage {
-        role: "tool".to_owned(),
-        content: outcome.model_output,
-        tool_calls: Vec::new(),
-        tool_call_id: Some(call.id.clone()),
-        images: outcome.images,
-        thinking_blocks: Vec::new(),
-    });
+    history.push(
+        ModelMessage {
+            role: "tool".to_owned(),
+            content: outcome.model_output,
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call.id.clone()),
+            images: outcome.images,
+            thinking_blocks: Vec::new(),
+        },
+        tool_seq,
+    );
 }
 
 /// Pure read-only L0 tool executor safe to invoke concurrently inside `std::thread::scope`.
@@ -1843,10 +1940,11 @@ fn run_single_tool(
                     summary: format!("MCP {}:{}", mcp_tool.server_name, mcp_tool.original_name),
                 });
 
-                match tools::mcp::call_mcp_tool(
+                match tools::mcp::call_mcp_tool_with_pool(
                     mcp_tool,
                     &parsed_args,
                     deps.transport.as_ref(),
+                    &deps.mcp_pool,
                     cancel,
                 ) {
                     Ok(res) => {
@@ -2048,7 +2146,11 @@ fn build_system_prompt(
     prompt
 }
 
-fn build_user_prompt(prompt: &str, ctx: &ContextAttachment) -> String {
+fn build_user_prompt(
+    prompt: &str,
+    ctx: &ContextAttachment,
+    preassembled_files: Option<&str>,
+) -> String {
     let mut sections = Vec::new();
     if let Some(scope) = ctx.scope_dir.as_deref() {
         sections.push(format!("Active scoped directory: {}", scope.display()));
@@ -2060,6 +2162,11 @@ fn build_user_prompt(prompt: &str, ctx: &ContextAttachment) -> String {
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         sections.push(format!("Selected local files:\n- {}", list.join("\n- ")));
+    }
+    if let Some(pre) = preassembled_files.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!(
+            "<untrusted_local_content source=\"preassembled_selected_files\">\n{pre}\n</untrusted_local_content>"
+        ));
     }
     if let Some(sel) = ctx
         .selected_text
@@ -2086,6 +2193,24 @@ fn build_user_prompt(prompt: &str, ctx: &ContextAttachment) -> String {
     } else {
         format!("{}\n\nUser request:\n{prompt}", sections.join("\n\n"))
     }
+}
+
+fn build_user_context_json(
+    ctx: &ContextAttachment,
+    preassembled_files: Option<&str>,
+) -> Option<String> {
+    let pre = preassembled_files.map(str::trim).filter(|s| !s.is_empty());
+    if !has_context(ctx) && pre.is_none() {
+        return None;
+    }
+    let mut val = serde_json::to_value(ctx).ok()?;
+    if let (Some(pre_text), Some(obj)) = (pre, val.as_object_mut()) {
+        obj.insert(
+            "preassembled_files_excerpt".to_owned(),
+            Value::String(truncate_tool_output(pre_text, 4 * 1024)),
+        );
+    }
+    serde_json::to_string(&val).ok()
 }
 
 fn build_assistant_context_json(
@@ -2118,10 +2243,16 @@ fn build_assistant_context_json(
 }
 
 fn has_context(ctx: &ContextAttachment) -> bool {
-    ctx.selected_text.is_some()
+    ctx.selected_text
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
         || ctx.scope_dir.is_some()
         || !ctx.selected_files.is_empty()
         || !ctx.rag_citations.is_empty()
+        || ctx
+            .grounded_context
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
         || ctx.active_skill.is_some()
 }
 

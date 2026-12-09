@@ -31,6 +31,228 @@ const MAX_INLINE_IMAGE_BYTES: usize = 512 * 1024;
 const MAX_SCANNED_PDF_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_MULTI_HUNKS: usize = 64;
 
+pub const PREASSEMBLE_MAX_FILES: usize = 5;
+pub const PREASSEMBLE_PER_FILE_BYTES: usize = 4 * 1024;
+pub const PREASSEMBLE_TOTAL_BYTES: usize = 16 * 1024;
+
+pub struct PreassembledSelectedFiles {
+    pub context_block: String,
+    pub citations: Vec<RagCitation>,
+    pub file_count: usize,
+}
+
+/// Fast-path (<5ms) first-turn pre-assembly for `1..=5` locally resident `selected_files`
+/// that already have extracted body / `pdf_page` spans in `index.sqlite`.
+///
+/// Strictly skips symlinks, `SF_DATALESS` cloud-only placeholders, and blocked credential paths,
+/// and never opens the underlying disk files (reads only from `index.sqlite`).
+pub fn preassemble_indexed_selected_files(
+    index_db: Option<&Path>,
+    workspace_dir: Option<&Path>,
+    selected_files: &[PathBuf],
+) -> Option<PreassembledSelectedFiles> {
+    if selected_files.is_empty() || selected_files.len() > PREASSEMBLE_MAX_FILES {
+        return None;
+    }
+    let db_path = index_db.filter(|p| p.is_file())?;
+    let conn = crate::open_read(db_path).ok()?;
+
+    let mut doc_stmt = conn
+        .prepare(
+            "SELECT d.id, d.body FROM document d JOIN item i ON i.id = d.id \
+             WHERE i.path = ?1 AND i.availability <> 'placeholder'",
+        )
+        .ok()?;
+    let mut page_stmt = conn
+        .prepare(
+            "SELECT page, start_byte, end_byte FROM pdf_page WHERE document_id = ?1 ORDER BY page ASC",
+        )
+        .ok();
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut citations: Vec<RagCitation> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut used_bytes = 0usize;
+
+    for raw in selected_files {
+        let Ok(path) = resolve_tool_path(&raw.to_string_lossy(), workspace_dir) else {
+            continue;
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if validate_read_path(&path).is_err() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || crate::platform::availability(&path, &meta) == "placeholder"
+        {
+            continue;
+        }
+        let canon = fs::canonicalize(&path).ok();
+        if let Some(ref c) = canon
+            && validate_read_path(c).is_err()
+        {
+            continue;
+        }
+
+        let path_str = path.to_string_lossy();
+        let indexed: Option<(i64, String)> = doc_stmt
+            .query_row([path_str.as_ref()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok()
+            .or_else(|| {
+                let c = canon.as_deref()?;
+                if c == path {
+                    return None;
+                }
+                let cs = c.to_string_lossy();
+                doc_stmt
+                    .query_row([cs.as_ref()], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .ok()
+            });
+        let Some((doc_id, body)) = indexed else {
+            continue;
+        };
+        if body.trim().is_empty() {
+            continue;
+        }
+
+        let pages: Vec<crate::content::PageSpan> = page_stmt
+            .as_mut()
+            .and_then(|stmt| {
+                stmt.query_map([doc_id], |r| {
+                    Ok(crate::content::PageSpan {
+                        number: r.get::<_, u32>(0)?,
+                        start: r.get::<_, i64>(1)?.max(0) as usize,
+                        end: r.get::<_, i64>(2)?.max(0) as usize,
+                    })
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_owned();
+        let meta_tag = if !pages.is_empty() {
+            format!("pdf_pages={}", pages.len())
+        } else {
+            format!("indexed_bytes={}", body.len())
+        };
+        let header = format!("### {name} ({meta_tag})\npath: {}\n", path.display());
+        let sep_len = if sections.is_empty() { 0 } else { 2 };
+        let remaining = PREASSEMBLE_TOTAL_BYTES.saturating_sub(used_bytes + sep_len + header.len());
+        let file_budget = PREASSEMBLE_PER_FILE_BYTES
+            .saturating_sub(header.len())
+            .min(remaining);
+        if file_budget < 128 {
+            break;
+        }
+
+        let excerpt_body = format_preassembled_excerpt(&body, &pages, file_budget);
+        if excerpt_body.trim().is_empty() {
+            continue;
+        }
+        let section = format!("{header}{}", excerpt_body.trim_end());
+        used_bytes = used_bytes.saturating_add(sep_len + section.len());
+        sections.push(section);
+
+        let short_excerpt: String = excerpt_body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(260)
+            .collect();
+        citations.push(RagCitation {
+            index: citations.len() + 1,
+            path: path.to_string_lossy().into_owned(),
+            name,
+            pdf_page: pages.first().map(|p| p.number),
+            excerpt: short_excerpt,
+            matched_by: "preassembled_selected_file".to_owned(),
+        });
+    }
+
+    if sections.is_empty() {
+        return None;
+    }
+    let file_count = sections.len();
+    Some(PreassembledSelectedFiles {
+        context_block: sections.join("\n\n"),
+        citations,
+        file_count,
+    })
+}
+
+fn format_preassembled_excerpt(
+    body: &str,
+    pages: &[crate::content::PageSpan],
+    file_budget: usize,
+) -> String {
+    if !pages.is_empty() {
+        let mut out = String::new();
+        let mut included = 0usize;
+        let mut truncated = false;
+        for span in pages {
+            let Some(slice) = body.get(span.start..span.end) else {
+                continue;
+            };
+            let trimmed = slice.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let anchor = format!("[Page {}]\n", span.number);
+            let reserve_footer = 96usize;
+            let avail = file_budget.saturating_sub(out.len() + anchor.len() + reserve_footer);
+            if avail < 64 {
+                truncated = true;
+                break;
+            }
+            out.push_str(&anchor);
+            if trimmed.len() <= avail {
+                out.push_str(trimmed);
+                out.push('\n');
+                included += 1;
+            } else {
+                out.push_str(&crate::agent::memory::truncate_utf8(trimmed, avail));
+                out.push_str("...\n");
+                included += 1;
+                truncated = true;
+                break;
+            }
+        }
+        if included > 0 {
+            if truncated {
+                out.push_str(&format!(
+                    "[truncated: showed {included}/{} page(s); use read_file(path, page) to inspect specific pages]\n",
+                    pages.len()
+                ));
+            }
+            return out;
+        }
+    }
+
+    let trimmed = body.trim();
+    if trimmed.len() <= file_budget {
+        trimmed.to_owned()
+    } else {
+        let head_cap = file_budget.saturating_sub(110);
+        format!(
+            "{}...\n[truncated {} bytes total; use read_file(path, start_line, end_line) to inspect more]",
+            crate::agent::memory::truncate_utf8(trimmed, head_cap),
+            trimmed.len()
+        )
+    }
+}
+
 pub struct ReadFileOutput {
     pub text: String,
     pub citation: Option<RagCitation>,
@@ -369,19 +591,33 @@ fn read_scanned_pdf_fallback(
         && let Ok(conn) = crate::open_read(db_path)
     {
         let path_str = path.to_string_lossy();
+        let canon = fs::canonicalize(path).ok();
         let indexed: Option<(i64, String)> = conn
             .query_row(
                 "SELECT d.id, d.body FROM document d JOIN item i ON i.id = d.id WHERE i.path = ?1 AND i.availability <> 'placeholder'",
                 [path_str.as_ref()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok();
+            .ok()
+            .or_else(|| {
+                let c = canon.as_deref()?;
+                if c == path || validate_read_path(c).is_err() {
+                    return None;
+                }
+                let cs = c.to_string_lossy();
+                conn.query_row(
+                    "SELECT d.id, d.body FROM document d JOIN item i ON i.id = d.id WHERE i.path = ?1 AND i.availability <> 'placeholder'",
+                    [cs.as_ref()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok()
+            });
         if let Some((doc_id, body)) = indexed
             && !body.trim().is_empty()
         {
             let pages: Vec<crate::content::PageSpan> = conn
                 .prepare(
-                    "SELECT page_number, start_offset, end_offset FROM document_page WHERE document_id = ?1 ORDER BY page_number ASC",
+                    "SELECT page, start_byte, end_byte FROM pdf_page WHERE document_id = ?1 ORDER BY page ASC",
                 )
                 .ok()
                 .and_then(|mut stmt| {
@@ -686,6 +922,9 @@ pub fn prepare_write_file(workspace_dir: Option<&Path>, args: &Value) -> Result<
     validate_write_path(&path)?;
 
     let old_text = match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_dir() => {
+            bail!("write_file target '{}' is a directory", path.display());
+        }
         Ok(meta) if meta.is_file() => {
             let bytes = crate::platform::read_local_checked(&path, MAX_WRITE_BYTES as u64, None)?;
             String::from_utf8_lossy(&bytes).into_owned()

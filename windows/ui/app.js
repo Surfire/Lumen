@@ -33,6 +33,21 @@
     contextTrBtn: document.getElementById("context-tr-btn"),
     contextQaBtn: document.getElementById("context-qa-btn"),
     contextClearBtn: document.getElementById("context-clear-btn"),
+    contextQuickActions: document.getElementById("context-quick-actions"),
+    multiSelectBar: document.getElementById("multi-select-bar"),
+    multiSelectCount: document.getElementById("multi-select-count"),
+    multiSelectHint: document.getElementById("multi-select-hint"),
+    multiSelectAskBtn: document.getElementById("multi-select-ask-btn"),
+    multiSelectClearBtn: document.getElementById("multi-select-clear-btn"),
+    onboardingCard: document.getElementById("onboarding-card"),
+    onboardingStepBadge: document.getElementById("onboarding-step-badge"),
+    onboardingTitle: document.getElementById("onboarding-title"),
+    onboardingSubtitle: document.getElementById("onboarding-subtitle"),
+    onboardingBody: document.getElementById("onboarding-body"),
+    onboardingDots: document.getElementById("onboarding-dots"),
+    onboardingSkipBtn: document.getElementById("onboarding-skip-btn"),
+    onboardingBackBtn: document.getElementById("onboarding-back-btn"),
+    onboardingNextBtn: document.getElementById("onboarding-next-btn"),
     pinnedSnippets: document.getElementById("pinned-snippets"),
     pinnedSnippetsLabel: document.getElementById("pinned-snippets-label"),
     pinnedSnippetsList: document.getElementById("pinned-snippets-list"),
@@ -171,6 +186,12 @@
     contextSelectedIndex: 0,
     localQuickSwitchIndex: 0,
     navigatedSelection: false,
+    showOnboarding: false,
+    onboardingStep: 0,
+    onboardingDocs: true,
+    onboardingDesktop: true,
+    onboardingAiPreset: "later",
+    selectedFilePaths: [],
   };
 
   let isComposing = false;
@@ -317,6 +338,225 @@
 
   function isScriptArgPromptOpen() {
     return Boolean(state.scriptArgPrompt);
+  }
+
+  function isOnboardingVisible() {
+    return (
+      Boolean(state.showOnboarding) &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isLocalQuickSwitchMode()
+    );
+  }
+
+  function isSelectableFileRow(row) {
+    return Boolean(
+      row &&
+      row.kind === "file" &&
+      row.path &&
+      !isFolderRow(row) &&
+      row.availability !== "placeholder"
+    );
+  }
+
+  function hasSelectedFilePath(path) {
+    if (!path) return false;
+    const key = String(path).toLowerCase();
+    return state.selectedFilePaths.some((p) => String(p).toLowerCase() === key);
+  }
+
+  function addSelectedFilePath(path) {
+    if (!path || hasSelectedFilePath(path) || state.selectedFilePaths.length >= 32) return;
+    state.selectedFilePaths.push(String(path));
+    renderMultiSelectBar();
+    syncRowMultiSelectCheckboxes();
+  }
+
+  function removeSelectedFilePath(path) {
+    if (!path) return;
+    const key = String(path).toLowerCase();
+    const next = state.selectedFilePaths.filter((p) => String(p).toLowerCase() !== key);
+    if (next.length !== state.selectedFilePaths.length) {
+      state.selectedFilePaths = next;
+      renderMultiSelectBar();
+      syncRowMultiSelectCheckboxes();
+    }
+  }
+
+  function toggleSelectedFilePath(path) {
+    if (!path) return;
+    if (hasSelectedFilePath(path)) {
+      removeSelectedFilePath(path);
+    } else {
+      addSelectedFilePath(path);
+    }
+  }
+
+  function clearSelectedFilePaths() {
+    if (state.selectedFilePaths.length === 0) return;
+    state.selectedFilePaths = [];
+    renderMultiSelectBar();
+    syncRowMultiSelectCheckboxes();
+  }
+
+  function syncRowMultiSelectCheckboxes() {
+    if (!dom.resultsList) return;
+    const rows = dom.resultsList.querySelectorAll(".result-row");
+    rows.forEach((rowEl) => {
+      const p = rowEl.dataset.filePath || "";
+      const checked = Boolean(p) && hasSelectedFilePath(p);
+      rowEl.classList.toggle("is-multi-selected", checked);
+      const checkBtn = rowEl.querySelector(".row-check-btn");
+      if (checkBtn) {
+        checkBtn.classList.toggle("is-checked", checked);
+        checkBtn.setAttribute("aria-pressed", checked ? "true" : "false");
+      }
+    });
+  }
+
+  function askAgentWithSelectedFiles(prompt) {
+    if (state.selectedFilePaths.length === 0) return;
+    const paths = state.selectedFilePaths.slice();
+    state.selectedFilePaths = [];
+    renderMultiSelectBar();
+    syncRowMultiSelectCheckboxes();
+    postToHost({
+      type: "ask_agent_with_files",
+      paths,
+      prompt: prompt || null,
+    });
+  }
+
+  function createCheckSvg() {
+    return createSvgElement("0 0 16 16", [
+      {
+        attrs: {
+          d: "M3.5 8.2L6.6 11.3L12.6 4.8",
+          fill: "none",
+          stroke: "currentColor",
+          "stroke-width": "1.9",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+        },
+      },
+    ]);
+  }
+
+  function getContextQuickActions() {
+    const ctx = state.capturedContext;
+    if (!ctx) return [];
+    const emptyQuery =
+      dom.searchInput &&
+      dom.searchInput.value.trim() === "" &&
+      state.scopeStack.length === 0;
+    const visible =
+      emptyQuery &&
+      state.panelMode === "search" &&
+      (!state.overlay || state.overlay.type === "none") &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isLocalQuickSwitchMode();
+    if (!visible) return [];
+
+    const paths = Array.isArray(ctx.paths) ? ctx.paths.filter(Boolean) : [];
+    if (paths.length > 0) {
+      return [
+        {
+          id: "files_ask",
+          shortcut: "Ctrl+1",
+          label: t("用这些文件问 AI", "Ask AI with files"),
+          primary: true,
+          run: () => {
+            postToHost({
+              type: "ask_agent_with_files",
+              paths,
+              prompt: null,
+            });
+          },
+        },
+        {
+          id: "files_summarize",
+          shortcut: "Ctrl+2",
+          label: t("总结这些文件", "Summarize files"),
+          primary: false,
+          run: () => {
+            postToHost({
+              type: "ask_agent_with_files",
+              paths,
+              prompt: isZh()
+                ? "请总结这些文件的核心内容与关键信息。"
+                : "Summarize the key contents and takeaways from these files.",
+            });
+          },
+        },
+      ];
+    }
+
+    const text = typeof ctx.text === "string" ? ctx.text.trim() : "";
+    if (!text) return [];
+    return [
+      {
+        id: "text_translate",
+        shortcut: "Ctrl+1",
+        label: t("翻译", "Translate"),
+        primary: true,
+        run: () => {
+          postToHost({
+            type: "run_ai_prompt",
+            mode: "translate",
+            text: ctx.text,
+            target_lang: null,
+          });
+        },
+      },
+      {
+        id: "text_ask_ai",
+        shortcut: "Ctrl+2",
+        label: t("问 AI", "Ask AI"),
+        primary: false,
+        run: () => {
+          if (!dom.searchInput) return;
+          dom.searchInput.value = "ai ";
+          dom.searchInput.focus();
+          if (typeof dom.searchInput.setSelectionRange === "function") {
+            dom.searchInput.setSelectionRange(3, 3);
+          }
+          state.navigatedSelection = false;
+          emitQueryChanged();
+        },
+      },
+      {
+        id: "text_summarize",
+        shortcut: "Ctrl+3",
+        label: t("总结要点", "Summarize"),
+        primary: false,
+        run: () => {
+          const prefix = isZh()
+            ? "请用简洁要点总结以下内容：\n\n"
+            : "Summarize the key points of the following text concisely:\n\n";
+          postToHost({
+            type: "run_ai_prompt",
+            mode: "qa",
+            text: prefix + ctx.text,
+            target_lang: null,
+          });
+        },
+      },
+      {
+        id: "text_snippet",
+        shortcut: "Ctrl+4",
+        label: t("存为短语", "Save Snippet"),
+        primary: false,
+        run: () => {
+          postToHost({
+            type: "open_snippets_with_prefill",
+            content: ctx.text,
+          });
+        },
+      },
+    ];
   }
 
   function findSelectedClipboardItem() {
@@ -1227,8 +1467,9 @@
     dom.contextPreview.title = previewStr;
 
     const hasText = Boolean(ctx.text && String(ctx.text).trim().length > 0);
-    dom.contextTrBtn.hidden = !hasText;
-    dom.contextQaBtn.hidden = !hasText;
+    const hasQuickBar = getContextQuickActions().length > 0;
+    dom.contextTrBtn.hidden = !hasText || hasQuickBar;
+    dom.contextQaBtn.hidden = !hasText || hasQuickBar;
     dom.contextTrBtn.textContent = t("翻译 tr", "Translate tr");
     dom.contextQaBtn.textContent = t("问答 qa", "Ask qa");
 
@@ -1237,11 +1478,243 @@
     dom.contextClearBtn.setAttribute("aria-label", clearTitle);
   }
 
+  function renderContextQuickActions() {
+    if (!dom.contextQuickActions) return;
+    const actions = getContextQuickActions();
+    dom.contextQuickActions.hidden = actions.length === 0;
+    if (actions.length === 0) {
+      dom.contextQuickActions.textContent = "";
+      return;
+    }
+
+    dom.contextQuickActions.textContent = "";
+    actions.forEach((act) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "context-quick-pill" + (act.primary ? " is-primary" : "");
+      btn.title = `${act.label} (${act.shortcut})`;
+
+      const labelEl = document.createElement("span");
+      labelEl.className = "context-quick-pill-label";
+      labelEl.textContent = act.label;
+      btn.appendChild(labelEl);
+
+      const kbd = document.createElement("kbd");
+      kbd.textContent = act.shortcut;
+      btn.appendChild(kbd);
+
+      btn.addEventListener("mousedown", (ev) => ev.preventDefault());
+      btn.addEventListener("click", () => act.run());
+      dom.contextQuickActions.appendChild(btn);
+    });
+  }
+
+  function renderMultiSelectBar() {
+    if (!dom.multiSelectBar) return;
+    const count = state.selectedFilePaths.length;
+    const visible =
+      count > 0 &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isOnboardingVisible();
+    dom.multiSelectBar.hidden = !visible;
+    if (!visible) return;
+
+    dom.multiSelectCount.textContent = t(
+      `已选 ${count} 个文件`,
+      `${count} ${count === 1 ? "file" : "files"} selected`
+    );
+    dom.multiSelectHint.textContent = t(
+      "Shift+↑↓ 连续勾选 · Ctrl+Shift+A 问 AI",
+      "Shift+↑↓ to select · Ctrl+Shift+A to ask AI"
+    );
+    dom.multiSelectAskBtn.textContent = t("问 AI (Ctrl+Shift+A)", "Ask AI (Ctrl+Shift+A)");
+    dom.multiSelectClearBtn.textContent = t("清空", "Clear");
+  }
+
+  function finishOnboarding(skipped) {
+    const folders = [];
+    if (!skipped) {
+      if (state.onboardingDocs) folders.push("documents");
+      if (state.onboardingDesktop) folders.push("desktop");
+    }
+    const aiPreset = skipped || state.onboardingAiPreset === "later" ? null : state.onboardingAiPreset;
+    state.showOnboarding = false;
+    state.onboardingStep = 0;
+    renderOnboardingCard();
+    renderResults();
+    postToHost({
+      type: "complete_onboarding",
+      content_folders: folders,
+      ai_preset: aiPreset,
+    });
+  }
+
+  function renderOnboardingCard() {
+    if (!dom.onboardingCard) return;
+    const visible = isOnboardingVisible();
+    dom.onboardingCard.hidden = !visible;
+    if (!visible) return;
+
+    const step = Math.max(0, Math.min(2, state.onboardingStep || 0));
+    state.onboardingStep = step;
+    dom.onboardingStepBadge.textContent = t(`快速上手 ${step + 1}/3`, `Setup ${step + 1}/3`);
+    dom.onboardingSkipBtn.textContent = t("跳过", "Skip");
+    dom.onboardingBackBtn.hidden = step === 0;
+    dom.onboardingBackBtn.textContent = t("上一步", "Back");
+    dom.onboardingNextBtn.textContent =
+      step < 2 ? t("下一步", "Next") : t("开始使用", "Get Started");
+
+    dom.onboardingBody.textContent = "";
+
+    if (step === 0) {
+      dom.onboardingTitle.textContent = t("全局快捷键已就绪", "Global Hotkey Ready");
+      dom.onboardingSubtitle.textContent = t(
+        "在任意窗口按下快捷键，随时搜文件、看预览、划词翻译或直接提问 AI。",
+        "Press your hotkey from any app to search files, preview docs, translate selection, or ask AI."
+      );
+
+      const row = document.createElement("div");
+      row.className = "onboarding-hotkey-row";
+
+      const keyPill = document.createElement("kbd");
+      keyPill.className = "onboarding-hotkey-kbd";
+      keyPill.textContent = (state.hotkeyStatus && state.hotkeyStatus.shortcut) || "Alt+Space";
+      row.appendChild(keyPill);
+
+      const status = document.createElement("span");
+      const hasConflict = Boolean(state.hotkeyStatus && state.hotkeyStatus.conflict);
+      status.className = "onboarding-status-pill" + (hasConflict ? " is-warn" : " is-ok");
+      status.textContent = hasConflict
+        ? t("检测到快捷键冲突，建议调整", "Hotkey conflict detected")
+        : t("已激活并可随时呼出", "Active and ready");
+      row.appendChild(status);
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "panel-btn";
+      editBtn.textContent = t("修改快捷键", "Change Hotkey");
+      editBtn.addEventListener("click", () => {
+        postToHost({ type: "open_settings", tab: "general" });
+      });
+      row.appendChild(editBtn);
+
+      dom.onboardingBody.appendChild(row);
+    } else if (step === 1) {
+      dom.onboardingTitle.textContent = t("选择文档全文索引目录", "Choose Content Index Folders");
+      dom.onboardingSubtitle.textContent = t(
+        "开启后可直接按正文关键词检索 PDF、Office 和 Markdown 文档内容。",
+        "Enable full-text search inside PDF, Office, and Markdown files in these folders."
+      );
+
+      const grid = document.createElement("div");
+      grid.className = "onboarding-choice-grid";
+
+      const folderOptions = [
+        {
+          key: "onboardingDocs",
+          title: t("文档 (Documents)", "Documents"),
+          desc: t("合同、方案、笔记与学习资料", "Docs, notes, reports & PDFs"),
+        },
+        {
+          key: "onboardingDesktop",
+          title: t("桌面 (Desktop)", "Desktop"),
+          desc: t("日常临时文件与高频参考文档", "Active working files on Desktop"),
+        },
+      ];
+
+      folderOptions.forEach((opt) => {
+        const card = document.createElement("label");
+        card.className = "onboarding-option-card" + (state[opt.key] ? " is-selected" : "");
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.checked = Boolean(state[opt.key]);
+        input.addEventListener("change", () => {
+          state[opt.key] = input.checked;
+          renderOnboardingCard();
+        });
+        const textWrap = document.createElement("div");
+        textWrap.className = "onboarding-option-text";
+        const title = document.createElement("div");
+        title.className = "onboarding-option-title";
+        title.textContent = opt.title;
+        const desc = document.createElement("div");
+        desc.className = "onboarding-option-desc";
+        desc.textContent = opt.desc;
+        textWrap.appendChild(title);
+        textWrap.appendChild(desc);
+        card.appendChild(input);
+        card.appendChild(textWrap);
+        grid.appendChild(card);
+      });
+
+      dom.onboardingBody.appendChild(grid);
+    } else {
+      dom.onboardingTitle.textContent = t("AI 助手快速预设（可选）", "AI Assistant Preset (Optional)");
+      dom.onboardingSubtitle.textContent = t(
+        "可直接按自然语言提问，也可稍后在设置中接入云端 API 或本地大模型。",
+        "Ask natural questions directly, or pick a local model preset now and customize later in Settings."
+      );
+
+      const grid = document.createElement("div");
+      grid.className = "onboarding-preset-row";
+
+      const presets = [
+        {
+          id: "later",
+          title: t("稍后在设置中配置", "Configure Later"),
+          desc: t("仅启用本地极速检索与预览", "Fast local search & preview first"),
+        },
+        {
+          id: "ollama",
+          title: "Ollama",
+          desc: "127.0.0.1:11434 · qwen2.5:7b",
+        },
+        {
+          id: "omlx",
+          title: "oMLX",
+          desc: "127.0.0.1:8000 · default",
+        },
+      ];
+
+      presets.forEach((p) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className =
+          "onboarding-preset-btn" + (state.onboardingAiPreset === p.id ? " is-selected" : "");
+        const title = document.createElement("span");
+        title.className = "onboarding-option-title";
+        title.textContent = p.title;
+        const desc = document.createElement("span");
+        desc.className = "onboarding-option-desc";
+        desc.textContent = p.desc;
+        btn.appendChild(title);
+        btn.appendChild(desc);
+        btn.addEventListener("click", () => {
+          state.onboardingAiPreset = p.id;
+          renderOnboardingCard();
+        });
+        grid.appendChild(btn);
+      });
+
+      dom.onboardingBody.appendChild(grid);
+    }
+
+    dom.onboardingDots.textContent = "";
+    for (let i = 0; i < 3; i++) {
+      const dot = document.createElement("span");
+      dot.className = "onboarding-dot" + (i === step ? " is-active" : "");
+      dom.onboardingDots.appendChild(dot);
+    }
+  }
+
   function renderPinnedSnippets() {
     const emptyQuery = dom.searchInput.value.trim() === "" && state.scopeStack.length === 0;
     const visible =
       emptyQuery &&
       state.results.length === 0 &&
+      !isOnboardingVisible() &&
       !isLocalQuickSwitchMode() &&
       !isAiStreamOpen() &&
       !isScriptOutputOpen() &&
@@ -1292,15 +1765,22 @@
     const isClipImg = isClipboardImageRow(row, iconUri);
     const isClipFiles = isClipboardFilesRow(row);
 
+    const selectableFile = !isQuickSwitchSynth && isSelectableFileRow(row);
+    const isMultiSelected = selectableFile && hasSelectedFilePath(row.path);
+
     const el = document.createElement("div");
     el.className = "result-row" +
       (row.has_preview && row.snippet ? " is-preview-row" : "") +
       (isClipImg ? " is-clipboard-image" : "") +
       (isClipFiles ? " is-clipboard-files" : "") +
+      (isMultiSelected ? " is-multi-selected" : "") +
       (selected ? " is-selected" : "");
     el.setAttribute("role", "option");
     el.setAttribute("aria-selected", selected ? "true" : "false");
     el.dataset.index = String(index);
+    if (selectableFile) {
+      el.dataset.filePath = String(row.path);
+    }
     if (row.id !== undefined && row.id !== null) {
       el.dataset.rowId = String(row.id);
     }
@@ -1372,6 +1852,22 @@
       badges.appendChild(catBadge);
     }
 
+    if (selectableFile) {
+      const checkBtn = document.createElement("button");
+      checkBtn.type = "button";
+      checkBtn.className = "row-check-btn" + (isMultiSelected ? " is-checked" : "");
+      checkBtn.title = t("勾选文件问 AI (Shift+↑↓)", "Select file for AI (Shift+↑↓)");
+      checkBtn.setAttribute("aria-label", checkBtn.title);
+      checkBtn.setAttribute("aria-pressed", isMultiSelected ? "true" : "false");
+      checkBtn.appendChild(createCheckSvg());
+      checkBtn.addEventListener("mousedown", (ev) => ev.preventDefault());
+      checkBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleSelectedFilePath(row.path);
+      });
+      badges.appendChild(checkBtn);
+    }
+
     if (!isQuickSwitchSynth && (row.kind === "file" || row.has_preview) && row.path) {
       const popBtn = document.createElement("button");
       popBtn.type = "button";
@@ -1405,7 +1901,8 @@
         row.kind !== "file" ||
         row.availability === "placeholder" ||
         !row.path ||
-        ev.target.closest(".row-popout-btn")
+        ev.target.closest(".row-popout-btn") ||
+        ev.target.closest(".row-check-btn")
       ) {
         return;
       }
@@ -1582,7 +2079,11 @@
   }
 
   function renderResults() {
-    const cardActive = isAiStreamOpen() || isScriptOutputOpen() || isScriptArgPromptOpen();
+    const cardActive =
+      isAiStreamOpen() ||
+      isScriptOutputOpen() ||
+      isScriptArgPromptOpen() ||
+      isOnboardingVisible();
     dom.resultsPane.hidden = cardActive;
     if (cardActive) {
       dom.resultsPane.classList.remove("is-empty", "is-split", "is-clipboard-split");
@@ -2916,8 +3417,11 @@
     renderScopeChips();
     renderHeaderControls();
     renderContextStrip();
+    renderContextQuickActions();
+    renderMultiSelectBar();
     renderPinnedSnippets();
     renderFilterHints();
+    renderOnboardingCard();
     renderResults();
     renderClipboardDetailPane();
     renderAiStreamCard();
@@ -2971,6 +3475,15 @@
         state.capturedContext = msg.captured_context || null;
         state.pinnedSnippets = Array.isArray(msg.pinned_snippets) ? msg.pinned_snippets : [];
         state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
+        state.showOnboarding = Boolean(msg.show_onboarding);
+        if (
+          state.query === "" &&
+          state.scopeStack.length === 0 &&
+          state.results.length === 0 &&
+          !state.capturedContext
+        ) {
+          state.selectedFilePaths = [];
+        }
         if (state.overlay.type !== "context_menu") {
           state.contextMenuOpen = false;
         }
@@ -3260,7 +3773,11 @@
     }
     state.aiStream = null;
     renderAiStreamCard();
+    renderContextStrip();
+    renderContextQuickActions();
+    renderMultiSelectBar();
     renderPinnedSnippets();
+    renderOnboardingCard();
     renderResults();
     renderClipboardDetailPane();
     renderInlinePreview();
@@ -3270,7 +3787,11 @@
   function closeScriptCard() {
     state.scriptOutput = null;
     renderScriptOutputCard();
+    renderContextStrip();
+    renderContextQuickActions();
+    renderMultiSelectBar();
     renderPinnedSnippets();
+    renderOnboardingCard();
     renderResults();
     renderClipboardDetailPane();
     renderInlinePreview();
@@ -3283,7 +3804,11 @@
       dom.scriptArgInput.value = "";
     }
     renderScriptArgPromptCard();
+    renderContextStrip();
+    renderContextQuickActions();
+    renderMultiSelectBar();
     renderPinnedSnippets();
+    renderOnboardingCard();
     renderResults();
     renderClipboardDetailPane();
     renderInlinePreview();
@@ -3353,6 +3878,10 @@
       state.navigatedSelection = false;
       emitQueryChanged();
       dom.searchInput.focus();
+      return;
+    }
+    if (state.selectedFilePaths.length > 0) {
+      clearSelectedFilePaths();
       return;
     }
     if (state.scopeStack.length > 0) {
@@ -3504,6 +4033,43 @@
     postToHost({ type: "strip_captured_context" });
     dom.searchInput.focus();
   });
+
+  if (dom.multiSelectAskBtn) {
+    dom.multiSelectAskBtn.addEventListener("click", () => {
+      askAgentWithSelectedFiles(null);
+    });
+  }
+
+  if (dom.multiSelectClearBtn) {
+    dom.multiSelectClearBtn.addEventListener("click", () => {
+      clearSelectedFilePaths();
+      if (dom.searchInput) dom.searchInput.focus();
+    });
+  }
+
+  if (dom.onboardingSkipBtn) {
+    dom.onboardingSkipBtn.addEventListener("click", () => {
+      finishOnboarding(true);
+    });
+  }
+
+  if (dom.onboardingBackBtn) {
+    dom.onboardingBackBtn.addEventListener("click", () => {
+      state.onboardingStep = Math.max(0, (state.onboardingStep || 0) - 1);
+      renderOnboardingCard();
+    });
+  }
+
+  if (dom.onboardingNextBtn) {
+    dom.onboardingNextBtn.addEventListener("click", () => {
+      if ((state.onboardingStep || 0) < 2) {
+        state.onboardingStep = (state.onboardingStep || 0) + 1;
+        renderOnboardingCard();
+      } else {
+        finishOnboarding(false);
+      }
+    });
+  }
 
   dom.previewPopoutBtn.addEventListener("click", () => {
     postToHost({ type: "open_floating_preview" });
@@ -3794,6 +4360,45 @@
       return;
     }
 
+    // Context Quick Actions shortcuts (Ctrl+1..4 when query empty and context captured)
+    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && /^[1-4]$/.test(key)) {
+      const quickActions = getContextQuickActions();
+      const actionIdx = Number(key) - 1;
+      if (quickActions[actionIdx]) {
+        e.preventDefault();
+        quickActions[actionIdx].run();
+        return;
+      }
+    }
+
+    // Multi-file handoff to AI Agent (Ctrl+Shift+A)
+    if (
+      e.ctrlKey &&
+      e.shiftKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      lower === "a" &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen()
+    ) {
+      if (state.selectedFilePaths.length > 0) {
+        e.preventDefault();
+        askAgentWithSelectedFiles(null);
+        return;
+      }
+      const selectedRow = state.results[state.selectedIndex];
+      if (isSelectableFileRow(selectedRow)) {
+        e.preventDefault();
+        postToHost({
+          type: "ask_agent_with_files",
+          paths: [selectedRow.path],
+          prompt: null,
+        });
+        return;
+      }
+    }
+
     // Strip captured context (Ctrl+Shift+Backspace)
     if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && key === "Backspace") {
       if (state.capturedContext) {
@@ -4073,6 +4678,46 @@
         }
         return;
       }
+    }
+
+    // Multi-file range selection (Shift+ArrowDown / Shift+ArrowUp)
+    if (
+      (key === "ArrowDown" || key === "ArrowUp") &&
+      e.shiftKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isOnboardingVisible() &&
+      state.results.length > 0
+    ) {
+      e.preventDefault();
+      state.navigatedSelection = true;
+      const delta = key === "ArrowDown" ? 1 : -1;
+      const curIdx = Math.max(0, Math.min(state.results.length - 1, state.selectedIndex));
+      const nextIdx = Math.max(0, Math.min(state.results.length - 1, curIdx + delta));
+      const curRow = state.results[curIdx];
+      const nextRow = state.results[nextIdx];
+      if (isSelectableFileRow(curRow) && !hasSelectedFilePath(curRow.path)) {
+        addSelectedFilePath(curRow.path);
+      } else if (
+        nextIdx !== curIdx &&
+        isSelectableFileRow(curRow) &&
+        isSelectableFileRow(nextRow) &&
+        hasSelectedFilePath(curRow.path) &&
+        hasSelectedFilePath(nextRow.path)
+      ) {
+        removeSelectedFilePath(curRow.path);
+      }
+      if (nextIdx !== curIdx) {
+        if (isSelectableFileRow(nextRow) && !hasSelectedFilePath(nextRow.path)) {
+          addSelectedFilePath(nextRow.path);
+        }
+        postToHost({ type: "move_selection", delta });
+      }
+      return;
     }
 
     // Selection navigation (ArrowUp / ArrowDown / PageUp / PageDown / Home / End)

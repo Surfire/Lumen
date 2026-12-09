@@ -309,7 +309,9 @@ export type UiToHost =
   | { type: "agent_set_approval_policy"; policy: string }
   | { type: "agent_set_thinking_level"; level: string }
   | { type: "agent_select_model"; provider_id?: string | null; model_override?: string | null }
-  | { type: "agent_open_terminal"; command: string; cwd?: string | null };
+  | { type: "agent_open_terminal"; command: string; cwd?: string | null }
+  | { type: "ask_agent_with_files"; paths: string[]; prompt?: string | null }
+  | { type: "complete_onboarding"; content_folders?: string[]; ai_preset?: string | null };
 
 /** Messages pushed from Native Rust host -> WebView2 UI (`HostToUi`). */
 export type HostToUi =
@@ -333,6 +335,7 @@ export type HostToUi =
       theme_mode?: string;
       clipboard_items?: ClipboardItemView[];
       backdrop_active?: boolean;
+      show_onboarding?: boolean;
     }
   | { type: "inline_preview_update"; state: PreviewUiState }
   | {
@@ -370,6 +373,7 @@ export type HostToUi =
       selected_model_override?: string | null;
       select_session_id?: string | null;
       backdrop_active?: boolean;
+      draft_prompt?: string | null;
     }
   | { type: "agent_rpc_reply"; request_id: string; result_json?: string | null; error?: string | null }
   | { type: "agent_event"; event_json: string };

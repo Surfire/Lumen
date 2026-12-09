@@ -279,6 +279,8 @@ mod tests {
             "\"start_panel_drag\"",
             "\"reset_panel_position\"",
             "\"start_file_drag\"",
+            "\"ask_agent_with_files\"",
+            "\"complete_onboarding\"",
         ] {
             assert!(
                 APP_JS.contains(msg_type),
@@ -449,5 +451,11 @@ mod tests {
         assert!(SETTINGS_CSS.contains("html.backdrop-active"));
         assert!(AGENT_CSS.contains("html.backdrop-active"));
         assert!(AGENT_JS.contains("backdrop-active"));
+        assert!(AGENT_JS.contains("draft_prompt"));
+        assert!(INDEX_HTML.contains("context-quick-actions"));
+        assert!(INDEX_HTML.contains("multi-select-bar"));
+        assert!(INDEX_HTML.contains("onboarding-card"));
+        assert!(STYLES_CSS.contains("--lumen-motion-fast"));
+        assert!(AGENT_CSS.contains("--lumen-motion-fast"));
     }
 }

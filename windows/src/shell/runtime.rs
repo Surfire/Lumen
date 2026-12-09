@@ -982,26 +982,42 @@ impl ShellRuntime {
         }
     }
 
-    fn open_agent_window(&self, select_session_id: Option<&str>, initial_prompt: Option<String>) {
+    fn open_agent_window(
+        &self,
+        select_session_id: Option<&str>,
+        initial_prompt: Option<String>,
+        draft_prompt: Option<String>,
+        attached_files: Vec<String>,
+    ) {
         self.hide_panel();
         let (dark_mode, is_zh, locale, registry, ws) = {
             let mut core = self.core.borrow_mut();
             if let Some(sid) = select_session_id {
                 core.pending_agent_session_id = Some(sid.to_string());
             }
+            if draft_prompt.is_some() {
+                core.pending_agent_draft_prompt = draft_prompt.clone();
+            }
+            let derived_ws = core
+                .scope_stack
+                .last()
+                .map(|s| s.path.clone())
+                .or_else(|| {
+                    attached_files
+                        .first()
+                        .and_then(|p| Path::new(p).parent())
+                        .map(|p| p.to_string_lossy().into_owned())
+                })
+                .or_else(|| {
+                    lumen::agent::policy::user_home_dir().map(|p| p.to_string_lossy().into_owned())
+                })
+                .unwrap_or_default();
             (
                 core.effective_dark_mode(),
                 core.is_zh(),
                 core.locale().to_string(),
                 core.preview_registry(),
-                core.scope_stack
-                    .last()
-                    .map(|s| s.path.clone())
-                    .or_else(|| {
-                        lumen::agent::policy::user_home_dir()
-                            .map(|p| p.to_string_lossy().into_owned())
-                    })
-                    .unwrap_or_default(),
+                derived_ws,
             )
         };
         self.agent_window
@@ -1023,12 +1039,18 @@ impl ShellRuntime {
                 let init_state = self
                     .core
                     .borrow()
-                    .build_agent_init_state(select_session_id.map(str::to_string));
+                    .build_agent_init_state(select_session_id.map(str::to_string), draft_prompt);
                 self.agent_window.send_to_ui(&init_state);
                 if let Some(prompt) = initial_prompt
                     && !prompt.trim().is_empty()
                 {
-                    self.start_agent_workspace_run(None, prompt, Some(ws), None);
+                    self.start_agent_workspace_run_with_files(
+                        None,
+                        prompt,
+                        Some(ws),
+                        None,
+                        attached_files,
+                    );
                 }
             }
             Err(err) => {
@@ -1048,6 +1070,23 @@ impl ShellRuntime {
         prompt: String,
         workspace_dir: Option<String>,
         active_skill: Option<String>,
+    ) {
+        self.start_agent_workspace_run_with_files(
+            session_id,
+            prompt,
+            workspace_dir,
+            active_skill,
+            Vec::new(),
+        );
+    }
+
+    fn start_agent_workspace_run_with_files(
+        &self,
+        session_id: Option<String>,
+        prompt: String,
+        workspace_dir: Option<String>,
+        active_skill: Option<String>,
+        attached_files: Vec<String>,
     ) {
         let (rt_res, provider_opt, locale, approval_policy, thinking_level) = {
             let mut core = self.core.borrow_mut();
@@ -1084,6 +1123,7 @@ impl ShellRuntime {
             workspace_dir: workspace_dir.map(PathBuf::from),
             provider,
             context: lumen::agent::types::ContextAttachment {
+                selected_files: attached_files.into_iter().map(PathBuf::from).collect(),
                 active_skill,
                 ..Default::default()
             },
@@ -2013,7 +2053,7 @@ impl ShellRuntime {
                     session_id,
                     event_json,
                 } => {
-                    self.open_agent_window(Some(&session_id), None);
+                    self.open_agent_window(Some(&session_id), None, None, Vec::new());
                     self.agent_window
                         .send_to_ui(&HostToUi::AgentEvent { event_json });
                 }
@@ -2280,8 +2320,15 @@ impl ShellRuntime {
                 HostEffect::OpenAgentWindow {
                     select_session_id,
                     initial_prompt,
+                    draft_prompt,
+                    attached_files,
                 } => {
-                    self.open_agent_window(select_session_id.as_deref(), initial_prompt);
+                    self.open_agent_window(
+                        select_session_id.as_deref(),
+                        initial_prompt,
+                        draft_prompt,
+                        attached_files,
+                    );
                 }
                 HostEffect::SendToAgent(msg) => {
                     self.agent_window.send_to_ui(&msg);

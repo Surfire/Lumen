@@ -303,13 +303,33 @@ fn probe_uia_element(probe: &dyn UiaElementProbe, app_name: Option<String>) -> S
 }
 
 #[cfg(any(windows, test))]
-const MAX_UIA_ANCESTOR_HOPS: usize = 20;
+const MAX_UIA_ANCESTOR_HOPS: usize = 64;
+
+#[cfg(any(windows, test))]
+const MAX_CHROMIUM_DOCUMENTS: usize = 16;
 
 #[cfg(any(windows, test))]
 const CHROMIUM_WAKE_RETRIES: usize = 4;
 
 #[cfg(any(windows, test))]
 const CHROMIUM_WAKE_RETRY_DELAY_MS: u64 = 35;
+
+/// Evaluates up to `MAX_CHROMIUM_DOCUMENTS` descendant Chromium/Electron `Document` probes in order,
+/// aborting immediately on password fields or the first captured selection.
+#[cfg(any(windows, test))]
+fn probe_documents_in_order<I>(probes: I) -> SelectionProbe
+where
+    I: IntoIterator<Item = SelectionProbe>,
+{
+    for probe in probes.into_iter().take(MAX_CHROMIUM_DOCUMENTS) {
+        match probe {
+            SelectionProbe::PasswordBlocked => return SelectionProbe::PasswordBlocked,
+            SelectionProbe::Captured(ctx) => return SelectionProbe::Captured(ctx),
+            SelectionProbe::Empty => {}
+        }
+    }
+    SelectionProbe::Empty
+}
 
 #[cfg(any(windows, test))]
 fn retry_cold_probe<P, W, S>(
@@ -904,13 +924,21 @@ mod win32 {
         else {
             return SelectionProbe::Empty;
         };
-        let Ok(doc) = (unsafe { root.FindFirst(TreeScope_Descendants, &cond) }) else {
+        let Ok(docs) = (unsafe { root.FindAll(TreeScope_Descendants, &cond) }) else {
             return SelectionProbe::Empty;
         };
-        if !element_matches_pid(&doc, target_pid) {
-            return SelectionProbe::Empty;
-        }
-        probe_uia_element(&LiveUiaElement { elem: &doc }, app_name)
+        let count = unsafe { docs.Length() }.unwrap_or(0).max(0) as usize;
+        let probes = (0..count.min(MAX_CHROMIUM_DOCUMENTS)).filter_map(|idx| {
+            let doc = unsafe { docs.GetElement(idx as i32) }.ok()?;
+            if !element_matches_pid(&doc, target_pid) {
+                return None;
+            }
+            Some(probe_uia_element(
+                &LiveUiaElement { elem: &doc },
+                app_name.clone(),
+            ))
+        });
+        probe_documents_in_order(probes)
     }
 
     fn probe_chromium_once(
@@ -1703,6 +1731,35 @@ mod tests {
         );
         assert_eq!(blocked_initial, SelectionProbe::PasswordBlocked);
         assert_eq!((wake_calls, sleep_calls, probe_calls), (0, 0, 0));
+    }
+
+    #[test]
+    fn probe_documents_in_order_scans_nested_webviews_and_respects_password_boundary() {
+        let nested_hit = probe_documents_in_order([
+            SelectionProbe::Empty,
+            SelectionProbe::Empty,
+            SelectionProbe::Captured(CapturedContext::SelectedText {
+                text: "Nested webview reply".to_string(),
+                app_name: Some("Antigravity".to_string()),
+                can_replace: false,
+            }),
+        ]);
+        assert!(matches!(
+            nested_hit,
+            SelectionProbe::Captured(CapturedContext::SelectedText { ref text, .. })
+                if text == "Nested webview reply"
+        ));
+
+        let password_first = probe_documents_in_order([
+            SelectionProbe::Empty,
+            SelectionProbe::PasswordBlocked,
+            SelectionProbe::Captured(CapturedContext::SelectedText {
+                text: "must not leak".to_string(),
+                app_name: None,
+                can_replace: false,
+            }),
+        ]);
+        assert_eq!(password_first, SelectionProbe::PasswordBlocked);
     }
 
     #[cfg(not(windows))]

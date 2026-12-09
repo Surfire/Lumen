@@ -119,6 +119,10 @@ html, body {
   padding: 5px 6px;
   cursor: pointer;
   font-size: 12px;
+  transition:
+    background-color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    border-color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .tab-btn.active {
@@ -186,6 +190,9 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  transition:
+    background-color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    border-color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
 }
 
 .session-item:hover, .skill-item:hover { background: var(--accent-soft); }
@@ -237,6 +244,14 @@ html, body {
   cursor: pointer;
   font-size: 12px;
   font-family: inherit;
+  transition:
+    background-color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    border-color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    transform var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.icon-btn:active, .pill-btn:active {
+  transform: scale(0.98);
 }
 
 .ui-icon {
@@ -360,8 +375,13 @@ html, body {
   padding: 7px 11px;
   cursor: pointer;
   font-size: 12px;
+  transition:
+    border-color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    background-color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    transform var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
 }
 .suggestion-chip:hover { border-color: var(--accent); }
+.suggestion-chip:active { transform: scale(0.98); }
 
 .msg-user {
   align-self: flex-end;
@@ -593,6 +613,13 @@ html, body {
   border-radius: 8px;
   cursor: pointer;
   font-weight: 600;
+  transition:
+    opacity var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    background-color var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1)),
+    transform var(--lumen-motion-fast, 140ms) var(--lumen-ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+.btn-primary:active, .btn-primary-sm:active, .btn-secondary-sm:active, .btn-danger:active, .btn-danger-sm:active {
+  transform: scale(0.98);
 }
 .btn-primary { background: var(--accent); color: #fff; padding: 9px 16px; }
 .btn-primary-sm { background: var(--accent); color: #fff; padding: 5px 11px; font-size: 12px; }

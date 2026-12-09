@@ -357,6 +357,17 @@ pub enum UiToHost {
         #[serde(default)]
         cwd: Option<String>,
     },
+    AskAgentWithFiles {
+        paths: Vec<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+    },
+    CompleteOnboarding {
+        #[serde(default)]
+        content_folders: Vec<String>,
+        #[serde(default)]
+        ai_preset: Option<String>,
+    },
 }
 
 /// Messages pushed from the native Rust host to the WebView2 UI.
@@ -388,6 +399,8 @@ pub enum HostToUi {
         clipboard_items: Vec<ClipboardItemView>,
         #[serde(default)]
         backdrop_active: bool,
+        #[serde(default)]
+        show_onboarding: bool,
     },
     InlinePreviewUpdate {
         state: PreviewUiState,
@@ -455,6 +468,8 @@ pub enum HostToUi {
         select_session_id: Option<String>,
         #[serde(default)]
         backdrop_active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft_prompt: Option<String>,
     },
     AgentRpcReply {
         request_id: String,
@@ -1552,6 +1567,7 @@ mod tests {
             theme_mode: "dark".to_string(),
             clipboard_items: Vec::new(),
             backdrop_active: false,
+            show_onboarding: false,
         };
 
         let preview_states = vec![
@@ -2288,6 +2304,8 @@ mod tests {
                 UiToHost::AgentSetThinkingLevel { .. } => "agent_set_thinking_level",
                 UiToHost::AgentSelectModel { .. } => "agent_select_model",
                 UiToHost::AgentOpenTerminal { .. } => "agent_open_terminal",
+                UiToHost::AskAgentWithFiles { .. } => "ask_agent_with_files",
+                UiToHost::CompleteOnboarding { .. } => "complete_onboarding",
             }
         }
 
@@ -2345,6 +2363,7 @@ mod tests {
                 selected_model_override: None,
                 select_session_id: None,
                 backdrop_active: true,
+                draft_prompt: None,
             },
             HostToUi::AgentEvent {
                 event_json: "{}".to_string(),
@@ -2462,6 +2481,8 @@ mod tests {
             "agent_set_thinking_level",
             "agent_select_model",
             "agent_open_terminal",
+            "ask_agent_with_files",
+            "complete_onboarding",
             "state_update",
             "inline_preview_update",
             "floating_preview_update",

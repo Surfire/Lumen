@@ -1883,6 +1883,15 @@ fn p0_1_readonly_shell_bypass_blocking_and_direct_execution() {
         "ls *.txt",
         "cat foo?.txt",
         "cat foo[0].txt",
+        "awk 'BEGIN { system (\"touch /tmp/pwn\") }'",
+        "awk '{print $1}' Cargo.toml",
+        "sysctl -w kern.maxfiles=100",
+        "sysctl -W kern.maxfiles",
+        "sysctl kern.maxfiles=100",
+        "grep -f/Users/alice/.ssh/id_ed25519 foo.txt",
+        "rg -f~/.aws/credentials foo",
+        "rg '-f~/.aws/credentials' foo",
+        "grep -f.env foo.txt",
     ] {
         assert!(
             !is_readonly_shell_command(cmd),
@@ -1904,6 +1913,7 @@ fn p0_1_readonly_shell_bypass_blocking_and_direct_execution() {
         .expect("git status should parse for direct exec");
     assert_eq!(direct_git.program, "git");
     assert_eq!(direct_git.args, vec!["status", "-s"]);
+    assert!(is_readonly_shell_command("sysctl -n hw.ncpu"));
 
     #[cfg(unix)]
     {
@@ -2021,6 +2031,128 @@ fn p0_2_parent_symlink_escape_and_restore_backup_protection() {
     let restored = home.restore_backup(&bak, &leg_file).unwrap();
     assert!(restored.restored);
     assert_eq!(fs::read_to_string(&leg_file).unwrap(), "GOOD_V1");
+}
+
+#[test]
+fn p1_3_restore_backup_rpc_resolves_relative_path_against_session_workspace() {
+    let tmp = TempDir::new("restore-rel-rpc");
+    let ws = tmp.0.join("ws");
+    let sub = ws.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let target = sub.join("notes.txt");
+    fs::write(&target, "ORIGINAL_RELATIVE_V1").unwrap();
+
+    // Edit `sub/notes.txt` via a real AgentRuntime turn using a RELATIVE `path` argument.
+    let s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"rel_edit","type":"function","function":{"name":"edit_file","arguments":json!({"path":"sub/notes.txt","old_text":"ORIGINAL_RELATIVE_V1","new_text":"MODIFIED_RELATIVE_V2"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Edited relative file."},"finish_reason":"stop"}]}),
+    ]);
+    let srv = MockServer::start(vec![
+        MockHttpReply::ok("text/event-stream", s1),
+        MockHttpReply::ok("text/event-stream", s2),
+    ]);
+
+    let rt = open_runtime(&tmp, None);
+    let (tx, rx) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Edit sub/notes.txt".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: srv.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut tool_run_id = None;
+    let mut backup_path = None;
+    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+        match ev {
+            AgentEvent::ToolDone { tool_run, .. } => {
+                tool_run_id = Some(tool_run.id);
+                backup_path = tool_run.backup_path;
+            }
+            AgentEvent::TurnDone { .. } => break,
+            AgentEvent::Error { message, .. } => panic!("relative edit run failed: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), "MODIFIED_RELATIVE_V2");
+    let tr_id = tool_run_id.expect("expected tool_run_id");
+    let bak_path = backup_path.expect("expected backup_path");
+
+    // Trigger restore_backup RPC by tool_run_id (whose args_json only has relative `"sub/notes.txt"`).
+    // Process cwd is the repo root, NOT `ws` — RPC MUST resolve against session's `workspace_dir`!
+    let rpc_res = rt
+        .handle_rpc_json(&json!({"op": "restore_backup", "tool_run_id": tr_id}).to_string())
+        .expect("restore_backup RPC must resolve relative path against session workspace_dir");
+    assert_eq!(rpc_res["restored"], json!(true));
+    assert_eq!(
+        rpc_res["target_path"].as_str(),
+        Some(target.to_string_lossy().as_ref())
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "ORIGINAL_RELATIVE_V1");
+
+    // Also verify direct backup_path + relative target_path + workspace_dir RPC works.
+    fs::write(&target, "MODIFIED_AGAIN_V3").unwrap();
+    let rpc_res2 = rt
+        .handle_rpc_json(
+            &json!({
+                "op": "restore_backup",
+                "backup_path": bak_path,
+                "target_path": "sub/notes.txt",
+                "workspace_dir": ws.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect(
+            "direct restore_backup RPC must resolve relative target_path against workspace_dir",
+        );
+    assert_eq!(rpc_res2["restored"], json!(true));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "ORIGINAL_RELATIVE_V1");
+
+    // And relative target_path escaping through a symlinked directory inside workspace MUST fail!
+    #[cfg(unix)]
+    {
+        let outside = tmp.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let link_dir = ws.join("escape_rel");
+        std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+        let bad = rt.handle_rpc_json(
+            &json!({
+                "op": "restore_backup",
+                "backup_path": bak_path,
+                "target_path": "escape_rel/pwn.txt",
+                "workspace_dir": ws.to_string_lossy(),
+            })
+            .to_string(),
+        );
+        assert!(
+            bad.is_err(),
+            "restore_backup RPC must reject relative symlinked parent escape"
+        );
+        assert!(!outside.join("pwn.txt").exists());
+    }
 }
 
 // ---------------------------------------------------------------------------

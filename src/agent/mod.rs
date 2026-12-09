@@ -438,7 +438,16 @@ impl AgentRuntime {
                         .and_then(Value::as_str)
                         .context("tool run args missing target path")?
                         .to_owned();
-                    (PathBuf::from(bak), PathBuf::from(target))
+                    let ws_dir = self
+                        .deps
+                        .store
+                        .get_session(&tr.session_id)?
+                        .and_then(|detail| detail.session.workspace_dir)
+                        .map(PathBuf::from)
+                        .or_else(|| rpc.workspace_dir.as_deref().map(PathBuf::from))
+                        .or_else(policy::user_home_dir);
+                    let resolved_target = policy::resolve_tool_path(&target, ws_dir.as_deref())?;
+                    (PathBuf::from(bak), resolved_target)
                 } else {
                     let bak = rpc
                         .backup_path
@@ -446,8 +455,21 @@ impl AgentRuntime {
                     let target = rpc
                         .target_path
                         .context("restore_backup requires target_path")?;
-                    (PathBuf::from(bak), PathBuf::from(target))
+                    let ws_dir = if let Some(sid) = rpc.session_id.as_deref() {
+                        self.deps
+                            .store
+                            .get_session(sid)?
+                            .and_then(|detail| detail.session.workspace_dir)
+                            .map(PathBuf::from)
+                    } else {
+                        None
+                    }
+                    .or_else(|| rpc.workspace_dir.as_deref().map(PathBuf::from))
+                    .or_else(policy::user_home_dir);
+                    let resolved_target = policy::resolve_tool_path(&target, ws_dir.as_deref())?;
+                    (PathBuf::from(bak), resolved_target)
                 };
+                policy::validate_write_path(&target_path)?;
                 let res = self.deps.home.restore_backup(&backup_path, &target_path)?;
                 Ok(serde_json::to_value(res)?)
             }

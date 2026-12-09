@@ -478,6 +478,18 @@ fn token_references_blocked_path(tok: &str) -> bool {
     {
         return true;
     }
+    // Also inspect attached short-option arguments like `-f/Users/alice/.ssh/id_ed25519`
+    // or `-f~/.aws/credentials` (without `=`).
+    if tok.starts_with('-') && !tok.starts_with("--") {
+        let mut chars = tok.chars();
+        let _ = chars.next(); // leading '-'
+        if chars.next().is_some() {
+            let attached = chars.as_str();
+            if !attached.is_empty() && is_blocked_agent_path(Path::new(attached)) {
+                return true;
+            }
+        }
+    }
     false
 }
 
@@ -569,13 +581,13 @@ fn is_direct_readonly_binary(cmd: &str, args: &[String]) -> bool {
         "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "which" | "where" | "file" | "stat"
         | "du" | "df" | "uname" | "sw_vers" | "whoami" | "id" | "hostname" | "date" | "ps"
         | "pgrep" | "grep" | "egrep" | "fgrep" | "cut" | "tr" | "jq" | "tree" | "realpath"
-        | "readlink" | "dirname" | "basename" | "md5" | "shasum" | "sha256sum" | "sysctl"
-        | "uptime" | "system_profiler" => true,
+        | "readlink" | "dirname" | "basename" | "md5" | "shasum" | "sha256sum" | "uptime"
+        | "system_profiler" => true,
+        "sysctl" => is_readonly_sysctl(args),
         "sort" => is_readonly_sort(args),
         "uniq" => is_readonly_uniq(args),
         "rg" => is_readonly_rg(args),
         "sed" => is_readonly_sed(args),
-        "awk" => is_readonly_awk(args),
         "find" => is_readonly_find(args),
         "git" => is_readonly_git(args),
         "brew" => args.first().map(String::as_str).is_some_and(|sub| {
@@ -731,23 +743,17 @@ fn is_readonly_rg(args: &[String]) -> bool {
     true
 }
 
-fn is_readonly_awk(args: &[String]) -> bool {
+fn is_readonly_sysctl(args: &[String]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
     for a in args {
         let s = a.as_str();
-        if s == "-i"
-            || s.starts_with("-i")
-            || s == "-f"
-            || s.starts_with("-f")
-            || s == "--file"
-            || s.starts_with("--file=")
-            || s == "--include"
-            || s.starts_with("--include=")
-            || s == "--inplace"
-            || s.starts_with("--inplace=")
-            || s.contains("system(")
-            || s.contains("getline")
-            || s.contains('>')
-            || s.contains('|')
+        if s.contains('=') || matches!(s, "--write" | "--load" | "--system") {
+            return false;
+        }
+        if let Some(short) = s.strip_prefix('-').filter(|r| !r.starts_with('-'))
+            && short.chars().any(|c| matches!(c, 'w' | 'W' | 'p' | 'f'))
         {
             return false;
         }
@@ -1786,6 +1792,16 @@ mod approval_broker_tests {
             "cat file[0-9].txt",
             "cat ~/notes.txt",
             "/tmp/evil/git status",
+            "awk 'BEGIN { system (\"touch /tmp/pwn\") }'",
+            "awk '{print $1}' Cargo.toml",
+            "sysctl -w kern.maxfiles=100",
+            "sysctl -W kern.maxfiles",
+            "sysctl kern.maxfiles=100",
+            "sysctl -qw kern.maxfiles",
+            "grep -f/Users/alice/.ssh/id_ed25519 foo.txt",
+            "rg -f~/.aws/credentials foo",
+            "rg '-f~/.aws/credentials' foo",
+            "grep -f.env foo.txt",
         ];
         for cmd in bypass_cases {
             assert!(
@@ -1824,6 +1840,10 @@ mod approval_broker_tests {
         ));
         assert!(is_readonly_shell_command_for_platform(
             "uniq -c Cargo.toml",
+            false
+        ));
+        assert!(is_readonly_shell_command_for_platform(
+            "sysctl -n hw.ncpu",
             false
         ));
 

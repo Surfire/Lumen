@@ -2,7 +2,7 @@
 
 # Installation & 1-Minute Setup
 
-This guide covers installing **Lumen v0.9.1** on **macOS** and **Windows**, 8 native UI languages, first-run hotkey and permission setup, 1-click migration, auto-updates, and preserving macOS permissions across upgrades.
+This guide covers installing **Lumen v0.10.0** on **macOS** and **Windows**, 8 native UI languages, the 3-step first-run onboarding card, macOS System Permissions center, 1-click migration, signed mirror auto-updates, and preserving macOS permissions across upgrades.
 
 ---
 
@@ -77,10 +77,10 @@ To take over **`⌘Space`** from Spotlight on macOS:
 
 > On Windows Remote Desktop (RDP) or if `Alt+Space` is taken by another launcher, open Settings (`Ctrl+,`) → **General** and switch to `Ctrl+Space` or `Alt+Q`.
 
-### Step 2: Grant Permissions Only When Needed (macOS)
-Lumen follows a **minimal-permission design**. Whole-disk search, previews, Snippets, Dictionary, bookmarks, and currency math work immediately with zero extra permissions.
-- **Accessibility**: Requested only for **Quick Switch** (Open/Save dialogs), **cross-app Selection Pass-Through & in-place replacement**, **Window Tiling (`win`)**, **Snippet auto-paste**, and **Lock Screen**. Approve Lumen under **System Settings → Privacy & Security → Accessibility**.
-- **Full Disk Access (Conditional Guided Setup)**: Only if Lumen detects unreadable TCC-protected folders during indexing will it display a 1-click guidance banner under **Settings → Index** and **Settings → Status & About** linking straight to `Full Disk Access` (staying hidden when everything is readable).
+### Step 2: Manage Permissions via the System Permissions Card (macOS)
+Lumen follows a **minimal-permission design**. Whole-disk search, previews, Snippets, Dictionary, bookmarks, and currency math work immediately with zero extra permissions. Open **Settings (`⌘,`) → General** to see live status badges and 1-click grant buttons in the **System Permissions** card (auto-refreshes when returning to Lumen):
+- **Accessibility**: Requested only for **Quick Switch** (Open/Save dialogs), **cross-app Selection Pass-Through & in-place replacement** (including Antigravity / VS Code / Chrome), **Window Tiling (`win`)**, **Snippet auto-paste**, and **Lock Screen**.
+- **Full Disk Access (Optional)**: Grant only if you index macOS TCC-protected folders or want zero repeated folder prompts.
 - **Contacts / Calendar / Reminders**: All **off by default** with zero unsolicited prompts; opt in under **Settings → General → Search Sources & Currency**.
 
 ### Step 3: Migrate & Try the Core Workflows Immediately
@@ -98,8 +98,8 @@ Lumen builds your filename index in the background within seconds—you can star
 
 ## 4. Auto-Updates & Preserving macOS Permissions
 
-### 1. In-App Updates & Release Channels
-- Check manually or let Lumen check every 24 hours under **Settings → Status & About**.
+### 1. In-App Updates, ECDSA P-256 Verification & Mirror Fallback
+- Check manually or let Lumen check every 24 hours under **Settings → Status & About**. Direct GitHub checks silently fall back to signed multi-CDN mirrors on timeout or rate limit, enforcing **ECDSA P-256 signature + SHA-256** verification end to end.
 - Choose your channel:
   - **Stable Only**: recommended for daily stability
   - **Include Pre-releases (RC / Beta)**: try upcoming features early
@@ -107,13 +107,13 @@ Lumen builds your filename index in the background within seconds—you can star
 - **Windows**: Verifies HTTPS download size and SHA-256 checksum before launching the per-user installer upgrade.
 
 ### 2. Keep macOS Accessibility Permissions Permanently Across Updates
-Ad-hoc signed community builds can prompt macOS to re-authorize Accessibility after an update. Run the bundled local signing helper once in Terminal to create and apply a persistent local certificate (`Lumen Local Code Signing`):
+Ad-hoc signed community builds can prompt macOS to re-authorize Accessibility after an update. Run the bundled local signing helper once in Terminal to create and trust a persistent local code-signing certificate (`Lumen Local Code Signing`; macOS prompts once for Touch ID/password):
 
 ```sh
 sh scripts/setup-local-signing.sh /Applications/Lumen.app
 ```
 
-Future in-app updates (and source builds using `LUMEN_SIGN_IDENTITY="Lumen Local Code Signing"`) will preserve your Accessibility and folder permissions automatically.
+Future in-app updates (and source builds using `LUMEN_SIGN_IDENTITY="Lumen Local Code Signing"`) will reuse that trusted signing identity and preserve your Accessibility and Full Disk Access grants automatically.
 
 ---
 

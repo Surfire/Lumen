@@ -1,5 +1,22 @@
 # 更新记录
 
+## 0.10.0（build 72 · 正式版）
+
+- **内置跨平台 Personal Agent 2.0（`ai` 统一入口 + 独立驻留 AI 窗口 + 纯 Rust MCP 桥接）**：
+  - 原 `qa` 升级为统一入口 **`ai`**（完整兼容 `qa`、`问` 与 `?`）：只读问答留在悬浮搜索框极速流式作答（原生块级语法高亮 Markdown 与表格排版），按 **`⌘↩` / `Ctrl+Enter`** 或点击「AI 窗口」无损转入持久化会话；触发改文件或 Shell 命令时自动升窗审批。
+  - **独立 AI 助手窗口（macOS 原生 SwiftUI + Windows 离线 WebView2，8 语言同步）**：内置「会话（独立私有 `agent.db` + FTS5 全文检索）/ 记忆（可编辑 `MEMORY.md`）/ 技能（Portable `SKILL.md` 与一键导出脚本）」三栏管理，支持窗口内切换服务商/模型与 5 档思考等级，折叠展示「思考与执行过程」。
+  - **分级权限与内核级安全护栏**：智能放行 / 全部自动 / 每次确认三档策略，严格按风险级别隔离 `AllowSession`（L1 放行绝不跳过 L2 Shell），拦截 `git -c`/`--ext-diff`、`rg --pre`、`sed` `e`/`w` 绕过，修改文件自动备份与一键还原，`sudo`/UAC 透明终端交接；支持 Anthropic/OpenAI Prompt Caching、连续 L0 工具并发、本地图片与扫描 PDF 读取、多 hunk 原子 `edit_file`、`256 KiB` 滚动压缩检查点以及零重依赖 **Stdio/HTTP MCP 客户端桥**。
+- **百万级增量热索引、容错检索、两阶段量化 ANN 向量与混合 RRF**：
+  - `NameIndex` 引入 SQLite `item_delta` 增量日志与墓碑/尾区原地补丁，文件增删改在 **`0.13–0.29 ms`** 内即时生效且 **`disk_fallbacks == 0`**；新增常驻 `SearchPool`、驼峰/下划线缩写直达（`nf` 命中 `NameFast.rs`）与 Myers 1 字符拼写容错（`docment` 命中 `document.pdf`）。
+  - 新增 `QuantizedMatrix`（1-bit 符号 + `i8` + NEON `sdot`/AVX2 + IVF 粗分区，768d 仅 **`872 B/条`**，较 `f16` 省 **43.2%** 内存、Top-10 召回 `>= 98%`）与 `0o600` 原子 Sidecar 热启动；主搜索与本地 RAG 升级为 **FTS5 + 语义向量混合 RRF 融合**；macOS `ExtractPdf`/`ExtractImageOcr` 升级常驻 `--batch` 长连接 Worker 池。
+- **双端审美、微动效、多选 AI、划词与权限体验全面拉齐（严守既有品牌与折纸鹿标识）**：
+  - **统一交互与微动效**：双端统一 `LumenTheme`/`LumenMotion` 与 `tokens.css` 缓动体系（全门控 Reduce Motion）；新增热键空态上下文快捷动作栏（`⌘1`–`⌘4` / `Ctrl+1`–`Ctrl+4` 覆盖文本与访达/资源管理器多文件）、搜索结果多选文件/文件夹直通 AI（`⇧↓` / `Shift+↑↓` / `Ctrl+点击` / `Shift+点击` / `Ctrl+Space` → `⇧⌘A` / `Ctrl+Shift+A`）、自然语言问句尾部 AI 推荐与全新安装 3 步紧凑首启轻引导。
+  - **macOS 升级**：`960pt` `40/60` 无缝玻璃预览、通用设置顶部常驻「系统权限」状态卡片（辅助功能与完全磁盘访问一键直达 + 返回前台自动刷新）、Electron/Antigravity 深度划词唤醒修复、`Page Down` 长回答滚动修复及 `setup-local-signing.sh` 自动将本地证书写入钥匙串 `codeSign` 信任链杜绝升级掉权限。
+  - **Windows 升级**：单一 `SharedWebViewEnvironment` + `--background` 延迟创建 + 5s 空闲 `TrySuspend` 低内存运行、AI 窗口原装折纸鹿窗口图标与 8 语词典修复、Win11 Acrylic/Mica 透明表面、Chromium/Electron 嵌套 `<webview>` UIA 多文档深度划词与真窗口虚拟列表。
+- **跨端共享 Rust 架构收敛与国内免代理回退 ECDSA P-256 签名更新**：
+  - 统一根 Workspace 并拆出 `lumen-domain`、`lumen-net`、`lumen-preview` 共享核心，新增零拷贝 `#[repr(C)]` 二进制 FFI 热路径（实测提速 **2.51×**）。
+  - 双端升级直连 GitHub + 多线签名镜像自动回退更新链路（macOS `CryptoKit.P256` / Windows Win32 CNG `BCryptVerifySignature` + SHA-256 强制验签），国内免代理也能稳定一键升级。
+
 ## 0.10.0-rc.4（build 71）
 
 - **Windows 端实机体验修复（PR #54）**：

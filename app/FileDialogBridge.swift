@@ -4,6 +4,28 @@ import Carbon.HIToolbox
 import Darwin
 import Foundation
 
+/// Lightweight Sendable snapshot of the frontmost application taken on the main thread
+/// before background AX probing so `showSearch()` never blocks the UI thread.
+struct FrontmostAppSnapshot: Equatable, Sendable {
+    let pid: pid_t
+    let bundleIdentifier: String?
+    let localizedName: String?
+
+    init(pid: pid_t, bundleIdentifier: String?, localizedName: String?) {
+        self.pid = pid
+        self.bundleIdentifier = bundleIdentifier
+        self.localizedName = localizedName
+    }
+
+    @MainActor
+    init?(_ app: NSRunningApplication?) {
+        guard let app, app.processIdentifier > 0 else { return nil }
+        self.pid = app.processIdentifier
+        self.bundleIdentifier = app.bundleIdentifier
+        self.localizedName = app.localizedName
+    }
+}
+
 /// Active macOS Open/Save file dialog metadata captured on demand.
 struct FileDialogContext: Equatable, Sendable {
     enum Kind: Equatable, Sendable {
@@ -216,32 +238,32 @@ struct NativeFileDialogAXAdapter: FileDialogAXAdapter {
 /// folders via pure Accessibility, and navigating dialogs via Go-to-Folder without clipboard mutation.
 @MainActor
 final class FileDialogBridge {
-    private static let openAndSaveServiceBundleID = "com.apple.appkit.xpc.openAndSavePanelService"
-    private static let finderBundleID = "com.apple.finder"
-    private static let maxTraversalDepth = 6
-    private static let maxTraversalNodes = 80
+    nonisolated private static let openAndSaveServiceBundleID = "com.apple.appkit.xpc.openAndSavePanelService"
+    nonisolated private static let finderBundleID = "com.apple.finder"
+    nonisolated private static let maxTraversalDepth = 6
+    nonisolated private static let maxTraversalNodes = 80
     private static let maxParentWalkHops = 16
     private static let initialFocusSettleNanoseconds: UInt64 = 80_000_000
     private static let maxFocusWaitNanoseconds: UInt64 = 500_000_000
 
-    private static let openIdentifiers: Set<String> = ["open-panel", "NSOpenPanel"]
-    private static let saveIdentifiers: Set<String> = ["save-panel", "NSSavePanel"]
-    private static let saveAsFieldIdentifiers: Set<String> = [
+    nonisolated private static let openIdentifiers: Set<String> = ["open-panel", "NSOpenPanel"]
+    nonisolated private static let saveIdentifiers: Set<String> = ["save-panel", "NSSavePanel"]
+    nonisolated private static let saveAsFieldIdentifiers: Set<String> = [
         "saveasnametextfield",
         "saveastextfield",
         "filenametextfield",
         "namefield",
         "saveasname",
     ]
-    private static let saveButtonTitles: Set<String> = [
+    nonisolated private static let saveButtonTitles: Set<String> = [
         "save", "save as", "save as...", "save as…", "export", "export...", "export…",
         "replace", "存储", "保存", "导出", "替换", "存储为",
     ]
-    private static let openButtonTitles: Set<String> = [
+    nonisolated private static let openButtonTitles: Set<String> = [
         "open", "choose", "choose...", "choose…", "select", "select...", "select…",
         "upload", "import", "attach", "打开", "选取", "选择", "上传", "导入",
     ]
-    private static let fileListContainerRoles: Set<String> = [
+    nonisolated private static let fileListContainerRoles: Set<String> = [
         kAXScrollAreaRole as String,
         kAXOutlineRole as String,
         kAXTableRole as String,
@@ -275,14 +297,18 @@ final class FileDialogBridge {
     // MARK: - Dialog Detection
 
     func detectActiveDialog(frontmostApp: NSRunningApplication?) -> FileDialogContext? {
+        detectActiveDialog(frontmost: FrontmostAppSnapshot(frontmostApp))
+    }
+
+    nonisolated func detectActiveDialog(frontmost: FrontmostAppSnapshot?) -> FileDialogContext? {
         guard axAdapter.isProcessTrusted(),
-              let frontmostApp,
-              frontmostApp.processIdentifier > 0 else {
+              let frontmost,
+              frontmost.pid > 0 else {
             return nil
         }
-        let pid = frontmostApp.processIdentifier
-        let appName = frontmostApp.localizedName ?? frontmostApp.bundleIdentifier ?? "App"
-        let bundleID = frontmostApp.bundleIdentifier
+        let pid = frontmost.pid
+        let appName = frontmost.localizedName ?? frontmost.bundleIdentifier ?? "App"
+        let bundleID = frontmost.bundleIdentifier
 
         let focusedCandidates = [
             axAdapter.focusedElement(in: pid),
@@ -348,7 +374,7 @@ final class FileDialogBridge {
         return nil
     }
 
-    private func classifyRemoteOpenAndSavePanel(
+    nonisolated private func classifyRemoteOpenAndSavePanel(
         focusedElement: FileDialogAXElement,
         servicePID: pid_t
     ) -> (kind: FileDialogContext.Kind, dialogElement: FileDialogAXElement?) {
@@ -400,7 +426,7 @@ final class FileDialogBridge {
         return (.open, nil)
     }
 
-    private func isDialogOwnedRoot(_ element: FileDialogAXElement, servicePID: pid_t) -> Bool {
+    nonisolated private func isDialogOwnedRoot(_ element: FileDialogAXElement, servicePID: pid_t) -> Bool {
         if axAdapter.pid(of: element) == servicePID {
             return true
         }
@@ -417,7 +443,7 @@ final class FileDialogBridge {
         return false
     }
 
-    private func activeSheets(on window: FileDialogAXElement) -> [FileDialogAXElement] {
+    nonisolated private func activeSheets(on window: FileDialogAXElement) -> [FileDialogAXElement] {
         var result: [FileDialogAXElement] = []
         var seen = Set<FileDialogAXElement>()
 
@@ -436,7 +462,7 @@ final class FileDialogBridge {
         return result
     }
 
-    private func inspectDialogRoot(
+    nonisolated private func inspectDialogRoot(
         _ root: FileDialogAXElement,
         allowUnmarkedFallback: Bool = false
     ) -> (kind: FileDialogContext.Kind, servicePID: pid_t?)? {
@@ -536,7 +562,7 @@ final class FileDialogBridge {
         return nil
     }
 
-    private func isLikelySaveAsField(_ element: FileDialogAXElement, identifier: String?) -> Bool {
+    nonisolated private func isLikelySaveAsField(_ element: FileDialogAXElement, identifier: String?) -> Bool {
         if let id = identifier?.lowercased(), Self.saveAsFieldIdentifiers.contains(id) {
             return true
         }
@@ -554,7 +580,7 @@ final class FileDialogBridge {
         return axAdapter.stringAttribute(kAXValueAttribute as String, of: element) != nil
     }
 
-    private func buttonDialogKind(_ button: FileDialogAXElement) -> FileDialogContext.Kind? {
+    nonisolated private func buttonDialogKind(_ button: FileDialogAXElement) -> FileDialogContext.Kind? {
         if let id = axAdapter.stringAttribute(kAXIdentifierAttribute as String, of: button)?.lowercased() {
             if id == "savebutton" || id == "save" { return .save }
             if id == "openbutton" || id == "open" { return .open }
@@ -572,7 +598,7 @@ final class FileDialogBridge {
 
     // MARK: - Open Finder Folders
 
-    func openFinderFolders() -> [OpenFinderFolder] {
+    nonisolated func openFinderFolders() -> [OpenFinderFolder] {
         guard axAdapter.isProcessTrusted() else { return [] }
         let finderPIDs = axAdapter.runningApplicationPIDs(bundleIdentifier: Self.finderBundleID)
         guard !finderPIDs.isEmpty else { return [] }
@@ -603,7 +629,7 @@ final class FileDialogBridge {
         return folders
     }
 
-    private func extractFinderWindowURL(_ window: FileDialogAXElement) -> URL? {
+    nonisolated private func extractFinderWindowURL(_ window: FileDialogAXElement) -> URL? {
         if let docURL = axAdapter.urlAttribute(kAXDocumentAttribute as String, of: window) {
             return docURL
         }
@@ -614,7 +640,7 @@ final class FileDialogBridge {
         return extractToolbarOrPathBarURL(from: window)
     }
 
-    private func extractToolbarOrPathBarURL(from window: FileDialogAXElement) -> URL? {
+    nonisolated private func extractToolbarOrPathBarURL(from window: FileDialogAXElement) -> URL? {
         var queue: [(element: FileDialogAXElement, depth: Int, inToolbar: Bool)] = [(window, 0, false)]
         var head = 0
         var visited = Set<FileDialogAXElement>()
@@ -658,7 +684,7 @@ final class FileDialogBridge {
         return toolbarURL
     }
 
-    static func normalizedDirectoryPath(_ rawPath: String) -> String {
+    nonisolated static func normalizedDirectoryPath(_ rawPath: String) -> String {
         guard !rawPath.isEmpty else { return "" }
         var standardized = URL(fileURLWithPath: rawPath).standardized.path
         while standardized.count > 1 && standardized.hasSuffix("/") {
@@ -667,7 +693,7 @@ final class FileDialogBridge {
         return standardized
     }
 
-    static func verifiedLocalDirectoryPath(from url: URL) -> String? {
+    nonisolated static func verifiedLocalDirectoryPath(from url: URL) -> String? {
         guard url.isFileURL,
               url.host == nil || url.host == "" || url.host == "localhost" else {
             return nil
@@ -696,7 +722,7 @@ final class FileDialogBridge {
         }) ?? nil
     }
 
-    static func isResidentLocalDirectory(stat info: Darwin.stat, targetStat: Darwin.stat? = nil) -> Bool {
+    nonisolated static func isResidentLocalDirectory(stat info: Darwin.stat, targetStat: Darwin.stat? = nil) -> Bool {
         guard (info.st_flags & UInt32(SF_DATALESS)) == 0 else { return false }
         if let targetStat {
             return (targetStat.st_mode & S_IFMT) == S_IFDIR
@@ -705,7 +731,7 @@ final class FileDialogBridge {
         return (info.st_mode & S_IFMT) == S_IFDIR
     }
 
-    private static func folderDisplayName(for path: String) -> String {
+    nonisolated private static func folderDisplayName(for path: String) -> String {
         if path == "/" { return "/" }
         let component = (path as NSString).lastPathComponent
         return component.isEmpty ? path : component

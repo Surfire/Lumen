@@ -150,6 +150,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     )
     private let fileDialogBridge: FileDialogBridge
     private let selectionContextBridge: SelectionContextBridge
+    private let contextProbeQueue = DispatchQueue(label: "io.github.surfire.lumen.context-probe", qos: .userInitiated)
+    private var lastFrontmostSnapshot: FrontmostAppSnapshot?
+    private var fastProbeCompletedGeneration: UInt64 = 0
+    private var fastProbeHitSecureFieldGeneration: UInt64 = 0
+    private var deepSelectionRetryGeneration: UInt64 = 0
+    private var deepSelectionRequestedGeneration: UInt64 = 0
+    private var deepSelectionAutoTranslateGeneration: UInt64 = 0
     private var scopeChipHost: NSHostingView<DirectoryScopeHeaderChip>?
     private var aliasPillHost: NSHostingView<FolderAliasHeaderPill>?
     private var searchFieldLeadingDefault: NSLayoutConstraint?
@@ -854,6 +861,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc func showSearch() {
         let firstShow = !searchPresented
+        let frontmostSnapshot: FrontmostAppSnapshot?
+        let shouldCaptureSelection: Bool
         if firstShow {
             windowManagement.captureTarget()
             #if LUMEN_SMOKE
@@ -861,34 +870,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             let frontmostApp = (smoke == nil && rawFrontmostApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier)
                 ? nil
                 : rawFrontmostApp
+            shouldCaptureSelection = smoke == nil || smoke?.contextCaptureEnabled == true
             #else
             let rawFrontmostApp = NSWorkspace.shared.frontmostApplication
             let frontmostApp = rawFrontmostApp?.processIdentifier == ProcessInfo.processInfo.processIdentifier
                 ? nil
                 : rawFrontmostApp
+            shouldCaptureSelection = true
             #endif
-            if let dialog = fileDialogBridge.detectActiveDialog(frontmostApp: frontmostApp) {
-                let finderFolders = fileDialogBridge.openFinderFolders()
-                model.setFileDialogContext(dialog, finderFolders: finderFolders)
-                model.setActiveContext(nil)
-            } else {
-                model.setFileDialogContext(nil, finderFolders: [])
-                // Lightweight open Finder folder discovery is unlocked on normal showSearch too.
-                let finderFolders = fileDialogBridge.openFinderFolders()
-                if !finderFolders.isEmpty {
-                    model.setOpenFinderFolders(finderFolders)
-                }
-                #if LUMEN_SMOKE
-                let captured = smoke != nil
-                    ? smoke?.captureSelectionContext(using: selectionContextBridge, frontmostApp: frontmostApp)
-                    : selectionContextBridge.capture(frontmostApp: frontmostApp, pasteboard: selectionContextPasteboard)
-                #else
-                let captured = selectionContextBridge.capture(frontmostApp: frontmostApp, pasteboard: selectionContextPasteboard)
-                #endif
-                model.setActiveContext(captured)
-            }
+            frontmostSnapshot = FrontmostAppSnapshot(frontmostApp)
+            lastFrontmostSnapshot = frontmostSnapshot
+            model.setFileDialogContext(nil, finderFolders: [])
+            model.setActiveContext(nil)
+        } else {
+            frontmostSnapshot = lastFrontmostSnapshot
+            shouldCaptureSelection = false
         }
         searchPresentationGeneration &+= 1
+        let generation = searchPresentationGeneration
         searchPresented = true
         model.setSearchPresented(true)
         if firstShow {
@@ -899,10 +898,157 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         geometryController.present(panel, firstShow: firstShow, instant: isSmokeRun)
         focusSearch()
         if firstShow {
+            scheduleAsyncContextProbe(
+                frontmost: frontmostSnapshot,
+                shouldCaptureSelection: shouldCaptureSelection,
+                generation: generation
+            )
             loadApplicationCatalog()
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.searchPresented else { return }
                 self.model.warmNameSearch()
+            }
+        }
+    }
+
+    private func scheduleAsyncContextProbe(
+        frontmost: FrontmostAppSnapshot?,
+        shouldCaptureSelection: Bool,
+        generation: UInt64
+    ) {
+        let dialogBridge = self.fileDialogBridge
+        let selectionBridge = self.selectionContextBridge
+        contextProbeQueue.async { [weak self] in
+            let dialog = dialogBridge.detectActiveDialog(frontmost: frontmost)
+            let finderFolders = dialogBridge.openFinderFolders()
+            let axOutcome: AccessibilityCaptureOutcome
+            if dialog == nil && shouldCaptureSelection {
+                // Passive wake-up probe: strictly fast non-blocking reads, never writing
+                // AXEnhancedUserInterface or sleeping on Electron/Chromium.
+                axOutcome = selectionBridge.captureAccessibility(
+                    pid: frontmost?.pid,
+                    bundleIdentifier: frontmost?.bundleIdentifier,
+                    appName: frontmost?.localizedName,
+                    allowDeepWake: false
+                )
+            } else {
+                axOutcome = .none
+            }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.searchPresented,
+                          self.searchPresentationGeneration == generation else {
+                        return
+                    }
+                    self.fastProbeCompletedGeneration = generation
+                    if let dialog {
+                        self.model.setFileDialogContext(dialog, finderFolders: finderFolders)
+                        self.model.setActiveContext(nil)
+                    } else {
+                        self.model.setFileDialogContext(nil, finderFolders: [])
+                        if !finderFolders.isEmpty {
+                            self.model.setOpenFinderFolders(finderFolders)
+                        }
+                        if shouldCaptureSelection {
+                            switch axOutcome {
+                            case .secureField:
+                                self.fastProbeHitSecureFieldGeneration = generation
+                                self.model.setActiveContext(nil)
+                            case .captured(let context):
+                                self.model.setActiveContext(context)
+                            case .none:
+                                let clipboardContext = self.selectionContextBridge.captureClipboardFallback(
+                                    from: self.selectionContextPasteboard
+                                )
+                                self.model.setActiveContext(clipboardContext)
+                            }
+                        } else {
+                            self.model.setActiveContext(nil)
+                        }
+                    }
+                    if !self.searchText.isEmpty {
+                        self.searchFieldAction()
+                    }
+                    self.updatePresentation()
+                    if self.deepSelectionAutoTranslateGeneration == generation,
+                       self.translation.canTranslate,
+                       self.translation.activity == nil,
+                       self.translation.output.isEmpty {
+                        self.activateTranslation()
+                    }
+                    if self.deepSelectionRequestedGeneration == generation,
+                       self.model.activeContext == nil,
+                       self.model.activeFileDialog == nil,
+                       self.fastProbeHitSecureFieldGeneration != generation {
+                        self.triggerOnDemandDeepSelectionRetry(
+                            autoTranslate: self.deepSelectionAutoTranslateGeneration == generation
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func triggerOnDemandDeepSelectionRetry(autoTranslate: Bool = false) {
+        guard searchPresented else { return }
+        let generation = searchPresentationGeneration
+        if autoTranslate {
+            deepSelectionAutoTranslateGeneration = generation
+        }
+        guard model.activeContext == nil,
+              model.activeFileDialog == nil,
+              fastProbeHitSecureFieldGeneration != generation else {
+            return
+        }
+        #if LUMEN_SMOKE
+        if let smoke, !smoke.contextCaptureEnabled { return }
+        #endif
+        guard fastProbeCompletedGeneration == generation else {
+            deepSelectionRequestedGeneration = generation
+            return
+        }
+        guard deepSelectionRetryGeneration != generation,
+              let frontmost = lastFrontmostSnapshot,
+              frontmost.pid > 0 else {
+            return
+        }
+        deepSelectionRetryGeneration = generation
+        let selectionBridge = self.selectionContextBridge
+        contextProbeQueue.async { [weak self] in
+            let axOutcome = selectionBridge.captureAccessibility(
+                pid: frontmost.pid,
+                bundleIdentifier: frontmost.bundleIdentifier,
+                appName: frontmost.localizedName,
+                allowDeepWake: true
+            )
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.searchPresented,
+                          self.searchPresentationGeneration == generation,
+                          self.model.activeContext == nil,
+                          self.model.activeFileDialog == nil else {
+                        return
+                    }
+                    switch axOutcome {
+                    case .secureField:
+                        self.fastProbeHitSecureFieldGeneration = generation
+                        return
+                    case .captured(let context):
+                        self.model.setActiveContext(context)
+                        self.searchFieldAction()
+                        self.updatePresentation()
+                        if self.deepSelectionAutoTranslateGeneration == generation,
+                           self.translation.canTranslate,
+                           self.translation.activity == nil,
+                           self.translation.output.isEmpty {
+                            self.activateTranslation()
+                        }
+                    case .none:
+                        break
+                    }
+                }
             }
         }
     }
@@ -1004,6 +1150,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         commands.updateClipboard([])
         literalCommand = nil
         contextActions.close()
+        lastFrontmostSnapshot = nil
+        deepSelectionRequestedGeneration = 0
+        deepSelectionAutoTranslateGeneration = 0
         model.clearFileDialogContext()
         model.setActiveContext(nil)
         model.clearFileSelection()
@@ -1097,6 +1246,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
         }
         translation.setCommand(translationCommand)
+        if model.activeContext == nil && model.activeFileDialog == nil {
+            let needsSelectionRetry: Bool = {
+                if let tc = translationCommand, tc.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return true
+                }
+                if case .missingArgument(let id) = next, id == "qa" {
+                    return true
+                }
+                return false
+            }()
+            if needsSelectionRetry {
+                triggerOnDemandDeepSelectionRetry()
+            }
+        }
         if previousCommand != next {
             if commands.isClipboardCommand { clipboard.loadHistory() }
             commands.updateClipboard(clipboard.items, resetSelection: true)
@@ -3224,6 +3387,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc func showTranslation() {
         showSearch()
+        if model.activeContext == nil {
+            triggerOnDemandDeepSelectionRetry(autoTranslate: true)
+        }
         guard let editor = searchField.currentEditor() as? NSTextView, !editor.hasMarkedText() else { return }
         editor.insertText("tr ", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
     }

@@ -317,6 +317,10 @@ impl ShellRuntime {
                             appended.push((score, idx, row));
                         }
                         if !appended.is_empty() {
+                            let trailing_nl = merged_rows
+                                .iter()
+                                .position(|r| r.id == "ai:nl-suggest")
+                                .map(|idx| merged_rows.remove(idx));
                             appended.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
                             for (_, _, row) in appended {
                                 if merged_rows.len() >= 24 {
@@ -324,6 +328,12 @@ impl ShellRuntime {
                                 }
                                 merged_rows.push(row);
                                 updated_any = true;
+                            }
+                            if let Some(nl) = trailing_nl {
+                                if merged_rows.len() >= 24 {
+                                    merged_rows.pop();
+                                }
+                                merged_rows.push(nl);
                             }
                         }
                         if updated_any && !is_stale(job.generation) {

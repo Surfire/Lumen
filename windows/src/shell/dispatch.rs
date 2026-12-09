@@ -820,8 +820,130 @@ impl HostCore {
                     HostEffect::OpenAgentWindow {
                         select_session_id: None,
                         initial_prompt,
+                        draft_prompt: None,
+                        attached_files: Vec::new(),
                     },
                 ]
+            }
+            UiToHost::AskAgentWithFiles { paths, prompt } => {
+                let mut deduped: Vec<String> = Vec::new();
+                let mut seen = HashSet::new();
+                for raw in paths {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || deduped.len() >= 32 {
+                        continue;
+                    }
+                    let key = trimmed.to_ascii_lowercase();
+                    if seen.insert(key) {
+                        deduped.push(trimmed.to_string());
+                    }
+                }
+                if deduped.is_empty() {
+                    return vec![toast_error(
+                        self.t("请先选择至少一个文件", "Select at least one file first"),
+                    )];
+                }
+                let clean_prompt = prompt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let draft = if clean_prompt.is_none() {
+                    let refs = deduped
+                        .iter()
+                        .map(|p| {
+                            let name = p
+                                .rsplit(['\\', '/'])
+                                .find(|seg| !seg.is_empty())
+                                .unwrap_or(p.as_str());
+                            format!("@{name} ({p})")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Some(format!("{refs}\n\n"))
+                } else {
+                    None
+                };
+                self.pending_agent_draft_prompt = draft.clone();
+                self.dismiss_transient_state();
+                vec![
+                    HostEffect::HidePanel,
+                    HostEffect::OpenAgentWindow {
+                        select_session_id: None,
+                        initial_prompt: clean_prompt,
+                        draft_prompt: draft,
+                        attached_files: deduped,
+                    },
+                ]
+            }
+            UiToHost::CompleteOnboarding {
+                content_folders,
+                ai_preset,
+            } => {
+                self.settings.onboarding_completed = true;
+                let mut scope = self.engine.cached_scope_view();
+                let mut scope_changed = false;
+                for folder in content_folders {
+                    let trimmed = folder.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let home = lumen::agent::policy::user_home_dir();
+                    let resolved = if trimmed.eq_ignore_ascii_case("documents") {
+                        home.as_ref().map(|h| h.join("Documents"))
+                    } else if trimmed.eq_ignore_ascii_case("desktop") {
+                        home.as_ref().map(|h| h.join("Desktop"))
+                    } else {
+                        let p = PathBuf::from(trimmed);
+                        p.is_dir().then_some(p)
+                    };
+                    if let Some(path) = resolved
+                        && path.is_dir()
+                    {
+                        let s = path.to_string_lossy().into_owned();
+                        if !scope
+                            .content_roots
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(&s))
+                        {
+                            scope.content_roots.push(s);
+                            scope_changed = true;
+                        }
+                    }
+                }
+                if let Some(preset) = ai_preset.as_deref().map(str::trim)
+                    && self.settings.ai_providers.is_empty()
+                {
+                    let provider = match preset {
+                        "ollama" => Some(crate::settings::AiProviderConfig {
+                            id: "onboarding-ollama".to_string(),
+                            name: "Ollama (Local)".to_string(),
+                            base_url: "http://127.0.0.1:11434/v1".to_string(),
+                            model: "qwen2.5:7b".to_string(),
+                            api_format: "openai_chat".to_string(),
+                        }),
+                        "omlx" => Some(crate::settings::AiProviderConfig {
+                            id: "onboarding-omlx".to_string(),
+                            name: "oMLX (Local)".to_string(),
+                            base_url: "http://127.0.0.1:8000/v1".to_string(),
+                            model: "default".to_string(),
+                            api_format: "openai_chat".to_string(),
+                        }),
+                        _ => None,
+                    };
+                    if let Some(cfg) = provider {
+                        self.settings.active_ai_provider_id = Some(cfg.id.clone());
+                        self.settings.ai_providers.push(cfg);
+                    }
+                }
+                let mut effects = self.persist_settings();
+                if scope_changed {
+                    effects.push(HostEffect::ApplyIndexScope(scope));
+                }
+                effects.push(self.state_update_effect());
+                effects.push(HostEffect::ResizePanel);
+                self.push_settings_snapshot_into(&mut effects);
+                effects
             }
             UiToHost::PromoteQaToAgent => {
                 let mut select_sid = None;
@@ -838,13 +960,16 @@ impl HostCore {
                     HostEffect::OpenAgentWindow {
                         select_session_id: select_sid,
                         initial_prompt: None,
+                        draft_prompt: None,
+                        attached_files: Vec::new(),
                     },
                 ]
             }
             UiToHost::AgentWindowReady => {
                 let select_session_id = self.pending_agent_session_id.take();
+                let draft_prompt = self.pending_agent_draft_prompt.take();
                 vec![HostEffect::SendToAgent(
-                    self.build_agent_init_state(select_session_id),
+                    self.build_agent_init_state(select_session_id, draft_prompt),
                 )]
             }
             UiToHost::AgentRpc {
@@ -939,7 +1064,11 @@ impl HostCore {
         }
     }
 
-    pub(crate) fn build_agent_init_state(&self, select_session_id: Option<String>) -> HostToUi {
+    pub(crate) fn build_agent_init_state(
+        &self,
+        select_session_id: Option<String>,
+        draft_prompt: Option<String>,
+    ) -> HostToUi {
         let ws = self
             .scope_stack
             .last()
@@ -984,6 +1113,7 @@ impl HostCore {
             selected_model_override: self.settings.agent_model_override.clone(),
             select_session_id,
             backdrop_active: self.agent_backdrop_active,
+            draft_prompt,
         }
     }
 

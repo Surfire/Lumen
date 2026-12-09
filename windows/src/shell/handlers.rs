@@ -1625,6 +1625,8 @@ impl HostCore {
                 HostEffect::OpenAgentWindow {
                     select_session_id: None,
                     initial_prompt: None,
+                    draft_prompt: None,
+                    attached_files: Vec::new(),
                 },
             ];
         } else {

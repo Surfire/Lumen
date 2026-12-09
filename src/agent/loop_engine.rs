@@ -1161,31 +1161,31 @@ fn run_single_tool(
             };
             let approval_label = if approval_state.requires_approval(risk, false) {
                 let approval_id = new_id("appr");
-                emit(AgentEvent::ApprovalRequired {
-                    prompt: ApprovalPrompt {
-                        approval_id: approval_id.clone(),
-                        run_id: run_id.to_owned(),
-                        session_id: sid_owned.clone(),
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        risk_level: risk,
-                        title: if call.name == "write_file" {
-                            "Write File".to_owned()
-                        } else {
-                            "Edit File".to_owned()
-                        },
-                        summary: prepared.summary.clone(),
-                        args_json: call.arguments.clone(),
-                        diff_preview: Some(prepared.diff_preview.clone()),
-                        command_preview: None,
-                        cwd: workspace_dir.map(|p| p.to_string_lossy().into_owned()),
-                        requires_terminal_handoff: false,
-                        timeout_secs: None,
+                let prompt = ApprovalPrompt {
+                    approval_id: approval_id.clone(),
+                    run_id: run_id.to_owned(),
+                    session_id: sid_owned.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    risk_level: risk,
+                    title: if call.name == "write_file" {
+                        "Write File".to_owned()
+                    } else {
+                        "Edit File".to_owned()
                     },
-                });
-                let Some(decision) = deps
-                    .approvals
-                    .wait_for_decision(run_id, &approval_id, cancel)
+                    summary: prepared.summary.clone(),
+                    args_json: call.arguments.clone(),
+                    diff_preview: Some(prepared.diff_preview.clone()),
+                    command_preview: None,
+                    cwd: workspace_dir.map(|p| p.to_string_lossy().into_owned()),
+                    requires_terminal_handoff: false,
+                    timeout_secs: None,
+                };
+                let Some(decision) =
+                    deps.approvals
+                        .register_and_wait(run_id, &approval_id, cancel, || {
+                            emit(AgentEvent::ApprovalRequired { prompt });
+                        })
                 else {
                     return cancelled_tool_outcome(
                         tool_run_id,
@@ -1289,27 +1289,27 @@ fn run_single_tool(
             };
             let approval_label = if approval_state.requires_approval(risk, false) {
                 let approval_id = new_id("appr");
-                emit(AgentEvent::ApprovalRequired {
-                    prompt: ApprovalPrompt {
-                        approval_id: approval_id.clone(),
-                        run_id: run_id.to_owned(),
-                        session_id: sid_owned.clone(),
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        risk_level: risk,
-                        title: "Update Personal Memory (MEMORY.md)".to_owned(),
-                        summary: prepared.summary.clone(),
-                        args_json: call.arguments.clone(),
-                        diff_preview: Some(prepared.diff_preview.clone()),
-                        command_preview: None,
-                        cwd: None,
-                        requires_terminal_handoff: false,
-                        timeout_secs: None,
-                    },
-                });
-                let Some(decision) = deps
-                    .approvals
-                    .wait_for_decision(run_id, &approval_id, cancel)
+                let prompt = ApprovalPrompt {
+                    approval_id: approval_id.clone(),
+                    run_id: run_id.to_owned(),
+                    session_id: sid_owned.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    risk_level: risk,
+                    title: "Update Personal Memory (MEMORY.md)".to_owned(),
+                    summary: prepared.summary.clone(),
+                    args_json: call.arguments.clone(),
+                    diff_preview: Some(prepared.diff_preview.clone()),
+                    command_preview: None,
+                    cwd: None,
+                    requires_terminal_handoff: false,
+                    timeout_secs: None,
+                };
+                let Some(decision) =
+                    deps.approvals
+                        .register_and_wait(run_id, &approval_id, cancel, || {
+                            emit(AgentEvent::ApprovalRequired { prompt });
+                        })
                 else {
                     return cancelled_tool_outcome(
                         tool_run_id,
@@ -1413,31 +1413,31 @@ fn run_single_tool(
             };
             let approval_label = if approval_state.requires_approval(risk, false) {
                 let approval_id = new_id("appr");
-                emit(AgentEvent::ApprovalRequired {
-                    prompt: ApprovalPrompt {
-                        approval_id: approval_id.clone(),
-                        run_id: run_id.to_owned(),
-                        session_id: sid_owned.clone(),
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        risk_level: risk,
-                        title: if prepared.kind == "lumen_script" {
-                            "Export Lumen Script Command".to_owned()
-                        } else {
-                            "Save Reusable Skill".to_owned()
-                        },
-                        summary: prepared.summary.clone(),
-                        args_json: call.arguments.clone(),
-                        diff_preview: Some(prepared.diff_preview.clone()),
-                        command_preview: None,
-                        cwd: Some(prepared.target_preview.to_string_lossy().into_owned()),
-                        requires_terminal_handoff: false,
-                        timeout_secs: None,
+                let prompt = ApprovalPrompt {
+                    approval_id: approval_id.clone(),
+                    run_id: run_id.to_owned(),
+                    session_id: sid_owned.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    risk_level: risk,
+                    title: if prepared.kind == "lumen_script" {
+                        "Export Lumen Script Command".to_owned()
+                    } else {
+                        "Save Reusable Skill".to_owned()
                     },
-                });
-                let Some(decision) = deps
-                    .approvals
-                    .wait_for_decision(run_id, &approval_id, cancel)
+                    summary: prepared.summary.clone(),
+                    args_json: call.arguments.clone(),
+                    diff_preview: Some(prepared.diff_preview.clone()),
+                    command_preview: None,
+                    cwd: Some(prepared.target_preview.to_string_lossy().into_owned()),
+                    requires_terminal_handoff: false,
+                    timeout_secs: None,
+                };
+                let Some(decision) =
+                    deps.approvals
+                        .register_and_wait(run_id, &approval_id, cancel, || {
+                            emit(AgentEvent::ApprovalRequired { prompt });
+                        })
                 else {
                     return cancelled_tool_outcome(
                         tool_run_id,
@@ -1584,32 +1584,31 @@ fn run_single_tool(
             let handoff = needs_terminal_handoff(&command);
             let approval_label = if approval_state.requires_approval(risk, handoff) {
                 let approval_id = new_id("appr");
-                emit(AgentEvent::ApprovalRequired {
-                    prompt: ApprovalPrompt {
-                        approval_id: approval_id.clone(),
-                        run_id: run_id.to_owned(),
-                        session_id: sid_owned.clone(),
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        risk_level: risk,
-                        title: if handoff {
-                            "Elevated / Interactive Command (Terminal Handoff Recommended)"
-                                .to_owned()
-                        } else {
-                            "Run Shell Command".to_owned()
-                        },
-                        summary: command.chars().take(120).collect(),
-                        args_json: call.arguments.clone(),
-                        diff_preview: None,
-                        command_preview: Some(command.clone()),
-                        cwd: Some(cwd.to_string_lossy().into_owned()),
-                        requires_terminal_handoff: handoff,
-                        timeout_secs: Some(timeout_secs),
+                let prompt = ApprovalPrompt {
+                    approval_id: approval_id.clone(),
+                    run_id: run_id.to_owned(),
+                    session_id: sid_owned.clone(),
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    risk_level: risk,
+                    title: if handoff {
+                        "Elevated / Interactive Command (Terminal Handoff Recommended)".to_owned()
+                    } else {
+                        "Run Shell Command".to_owned()
                     },
-                });
-                let Some(decision) = deps
-                    .approvals
-                    .wait_for_decision(run_id, &approval_id, cancel)
+                    summary: command.chars().take(120).collect(),
+                    args_json: call.arguments.clone(),
+                    diff_preview: None,
+                    command_preview: Some(command.clone()),
+                    cwd: Some(cwd.to_string_lossy().into_owned()),
+                    requires_terminal_handoff: handoff,
+                    timeout_secs: Some(timeout_secs),
+                };
+                let Some(decision) =
+                    deps.approvals
+                        .register_and_wait(run_id, &approval_id, cancel, || {
+                            emit(AgentEvent::ApprovalRequired { prompt });
+                        })
                 else {
                     return cancelled_tool_outcome(
                         tool_run_id,
@@ -1762,33 +1761,33 @@ fn run_single_tool(
             if let Some(mcp_tool) = mcp_registry.lookup(other) {
                 let approval_label = if approval_state.requires_approval(risk, false) {
                     let approval_id = new_id("appr");
-                    emit(AgentEvent::ApprovalRequired {
-                        prompt: ApprovalPrompt {
-                            approval_id: approval_id.clone(),
-                            run_id: run_id.to_owned(),
-                            session_id: sid_owned.clone(),
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            risk_level: risk,
-                            title: format!(
-                                "Run MCP Tool ({}/{})",
-                                mcp_tool.server_name, mcp_tool.original_name
-                            ),
-                            summary: format!(
-                                "MCP server '{}' -> {}",
-                                mcp_tool.server_name, mcp_tool.original_name
-                            ),
-                            args_json: call.arguments.clone(),
-                            diff_preview: None,
-                            command_preview: None,
-                            cwd: None,
-                            requires_terminal_handoff: false,
-                            timeout_secs: Some(mcp_tool.server.timeout().as_secs()),
-                        },
-                    });
+                    let prompt = ApprovalPrompt {
+                        approval_id: approval_id.clone(),
+                        run_id: run_id.to_owned(),
+                        session_id: sid_owned.clone(),
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        risk_level: risk,
+                        title: format!(
+                            "Run MCP Tool ({}/{})",
+                            mcp_tool.server_name, mcp_tool.original_name
+                        ),
+                        summary: format!(
+                            "MCP server '{}' -> {}",
+                            mcp_tool.server_name, mcp_tool.original_name
+                        ),
+                        args_json: call.arguments.clone(),
+                        diff_preview: None,
+                        command_preview: None,
+                        cwd: None,
+                        requires_terminal_handoff: false,
+                        timeout_secs: Some(mcp_tool.server.timeout().as_secs()),
+                    };
                     let Some(decision) =
                         deps.approvals
-                            .wait_for_decision(run_id, &approval_id, cancel)
+                            .register_and_wait(run_id, &approval_id, cancel, || {
+                                emit(AgentEvent::ApprovalRequired { prompt });
+                            })
                     else {
                         return cancelled_tool_outcome(
                             tool_run_id,

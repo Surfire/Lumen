@@ -275,6 +275,28 @@ struct LumenSettingsHairline: View {
     }
 }
 
+/// Non-interactive AppKit view anchor that exposes a SwiftUI control's live window frame via `NSView.identifier`
+/// without intercepting mouse events or altering layout.
+struct SettingsControlAnchor: NSViewRepresentable {
+    let identifier: String
+
+    final class PassthroughView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> PassthroughView {
+        let view = PassthroughView()
+        view.identifier = NSUserInterfaceItemIdentifier(identifier)
+        return view
+    }
+
+    func updateNSView(_ nsView: PassthroughView, context: Context) {
+        if nsView.identifier?.rawValue != identifier {
+            nsView.identifier = NSUserInterfaceItemIdentifier(identifier)
+        }
+    }
+}
+
 // MARK: - Editorial Controls & Modifiers
 
 struct LumenPrimaryButtonStyle: ButtonStyle {

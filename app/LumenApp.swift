@@ -796,7 +796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         #endif
         // Revalidate when returning from System Settings.
         if settings?.isVisible == true || windowManagement.issue == .permissionRequired {
-            windowManagement.refreshTrust()
+            windowManagement.refreshPermissions()
         }
         if settings?.isVisible == true {
             model.personalDataStore.refreshAuthorizationStatuses()
@@ -3075,7 +3075,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func presentSettings(page: SettingsPage?) {
-        windowManagement.refreshTrust()
+        windowManagement.refreshPermissions()
         if let page, page != settingsSession.page { settingsSession.page = page }
         else if settingsSession.page == .index, settings?.isVisible != true { externalVolumes.reload() }
         #if LUMEN_SMOKE

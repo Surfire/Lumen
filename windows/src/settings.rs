@@ -298,6 +298,8 @@ pub struct WinSettings {
     pub custom_quicklinks: Vec<CustomQuicklink>,
     #[serde(default)]
     pub pinned_apps: Vec<PinnedApp>,
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
 }
 
 impl Default for WinSettings {
@@ -336,6 +338,7 @@ impl Default for WinSettings {
             saved_panel_positions: BTreeMap::new(),
             custom_quicklinks: Vec::new(),
             pinned_apps: Vec::new(),
+            onboarding_completed: true,
         }
     }
 }
@@ -354,7 +357,10 @@ impl WinSettings {
     /// Loads settings from `path`, returning defaults if the file does not exist yet.
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
-            return Ok(Self::default());
+            return Ok(Self {
+                onboarding_completed: false,
+                ..Self::default()
+            });
         }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read settings at {}", path.display()))?;
@@ -1118,7 +1124,21 @@ mod tests {
         let dir = unique_temp_dir("missing");
         let path = dir.join("settings.json");
         let loaded = WinSettings::load(&path).expect("missing file returns defaults");
-        assert_eq!(loaded, WinSettings::default());
+        let expected_fresh = WinSettings {
+            onboarding_completed: false,
+            ..WinSettings::default()
+        };
+        assert_eq!(loaded, expected_fresh);
+        assert!(!loaded.onboarding_completed);
+
+        // Existing legacy settings.json without `onboarding_completed` must keep onboarding skipped.
+        let legacy_path = dir.join("legacy-settings.json");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(&legacy_path, "{}").expect("write legacy settings");
+        let upgraded = WinSettings::load(&legacy_path).expect("legacy json loads");
+        assert!(upgraded.onboarding_completed);
+        let _ = std::fs::remove_dir_all(&dir);
+
         assert_eq!(loaded.default_file_action, DefaultFileAction::Open);
         assert!(loaded.folder_aliases.is_empty());
         assert!(loaded.quick_switch_folders.is_empty());

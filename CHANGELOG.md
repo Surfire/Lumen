@@ -1,5 +1,18 @@
 # 更新记录
 
+## 0.10.0-rc.3（build 70）
+
+- **双端交互体验、动效质感与 Electron/WebView 划词全面对齐**：
+  - **Windows 端 5 项体验对齐 macOS**：
+    - 补齐热键空态上下文快捷动作栏（选中文本时 `Ctrl+1` 翻译 / `Ctrl+2` 问 AI / `Ctrl+3` 总结要点 / `Ctrl+4` 存为短语；资源管理器选中文件时 `Ctrl+1` 用这些文件问 AI / `Ctrl+2` 总结这些文件）。
+    - 新增文件搜索多选直通 AI 窗口（行复选框或 `Shift+↑↓` 连续勾选，`Ctrl+Shift+A` 或操作栏一键带入多文件 `@filename` 草稿与上下文附件）与自然语言问句尾部 AI 推荐行（`ai:nl-suggest`）。
+    - 新增全新安装 3 步紧凑首启引导（快捷键检查 → 文档/桌面全文索引勾选 → 本地 AI 一键预设，老用户升级静默跳过）。
+    - 全面绑定 `tokens.css` 统一微动效曲线（`--lumen-motion-fast` / `--lumen-motion-panel` / `--lumen-ease-spring`，含 `prefers-reduced-motion` 自动归零门控）至搜索行、预览分栏、AI 卡片、快捷胶囊与 Agent 窗口，并兼容 Win11 Acrylic/Mica 透明表面。
+    - 强化 Chromium / Electron / Antigravity UIA 选区深度采集：祖先回溯上限提升至 `64` 跳，并由单文档 `FindFirst` 升级为遍历嵌套 `<webview>`/`<iframe>` 的 `FindAll`（上限 16 个文档，严守密码框零泄漏红线）。
+  - **macOS 端划词、权限中心与签名体验修复**：
+    - 增强 Electron / Antigravity Desktop 辅助功能划词采集：同时唤醒 `AXManualAccessibility` 与 `AXEnhancedUserInterface`，新增 `AXUIElementCreateSystemWide()` 跨 helper/OOPIF 回退并将窗口 BFS 深度/节点上限提升至 `18 / 320`（跳过叶节点直达嵌套 `AXWebArea`）。
+    - 设置页「通用」顶部常驻「系统权限」状态卡片（实时检测辅助功能与完全磁盘访问权限、一键跳转授权并支持返回前台自动刷新，保留社区签名升级重新授权提示）；修复暖色调侧栏背景、悬浮 QA 回答 `Page Down` 滚动及 `setup-local-signing.sh` 自动将本地自签证书写入用户钥匙串 `codeSign` 信任链以杜绝重装掉权限。
+
 ## 0.10.0-rc.2（build 69）
 
 - **百万级增量热索引、容错模糊/驼峰缩写与常驻线程池（`NameIndex` 全链路提速）**：

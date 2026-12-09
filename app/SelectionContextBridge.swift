@@ -115,6 +115,7 @@ enum SelectionAXNode: Hashable, @unchecked Sendable {
 protocol SelectionAXSystemBridge: Sendable {
     func isTrusted() -> Bool
     func applicationElement(for pid: pid_t) -> SelectionAXNode?
+    func systemFocusedElement(for pid: pid_t) -> SelectionAXNode?
     func roleAndSubrole(of node: SelectionAXNode) -> (String?, String?)
     func elementAttribute(_ attribute: String, of node: SelectionAXNode) -> SelectionAXNode?
     func stringAttribute(_ attribute: String, of node: SelectionAXNode) -> String?
@@ -124,6 +125,10 @@ protocol SelectionAXSystemBridge: Sendable {
     func parameterizedStringAttribute(_ attribute: String, parameterAttribute: String, of node: SelectionAXNode) -> String?
     func isAttributeSettable(_ attribute: String, of node: SelectionAXNode) -> Bool
     func setBoolAttribute(_ attribute: String, value: Bool, on node: SelectionAXNode) -> Bool
+}
+
+extension SelectionAXSystemBridge {
+    func systemFocusedElement(for pid: pid_t) -> SelectionAXNode? { nil }
 }
 
 struct LiveSelectionAXSystemBridge: SelectionAXSystemBridge {
@@ -142,6 +147,30 @@ struct LiveSelectionAXSystemBridge: SelectionAXSystemBridge {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, messagingTimeoutSeconds)
         return .native(app)
+    }
+
+    func systemFocusedElement(for pid: pid_t) -> SelectionAXNode? {
+        guard pid > 0 else { return nil }
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, messagingTimeoutSeconds)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+              let ref = value,
+              CFGetTypeID(ref) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let element = ref as! AXUIElement
+        var elementPID: pid_t = 0
+        guard AXUIElementGetPid(element, &elementPID) == .success,
+              elementPID > 0,
+              elementPID != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
+        // Accept exact frontmost PID or a non-GUI helper renderer process (e.g. Electron/Chromium OOPIF).
+        let isMatchingOrHelper = elementPID == pid || NSRunningApplication(processIdentifier: elementPID) == nil
+        guard isMatchingOrHelper else { return nil }
+        AXUIElementSetMessagingTimeout(element, messagingTimeoutSeconds)
+        return .native(element)
     }
 
     func roleAndSubrole(of node: SelectionAXNode) -> (String?, String?) {
@@ -234,21 +263,33 @@ struct LiveSelectionAXSystemBridge: SelectionAXSystemBridge {
 struct NativeSelectionAXAdapter: SelectionAXAdapter {
     static let messagingTimeoutSeconds: Float = 0.15
     private static let manualAccessibilityAttribute = "AXManualAccessibility"
+    private static let enhancedUserInterfaceAttribute = "AXEnhancedUserInterface"
     private static let selectedTextMarkerRangeAttribute = "AXSelectedTextMarkerRange"
     private static let stringForTextMarkerRangeAttribute = "AXStringForTextMarkerRange"
     private static let secureTextFieldIdentifier = "AXSecureTextField"
     private static let webAreaRole = "AXWebArea"
     private static let editableAttribute = "AXEditable"
     private static let maxManualAXTrackedPIDs = 64
-    private static let maxParentWalkHops = 16
-    private static let maxWindowTraversalDepth = 8
-    private static let maxWindowTraversalNodes = 64
+    private static let maxParentWalkHops = 64
+    private static let maxWindowTraversalDepth = 18
+    private static let maxWindowTraversalNodes = 320
     private static let skippedContainerRoles: Set<String> = [
         kAXTableRole as String,
         kAXOutlineRole as String,
         kAXToolbarRole as String,
         kAXMenuBarRole as String,
         kAXListRole as String,
+    ]
+    private static let skippedLeafRoles: Set<String> = [
+        kAXButtonRole as String,
+        kAXImageRole as String,
+        kAXStaticTextRole as String,
+        kAXCheckBoxRole as String,
+        kAXRadioButtonRole as String,
+        kAXMenuButtonRole as String,
+        kAXPopUpButtonRole as String,
+        "AXLink",
+        "AXHeading",
     ]
 
     private let bridge: SelectionAXSystemBridge
@@ -257,7 +298,7 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
 
     init(
         bridge: SelectionAXSystemBridge = LiveSelectionAXSystemBridge(),
-        manualAXWakeDelayMicroseconds: useconds_t = 45_000
+        manualAXWakeDelayMicroseconds: useconds_t = 90_000
     ) {
         self.bridge = bridge
         self.manualAXWakeDelayMicroseconds = manualAXWakeDelayMicroseconds
@@ -270,7 +311,7 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
     func focusedElementState(in pid: pid_t) -> SelectionAXElementState? {
         guard pid > 0, let app = bridge.applicationElement(for: pid) else { return nil }
 
-        if let focused = focusedElement(in: app) {
+        if let focused = focusedElement(in: app, pid: pid) {
             let (role, subrole) = bridge.roleAndSubrole(of: focused)
             // Hard privacy boundary: abort before touching kAXSelectedTextAttribute or AXManualAccessibility on password fields.
             if isSecureField(role: role, subrole: subrole) {
@@ -286,7 +327,7 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
                 return state
             }
             if wakeManualAccessibilityIfNeeded(pid: pid, app: app) {
-                if let wokenFocused = focusedElement(in: app) {
+                if let wokenFocused = focusedElement(in: app, pid: pid) {
                     let (wokenRole, wokenSubrole) = bridge.roleAndSubrole(of: wokenFocused)
                     if isSecureField(role: wokenRole, subrole: wokenSubrole) {
                         return SelectionAXElementState(
@@ -327,7 +368,7 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
         }
 
         if wakeManualAccessibilityIfNeeded(pid: pid, app: app) {
-            if let wokenFocused = focusedElement(in: app) {
+            if let wokenFocused = focusedElement(in: app, pid: pid) {
                 let (wokenRole, wokenSubrole) = bridge.roleAndSubrole(of: wokenFocused)
                 if isSecureField(role: wokenRole, subrole: wokenSubrole) {
                     return SelectionAXElementState(
@@ -357,7 +398,7 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
     func selectedFileURLs(in pid: pid_t, limit: Int) -> [URL] {
         guard pid > 0, limit > 0,
               let app = bridge.applicationElement(for: pid),
-              let focused = focusedElement(in: app) else {
+              let focused = focusedElement(in: app, pid: pid) else {
             return []
         }
         let selectedChildren = bridge.elementArrayAttribute(kAXSelectedChildrenAttribute as String, of: focused) ?? []
@@ -467,7 +508,19 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
                         isEditable: false
                     )
                 }
-                if let role, current.depth > 0, Self.skippedContainerRoles.contains(role) {
+                if role == (kAXTextAreaRole as String),
+                   let selectedText = extractSelectedText(from: current.element) {
+                    let settable = bridge.isAttributeSettable(kAXSelectedTextAttribute as String, of: current.element)
+                    return SelectionAXElementState(
+                        role: kAXTextAreaRole as String,
+                        subrole: subrole,
+                        selectedText: selectedText,
+                        isSelectedTextSettable: settable,
+                        isEditable: true
+                    )
+                }
+                if let role, current.depth > 0,
+                   Self.skippedContainerRoles.contains(role) || Self.skippedLeafRoles.contains(role) {
                     continue
                 }
                 if current.depth < Self.maxWindowTraversalDepth,
@@ -506,17 +559,18 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
     }
 
     private func wakeManualAccessibilityIfNeeded(pid: pid_t, app: SelectionAXNode) -> Bool {
-        let shouldAttempt = activatedManualAXPIDs.withLock { tracked -> Bool in
-            guard !tracked.contains(pid) else { return false }
+        let alreadyWoken = activatedManualAXPIDs.withLock { $0.contains(pid) }
+        guard !alreadyWoken else { return false }
+        let setManual = bridge.setBoolAttribute(Self.manualAccessibilityAttribute, value: true, on: app)
+        let setEnhanced = bridge.setBoolAttribute(Self.enhancedUserInterfaceAttribute, value: true, on: app)
+        guard setManual || setEnhanced else {
+            return false
+        }
+        activatedManualAXPIDs.withLock { tracked in
             if tracked.count >= Self.maxManualAXTrackedPIDs, let first = tracked.first {
                 tracked.remove(first)
             }
             tracked.insert(pid)
-            return true
-        }
-        guard shouldAttempt else { return false }
-        guard bridge.setBoolAttribute(Self.manualAccessibilityAttribute, value: true, on: app) else {
-            return false
         }
         if manualAXWakeDelayMicroseconds > 0 {
             usleep(manualAXWakeDelayMicroseconds)
@@ -524,8 +578,11 @@ struct NativeSelectionAXAdapter: SelectionAXAdapter {
         return true
     }
 
-    private func focusedElement(in app: SelectionAXNode) -> SelectionAXNode? {
-        bridge.elementAttribute(kAXFocusedUIElementAttribute as String, of: app)
+    private func focusedElement(in app: SelectionAXNode, pid: pid_t) -> SelectionAXNode? {
+        if let direct = bridge.elementAttribute(kAXFocusedUIElementAttribute as String, of: app) {
+            return direct
+        }
+        return bridge.systemFocusedElement(for: pid)
     }
 }
 

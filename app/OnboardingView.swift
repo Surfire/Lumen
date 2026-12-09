@@ -348,12 +348,16 @@ struct OnboardingView: View {
                     }
                     Spacer()
                     if !accessibilityTrusted {
-                        Button(t("去授权…", "Open…")) {
-                            windowManagement.openAccessibilitySettings()
+                        Button(t("去授权…", "Grant Access…")) {
+                            windowManagement.requestAccessibilityAccess()
+                            accessibilityTrusted = AXIsProcessTrusted()
                         }
                         .buttonStyle(LumenSecondaryButtonStyle())
                     }
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                accessibilityTrusted = AXIsProcessTrusted()
             }
         }
     }

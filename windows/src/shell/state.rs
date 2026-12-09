@@ -78,6 +78,7 @@ pub struct HostCore {
     pub(super) agent_runtime: Option<Arc<lumen::agent::AgentRuntime>>,
     pub(super) last_transient_qa: Option<lumen::agent::types::TransientTurnSnapshot>,
     pub(super) pending_agent_session_id: Option<String>,
+    pub(super) pending_agent_draft_prompt: Option<String>,
 }
 
 impl HostCore {
@@ -267,7 +268,15 @@ impl HostCore {
             agent_runtime: None,
             last_transient_qa: None,
             pending_agent_session_id: None,
+            pending_agent_draft_prompt: None,
         };
+        if !core.settings.onboarding_completed
+            && (core.engine.cached_status().total_items > 0
+                || !core.engine.cached_scope_view().content_roots.is_empty()
+                || !core.settings.ai_providers.is_empty())
+        {
+            core.settings.onboarding_completed = true;
+        }
         core.sync_engine_embedding_config();
         core.refresh_results();
         core
@@ -768,6 +777,19 @@ impl HostCore {
                 || (self.scope_stack.is_empty() && clipboard_command_tail(&self.query).is_some()))
     }
 
+    pub fn should_show_onboarding(&self) -> bool {
+        !self.settings.onboarding_completed
+            && self.active_dialog.is_none()
+            && self.query.trim().is_empty()
+            && self.scope_stack.is_empty()
+            && !self.ai_card_open
+            && !self.script_card_open
+            && !self.script_arg_prompt_open
+            && !self.is_clipboard_panel_mode()
+            && self.captured_context.is_none()
+            && matches!(self.overlay, OverlayState::None)
+    }
+
     pub fn current_logical_size(&self) -> (i32, i32) {
         let has_banner = self.file_dialog_banner().is_some();
         let empty_query = self.query.trim().is_empty() && self.scope_stack.is_empty();
@@ -780,8 +802,21 @@ impl HostCore {
             } else {
                 0
             };
+        let showing_context_quick_actions = self.captured_context.is_some()
+            && empty_query
+            && !self.ai_card_open
+            && !self.script_card_open
+            && !self.script_arg_prompt_open
+            && !self.is_clipboard_panel_mode()
+            && matches!(self.overlay, OverlayState::None);
         if self.captured_context.is_some() {
             h += 32;
+        }
+        if showing_context_quick_actions {
+            h += 38;
+        }
+        if self.should_show_onboarding() {
+            h = h.max(shell_chrome + 268);
         }
         let showing_filter_hints = !empty_query
             && !self.ai_card_open
@@ -975,6 +1010,7 @@ impl HostCore {
             theme_mode: self.settings.theme_mode.clone(),
             clipboard_items,
             backdrop_active: self.backdrop_active,
+            show_onboarding: self.should_show_onboarding(),
         }
     }
 
@@ -1064,7 +1100,7 @@ impl HostCore {
         SettingsSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             app_build: option_env!("LUMEN_BUILD_NUMBER")
-                .unwrap_or("69")
+                .unwrap_or("70")
                 .to_string(),
             theme_mode: self.settings.theme_mode.clone(),
             dark_mode: self.effective_dark_mode(),

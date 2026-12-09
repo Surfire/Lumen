@@ -29,7 +29,7 @@ CN = $IDENTITY
 [v3_codesign]
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
-extendedKeyUsage = critical,codeSigning
+extendedKeyUsage = codeSigning
 EOF
     /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes \
         -keyout "$WORK/key.pem" -out "$WORK/cert.pem" \
@@ -46,6 +46,21 @@ EOF
     echo "Created '$IDENTITY' in $LOGIN_KEYCHAIN."
 else
     echo "Reusing existing '$IDENTITY' in $LOGIN_KEYCHAIN."
+fi
+
+# Ensure macOS trusts the self-signed certificate for Code Signing; otherwise tccd rejects
+# Accessibility & Full Disk Access grants across relaunches (CSSMERR_TP_NOT_TRUSTED).
+if ! /usr/bin/security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | grep -Fq "\"$IDENTITY\""; then
+    echo "Marking '$IDENTITY' as trusted for Code Signing (macOS will prompt for Touch ID / password)..."
+    TRUST_WORK=$(mktemp -d "${TMPDIR:-/tmp}/lumen-trust-cert.XXXXXXXX")
+    trap 'rm -rf "${WORK:-}" "$TRUST_WORK"' EXIT
+    /usr/bin/security find-certificate -c "$IDENTITY" -p "$LOGIN_KEYCHAIN" >"$TRUST_WORK/cert.pem"
+    /usr/bin/security add-trusted-cert -r trustRoot -p codeSign -k "$LOGIN_KEYCHAIN" "$TRUST_WORK/cert.pem"
+    if ! /usr/bin/security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null | grep -Fq "\"$IDENTITY\""; then
+        echo "Error: '$IDENTITY' is still not trusted for Code Signing (CSSMERR_TP_NOT_TRUSTED)." >&2
+        echo "Open Keychain Access -> login -> '$IDENTITY' -> Trust -> Code Signing -> Always Trust." >&2
+        exit 1
+    fi
 fi
 
 echo "Signing $APP_PATH with '$IDENTITY'..."

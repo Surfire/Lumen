@@ -3396,3 +3396,99 @@ fn state_update_rewrites_png_data_uris_to_virtual_icon_urls() {
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, png_bytes);
 }
+
+#[test]
+fn windows_parity_natural_question_multi_file_agent_and_onboarding_lifecycle() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let fresh_settings_path = temp.0.join("fresh-settings.json");
+    let fresh_settings = WinSettings::load(&fresh_settings_path).unwrap();
+    assert!(
+        !fresh_settings.onboarding_completed,
+        "fresh nonexistent settings file should enable first-run onboarding"
+    );
+
+    let db_path = temp.0.join("fresh-index.sqlite");
+    let engine = EngineHandle::open(&db_path).unwrap();
+    let mut core = HostCore::new(
+        engine,
+        AppCatalog::default(),
+        fresh_settings,
+        fresh_settings_path.clone(),
+        Box::new(SmokeMockDialog::default()),
+        false,
+        "zh-CN".to_string(),
+    );
+    assert!(core.should_show_onboarding());
+    let onboarding_h = core.current_logical_size().1;
+    assert!(onboarding_h >= 268 + PanelGeometry::HEADER_HEIGHT + PanelGeometry::FOOTER_HEIGHT);
+
+    // Complete onboarding with a real folder + Ollama preset.
+    let docs = temp.0.join("Docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    let complete_effs = core.handle_ui_message(UiToHost::CompleteOnboarding {
+        content_folders: vec![docs.to_string_lossy().into_owned()],
+        ai_preset: Some("ollama".to_string()),
+    });
+    assert!(!core.should_show_onboarding());
+    assert!(core.settings.onboarding_completed);
+    assert_eq!(core.settings.ai_providers.len(), 1);
+    assert_eq!(
+        core.settings.ai_providers[0].base_url,
+        "http://127.0.0.1:11434/v1"
+    );
+    assert!(
+        complete_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::ApplyIndexScope(s) if s.content_roots.len() == 1))
+    );
+
+    // Natural-language question appends trailing QuickAnswer row; filenames and filters do not.
+    assert!(crate::search::looks_like_natural_question(
+        "帮我总结这份报告"
+    ));
+    assert!(crate::search::looks_like_natural_question(
+        "How does hybrid RRF work?"
+    ));
+    assert!(!crate::search::looks_like_natural_question("report.pdf"));
+    assert!(!crate::search::looks_like_natural_question(
+        "s:>10mb report?"
+    ));
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "帮我总结这份报告".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    assert!(
+        core.results
+            .last()
+            .is_some_and(|r| r.id == "ai:nl-suggest" && r.kind == ResultKind::QuickAnswer),
+        "natural question must append trailing ai:nl-suggest row"
+    );
+
+    // AskAgentWithFiles opens Agent window with deduplicated files + draft prompt when prompt is None.
+    let ask_effs = core.handle_ui_message(UiToHost::AskAgentWithFiles {
+        paths: vec![
+            r"C:\Docs\a.pdf".to_string(),
+            r"c:\docs\a.pdf".to_string(),
+            r"C:\Docs\b.md".to_string(),
+        ],
+        prompt: None,
+    });
+    assert!(ask_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::OpenAgentWindow {
+            initial_prompt: None,
+            draft_prompt: Some(draft),
+            attached_files,
+            ..
+        } if attached_files.len() == 2 && draft.contains("@a.pdf") && draft.contains("@b.md")
+    )));
+    let ready_effs = core.handle_ui_message(UiToHost::AgentWindowReady);
+    assert!(ready_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToAgent(HostToUi::AgentInitState {
+            draft_prompt: Some(draft),
+            ..
+        }) if draft.contains("@a.pdf")
+    )));
+}

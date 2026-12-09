@@ -101,6 +101,21 @@
       </div>
     </div>
 
+    <!-- Context Quick Action Pills (Ctrl+1..4 when query empty & context captured) -->
+    <div id="context-quick-actions" class="context-quick-actions" role="toolbar" aria-label="快捷动作" data-aria-zh="快捷动作" data-aria-en="Quick Actions" hidden></div>
+
+    <!-- Multi-File Selection Bar (Shift+Arrow / Checkbox -> Ctrl+Shift+A) -->
+    <div id="multi-select-bar" class="multi-select-bar" hidden>
+      <div class="multi-select-lead">
+        <span id="multi-select-count" class="multi-select-count"></span>
+        <span id="multi-select-hint" class="multi-select-hint"></span>
+      </div>
+      <div class="multi-select-actions">
+        <button id="multi-select-ask-btn" class="panel-btn panel-btn--primary" type="button"></button>
+        <button id="multi-select-clear-btn" class="panel-btn" type="button"></button>
+      </div>
+    </div>
+
     <!-- Pinned Snippets Shelf -->
     <div id="pinned-snippets" class="pinned-snippets" aria-label="置顶短语" data-aria-zh="置顶短语" data-aria-en="Pinned Snippets" hidden>
       <span id="pinned-snippets-label" class="pinned-snippets-label"></span>
@@ -120,6 +135,26 @@
         <div id="empty-state" class="empty-state" hidden>
           <div id="empty-state-title" class="empty-state-title"></div>
           <div id="empty-state-hint" class="empty-state-hint"></div>
+        </div>
+      </section>
+
+      <!-- First-Run Compact Onboarding Card -->
+      <section id="onboarding-card" class="onboarding-card" aria-label="快速上手" data-aria-zh="快速上手" data-aria-en="Quick Setup" hidden>
+        <div class="onboarding-head">
+          <div class="onboarding-head-left">
+            <span id="onboarding-step-badge" class="panel-mode-badge"></span>
+            <h2 id="onboarding-title" class="onboarding-title"></h2>
+          </div>
+          <button id="onboarding-skip-btn" class="panel-btn" type="button"></button>
+        </div>
+        <p id="onboarding-subtitle" class="onboarding-subtitle"></p>
+        <div id="onboarding-body" class="onboarding-body"></div>
+        <div class="onboarding-footer">
+          <div id="onboarding-dots" class="onboarding-dots" aria-hidden="true"></div>
+          <div class="onboarding-nav">
+            <button id="onboarding-back-btn" class="panel-btn" type="button" hidden></button>
+            <button id="onboarding-next-btn" class="panel-btn panel-btn--primary" type="button"></button>
+          </div>
         </div>
       </section>
 

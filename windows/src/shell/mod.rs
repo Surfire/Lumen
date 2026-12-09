@@ -211,6 +211,8 @@ pub enum HostEffect {
     OpenAgentWindow {
         select_session_id: Option<String>,
         initial_prompt: Option<String>,
+        draft_prompt: Option<String>,
+        attached_files: Vec<String>,
     },
     SendToAgent(HostToUi),
     StartAgentWorkspaceRun {

@@ -1294,6 +1294,14 @@
         if (msg.select_session_id) {
           selectSession(msg.select_session_id);
         }
+        if (msg.draft_prompt && dom.composerInput && !dom.composerInput.value.trim()) {
+          dom.composerInput.value = msg.draft_prompt;
+          dom.composerInput.focus();
+          if (typeof dom.composerInput.setSelectionRange === "function") {
+            const len = dom.composerInput.value.length;
+            dom.composerInput.setSelectionRange(len, len);
+          }
+        }
         break;
       case "agent_rpc_reply": {
         const entry = state.pendingRpcs.get(msg.request_id);

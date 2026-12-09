@@ -1,5 +1,7 @@
 import AppKit
+import ApplicationServices
 import Combine
+import Darwin
 
 // Frames are in AppKit screen points (not backing pixels) unless named AX.
 struct WindowLayoutPlanner {
@@ -588,36 +590,55 @@ enum WindowActionIssue: Error, Equatable {
 @MainActor
 final class WindowManagement: ObservableObject {
     static let accessibilityURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+    static let fullDiskAccessURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
 
     @Published private(set) var isTrusted: Bool?
+    @Published private(set) var isFullDiskAccessGranted: Bool?
     @Published var issue: WindowActionIssue?
     private(set) var targetPID: pid_t?
 
     private let frontmostPID: () -> pid_t?
     private let layout: () -> WindowLayoutPlanner
     private let checkTrust: () -> Bool
+    private let promptTrust: () -> Bool
+    private let checkFullDiskAccess: () -> Bool
     private let openSettings: (URL) -> Void
     private let detectPortrait: (pid_t?) -> Bool
     private let execute: (WindowCommand, pid_t?, WindowLayoutPlanner, @escaping (WindowActionIssue?) -> Void) -> Void
 
     convenience init() {
-        self.init(adapter: NativeWindowAccessAdapter(), frontmostPID: {
-            guard let app = NSWorkspace.shared.frontmostApplication, !app.isTerminated else { return nil }
-            if let lumenID = Bundle.main.bundleIdentifier, app.bundleIdentifier == lumenID { return nil }
-            return app.processIdentifier
-        }, layout: {
-            WindowLayoutPlanner(displays: NSScreen.screens.map { .init(frame: $0.frame, visibleFrame: $0.visibleFrame) })
-        }, openSettings: { _ = LaunchDispatcher.openSettings($0) })
+        self.init(
+            adapter: NativeWindowAccessAdapter(),
+            frontmostPID: {
+                guard let app = NSWorkspace.shared.frontmostApplication, !app.isTerminated else { return nil }
+                if let lumenID = Bundle.main.bundleIdentifier, app.bundleIdentifier == lumenID { return nil }
+                return app.processIdentifier
+            },
+            layout: {
+                WindowLayoutPlanner(displays: NSScreen.screens.map { .init(frame: $0.frame, visibleFrame: $0.visibleFrame) })
+            },
+            openSettings: { _ = LaunchDispatcher.openSettings($0) },
+            promptTrust: { Self.promptSystemAccessibilityTrust() },
+            checkFullDiskAccess: { Self.probeFullDiskAccess() }
+        )
     }
 
-    init<Adapter: WindowAccessAdapter>(adapter: Adapter, frontmostPID: @escaping () -> pid_t?,
-                                      layout: @escaping () -> WindowLayoutPlanner, openSettings: @escaping (URL) -> Void,
-                                      detectPortrait: @escaping (pid_t?) -> Bool = WindowManagement.activeDisplayIsPortrait(for:)) {
+    init<Adapter: WindowAccessAdapter>(
+        adapter: Adapter,
+        frontmostPID: @escaping () -> pid_t?,
+        layout: @escaping () -> WindowLayoutPlanner,
+        openSettings: @escaping (URL) -> Void,
+        detectPortrait: @escaping (pid_t?) -> Bool = WindowManagement.activeDisplayIsPortrait(for:),
+        promptTrust: (() -> Bool)? = nil,
+        checkFullDiskAccess: (() -> Bool)? = nil
+    ) {
         self.frontmostPID = frontmostPID
         self.layout = layout
         self.openSettings = openSettings
         self.detectPortrait = detectPortrait
         checkTrust = { adapter.isTrusted() }
+        self.promptTrust = promptTrust ?? { adapter.isTrusted() }
+        self.checkFullDiskAccess = checkFullDiskAccess ?? { Self.probeFullDiskAccess() }
         let access = AXWindowAccess(adapter: adapter)
         // Serialize remote calls and frame history without blocking AppKit on another process.
         let queue = DispatchQueue(label: "io.github.surfire.lumen.window-access", qos: .userInitiated)
@@ -664,8 +685,42 @@ final class WindowManagement: ObservableObject {
         targetPID = frontmostPID().flatMap { $0 == ProcessInfo.processInfo.processIdentifier ? nil : $0 }
     }
 
+    nonisolated static func promptSystemAccessibilityTrust() -> Bool {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
+    }
+
+    /// Non-invasive, zero-cloud-materialization kernel TCC probe for macOS Full Disk Access.
+    /// Attempts `open(..., O_RDONLY | O_NONBLOCK | O_NOFOLLOW)` on a TCC-protected local path and
+    /// immediately closes the descriptor without reading any bytes.
+    nonisolated static func probeFullDiskAccess() -> Bool {
+        let candidates = [
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Safari").path,
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+        ]
+        for path in candidates {
+            let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+            if fd >= 0 {
+                Darwin.close(fd)
+                return true
+            }
+            if errno == EPERM || errno == EACCES {
+                return false
+            }
+        }
+        return false
+    }
+
     func refreshTrust() {
         updateTrust(checkTrust())
+    }
+
+    func refreshPermissions() {
+        updateTrust(checkTrust())
+        let fda = checkFullDiskAccess()
+        if isFullDiskAccessGranted != fda {
+            isFullDiskAccessGranted = fda
+        }
     }
 
     func perform(_ command: WindowCommand, completion: @escaping (WindowActionIssue?) -> Void) {
@@ -681,4 +736,14 @@ final class WindowManagement: ObservableObject {
     }
 
     func openAccessibilitySettings() { openSettings(Self.accessibilityURL) }
+
+    func requestAccessibilityAccess() {
+        let trusted = promptTrust()
+        updateTrust(trusted)
+        if !trusted {
+            openSettings(Self.accessibilityURL)
+        }
+    }
+
+    func openFullDiskAccessSettings() { openSettings(Self.fullDiskAccessURL) }
 }

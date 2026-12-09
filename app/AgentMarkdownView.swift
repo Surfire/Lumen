@@ -937,30 +937,50 @@ private struct AgentMarkdownCodeBlockView: View {
 
 // MARK: - NSScrollView Host for Launcher QA Compact Markdown (preserves PgUp/PgDn paging & AX IDs)
 
+struct FixedWidthAgentMarkdown: View {
+    let markdown: String
+    let width: CGFloat
+
+    var body: some View {
+        AgentMarkdownView(markdown: markdown, compact: true)
+            .frame(width: max(120, width), alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 @MainActor
 final class LauncherMarkdownDocumentView: NSView {
-    let host: NSHostingView<AgentMarkdownView>
+    let host: NSHostingView<FixedWidthAgentMarkdown>
     var renderedMarkdown: String = ""
+    private var renderedWidth: CGFloat = 560
 
     override var isFlipped: Bool { true }
 
-    init(markdown: String) {
+    init(markdown: String, width: CGFloat = 560) {
         self.renderedMarkdown = markdown
-        self.host = NSHostingView(rootView: AgentMarkdownView(markdown: markdown, compact: true))
+        self.renderedWidth = max(120, width)
+        self.host = NSHostingView(rootView: FixedWidthAgentMarkdown(markdown: markdown, width: max(120, width)))
         super.init(frame: .zero)
-        host.sizingOptions = []
+        host.sizingOptions = [.intrinsicContentSize]
         addSubview(host)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func update(markdown: String) {
+    func update(markdown: String, width: CGFloat) {
+        let clamped = max(120, width)
         renderedMarkdown = markdown
-        host.rootView = AgentMarkdownView(markdown: markdown, compact: true)
+        renderedWidth = clamped
+        host.rootView = FixedWidthAgentMarkdown(markdown: markdown, width: clamped)
     }
 
     func preferredHeight(forWidth width: CGFloat) -> CGFloat {
-        host.frame = NSRect(x: 0, y: 0, width: width, height: max(1, host.frame.height))
+        let clamped = max(120, width)
+        if abs(clamped - renderedWidth) > 1 {
+            renderedWidth = clamped
+            host.rootView = FixedWidthAgentMarkdown(markdown: renderedMarkdown, width: clamped)
+        }
+        host.frame = NSRect(x: 0, y: 0, width: clamped, height: max(1, host.frame.height))
         host.layoutSubtreeIfNeeded()
         return ceil(host.fittingSize.height) + 4
     }
@@ -969,10 +989,6 @@ final class LauncherMarkdownDocumentView: NSView {
         super.layout()
         host.frame = bounds
     }
-}
-
-private final class FlippedMarkdownClipView: NSClipView {
-    override var isFlipped: Bool { true }
 }
 
 @MainActor
@@ -992,9 +1008,6 @@ struct LauncherMarkdownScrollView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
-        let clip = FlippedMarkdownClipView()
-        clip.drawsBackground = false
-        scroll.contentView = clip
         scroll.identifier = NSUserInterfaceItemIdentifier(identifier)
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
@@ -1014,9 +1027,7 @@ struct LauncherMarkdownScrollView: NSViewRepresentable {
             let savedOrigin = scroll.contentView.bounds.origin
             context.coordinator.lastMarkdown = markdown
             context.coordinator.lastWidth = viewportWidth
-            if markdownChanged {
-                doc.update(markdown: markdown)
-            }
+            doc.update(markdown: markdown, width: viewportWidth)
             let targetHeight = max(scroll.contentView.bounds.height, doc.preferredHeight(forWidth: viewportWidth))
             doc.frame = NSRect(x: 0, y: 0, width: viewportWidth, height: targetHeight)
             doc.layoutSubtreeIfNeeded()

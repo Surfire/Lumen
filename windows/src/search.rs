@@ -629,6 +629,7 @@ fn evaluate_search_core(
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut out = Vec::with_capacity(MAX_RESULTS);
+    let has_calc = calc_row.is_some();
     if let Some(calc) = calc_row {
         out.push(calc);
     }
@@ -638,7 +639,115 @@ fn evaluate_search_core(
         }
         out.push(row);
     }
+    if !file_query.is_filtered()
+        && !has_calc
+        && looks_like_natural_question(raw_trimmed)
+        && !out.iter().any(|r| r.kind == ResultKind::QuickAnswer)
+    {
+        if out.len() >= MAX_RESULTS {
+            out.pop();
+        }
+        out.push(ResultRow {
+            id: "ai:nl-suggest".to_string(),
+            title: if is_zh {
+                format!("问 AI：{raw_trimmed}")
+            } else {
+                format!("Ask AI: {raw_trimmed}")
+            },
+            subtitle: if let Some(scope) = state.scope_stack.last() {
+                if is_zh {
+                    format!("按 Enter 在「{}」目录中向 AI 提问", scope.name)
+                } else {
+                    format!("Press Enter to ask AI within “{}”", scope.name)
+                }
+            } else if is_zh {
+                "按 Enter 用本地/云端 AI 回答".to_string()
+            } else {
+                "Press Enter to ask AI".to_string()
+            },
+            path: Some(raw_trimmed.to_string()),
+            kind: ResultKind::QuickAnswer,
+            availability: None,
+            category_badge: Some("AI".to_string()),
+            icon_data_uri: None,
+            symbol: Some("quick_answer".to_string()),
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        });
+    }
     out
+}
+
+/// Returns `true` when bare search input looks like a natural-language question that benefits from
+/// an unobtrusive trailing `Ask AI` suggestion row. Never matches paths or structured filters.
+pub fn looks_like_natural_question(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let char_count = trimmed.chars().count();
+    if char_count < 4 || trimmed.len() > 1_024 {
+        return false;
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with('\\')
+        || trimmed == "?"
+        || trimmed == "？"
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/'))
+    {
+        return false;
+    }
+    if ParsedFileQuery::parse(trimmed, None).is_filtered() {
+        return false;
+    }
+    if trimmed.ends_with('?') || trimmed.ends_with('？') {
+        let body = trimmed.trim_end_matches(['?', '？']).trim();
+        return body.chars().count() >= 3;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const ENGLISH_STARTERS: &[&str] = &[
+        "what ",
+        "why ",
+        "how ",
+        "when ",
+        "where ",
+        "who ",
+        "which ",
+        "explain ",
+        "summarize ",
+        "summarise ",
+        "compare ",
+        "write ",
+        "can you ",
+        "could you ",
+        "please ",
+        "help me ",
+    ];
+    if ENGLISH_STARTERS
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return trimmed.split_whitespace().count() >= 2;
+    }
+    const CHINESE_STARTERS: &[&str] = &[
+        "什么是",
+        "怎么",
+        "如何",
+        "为什么",
+        "帮我",
+        "总结",
+        "解释",
+        "对比",
+        "请问",
+        "能不能",
+        "可以帮",
+    ];
+    CHINESE_STARTERS
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+        && char_count >= 4
 }
 
 fn build_home_pinned_rows(

@@ -724,8 +724,8 @@ mod pdf_deferral {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::SHCreateMemStream;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, HWND_MESSAGE, PostMessageW, RegisterClassExW,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WNDCLASSEXW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, PostMessageW,
+        RegisterClassExW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WNDCLASSEXW,
     };
     use windows::core::{HSTRING, PCWSTR};
 
@@ -903,6 +903,24 @@ mod pdf_deferral {
         }
     }
 
+    /// Releases all pending STA COM deferral objects and destroys the message-only sink window
+    /// on the current UI thread before `OleUninitialize()` runs during shell shutdown.
+    pub(super) fn clear_current_thread() {
+        let taken = DISPATCHER.with(|cell| cell.borrow_mut().take());
+        if let Some(mut disp) = taken {
+            disp.pending.clear();
+            if let Ok(mut q) = disp.completed.lock() {
+                q.clear();
+            }
+            if disp.sink_hwnd_raw != 0 {
+                let hwnd = HWND(disp.sink_hwnd_raw as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+    }
+
     unsafe extern "system" fn sink_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -915,6 +933,13 @@ mod pdf_deferral {
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
+}
+
+/// Releases any thread-local STA WebView2 PDF deferral COM objects and destroys the hidden
+/// `HWND_MESSAGE` dispatcher window on the current UI thread before `OleUninitialize()`.
+#[cfg(windows)]
+pub(crate) fn clear_pdf_deferral_dispatcher_on_current_thread() {
+    pdf_deferral::clear_current_thread();
 }
 
 /// Configuration for creating a locked-down `WebViewHost` instance.

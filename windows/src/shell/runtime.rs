@@ -2972,6 +2972,7 @@ impl ShellRuntime {
         if let Some(mut wv) = self.main_webview.borrow_mut().take() {
             wv.close();
         }
+        crate::webview::clear_pdf_deferral_dispatcher_on_current_thread();
         if let Some(fh) = self.floating_hwnd() {
             unsafe {
                 let _ = DestroyWindow(fh);

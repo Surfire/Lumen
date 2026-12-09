@@ -2896,7 +2896,7 @@
           if (!rt || !qaIsTableRow(rt)) break;
           j += 1;
         }
-        if (j < infos.length) {
+        if (j < infos.length && infos[j].hasNl) {
           consumedLen = infos[j - 1].end;
           i = j;
           continue;
@@ -2909,7 +2909,7 @@
         while (j < infos.length && infos[j].text.trim().startsWith(">")) {
           j += 1;
         }
-        if (j < infos.length) {
+        if (j < infos.length && infos[j].hasNl) {
           consumedLen = infos[j - 1].end;
           i = j;
           continue;
@@ -2925,7 +2925,7 @@
           if (!cur || cur.ordered !== listFirst.ordered) break;
           j += 1;
         }
-        if (j < infos.length) {
+        if (j < infos.length && infos[j].hasNl) {
           consumedLen = infos[j - 1].end;
           i = j;
           continue;
@@ -2949,7 +2949,7 @@
         }
         j += 1;
       }
-      if (j < infos.length) {
+      if (j < infos.length && infos[j].hasNl) {
         consumedLen = infos[j - 1].end;
         i = j;
         continue;

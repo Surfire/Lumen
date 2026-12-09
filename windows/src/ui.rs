@@ -474,13 +474,15 @@ mod tests {
         assert!(AGENT_CSS.contains("--lumen-motion-fast"));
         assert!(
             AGENT_JS.contains("splitClosedMarkdownPrefix(")
-                && AGENT_JS.contains("patchStreamingMarkdown("),
-            "agent.js must use O(1) block-frozen streaming Markdown rendering"
+                && AGENT_JS.contains("patchStreamingMarkdown(")
+                && AGENT_JS.contains("if (j < infos.length && infos[j].hasNl)"),
+            "agent.js must use O(1) block-frozen streaming Markdown rendering with newline-terminated boundary guard"
         );
         assert!(
             APP_JS.contains("splitClosedQaMarkdownPrefix(")
-                && APP_JS.contains("scheduleQaMarkdownRender("),
-            "app.js must use O(1) block-frozen streaming Markdown rendering for Q&A"
+                && APP_JS.contains("scheduleQaMarkdownRender(")
+                && APP_JS.contains("if (j < infos.length && infos[j].hasNl)"),
+            "app.js must use O(1) block-frozen streaming Markdown rendering for Q&A with newline-terminated boundary guard"
         );
     }
 }

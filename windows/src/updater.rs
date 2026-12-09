@@ -1012,14 +1012,16 @@ fn try_decode_signed_envelope_manifest(
             );
         }
 
-        // Enforce strictly monotonic seq > highest_seen_seq to defeat replay/downgrade attacks.
+        // Enforce monotonic anti-rollback seq >= highest_seen_seq (aligned with lumen-domain & macOS:
+        // rejects seq < highest_seen_seq and version downgrades, while allowing idempotent re-checks
+        // of the current latest release with equal seq).
         let decision_seq = match &decision {
             UpdateDecision::Available { payload: p, .. } => p.seq,
             UpdateDecision::UpToDate { seq, .. } => *seq,
         };
         ensure!(
-            decision_seq == payload.seq && payload.seq > config.highest_seen_seq,
-            "anti-rollback violation: envelope seq {} must be > highest_seen_seq {}",
+            decision_seq == payload.seq && payload.seq >= config.highest_seen_seq,
+            "anti-rollback violation: envelope seq {} < highest_seen_seq {}",
             payload.seq,
             config.highest_seen_seq
         );
@@ -2809,8 +2811,9 @@ mod tests {
         );
         assert_eq!(load_highest_seen_seq(&state_path), 10);
 
-        // 2) Replay attack with equal seq (10 <= 10) is HARD REJECTED.
-        let replay_eq = check_for_updates_with_state_and_fetcher(
+        // 2) Re-checking the same latest release (equal seq 10 == 10) is idempotent:
+        //    returns Available when user is still on 1.0.0, and UpToDate once on 1.2.0.
+        let recheck_available = check_for_updates_with_state_and_fetcher(
             None,
             "1.0.0",
             UpdateChannel::Stable,
@@ -2821,13 +2824,36 @@ mod tests {
                 if url == DEFAULT_UPDATE_FEED_URL {
                     Ok(seq10.clone())
                 } else {
-                    anyhow::bail!("fallback blocked")
+                    anyhow::bail!("unexpected fallback {url}")
                 }
             },
         );
         assert!(
-            matches!(replay_eq, UpdateCheckOutcome::Error(ref e) if e.contains("anti-rollback")),
-            "equal seq replay must be hard-rejected, got {replay_eq:?}"
+            matches!(recheck_available, UpdateCheckOutcome::Available(ref m) if m.version == "1.2.0"),
+            "equal seq re-check for older installed version must remain Available, got {recheck_available:?}"
+        );
+        let recheck_up_to_date = check_for_updates_with_state_and_fetcher(
+            None,
+            "1.2.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(seq10.clone())
+                } else {
+                    anyhow::bail!("unexpected fallback {url}")
+                }
+            },
+        );
+        assert!(
+            matches!(
+                recheck_up_to_date,
+                UpdateCheckOutcome::UpToDate { ref current, ref latest }
+                    if current == "1.2.0" && latest == "1.2.0"
+            ),
+            "equal seq re-check when already on latest version must return UpToDate, got {recheck_up_to_date:?}"
         );
         assert_eq!(load_highest_seen_seq(&state_path), 10);
 

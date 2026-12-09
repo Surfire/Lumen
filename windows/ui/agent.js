@@ -787,13 +787,13 @@
         break;
       }
 
-      // Table: closed once followed by a blank line or non-table block.
+      // Table: closed once followed by a complete (newline-terminated) blank or non-table line.
       if (trimmed.includes("|") && i + 1 < infos.length && isTableSeparator(infos[i + 1].text)) {
         let j = i + 2;
         while (j < infos.length && infos[j].text.trim() && infos[j].text.trim().includes("|")) {
           j++;
         }
-        if (j < infos.length) {
+        if (j < infos.length && infos[j].hasNl) {
           consumedLen = infos[j - 1].end;
           i = j;
           continue;
@@ -801,13 +801,13 @@
         break;
       }
 
-      // Blockquote: closed once followed by a blank line or non-blockquote line.
+      // Blockquote: closed once followed by a complete (newline-terminated) blank or non-blockquote line.
       if (trimmed.startsWith(">")) {
         let j = i + 1;
         while (j < infos.length && infos[j].text.trim().startsWith(">")) {
           j++;
         }
-        if (j < infos.length) {
+        if (j < infos.length && infos[j].hasNl) {
           consumedLen = infos[j - 1].end;
           i = j;
           continue;
@@ -815,13 +815,13 @@
         break;
       }
 
-      // Unordered list: closed once followed by a blank line or non-list line.
+      // Unordered list: closed once followed by a complete (newline-terminated) blank or non-list line.
       if (/^[-*+]\s+/.test(trimmed)) {
         let j = i + 1;
         while (j < infos.length && /^\s*[-*+]\s+/.test(infos[j].text)) {
           j++;
         }
-        if (j < infos.length) {
+        if (j < infos.length && infos[j].hasNl) {
           consumedLen = infos[j - 1].end;
           i = j;
           continue;
@@ -829,13 +829,13 @@
         break;
       }
 
-      // Ordered list: closed once followed by a blank line or non-list line.
+      // Ordered list: closed once followed by a complete (newline-terminated) blank or non-list line.
       if (/^\d+[.)]\s+/.test(trimmed)) {
         let j = i + 1;
         while (j < infos.length && /^\s*\d+[.)]\s+/.test(infos[j].text)) {
           j++;
         }
-        if (j < infos.length) {
+        if (j < infos.length && infos[j].hasNl) {
           consumedLen = infos[j - 1].end;
           i = j;
           continue;
@@ -843,7 +843,7 @@
         break;
       }
 
-      // Paragraph: closed once terminated by a blank line or start of a new block.
+      // Paragraph: closed once terminated by a complete (newline-terminated) blank line or new block line.
       let j = i + 1;
       while (j < infos.length) {
         const nt = infos[j].text.trim();
@@ -860,7 +860,7 @@
         }
         j++;
       }
-      if (j < infos.length) {
+      if (j < infos.length && infos[j].hasNl) {
         consumedLen = infos[j - 1].end;
         i = j;
         continue;

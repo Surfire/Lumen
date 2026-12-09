@@ -43,6 +43,8 @@ pub struct PreviewResourceRegistry {
     cleared_active_pdf: bool,
     icon_entries: HashMap<String, Vec<u8>>,
     icon_order: VecDeque<String>,
+    resident_files: HashMap<String, (String, PathBuf, usize)>,
+    resident_file_order: VecDeque<String>,
 }
 
 impl PreviewResourceRegistry {
@@ -90,6 +92,46 @@ impl PreviewResourceRegistry {
         self.entries
             .get(token)
             .map(|(mime, bytes)| (mime.as_str(), bytes.as_slice()))
+    }
+
+    /// Registers a validated local resident file reference under `PREVIEW_ORIGIN/<token>` without
+    /// reading its bytes into memory; bytes are streamed on demand only when WebView2 requests it.
+    pub fn register_resident_file(
+        &mut self,
+        token: String,
+        mime_type: String,
+        path: PathBuf,
+        max_bytes: usize,
+    ) {
+        const MAX_RESIDENT_FILE_REFS: usize = 128;
+        if let Some(pos) = self
+            .resident_file_order
+            .iter()
+            .position(|existing| existing == &token)
+        {
+            self.resident_file_order.remove(pos);
+        }
+        while self.resident_files.len() >= MAX_RESIDENT_FILE_REFS {
+            let Some(oldest) = self.resident_file_order.pop_front() else {
+                break;
+            };
+            self.resident_files.remove(&oldest);
+        }
+        self.resident_file_order.push_back(token.clone());
+        self.resident_files
+            .insert(token, (mime_type, path, max_bytes));
+    }
+
+    /// Looks up a registered on-demand resident file reference (`(mime, path, max_bytes)`).
+    pub fn get_resident_file(&self, token: &str) -> Option<(&str, &Path, usize)> {
+        self.resident_files
+            .get(token)
+            .map(|(mime, path, max_bytes)| (mime.as_str(), path.as_path(), *max_bytes))
+    }
+
+    /// Returns `true` when `token` is registered either as in-memory bytes or an on-demand file reference.
+    pub fn has_entry_or_resident_file(&self, token: &str) -> bool {
+        self.entries.contains_key(token) || self.resident_files.contains_key(token)
     }
 
     /// Registers (and replaces any prior) active lazy-rendered PDF session.

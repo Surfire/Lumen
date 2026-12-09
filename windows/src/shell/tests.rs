@@ -103,7 +103,7 @@ fn host_core_handles_all_ui_to_host_transitions() {
     });
     assert!(query.iter().any(|e| matches!(
         e,
-        HostEffect::SendToUi(HostToUi::StateUpdate { query, .. }) if query == "budget"
+        HostEffect::SendToUi(HostToUi::ResultsUpdate { query, .. }) if query == "budget"
     )));
 
     let ready = core.handle_ui_message(UiToHost::Ready);
@@ -1839,7 +1839,7 @@ fn wave_rc4_shell_handlers_scripts_clipboard_and_gemma_snapshot_order() {
     });
     assert_eq!(core.settings_snapshot().pending_snippet_prefill, None);
 
-    // 6. Clipboard StateUpdate includes clipboard_items only in clipboard mode.
+    // 6. Clipboard ResultsUpdate includes clipboard_items only in clipboard mode.
     core.record_system_clipboard_change(201, false, Some("clipboard-needle".to_string()), None);
     let normal_effs = core.handle_ui_message(UiToHost::QueryChanged {
         query: "hello".to_string(),
@@ -1848,7 +1848,7 @@ fn wave_rc4_shell_handlers_scripts_clipboard_and_gemma_snapshot_order() {
     });
     assert!(normal_effs.iter().any(|e| matches!(
         e,
-        HostEffect::SendToUi(HostToUi::StateUpdate { panel_mode, clipboard_items, .. })
+        HostEffect::SendToUi(HostToUi::ResultsUpdate { panel_mode, clipboard_items, .. })
             if panel_mode == "search" && clipboard_items.is_empty()
     )));
     let cb_effs = core.handle_ui_message(UiToHost::QueryChanged {
@@ -1858,7 +1858,7 @@ fn wave_rc4_shell_handlers_scripts_clipboard_and_gemma_snapshot_order() {
     });
     assert!(cb_effs.iter().any(|e| matches!(
             e,
-            HostEffect::SendToUi(HostToUi::StateUpdate { panel_mode, clipboard_items, .. })
+            HostEffect::SendToUi(HostToUi::ResultsUpdate { panel_mode, clipboard_items, .. })
                 if panel_mode == "clipboard" && clipboard_items.iter().any(|c| c.preview.contains("clipboard-needle"))
         )));
 
@@ -1880,7 +1880,7 @@ fn wave_rc4_shell_handlers_scripts_clipboard_and_gemma_snapshot_order() {
     });
     assert!(cb_media_effs.iter().any(|e| matches!(
             e,
-            HostEffect::SendToUi(HostToUi::StateUpdate { panel_mode, clipboard_items, .. })
+            HostEffect::SendToUi(HostToUi::ResultsUpdate { panel_mode, clipboard_items, .. })
                 if panel_mode == "clipboard"
                     && clipboard_items.iter().any(|c| c.kind == "files" && c.image_data_uri.as_deref().is_some_and(|u| u.starts_with(PREVIEW_ORIGIN)))
                     && clipboard_items.iter().any(|c| c.kind == "image" && c.image_data_uri.as_deref().is_some_and(|u| u.starts_with(PREVIEW_ORIGIN)))
@@ -3491,4 +3491,229 @@ fn windows_parity_natural_question_multi_file_agent_and_onboarding_lifecycle() {
             ..
         }) if draft.contains("@a.pdf")
     )));
+}
+
+#[test]
+fn instant_show_skips_sync_probes_enforces_generation_and_retries_cold_selection_on_ai_action() {
+    let root = std::env::temp_dir().join(format!("lumen-win-instant-show-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut core = make_host_core(&root);
+    let (gen1, init_effs) = core.prepare_for_instant_show(0x1234, None);
+    assert!(gen1 >= 1);
+    assert!(
+        init_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+    );
+    assert!(core.captured_context.is_none());
+    assert!(core.active_dialog.is_none());
+
+    // Async probe result matching gen1 progressively populates context and Quick Switch dialog.
+    let dialog = DialogContext {
+        hwnd: 0x1234,
+        process_id: 99,
+        app_name: "Notepad".to_string(),
+        kind: DialogKind::Open,
+    };
+    let explorer = vec![QuickSwitchFolder {
+        name: "Projects".to_string(),
+        path: root.to_string_lossy().into_owned(),
+        pinned: false,
+    }];
+    let ctx = CapturedContext::SelectedText {
+        text: "Hello async selection".to_string(),
+        app_name: Some("Chrome".to_string()),
+        can_replace: false,
+    };
+    let merged_effs = core.apply_async_show_probe(
+        gen1,
+        Some(ctx.clone()),
+        Some(dialog.clone()),
+        explorer.clone(),
+    );
+    assert!(
+        merged_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+    );
+    assert_eq!(core.captured_context, Some(ctx));
+    assert_eq!(core.active_dialog, Some(dialog));
+    assert_eq!(core.quick_switch_folders.len(), 1);
+
+    // Next show bumps generation; stale gen1 probe must be silently dropped.
+    let (gen2, _) = core.prepare_for_instant_show(0x5678, None);
+    assert!(gen2 > gen1);
+    let stale_effs = core.apply_async_show_probe(
+        gen1,
+        Some(CapturedContext::SelectedText {
+            text: "stale".to_string(),
+            app_name: None,
+            can_replace: false,
+        }),
+        None,
+        Vec::new(),
+    );
+    assert!(stale_effs.is_empty());
+    assert!(core.captured_context.is_none());
+
+    // Stripping context blocks a late probe for the same generation from resurrecting it.
+    let _ = core.handle_ui_message(UiToHost::StripCapturedContext);
+    let late_after_strip = core.apply_async_show_probe(
+        gen2,
+        Some(CapturedContext::SelectedText {
+            text: "resurrected".to_string(),
+            app_name: None,
+            can_replace: false,
+        }),
+        None,
+        Vec::new(),
+    );
+    assert!(late_after_strip.is_empty());
+    assert!(core.captured_context.is_none());
+
+    // Explicit translate action when passive fast probe was empty emits RetryColdSelectionForAiPrompt once.
+    let (gen3, _) = core.prepare_for_instant_show(0x9999, None);
+    let retry_effs = core.handle_ui_message(UiToHost::RunAiPrompt {
+        mode: "translate".to_string(),
+        text: String::new(),
+        target_lang: Some("zh-Hans".to_string()),
+    });
+    assert!(
+        retry_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::RetryColdSelectionForAiPrompt {
+                generation,
+                foreground_hwnd: 0x9999,
+                mode,
+                ..
+            } if *generation == gen3 && mode == "translate"
+        )),
+        "expected RetryColdSelectionForAiPrompt, got {retry_effs:?}"
+    );
+
+    // Delivering a cold-woken selection runs the AI prompt without looping.
+    let after_cold = core.apply_cold_selection_retry_for_ai(
+        gen3,
+        Some(CapturedContext::SelectedText {
+            text: "Cold woken Chromium text".to_string(),
+            app_name: Some("Chrome".to_string()),
+            can_replace: false,
+        }),
+        "translate".to_string(),
+        String::new(),
+        Some("zh-Hans".to_string()),
+    );
+    assert!(
+        !after_cold
+            .iter()
+            .any(|e| matches!(e, HostEffect::RetryColdSelectionForAiPrompt { .. })),
+        "cold retry must never loop"
+    );
+    assert!(
+        after_cold.iter().any(
+            |e| matches!(e, HostEffect::SendToUi(HostToUi::AiStreamUpdate(_)))
+                || matches!(e, HostEffect::StartAiPrompt { .. })
+        ),
+        "cold retry should proceed with AI prompt execution, got {after_cold:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn search_hot_path_emits_lightweight_results_update_and_registers_clipboard_images_lazily() {
+    let raw_root =
+        std::env::temp_dir().join(format!("lumen-win-results-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&raw_root);
+    std::fs::create_dir_all(&raw_root).unwrap();
+    let root = std::fs::canonicalize(&raw_root).unwrap_or(raw_root);
+
+    let mut core = make_host_core(&root);
+    // Attach a large 16 KiB captured_context to ensure hot-path keystroke IPC never clones/serializes it.
+    let big_ctx = CapturedContext::SelectedText {
+        text: "X".repeat(16 * 1024),
+        app_name: Some("Editor".to_string()),
+        can_replace: true,
+    };
+    let _ = core.prepare_for_instant_show(0x2222, Some(big_ctx));
+
+    let q_effs = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "budget".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    assert!(
+        !q_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. }))),
+        "keystroke QueryChanged must not emit full StateUpdate"
+    );
+    let results_msg = q_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(msg @ HostToUi::ResultsUpdate { .. }) => Some(msg),
+            _ => None,
+        })
+        .expect("QueryChanged must emit lightweight ResultsUpdate");
+    let wire_json = serde_json::to_string(results_msg).unwrap();
+    assert!(wire_json.contains("\"type\":\"results_update\""));
+    assert!(!wire_json.contains("captured_context"));
+    assert!(!wire_json.contains("pinned_snippets"));
+    assert!(!wire_json.contains("clipboard_items"));
+
+    // Lane 2 ResultsReady also emits lightweight ResultsUpdate rather than full StateUpdate.
+    let cur_gen = core.search_gen_handle().load(Ordering::Acquire);
+    let lane2_effs = core.handle_search_worker_event(SearchWorkerEvent::ResultsReady {
+        generation: cur_gen,
+        rows: Vec::new(),
+    });
+    assert!(
+        !lane2_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+    );
+    assert!(
+        lane2_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::ResultsUpdate { .. })))
+    );
+
+    // Clipboard image registration must store only a resident path reference (zero eager bytes in registry).
+    let clip_img_path = root.join("lazy-shot.png");
+    let clip_png = crate::clipboard::encode_png_rgba(4, 4, &[0x7Fu8; 64]).unwrap();
+    fs::write(&clip_img_path, &clip_png).unwrap();
+    core.record_system_clipboard_image(501, false, clip_png.clone(), None, None);
+    let cb_effs = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "cb".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+    });
+    let cb_url = cb_effs
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                clipboard_items, ..
+            }) => clipboard_items
+                .iter()
+                .find(|c| c.kind == "image")
+                .and_then(|c| c.image_data_uri.clone()),
+            _ => None,
+        })
+        .expect("clipboard image must have PREVIEW_ORIGIN URL");
+    let reg_arc = core.preview_registry();
+    {
+        let reg = reg_arc.lock().unwrap();
+        assert_eq!(
+            reg.total_bytes(),
+            0,
+            "clipboard image registration must not eagerly fs::read PNG bytes into memory"
+        );
+    }
+    let streamed = crate::webview::resolve_virtual_request_lazy(&cb_url, None, &reg_arc);
+    assert_eq!(streamed.status, 200);
+    assert_eq!(streamed.body, clip_png);
+
+    let _ = std::fs::remove_dir_all(&root);
 }

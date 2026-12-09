@@ -337,6 +337,16 @@ export type HostToUi =
       backdrop_active?: boolean;
       show_onboarding?: boolean;
     }
+  | {
+      type: "results_update";
+      query: string;
+      scope_stack: ScopeBreadcrumb[];
+      results: ResultRow[];
+      selected_index: number;
+      panel_mode: string;
+      show_onboarding?: boolean;
+      clipboard_items?: ClipboardItemView[];
+    }
   | { type: "inline_preview_update"; state: PreviewUiState }
   | {
       type: "floating_preview_update";

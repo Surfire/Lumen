@@ -105,6 +105,142 @@ impl VirtualResponse {
     }
 }
 
+fn ui_ok_headers(mime: &str, csp: Option<&str>) -> String {
+    let mut headers = format!(
+        "Content-Type: {mime}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store"
+    );
+    if let Some(policy) = csp {
+        headers.push_str("\r\nContent-Security-Policy: ");
+        headers.push_str(policy);
+    }
+    headers
+}
+
+fn preview_ok_headers(mime: &str, len: usize) -> String {
+    format!(
+        "Content-Type: {mime}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *"
+    )
+}
+
+fn preview_partial_headers(
+    mime: &str,
+    len: usize,
+    start: usize,
+    end: usize,
+    total: usize,
+) -> String {
+    format!(
+        "Content-Type: {mime}\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{end}/{total}\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *"
+    )
+}
+
+fn preview_cacheable_headers(mime: &str, len: usize) -> String {
+    format!(
+        "Content-Type: {mime}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=300\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *"
+    )
+}
+
+fn range_not_satisfiable_headers(total: usize) -> String {
+    format!(
+        "Content-Type: text/plain; charset=utf-8\r\nContent-Range: bytes */{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store"
+    )
+}
+
+const PLAIN_NO_STORE_HEADERS: &str =
+    "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store";
+
+/// Resolves a `UI_ORIGIN` asset request without copying its static byte slice or locking the preview registry.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn with_ui_asset_response_slice<R>(
+    subpath: &str,
+    f: impl FnOnce(u16, &'static str, &str, Option<&[u8]>) -> R,
+) -> R {
+    if has_invalid_subpath(subpath) {
+        return f(403, "Forbidden", PLAIN_NO_STORE_HEADERS, None);
+    }
+    let asset_path = if subpath.is_empty() {
+        "index.html"
+    } else {
+        subpath
+    };
+    match crate::ui::serve_ui_asset(asset_path) {
+        Some((mime, bytes)) => {
+            let csp = mime
+                .starts_with("text/html")
+                .then_some(crate::ui::ui_csp_header());
+            let headers = ui_ok_headers(mime, csp);
+            let body = (!bytes.is_empty()).then_some(bytes);
+            f(200, "OK", &headers, body)
+        }
+        None => f(404, "Not Found", PLAIN_NO_STORE_HEADERS, None),
+    }
+}
+
+/// Resolves a `PREVIEW_ORIGIN` (or `UI_ORIGIN`) virtual request by borrowing the response bytes
+/// directly (`&bytes[start..=end]` for HTTP `Range` responses) with zero intermediate `.to_vec()` copies.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn with_virtual_response_slice<R>(
+    uri: &str,
+    range_header: Option<&str>,
+    registry: &PreviewResourceRegistry,
+    f: impl FnOnce(u16, &'static str, &str, Option<&[u8]>) -> R,
+) -> R {
+    if !is_allowed_webview_url(uri) {
+        return f(403, "Forbidden", PLAIN_NO_STORE_HEADERS, None);
+    }
+    if let Some(subpath) = extract_origin_subpath(uri, UI_ORIGIN) {
+        return with_ui_asset_response_slice(subpath, f);
+    }
+    if let Some(subpath) = extract_origin_subpath(uri, PREVIEW_ORIGIN) {
+        if subpath.is_empty() || has_invalid_subpath(subpath) {
+            return f(404, "Not Found", PLAIN_NO_STORE_HEADERS, None);
+        }
+        if let Some(icon_key) = subpath.strip_prefix("icon/") {
+            if !icon_key.is_empty() && !icon_key.contains('/') {
+                return match registry.get_icon(icon_key) {
+                    Some(png_bytes) => {
+                        let headers = preview_cacheable_headers("image/png", png_bytes.len());
+                        let body = (!png_bytes.is_empty()).then_some(png_bytes);
+                        f(200, "OK", &headers, body)
+                    }
+                    None => f(404, "Not Found", PLAIN_NO_STORE_HEADERS, None),
+                };
+            }
+            return f(404, "Not Found", PLAIN_NO_STORE_HEADERS, None);
+        }
+        let found = registry.get(subpath).or_else(|| {
+            subpath
+                .strip_prefix("preview/")
+                .and_then(|token| registry.get(token))
+        });
+        return match found {
+            Some((mime, bytes)) => {
+                if let Some(hdr) = range_header
+                    && let Some(parsed) = parse_single_byte_range(hdr, bytes.len())
+                {
+                    return match parsed {
+                        ParsedByteRange::Satisfiable(start, end) => {
+                            let slice = &bytes[start..=end];
+                            let headers =
+                                preview_partial_headers(mime, slice.len(), start, end, bytes.len());
+                            f(206, "Partial Content", &headers, Some(slice))
+                        }
+                        ParsedByteRange::Unsatisfiable => {
+                            let headers = range_not_satisfiable_headers(bytes.len());
+                            f(416, "Range Not Satisfiable", &headers, None)
+                        }
+                    };
+                }
+                let headers = preview_ok_headers(mime, bytes.len());
+                let body = (!bytes.is_empty()).then_some(bytes);
+                f(200, "OK", &headers, body)
+            }
+            None => f(404, "Not Found", PLAIN_NO_STORE_HEADERS, None),
+        };
+    }
+    f(403, "Forbidden", PLAIN_NO_STORE_HEADERS, None)
+}
+
 enum ParsedByteRange {
     Satisfiable(usize, usize),
     Unsatisfiable,
@@ -154,7 +290,40 @@ fn parse_single_byte_range(header: &str, total_len: usize) -> Option<ParsedByteR
     ))
 }
 
-/// Resolves a WebView2 request, including lock-free UI_ORIGIN assets and lazy per-page PDF rasterization outside the mutex.
+/// Reads a registered on-demand resident file reference (`PREVIEW_ORIGIN/res/cb-*`, etc.)
+/// off the registry mutex while re-enforcing non-symlink / non-cloud-placeholder bounds.
+fn serve_resident_file_response(
+    mime: &str,
+    path: &Path,
+    max_bytes: usize,
+    range_header: Option<&str>,
+) -> VirtualResponse {
+    if crate::preview::is_path_cloud_placeholder_or_disallowed(path) {
+        return VirtualResponse::not_found();
+    }
+    let bytes = match crate::preview::read_resident_bounded(path, max_bytes) {
+        crate::preview::ResidentRead::Bytes(b) if !b.is_empty() => b,
+        _ => return VirtualResponse::not_found(),
+    };
+    if let Some(hdr) = range_header
+        && let Some(parsed) = parse_single_byte_range(hdr, bytes.len())
+    {
+        return match parsed {
+            ParsedByteRange::Satisfiable(start, end) => VirtualResponse::partial_preview(
+                mime,
+                bytes[start..=end].to_vec(),
+                start,
+                end,
+                bytes.len(),
+            ),
+            ParsedByteRange::Unsatisfiable => VirtualResponse::range_not_satisfiable(bytes.len()),
+        };
+    }
+    VirtualResponse::ok_preview_cacheable(mime, bytes)
+}
+
+/// Resolves a WebView2 request, including lock-free UI_ORIGIN assets, lazy per-page PDF rasterization,
+/// and on-demand resident file streaming (e.g. clipboard images `/res/cb-*`) outside the mutex.
 pub fn resolve_virtual_request_lazy(
     uri: &str,
     range_header: Option<&str>,
@@ -223,6 +392,30 @@ pub fn resolve_virtual_request_lazy(
                 }
                 crate::preview::PdfPageLookup::NotFound => VirtualResponse::not_found(),
             };
+        }
+        // On-demand resident file streaming (e.g., clipboard images `/res/cb-*`): look up the
+        // validated path reference under the lock, then release the lock before bounded disk read.
+        let resident_ref = match registry.lock() {
+            Ok(guard) => {
+                if guard.get(subpath).is_none() {
+                    guard
+                        .get_resident_file(subpath)
+                        .or_else(|| {
+                            subpath
+                                .strip_prefix("preview/")
+                                .and_then(|tok| guard.get_resident_file(tok))
+                        })
+                        .map(|(mime, path, max_bytes)| {
+                            (mime.to_string(), path.to_path_buf(), max_bytes)
+                        })
+                } else {
+                    None
+                }
+            }
+            Err(_) => return VirtualResponse::forbidden(),
+        };
+        if let Some((mime, path, max_bytes)) = resident_ref {
+            return serve_resident_file_response(&mime, &path, max_bytes, range_header);
         }
     }
 
@@ -516,6 +709,214 @@ impl SharedWebViewEnvironment {
     }
 }
 
+#[cfg(windows)]
+mod pdf_deferral {
+    use super::{PLAIN_NO_STORE_HEADERS, preview_cacheable_headers};
+    use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2WebResourceRequestedEventArgs,
+    };
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Com::STREAM_SEEK_SET;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, HWND_MESSAGE, PostMessageW, RegisterClassExW,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WNDCLASSEXW,
+    };
+    use windows::core::{HSTRING, PCWSTR};
+
+    const SINK_CLASS_NAME: &str = "LumenWebViewPdfDeferralSink";
+    pub(super) const WM_PDF_DEFERRAL_READY: u32 = WM_APP + 0x41;
+
+    static SINK_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
+    static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
+
+    type CompletedPdfQueue = Arc<Mutex<VecDeque<(u64, Option<Vec<u8>>)>>>;
+
+    pub(super) struct PendingPdfDeferral {
+        pub(super) args: ICoreWebView2WebResourceRequestedEventArgs,
+        pub(super) deferral: ICoreWebView2Deferral,
+        pub(super) env: ICoreWebView2Environment,
+    }
+
+    struct ThreadDispatcher {
+        sink_hwnd_raw: isize,
+        pending: HashMap<u64, PendingPdfDeferral>,
+        completed: CompletedPdfQueue,
+    }
+
+    thread_local! {
+        static DISPATCHER: RefCell<Option<ThreadDispatcher>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn respond_with_slice(
+        env: &ICoreWebView2Environment,
+        args: &ICoreWebView2WebResourceRequestedEventArgs,
+        status: u16,
+        reason: &str,
+        headers: &str,
+        body_opt: Option<&[u8]>,
+    ) -> windows::core::Result<()> {
+        let stream = unsafe { SHCreateMemStream(body_opt) };
+        if let Some(ref mem_stream) = stream {
+            unsafe {
+                let _ = mem_stream.Seek(0, STREAM_SEEK_SET, None);
+            }
+        }
+        let reason_h = HSTRING::from(reason);
+        let headers_h = HSTRING::from(headers);
+        let web_resp = unsafe {
+            env.CreateWebResourceResponse(stream.as_ref(), status as i32, &reason_h, &headers_h)?
+        };
+        unsafe { args.SetResponse(&web_resp)? };
+        Ok(())
+    }
+
+    fn ensure_sink_window() -> Option<isize> {
+        let hinst_mod = unsafe { GetModuleHandleW(None) }.ok()?;
+        let hinst: HINSTANCE = hinst_mod.into();
+        let class_h = HSTRING::from(SINK_CLASS_NAME);
+        SINK_CLASS_REGISTERED.get_or_init(|| {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(sink_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(class_h.as_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                let _ = RegisterClassExW(&wc);
+            }
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_h.as_ptr()),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                Some(hinst),
+                None,
+            )
+        }
+        .ok()?;
+        Some(hwnd.0 as isize)
+    }
+
+    /// Registers an STA-affine WebView2 deferral on the current UI thread and returns
+    /// `(job_id, sink_hwnd_raw, completed_queue)` so the background MTA worker can post
+    /// completion back to the UI STA thread safely.
+    pub(super) fn register_pending(
+        pending: PendingPdfDeferral,
+    ) -> Option<(u64, isize, CompletedPdfQueue)> {
+        let job_id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
+        DISPATCHER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                let sink_hwnd_raw = ensure_sink_window()?;
+                *slot = Some(ThreadDispatcher {
+                    sink_hwnd_raw,
+                    pending: HashMap::new(),
+                    completed: Arc::new(Mutex::new(VecDeque::new())),
+                });
+            }
+            let disp = slot.as_mut()?;
+            disp.pending.insert(job_id, pending);
+            Some((job_id, disp.sink_hwnd_raw, Arc::clone(&disp.completed)))
+        })
+    }
+
+    pub(super) fn post_completion(
+        sink_hwnd_raw: isize,
+        completed: &CompletedPdfQueue,
+        job_id: u64,
+        png_opt: Option<Vec<u8>>,
+    ) {
+        if let Ok(mut queue) = completed.lock() {
+            queue.push_back((job_id, png_opt));
+        }
+        if sink_hwnd_raw != 0 {
+            let hwnd = HWND(sink_hwnd_raw as *mut core::ffi::c_void);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_PDF_DEFERRAL_READY, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn drain_completed_on_ui_thread() {
+        let ready_items: Vec<(PendingPdfDeferral, Option<Vec<u8>>)> = DISPATCHER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(disp) = slot.as_mut() else {
+                return Vec::new();
+            };
+            let mut drained = Vec::new();
+            let mut raw_done = Vec::new();
+            if let Ok(mut q) = disp.completed.lock() {
+                while let Some(item) = q.pop_front() {
+                    raw_done.push(item);
+                }
+            }
+            for (job_id, png_opt) in raw_done {
+                if let Some(pending) = disp.pending.remove(&job_id) {
+                    drained.push((pending, png_opt));
+                }
+            }
+            drained
+        });
+
+        for (pending, png_opt) in ready_items {
+            match png_opt {
+                Some(png) if !png.is_empty() => {
+                    let headers = preview_cacheable_headers("image/png", png.len());
+                    let _ = respond_with_slice(
+                        &pending.env,
+                        &pending.args,
+                        200,
+                        "OK",
+                        &headers,
+                        Some(png.as_slice()),
+                    );
+                }
+                _ => {
+                    let _ = respond_with_slice(
+                        &pending.env,
+                        &pending.args,
+                        404,
+                        "Not Found",
+                        PLAIN_NO_STORE_HEADERS,
+                        None,
+                    );
+                }
+            }
+            unsafe {
+                let _ = pending.deferral.Complete();
+            }
+        }
+    }
+
+    unsafe extern "system" fn sink_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_PDF_DEFERRAL_READY {
+            drain_completed_on_ui_thread();
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
 /// Configuration for creating a locked-down `WebViewHost` instance.
 #[cfg(windows)]
 pub struct WebViewConfig {
@@ -573,8 +974,6 @@ impl WebViewHost {
             WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
         };
         use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
-        use windows::Win32::System::Com::STREAM_SEEK_SET;
-        use windows::Win32::UI::Shell::SHCreateMemStream;
         use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_CLOSE};
         use windows::core::{HSTRING, Interface, PWSTR, w};
 
@@ -676,32 +1075,257 @@ impl WebViewHost {
                     (!s.trim().is_empty()).then_some(s)
                 });
 
-                let response =
-                    resolve_virtual_request_lazy(&uri, range_header.as_deref(), &registry);
+                if !is_allowed_webview_url(&uri) {
+                    return pdf_deferral::respond_with_slice(
+                        &env_for_resources,
+                        &args,
+                        403,
+                        "Forbidden",
+                        PLAIN_NO_STORE_HEADERS,
+                        None,
+                    );
+                }
 
-                let body_opt = if response.body.is_empty() {
-                    None
-                } else {
-                    Some(response.body.as_slice())
-                };
-                let stream = unsafe { SHCreateMemStream(body_opt) };
-                if let Some(ref mem_stream) = stream {
-                    unsafe {
-                        let _ = mem_stream.Seek(0, STREAM_SEEK_SET, None);
+                // Lock-free, zero-copy path for embedded UI_ORIGIN assets.
+                if let Some(subpath) = extract_origin_subpath(&uri, UI_ORIGIN) {
+                    return with_ui_asset_response_slice(
+                        subpath,
+                        |status, reason, headers, body_opt| {
+                            pdf_deferral::respond_with_slice(
+                                &env_for_resources,
+                                &args,
+                                status,
+                                reason,
+                                headers,
+                                body_opt,
+                            )
+                        },
+                    );
+                }
+
+                // Async deferred path for lazy PDF page rasterization: cache misses offload to the
+                // persistent background MTA render thread via args.GetDeferral() instead of blocking
+                // the Win32 UI STA thread.
+                if let Some(subpath) = extract_origin_subpath(&uri, PREVIEW_ORIGIN)
+                    && !subpath.is_empty()
+                    && !has_invalid_subpath(subpath)
+                    && let Some((doc_token, page)) = crate::preview::parse_pdf_page_subpath(subpath)
+                {
+                    let lookup = match registry.lock() {
+                        Ok(guard) => guard.lookup_pdf_page_or_source(doc_token, page),
+                        Err(_) => {
+                            return pdf_deferral::respond_with_slice(
+                                &env_for_resources,
+                                &args,
+                                403,
+                                "Forbidden",
+                                PLAIN_NO_STORE_HEADERS,
+                                None,
+                            );
+                        }
+                    };
+                    return match lookup {
+                        crate::preview::PdfPageLookup::Hit(png_bytes) => {
+                            let headers = preview_cacheable_headers("image/png", png_bytes.len());
+                            pdf_deferral::respond_with_slice(
+                                &env_for_resources,
+                                &args,
+                                200,
+                                "OK",
+                                &headers,
+                                (!png_bytes.is_empty()).then_some(png_bytes.as_slice()),
+                            )
+                        }
+                        crate::preview::PdfPageLookup::NotFound => {
+                            pdf_deferral::respond_with_slice(
+                                &env_for_resources,
+                                &args,
+                                404,
+                                "Not Found",
+                                PLAIN_NO_STORE_HEADERS,
+                                None,
+                            )
+                        }
+                        crate::preview::PdfPageLookup::Miss(backing) => {
+                            let deferral = unsafe { args.GetDeferral()? };
+                            let Some((job_id, sink_hwnd_raw, completed)) =
+                                pdf_deferral::register_pending(pdf_deferral::PendingPdfDeferral {
+                                    args: args.clone(),
+                                    deferral: deferral.clone(),
+                                    env: env_for_resources.clone(),
+                                })
+                            else {
+                                let _ = pdf_deferral::respond_with_slice(
+                                    &env_for_resources,
+                                    &args,
+                                    404,
+                                    "Not Found",
+                                    PLAIN_NO_STORE_HEADERS,
+                                    None,
+                                );
+                                unsafe {
+                                    let _ = deferral.Complete();
+                                }
+                                return Ok(());
+                            };
+                            let registry_for_cache = std::sync::Arc::clone(&registry);
+                            let token_owned = doc_token.to_string();
+                            crate::preview::render_pdf_page_async(
+                                token_owned.clone(),
+                                backing,
+                                page,
+                                move |png_opt| {
+                                    if let Some(ref png) = png_opt
+                                        && let Ok(mut guard) = registry_for_cache.lock()
+                                    {
+                                        guard.cache_pdf_page(&token_owned, page, png.clone());
+                                    }
+                                    pdf_deferral::post_completion(
+                                        sink_hwnd_raw,
+                                        &completed,
+                                        job_id,
+                                        png_opt,
+                                    );
+                                },
+                            );
+                            Ok(())
+                        }
+                    };
+                }
+
+                // On-demand resident file streaming (e.g. clipboard images `/res/cb-{id}`): release
+                // the registry lock before bounded non-hydrating disk I/O so the main UI thread
+                // never eagerly `fs::read`s screenshots during state updates.
+                if let Some(subpath) = extract_origin_subpath(&uri, PREVIEW_ORIGIN)
+                    && !subpath.is_empty()
+                    && !has_invalid_subpath(subpath)
+                {
+                    let resident_ref = match registry.lock() {
+                        Ok(guard) => {
+                            if guard.get(subpath).is_none() {
+                                guard
+                                    .get_resident_file(subpath)
+                                    .or_else(|| {
+                                        subpath
+                                            .strip_prefix("preview/")
+                                            .and_then(|tok| guard.get_resident_file(tok))
+                                    })
+                                    .map(|(mime, path, max_bytes)| {
+                                        (mime.to_string(), path.to_path_buf(), max_bytes)
+                                    })
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => {
+                            return pdf_deferral::respond_with_slice(
+                                &env_for_resources,
+                                &args,
+                                403,
+                                "Forbidden",
+                                PLAIN_NO_STORE_HEADERS,
+                                None,
+                            );
+                        }
+                    };
+                    if let Some((mime, path, max_bytes)) = resident_ref {
+                        if crate::preview::is_path_cloud_placeholder_or_disallowed(&path) {
+                            return pdf_deferral::respond_with_slice(
+                                &env_for_resources,
+                                &args,
+                                404,
+                                "Not Found",
+                                PLAIN_NO_STORE_HEADERS,
+                                None,
+                            );
+                        }
+                        let bytes = match crate::preview::read_resident_bounded(&path, max_bytes) {
+                            crate::preview::ResidentRead::Bytes(b) if !b.is_empty() => b,
+                            _ => {
+                                return pdf_deferral::respond_with_slice(
+                                    &env_for_resources,
+                                    &args,
+                                    404,
+                                    "Not Found",
+                                    PLAIN_NO_STORE_HEADERS,
+                                    None,
+                                );
+                            }
+                        };
+                        if let Some(hdr) = range_header.as_deref()
+                            && let Some(parsed) = parse_single_byte_range(hdr, bytes.len())
+                        {
+                            return match parsed {
+                                ParsedByteRange::Satisfiable(start, end) => {
+                                    let slice = &bytes[start..=end];
+                                    let headers = preview_partial_headers(
+                                        &mime,
+                                        slice.len(),
+                                        start,
+                                        end,
+                                        bytes.len(),
+                                    );
+                                    pdf_deferral::respond_with_slice(
+                                        &env_for_resources,
+                                        &args,
+                                        206,
+                                        "Partial Content",
+                                        &headers,
+                                        Some(slice),
+                                    )
+                                }
+                                ParsedByteRange::Unsatisfiable => {
+                                    let headers = range_not_satisfiable_headers(bytes.len());
+                                    pdf_deferral::respond_with_slice(
+                                        &env_for_resources,
+                                        &args,
+                                        416,
+                                        "Range Not Satisfiable",
+                                        &headers,
+                                        None,
+                                    )
+                                }
+                            };
+                        }
+                        let headers = preview_cacheable_headers(&mime, bytes.len());
+                        return pdf_deferral::respond_with_slice(
+                            &env_for_resources,
+                            &args,
+                            200,
+                            "OK",
+                            &headers,
+                            Some(bytes.as_slice()),
+                        );
                     }
                 }
-                let reason = HSTRING::from(response.reason);
-                let headers = HSTRING::from(response.headers.as_str());
-                let web_resp = unsafe {
-                    env_for_resources.CreateWebResourceResponse(
-                        stream.as_ref(),
-                        response.status as i32,
-                        &reason,
-                        &headers,
-                    )?
-                };
-                unsafe { args.SetResponse(&web_resp)? };
-                Ok(())
+
+                // Zero-copy slice path for icons, HTML previews, images, and audio/video Range requests:
+                // passes `&bytes[start..=end]` directly to SHCreateMemStream without `.to_vec()`.
+                match registry.lock() {
+                    Ok(guard) => with_virtual_response_slice(
+                        &uri,
+                        range_header.as_deref(),
+                        &guard,
+                        |status, reason, headers, body_opt| {
+                            pdf_deferral::respond_with_slice(
+                                &env_for_resources,
+                                &args,
+                                status,
+                                reason,
+                                headers,
+                                body_opt,
+                            )
+                        },
+                    ),
+                    Err(_) => pdf_deferral::respond_with_slice(
+                        &env_for_resources,
+                        &args,
+                        403,
+                        "Forbidden",
+                        PLAIN_NO_STORE_HEADERS,
+                        None,
+                    ),
+                }
             }));
         unsafe {
             webview.add_WebResourceRequested(&resource_handler, &mut web_resource_token)?;
@@ -1200,5 +1824,104 @@ mod tests {
             &shared,
         );
         assert_eq!(traversal.status, 404);
+    }
+
+    #[test]
+    fn zero_copy_range_response_borrows_directly_from_registry_buffer() {
+        let mut reg = PreviewResourceRegistry::new();
+        let media = (0u8..=255u8).collect::<Vec<u8>>();
+        reg.insert("vid/sample".to_string(), "video/mp4".to_string(), media);
+        let (_, stored_slice) = reg.get("vid/sample").expect("stored media");
+        let stored_ptr = stored_slice.as_ptr();
+
+        // Partial Range response borrows `&bytes[10..=25]` directly (same pointer address, zero .to_vec()).
+        let (status, headers, slice_ptr, slice_len) = with_virtual_response_slice(
+            &format!("{PREVIEW_ORIGIN}/vid/sample"),
+            Some("bytes=10-25"),
+            &reg,
+            |status, _reason, headers, body| {
+                let s = body.expect("range slice");
+                (status, headers.to_string(), s.as_ptr(), s.len())
+            },
+        );
+        assert_eq!(status, 206);
+        assert_eq!(slice_len, 16);
+        assert_eq!(slice_ptr, unsafe { stored_ptr.add(10) });
+        assert!(headers.contains("Content-Range: bytes 10-25/256"));
+        assert!(headers.contains("Content-Length: 16"));
+
+        // Full 200 response also borrows directly without copying.
+        let (full_status, full_ptr, full_len) = with_virtual_response_slice(
+            &format!("{PREVIEW_ORIGIN}/vid/sample"),
+            None,
+            &reg,
+            |status, _reason, _headers, body| {
+                let s = body.expect("full slice");
+                (status, s.as_ptr(), s.len())
+            },
+        );
+        assert_eq!(full_status, 200);
+        assert_eq!(full_len, 256);
+        assert_eq!(full_ptr, stored_ptr);
+    }
+
+    #[test]
+    fn resident_file_registry_streams_clipboard_image_on_demand_without_eager_buffer() {
+        let raw_dir =
+            std::env::temp_dir().join(format!("lumen-win-resident-cb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raw_dir);
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        let dir = std::fs::canonicalize(&raw_dir).unwrap_or(raw_dir);
+        let img_path = dir.join("cb-shot.png");
+        let png = crate::clipboard::encode_png_rgba(2, 2, &[0xAB; 16]).unwrap();
+        std::fs::write(&img_path, &png).unwrap();
+
+        let mut reg = PreviewResourceRegistry::new();
+        reg.register_resident_file(
+            "res/cb-shot1".to_string(),
+            "image/png".to_string(),
+            img_path.clone(),
+            1024 * 1024,
+        );
+        // Zero eager memory consumption in PreviewResourceRegistry::entries.
+        assert_eq!(reg.total_bytes(), 0);
+        assert!(reg.get("res/cb-shot1").is_none());
+        assert!(reg.has_entry_or_resident_file("res/cb-shot1"));
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(reg));
+        let resp =
+            resolve_virtual_request_lazy(&format!("{PREVIEW_ORIGIN}/res/cb-shot1"), None, &shared);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, png);
+        assert!(resp.headers.contains("Content-Type: image/png"));
+
+        // Range request on resident file streams the exact byte slice.
+        let partial = resolve_virtual_request_lazy(
+            &format!("{PREVIEW_ORIGIN}/res/cb-shot1"),
+            Some("bytes=0-7"),
+            &shared,
+        );
+        assert_eq!(partial.status, 206);
+        assert_eq!(partial.body, &png[..8]);
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("symlink-shot.png");
+            std::os::unix::fs::symlink(&img_path, &link_path).unwrap();
+            shared.lock().unwrap().register_resident_file(
+                "res/cb-symlink".to_string(),
+                "image/png".to_string(),
+                link_path,
+                1024 * 1024,
+            );
+            let denied = resolve_virtual_request_lazy(
+                &format!("{PREVIEW_ORIGIN}/res/cb-symlink"),
+                None,
+                &shared,
+            );
+            assert_eq!(denied.status, 404);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

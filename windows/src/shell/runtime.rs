@@ -5,8 +5,7 @@ use crate::actions::{RecycleBinOutcome, open_validated_url, perform_deferred_she
 use crate::agent_window::AgentWindow;
 use crate::clipboard::{
     CapturedClipboardPayload, capture_clipboard_payload_if_safe, is_current_clipboard_sensitive,
-    last_internal_clipboard_seq, read_clipboard_text_if_safe, restore_clipboard_item_with_seq,
-    write_clipboard_text_with_seq,
+    last_internal_clipboard_seq, restore_clipboard_item_with_seq, write_clipboard_text_with_seq,
 };
 use crate::engine::EngineEvent;
 use crate::hotkey::HotKeyRegistration;
@@ -112,6 +111,7 @@ pub(super) const WM_APP_AUX_EVENT: u32 = WM_APP + 8;
 pub(super) const WM_APP_SEARCH_EVENT: u32 = WM_APP + 9;
 const WM_APP_QUICKLOOK_TRIGGER: u32 = WM_APP + 10;
 pub(super) const WM_APP_AGENT_EVENT: u32 = WM_APP + 11;
+pub(super) const WM_APP_SHOW_PROBE_EVENT: u32 = WM_APP + 12;
 
 const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
 const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
@@ -127,6 +127,41 @@ unsafe extern "system" {
         lp_name: PCWSTR,
     ) -> *mut core::ffi::c_void;
     fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+}
+
+pub(super) enum ShowProbeJob {
+    PassiveShow {
+        generation: u64,
+        foreground_hwnd: isize,
+        selection_enabled: bool,
+        clipboard_enabled: bool,
+        tracker: Arc<Mutex<ClipboardTracker>>,
+    },
+    ColdRetryForAi {
+        generation: u64,
+        foreground_hwnd: isize,
+        selection_enabled: bool,
+        tracker: Arc<Mutex<ClipboardTracker>>,
+        mode: String,
+        text: String,
+        target_lang: Option<String>,
+    },
+}
+
+pub(super) enum ShowProbeResult {
+    PassiveShow {
+        generation: u64,
+        captured_context: Option<CapturedContext>,
+        active_dialog: Option<DialogContext>,
+        explorer_folders: Vec<QuickSwitchFolder>,
+    },
+    ColdRetryForAi {
+        generation: u64,
+        captured_context: Option<CapturedContext>,
+        mode: String,
+        text: String,
+        target_lang: Option<String>,
+    },
 }
 
 pub(super) enum PreviewWorkerMsg {
@@ -788,6 +823,9 @@ pub(super) struct ShellRuntime {
     pub(super) search_tx: Sender<SearchWorkerEvent>,
     pub(super) pending_search: Arc<(Mutex<Option<AsyncSearchJob>>, Condvar)>,
     pub(super) pending_preview_render: Arc<(Mutex<Option<PreviewRenderJob>>, Condvar)>,
+    pub(super) show_probe_rx: Receiver<ShowProbeResult>,
+    pub(super) show_probe_tx: Sender<ShowProbeResult>,
+    pub(super) pending_show_probe: Arc<(Mutex<Option<ShowProbeJob>>, Condvar)>,
     pub(super) ai_rx: Receiver<AiStreamMsg>,
     pub(super) ai_tx: Sender<AiStreamMsg>,
     pub(super) script_rx: Receiver<(ScriptMode, ScriptOutputView)>,
@@ -1132,22 +1170,27 @@ impl ShellRuntime {
         };
         let tx = self.agent_tx.clone();
         let hwnd_raw = self.hwnd.get();
-        if let Err(err) = rt.start_run(req, move |ev| {
+        match rt.start_run(req, move |ev| {
             if let Ok(json) = serde_json::to_string(&ev) {
                 let _ = tx.send(AgentUiMsg::ForwardEvent(json));
                 post_wakeup(hwnd_raw, WM_APP_AGENT_EVENT);
             }
         }) {
-            let err_json = serde_json::json!({
-                "type": "error",
-                "run_id": "",
-                "code": "start_failed",
-                "message": err.to_string(),
-            })
-            .to_string();
-            self.agent_window.send_to_ui(&HostToUi::AgentEvent {
-                event_json: err_json,
-            });
+            Ok(run_id) => {
+                self.agent_window.mark_run_started(&run_id);
+            }
+            Err(err) => {
+                let err_json = serde_json::json!({
+                    "type": "error",
+                    "run_id": "",
+                    "code": "start_failed",
+                    "message": err.to_string(),
+                })
+                .to_string();
+                self.agent_window.send_to_ui(&HostToUi::AgentEvent {
+                    event_json: err_json,
+                });
+            }
         }
     }
 
@@ -1410,23 +1453,8 @@ impl ShellRuntime {
         let Some(hwnd) = self.main_hwnd() else {
             return;
         };
+        // Fast (<1ms) foreground HWND snapshot only — zero synchronous UIA/COM/dialog probing before ShowWindow.
         let prev_isize = self.resolve_target_foreground_hwnd();
-
-        let (selection_enabled, tracker_handle, fresh_clip) = {
-            let core = self.core.borrow();
-            (
-                core.settings().selection_enabled,
-                core.clipboard_tracker_handle(),
-                core.read_fresh_clipboard_text(read_clipboard_text_if_safe),
-            )
-        };
-        let adapter = Win32SelectionAdapter::with_clipboard_tracker(tracker_handle);
-        let captured = capture_context_with_fallback(
-            &adapter,
-            prev_isize,
-            fresh_clip.as_deref(),
-            selection_enabled,
-        );
 
         unsafe {
             let _ = KillTimer(Some(hwnd), IDLE_SUSPEND_TIMER_ID);
@@ -1439,10 +1467,17 @@ impl ShellRuntime {
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.set_normal_memory_target();
         }
-        let effects = self
-            .core
-            .borrow_mut()
-            .prepare_for_show_with_context(prev_isize, captured);
+        let (show_generation, selection_enabled, clipboard_enabled, tracker_handle, effects) = {
+            let mut core = self.core.borrow_mut();
+            let (show_gen, effects) = core.prepare_for_instant_show(prev_isize, None);
+            (
+                show_gen,
+                core.settings().selection_enabled,
+                core.settings().clipboard_enabled,
+                core.clipboard_tracker_handle(),
+                effects,
+            )
+        };
         self.reposition_and_resize_main();
         self.execute_effects(effects);
         if let Some(wv) = self.main_webview.borrow().as_ref() {
@@ -1455,6 +1490,16 @@ impl ShellRuntime {
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.focus();
         }
+
+        // Offload foreground selection, Explorer selected files, and Quick Switch file-dialog probing
+        // to the single serial background worker thread (fast single-pass, zero sleep, monotonic generation).
+        self.schedule_show_probe(ShowProbeJob::PassiveShow {
+            generation: show_generation,
+            foreground_hwnd: prev_isize,
+            selection_enabled,
+            clipboard_enabled,
+            tracker: tracker_handle,
+        });
 
         if self.core.borrow().settings().bookmarks_enabled
             && self
@@ -2046,6 +2091,34 @@ impl ShellRuntime {
         while let Ok(msg) = self.agent_rx.try_recv() {
             match msg {
                 AgentUiMsg::ForwardEvent(event_json) => {
+                    let action = self.agent_window.note_agent_event(&event_json);
+                    if action.requires_foreground_approval
+                        && (!self.agent_window.is_visible() || self.agent_window.is_minimized())
+                    {
+                        if self.agent_window.hwnd().is_some() {
+                            let (dark_mode, registry) = {
+                                let core = self.core.borrow();
+                                (core.effective_dark_mode(), core.preview_registry())
+                            };
+                            let shared_env = self.ensure_shared_webview_env();
+                            let _ = self.agent_window.show(
+                                self.main_hwnd(),
+                                &self.user_data_dir,
+                                shared_env.as_ref(),
+                                registry,
+                                self.inbound_tx.clone(),
+                                WM_APP_WEB_MESSAGE,
+                                dark_mode,
+                            );
+                        } else {
+                            self.open_agent_window(
+                                action.session_id.as_deref(),
+                                None,
+                                None,
+                                Vec::new(),
+                            );
+                        }
+                    }
                     self.agent_window
                         .send_to_ui(&HostToUi::AgentEvent { event_json });
                 }
@@ -2053,10 +2126,45 @@ impl ShellRuntime {
                     session_id,
                     event_json,
                 } => {
+                    let _ = self.agent_window.note_agent_event(&event_json);
                     self.open_agent_window(Some(&session_id), None, None, Vec::new());
                     self.agent_window
                         .send_to_ui(&HostToUi::AgentEvent { event_json });
                 }
+            }
+        }
+    }
+
+    fn drain_show_probe_events(self: &Rc<Self>) {
+        while let Ok(res) = self.show_probe_rx.try_recv() {
+            let effects = match res {
+                ShowProbeResult::PassiveShow {
+                    generation,
+                    captured_context,
+                    active_dialog,
+                    explorer_folders,
+                } => self.core.borrow_mut().apply_async_show_probe(
+                    generation,
+                    captured_context,
+                    active_dialog,
+                    explorer_folders,
+                ),
+                ShowProbeResult::ColdRetryForAi {
+                    generation,
+                    captured_context,
+                    mode,
+                    text,
+                    target_lang,
+                } => self.core.borrow_mut().apply_cold_selection_retry_for_ai(
+                    generation,
+                    captured_context,
+                    mode,
+                    text,
+                    target_lang,
+                ),
+            };
+            if !effects.is_empty() {
+                self.execute_effects(effects);
             }
         }
     }
@@ -2504,6 +2612,30 @@ impl ShellRuntime {
                         cancel,
                     });
                 }
+                HostEffect::RetryColdSelectionForAiPrompt {
+                    generation,
+                    foreground_hwnd,
+                    mode,
+                    text,
+                    target_lang,
+                } => {
+                    let (selection_enabled, tracker) = {
+                        let core = self.core.borrow();
+                        (
+                            core.settings().selection_enabled,
+                            core.clipboard_tracker_handle(),
+                        )
+                    };
+                    self.schedule_show_probe(ShowProbeJob::ColdRetryForAi {
+                        generation,
+                        foreground_hwnd,
+                        selection_enabled,
+                        tracker,
+                        mode,
+                        text,
+                        target_lang,
+                    });
+                }
                 HostEffect::FetchAiModels { base_url, api_key } => {
                     self.spawn_fetch_ai_models(base_url, api_key);
                 }
@@ -2810,6 +2942,7 @@ impl ShellRuntime {
         self.shutdown_flag.store(true, Ordering::Release);
         self.pending_search.1.notify_all();
         self.pending_preview_render.1.notify_all();
+        self.pending_show_probe.1.notify_all();
         let hook_raw = self.win_event_hook.replace(0);
         if hook_raw != 0 {
             unsafe {
@@ -2831,6 +2964,8 @@ impl ShellRuntime {
         if let Some(mut hk) = self.hotkey.borrow_mut().take() {
             hk.unregister();
         }
+        self.agent_window.close_and_destroy();
+        self.settings_window.close_and_destroy();
         if let Some(mut wv) = self.floating_webview.borrow_mut().take() {
             wv.close();
         }
@@ -2944,6 +3079,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
     let (inbound_tx, inbound_rx) = mpsc::channel();
     let (preview_tx, preview_rx) = mpsc::channel();
     let (search_tx, search_rx) = mpsc::channel();
+    let (show_probe_tx, show_probe_rx) = mpsc::channel();
     let (ai_tx, ai_rx) = mpsc::channel();
     let (agent_tx, agent_rx) = mpsc::channel();
     let (script_tx, script_rx) = mpsc::channel();
@@ -2977,6 +3113,9 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         search_tx,
         pending_search: Arc::new((Mutex::new(None), Condvar::new())),
         pending_preview_render: Arc::new((Mutex::new(None), Condvar::new())),
+        show_probe_rx,
+        show_probe_tx,
+        pending_show_probe: Arc::new((Mutex::new(None), Condvar::new())),
         ai_rx,
         ai_tx,
         script_rx,
@@ -3069,9 +3208,10 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         return Err(err);
     }
 
-    // Start persistent Lane 2 search worker and async preview worker.
+    // Start persistent Lane 2 search worker, async preview worker, and serial show-probe worker.
     runtime.spawn_search_worker();
     runtime.spawn_preview_worker();
+    runtime.spawn_show_probe_worker();
 
     // Start in-process background scanner + watcher notifying UI thread via coalesced PostMessageW.
     let hwnd_raw = hwnd.0 as isize;
@@ -3348,6 +3488,10 @@ fn handle_main_message(
             runtime.drain_agent_events();
             LRESULT(0)
         }
+        WM_APP_SHOW_PROBE_EVENT => {
+            runtime.drain_show_probe_events();
+            LRESULT(0)
+        }
         WM_APP_SCRIPT_EVENT => {
             runtime.drain_script_events();
             LRESULT(0)
@@ -3613,7 +3757,7 @@ fn handle_main_message(
                 {
                     let _ = wv.try_suspend();
                 }
-                runtime.agent_window.suspend_if_hidden();
+                let _ = runtime.agent_window.suspend_if_hidden();
                 return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

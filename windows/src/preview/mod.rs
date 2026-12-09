@@ -15,7 +15,9 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cloud::is_path_cloud_placeholder_or_disallowed;
+pub(crate) use cloud::{
+    ResidentRead, is_path_cloud_placeholder_or_disallowed, read_resident_bounded,
+};
 pub use cloud::{
     classify_preview_eligibility, hydrate_cloud_placeholder, hydrate_with_driver,
     infer_cloud_provider, is_cloud_filter_reparse_tag, is_disallowed_reparse,
@@ -23,7 +25,7 @@ pub use cloud::{
     render_placeholder_html_localized, render_preview_with_synthetic_attrs,
 };
 pub use formats::{extract_rtf_text, parse_image_dimensions, sanitize_svg};
-pub use pdf::render_pdf_page_from_backing;
+pub use pdf::{render_pdf_page_async, render_pdf_page_from_backing};
 pub use registry::{
     PreviewResourceRegistry, compute_image_viewport_height, is_allowed_webview_url,
     parse_pdf_page_subpath, sheet_switch_url,

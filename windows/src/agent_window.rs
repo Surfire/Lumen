@@ -7,6 +7,7 @@ use crate::winhttp::{RedirectPolicy, WinHttpRequest, WinHttpTimeouts, send_reque
 use anyhow::{Result, ensure};
 use lumen::agent::provider::{HttpStreamOutcome, HttpStreamRequest, HttpTransport};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 
@@ -117,6 +118,16 @@ struct AgentWindowInner {
     ready: Cell<bool>,
     pending_messages: RefCell<Vec<HostToUi>>,
     title: RefCell<String>,
+    active_runs: RefCell<BTreeSet<String>>,
+}
+
+/// Host-side UI action derived from an incoming serialized `lumen::agent::types::AgentEvent`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentEventAction {
+    /// True when the event is `approval_required` and requires surfacing a hidden/minimized AI window.
+    pub requires_foreground_approval: bool,
+    /// Optional session ID carried by the approval prompt.
+    pub session_id: Option<String>,
 }
 
 #[cfg(windows)]
@@ -159,8 +170,94 @@ impl AgentWindow {
         }
     }
 
+    pub fn is_minimized(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.hwnd().is_some_and(|h| unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsIconic(h).as_bool()
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.inner.ready.get()
+    }
+
+    /// Returns `true` when at least one Agent run is currently active in this window.
+    pub fn has_active_run(&self) -> bool {
+        !self.inner.active_runs.borrow().is_empty()
+    }
+
+    /// Marks `run_id` as actively executing so hiding the window will NOT call `TrySuspend`.
+    pub fn mark_run_started(&self, run_id: &str) {
+        let trimmed = run_id.trim();
+        if !trimmed.is_empty() {
+            self.inner
+                .active_runs
+                .borrow_mut()
+                .insert(trimmed.to_string());
+        }
+    }
+
+    /// Updates active run tracking from a serialized `AgentEvent` JSON payload and returns
+    /// whether the host must surface the window for an interactive approval prompt.
+    pub fn note_agent_event(&self, event_json: &str) -> AgentEventAction {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(event_json) else {
+            return AgentEventAction::default();
+        };
+        let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let run_id = val
+            .get("run_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                val.get("prompt")
+                    .and_then(|p| p.get("run_id"))
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        match ev_type {
+            "run_started" | "escalated_to_window" | "tool_start" | "approval_required" => {
+                if let Some(id) = run_id {
+                    self.inner.active_runs.borrow_mut().insert(id.to_string());
+                }
+            }
+            "turn_done" | "error" => {
+                if let Some(id) = run_id {
+                    self.inner.active_runs.borrow_mut().remove(id);
+                } else {
+                    self.inner.active_runs.borrow_mut().clear();
+                }
+            }
+            _ => {}
+        }
+
+        if ev_type == "approval_required" {
+            let session_id = val
+                .get("prompt")
+                .and_then(|p| p.get("session_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            AgentEventAction {
+                requires_foreground_approval: true,
+                session_id,
+            }
+        } else {
+            AgentEventAction::default()
+        }
+    }
+
+    /// Returns `true` when hiding or idling the Agent window is allowed to call `TrySuspend`.
+    /// Active runs MUST skip `TrySuspend` so streaming JS and approval prompts never freeze.
+    pub fn should_suspend_on_hide(&self) -> bool {
+        !self.has_active_run()
     }
 
     pub fn backdrop_active(&self) -> bool {
@@ -231,7 +328,11 @@ impl AgentWindow {
     }
 
     /// Suspends the hidden Agent WebView2 to release renderer memory while idle.
-    pub fn suspend_if_hidden(&self) {
+    /// Skipped whenever an Agent run is active so JS execution and approval IPC never freeze.
+    pub fn suspend_if_hidden(&self) -> bool {
+        if !self.should_suspend_on_hide() {
+            return false;
+        }
         #[cfg(windows)]
         if !self.is_visible()
             && let Ok(guard) = self.inner.webview.try_borrow()
@@ -239,6 +340,45 @@ impl AgentWindow {
         {
             let _ = wv.set_low_memory_target();
             let _ = wv.try_suspend();
+            return true;
+        }
+        false
+    }
+
+    /// Explicitly closes the Agent WebView2 controller and destroys its Win32 `HWND` before
+    /// `OleUninitialize` runs during shell shutdown. Safe and idempotent to call multiple times.
+    pub fn close_and_destroy(&self) {
+        self.inner.active_runs.borrow_mut().clear();
+        self.inner.ready.set(false);
+        self.inner.pending_messages.borrow_mut().clear();
+        #[cfg(windows)]
+        {
+            let wv = self.inner.webview.borrow_mut().take();
+            if let Some(mut wv) = wv {
+                wv.close();
+            }
+            let raw = self.inner.hwnd.replace(0);
+            if raw != 0 {
+                let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                }
+            }
+            for raw_icon in [
+                self.inner.big_icon.replace(0),
+                self.inner.small_icon.replace(0),
+            ] {
+                if raw_icon != 0 {
+                    let hicon = windows::Win32::UI::WindowsAndMessaging::HICON(
+                        raw_icon as *mut core::ffi::c_void,
+                    );
+                    if !hicon.is_invalid() {
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -611,8 +751,10 @@ mod windows_impl {
                     && let Some(wv) = guard.as_ref()
                 {
                     let _ = wv.set_visible(false);
-                    let _ = wv.set_low_memory_target();
-                    let _ = wv.try_suspend();
+                    if inner.active_runs.borrow().is_empty() {
+                        let _ = wv.set_low_memory_target();
+                        let _ = wv.try_suspend();
+                    }
                 }
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -689,5 +831,64 @@ mod tests {
         // Once ready, subsequent mark_ready calls return empty and sends go direct (not re-queued).
         win.send_to_ui(&m1);
         assert!(win.mark_ready().is_empty());
+    }
+
+    #[test]
+    fn agent_window_skips_suspend_during_active_run_and_flags_approval_surface() {
+        let win = AgentWindow::new();
+        assert!(!win.has_active_run());
+        assert!(win.should_suspend_on_hide());
+
+        // Starting a run blocks TrySuspend on hide/idle.
+        let started = serde_json::json!({
+            "type": "run_started",
+            "run_id": "run-1",
+            "session_id": "sess-42",
+            "mode": "workspace_agent"
+        })
+        .to_string();
+        let action = win.note_agent_event(&started);
+        assert!(!action.requires_foreground_approval);
+        assert!(win.has_active_run());
+        assert!(!win.should_suspend_on_hide());
+        assert!(!win.suspend_if_hidden());
+
+        // Receiving approval_required requests bringing a hidden/minimized window to foreground.
+        let approval = serde_json::json!({
+            "type": "approval_required",
+            "prompt": {
+                "run_id": "run-1",
+                "session_id": "sess-42",
+                "tool_call_id": "tc-1",
+                "tool_name": "run_command"
+            }
+        })
+        .to_string();
+        let approval_action = win.note_agent_event(&approval);
+        assert!(approval_action.requires_foreground_approval);
+        assert_eq!(approval_action.session_id.as_deref(), Some("sess-42"));
+        assert!(win.has_active_run());
+        assert!(!win.should_suspend_on_hide());
+
+        // Completing the turn re-enables idle suspend.
+        let done = serde_json::json!({
+            "type": "turn_done",
+            "run_id": "run-1",
+            "session_id": "sess-42",
+            "answer": "ok",
+            "cancelled": false
+        })
+        .to_string();
+        let done_action = win.note_agent_event(&done);
+        assert!(!done_action.requires_foreground_approval);
+        assert!(!win.has_active_run());
+        assert!(win.should_suspend_on_hide());
+
+        // close_and_destroy resets state cleanly even if a run was still tracked.
+        win.mark_run_started("run-2");
+        assert!(win.has_active_run());
+        win.close_and_destroy();
+        assert!(!win.has_active_run());
+        assert!(!win.is_ready());
     }
 }

@@ -275,6 +275,13 @@ pub enum HostEffect {
         can_replace: bool,
         cancel: Arc<AtomicBool>,
     },
+    RetryColdSelectionForAiPrompt {
+        generation: u64,
+        foreground_hwnd: isize,
+        mode: String,
+        text: String,
+        target_lang: Option<String>,
+    },
     FetchAiModels {
         base_url: String,
         api_key: Option<String>,

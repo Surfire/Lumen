@@ -306,6 +306,7 @@ mod tests {
 
         for host_type in [
             "\"state_update\"",
+            "\"results_update\"",
             "\"inline_preview_update\"",
             "\"ai_stream_update\"",
             "\"script_output\"",
@@ -471,5 +472,15 @@ mod tests {
         assert!(INDEX_HTML.contains("onboarding-card"));
         assert!(STYLES_CSS.contains("--lumen-motion-fast"));
         assert!(AGENT_CSS.contains("--lumen-motion-fast"));
+        assert!(
+            AGENT_JS.contains("splitClosedMarkdownPrefix(")
+                && AGENT_JS.contains("patchStreamingMarkdown("),
+            "agent.js must use O(1) block-frozen streaming Markdown rendering"
+        );
+        assert!(
+            APP_JS.contains("splitClosedQaMarkdownPrefix(")
+                && APP_JS.contains("scheduleQaMarkdownRender("),
+            "app.js must use O(1) block-frozen streaming Markdown rendering for Q&A"
+        );
     }
 }

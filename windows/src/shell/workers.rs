@@ -3,6 +3,7 @@
 use super::runtime::*;
 use super::*;
 use crate::actions::perform_deferred_shell_action;
+use crate::clipboard::read_clipboard_text_if_safe;
 use crate::gemma_runtime::{
     GEMMA_MODEL_FILENAME, GEMMA_MODEL_SHA256, GEMMA_MODEL_SIZE, GEMMA_PROJECTOR_FILENAME,
     GEMMA_PROJECTOR_SHA256, GEMMA_PROJECTOR_SIZE, GemmaMirror, download_verified_file,
@@ -40,6 +41,131 @@ impl ShellRuntime {
         };
         *guard = Some(job);
         cvar.notify_all();
+    }
+
+    pub(super) fn schedule_show_probe(&self, job: ShowProbeJob) {
+        let (lock, cvar) = &*self.pending_show_probe;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poison) => poison.into_inner(),
+        };
+        *guard = Some(job);
+        cvar.notify_all();
+    }
+
+    pub(super) fn spawn_show_probe_worker(&self) {
+        let pending = Arc::clone(&self.pending_show_probe);
+        let shutdown_flag = Arc::clone(&self.shutdown_flag);
+        let tx = self.show_probe_tx.clone();
+        let hwnd_raw = self.hwnd.get();
+
+        let _ = std::thread::Builder::new()
+            .name("lumen-win-show-probe".to_string())
+            .spawn(move || {
+                let _com = ComStaGuard::enter().ok();
+                loop {
+                    let job = {
+                        let (lock, cvar) = &*pending;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poison) => poison.into_inner(),
+                        };
+                        loop {
+                            if shutdown_flag.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Some(next) = guard.take() {
+                                break next;
+                            }
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(poison) => poison.into_inner(),
+                            };
+                        }
+                    };
+                    if shutdown_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match job {
+                        ShowProbeJob::PassiveShow {
+                            generation,
+                            foreground_hwnd,
+                            selection_enabled,
+                            clipboard_enabled,
+                            tracker,
+                        } => {
+                            let dialog_adapter = crate::quick_switch::Win32DialogAdapter;
+                            let active_dialog =
+                                dialog_adapter.active_dialog_for_hwnd(foreground_hwnd);
+                            let explorer_folders = if active_dialog.is_some() {
+                                dialog_adapter.open_explorer_folders()
+                            } else {
+                                Vec::new()
+                            };
+                            let fresh_clip = tracker.lock().ok().and_then(|t| {
+                                t.fresh_text(
+                                    clipboard_enabled,
+                                    Instant::now(),
+                                    read_clipboard_text_if_safe,
+                                )
+                            });
+                            let sel_adapter =
+                                crate::selection::Win32SelectionAdapter::with_clipboard_tracker(
+                                    tracker,
+                                );
+                            let captured_context =
+                                crate::selection::capture_context_with_fallback_mode(
+                                    &sel_adapter,
+                                    foreground_hwnd,
+                                    fresh_clip.as_deref(),
+                                    selection_enabled,
+                                    crate::selection::SelectionProbeMode::Fast,
+                                );
+                            if !shutdown_flag.load(Ordering::Acquire) {
+                                let _ = tx.send(ShowProbeResult::PassiveShow {
+                                    generation,
+                                    captured_context,
+                                    active_dialog,
+                                    explorer_folders,
+                                });
+                                post_wakeup(hwnd_raw, WM_APP_SHOW_PROBE_EVENT);
+                            }
+                        }
+                        ShowProbeJob::ColdRetryForAi {
+                            generation,
+                            foreground_hwnd,
+                            selection_enabled,
+                            tracker,
+                            mode,
+                            text,
+                            target_lang,
+                        } => {
+                            let sel_adapter =
+                                crate::selection::Win32SelectionAdapter::with_clipboard_tracker(
+                                    tracker,
+                                );
+                            let captured_context =
+                                crate::selection::capture_context_with_fallback_mode(
+                                    &sel_adapter,
+                                    foreground_hwnd,
+                                    None,
+                                    selection_enabled,
+                                    crate::selection::SelectionProbeMode::ColdWakeOnEmpty,
+                                );
+                            if !shutdown_flag.load(Ordering::Acquire) {
+                                let _ = tx.send(ShowProbeResult::ColdRetryForAi {
+                                    generation,
+                                    captured_context,
+                                    mode,
+                                    text,
+                                    target_lang,
+                                });
+                                post_wakeup(hwnd_raw, WM_APP_SHOW_PROBE_EVENT);
+                            }
+                        }
+                    }
+                }
+            });
     }
 
     pub(super) fn normalize_cmp_key(s: &str) -> String {

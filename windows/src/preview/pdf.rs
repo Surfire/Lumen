@@ -19,8 +19,84 @@ use super::{
 use super::{PdfSourceBacking, PreviewOutcome};
 use crate::webview::PREVIEW_ORIGIN;
 use lumen_preview::escape_html;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
+
+/// Maximum number of opened WinRT `PdfDocument` instances kept warm on the persistent MTA worker.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const PDF_DOC_LRU_CAPACITY: usize = 3;
+
+/// Small bounded LRU cache used to keep opened `PdfDocument` handles warm by `doc_token`
+/// on the background MTA render thread without re-loading the full PDF on every page turn.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct BoundedLru<K, V> {
+    capacity: usize,
+    entries: VecDeque<(K, V)>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<K: PartialEq, V> BoundedLru<K, V> {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: VecDeque::with_capacity(capacity.max(1)),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let idx = self.entries.iter().position(|(k, _)| k == key)?;
+        if idx + 1 != self.entries.len()
+            && let Some(item) = self.entries.remove(idx)
+        {
+            self.entries.push_back(item);
+        }
+        self.entries.back_mut().map(|(_, v)| v)
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
+        if let Some(idx) = self.entries.iter().position(|(k, _)| k == &key) {
+            let replaced = self.entries.remove(idx);
+            self.entries.push_back((key, value));
+            return replaced;
+        }
+        let evicted = if self.entries.len() >= self.capacity {
+            self.entries.pop_front()
+        } else {
+            None
+        };
+        self.entries.push_back((key, value));
+        evicted
+    }
+}
+
+/// Offloads rasterizing a single 1-based PDF page to the single persistent background MTA
+/// render worker (reusing an LRU-cached `PdfDocument` per `doc_token`), invoking `on_complete`
+/// with the rendered PNG bytes when finished.
+pub fn render_pdf_page_async(
+    doc_token: String,
+    source: PdfSourceBacking,
+    page: usize,
+    on_complete: impl FnOnce(Option<Vec<u8>>) + Send + 'static,
+) {
+    if page == 0 || doc_token.is_empty() {
+        on_complete(None);
+        return;
+    }
+    #[cfg(windows)]
+    {
+        win_native::enqueue_pdf_page_render(doc_token, source, page, Box::new(on_complete));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (doc_token, source, page);
+        on_complete(None);
+    }
+}
 
 /// Rasterizes a single 1-based PDF page from a `PdfSourceBacking` off the registry mutex.
 pub fn render_pdf_page_from_backing(source: &PdfSourceBacking, page: usize) -> Option<Vec<u8>> {
@@ -455,14 +531,14 @@ fn lookup_pdf_excerpt(path_str: &str, query: Option<&str>) -> Option<String> {
 #[cfg(windows)]
 pub(super) mod win_native {
     use super::{
-        MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_PREVIEW_SIDE, MAX_PDF_RENDER_DIM,
-        MAX_RENDERED_PDF_PNG_BYTES, PdfInitOutcome, PdfRenderOutcome,
-        compute_pdf_render_dimensions, compute_scaled_dimensions, parse_image_dimensions,
-        resolve_pdf_target_page,
+        BoundedLru, MAX_ENCODED_IMAGE_BYTES, MAX_IMAGE_PREVIEW_SIDE, MAX_PDF_RENDER_DIM,
+        MAX_RENDERED_PDF_PNG_BYTES, PDF_DOC_LRU_CAPACITY, PdfInitOutcome, PdfRenderOutcome,
+        PdfSourceBacking, compute_pdf_render_dimensions, compute_scaled_dimensions,
+        is_path_cloud_placeholder_or_disallowed, parse_image_dimensions, resolve_pdf_target_page,
     };
     use std::path::Path;
     use std::ptr;
-    use std::sync::Once;
+    use std::sync::{Once, OnceLock, mpsc};
     use windows::{
         Data::Pdf::{PdfDocument, PdfPageRenderOptions},
         Foundation::IClosable,
@@ -500,6 +576,127 @@ pub(super) mod win_native {
     const ERROR_WRONG_PASSWORD_HR: HRESULT = HRESULT(0x8007_052Bu32 as i32);
 
     static MTA_INIT: Once = Once::new();
+
+    struct CachedPdfDoc {
+        doc: Option<PdfDocument>,
+        stream: IRandomAccessStream,
+    }
+
+    impl Drop for CachedPdfDoc {
+        fn drop(&mut self) {
+            // Release PdfDocument before closing its backing stream.
+            self.doc.take();
+            if let Ok(closable) = self.stream.cast::<IClosable>() {
+                let _ = closable.Close();
+            }
+        }
+    }
+
+    struct PdfAsyncJob {
+        doc_token: String,
+        source: PdfSourceBacking,
+        page: usize,
+        on_complete: Box<dyn FnOnce(Option<Vec<u8>>) + Send>,
+    }
+
+    static PDF_MTA_TX: OnceLock<mpsc::Sender<PdfAsyncJob>> = OnceLock::new();
+
+    fn open_cached_pdf_doc(source: &PdfSourceBacking) -> Option<CachedPdfDoc> {
+        let ras = match source {
+            PdfSourceBacking::Bytes(bytes) => {
+                if bytes.is_empty() || u32::try_from(bytes.len()).is_err() {
+                    return None;
+                }
+                let (_in_stream, ras) = open_mta_pdf_bytes_stream(bytes)?;
+                ras
+            }
+            PdfSourceBacking::ResidentFile(path) => {
+                if is_path_cloud_placeholder_or_disallowed(path) {
+                    return None;
+                }
+                let wide = HSTRING::from(path.as_os_str());
+                unsafe { CreateRandomAccessStreamOnFile::<_, IRandomAccessStream>(&wide, 0) }
+                    .ok()?
+            }
+        };
+        let doc = match PdfDocument::LoadFromStreamAsync(&ras).and_then(|op| op.join()) {
+            Ok(doc) => doc,
+            Err(_) => {
+                if let Ok(closable) = ras.cast::<IClosable>() {
+                    let _ = closable.Close();
+                }
+                return None;
+            }
+        };
+        if doc.PageCount().unwrap_or(0) == 0 {
+            drop(doc);
+            if let Ok(closable) = ras.cast::<IClosable>() {
+                let _ = closable.Close();
+            }
+            return None;
+        }
+        Some(CachedPdfDoc {
+            doc: Some(doc),
+            stream: ras,
+        })
+    }
+
+    fn pdf_mta_worker_tx() -> &'static mpsc::Sender<PdfAsyncJob> {
+        PDF_MTA_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<PdfAsyncJob>();
+            let _ = std::thread::Builder::new()
+                .name("lumen-win-pdf-mta".to_string())
+                .spawn(move || {
+                    let _com = ComGuard::init();
+                    let mut doc_cache: BoundedLru<String, CachedPdfDoc> =
+                        BoundedLru::new(PDF_DOC_LRU_CAPACITY);
+                    while let Ok(job) = rx.recv() {
+                        let rendered = if let Some(cached) = doc_cache.get_mut(&job.doc_token)
+                            && let Some(doc) = cached.doc.as_ref()
+                        {
+                            let total = doc.PageCount().unwrap_or(0) as usize;
+                            if job.page >= 1 && job.page <= total {
+                                render_pdf_page_from_doc(doc, job.page).map(|(png, _, _)| png)
+                            } else {
+                                None
+                            }
+                        } else if let Some(cached) = open_cached_pdf_doc(&job.source) {
+                            let png = cached.doc.as_ref().and_then(|doc| {
+                                let total = doc.PageCount().unwrap_or(0) as usize;
+                                if job.page >= 1 && job.page <= total {
+                                    render_pdf_page_from_doc(doc, job.page).map(|(png, _, _)| png)
+                                } else {
+                                    None
+                                }
+                            });
+                            let _evicted = doc_cache.insert(job.doc_token, cached);
+                            png
+                        } else {
+                            None
+                        };
+                        (job.on_complete)(rendered);
+                    }
+                });
+            tx
+        })
+    }
+
+    pub(super) fn enqueue_pdf_page_render(
+        doc_token: String,
+        source: PdfSourceBacking,
+        page: usize,
+        on_complete: Box<dyn FnOnce(Option<Vec<u8>>) + Send>,
+    ) {
+        let tx = pdf_mta_worker_tx();
+        if let Err(mpsc::SendError(job)) = tx.send(PdfAsyncJob {
+            doc_token,
+            source,
+            page,
+            on_complete,
+        }) {
+            (job.on_complete)(None);
+        }
+    }
 
     enum ComGuard {
         OwnedMta,
@@ -1164,5 +1361,39 @@ pub(super) mod win_native {
             None
         })
         .flatten()
+    }
+}
+
+#[cfg(test)]
+mod lru_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_lru_promotes_hits_and_evicts_least_recently_used() {
+        let mut lru: BoundedLru<String, usize> = BoundedLru::new(PDF_DOC_LRU_CAPACITY);
+        assert_eq!(PDF_DOC_LRU_CAPACITY, 3);
+
+        assert_eq!(lru.insert("doc-a".to_string(), 1), None);
+        assert_eq!(lru.insert("doc-b".to_string(), 2), None);
+        assert_eq!(lru.insert("doc-c".to_string(), 3), None);
+        assert_eq!(lru.len(), 3);
+
+        // Access doc-a so it becomes most-recently-used; doc-b is now LRU.
+        assert_eq!(lru.get_mut(&"doc-a".to_string()).copied(), Some(1));
+
+        // Inserting doc-d evicts doc-b (not doc-a).
+        let evicted = lru.insert("doc-d".to_string(), 4);
+        assert_eq!(evicted, Some(("doc-b".to_string(), 2)));
+        assert_eq!(lru.len(), 3);
+        assert!(lru.get_mut(&"doc-b".to_string()).is_none());
+        assert_eq!(lru.get_mut(&"doc-a".to_string()).copied(), Some(1));
+        assert_eq!(lru.get_mut(&"doc-c".to_string()).copied(), Some(3));
+        assert_eq!(lru.get_mut(&"doc-d".to_string()).copied(), Some(4));
+
+        // Re-inserting an existing key replaces it without growing beyond capacity.
+        let replaced = lru.insert("doc-c".to_string(), 33);
+        assert_eq!(replaced, Some(("doc-c".to_string(), 3)));
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.get_mut(&"doc-c".to_string()).copied(), Some(33));
     }
 }

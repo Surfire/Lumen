@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: Lumen.Lumen
+PackageVersion: 0.10.0
+PackageLocale: en-US
+Publisher: Lumen
+PublisherUrl: https://github.com/Surfire/Lumen
+PublisherSupportUrl: https://github.com/Surfire/Lumen/issues
+Author: Surfire
+PackageName: Lumen
+PackageUrl: https://github.com/Surfire/Lumen
+License: MIT
+LicenseUrl: https://github.com/Surfire/Lumen/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Surfire
+CopyrightUrl: https://github.com/Surfire/Lumen/blob/main/LICENSE
+ShortDescription: Fast native Rust file & document search launcher with Quick Switch, selection translation, snippets, and built-in AI Agent.
+Description: |-
+  Lumen is an open-source, subscription-free Windows launcher powered by a native Rust search engine and lightweight WebView2 UI.
+  It brings sub-millisecond incremental full-disk and Pinyin file search, Open/Save dialog Quick Switch folder jumping, cross-app selection translation and Q&A, a built-in Personal AI Agent with MCP and Skills, an independent snippets library, clipboard history, window management, and quantized hybrid semantic/image search while strictly protecting cloud-only OneDrive/File Provider placeholders from unwanted hydration.
+Moniker: lumen
+Tags:
+  - search
+  - launcher
+  - productivity
+  - quick-switch
+  - local-ai
+  - ai-agent
+  - ocr
+  - clipboard
+  - utilities
+ReleaseNotesUrl: https://github.com/Surfire/Lumen/releases/tag/v0.10.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

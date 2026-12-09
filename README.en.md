@@ -5,8 +5,8 @@
 <h1 align="center">Lumen</h1>
 
 <p align="center">
-  <strong>Everything-speed whole-disk search, zero-cloud local file RAG, and battery-quiet offline AI — on macOS &amp; Windows.</strong><br>
-  One shared Rust index core wrapped in true native OS shells (AppKit/SwiftUI on macOS, Win32/WebView2 on Windows)—unifying ~1 ms search across 1.6M+ files, grounded local folder RAG (Markdown rendering + clickable PDF page jumps), 8GB Low-RAM mode, 8 native languages, instant <code>s:</code>/<code>m:</code> filters, Open/Save Quick Switch, and Windows Explorer Space QuickLook with zero subscriptions.
+  <strong>Everything-speed whole-disk search + Personal AI Agent (v0.10.0) — 100% open source on macOS &amp; Windows.</strong><br>
+  One shared Rust incremental core wrapped in true native OS shells (AppKit/SwiftUI on macOS, Win32/WebView2 on Windows)—unifying ~1 ms typo-tolerant search across 1.6M+ files, quantized hybrid BM25/Dense RAG, built-in <code>ai</code> Personal Agent (Memory, Skills, MCP &amp; diff approvals), multi-file AI handoff, Open/Save Quick Switch, Windows Explorer Space QuickLook, and signed mirror auto-updates with zero subscriptions.
 </p>
 
 <p align="center">
@@ -67,11 +67,12 @@
 
 | Try doing this | What Lumen does immediately |
 | :--- | :--- |
-| Type `Q4 plan pdf`, `report s:>10mb m:week`, or `vsc` | Multi-keyword search + pinyin/initials, app abbreviations, and **0.28–0.42 ms** `s:` (size) / `m:` (modified) filters with live autocomplete |
-| Press `Tab` on a folder &amp; type `qa summarize this` | **Zero-Cloud Local RAG**: Grounded Q&amp;A over local docs or scanned/image folder inventory with **Markdown rendering** and clickable **`[1] P.12`** PDF jumps |
+| Type `Q4 plan pdf`, `nf`, `docment`, or `report s:>10mb m:week` | Multi-keyword, pinyin/initials, camelCase acronyms, 1-char typo tolerance, **0.13–0.29 ms** live incremental index patching, and `s:`/`m:` autocomplete filters |
+| Type `ai summarize these files` or ask a natural question | **Built-in Personal Agent 2.0 (`qa` compatible)**: Fast inline Markdown Q&amp;A with clickable `[1] P.12` PDF jumps; press `⌘↵` / `Ctrl+↵` or trigger file edits/shell commands to escalate into the persistent AI window with Sessions, `MEMORY.md`, `SKILL.md`, and pure-Rust MCP tools |
+| Multi-select search hits (`⇧↓` / `Ctrl+Click`) → `⇧⌘A` / `Ctrl+Shift+A` | Pick multiple local files or folders directly from search results and hand them straight to the AI Assistant window as `@filename` context |
+| Select text or files anywhere &amp; press your hotkey | Empty bar surfaces **`⌘1`–`⌘4` / `Ctrl+1`–`Ctrl+4`** quick action pills (Translate / Ask AI / Summarize / Save Snippet, or Ask/Summarize selected files) across native apps, browsers, and Antigravity / VS Code; `⌘↵` / `Ctrl+↵` replaces editable text in place |
 | Summon Lumen inside an Open / Save dialog | **Quick Switch**: Pins active Finder / Explorer folders and lets you fuzzy-jump to any folder without overwriting the Save filename |
-| Select text anywhere &amp; type `tr` or `qa` | Auto-attaches active selection (native / Edge &amp; Chrome / Electron &amp; Antigravity) or **60s-fresh** clipboard text; `⌘↵` / `Ctrl+↵` replaces in-place, `⌘⇧⌫` clears context |
-| Press `Tab` on a folder or type `kh quote` | Drill down multi-level folder breadcrumbs (space-safe) or filter by project alias; `⌘K` / `Ctrl+K` supports **Open in AI Tools (Desktop & CLI)**, copying/dragging out resident files, Terminal, and Windows `Ctrl+Shift+Enter` Run as Admin |
+| Press `Tab` on a folder or type `kh quote` | Drill down multi-level folder breadcrumbs (space-safe) or filter by project alias; `⌘K` / `Ctrl+K` supports **Open in AI Tools (Desktop &amp; CLI)**, copying/dragging out resident files, Terminal, and Windows `Ctrl+Shift+Enter` Run as Admin |
 | Press `Space` in Windows File Explorer | **Windows-Exclusive QuickLook** (toggleable): macOS-style instant Space preview for images, streaming video, code, Office docs, and continuous PDFs |
 | Type a snippet alias (`ribao` / `sig`) | Dedicated permanent Snippets expand `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}`; **1-click preview import** from Alfred &amp; Raycast |
 | Type `win`, `cb`, or `img sailboat` | Orientation-aware window tiling with batch restore, private image/file clipboard history with rich previews, and 100% offline image search |
@@ -87,7 +88,9 @@
 | **`Ctrl+Shift+Enter`** (Windows) | **Run as Administrator** on demand for apps and local executables/scripts (Lumen stays zero-UAC; cloud placeholders blocked) |
 | **Drag Header / Double-Click Reset** | Drag the search bar on both macOS & Windows with **per-monitor position memory**, double-click header margin to reset the active display, and drag resident file rows directly into other apps |
 | **`tr:zh Text`** / bare **`tr`** with selection | Streaming inline translation; `↩` copies result, and **`⌘↵` / `Ctrl+↵`** replaces editable frontmost text in place |
-| **`qa Question`** / scoped **`Tab` → `qa`** | Grounded local or custom AI Q&amp;A with **Markdown rendering** (copies clean raw Markdown); folder/file scopes attach zero-hydration citations with clickable `[1] P.12` PDF preview jumps |
+| **`ai Question`** (`qa` / `问` alias) | **Personal Agent 2.0 &amp; Local RAG**: Fast inline block Markdown with clickable `[1] P.12` PDF jumps; **`⌘↩` / `Ctrl+↩`** promotes to persistent AI window (Sessions, `MEMORY.md`, `SKILL.md`, MCP &amp; diff approvals) |
+| **`⇧↓`/`Shift+↑↓` · `Ctrl+Click` · `⇧⌘A`/`Ctrl+Shift+A`** | Multi-select local files/folders in search results (Windows also supports `Shift+Click` &amp; `Ctrl+Space`) and send directly to the AI Assistant window |
+| **`⌘1`–`⌘4` / `Ctrl+1`–`Ctrl+4`** | One-key empty-bar context actions when text or files are captured (Translate / Ask AI / Summarize / Save Snippet, or Ask/Summarize files) |
 | **`s:>10mb`** / **`m:week`** | Sub-millisecond in-memory file size (`size:`) and modified-time (`modified:today/week/7d`) filters with `Tab`-completable hint pills |
 | **`⌘⇧⌫` / `Ctrl+Shift+Backspace`** | Strip attached context while keeping typed text intact (marked handled so the same clipboard copy never resurrects) |
 | **`img query`** | Explicit cross-modal offline image &amp; semantic document search (top image matches also surface automatically from the main bar) |
@@ -101,8 +104,8 @@
 
 ## Six Everyday Workflows Solved in One Bar
 
-### 01 · Whole-Disk ~1 ms Lookup Without Fighting Spotlight (v0.9.1 Dual-Platform Parity)
-- **~1 ms Across 1.67M Files &amp; Built for 8GB Laptops**: Say goodbye to Spotlight's `mds` stalls. With `x86_64` AVX2/F16C/FMA SIMD and 3 adaptive RAM tiers, **500K files fit inside 70.1 MiB (0.36 ms p50)** on macOS and **42.6 MiB (0.93 ms p50)** on Windows 11, while 1,667,692 real disk items fit in **144.7 MiB** (pinyin initials **0.79 ms**).
+### 01 · Whole-Disk ~1 ms Incremental Lookup Without Fighting Spotlight (v0.10.0 Core Upgrade)
+- **~1 ms Across 1.67M Files &amp; 0.13–0.29 ms Live Incremental Patching**: Shared Rust core crates (`lumen-domain`/`lumen-net`/`lumen-preview`) add SQLite `item_delta` incremental patching (`disk_fallbacks == 0`), a persistent `SearchPool`, camelCase/underscore acronym hits, 1-char Myers typo tolerance, and a **2.51× faster** zero-JSON binary FFI hot path. **500K files fit inside 70.1 MiB (0.36 ms p50)** on macOS and **42.6 MiB (0.93 ms p50)** on Windows 11, while 1,667,692 real disk items fit in **144.7 MiB** (pinyin initials **0.79 ms**).
 - **Sub-Millisecond Structured Filters &amp; Built-In Pinyin**: Zero extra `stat()` calls power **0.28–0.42 ms** `s:` / `m:` filtering with autocomplete hints, paired with full pinyin/initials, shorthand aliases (`vsc`, `ps`, `wx`), and hashed local usage affinity.
 - **Inspect Any Format Before Opening It**: Press **`⌘Y` / `Ctrl+Y`** for inline preview or **`Space`** for an adaptive floating window—rendering offline Markdown (local images &amp; light/dark media, never hanging on external badges), lock-free cancellable Word/RTF (zero blank stalls on rapid switching), multi-sheet Excel tabs, code, and PDFs (amber-highlighted match pages on macOS, **continuous scrollable &amp; zoomable viewer** on Windows). Windows also brings **Explorer Space QuickLook** (images, streaming video, code, Office, PDF—toggleable in Settings).
 - **True Native Shells &amp; 8 Native Languages (Zero Electron)**: `AppKit / SwiftUI` + `FSEvents` on macOS 14+; `Win32 + WebView2` + `ReadDirectoryChangesW` (auto zero-UAC NTFS MFT acceleration + portable `portable.flag`) on Windows 11/10. Ships in **English, Simplified/Traditional Chinese, Japanese, Korean, French, German, and Spanish** across UI and Windows installer.
@@ -120,10 +123,10 @@
 - **Stored Safely Apart From Clipboard History**: Manage daily updates, email signatures, SQL snippets, and boilerplate replies inside **Settings → Snippets**, saved independently with automatic legacy migration.
 - **Aliases, Live Previews & Dynamic Variables**: Trigger by short alias (`ribao`, `sig`), preview expanded output inline, optionally pin top snippets on an empty bar, and inject single-pass `{{date}}`, `{{time}}`, `{{datetime}}`, and `{{clipboard}}` variables.
 
-### 05 · Zero-Cloud Local File RAG, Visual Search &amp; Battery-Quiet Engine
-- **Local Folder RAG + Markdown Rendering + Clickable PDF Citations**: Tab into any folder (even unindexed) or select local files and run `qa <question>`—retrieving local excerpts in **0.11–0.22 ms** or automatically generating a zero-hydration directory inventory for scanned PDFs/photo folders. Answers render cleanly as **Markdown** (headings, bold, code blocks, tables, highlighted `[1]` citations; copying preserves raw Markdown), and clicking `[1] file.pdf · P.12` jumps straight to that PDF page while blocking cloud downloads and credential files.
-- **1-Click Built-In Gemma 2 or Local `oMLX` / `Ollama`**: Region-aware mirror selection (HuggingFace / **HF-Mirror**, offline import, and Windows GPU/RAM hardware recommendations) sets up **Gemma 2** text &amp; image search (Metal / Vulkan &amp; AVX2) in one click, or points semantic search and `tr`/`qa` to local `127.0.0.1` **oMLX / Ollama** endpoints.
-- **Visual Search + All-Day Battery Silence**: Run `img query` to find screenshots by description. Zero-polling OS power &amp; thermal observers (macOS `PowerStateMonitor`, Windows `WM_POWERBROADCAST` + `EcoQoS`) plus targeted unreadable-directory backoff cut idle watcher CPU by **~265×** (`0%` steady-state idle on both OSes).
+### 05 · Personal Agent 2.0, Quantized Hybrid RAG &amp; Battery-Quiet Engine
+- **Cross-Platform Personal Agent 2.0 (`ai`, `qa`-compatible)**: Persistent standalone AI window (FTS5 Sessions + editable `MEMORY.md` + portable `SKILL.md` + pure-Rust Stdio/HTTP MCP bridge), tiered approvals (`Auto Safe` / `Auto All` / `Ask`) with per-risk `AllowSession`, automatic file backups + 1-click restore, `sudo`/UAC terminal handoff, Anthropic/OpenAI Prompt Caching, thinking-level selector, and multi-file handoff straight from search results.
+- **Quantized ANN Hybrid RRF + Zero-Cloud Local RAG**: Two-stage `QuantizedMatrix` vectors (**872 B/vector**, **43.2% less RAM** than `f16`, **`>= 98%` Top-10 recall**) power hybrid BM25 + Dense RRF fusion across `Mode::All` and local folder RAG, rendered as native block syntax-highlighted Markdown with clickable `[1] file.pdf · P.12` PDF jumps while enforcing `SF_DATALESS` and credential boundaries.
+- **1-Click Gemma 2, Local `oMLX`/`Ollama` &amp; Signed Mirror Auto-Updates**: Region-aware mirror setup (HuggingFace / **HF-Mirror**), local `127.0.0.1` **oMLX / Ollama** support, and ECDSA P-256 + SHA-256 verified auto-updates with automatic CDN mirror fallback—while zero-polling power/thermal monitors and EcoQoS cut idle watcher CPU by **~265×** (`0%` steady idle on both OSes).
 
 ### 06 · 1-Click Migration &amp; Built-In Daily Utilities
 - **Migrate From Alfred &amp; Raycast With Preview Confirmation**: Built-in `src/migrate.rs` parses Alfred `.alfredsnippets`/Web Searches, Raycast Snippets/Quicklinks/Scripts, and secret-free `LumenConfigBundle` exports—previewing exact item counts before importing.
@@ -214,6 +217,8 @@
 | **Whole-Disk Filename Lookup** | **1,667,692 real disk items** | Pinyin initials **0.79 ms** · Chinese 2-char **0.85–0.93 ms** · Empty miss **1.75 ms** | Instant keystroke response inside **144.7 MiB** RAM |
 | **v0.9 8GB Low-RAM Cross-OS** | **500,000 files (`8gb` tier)** | macOS **70.1 MiB / 0.36 ms** · Windows 11 `x64` **42.6 MiB / 0.93 ms** (AVX2) | 100% Top-20 recall on 8GB laptops |
 | **Structured Filters &amp; Local RAG** | **100K files / 200 bilingual docs** | `s:`/`m:` filters **0.28–0.42 ms** · Local RAG recall **0.11–0.22 ms** | Zero `stat()`, zero cloud pulls |
+| **v0.10 Live Incremental Patch &amp; Binary FFI** | **1M+ hot index / IPC hot path** | In-place delta patch **0.13–0.29 ms** (`disk_fallbacks == 0`); binary FFI **2.51× faster** | Zero write stalls; camelCase &amp; 1-char typo hits |
+| **v0.10 Quantized ANN Hybrid Vectors** | **768d vectors (1-bit + i8)** | **872 B/vector** (**43.2% less RAM** vs `f16`), **`>= 98%`** Top-10 recall + BM25/Dense RRF | `1.76×–3.5×` more semantic capacity in same RAM |
 | **Large-Scale Vector Scoring** | **699,050 × 768 vectors** | **5.65 ms** median (**38× faster**), vector RAM halved to **1,024 MiB** | Millisecond semantic recall at scale |
 | **v0.9 Battery &amp; Idle Efficiency** | **20 GB / 1.7M-item live DB** | Watcher idle CPU cut **~265×** (`0%` steady); `IDLEW` `491 → 14`; cold `status` **1.37s** | Silent `0%` steady idle on macOS &amp; Windows |
 

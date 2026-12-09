@@ -30,7 +30,10 @@
 | **展开上下文动作菜单** | `⌘K` | `Ctrl+K` 或 `Alt+↩` | **在 AI 工具中打开…（桌面端 & CLI）**、复制文件实体、终端打开、打开方式、所在目录搜索、置顶应用等 |
 | **以管理员身份运行** | — | `Ctrl+Shift+↩` | Windows 按需提权启动应用与本地可执行文件/脚本（Lumen 保持零 UAC，拦截纯云端占位） |
 | **直接拖出文件到外部应用** | 拖动结果行 | 拖动结果行（`>=6px`） | 双端常驻本地文件均可直接拖入聊天/邮件/IDE（严守云占位零回源） |
-| **开关右侧内嵌预览** | `⌘Y` | `Ctrl+Y` | macOS 开启后锁定 `860pt` 宽度并随选中项自动跟随 |
+| **开关右侧内嵌预览** | `⌘Y` | `Ctrl+Y` | macOS 开启后锁定 `960pt` `40/60` 无缝玻璃预览并随选中项自动跟随 |
+| **多选文件 / 文件夹用于 AI 问答** | `⇧↓` / `⇧↑` / 点击勾选框 | `Shift+↓` / `Shift+↑` / `Ctrl+点击` / `Shift+点击` / `Ctrl+Space` / 勾选框 | 批量勾选多个本地文件或文件夹（严守云占位拦截） |
+| **将已选文件送入 AI 助手窗口** | `⇧⌘A` | `Ctrl+Shift+A` | 自动带入 `@filename` 草稿与文件上下文进入持久 AI 窗口 |
+| **划词 / 选文件空态快捷动作** | `⌘1`–`⌘4` | `Ctrl+1`–`Ctrl+4` | 呼出空态一键触发翻译 / 问 AI / 总结要点 / 存为短语（或用选中文件问 AI/总结） |
 | **开关独立悬浮预览窗** | `空格`（浏览列表时） | `空格`（浏览列表时） / `F4` / `Ctrl+Shift+Space` | 打字时空格正常上屏，浏览列表时触发预览 |
 | **资源管理器直接按空格预览** | macOS 系统原生 | `空格`（桌面 / 文件资源管理器） | Windows 独享，设置中可一键开关 |
 | **PDF 预览缩放（Windows）** | 捏合 / 窗口自适应 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 连续多页滚动 PDF 预览缩放 |
@@ -47,7 +50,7 @@
 | :--- | :--- | :--- |
 | **`?` / `？`** | 浏览全部内置指令、`s:`/`m:`/`kind:`/`ext:` 筛选入口、自定义快捷链接与分屏动作（空面板底栏可直点） | `?`、`？` |
 | **`tr` / `译` / `translate` / `翻译`** | 流式翻译（自动中英互译或指定 12 种语言） | `tr:en 产品发布`、`译日 早上好`、划词后直敲 `tr` |
-| **`qa`** | 即时流式问答 & **本地目录 RAG 溯源问答**（Markdown 排版 + `[1]` 直跳 PDF 原页） | `qa 用 Rust 怎么写原子写入`、`Tab` 进文件夹后输 `qa 违约金怎么算？` |
+| **`ai` / `qa` / `问`** | **个人 AI 助手（Personal Agent 2.0）与本地目录 RAG**（只读快答留在卡片、`⌘↩`/`Ctrl+↩` 升入持久化 AI 窗口，支持会话/记忆/技能/MCP 与审批 Diff） | `ai 帮我总结这个目录`、`qa 用 Rust 怎么写原子写入`、`Tab` 进文件夹后输 `ai 违约金怎么算？` |
 | **`img`** | 100% 离线自然语言以文搜图 | `img 红色帆船`、`img 白板架构图` |
 | **`cb` / `clip`** | 打开私密剪贴板历史（支持关键词过滤） | `cb`、`cb 合同` |
 | **`win`**（Windows 亦支持 `分屏`/`窗口`） | 自适应分屏、自定义比例分屏与一键恢复 | `win auto`、`win 21`、`win 70:30`、`win restore` |
@@ -64,30 +67,31 @@
 
 ---
 
-## 三、macOS 与 Windows 双端能力对照（v0.9.1）
+## 三、macOS 与 Windows 双端能力对照（v0.10.0）
 
-| 能力模块 | macOS (`v0.9.1`) | Windows (`v0.9.1`) |
+| 能力模块 | macOS (`v0.10.0`) | Windows (`v0.10.0`) |
 | :--- | :--- | :--- |
-| Rust SoA 全盘/拼音秒搜 & 8 GB 低内存档 | ✅ 50 万仅 `70.1 MiB`（`0.36 ms`） | ✅ 50 万仅 `42.6 MiB`（`0.93 ms`，AVX2 SIMD） |
-| 搜索框自由拖动、按屏独立记忆 & 原生毛玻璃质感 | ✅ `NSVisualEffectView` + 按屏记忆与双击归位 | ✅ **Win11 Acrylic / Mica** + 按屏记忆与双击归位 |
+| Rust 增量热索引、驼峰/拼写容错与 8 GB 低内存档 | ✅ `0.13–0.29 ms` 增量热补丁 + 二进制 FFI（`2.51×`） | ✅ `0.13–0.29 ms` 增量热补丁 + AVX2（50 万仅 `42.6 MiB`） |
+| Personal Agent 2.0（`ai` 独立窗口 / 记忆 / 技能 / MCP） | ✅ 原生 SwiftUI 窗口 + 块级高亮 Markdown + 审批 Diff | ✅ 共享 WebView2 独立窗口 + 块级高亮 Markdown + 审批 Diff |
+| 量化 ANN 混合 RRF 本地 RAG & 多选文件直通 AI | ✅ `872 B/条` 量化向量 + `⇧↓`/`⇧⌘A` 多选 + `⌘1`–`⌘4` 快捷胶囊 | ✅ `872 B/条` 量化向量 + `Ctrl/Shift+点击`/`Shift+↑↓`/`Ctrl+Shift+A` + `Ctrl+1`–`4` |
+| 全新安装 3 步轻引导、微动效与原生质感 | ✅ `LumenTheme`/`LumenMotion` + `960pt` 40/60 玻璃预览 | ✅ `tokens.css` 统一微动效 + Win11 Acrylic/Mica + 5s 空闲休眠 |
 | 在 AI 工具中打开（桌面端 & CLI）& 直接拖出文件 | ✅ 懒加载二级菜单 + `.onDrag` 文件拖出 | ✅ 懒加载二级菜单（`-EncodedCommand`）+ OLE `DoDragDrop` 拖出 |
 | 自定义 Web 快捷链接、置顶应用 & 配置包迁移 | ✅ 完整支持 + 预览确认迁移 | ✅ **完整支持** + 跨端 `quicklinks` 双向迁移 |
 | `Tab` 多层目录作用域、`s:`/`m:` 亚毫秒过滤补全 & 项目别名 | ✅ 支持（`0.28–0.42 ms`） | ✅ 支持（`0.28–0.42 ms`） |
-| 零云端本地目录 RAG `qa`、Markdown 渲染 & `[1]` PDF 直跳 | ✅ 原生 `NSTextView` Markdown + 扫描件清单兜底 | ✅ WebView2 纯 DOM Markdown + 扫描件清单兜底 |
-| 8 语原生界面 & Alfred / Raycast 一键搬家 | ✅ 8 语零回退 + 预览确认迁移 | ✅ 8 语界面 + 8 语安装向导 + 无密钥包迁移 |
+| 8 语原生界面 & 免代理 ECDSA P-256 签名镜像更新 | ✅ `CryptoKit.P256` + `setup-local-signing.sh` 保留授权 | ✅ Win32 CNG `BCryptVerifySignature` + 8 语零 UAC 安装向导 |
 | 电池模式静音降耗（`0%` 稳态空闲 CPU） | ✅ 零轮询 `PowerStateMonitor`（空闲 CPU 降 ~265×） | ✅ `WM_POWERBROADCAST` + `EcoQoS`（稳态 `0%`） |
-| 内嵌预览 (`⌘Y`/`Ctrl+Y`) & 独立悬浮预览 | ✅ 持续 `860pt` 无抖动预览 + PDFKit / WebKit | ✅ WebView2 沙盒 + 连续滚动缩放 PDF + 无锁 Word |
+| 内嵌预览 (`⌘Y`/`Ctrl+Y`) & 独立悬浮预览 | ✅ `960pt` 无抖动预览 + PDFKit / WebKit | ✅ WebView2 沙盒 + 连续滚动缩放 PDF + 无锁 Word |
 | 文件管理器空格 QuickLook | 系统原生自带 | ✅ **Windows 独享**（含 Win11 标签页 & RDP 兼容） |
 | 打开/保存文件弹窗 Quick Switch | ✅ 支持（含沙盒文件弹窗） | ✅ 支持（`IFileDialog` / `#32770` + Win11 标签页） |
-| 划词直通（含 Electron）& 60s 剪贴板 & 原位替换 | ✅ AX 辅助树 + `⌘↩` 原位替换 | ✅ UIA + Chromium 唤醒 + `Ctrl+↩` 原位替换 |
+| 划词直通（含 Electron/Antigravity）& 60s 剪贴板 & 原位替换 | ✅ AX 双属性唤醒 + `SystemWide` + 深度 BFS + `⌘↩` 替换 | ✅ UIA 64 跳 + `FindAll` 嵌套 WebView 文档 + `Ctrl+↩` 替换 |
 | 独立常用短语库（含 `{{date}}` 等变量） | ✅ 支持 | ✅ 支持 |
 | 私密剪贴板历史（`cb`） | ✅ 支持 | ✅ 支持（含图片缩略图与文件列表） |
 | 智能分屏 `win` 与自定义比例 | ✅ 支持 | ✅ 支持（每显示器 DPI + UIPI 安全跳过） |
 | 翻译 `tr` / 本地 Gemma 2 & `oMLX`/`Ollama` | ✅ Metal GPU + 温控节流 + 地区自动选源 | ✅ Vulkan GPU / CPU AVX2 + 硬件推荐 + 离线导入 |
-| 本地离线图像 OCR | ✅ Apple Vision OCR | ✅ WinRT `Windows.Media.Ocr` |
+| 本地离线图像 OCR | ✅ Apple Vision OCR（常驻 `--batch` 池） | ✅ WinRT `Windows.Media.Ocr` |
 | 多浏览器书签检索 | Chrome / Canary / Edge / Brave / Arc / Vivaldi / Dia / **Safari** | Chrome / Canary / Edge / Brave / Arc / Vivaldi / **Firefox** |
 | 本地可执行脚本（`@lumen.*`） | ✅ 任意可执行脚本 | ✅ `.ps1` / `.cmd` / `.bat` |
-| 平台专属扩展 | **Apple 快捷指令**、**条件式完全磁盘权限引导**、**通讯录 / 日历 / 提醒事项**（默认关闭） | **以管理员身份运行**（`Ctrl+Shift+↩`）、**免注册表便携版**（`portable.flag`）、**默认零 UAC NTFS MFT 加速**、**资源管理器空格 QuickLook** |
+| 平台专属扩展 | **Apple 快捷指令**、**通用设置系统权限中心**、**通讯录 / 日历 / 提醒事项**（默认关闭） | **以管理员身份运行**（`Ctrl+Shift+↩`）、**免注册表便携版**（`portable.flag`）、**默认零 UAC NTFS MFT 加速**、**资源管理器空格 QuickLook** |
 
 ---
 

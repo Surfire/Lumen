@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use lumen::agent::shell::run_controlled_shell;
 use lumen::{
     Scope,
     agent::{
@@ -13,7 +15,7 @@ use lumen::{
         provider::{
             HybridHttpTransport, normalize_provider_endpoint, stream_model_turn_with_cache_key,
         },
-        shell::{Utf8StreamDecoder, run_controlled_shell},
+        shell::Utf8StreamDecoder,
         tools::{
             fs::{apply_prepared_write, execute_read_file, prepare_edit_file},
             mcp::{McpConfigFile, McpRegistry, McpServerConfig, call_mcp_tool, save_mcp_config},
@@ -1607,22 +1609,43 @@ for raw in sys.stdin:
     script
 }
 
+fn python_command() -> String {
+    #[cfg(windows)]
+    {
+        for candidate in ["python", "python3"] {
+            if std::process::Command::new(candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                return candidate.to_owned();
+            }
+        }
+        "python".to_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        "python3".to_owned()
+    }
+}
+
 #[test]
 fn stdio_and_http_mcp_client_discovery_call_timeout_and_approval_gating() {
     let tmp = TempDir::new("mcp-bridge");
     let script = write_mock_stdio_mcp_script(&tmp.0);
     let agent_home = tmp.0.join("agent");
     fs::create_dir_all(&agent_home).unwrap();
+    let py = python_command();
 
     // 1. Default trust_readonly_hint=false: BOTH echo_ro and mutate_op MUST be L2!
-    let cfg_path = save_mcp_config(
+    let _cfg_path = save_mcp_config(
         &agent_home,
         &McpConfigFile {
             servers: vec![McpServerConfig {
                 name: "localmcp".to_owned(),
                 enabled: true,
                 transport: Some("stdio".to_owned()),
-                command: Some("python3".to_owned()),
+                command: Some(py.clone()),
                 args: vec![script.to_string_lossy().into_owned()],
                 env: BTreeMap::new(),
                 cwd: None,
@@ -1638,7 +1661,7 @@ fn stdio_and_http_mcp_client_discovery_call_timeout_and_approval_gating() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(&_cfg_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "mcp_servers.json must be written with 0o600");
     }
 
@@ -1669,7 +1692,7 @@ fn stdio_and_http_mcp_client_discovery_call_timeout_and_approval_gating() {
                 name: "localmcp".to_owned(),
                 enabled: true,
                 transport: Some("stdio".to_owned()),
-                command: Some("python3".to_owned()),
+                command: Some(py),
                 args: vec![script.to_string_lossy().into_owned()],
                 env: BTreeMap::new(),
                 cwd: None,

@@ -192,6 +192,7 @@
     onboardingDesktop: true,
     onboardingAiPreset: "later",
     selectedFilePaths: [],
+    multiSelectAnchorIndex: -1,
   };
 
   let isComposing = false;
@@ -355,7 +356,6 @@
       row &&
       row.kind === "file" &&
       row.path &&
-      !isFolderRow(row) &&
       row.availability !== "placeholder"
     );
   }
@@ -396,12 +396,32 @@
   function clearSelectedFilePaths() {
     if (state.selectedFilePaths.length === 0) return;
     state.selectedFilePaths = [];
+    state.multiSelectAnchorIndex = -1;
     renderMultiSelectBar();
     syncRowMultiSelectCheckboxes();
   }
 
+  function selectFileRange(fromIdx, toIdx) {
+    if (!Array.isArray(state.results) || state.results.length === 0) return;
+    const start = Math.max(0, Math.min(state.results.length - 1, Math.min(fromIdx, toIdx)));
+    const end = Math.max(0, Math.min(state.results.length - 1, Math.max(fromIdx, toIdx)));
+    let changed = false;
+    for (let i = start; i <= end; i++) {
+      const row = state.results[i];
+      if (isSelectableFileRow(row) && !hasSelectedFilePath(row.path) && state.selectedFilePaths.length < 32) {
+        state.selectedFilePaths.push(String(row.path));
+        changed = true;
+      }
+    }
+    if (changed) {
+      renderMultiSelectBar();
+      syncRowMultiSelectCheckboxes();
+    }
+  }
+
   function syncRowMultiSelectCheckboxes() {
     if (!dom.resultsList) return;
+    dom.resultsList.classList.toggle("has-multi-select", state.selectedFilePaths.length > 0);
     const rows = dom.resultsList.querySelectorAll(".result-row");
     rows.forEach((rowEl) => {
       const p = rowEl.dataset.filePath || "";
@@ -1512,6 +1532,9 @@
   function renderMultiSelectBar() {
     if (!dom.multiSelectBar) return;
     const count = state.selectedFilePaths.length;
+    if (dom.resultsList) {
+      dom.resultsList.classList.toggle("has-multi-select", count > 0);
+    }
     const visible =
       count > 0 &&
       !isAiStreamOpen() &&
@@ -1522,12 +1545,12 @@
     if (!visible) return;
 
     dom.multiSelectCount.textContent = t(
-      `已选 ${count} 个文件`,
-      `${count} ${count === 1 ? "file" : "files"} selected`
+      `已选 ${count} 项`,
+      `${count} ${count === 1 ? "item" : "items"} selected`
     );
     dom.multiSelectHint.textContent = t(
-      "Shift+↑↓ 连续勾选 · Ctrl+Shift+A 问 AI",
-      "Shift+↑↓ to select · Ctrl+Shift+A to ask AI"
+      "Ctrl/Shift+点击 或 Shift+↑↓ 多选 · Ctrl+Shift+A 问 AI",
+      "Ctrl/Shift+Click or Shift+↑↓ · Ctrl+Shift+A ask AI"
     );
     dom.multiSelectAskBtn.textContent = t("问 AI (Ctrl+Shift+A)", "Ask AI (Ctrl+Shift+A)");
     dom.multiSelectClearBtn.textContent = t("清空", "Clear");
@@ -1856,14 +1879,25 @@
       const checkBtn = document.createElement("button");
       checkBtn.type = "button";
       checkBtn.className = "row-check-btn" + (isMultiSelected ? " is-checked" : "");
-      checkBtn.title = t("勾选文件问 AI (Shift+↑↓)", "Select file for AI (Shift+↑↓)");
+      checkBtn.title = t(
+        "勾选用于 AI 问答 (Ctrl+点击 / Shift+↑↓)",
+        "Select for AI (Ctrl+Click / Shift+↑↓)"
+      );
       checkBtn.setAttribute("aria-label", checkBtn.title);
       checkBtn.setAttribute("aria-pressed", isMultiSelected ? "true" : "false");
       checkBtn.appendChild(createCheckSvg());
       checkBtn.addEventListener("mousedown", (ev) => ev.preventDefault());
       checkBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        toggleSelectedFilePath(row.path);
+        if (ev.shiftKey && state.multiSelectAnchorIndex >= 0) {
+          selectFileRange(state.multiSelectAnchorIndex, index);
+        } else {
+          toggleSelectedFilePath(row.path);
+          state.multiSelectAnchorIndex = index;
+        }
+      });
+      checkBtn.addEventListener("dblclick", (ev) => {
+        ev.stopPropagation();
       });
       badges.appendChild(checkBtn);
     }
@@ -1897,6 +1931,9 @@
     el.addEventListener("pointerdown", (ev) => {
       if (
         ev.button !== 0 ||
+        ev.ctrlKey ||
+        ev.shiftKey ||
+        ev.metaKey ||
         isQuickSwitchSynth ||
         row.kind !== "file" ||
         row.availability === "placeholder" ||
@@ -1913,7 +1950,7 @@
       };
     });
 
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (ev) => {
       if (Date.now() < suppressRowClickUntil) {
         return;
       }
@@ -1923,6 +1960,20 @@
         updateSelectedRowHighlight();
         postToHost({ type: "quick_switch_select", path: row.path, is_dir: true });
         return;
+      }
+      const prevIdx = state.selectedIndex;
+      if (selectableFile && ev && (ev.ctrlKey || ev.metaKey)) {
+        ev.preventDefault();
+        toggleSelectedFilePath(row.path);
+        state.multiSelectAnchorIndex = index;
+      } else if (selectableFile && ev && ev.shiftKey) {
+        ev.preventDefault();
+        const anchor =
+          state.multiSelectAnchorIndex >= 0 ? state.multiSelectAnchorIndex : prevIdx;
+        selectFileRange(anchor, index);
+        state.multiSelectAnchorIndex = anchor;
+      } else {
+        state.multiSelectAnchorIndex = index;
       }
       const delta = index - state.selectedIndex;
       if (delta !== 0) {
@@ -1945,7 +1996,16 @@
       postToHost({ type: "open_context_menu_at", index });
     });
 
-    el.addEventListener("dblclick", () => {
+    el.addEventListener("dblclick", (ev) => {
+      if (
+        ev &&
+        (ev.ctrlKey ||
+          ev.shiftKey ||
+          ev.metaKey ||
+          (ev.target && ev.target.closest && ev.target.closest(".row-check-btn")))
+      ) {
+        return;
+      }
       if (isQuickSwitchSynth) {
         postToHost({ type: "quick_switch_select", path: row.path, is_dir: true });
         return;
@@ -3459,6 +3519,7 @@
           state.results.length === 0
         ) {
           state.navigatedSelection = false;
+          state.multiSelectAnchorIndex = -1;
         }
         state.selectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
         state.panelMode = msg.panel_mode || "search";
@@ -4680,9 +4741,35 @@
       }
     }
 
-    // Multi-file range selection (Shift+ArrowDown / Shift+ArrowUp)
+    // Toggle multi-select on highlighted file/folder (Ctrl+Space)
     if (
-      (key === "ArrowDown" || key === "ArrowUp") &&
+      (e.code === "Space" || key === " ") &&
+      e.ctrlKey &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      !isOnboardingVisible() &&
+      state.results.length > 0
+    ) {
+      const curIdx = Math.max(0, Math.min(state.results.length - 1, state.selectedIndex));
+      const curRow = state.results[curIdx];
+      if (isSelectableFileRow(curRow)) {
+        e.preventDefault();
+        state.navigatedSelection = true;
+        toggleSelectedFilePath(curRow.path);
+        state.multiSelectAnchorIndex = curIdx;
+        return;
+      }
+    }
+
+    // Multi-file range selection (Shift+ArrowDown / Shift+ArrowUp)
+    const isArrowDown = key === "ArrowDown" || e.code === "ArrowDown";
+    const isArrowUp = key === "ArrowUp" || e.code === "ArrowUp";
+    if (
+      (isArrowDown || isArrowUp) &&
       e.shiftKey &&
       !e.ctrlKey &&
       !e.altKey &&
@@ -4695,11 +4782,14 @@
     ) {
       e.preventDefault();
       state.navigatedSelection = true;
-      const delta = key === "ArrowDown" ? 1 : -1;
+      const delta = isArrowDown ? 1 : -1;
       const curIdx = Math.max(0, Math.min(state.results.length - 1, state.selectedIndex));
       const nextIdx = Math.max(0, Math.min(state.results.length - 1, curIdx + delta));
       const curRow = state.results[curIdx];
       const nextRow = state.results[nextIdx];
+      if (state.multiSelectAnchorIndex < 0) {
+        state.multiSelectAnchorIndex = curIdx;
+      }
       if (isSelectableFileRow(curRow) && !hasSelectedFilePath(curRow.path)) {
         addSelectedFilePath(curRow.path);
       } else if (
@@ -4715,6 +4805,10 @@
         if (isSelectableFileRow(nextRow) && !hasSelectedFilePath(nextRow.path)) {
           addSelectedFilePath(nextRow.path);
         }
+        state.selectedIndex = nextIdx;
+        updateSelectedRowHighlight();
+        renderHeaderControls();
+        renderClipboardDetailPane();
         postToHost({ type: "move_selection", delta });
       }
       return;

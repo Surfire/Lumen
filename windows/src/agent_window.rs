@@ -108,11 +108,29 @@ struct AgentWindowInner {
     notify_msg: Cell<u32>,
     #[cfg(windows)]
     webview: RefCell<Option<crate::webview::WebViewHost>>,
+    #[cfg(windows)]
+    big_icon: Cell<isize>,
+    #[cfg(windows)]
+    small_icon: Cell<isize>,
     dark_mode: Cell<bool>,
     backdrop_active: Cell<bool>,
     ready: Cell<bool>,
     pending_messages: RefCell<Vec<HostToUi>>,
     title: RefCell<String>,
+}
+
+#[cfg(windows)]
+impl Drop for AgentWindowInner {
+    fn drop(&mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+        for raw in [self.big_icon.replace(0), self.small_icon.replace(0)] {
+            if raw != 0 {
+                unsafe {
+                    let _ = DestroyIcon(HICON(raw as *mut core::ffi::c_void));
+                }
+            }
+        }
+    }
 }
 
 /// Lazy-initialized, resizable Win32 + WebView2 host for Lumen AI Assistant.
@@ -291,9 +309,10 @@ pub fn launch_terminal_handoff(command: &str, cwd: Option<&str>) -> Result<()> {
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
+    use crate::icons::load_embedded_app_icon;
     use anyhow::Context;
     use std::sync::OnceLock;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC,
         MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
@@ -302,11 +321,11 @@ mod windows_impl {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect,
-        GetWindowLongPtrW, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO, PostMessageW,
-        RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_DPICHANGED,
-        WM_ERASEBKGND, WM_GETMINMAXINFO, WM_PAINT, WM_SETFOCUS, WM_SIZE, WNDCLASSW,
-        WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+        GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO,
+        PostMessageW, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+        SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE,
+        WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SIZE,
+        WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{HSTRING, PCWSTR};
 
@@ -322,17 +341,22 @@ mod windows_impl {
             return Ok(());
         }
         unsafe {
-            let hinst = GetModuleHandleW(None)?;
+            let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
             let class_h = HSTRING::from(LUMEN_AGENT_CLASS);
-            let wc = WNDCLASSW {
+            let app_icon_big = load_embedded_app_icon(false).unwrap_or_default();
+            let app_icon_small = load_embedded_app_icon(true).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(agent_wnd_proc),
-                hInstance: hinst.into(),
+                hInstance: hinst,
+                hIcon: app_icon_big,
+                hIconSm: app_icon_small,
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: PCWSTR(class_h.as_ptr()),
                 ..Default::default()
             };
-            let _ = RegisterClassW(&wc);
+            let _ = RegisterClassExW(&wc);
         }
         let _ = CLASS_REGISTERED.set(());
         Ok(())
@@ -416,6 +440,29 @@ mod windows_impl {
         let raw_ptr = Rc::as_ptr(inner) as isize;
         unsafe {
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
+        }
+
+        if let Some(big) = load_embedded_app_icon(false) {
+            inner.big_icon.set(big.0 as isize);
+            unsafe {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(big.0 as isize)),
+                );
+            }
+        }
+        if let Some(small) = load_embedded_app_icon(true) {
+            inner.small_icon.set(small.0 as isize);
+            unsafe {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(small.0 as isize)),
+                );
+            }
         }
 
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);

@@ -540,12 +540,12 @@ kbd {
 }
 
 .row-check-btn {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   padding: 0;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  border-radius: 999px;
+  border: 1.5px solid var(--muted);
+  background: transparent;
   color: transparent;
   display: inline-flex;
   align-items: center;
@@ -561,19 +561,25 @@ kbd {
 }
 
 .row-check-btn svg {
-  width: 12px;
-  height: 12px;
+  width: 11px;
+  height: 11px;
 }
 
 .result-row:hover .row-check-btn,
-.result-row.is-selected .row-check-btn,
+.result-row.is-selected .row-check-btn {
+  opacity: 0.85;
+}
+
+.results-list.has-multi-select .row-check-btn,
 .result-row.is-multi-selected .row-check-btn,
 .row-check-btn.is-checked {
   opacity: 1;
 }
 
 .row-check-btn:hover {
+  opacity: 1;
   border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .row-check-btn:active {

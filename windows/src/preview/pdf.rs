@@ -6,7 +6,7 @@ use super::cloud::{
 #[cfg(windows)]
 use super::cloud::{is_path_cloud_placeholder_or_disallowed, read_resident_bounded};
 #[cfg(windows)]
-use super::formats::{count_html_text_matches, parse_image_dimensions};
+use super::formats::parse_image_dimensions;
 use super::formats::{extract_query_needles, format_byte_size, highlight_text_to_html};
 use super::registry::{
     PreviewResourceRegistry, compute_image_viewport_height, generate_random_hex, wrap_and_register,
@@ -53,7 +53,7 @@ pub fn render_pdf_page_from_backing(source: &PdfSourceBacking, page: usize) -> O
 
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PdfRenderOutcome {
+pub(super) enum PdfRenderOutcome {
     Rendered {
         png_bytes: Vec<u8>,
         width: u32,
@@ -550,7 +550,7 @@ pub(super) mod win_native {
         Some(work())
     }
 
-    pub(super) fn render_pdf_page_png(
+    pub(in crate::preview) fn render_pdf_page_png(
         pdf_bytes: &[u8],
         requested_page: usize,
         matched_page: Option<usize>,
@@ -562,7 +562,7 @@ pub(super) mod win_native {
             .unwrap_or(PdfRenderOutcome::Unavailable)
     }
 
-    pub(super) fn render_pdf_file_page_png(
+    pub(in crate::preview) fn render_pdf_file_page_png(
         path: &Path,
         requested_page: usize,
         matched_page: Option<usize>,
@@ -583,7 +583,7 @@ pub(super) mod win_native {
         .unwrap_or(PdfRenderOutcome::Unavailable)
     }
 
-    pub(super) fn inspect_pdf_bytes_and_render_initial(
+    pub(in crate::preview) fn inspect_pdf_bytes_and_render_initial(
         pdf_bytes: &[u8],
         requested_page: usize,
         matched_page: Option<usize>,
@@ -602,7 +602,7 @@ pub(super) mod win_native {
         .unwrap_or(PdfInitOutcome::Unavailable)
     }
 
-    pub(super) fn inspect_pdf_file_and_render_initial(
+    pub(in crate::preview) fn inspect_pdf_file_and_render_initial(
         path: &Path,
         requested_page: usize,
         matched_page: Option<usize>,
@@ -1077,7 +1077,7 @@ pub(super) mod win_native {
         read_istream_bytes(&out_stream, MAX_ENCODED_IMAGE_BYTES)
     }
 
-    pub(super) fn process_image_with_wic(
+    pub(in crate::preview) fn process_image_with_wic(
         bytes: &[u8],
         expected_mime: &'static str,
     ) -> Option<(u32, u32, &'static str, Vec<u8>)> {

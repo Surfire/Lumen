@@ -19,6 +19,7 @@ use crate::translation::{list_models, test_provider};
 use crate::updater::{check_for_updates_for_channel, download_verified_installer};
 use lumen::Mode;
 use std::collections::HashSet;
+use std::sync::mpsc::Sender;
 
 impl ShellRuntime {
     pub(super) fn schedule_async_search(&self, job: AsyncSearchJob) {
@@ -649,6 +650,7 @@ impl ShellRuntime {
                 };
                 let quick_tx = tx.clone();
                 let agent_tx = self.agent_tx.clone();
+                let escalated_cb = Arc::new(AtomicBool::new(false));
                 let output_buf = Arc::new(Mutex::new(String::new()));
                 let cites_buf = Arc::new(Mutex::new(citations.clone()));
                 let p_name = provider.name.clone();
@@ -691,6 +693,7 @@ impl ShellRuntime {
                             ref session_id,
                             ..
                         } => {
+                            escalated_cb.store(true, Ordering::Release);
                             if let Ok(json) = serde_json::to_string(&ev) {
                                 let _ = agent_tx.send(AgentUiMsg::Escalate {
                                     session_id: session_id.clone(),

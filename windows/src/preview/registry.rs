@@ -17,6 +17,7 @@ use crate::webview::{PREVIEW_ORIGIN, UI_ORIGIN};
 use lumen_preview::ResolvedImageSource;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;

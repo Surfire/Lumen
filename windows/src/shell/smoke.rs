@@ -115,8 +115,8 @@ pub(super) fn run_smoke_with(
     let dpi_and_geometry = {
         #[cfg(windows)]
         {
-            let dpi_set = windows_host::enable_per_monitor_dpi();
-            let work = windows_host::cursor_monitor_work_area();
+            let dpi_set = super::runtime::enable_per_monitor_dpi();
+            let work = super::runtime::cursor_monitor_work_area();
             if work.2 <= work.0 || work.3 <= work.1 {
                 anyhow::bail!("invalid monitor work area: {work:?}");
             }

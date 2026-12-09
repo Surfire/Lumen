@@ -1,5 +1,7 @@
 use super::cloud::render_preview_with_synthetic_attrs;
 use super::formats::{render_word_xml_to_html_cancellable, sniff_raster_image_mime};
+#[cfg(windows)]
+use super::pdf::{PdfRenderOutcome, win_native};
 use super::pdf::{
     build_continuous_pdf_markup, compute_pdf_render_dimensions, compute_scaled_dimensions,
     resolve_pdf_target_page,

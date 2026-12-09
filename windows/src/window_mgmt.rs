@@ -4,7 +4,9 @@
 use anyhow::Context;
 use anyhow::{Result, bail};
 #[cfg(any(windows, test))]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 
 /// Minimum width (in physical pixels) enforced for flexible panes during reflow.
 pub const DEFAULT_MIN_WIDTH: i32 = 360;

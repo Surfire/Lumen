@@ -9,38 +9,22 @@ use crate::clipboard::{
     write_clipboard_text_with_seq,
 };
 use crate::engine::EngineEvent;
-use crate::gemma_runtime::{
-    GEMMA_MODEL_FILENAME, GEMMA_MODEL_SHA256, GEMMA_MODEL_SIZE, GEMMA_PROJECTOR_FILENAME,
-    GEMMA_PROJECTOR_SHA256, GEMMA_PROJECTOR_SIZE, GemmaMirror, download_verified_file,
-    import_offline_gemma_asset, install_verified_runtime_archive, model_download_url,
-    projector_download_url, runtime_archive_spec, verify_file_size_and_sha256,
-};
 use crate::hotkey::HotKeyRegistration;
 use crate::icons::load_embedded_app_icon;
-use crate::preview::hydrate_cloud_placeholder;
 use crate::protocol::{IndexStatusView, ScriptOutputView};
 use crate::quicklook::{
     QuickLookHook, resolve_quicklook_selected_path_for_tab, set_quicklook_floating_preview_state,
 };
-use crate::scripts::execute_script_with_selected_paths;
-use crate::search::{
-    apply_frecency_bonus, hit_to_row_with_options, plan_lane2_query, score_for_hit,
-};
 use crate::security::ensure_private_dir;
 use crate::selection::Win32SelectionAdapter;
 use crate::settings_window::SettingsWindow;
-use crate::translation::{list_models, test_provider};
 use crate::tray::{
     CMD_TRAY_CHECK_UPDATES, CMD_TRAY_QUIT, CMD_TRAY_REINDEX, CMD_TRAY_SETTINGS, CMD_TRAY_SHOW,
     CMD_TRAY_TRANSLATE, TrayController,
 };
-use crate::updater::{
-    check_for_updates_for_channel, download_verified_installer, launch_verified_installer,
-};
+use crate::updater::{check_for_updates_for_channel, launch_verified_installer};
 use crate::webview::{SharedWebViewEnvironment, WebViewConfig, WebViewHost};
-use lumen::Mode;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Condvar;
 use std::sync::atomic::AtomicIsize;
@@ -151,32 +135,32 @@ pub(super) enum PreviewWorkerMsg {
 }
 
 pub(super) struct AsyncSearchJob {
-    generation: u64,
-    state: QueryState,
-    lane1_rows: Vec<ResultRow>,
-    settings: WinSettings,
-    captured_context: Option<CapturedContext>,
-    locale: String,
-    frecency: FrecencyStore,
-    now_ms: u64,
+    pub(super) generation: u64,
+    pub(super) state: QueryState,
+    pub(super) lane1_rows: Vec<ResultRow>,
+    pub(super) settings: WinSettings,
+    pub(super) captured_context: Option<CapturedContext>,
+    pub(super) locale: String,
+    pub(super) frecency: FrecencyStore,
+    pub(super) now_ms: u64,
 }
 
 pub(super) struct PreviewRenderJob {
-    generation: u64,
-    path: String,
-    query: Option<String>,
-    sheet_index: usize,
-    page: usize,
-    locale: String,
-    floating: bool,
-    allow_cloud_download: bool,
-    debounce_ms: u64,
+    pub(super) generation: u64,
+    pub(super) path: String,
+    pub(super) query: Option<String>,
+    pub(super) sheet_index: usize,
+    pub(super) page: usize,
+    pub(super) locale: String,
+    pub(super) floating: bool,
+    pub(super) allow_cloud_download: bool,
+    pub(super) debounce_ms: u64,
 }
 
 pub(super) struct AiStreamMsg {
-    generation: u64,
-    state: TranslationStateView,
-    transient: Option<lumen::agent::types::TransientTurnSnapshot>,
+    pub(super) generation: u64,
+    pub(super) state: TranslationStateView,
+    pub(super) transient: Option<lumen::agent::types::TransientTurnSnapshot>,
 }
 
 pub(super) enum AgentUiMsg {
@@ -188,17 +172,17 @@ pub(super) enum AgentUiMsg {
 }
 
 pub(super) struct AiPromptTask {
-    generation: u64,
-    mode: String,
-    text: String,
-    target_lang: String,
-    grounded_context: Option<String>,
-    citations: Vec<RagCitationView>,
-    rag_notice: Option<String>,
-    provider: TranslationProviderView,
-    api_key: Option<String>,
-    can_replace: bool,
-    cancel: Arc<AtomicBool>,
+    pub(super) generation: u64,
+    pub(super) mode: String,
+    pub(super) text: String,
+    pub(super) target_lang: String,
+    pub(super) grounded_context: Option<String>,
+    pub(super) citations: Vec<RagCitationView>,
+    pub(super) rag_notice: Option<String>,
+    pub(super) provider: TranslationProviderView,
+    pub(super) api_key: Option<String>,
+    pub(super) can_replace: bool,
+    pub(super) cancel: Arc<AtomicBool>,
 }
 
 pub(super) enum AuxHostEvent {

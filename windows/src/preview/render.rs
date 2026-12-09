@@ -1,5 +1,7 @@
 //! Format-specific local document preview renderers backed by [`lumen_preview`].
 
+#[cfg(windows)]
+use super::MAX_ENCODED_IMAGE_BYTES;
 use super::cloud::{
     is_path_cloud_placeholder_or_disallowed, is_zh_locale, l10n, localize_resident_reason,
     read_bytes_or_outcome,

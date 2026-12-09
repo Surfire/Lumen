@@ -1711,9 +1711,9 @@ final class LauncherSmoke {
             return false
         }
         try check(chosen()?.id == probe.id, "late file results moved selection from the application")
-        try await until("app and direct file rows painted category labels at the trailing edge") {
+        try await until("app row painted category label while direct file row suppressed redundant File pill") {
             let widths = self.categoryInkWidths(in: app.panel, rowHeights: [44, 44])
-            return widths.count == 2 && widths.allSatisfy { $0 > 18 }
+            return widths.count == 2 && widths[0] > 18 && widths[1] == 0
         }
         app.panel.appearance = nil
         if exists("capture-icons") {
@@ -5702,11 +5702,11 @@ final class LauncherSmoke {
         else { throw Failure("missing Gemma candidate") }
         try check(model.relatedExcerptsLabel == "相关原文", "candidate label did not say related excerpts")
         let rowHeights: [CGFloat] = model.hits.map { $0.hasPreview ? 60 : 44 }
-        try await until("direct files and related excerpts painted distinct categories in the rendered list") {
+        try await until("direct files suppressed redundant File pills while related excerpts painted category pills") {
             let widths = self.categoryInkWidths(in: app.panel, rowHeights: rowHeights)
-            guard let widestDirect = widths.prefix(direct.count).max(), widths.count == rowHeights.count else { return false }
-            return widths.prefix(direct.count).allSatisfy { $0 > 18 } &&
-                widths.dropFirst(direct.count).allSatisfy { $0 > widestDirect + 8 }
+            guard widths.count == rowHeights.count else { return false }
+            return widths.prefix(direct.count).allSatisfy { $0 == 0 } &&
+                widths.dropFirst(direct.count).allSatisfy { $0 > 18 }
         }
         app.panel.appearance = nil
         var resolved: URL?
@@ -6703,8 +6703,8 @@ final class LauncherSmoke {
         try check(PanelGeometry.size(for: PanelState(mode: .search, overlay: .none), rows: [.file(plainHit), .file(snippetHit)], showsResults: true)
                   == CGSize(width: 680, height: shell + 44 + 60), "mixed row heights did not sum accurately")
         try check(PanelGeometry.size(for: PanelState(mode: .search, overlay: .inlinePreview(plainHit)), rows: [.file(plainHit)], showsResults: true)
-                  == CGSize(width: 860, height: shell + PanelGeometry.inlinePreviewMinimumHeight),
-                  "inline preview did not widen to 860pt with \(Int(PanelGeometry.inlinePreviewMinimumHeight))pt floor")
+                  == CGSize(width: PanelGeometry.previewWidth, height: shell + PanelGeometry.inlinePreviewMinimumHeight),
+                  "inline preview did not widen to \(Int(PanelGeometry.previewWidth))pt with \(Int(PanelGeometry.inlinePreviewMinimumHeight))pt floor")
         try check(PanelGeometry.size(for: PanelState(mode: .search, overlay: .contextMenu(count: 3)), rows: [.file(plainHit)], showsResults: true)
                   == CGSize(width: 680, height: shell + 132), "search context menu geometry mismatch")
         try check(PanelGeometry.size(for: PanelState(mode: .clipboard, overlay: .none), rows: [], showsResults: false)
@@ -7938,6 +7938,12 @@ final class LauncherSmoke {
                 }
             }
             if let view = element as? NSView {
+                if view.identifier?.rawValue == identifier {
+                    let winRect = view.convert(view.bounds, to: nil)
+                    if !winRect.isEmpty {
+                        return CGPoint(x: winRect.midX, y: winRect.midY)
+                    }
+                }
                 for sub in view.subviews {
                     if let hit = visit(sub) { return hit }
                 }
@@ -10574,6 +10580,95 @@ final class LauncherSmoke {
                   electronSystemBridge.manualAXSetCount(for: nestedSecureApp) == 0,
                   "Nested child of AXSecureTextField triggered AXManualAccessibility or leaked fallback")
 
+        // Chromium / modern Electron / Antigravity regressions:
+        // 1) AXEnhancedUserInterface-only wake-up + deep >16-hop React/DOM ancestor chain to AXWebArea.
+        let enhancedPID: pid_t = 91_005
+        let enhancedApp = SelectionAXNode.mock("app-91005")
+        let enhancedWindow = SelectionAXNode.mock("win-91005")
+        let enhancedWebArea = SelectionAXNode.mock("webarea-91005")
+        electronSystemBridge.apps[enhancedPID] = enhancedApp
+        electronSystemBridge.enhancedOnlyApps.insert(enhancedApp)
+        electronSystemBridge.nodes[enhancedWindow] = SmokeSelectionAXSystemBridge.NodeData(
+            role: "AXWindow",
+            children: [enhancedWebArea]
+        )
+        electronSystemBridge.nodes[enhancedWebArea] = SmokeSelectionAXSystemBridge.NodeData(
+            role: "AXWebArea",
+            parent: enhancedWindow,
+            markerText: "Deep React selection in Antigravity"
+        )
+        var deepParent = enhancedWebArea
+        for hop in 0..<24 {
+            let group = SelectionAXNode.mock("deep-group-91005-\(hop)")
+            electronSystemBridge.nodes[group] = SmokeSelectionAXSystemBridge.NodeData(role: "AXGroup", parent: deepParent)
+            deepParent = group
+        }
+        let deepLeaf = SelectionAXNode.mock("deep-leaf-91005")
+        electronSystemBridge.nodes[deepLeaf] = SmokeSelectionAXSystemBridge.NodeData(role: "AXStaticText", parent: deepParent)
+        electronSystemBridge.wokenFocused[enhancedApp] = deepLeaf
+        electronSystemBridge.wokenWindow[enhancedApp] = enhancedWindow
+        let deepCaptured = electronContextBridge.capture(
+            pid: enhancedPID,
+            bundleIdentifier: "com.google.antigravity",
+            appName: "Antigravity",
+            pasteboard: contextPB
+        )
+        try check(deepCaptured == .selectedText(text: "Deep React selection in Antigravity", appName: "Antigravity", canReplace: false),
+                  "AXEnhancedUserInterface + >16-hop ancestor chain capture failed: \(String(describing: deepCaptured))")
+
+        // 2) Nested child AXWebArea (webview/iframe) behind >64 leaf button siblings + systemFocusedElement fallback.
+        let nestedWebPID: pid_t = 91_006
+        let nestedWebApp = SelectionAXNode.mock("app-91006")
+        let nestedWebWindow = SelectionAXNode.mock("win-91006")
+        let outerWebArea = SelectionAXNode.mock("outer-webarea-91006")
+        let innerWebViewHost = SelectionAXNode.mock("webview-host-91006")
+        let innerWebArea = SelectionAXNode.mock("inner-webarea-91006")
+        electronSystemBridge.apps[nestedWebPID] = nestedWebApp
+        electronSystemBridge.configureWhenManualAX(enabled: true, app: nestedWebApp, window: nestedWebWindow)
+        var outerChildren: [SelectionAXNode] = []
+        for idx in 0..<72 {
+            let btn = SelectionAXNode.mock("sidebar-btn-91006-\(idx)")
+            let btnIcon = SelectionAXNode.mock("sidebar-icon-91006-\(idx)")
+            electronSystemBridge.nodes[btn] = SmokeSelectionAXSystemBridge.NodeData(role: "AXButton", children: [btnIcon])
+            electronSystemBridge.nodes[btnIcon] = SmokeSelectionAXSystemBridge.NodeData(role: "AXImage")
+            outerChildren.append(btn)
+        }
+        outerChildren.append(innerWebViewHost)
+        electronSystemBridge.nodes[nestedWebWindow] = SmokeSelectionAXSystemBridge.NodeData(role: "AXWindow", children: [outerWebArea])
+        electronSystemBridge.nodes[outerWebArea] = SmokeSelectionAXSystemBridge.NodeData(role: "AXWebArea", children: outerChildren)
+        electronSystemBridge.nodes[innerWebViewHost] = SmokeSelectionAXSystemBridge.NodeData(role: "AXGroup", children: [innerWebArea])
+        electronSystemBridge.nodes[innerWebArea] = SmokeSelectionAXSystemBridge.NodeData(role: "AXWebArea", markerText: "Nested webview reply text")
+        electronSystemBridge.initialWindow[nestedWebApp] = nestedWebWindow
+        let nestedWebCaptured = electronContextBridge.capture(
+            pid: nestedWebPID,
+            bundleIdentifier: "com.google.antigravity",
+            appName: "Antigravity",
+            pasteboard: contextPB
+        )
+        try check(nestedWebCaptured == .selectedText(text: "Nested webview reply text", appName: "Antigravity", canReplace: false),
+                  "Nested AXWebArea BFS past 72 leaf button siblings failed: \(String(describing: nestedWebCaptured))")
+
+        // 3) System-wide focused element fallback (Electron OOPIF / helper process when app focusedElement is nil).
+        let sysFocusedPID: pid_t = 91_007
+        let sysFocusedApp = SelectionAXNode.mock("app-91007")
+        let sysFocusedLeaf = SelectionAXNode.mock("sys-leaf-91007")
+        electronSystemBridge.apps[sysFocusedPID] = sysFocusedApp
+        electronSystemBridge.systemFocused[sysFocusedPID] = sysFocusedLeaf
+        electronSystemBridge.nodes[sysFocusedLeaf] = SmokeSelectionAXSystemBridge.NodeData(role: "AXStaticText", directText: "OOPIF system focused text")
+        let sysFocusedCaptured = electronContextBridge.capture(
+            pid: sysFocusedPID,
+            bundleIdentifier: "com.google.antigravity",
+            appName: "Antigravity",
+            pasteboard: contextPB
+        )
+        try check(sysFocusedCaptured == .selectedText(text: "OOPIF system focused text", appName: "Antigravity", canReplace: false),
+                  "System-wide focused element fallback failed: \(String(describing: sysFocusedCaptured))")
+
+        // 4) WindowManagement permission refresh & prompt-without-dialog smoke contract.
+        app.windowManagement.refreshPermissions()
+        try check(app.windowManagement.isTrusted != nil && app.windowManagement.isFullDiskAccessGranted != nil,
+                  "WindowManagement.refreshPermissions did not populate trust and Full Disk Access state")
+
         // End-to-end AppDelegate integration for P1-A (tr + Cmd+Return replace, qa, web quicklink, script, × dismissal).
         let loopbackHTTP = try SmokeLoopbackHTTPServer(replyText: "你好世界")
         defer { loopbackHTTP.stop() }
@@ -11580,6 +11675,8 @@ final class SmokeSelectionAXSystemBridge: SelectionAXSystemBridge, @unchecked Se
     var initialWindow: [SelectionAXNode: SelectionAXNode] = [:]
     var wokenFocused: [SelectionAXNode: SelectionAXNode] = [:]
     var wokenWindow: [SelectionAXNode: SelectionAXNode] = [:]
+    var systemFocused: [pid_t: SelectionAXNode] = [:]
+    var enhancedOnlyApps: Set<SelectionAXNode> = []
     private var manualAXEnabled: Set<SelectionAXNode> = []
     private var manualAXCounts: [SelectionAXNode: Int] = [:]
 
@@ -11602,6 +11699,10 @@ final class SmokeSelectionAXSystemBridge: SelectionAXSystemBridge, @unchecked Se
 
     func applicationElement(for pid: pid_t) -> SelectionAXNode? {
         lock.withLock { apps[pid] }
+    }
+
+    func systemFocusedElement(for pid: pid_t) -> SelectionAXNode? {
+        lock.withLock { systemFocused[pid] }
     }
 
     func roleAndSubrole(of node: SelectionAXNode) -> (String?, String?) {
@@ -11672,7 +11773,11 @@ final class SmokeSelectionAXSystemBridge: SelectionAXSystemBridge, @unchecked Se
 
     func setBoolAttribute(_ attribute: String, value: Bool, on node: SelectionAXNode) -> Bool {
         lock.withLock {
-            guard attribute == "AXManualAccessibility" else { return false }
+            if enhancedOnlyApps.contains(node) {
+                guard attribute == "AXEnhancedUserInterface" else { return false }
+            } else {
+                guard attribute == "AXManualAccessibility" else { return false }
+            }
             manualAXCounts[node, default: 0] += 1
             if value {
                 manualAXEnabled.insert(node)

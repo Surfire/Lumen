@@ -5,25 +5,28 @@
 //! - Overlapping semantic chunking (`INV-47`) & graceful PDF truncation (`INV-42`)
 //! - Persistent length-prefixed `--batch` PDF/OCR worker mode (reuse, crash-restart, timeout, Swift)
 
+#[cfg(unix)]
+use lumen::rag::perf_support::run_persistent_worker_requests;
 use lumen::{
     Hit, MAX_DOCUMENT, Scope, open_read,
     rag::{
         RagRequest,
         perf_support::{
             bench_quantized_two_stage_vs_f16, best_excerpt_with_offsets, chunk_ranges, dot_i8_pair,
-            extract_pdf_pages, fuse_hybrid_rrf, pack_vector, run_persistent_worker_requests,
-            vector_limit_for_memory, verify_incremental_append_and_sidecar,
+            extract_pdf_pages, fuse_hybrid_rrf, pack_vector, vector_limit_for_memory,
+            verify_incremental_append_and_sidecar,
         },
         retrieve, retrieve_with_query_vector,
     },
     scan,
 };
 use rusqlite::{Connection, params};
+#[cfg(unix)]
+use std::time::Duration;
 use std::{
     fs,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
 };
 
 struct TempDirGuard(PathBuf);

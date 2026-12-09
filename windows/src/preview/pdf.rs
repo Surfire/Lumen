@@ -583,7 +583,7 @@ pub(super) mod win_native {
         .unwrap_or(PdfRenderOutcome::Unavailable)
     }
 
-    pub(in crate::preview) fn inspect_pdf_bytes_and_render_initial(
+    pub(super) fn inspect_pdf_bytes_and_render_initial(
         pdf_bytes: &[u8],
         requested_page: usize,
         matched_page: Option<usize>,
@@ -602,7 +602,7 @@ pub(super) mod win_native {
         .unwrap_or(PdfInitOutcome::Unavailable)
     }
 
-    pub(in crate::preview) fn inspect_pdf_file_and_render_initial(
+    pub(super) fn inspect_pdf_file_and_render_initial(
         path: &Path,
         requested_page: usize,
         matched_page: Option<usize>,

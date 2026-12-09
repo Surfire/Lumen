@@ -157,6 +157,7 @@ impl AbortableHandle {
         }
     }
 
+    #[cfg(test)]
     pub fn is_open(&self) -> bool {
         match self.raw.lock() {
             Ok(guard) => guard.is_some(),

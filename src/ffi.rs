@@ -85,6 +85,7 @@ const _: fn() = || {
     assert_send::<GemmaSearchSession>();
     assert_sync::<LumenSessionHandle>();
     assert_sync::<LumenSemanticHandle>();
+    assert_sync::<crate::agent::AgentRuntime>();
     assert_sync::<LumenAgentHandle>();
 };
 
@@ -1345,7 +1346,9 @@ pub unsafe extern "C" fn lumen_preview_sanitize_html_json(
 // Embedded Rust Pi-style Personal Agent C FFI
 // ---------------------------------------------------------------------------
 
-pub struct LumenAgentHandle(Mutex<crate::agent::AgentRuntime>);
+// `AgentRuntime` is internally synchronized (`Send + Sync`, all methods take `&self`),
+// so no outer `Mutex` is needed and slow sync RPCs never block concurrent cancel/approve calls.
+pub struct LumenAgentHandle(crate::agent::AgentRuntime);
 
 pub type LumenAgentEventCallback = unsafe extern "C" fn(*const c_char, *mut c_void);
 pub type LumenHttpChunkSink = unsafe extern "C" fn(*const u8, usize, *mut c_void) -> bool;
@@ -1522,9 +1525,7 @@ pub unsafe extern "C" fn lumen_agent_open(
             scripts_dir: scripts,
             remote_transport,
         })?;
-        Ok(Box::into_raw(Box::new(LumenAgentHandle(Mutex::new(
-            runtime,
-        )))))
+        Ok(Box::into_raw(Box::new(LumenAgentHandle(runtime))))
     }))
     .ok()
     .and_then(Result::ok)
@@ -1538,11 +1539,7 @@ pub unsafe extern "C" fn lumen_agent_rpc_json(
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         let result = (|| -> Result<CString> {
-            let agent = unsafe { handle.as_ref() }
-                .context("null agent handle")?
-                .0
-                .lock()
-                .map_err(|_| anyhow::anyhow!("agent handle lock poisoned"))?;
+            let agent = &unsafe { handle.as_ref() }.context("null agent handle")?.0;
             let raw = unsafe { input(request_json)? };
             let val = agent.handle_rpc_json(raw)?;
             Ok(CString::new(serde_json::to_vec(
@@ -1564,11 +1561,7 @@ pub unsafe extern "C" fn lumen_agent_start_run_json(
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         let result = (|| -> Result<CString> {
-            let agent = unsafe { handle.as_ref() }
-                .context("null agent handle")?
-                .0
-                .lock()
-                .map_err(|_| anyhow::anyhow!("agent handle lock poisoned"))?;
+            let agent = &unsafe { handle.as_ref() }.context("null agent handle")?.0;
             let raw = unsafe { input(request_json)? };
             let req: crate::agent::types::RunRequest =
                 serde_json::from_str(raw).context("invalid agent RunRequest JSON")?;
@@ -1599,11 +1592,7 @@ pub unsafe extern "C" fn lumen_agent_approve_json(
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         let result = (|| -> Result<CString> {
-            let agent = unsafe { handle.as_ref() }
-                .context("null agent handle")?
-                .0
-                .lock()
-                .map_err(|_| anyhow::anyhow!("agent handle lock poisoned"))?;
+            let agent = &unsafe { handle.as_ref() }.context("null agent handle")?.0;
             let raw = unsafe { input(request_json)? };
             let sub: crate::agent::types::ApprovalSubmission =
                 serde_json::from_str(raw).context("invalid ApprovalSubmission JSON")?;
@@ -1624,13 +1613,10 @@ pub unsafe extern "C" fn lumen_agent_cancel_run(
     run_id: *const c_char,
 ) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
-        let Some(handle) = (unsafe { handle.as_ref() }) else {
+        let Some(agent) = (unsafe { handle.as_ref() }).map(|h| &h.0) else {
             return false;
         };
         let Ok(rid) = (unsafe { input(run_id) }) else {
-            return false;
-        };
-        let Ok(agent) = handle.0.lock() else {
             return false;
         };
         agent.cancel_run(rid)

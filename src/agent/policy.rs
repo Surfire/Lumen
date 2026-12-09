@@ -1312,19 +1312,62 @@ impl ApprovalBroker {
         approval_id: &str,
         cancel: &AtomicBool,
     ) -> Option<ResolvedApproval> {
-        let key = (run_id.to_owned(), approval_id.to_owned());
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(key.clone(), PendingSlot { decision: None });
+        self.register_and_wait(run_id, approval_id, cancel, || {})
+    }
 
+    /// Registers a pending approval slot BEFORE invoking `on_registered` (e.g. emitting
+    /// `AgentEvent::ApprovalRequired`), then blocks until `submit` resolves it or `cancel`
+    /// becomes true. This eliminates the race where a fast UI/test thread calls `submit`
+    /// immediately after receiving the event before the worker thread enters the wait loop.
+    pub fn register_and_wait<F>(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        cancel: &AtomicBool,
+        on_registered: F,
+    ) -> Option<ResolvedApproval>
+    where
+        F: FnOnce(),
+    {
+        let key = (run_id.to_owned(), approval_id.to_owned());
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(key.clone(), PendingSlot { decision: None });
+        }
+
+        struct SlotCleanup<'a> {
+            state: &'a Mutex<HashMap<(String, String), PendingSlot>>,
+            key: (String, String),
+            active: bool,
+        }
+        impl Drop for SlotCleanup<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.remove(&self.key);
+                }
+            }
+        }
+
+        let mut cleanup = SlotCleanup {
+            state: &self.state,
+            key: key.clone(),
+            active: true,
+        };
+        on_registered();
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if cancel.load(Ordering::Acquire) {
                 guard.remove(&key);
+                cleanup.active = false;
                 return None;
             }
             if let Some(slot) = guard.get(&key)
                 && let Some(dec) = slot.decision.clone()
             {
                 guard.remove(&key);
+                cleanup.active = false;
                 return Some(dec);
             }
             let (next_guard, _) = self
@@ -1358,5 +1401,30 @@ impl ApprovalBroker {
     pub fn wake_all(&self) {
         let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod approval_broker_tests {
+    use super::*;
+
+    #[test]
+    fn approval_broker_register_and_wait_handles_immediate_submit_before_wait() {
+        let broker = ApprovalBroker::new();
+        let cancel = AtomicBool::new(false);
+        let resolved = broker.register_and_wait("run-1", "appr-1", &cancel, || {
+            assert!(
+                broker.submit(
+                    "run-1",
+                    "appr-1",
+                    ApprovalDecisionKind::AllowSession,
+                    Some("instant".to_owned()),
+                ),
+                "slot must already exist before emitting ApprovalRequired"
+            );
+        });
+        let dec = resolved.expect("must return immediately resolved approval");
+        assert_eq!(dec.decision, ApprovalDecisionKind::AllowSession);
+        assert_eq!(dec.note.as_deref(), Some("instant"));
     }
 }

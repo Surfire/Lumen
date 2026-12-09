@@ -35,18 +35,17 @@ struct AgentMarkdownListItem: Identifiable, Equatable {
     let text: String
 }
 
-/// Immutable split of a parsed Markdown message into frozen closed blocks and the single
-/// trailing active block still receiving tokens during streaming.
+/// Immutable split of a parsed Markdown message into frozen closed blocks and the trailing
+/// active block(s) still receiving tokens during streaming.
 struct AgentMarkdownSnapshot: Equatable {
     let frozenBlocks: [AgentMarkdownBlock]
-    let activeBlock: AgentMarkdownBlock?
+    let activeBlocks: [AgentMarkdownBlock]
     let frozenVersion: UInt64
 
+    var activeBlock: AgentMarkdownBlock? { activeBlocks.last }
+
     var allBlocks: [AgentMarkdownBlock] {
-        if let activeBlock {
-            return frozenBlocks + [activeBlock]
-        }
-        return frozenBlocks
+        frozenBlocks + activeBlocks
     }
 }
 
@@ -60,7 +59,7 @@ final class AgentMarkdownBlockCache {
     struct Entry {
         let normalized: String
         let frozenBlocks: [AgentMarkdownBlock]
-        let activeBlock: AgentMarkdownBlock?
+        let activeBlocks: [AgentMarkdownBlock]
         let frozenVersion: UInt64
         /// UTF-8 byte count of the frozen prefix (O(1) index into native Swift UTF-8 String).
         let frozenUTF8Count: Int
@@ -69,7 +68,7 @@ final class AgentMarkdownBlockCache {
         var snapshot: AgentMarkdownSnapshot {
             AgentMarkdownSnapshot(
                 frozenBlocks: frozenBlocks,
-                activeBlock: activeBlock,
+                activeBlocks: activeBlocks,
                 frozenVersion: frozenVersion
             )
         }
@@ -90,6 +89,60 @@ final class AgentMarkdownBlockCache {
         snapshot(for: raw).allBlocks
     }
 
+    /// Computes the maximum number of leading blocks in `parsed` that are permanently closed and
+    /// safe to freeze: never freezes a continuable block (table, list, blockquote, paragraph) right
+    /// before an unterminated trailing line (missing `\n`), preventing mid-line streaming chunks
+    /// like `"| B1"` or `"2."` from splitting tables or ordered lists.
+    private static func safeFreezeCount(for parsed: AgentMarkdownParser.ParseResult, in text: String) -> Int {
+        let metas = parsed.metas
+        guard metas.count > 1 else { return 0 }
+        var candidate = metas.count - 1
+        while candidate > 0 {
+            let prev = metas[candidate - 1]
+            let next = metas[candidate]
+            let separatedByBlankLine = next.startLineIndex > prev.endLineIndex
+            let boundaryLineTerminated = text[next.startOffset...].utf8.contains(0x0A)
+            if prev.isSelfClosed || separatedByBlankLine || boundaryLineTerminated {
+                return candidate
+            }
+            candidate -= 1
+        }
+        return 0
+    }
+
+    private func buildIncrementalEntry(
+        normalized: String,
+        prev: Entry,
+        tail: String,
+        parsedTail: AgentMarkdownParser.ParseResult
+    ) -> Entry {
+        let addedFreezeCount = Self.safeFreezeCount(for: parsedTail, in: tail)
+        if addedFreezeCount > 0 {
+            let boundary = parsedTail.metas[addedFreezeCount]
+            let addedUTF8 = tail.utf8.distance(from: tail.utf8.startIndex, to: boundary.startOffset)
+            var merged = prev.frozenBlocks
+            merged.append(contentsOf: parsedTail.blocks.prefix(addedFreezeCount))
+            return Entry(
+                normalized: normalized,
+                frozenBlocks: merged,
+                activeBlocks: Array(parsedTail.blocks.dropFirst(addedFreezeCount)),
+                frozenVersion: allocateFrozenVersion(),
+                frozenUTF8Count: prev.frozenUTF8Count + addedUTF8,
+                nextStableID: boundary.startID
+            )
+        }
+        // Frozen prefix unchanged: reuse exact array and frozenVersion so SwiftUI skips
+        // diffing the entire frozen subtree in O(1).
+        return Entry(
+            normalized: normalized,
+            frozenBlocks: prev.frozenBlocks,
+            activeBlocks: parsedTail.blocks,
+            frozenVersion: prev.frozenVersion,
+            frozenUTF8Count: prev.frozenUTF8Count,
+            nextStableID: prev.nextStableID
+        )
+    }
+
     func snapshot(for raw: String) -> AgentMarkdownSnapshot {
         // Fast path 1: exact same snapshot re-evaluated by SwiftUI layout pass.
         if let prev = lastStreamingEntry, !raw.utf8.contains(0x0D), prev.normalized == raw {
@@ -107,39 +160,7 @@ final class AgentMarkdownBlockCache {
             if raw[..<rawEnd] == prev.normalized[..<prevEnd] {
                 let tail = String(raw[rawEnd...])
                 let parsedTail = AgentMarkdownParser.parse(tail, startID: prev.nextStableID)
-                let newFrozenBlocks: [AgentMarkdownBlock]
-                let newActiveBlock: AgentMarkdownBlock?
-                let newFrozenUTF8Count: Int
-                let newNextID: Int
-                let newFrozenVersion: UInt64
-
-                if parsedTail.blocks.count > 1, let tailRelStart = parsedTail.lastBlockStartOffset {
-                    let addedUTF8 = tail.utf8.distance(from: tail.utf8.startIndex, to: tailRelStart)
-                    var merged = prev.frozenBlocks
-                    merged.append(contentsOf: parsedTail.blocks.dropLast())
-                    newFrozenBlocks = merged
-                    newActiveBlock = parsedTail.blocks.last
-                    newFrozenUTF8Count = prev.frozenUTF8Count + addedUTF8
-                    newNextID = parsedTail.lastBlockID
-                    newFrozenVersion = allocateFrozenVersion()
-                } else {
-                    // Frozen prefix unchanged: reuse exact array and frozenVersion so SwiftUI skips
-                    // diffing the entire frozen subtree in O(1).
-                    newFrozenBlocks = prev.frozenBlocks
-                    newActiveBlock = parsedTail.blocks.first
-                    newFrozenUTF8Count = prev.frozenUTF8Count
-                    newNextID = prev.nextStableID
-                    newFrozenVersion = prev.frozenVersion
-                }
-
-                let entry = Entry(
-                    normalized: raw,
-                    frozenBlocks: newFrozenBlocks,
-                    activeBlock: newActiveBlock,
-                    frozenVersion: newFrozenVersion,
-                    frozenUTF8Count: newFrozenUTF8Count,
-                    nextStableID: newNextID
-                )
+                let entry = buildIncrementalEntry(normalized: raw, prev: prev, tail: tail, parsedTail: parsedTail)
                 lastStreamingEntry = entry
                 return entry.snapshot
             }
@@ -163,37 +184,7 @@ final class AgentMarkdownBlockCache {
             if normalized[..<normEnd] == prev.normalized[..<prevEnd] {
                 let tail = String(normalized[normEnd...])
                 let parsedTail = AgentMarkdownParser.parse(tail, startID: prev.nextStableID)
-                let newFrozenBlocks: [AgentMarkdownBlock]
-                let newActiveBlock: AgentMarkdownBlock?
-                let newFrozenUTF8Count: Int
-                let newNextID: Int
-                let newFrozenVersion: UInt64
-
-                if parsedTail.blocks.count > 1, let tailRelStart = parsedTail.lastBlockStartOffset {
-                    let addedUTF8 = tail.utf8.distance(from: tail.utf8.startIndex, to: tailRelStart)
-                    var merged = prev.frozenBlocks
-                    merged.append(contentsOf: parsedTail.blocks.dropLast())
-                    newFrozenBlocks = merged
-                    newActiveBlock = parsedTail.blocks.last
-                    newFrozenUTF8Count = prev.frozenUTF8Count + addedUTF8
-                    newNextID = parsedTail.lastBlockID
-                    newFrozenVersion = allocateFrozenVersion()
-                } else {
-                    newFrozenBlocks = prev.frozenBlocks
-                    newActiveBlock = parsedTail.blocks.first
-                    newFrozenUTF8Count = prev.frozenUTF8Count
-                    newNextID = prev.nextStableID
-                    newFrozenVersion = prev.frozenVersion
-                }
-
-                let entry = Entry(
-                    normalized: normalized,
-                    frozenBlocks: newFrozenBlocks,
-                    activeBlock: newActiveBlock,
-                    frozenVersion: newFrozenVersion,
-                    frozenUTF8Count: newFrozenUTF8Count,
-                    nextStableID: newNextID
-                )
+                let entry = buildIncrementalEntry(normalized: normalized, prev: prev, tail: tail, parsedTail: parsedTail)
                 lastStreamingEntry = entry
                 store(entry, key: key)
                 return entry.snapshot
@@ -201,21 +192,26 @@ final class AgentMarkdownBlockCache {
         }
 
         let parsed = AgentMarkdownParser.parse(normalized, startID: 0)
-        let frozenBlocks = parsed.blocks.count > 1 ? Array(parsed.blocks.dropLast()) : []
-        let activeBlock = parsed.blocks.last
+        let freezeCount = Self.safeFreezeCount(for: parsed, in: normalized)
+        let frozenBlocks = freezeCount > 0 ? Array(parsed.blocks.prefix(freezeCount)) : []
+        let activeBlocks = Array(parsed.blocks.dropFirst(freezeCount))
         let frozenUTF8Count: Int
-        if !frozenBlocks.isEmpty, let trailingOffset = parsed.lastBlockStartOffset {
-            frozenUTF8Count = normalized.utf8.distance(from: normalized.utf8.startIndex, to: trailingOffset)
+        let nextStableID: Int
+        if freezeCount > 0 {
+            let boundary = parsed.metas[freezeCount]
+            frozenUTF8Count = normalized.utf8.distance(from: normalized.utf8.startIndex, to: boundary.startOffset)
+            nextStableID = boundary.startID
         } else {
             frozenUTF8Count = 0
+            nextStableID = 0
         }
         let entry = Entry(
             normalized: normalized,
             frozenBlocks: frozenBlocks,
-            activeBlock: activeBlock,
+            activeBlocks: activeBlocks,
             frozenVersion: allocateFrozenVersion(),
             frozenUTF8Count: frozenUTF8Count,
-            nextStableID: parsed.lastBlockID
+            nextStableID: nextStableID
         )
         lastStreamingEntry = entry
         store(entry, key: key)
@@ -380,8 +376,17 @@ private final class AgentCodeHighlightCache {
 }
 
 enum AgentMarkdownParser {
+    struct BlockMeta {
+        let startOffset: String.Index
+        let startID: Int
+        let startLineIndex: Int
+        let endLineIndex: Int
+        let isSelfClosed: Bool
+    }
+
     struct ParseResult {
         let blocks: [AgentMarkdownBlock]
+        let metas: [BlockMeta]
         let lastBlockStartOffset: String.Index?
         let lastBlockID: Int
     }
@@ -402,6 +407,7 @@ enum AgentMarkdownParser {
         }
 
         var blocks: [AgentMarkdownBlock] = []
+        var metas: [BlockMeta] = []
         var idx = 0
         var nextID = startID
         var lastBlockStart: String.Index?
@@ -421,6 +427,7 @@ enum AgentMarkdownParser {
                 continue
             }
 
+            let blockStartLine = idx
             let blockStart = lineSlices[idx].start
             let blockIDStart = nextID
 
@@ -430,10 +437,12 @@ enum AgentMarkdownParser {
                 let langRaw = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces)
                 let lang = langRaw.isEmpty ? nil : String(langRaw)
                 var codeLines: [String] = []
+                var fenceClosed = false
                 idx += 1
                 while idx < lineSlices.count {
                     let cand = lineSlices[idx].text.trimmingCharacters(in: .whitespaces)
                     if cand.hasPrefix(marker) && cand.dropFirst(3).trimmingCharacters(in: .whitespaces).isEmpty {
+                        fenceClosed = true
                         idx += 1
                         break
                     }
@@ -443,6 +452,13 @@ enum AgentMarkdownParser {
                 lastBlockStart = blockStart
                 lastBlockID = blockIDStart
                 blocks.append(.codeBlock(id: makeID(), language: lang, code: codeLines.joined(separator: "\n")))
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: fenceClosed
+                ))
                 continue
             }
 
@@ -452,6 +468,13 @@ enum AgentMarkdownParser {
                 lastBlockID = blockIDStart
                 blocks.append(.divider(id: makeID()))
                 idx += 1
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: true
+                ))
                 continue
             }
 
@@ -461,6 +484,13 @@ enum AgentMarkdownParser {
                 lastBlockID = blockIDStart
                 blocks.append(.heading(id: makeID(), level: level, text: text))
                 idx += 1
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: true
+                ))
                 continue
             }
 
@@ -486,6 +516,13 @@ enum AgentMarkdownParser {
                 lastBlockStart = blockStart
                 lastBlockID = blockIDStart
                 blocks.append(.table(id: makeID(), headers: headers, rows: rows))
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: false
+                ))
                 continue
             }
 
@@ -503,6 +540,13 @@ enum AgentMarkdownParser {
                 lastBlockStart = blockStart
                 lastBlockID = blockIDStart
                 blocks.append(.blockquote(id: makeID(), text: quoteLines.joined(separator: "\n")))
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: false
+                ))
                 continue
             }
 
@@ -530,6 +574,13 @@ enum AgentMarkdownParser {
                 lastBlockStart = blockStart
                 lastBlockID = blockIDStart
                 blocks.append(.bulletList(id: makeID(), items: items))
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: false
+                ))
                 continue
             }
 
@@ -557,6 +608,13 @@ enum AgentMarkdownParser {
                 lastBlockStart = blockStart
                 lastBlockID = blockIDStart
                 blocks.append(.orderedList(id: makeID(), items: items))
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: false
+                ))
                 continue
             }
 
@@ -583,9 +641,16 @@ enum AgentMarkdownParser {
             lastBlockStart = blockStart
             lastBlockID = blockIDStart
             blocks.append(.paragraph(id: makeID(), text: paraLines.joined(separator: "\n")))
+            metas.append(BlockMeta(
+                startOffset: blockStart,
+                startID: blockIDStart,
+                startLineIndex: blockStartLine,
+                endLineIndex: idx,
+                isSelfClosed: false
+            ))
         }
 
-        return ParseResult(blocks: blocks, lastBlockStartOffset: lastBlockStart, lastBlockID: lastBlockID)
+        return ParseResult(blocks: blocks, metas: metas, lastBlockStartOffset: lastBlockStart, lastBlockID: lastBlockID)
     }
 
     private static func isHorizontalRule(_ trimmed: String) -> Bool {
@@ -888,9 +953,9 @@ struct AgentMarkdownView: View {
                 )
                 .equatable()
             }
-            if let active = snapshot.activeBlock {
+            ForEach(snapshot.activeBlocks) { active in
                 AgentMarkdownBlockRow(block: active, compact: compact)
-                    .id(active.id)
+                    .equatable()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

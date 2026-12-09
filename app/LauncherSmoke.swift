@@ -10540,6 +10540,57 @@ final class LauncherSmoke {
         try check(mdSnap3.frozenBlocks.count == mdSnap2.frozenBlocks.count + 1 &&
                   mdSnap3.frozenVersion != mdSnap2.frozenVersion,
                   "AgentMarkdownBlockCache did not freeze closed code block when a new trailing block started")
+
+        // Streaming mid-line boundary regressions: partial table row ("| B1") and partial ordered list marker ("2.")
+        // must NOT prematurely freeze the preceding table/list before the trailing line completes with `\n`.
+        let partialTableChunk1 = "## Table Heading\n\n| Col1 | Col2 |\n| --- | --- |\n| A1 | A2 |\n| B1"
+        let partialTableSnap1 = AgentMarkdownBlockCache.shared.snapshot(for: partialTableChunk1)
+        try check(partialTableSnap1.frozenBlocks.count == 1,
+                  "Streaming partial table row prematurely froze the open table: frozen=\(partialTableSnap1.frozenBlocks)")
+        let partialTableChunk2 = partialTableChunk1 + " | B2 |\n| C1 | C2 |"
+        let partialTableSnap2 = AgentMarkdownBlockCache.shared.snapshot(for: partialTableChunk2)
+        let mergedTableBlocks = partialTableSnap2.allBlocks
+        let tableIntact: Bool = {
+            guard mergedTableBlocks.count == 2,
+                  case .heading(_, 2, "Table Heading") = mergedTableBlocks[0],
+                  case .table(_, let h, let r) = mergedTableBlocks[1] else { return false }
+            return h == ["Col1", "Col2"] && r == [["A1", "A2"], ["B1", "B2"], ["C1", "C2"]]
+        }()
+        try check(tableIntact,
+                  "Streaming partial table row fractured into raw text or split tables: \(mergedTableBlocks)")
+
+        let partialListChunk1 = "## List Heading\n\n1. First\n2."
+        let partialListSnap1 = AgentMarkdownBlockCache.shared.snapshot(for: partialListChunk1)
+        try check(partialListSnap1.frozenBlocks.count == 1,
+                  "Streaming partial ordered list marker prematurely froze the open list: frozen=\(partialListSnap1.frozenBlocks)")
+        let partialListChunk2 = partialListChunk1 + " Second\n3. Third"
+        let partialListSnap2 = AgentMarkdownBlockCache.shared.snapshot(for: partialListChunk2)
+        let mergedListBlocks = partialListSnap2.allBlocks
+        let listIntact: Bool = {
+            guard mergedListBlocks.count == 2,
+                  case .heading(_, 2, "List Heading") = mergedListBlocks[0],
+                  case .orderedList(_, let items) = mergedListBlocks[1] else { return false }
+            return items.map(\.marker) == ["1.", "2.", "3."] && items.map(\.text) == ["First", "Second", "Third"]
+        }()
+        try check(listIntact,
+                  "Streaming partial ordered list fractured into multiple lists: \(mergedListBlocks)")
+
+        // Standalone (no leading heading) partial table & ordered list chunks must also stay intact.
+        _ = AgentMarkdownBlockCache.shared.snapshot(for: "| Col1 | Col2 |\n| --- | --- |\n| A1 | A2 |\n| B1")
+        let standaloneTable = AgentMarkdownBlockCache.shared.blocks(for: "| Col1 | Col2 |\n| --- | --- |\n| A1 | A2 |\n| B1 | B2 |\n| C1 | C2 |")
+        let standaloneTableOK: Bool = {
+            guard standaloneTable.count == 1, case .table(_, let h, let r) = standaloneTable[0] else { return false }
+            return h == ["Col1", "Col2"] && r == [["A1", "A2"], ["B1", "B2"], ["C1", "C2"]]
+        }()
+        try check(standaloneTableOK, "Standalone streaming table fractured: \(standaloneTable)")
+
+        _ = AgentMarkdownBlockCache.shared.snapshot(for: "1. First\n2.")
+        let standaloneList = AgentMarkdownBlockCache.shared.blocks(for: "1. First\n2. Second\n3. Third")
+        let standaloneListOK: Bool = {
+            guard standaloneList.count == 1, case .orderedList(_, let items) = standaloneList[0] else { return false }
+            return items.map(\.marker) == ["1.", "2.", "3."] && items.map(\.text) == ["First", "Second", "Third"]
+        }()
+        try check(standaloneListOK, "Standalone streaming ordered list fractured: \(standaloneList)")
         let highlighted = AgentCodeSyntaxHighlighter.highlight("let x = 1 // comment", language: "swift", colorScheme: .dark)
         try check(highlighted.runs.count >= 3,
                   "AgentCodeSyntaxHighlighter did not tokenize keywords/numbers/comments")

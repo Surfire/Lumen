@@ -212,10 +212,9 @@ impl Stream {
         }
         let attr =
             unsafe { dispatch_queue_attr_make_with_qos_class(null_mut(), QOS_CLASS_UTILITY, 0) };
+        // `dispatch_queue_attr_make_with_qos_class` returns a static attribute descriptor
+        // that must not be passed to `dispatch_release`.
         let queue = unsafe { dispatch_queue_create(c"lumen.fsevents".as_ptr(), attr) };
-        if !attr.is_null() {
-            unsafe { dispatch_release(attr) };
-        }
         if queue.is_null() {
             unsafe { FSEventStreamRelease(stream) };
             bail!("could not create FSEvents dispatch queue");

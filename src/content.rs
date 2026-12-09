@@ -1009,9 +1009,107 @@ enum PoolOutcome {
     FallbackSingleShot,
 }
 
+#[cfg(windows)]
+struct WinJobObject(isize);
+
+#[cfg(windows)]
+impl WinJobObject {
+    fn assign_child(child: &Child) -> Result<Self> {
+        use std::{ffi::c_void, os::windows::io::AsRawHandle};
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(
+                lp_job_attributes: *const c_void,
+                lp_name: *const u16,
+            ) -> *mut c_void;
+            fn SetInformationJobObject(
+                h_job: *mut c_void,
+                job_object_information_class: i32,
+                lp_job_object_information: *const c_void,
+                cb_job_object_information_length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        }
+
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        ensure!(!handle.is_null(), "CreateJobObjectW failed");
+        let job = Self(handle as isize);
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set_ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        ensure!(set_ok != 0, "SetInformationJobObject failed");
+        let assign_ok = unsafe { AssignProcessToJobObject(handle, child.as_raw_handle().cast()) };
+        ensure!(assign_ok != 0, "AssignProcessToJobObject failed");
+        Ok(job)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobObject {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+        if self.0 != 0 {
+            unsafe { CloseHandle(std::ptr::without_provenance_mut(self.0 as usize)) };
+            self.0 = 0;
+        }
+    }
+}
+
 /// Persistent length-prefixed stdio worker for multi-file PDF/OCR extraction batches.
-/// Enforces process-group cleanup on Drop, strict per-file deadlines, binary stamp pinning,
-/// and 1-attempt automatic crash-restart without touching `src/index.rs`.
+/// Enforces process-group / Windows Job Object cleanup on Drop, strict per-file deadlines,
+/// binary stamp pinning, and 1-attempt automatic crash-restart without touching `src/index.rs`.
 pub(crate) struct PersistentExtractorWorker {
     executable: PathBuf,
     args: Vec<String>,
@@ -1019,6 +1117,10 @@ pub(crate) struct PersistentExtractorWorker {
     max_response_bytes: usize,
     default_timeout: Duration,
     child: Option<Child>,
+    #[cfg(not(unix))]
+    transport: Option<ThreadedPipeTransport>,
+    #[cfg(windows)]
+    job: Option<WinJobObject>,
     batch_supported: bool,
     restarts: usize,
 }
@@ -1038,6 +1140,10 @@ impl PersistentExtractorWorker {
             max_response_bytes,
             default_timeout,
             child: None,
+            #[cfg(not(unix))]
+            transport: None,
+            #[cfg(windows)]
+            job: None,
             batch_supported: true,
             restarts: 0,
         }
@@ -1067,6 +1173,8 @@ impl PersistentExtractorWorker {
     }
 
     fn kill_and_reap(&mut self) {
+        #[cfg(not(unix))]
+        drop(self.transport.take());
         if let Some(mut child) = self.child.take() {
             drop(child.stdin.take());
             drop(child.stdout.take());
@@ -1078,6 +1186,8 @@ impl PersistentExtractorWorker {
             let _ = child.kill();
             let _ = child.wait();
         }
+        #[cfg(windows)]
+        drop(self.job.take());
     }
 
     fn ensure_started(&mut self) -> Result<bool> {
@@ -1112,19 +1222,47 @@ impl PersistentExtractorWorker {
             .stderr(Stdio::null())
             .spawn()?;
 
+        #[cfg(windows)]
+        let job = WinJobObject::assign_child(&child).ok();
+
         let deadline = Instant::now() + BATCH_STARTUP_TIMEOUT;
-        let mut banner = [0_u8; 8];
+        #[cfg(unix)]
         let handshake_ok = {
+            let mut banner = [0_u8; 8];
             let stdout = child.stdout.as_mut().context("batch worker stdout")?;
             read_exact_with_deadline(stdout, &mut banner, deadline)
                 .map(|ok| ok && &banner == BATCH_HANDSHAKE)
                 .unwrap_or(false)
         };
+        #[cfg(not(unix))]
+        let (transport, handshake_ok) = {
+            let stdin = child.stdin.take().context("batch worker stdin")?;
+            let stdout = child.stdout.take().context("batch worker stdout")?;
+            let transport = ThreadedPipeTransport::spawn(stdin, stdout, self.max_response_bytes)?;
+            let ok = transport.wait_banner(deadline).unwrap_or(false);
+            (transport, ok)
+        };
         if !handshake_ok {
+            #[cfg(not(unix))]
+            {
+                self.transport = Some(transport);
+            }
+            #[cfg(windows)]
+            {
+                self.job = job;
+            }
             self.child = Some(child);
             self.kill_and_reap();
             self.batch_supported = false;
             return Ok(false);
+        }
+        #[cfg(not(unix))]
+        {
+            self.transport = Some(transport);
+        }
+        #[cfg(windows)]
+        {
+            self.job = job;
         }
         self.child = Some(child);
         Ok(true)
@@ -1148,11 +1286,17 @@ impl PersistentExtractorWorker {
                 return Ok(BatchWorkerReply::UnsupportedBatch);
             }
             let deadline = Instant::now() + timeout;
+            #[cfg(unix)]
             let exchange = {
                 let child = self.child.as_mut().expect("started child");
                 let stdin = child.stdin.as_mut().context("batch worker stdin")?;
                 let stdout = child.stdout.as_mut().context("batch worker stdout")?;
                 exchange_batch_frame(stdin, stdout, payload, self.max_response_bytes, deadline)
+            };
+            #[cfg(not(unix))]
+            let exchange = {
+                let transport = self.transport.as_ref().context("batch worker transport")?;
+                transport.exchange_frame(payload, deadline)
             };
             match exchange {
                 Ok((0, data)) => return Ok(BatchWorkerReply::Ok(data)),
@@ -1177,6 +1321,10 @@ impl PersistentExtractorWorker {
 
 impl Drop for PersistentExtractorWorker {
     fn drop(&mut self) {
+        #[cfg(not(unix))]
+        if let Some(mut transport) = self.transport.take() {
+            transport.send_shutdown();
+        }
         if let Some(mut child) = self.child.take() {
             if let Some(mut stdin) = child.stdin.take() {
                 use std::io::Write;
@@ -1186,7 +1334,11 @@ impl Drop for PersistentExtractorWorker {
             let deadline = Instant::now() + Duration::from_millis(50);
             loop {
                 match child.try_wait() {
-                    Ok(Some(_)) => return,
+                    Ok(Some(_)) => {
+                        #[cfg(windows)]
+                        drop(self.job.take());
+                        return;
+                    }
                     Ok(None) if Instant::now() < deadline => {
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -1201,6 +1353,8 @@ impl Drop for PersistentExtractorWorker {
             let _ = child.kill();
             let _ = child.wait();
         }
+        #[cfg(windows)]
+        drop(self.job.take());
     }
 }
 
@@ -1280,23 +1434,223 @@ fn read_exact_with_deadline(
     Ok(true)
 }
 
-#[cfg(not(unix))]
-fn read_exact_with_deadline(
-    stdout: &mut std::process::ChildStdout,
-    buf: &mut [u8],
-    _deadline: Instant,
-) -> Result<bool> {
-    use std::io::Read;
+#[cfg(any(not(unix), test))]
+enum PipeWriteCmd {
+    Frame(Vec<u8>),
+    Shutdown,
+}
+
+#[cfg(any(not(unix), test))]
+enum PipeIoEvent {
+    Banner(Result<bool>),
+    WriteDone(io::Result<()>),
+    Response(Result<(u8, Vec<u8>)>),
+}
+
+/// Dedicated reader + writer thread pair over anonymous pipes for platforms without
+/// `poll(2)` on pipe handles (Windows). Concurrent draining of stdout eliminates
+/// bidirectional pipe buffer deadlocks on large frames, and `recv_timeout(deadline - now)`
+/// strictly enforces both startup handshake and per-frame deadlines.
+#[cfg(any(not(unix), test))]
+struct ThreadedPipeTransport {
+    write_tx: Option<std::sync::mpsc::SyncSender<PipeWriteCmd>>,
+    event_rx: std::sync::mpsc::Receiver<PipeIoEvent>,
+}
+
+#[cfg(any(not(unix), test))]
+fn read_exact_or_eof(reader: &mut impl io::Read, buf: &mut [u8]) -> io::Result<bool> {
     let mut filled = 0usize;
     while filled < buf.len() {
-        match stdout.read(&mut buf[filled..]) {
+        match reader.read(&mut buf[filled..]) {
             Ok(0) => return Ok(false),
             Ok(n) => filled += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         }
     }
     Ok(true)
+}
+
+#[cfg(any(not(unix), test))]
+impl ThreadedPipeTransport {
+    fn spawn<W, R>(mut stdin: W, mut stdout: R, max_response_bytes: usize) -> Result<Self>
+    where
+        W: io::Write + Send + 'static,
+        R: io::Read + Send + 'static,
+    {
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<PipeIoEvent>();
+        let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<PipeWriteCmd>(1);
+
+        let read_tx = event_tx.clone();
+        std::thread::Builder::new()
+            .name("lumen-batch-read".to_owned())
+            .spawn(move || {
+                let mut banner = [0_u8; 8];
+                match read_exact_or_eof(&mut stdout, &mut banner) {
+                    Ok(true) if &banner == BATCH_HANDSHAKE => {
+                        if read_tx.send(PipeIoEvent::Banner(Ok(true))).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = read_tx.send(PipeIoEvent::Banner(Ok(false)));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = read_tx.send(PipeIoEvent::Banner(Err(e.into())));
+                        return;
+                    }
+                }
+
+                loop {
+                    let mut hdr = [0_u8; 5];
+                    match read_exact_or_eof(&mut stdout, &mut hdr) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let _ = read_tx.send(PipeIoEvent::Response(Err(io::Error::new(
+                                ErrorKind::UnexpectedEof,
+                                "batch worker exited early",
+                            )
+                            .into())));
+                            break;
+                        }
+                        Err(e) => {
+                            let _ = read_tx.send(PipeIoEvent::Response(Err(e.into())));
+                            break;
+                        }
+                    }
+                    let resp_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                    if resp_len > max_response_bytes {
+                        let _ = read_tx.send(PipeIoEvent::Response(Err(anyhow::anyhow!(
+                            "batch extractor response exceeded limit"
+                        ))));
+                        break;
+                    }
+                    let mut body = vec![0_u8; resp_len];
+                    if resp_len > 0 {
+                        match read_exact_or_eof(&mut stdout, &mut body) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                let _ = read_tx.send(PipeIoEvent::Response(Err(io::Error::new(
+                                    ErrorKind::UnexpectedEof,
+                                    "batch worker truncated response",
+                                )
+                                .into())));
+                                break;
+                            }
+                            Err(e) => {
+                                let _ = read_tx.send(PipeIoEvent::Response(Err(e.into())));
+                                break;
+                            }
+                        }
+                    }
+                    if read_tx
+                        .send(PipeIoEvent::Response(Ok((hdr[0], body))))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .context("spawn batch worker reader thread")?;
+
+        std::thread::Builder::new()
+            .name("lumen-batch-write".to_owned())
+            .spawn(move || {
+                for cmd in write_rx {
+                    match cmd {
+                        PipeWriteCmd::Frame(payload) => {
+                            let res = stdin
+                                .write_all(&(payload.len() as u32).to_be_bytes())
+                                .and_then(|()| stdin.write_all(&payload))
+                                .and_then(|()| stdin.flush());
+                            let failed = res.is_err();
+                            if event_tx.send(PipeIoEvent::WriteDone(res)).is_err() || failed {
+                                break;
+                            }
+                        }
+                        PipeWriteCmd::Shutdown => {
+                            let _ = stdin.write_all(&0_u32.to_be_bytes());
+                            let _ = stdin.flush();
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("spawn batch worker writer thread")?;
+
+        Ok(Self {
+            write_tx: Some(write_tx),
+            event_rx,
+        })
+    }
+
+    fn wait_banner(&self, deadline: Instant) -> Result<bool> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(ErrorKind::TimedOut, "batch extractor timed out").into());
+        }
+        match self.event_rx.recv_timeout(rem) {
+            Ok(PipeIoEvent::Banner(res)) => res,
+            Ok(_) => Ok(false),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(io::Error::new(ErrorKind::TimedOut, "batch extractor timed out").into())
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(false),
+        }
+    }
+
+    fn exchange_frame(&self, payload: &[u8], deadline: Instant) -> Result<(u8, Vec<u8>)> {
+        let tx = self
+            .write_tx
+            .as_ref()
+            .ok_or_else(|| io::Error::new(ErrorKind::BrokenPipe, "batch worker closed stdin"))?;
+        tx.try_send(PipeWriteCmd::Frame(payload.to_vec()))
+            .map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "batch worker stdin unavailable"))?;
+
+        let mut write_done = false;
+        let mut response: Option<(u8, Vec<u8>)> = None;
+        while !write_done || response.is_none() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(
+                    io::Error::new(ErrorKind::TimedOut, "batch extractor timed out").into(),
+                );
+            }
+            match self.event_rx.recv_timeout(rem) {
+                Ok(PipeIoEvent::WriteDone(Ok(()))) => write_done = true,
+                Ok(PipeIoEvent::WriteDone(Err(e))) => return Err(e.into()),
+                Ok(PipeIoEvent::Response(Ok(frame))) => response = Some(frame),
+                Ok(PipeIoEvent::Response(Err(e))) => return Err(e),
+                Ok(PipeIoEvent::Banner(_)) => {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "unexpected duplicate batch handshake",
+                    )
+                    .into());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(
+                        io::Error::new(ErrorKind::TimedOut, "batch extractor timed out").into(),
+                    );
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "batch worker exited early",
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(response.expect("response received"))
+    }
+
+    fn send_shutdown(&mut self) {
+        if let Some(tx) = self.write_tx.take() {
+            let _ = tx.try_send(PipeWriteCmd::Shutdown);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1468,38 +1822,6 @@ fn exchange_batch_frame(
             return Err(err.into());
         }
     }
-}
-
-#[cfg(not(unix))]
-fn exchange_batch_frame(
-    stdin: &mut std::process::ChildStdin,
-    stdout: &mut std::process::ChildStdout,
-    payload: &[u8],
-    max_response_bytes: usize,
-    deadline: Instant,
-) -> Result<(u8, Vec<u8>)> {
-    use std::io::Write;
-    stdin.write_all(&(payload.len() as u32).to_be_bytes())?;
-    stdin.write_all(payload)?;
-    stdin.flush()?;
-    let mut hdr = [0_u8; 5];
-    ensure!(
-        read_exact_with_deadline(stdout, &mut hdr, deadline)?,
-        "batch worker exited early"
-    );
-    let resp_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-    ensure!(
-        resp_len <= max_response_bytes,
-        "batch extractor response exceeded limit"
-    );
-    let mut body = vec![0_u8; resp_len];
-    if resp_len > 0 {
-        ensure!(
-            read_exact_with_deadline(stdout, &mut body, deadline)?,
-            "batch worker truncated response"
-        );
-    }
-    Ok((hdr[0], body))
 }
 
 #[cfg(not(windows))]
@@ -3245,5 +3567,206 @@ mod tests {
         assert_eq!(hits[0].pdf_page, Some(2));
         drop(reader);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn threaded_pipe_transport_enforces_deadlines_and_avoids_bidirectional_deadlock() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        // Bounded in-memory pipe that faithfully reproduces finite OS pipe buffer blocking
+        // (e.g. 4 KiB Windows anonymous pipe buffer) across all platforms.
+        struct BoundedPipe {
+            state: Mutex<BoundedPipeState>,
+            not_empty: Condvar,
+            not_full: Condvar,
+            cap: usize,
+        }
+        struct BoundedPipeState {
+            buf: std::collections::VecDeque<u8>,
+            closed_write: bool,
+            closed_read: bool,
+        }
+        impl BoundedPipe {
+            fn pair(cap: usize) -> (PipeWriter, PipeReader) {
+                let inner = Arc::new(Self {
+                    state: Mutex::new(BoundedPipeState {
+                        buf: std::collections::VecDeque::with_capacity(cap),
+                        closed_write: false,
+                        closed_read: false,
+                    }),
+                    not_empty: Condvar::new(),
+                    not_full: Condvar::new(),
+                    cap,
+                });
+                (PipeWriter(Arc::clone(&inner)), PipeReader(inner))
+            }
+        }
+        struct PipeWriter(Arc<BoundedPipe>);
+        struct PipeReader(Arc<BoundedPipe>);
+        impl Drop for PipeWriter {
+            fn drop(&mut self) {
+                let mut g = self.0.state.lock().unwrap();
+                g.closed_write = true;
+                self.0.not_empty.notify_all();
+            }
+        }
+        impl Drop for PipeReader {
+            fn drop(&mut self) {
+                let mut g = self.0.state.lock().unwrap();
+                g.closed_read = true;
+                self.0.not_full.notify_all();
+            }
+        }
+        impl io::Write for PipeWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let mut g = self.0.state.lock().unwrap();
+                while g.buf.len() >= self.0.cap && !g.closed_read {
+                    g = self.0.not_full.wait(g).unwrap();
+                }
+                if g.closed_read {
+                    return Err(io::Error::new(ErrorKind::BrokenPipe, "pipe reader closed"));
+                }
+                let avail = (self.0.cap - g.buf.len()).min(data.len());
+                g.buf.extend(&data[..avail]);
+                self.0.not_empty.notify_all();
+                Ok(avail)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl io::Read for PipeReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let mut g = self.0.state.lock().unwrap();
+                while g.buf.is_empty() && !g.closed_write {
+                    g = self.0.not_empty.wait(g).unwrap();
+                }
+                if g.buf.is_empty() {
+                    return Ok(0);
+                }
+                let take = g.buf.len().min(out.len());
+                for slot in &mut out[..take] {
+                    *slot = g.buf.pop_front().unwrap();
+                }
+                self.0.not_full.notify_all();
+                Ok(take)
+            }
+        }
+
+        // 1. Bidirectional large-frame exchange (256 KiB payload + 256 KiB response over a 4 KiB
+        //    bounded pipe where worker starts streaming response BEFORE finishing reading stdin).
+        //    A synchronous write_all + read would deadlock immediately here.
+        let (in_w, mut in_r) = BoundedPipe::pair(4096);
+        let (mut out_w, out_r) = BoundedPipe::pair(4096);
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_resp = payload.clone();
+        let worker_thread = std::thread::spawn(move || {
+            use io::{Read, Write};
+            out_w.write_all(BATCH_HANDSHAKE).unwrap();
+            let mut len_buf = [0_u8; 4];
+            in_r.read_exact(&mut len_buf).unwrap();
+            let total = u32::from_be_bytes(len_buf) as usize;
+            // Write response header and interleaved chunks while draining stdin so both pipes fill!
+            let mut resp_hdr = [0_u8; 5];
+            resp_hdr[0] = 0;
+            resp_hdr[1..5].copy_from_slice(&(total as u32).to_be_bytes());
+            out_w.write_all(&resp_hdr).unwrap();
+            let mut remaining = total;
+            let mut buf = [0_u8; 2048];
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                in_r.read_exact(&mut buf[..want]).unwrap();
+                out_w.write_all(&buf[..want]).unwrap();
+                remaining -= want;
+            }
+            // Wait for graceful shutdown frame (0u32).
+            let mut end_buf = [0_u8; 4];
+            assert!(read_exact_or_eof(&mut in_r, &mut end_buf).unwrap());
+            assert_eq!(u32::from_be_bytes(end_buf), 0);
+        });
+        let mut transport = ThreadedPipeTransport::spawn(in_w, out_r, 1024 * 1024).unwrap();
+        assert!(
+            transport
+                .wait_banner(Instant::now() + Duration::from_secs(2))
+                .unwrap()
+        );
+        let (status, got) = transport
+            .exchange_frame(&payload, Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(got, expected_resp);
+        transport.send_shutdown();
+        worker_thread.join().unwrap();
+
+        // 2. Startup handshake timeout when worker hangs without writing banner.
+        let (in_w, _hold_in_r) = BoundedPipe::pair(4096);
+        let (_hold_out_w, out_r) = BoundedPipe::pair(4096);
+        let t_hs = ThreadedPipeTransport::spawn(in_w, out_r, 4096).unwrap();
+        let t0 = Instant::now();
+        let hs_err = t_hs
+            .wait_banner(Instant::now() + Duration::from_millis(80))
+            .unwrap_err();
+        assert!(has_io_error(&hs_err, ErrorKind::TimedOut), "{hs_err:#}");
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        drop((_hold_in_r, _hold_out_w, t_hs));
+
+        // 3. Stalled large stdin write (worker never reads stdin after handshake) must time out
+        //    at deadline instead of blocking forever on full pipe buffer.
+        let (in_w, hold_in_r) = BoundedPipe::pair(1024);
+        let (mut out_w, out_r) = BoundedPipe::pair(1024);
+        {
+            use io::Write;
+            out_w.write_all(BATCH_HANDSHAKE).unwrap();
+        }
+        let t_stall = ThreadedPipeTransport::spawn(in_w, out_r, 4096).unwrap();
+        assert!(
+            t_stall
+                .wait_banner(Instant::now() + Duration::from_secs(1))
+                .unwrap()
+        );
+        let big_payload = vec![0x55_u8; 64 * 1024];
+        let t1 = Instant::now();
+        let stall_err = t_stall
+            .exchange_frame(&big_payload, Instant::now() + Duration::from_millis(80))
+            .unwrap_err();
+        assert!(
+            has_io_error(&stall_err, ErrorKind::TimedOut),
+            "expected TimedOut on stalled stdin write, got: {stall_err:#}"
+        );
+        assert!(t1.elapsed() < Duration::from_secs(2));
+        // Simulating worker kill drops the child's pipe ends so writer/reader threads exit cleanly.
+        drop((hold_in_r, out_w, t_stall));
+
+        // 4. Stalled stdout response (worker reads request then hangs) must time out promptly.
+        let (in_w, mut in_r) = BoundedPipe::pair(4096);
+        let (mut out_w, out_r) = BoundedPipe::pair(4096);
+        {
+            use io::Write;
+            out_w.write_all(BATCH_HANDSHAKE).unwrap();
+        }
+        let t_read_hang = ThreadedPipeTransport::spawn(in_w, out_r, 4096).unwrap();
+        assert!(
+            t_read_hang
+                .wait_banner(Instant::now() + Duration::from_secs(1))
+                .unwrap()
+        );
+        let drain_req = std::thread::spawn(move || {
+            use io::Read;
+            let mut hdr = [0_u8; 4];
+            let _ = in_r.read_exact(&mut hdr);
+            let n = u32::from_be_bytes(hdr) as usize;
+            let mut body = vec![0_u8; n];
+            let _ = in_r.read_exact(&mut body);
+            in_r
+        });
+        let read_err = t_read_hang
+            .exchange_frame(b"slow-pdf", Instant::now() + Duration::from_millis(80))
+            .unwrap_err();
+        assert!(
+            has_io_error(&read_err, ErrorKind::TimedOut),
+            "expected TimedOut on stalled stdout read, got: {read_err:#}"
+        );
+        let hold_r = drain_req.join().unwrap();
+        drop((hold_r, out_w, t_read_hang));
     }
 }

@@ -1450,45 +1450,80 @@ fn rank_images(
     query: &[f32],
     limit: usize,
 ) -> Vec<Hit> {
-    let mut scores: Vec<_> = matrix.scores(query).collect();
-    let stage1_floor = adaptive_floor(&scores, MIN_COSINE, Z_THRESHOLD);
+    let mut hits: Vec<(f32, &ImageRow)> = if matrix.has_ivf() {
+        // Stage 1 (CoarseIvf fast path for >= 4096 images): O(1) strided sample for unbiased
+        // adaptive_floor + IVF coarse cluster probing / 1-bit residual screen + Int8 shortlist.
+        let sample_scores = matrix.sample_scores(query, 512, |_| true);
+        let floor = adaptive_floor(&sample_scores, MIN_COSINE, Z_THRESHOLD);
+        let shortlist_cap = (limit.saturating_mul(16)).clamp(64, 256).min(matrix.len());
+        let mut candidates: Vec<(usize, f32)> = matrix
+            .shortlist(query, shortlist_cap)
+            .into_iter()
+            .filter(|(_, s)| s.is_finite() && f64::from(*s) >= floor - 0.04)
+            .collect();
 
-    // Stage 2: Exact f16/f32 dot-product rescore for top shortlist candidates.
-    let shortlist_cap = (limit.saturating_mul(16)).clamp(64, 256).min(scores.len());
-    let mut shortlist: Vec<(usize, f32)> = scores
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| {
-            s.is_finite() && (scores.len() <= 64 || f64::from(**s) >= stage1_floor - 0.04)
-        })
-        .map(|(idx, &s)| (idx, s))
-        .collect();
-    if shortlist.len() > shortlist_cap {
-        shortlist.select_nth_unstable_by(shortlist_cap - 1, |a, b| b.1.total_cmp(&a.1));
-        shortlist.truncate(shortlist_cap);
-    }
-    if !shortlist.is_empty()
-        && let Ok(mut exact_stmt) =
-            snapshot.prepare_cached("SELECT vector FROM image_embedding WHERE id=?1 AND model=?2")
-    {
-        for (idx, _) in shortlist {
-            let id = matrix.rows[idx].id;
-            if let Ok(Some(blob)) = exact_stmt
-                .query_row(params![id, MODEL_ID], |r| r.get::<_, Vec<u8>>(0))
-                .optional()
-                && let Some(exact) = dot_blob_f32(&blob, query)
-            {
-                scores[idx] = exact;
+        // Stage 2: Exact f16/f32 dot-product rescore for shortlisted image candidates from SQLite PK.
+        if !candidates.is_empty()
+            && let Ok(mut exact_stmt) = snapshot
+                .prepare_cached("SELECT vector FROM image_embedding WHERE id=?1 AND model=?2")
+        {
+            for (idx, score) in &mut candidates {
+                let id = matrix.rows[*idx].id;
+                if let Ok(Some(blob)) = exact_stmt
+                    .query_row(params![id, MODEL_ID], |r| r.get::<_, Vec<u8>>(0))
+                    .optional()
+                    && let Some(exact) = dot_blob_f32(&blob, query)
+                {
+                    *score = exact;
+                }
             }
         }
-    }
+        candidates
+            .into_iter()
+            .filter(|(_, score)| score.is_finite() && f64::from(*score) >= floor)
+            .map(|(idx, score)| (score, &matrix.rows[idx]))
+            .collect()
+    } else {
+        let mut scores: Vec<_> = matrix.scores(query).collect();
+        let stage1_floor = adaptive_floor(&scores, MIN_COSINE, Z_THRESHOLD);
 
-    let floor = adaptive_floor(&scores, MIN_COSINE, Z_THRESHOLD);
-    let mut hits: Vec<_> = scores
-        .into_iter()
-        .zip(&matrix.rows)
-        .filter(|(score, _)| score.is_finite() && f64::from(*score) >= floor)
-        .collect();
+        // Stage 2: Exact f16/f32 dot-product rescore for top shortlist candidates.
+        let shortlist_cap = (limit.saturating_mul(16)).clamp(64, 256).min(scores.len());
+        let mut shortlist: Vec<(usize, f32)> = scores
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.is_finite() && (scores.len() <= 64 || f64::from(**s) >= stage1_floor - 0.04)
+            })
+            .map(|(idx, &s)| (idx, s))
+            .collect();
+        if shortlist.len() > shortlist_cap {
+            shortlist.select_nth_unstable_by(shortlist_cap - 1, |a, b| b.1.total_cmp(&a.1));
+            shortlist.truncate(shortlist_cap);
+        }
+        if !shortlist.is_empty()
+            && let Ok(mut exact_stmt) = snapshot
+                .prepare_cached("SELECT vector FROM image_embedding WHERE id=?1 AND model=?2")
+        {
+            for (idx, _) in shortlist {
+                let id = matrix.rows[idx].id;
+                if let Ok(Some(blob)) = exact_stmt
+                    .query_row(params![id, MODEL_ID], |r| r.get::<_, Vec<u8>>(0))
+                    .optional()
+                    && let Some(exact) = dot_blob_f32(&blob, query)
+                {
+                    scores[idx] = exact;
+                }
+            }
+        }
+
+        let floor = adaptive_floor(&scores, MIN_COSINE, Z_THRESHOLD);
+        scores
+            .into_iter()
+            .zip(&matrix.rows)
+            .filter(|(score, _)| score.is_finite() && f64::from(*score) >= floor)
+            .collect()
+    };
     hits.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
     hits.into_iter()
         .filter_map(|(score, row)| {
@@ -2890,5 +2925,126 @@ mod tests {
         drop(writer);
         drop(reader);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rank_images_activates_coarse_ivf_shortlist_and_preserves_exact_top10_recall() {
+        const ROWS: usize = 4_500; // >= IVF_MIN_ROWS (4096) activates CoarseIvf
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-img-ivf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let images = root.join("images");
+        fs::create_dir_all(&images).unwrap();
+        let db = root.join("index.sqlite");
+        let (mut writer, _lease) = crate::open_write(&db, false).unwrap();
+
+        let query = query_vector();
+        let mut seed = 0x1a9e_2026_0001_u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let u = ((z ^ (z >> 31)) >> 40) as f32 / ((1_u32 << 24) as f32);
+            u * 2.0 - 1.0
+        };
+
+        // Create 10 real resident image files for planted Top-10 targets (local_stamp verifies disk files).
+        let planted: Vec<(usize, f32, String, String)> = (0..10)
+            .map(|rank| {
+                let idx = rank * 421 + 13;
+                let name = format!("img_{idx:04}.png");
+                let path = images.join(&name);
+                fs::write(&path, format!("fixture image {idx}")).unwrap();
+                let stamp = local_stamp(&path, false).unwrap();
+                (
+                    idx,
+                    0.97 - (rank as f32) * 0.015,
+                    path.to_string_lossy().into_owned(),
+                    stamp,
+                )
+            })
+            .collect();
+        let planted_map: std::collections::HashMap<usize, (f32, &str, &str)> = planted
+            .iter()
+            .map(|(idx, alpha, path, stamp)| (*idx, (*alpha, path.as_str(), stamp.as_str())))
+            .collect();
+
+        let mut matrix = QuantizedMatrix::<ImageRow>::new(DIMENSIONS);
+        let tx = writer.transaction().unwrap();
+        for idx in 0..ROWS {
+            let id = (idx + 1) as i64;
+            let name = format!("img_{idx:04}.png");
+            let mut v = vec![0.0_f32; DIMENSIONS];
+            for slot in v.iter_mut().take(32) {
+                *slot = next_f32();
+            }
+            let (path_s, stamp_s) = if let Some(&(alpha, p, st)) = planted_map.get(&idx) {
+                v[0] = 0.0;
+                let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                let beta = (1.0 - alpha * alpha).sqrt();
+                for x in &mut v {
+                    *x = (*x / n) * beta;
+                }
+                v[0] = alpha;
+                (p.to_owned(), st.to_owned())
+            } else {
+                v[0] *= 0.1;
+                let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                for x in &mut v {
+                    *x /= n;
+                }
+                (
+                    images.join(&name).to_string_lossy().into_owned(),
+                    "0:0:10:1:0".to_owned(),
+                )
+            };
+            let blob = pack(&v);
+            if planted_map.contains_key(&idx) {
+                tx.execute(
+                    "INSERT INTO image_embedding VALUES (?1,?2,?3,?4)",
+                    params![id, MODEL_ID, &stamp_s, &blob],
+                )
+                .unwrap();
+            }
+            assert!(matrix.push_with_id(
+                id,
+                ImageRow {
+                    id,
+                    path: path_s.into_boxed_str(),
+                    name: name.into_boxed_str(),
+                    availability: "local".into(),
+                    stamp: stamp_s.into_boxed_str(),
+                },
+                &blob,
+            ));
+        }
+        tx.commit().unwrap();
+        drop((writer, _lease));
+
+        matrix.ensure_ivf();
+        assert!(
+            matrix.has_ivf(),
+            "4500-image matrix must activate CoarseIvf"
+        );
+
+        let reader = open_read(&db).unwrap();
+        let hits = read_snapshot(&reader, |snapshot| {
+            Ok(rank_images(snapshot, &matrix, &query, 10))
+        })
+        .unwrap();
+        assert_eq!(hits.len(), 10);
+        let expected_names: Vec<String> = planted
+            .iter()
+            .map(|(idx, ..)| format!("img_{idx:04}.png"))
+            .collect();
+        let got_names: Vec<String> = hits.into_iter().map(|h| h.name).collect();
+        assert_eq!(
+            got_names, expected_names,
+            "CoarseIvf two-stage rank_images must recover exact Top-10 ordering"
+        );
+        drop(reader);
+        let _ = fs::remove_dir_all(&root);
     }
 }

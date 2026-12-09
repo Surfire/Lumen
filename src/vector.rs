@@ -6,9 +6,218 @@ use rusqlite::Connection;
 use std::{
     fs,
     io::{Read, Write},
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
 };
+
+/// Single-threaded SIMD below this vector count avoids worker wakeup/sync overhead.
+pub(crate) const PARALLEL_SCORE_THRESHOLD: usize = 32_000;
+
+#[derive(Clone, Copy)]
+struct VecChunkJob {
+    func: unsafe fn(*const (), usize, usize),
+    env: *const (),
+    start: usize,
+    end: usize,
+}
+
+// SAFETY: `VecChunkJob` pointers refer to caller-owned `Sync` closures pinned on the
+// calling stack until `remaining == 0`.
+unsafe impl Send for VecChunkJob {}
+
+struct VecPoolShared {
+    generation: u64,
+    jobs: Vec<Option<VecChunkJob>>,
+    remaining: usize,
+    panicked: bool,
+}
+
+/// Lightweight persistent worker pool for large SIMD vector scans (`>= 32_000` vectors)
+/// and coarse IVF cluster assignment, eliminating per-query `std::thread::scope` OS thread spawns.
+struct VectorPool {
+    dispatch_lock: Mutex<()>,
+    shared: Arc<(Mutex<VecPoolShared>, Condvar, Condvar)>,
+    bg_workers: usize,
+}
+
+impl VectorPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<VectorPool> = OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let bg_workers =
+            thread::available_parallelism().map_or(0, |p| p.get().clamp(1, 8).saturating_sub(1));
+        let shared = Arc::new((
+            Mutex::new(VecPoolShared {
+                generation: 0,
+                jobs: vec![None; bg_workers],
+                remaining: 0,
+                panicked: false,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+        let mut spawned = 0usize;
+        for worker_idx in 0..bg_workers {
+            let shared_ref = Arc::clone(&shared);
+            let res = thread::Builder::new()
+                .name(format!("lumen-vec-{worker_idx}"))
+                .spawn(move || {
+                    let (lock, job_cv, done_cv) = &*shared_ref;
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let job = {
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            while guard.generation == seen_gen {
+                                guard = match job_cv.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                            }
+                            seen_gen = guard.generation;
+                            guard.jobs[worker_idx].take()
+                        };
+                        if let Some(job) = job {
+                            let failed = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+                                (job.func)(job.env, job.start, job.end);
+                            }))
+                            .is_err();
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            if failed {
+                                guard.panicked = true;
+                            }
+                            guard.remaining = guard.remaining.saturating_sub(1);
+                            if guard.remaining == 0 {
+                                done_cv.notify_one();
+                            }
+                        }
+                    }
+                });
+            if res.is_ok() {
+                spawned += 1;
+            } else {
+                break;
+            }
+        }
+        Self {
+            dispatch_lock: Mutex::new(()),
+            shared,
+            bg_workers: spawned,
+        }
+    }
+
+    fn run_ranges<F>(&self, total: usize, min_parallel: usize, work: F)
+    where
+        F: Fn(usize, usize) + Sync,
+    {
+        if total == 0 {
+            return;
+        }
+        if total < min_parallel || self.bg_workers == 0 {
+            work(0, total);
+            return;
+        }
+        let Ok(_dispatch) = self.dispatch_lock.try_lock() else {
+            work(0, total);
+            return;
+        };
+        let total_workers = (self.bg_workers + 1).min(total);
+        let chunk_size = total.div_ceil(total_workers);
+        let bg_count = total_workers - 1;
+
+        unsafe fn invoke<F: Fn(usize, usize) + Sync>(env: *const (), start: usize, end: usize) {
+            // SAFETY: `env` points to caller's `&F`, valid until `remaining == 0`.
+            let f = unsafe { &*(env as *const F) };
+            f(start, end);
+        }
+
+        let env_ptr = (&raw const work).cast::<()>();
+        let (lock, job_cv, done_cv) = &*self.shared;
+        let mut active_bg = 0usize;
+        {
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.jobs.fill(None);
+            for w in 0..bg_count {
+                let start = (w + 1) * chunk_size;
+                let end = ((w + 2) * chunk_size).min(total);
+                if start < end {
+                    guard.jobs[w] = Some(VecChunkJob {
+                        func: invoke::<F>,
+                        env: env_ptr,
+                        start,
+                        end,
+                    });
+                    active_bg += 1;
+                }
+            }
+            guard.remaining = active_bg;
+            guard.panicked = false;
+            if active_bg > 0 {
+                guard.generation = guard.generation.wrapping_add(1);
+                job_cv.notify_all();
+            }
+        }
+
+        let local_end = chunk_size.min(total);
+        let local_res = panic::catch_unwind(AssertUnwindSafe(|| work(0, local_end)));
+
+        let bg_panicked = if active_bg > 0 {
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while guard.remaining > 0 {
+                guard = match done_cv.wait(guard) {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            guard.jobs.fill(None);
+            guard.panicked
+        } else {
+            false
+        };
+
+        match local_res {
+            Ok(()) => {
+                if bg_panicked {
+                    panic!("lumen-vec worker panicked");
+                }
+            }
+            Err(payload) => panic::resume_unwind(payload),
+        }
+    }
+}
+
+/// Raw base pointer wrapper for writing strictly disjoint `[start..end)` ranges from `VectorPool`.
+struct DisjointMutPtr<T>(*mut T);
+
+// SAFETY: Callers exclusively access non-overlapping `[start..end)` sub-ranges per worker.
+unsafe impl<T: Send> Sync for DisjointMutPtr<T> {}
+
+impl<T> DisjointMutPtr<T> {
+    #[inline]
+    unsafe fn with_range_mut(&self, start: usize, end: usize, f: impl FnOnce(&mut [T])) {
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.0.add(start), end - start) };
+        f(slice);
+    }
+}
 
 fn to_half(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -286,43 +495,26 @@ impl<T> Matrix<T> {
     }
 
     pub fn scores(&self, query: &[f32]) -> std::vec::IntoIter<f32> {
-        const PARALLEL_THRESHOLD: usize = 4096;
         assert_eq!(query.len(), self.dims);
         let n_rows = self.rows.len();
         if self.dims == 0 || n_rows == 0 {
             return vec![0.0_f32; n_rows].into_iter();
         }
         let mut out = vec![0.0_f32; n_rows];
-        if n_rows < PARALLEL_THRESHOLD {
-            for (row, dst) in self.values.chunks_exact(self.dims).zip(&mut out) {
-                *dst = dot_f16_f32(row, query);
-            }
-        } else {
-            let dims = self.dims;
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 8);
-            let rows_per_chunk = n_rows.div_ceil(threads);
-            let vals_per_chunk = rows_per_chunk * dims;
-            std::thread::scope(|s| {
-                let mut val_chunks = self.values.chunks(vals_per_chunk);
-                let mut out_chunks = out.chunks_mut(rows_per_chunk);
-                let first = val_chunks.next().zip(out_chunks.next());
-                for (val_chunk, out_chunk) in val_chunks.zip(out_chunks) {
-                    s.spawn(move || {
-                        for (row, dst) in val_chunk.chunks_exact(dims).zip(out_chunk) {
-                            *dst = dot_f16_f32(row, query);
-                        }
-                    });
-                }
-                if let Some((val_chunk, out_chunk)) = first {
-                    for (row, dst) in val_chunk.chunks_exact(dims).zip(out_chunk) {
+        let dims = self.dims;
+        let values = &self.values;
+        let out_ptr = DisjointMutPtr(out.as_mut_ptr());
+        VectorPool::global().run_ranges(n_rows, PARALLEL_SCORE_THRESHOLD, |start, end| {
+            let src_slice = &values[start * dims..end * dims];
+            // SAFETY: `VectorPool` assigns disjoint `[start..end)` sub-ranges to each worker.
+            unsafe {
+                out_ptr.with_range_mut(start, end, |dst_slice| {
+                    for (row, dst) in src_slice.chunks_exact(dims).zip(dst_slice.iter_mut()) {
                         *dst = dot_f16_f32(row, query);
                     }
-                }
-            });
-        }
+                });
+            }
+        });
         out.into_iter()
     }
 }
@@ -854,6 +1046,10 @@ impl<T> QuantizedMatrix<T> {
         self.ivf.as_ref().map_or(0, |ivf| ivf.n_clusters)
     }
 
+    pub fn has_ivf(&self) -> bool {
+        self.ivf.is_some() && self.rows.len() >= IVF_MIN_ROWS
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn approx_bytes(&self) -> usize {
         self.signs.capacity() * std::mem::size_of::<u64>()
@@ -1029,55 +1225,34 @@ impl<T> QuantizedMatrix<T> {
 
         quantize_centroids(&centroids, &mut c_codes, &mut c_scales);
 
-        // Assign all rows to nearest centroid (parallelized when large).
+        // Assign all rows to nearest centroid (parallelized on persistent VectorPool when large).
         let mut assignments = vec![0_u16; n_rows];
-        if n_rows < 8192 {
-            for (row_idx, dst) in assignments.iter_mut().enumerate() {
-                let row_codes = &self.codes[row_idx * dims..(row_idx + 1) * dims];
-                let mut best_c = 0usize;
-                let mut best_s = f32::NEG_INFINITY;
-                for c in 0..n_clusters {
-                    let cc = &c_codes[c * dims..(c + 1) * dims];
-                    let s = dot_i8_i8(row_codes, cc) as f32 * c_scales[c];
-                    if s > best_s {
-                        best_s = s;
-                        best_c = c;
-                    }
-                }
-                *dst = best_c as u16;
-            }
-        } else {
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 8);
-            let rows_per_chunk = n_rows.div_ceil(threads);
-            let codes_ref = &self.codes;
-            let c_codes_ref = &c_codes;
-            let c_scales_ref = &c_scales;
-            std::thread::scope(|s| {
-                for (chunk_idx, out_chunk) in assignments.chunks_mut(rows_per_chunk).enumerate() {
-                    let base = chunk_idx * rows_per_chunk;
-                    s.spawn(move || {
-                        for (offset, dst) in out_chunk.iter_mut().enumerate() {
-                            let row_idx = base + offset;
-                            let row_codes = &codes_ref[row_idx * dims..(row_idx + 1) * dims];
-                            let mut best_c = 0usize;
-                            let mut best_s = f32::NEG_INFINITY;
-                            for c in 0..n_clusters {
-                                let cc = &c_codes_ref[c * dims..(c + 1) * dims];
-                                let score = dot_i8_i8(row_codes, cc) as f32 * c_scales_ref[c];
-                                if score > best_s {
-                                    best_s = score;
-                                    best_c = c;
-                                }
+        let codes_ref = &self.codes;
+        let c_codes_ref = &c_codes;
+        let c_scales_ref = &c_scales;
+        let assign_ptr = DisjointMutPtr(assignments.as_mut_ptr());
+        VectorPool::global().run_ranges(n_rows, 8192, |start, end| {
+            // SAFETY: `VectorPool` assigns disjoint `[start..end)` sub-ranges to each worker.
+            unsafe {
+                assign_ptr.with_range_mut(start, end, |out_chunk| {
+                    for (offset, dst) in out_chunk.iter_mut().enumerate() {
+                        let row_idx = start + offset;
+                        let row_codes = &codes_ref[row_idx * dims..(row_idx + 1) * dims];
+                        let mut best_c = 0usize;
+                        let mut best_s = f32::NEG_INFINITY;
+                        for c in 0..n_clusters {
+                            let cc = &c_codes_ref[c * dims..(c + 1) * dims];
+                            let score = dot_i8_i8(row_codes, cc) as f32 * c_scales_ref[c];
+                            if score > best_s {
+                                best_s = score;
+                                best_c = c;
                             }
-                            *dst = best_c as u16;
                         }
-                    });
-                }
-            });
-        }
+                        *dst = best_c as u16;
+                    }
+                });
+            }
+        });
 
         let mut lists = vec![Vec::<u32>::new(); n_clusters];
         for (row_idx, &cluster) in assignments.iter().enumerate() {
@@ -1103,9 +1278,9 @@ impl<T> QuantizedMatrix<T> {
         dot_i8_i8(row_codes, q_codes) as f32 * (self.scales[row_idx] * q_scale)
     }
 
-    /// Full-matrix Stage-1 Int8 SIMD scoring (parallelized above 4096 rows).
+    /// Full-matrix Stage-1 Int8 SIMD scoring (single-threaded below 32,000 rows,
+    /// persistent `VectorPool` above 32,000 rows).
     pub fn scores(&self, query: &[f32]) -> std::vec::IntoIter<f32> {
-        const PARALLEL_THRESHOLD: usize = 4096;
         assert_eq!(query.len(), self.dims);
         let n_rows = self.rows.len();
         if self.dims == 0 || n_rows == 0 {
@@ -1116,45 +1291,92 @@ impl<T> QuantizedMatrix<T> {
             return vec![0.0_f32; n_rows].into_iter();
         }
         let mut out = vec![0.0_f32; n_rows];
-        if n_rows < PARALLEL_THRESHOLD {
-            for (idx, dst) in out.iter_mut().enumerate() {
-                *dst = self.score_row_i8(idx, &q_codes, q_scale);
-            }
-        } else {
-            let dims = self.dims;
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 8);
-            let rows_per_chunk = n_rows.div_ceil(threads);
-            let codes_per_chunk = rows_per_chunk * dims;
-            let q_codes_ref = &q_codes;
-            std::thread::scope(|s| {
-                let mut code_chunks = self.codes.chunks(codes_per_chunk);
-                let mut scale_chunks = self.scales.chunks(rows_per_chunk);
-                let mut out_chunks = out.chunks_mut(rows_per_chunk);
-                let first = code_chunks
-                    .next()
-                    .zip(scale_chunks.next())
-                    .zip(out_chunks.next());
-                for ((cc, sc), oc) in code_chunks.zip(scale_chunks).zip(out_chunks) {
-                    s.spawn(move || {
-                        for ((row, &row_scale), dst) in
-                            cc.chunks_exact(dims).zip(sc).zip(oc.iter_mut())
-                        {
-                            *dst = dot_i8_i8(row, q_codes_ref) as f32 * (row_scale * q_scale);
-                        }
-                    });
-                }
-                if let Some(((cc, sc), oc)) = first {
-                    for ((row, &row_scale), dst) in cc.chunks_exact(dims).zip(sc).zip(oc.iter_mut())
+        let dims = self.dims;
+        let codes = &self.codes;
+        let scales = &self.scales;
+        let q_codes_ref = &q_codes;
+        let out_ptr = DisjointMutPtr(out.as_mut_ptr());
+        VectorPool::global().run_ranges(n_rows, PARALLEL_SCORE_THRESHOLD, |start, end| {
+            let code_slice = &codes[start * dims..end * dims];
+            let scale_slice = &scales[start..end];
+            // SAFETY: `VectorPool` assigns disjoint `[start..end)` sub-ranges to each worker.
+            unsafe {
+                out_ptr.with_range_mut(start, end, |dst_slice| {
+                    for ((row, &row_scale), dst) in code_slice
+                        .chunks_exact(dims)
+                        .zip(scale_slice)
+                        .zip(dst_slice.iter_mut())
                     {
                         *dst = dot_i8_i8(row, q_codes_ref) as f32 * (row_scale * q_scale);
                     }
-                }
-            });
-        }
+                });
+            }
+        });
         out.into_iter()
+    }
+
+    /// Score an arbitrary subset of row indices into `out` using Int8 SIMD, executing
+    /// single-threaded below 32,000 vectors and dispatching via the persistent `VectorPool`
+    /// above 32,000 vectors (zero per-query OS thread creation).
+    pub fn scores_subset_into(&self, query: &[f32], indices: &[usize], out: &mut [f32]) {
+        assert_eq!(query.len(), self.dims);
+        assert_eq!(indices.len(), out.len());
+        if self.dims == 0 || indices.is_empty() {
+            out.fill(0.0);
+            return;
+        }
+        let (_, q_codes, q_scale) = quantize_query_vec(query);
+        if q_scale == 0.0 {
+            out.fill(0.0);
+            return;
+        }
+        let dims = self.dims;
+        let codes = &self.codes;
+        let scales = &self.scales;
+        let q_codes_ref = &q_codes;
+        let out_ptr = DisjointMutPtr(out.as_mut_ptr());
+        VectorPool::global().run_ranges(indices.len(), PARALLEL_SCORE_THRESHOLD, |start, end| {
+            // SAFETY: `VectorPool` assigns disjoint `[start..end)` sub-ranges to each worker.
+            unsafe {
+                out_ptr.with_range_mut(start, end, |dst_slice| {
+                    for (&row_idx, dst) in indices[start..end].iter().zip(dst_slice.iter_mut()) {
+                        let off = row_idx * dims;
+                        let row_codes = &codes[off..off + dims];
+                        *dst =
+                            dot_i8_i8(row_codes, q_codes_ref) as f32 * (scales[row_idx] * q_scale);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Deterministic strided Int8 SIMD sample of up to `max_samples` eligible rows for
+    /// O(1) unbiased `adaptive_floor` estimation alongside `CoarseIvf` two-stage retrieval.
+    pub fn sample_scores(
+        &self,
+        query: &[f32],
+        max_samples: usize,
+        mut include: impl FnMut(&T) -> bool,
+    ) -> Vec<f32> {
+        assert_eq!(query.len(), self.dims);
+        let n_rows = self.rows.len();
+        if self.dims == 0 || n_rows == 0 || max_samples == 0 {
+            return Vec::new();
+        }
+        let (_, q_codes, q_scale) = quantize_query_vec(query);
+        if q_scale == 0.0 {
+            return vec![0.0_f32; n_rows.min(max_samples)];
+        }
+        let step = (n_rows / max_samples).max(1);
+        let mut samples = Vec::with_capacity(n_rows.min(max_samples));
+        let mut idx = 0usize;
+        while idx < n_rows && samples.len() < max_samples {
+            if include(&self.rows[idx]) {
+                samples.push(self.score_row_i8(idx, &q_codes, q_scale));
+            }
+            idx += step;
+        }
+        samples
     }
 
     /// Stage-1 fast shortlist combining coarse IVF probing, 1-bit binary Hamming screening,
@@ -2346,6 +2568,40 @@ mod tests {
                 dot_i8_i8_scalar(&a, &b),
                 "i8 dot mismatch at dims={dims}"
             );
+        }
+    }
+
+    #[test]
+    fn scores_subset_into_and_vector_pool_match_scalar_below_and_above_32k_threshold() {
+        const DIMS: usize = 32;
+        const ROWS: usize = 33_000; // > PARALLEL_SCORE_THRESHOLD (32_000) to exercise VectorPool
+        let mut qm = QuantizedMatrix::<usize>::new(DIMS);
+        let mut raw = vec![0.0_f32; DIMS];
+        for r in 0..ROWS {
+            for (j, slot) in raw.iter_mut().enumerate() {
+                let sign = if (r + j) % 2 == 0 { 1.0 } else { -1.0 };
+                *slot = sign * (((r * 13 + j * 7) % 100) as f32 / 100.0 + 0.05);
+            }
+            assert!(qm.push(r, &pack(&raw)));
+        }
+        let query: Vec<f32> = (0..DIMS).map(|j| ((j as f32) - 15.5) * 0.1).collect();
+        let full: Vec<f32> = qm.scores(&query).collect();
+        assert_eq!(full.len(), ROWS);
+
+        // Above-threshold subset (32,500 rows) exercises persistent VectorPool path.
+        let large_indices: Vec<usize> = (0..32_500).rev().collect();
+        let mut large_out = vec![0.0_f32; large_indices.len()];
+        qm.scores_subset_into(&query, &large_indices, &mut large_out);
+        for (&idx, &got) in large_indices.iter().zip(&large_out) {
+            assert_eq!(got.to_bits(), full[idx].to_bits(), "row={idx}");
+        }
+
+        // Below-threshold subset (512 rows) exercises single-threaded SIMD path.
+        let small_indices: Vec<usize> = (0..512).map(|i| i * 61).collect();
+        let mut small_out = vec![0.0_f32; small_indices.len()];
+        qm.scores_subset_into(&query, &small_indices, &mut small_out);
+        for (&idx, &got) in small_indices.iter().zip(&small_out) {
+            assert_eq!(got.to_bits(), full[idx].to_bits(), "row={idx}");
         }
     }
 }

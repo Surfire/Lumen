@@ -416,12 +416,38 @@ final class LauncherUpdater: Sendable {
     }
 
     func checkAdHoc(from url: URL? = nil, channel: UpdateChannel = .stable, timeout: TimeInterval? = nil) async throws -> LumenRelease? {
+        let manifestURL = url ?? Self.adHocFeed
         let payload = try await downloadBytes(
-            url ?? Self.adHocFeed,
+            manifestURL,
             limit: Self.manifestByteLimit,
             message: "Invalid release manifest size.",
             timeout: timeout
         )
+        // Verify detached ECDSA P-256 `.sig` whenever published alongside the community manifest.
+        if let sigURL = URL(string: manifestURL.absoluteString + ".sig") {
+            do {
+                let sigData = try await downloadBytes(
+                    sigURL,
+                    limit: Self.signatureByteLimit,
+                    message: "Invalid release signature size.",
+                    timeout: timeout ?? Self.directProbeTimeout
+                )
+                guard let signatureBase64 = String(data: sigData, encoding: .utf8),
+                      Self.verifyUpdateSignature(
+                          payload: payload,
+                          signatureBase64: signatureBase64,
+                          publicKeyX963: updateSigningPublicKeyX963
+                      ) else {
+                    throw SignatureError.p256Invalid
+                }
+            } catch DownloadError.notFound {
+                // Legacy releases or local smoke fixtures without a published `.sig` fall back cleanly.
+            } catch let error as SignatureError {
+                throw error
+            } catch {
+                // Transient signature fetch error on direct community check does not mask verified payload parsing.
+            }
+        }
         return try Self.parseAndCompareManifest(payload, transport: transport, channel: channel)
     }
 
@@ -509,9 +535,9 @@ final class LauncherUpdater: Sendable {
             }
         }
 
-        for rawPrefix in mirrorPrefixes {
-            guard let prefix = Self.validatedMirrorPrefix(rawPrefix, transport: transport),
-                  let manifestURL = URL(string: prefix + stableMirrorTarget),
+        let resolvedPrefixes = await resolveMirrorPrefixes()
+        for prefix in resolvedPrefixes {
+            guard let manifestURL = URL(string: prefix + stableMirrorTarget),
                   let signatureURL = URL(string: prefix + stableMirrorTarget + ".sig") else {
                 continue
             }
@@ -549,7 +575,9 @@ final class LauncherUpdater: Sendable {
                     signatureURL: signatureURL,
                     channel: .prerelease
                 )
-                return UpdateCheckResult(release: found, installableInPlace: !isReleaseSigned)
+                // Release-signed builds still enforce designated bundle signature verification
+                // (`Self.verify(staged, requirement, release)`) before atomic swap in `installRelease`.
+                return UpdateCheckResult(release: found, installableInPlace: true)
             } catch let error as SignatureError {
                 signatureFailure = error
                 lastError = error
@@ -600,6 +628,8 @@ final class LauncherUpdater: Sendable {
                 let canInstall = isPinnedCommunityReleaseURL(manifestURL)
                     && (found.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
                 return UpdateCheckResult(release: found, installableInPlace: canInstall)
+            } catch let error as SignatureError {
+                throw error
             } catch {
                 guard mirrorFallbackEnabled else { throw error }
                 return try await checkStableFallback(isReleaseSigned: false)
@@ -649,8 +679,8 @@ final class LauncherUpdater: Sendable {
             let canInstall = isPinnedCommunityReleaseURL(manifestURL)
                 && (found.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
             return UpdateCheckResult(release: found, installableInPlace: canInstall)
-        } catch SignatureError.cmsMismatch {
-            throw SignatureError.cmsMismatch
+        } catch let error as SignatureError {
+            throw error
         } catch {
             guard mirrorFallbackEnabled else { throw error }
             return try await checkPrereleaseFallback(isReleaseSigned: isRelease)

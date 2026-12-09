@@ -1632,53 +1632,55 @@ enum DocumentPreviewRenderer {
     private static let baseCSS = """
     :root {
       color-scheme: light dark;
-      --bg: #ffffff;
-      --surface: #ffffff;
-      --surface-subtle: #f6f7f9;
-      --surface-code: #f4f5f7;
-      --text: #1d1d1f;
-      --text-secondary: #5c6370;
-      --border: rgba(0, 0, 0, 0.11);
-      --border-soft: rgba(0, 0, 0, 0.06);
-      --accent: #0a66e0;
-      --badge-bg: rgba(15, 23, 42, 0.07);
-      --badge-border: rgba(15, 23, 42, 0.14);
-      --badge-text: #334155;
+      --bg: transparent;
+      --surface: rgba(255, 255, 255, 0.72);
+      --surface-subtle: rgba(28, 25, 23, 0.045);
+      --surface-code: rgba(28, 25, 23, 0.055);
+      --text: #1c1917;
+      --text-secondary: #57534e;
+      --border: rgba(28, 25, 23, 0.11);
+      --border-soft: rgba(28, 25, 23, 0.065);
+      --accent: #b36210;
+      --badge-bg: rgba(28, 25, 23, 0.065);
+      --badge-border: rgba(28, 25, 23, 0.13);
+      --badge-text: #44403c;
       --hit-bg: rgba(255, 208, 56, 0.45);
-      --hit-text: #1d1d1f;
+      --hit-text: #1c1917;
       --hit-active-bg: #fbbf24;
       --hit-active-text: #111827;
       --hit-active-ring: #d97706;
-      --table-cell: #ffffff;
-      --table-stripe: #f8f9fb;
-      --table-head: #f2f4f7;
-      --paper-stage: #f2f3f5;
-      --shadow-paper: 0 1px 4px rgba(0, 0, 0, 0.08), 0 6px 20px rgba(0, 0, 0, 0.05);
+      --table-cell: rgba(255, 255, 255, 0.56);
+      --table-stripe: rgba(28, 25, 23, 0.03);
+      --table-head: rgba(245, 242, 237, 0.86);
+      --paper-stage: transparent;
+      --paper-card: rgba(255, 254, 251, 0.96);
+      --shadow-paper: 0 1px 4px rgba(28, 25, 23, 0.08), 0 6px 20px rgba(28, 25, 23, 0.06);
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #1c1e22;
-        --surface: #25282e;
-        --surface-subtle: #262930;
-        --surface-code: #15171b;
-        --text: #eceef2;
-        --text-secondary: #9aa2b1;
-        --border: rgba(255, 255, 255, 0.14);
-        --border-soft: rgba(255, 255, 255, 0.09);
-        --accent: #58a6ff;
-        --badge-bg: rgba(255, 255, 255, 0.09);
-        --badge-border: rgba(255, 255, 255, 0.16);
+        --bg: transparent;
+        --surface: rgba(36, 36, 41, 0.72);
+        --surface-subtle: rgba(255, 255, 255, 0.055);
+        --surface-code: rgba(0, 0, 0, 0.28);
+        --text: #f4f4f6;
+        --text-secondary: #a4a4b0;
+        --border: rgba(255, 255, 255, 0.12);
+        --border-soft: rgba(255, 255, 255, 0.08);
+        --accent: #e09843;
+        --badge-bg: rgba(255, 255, 255, 0.085);
+        --badge-border: rgba(255, 255, 255, 0.15);
         --badge-text: #d6dce6;
         --hit-bg: rgba(251, 191, 36, 0.32);
         --hit-text: #fef3c7;
         --hit-active-bg: #f59e0b;
         --hit-active-text: #111827;
         --hit-active-ring: #fde68a;
-        --table-cell: #1c1e22;
-        --table-stripe: #22252b;
-        --table-head: #282b32;
-        --paper-stage: #17181c;
-        --shadow-paper: 0 2px 10px rgba(0, 0, 0, 0.42);
+        --table-cell: rgba(28, 28, 32, 0.48);
+        --table-stripe: rgba(255, 255, 255, 0.035);
+        --table-head: rgba(36, 36, 41, 0.86);
+        --paper-stage: transparent;
+        --paper-card: rgba(255, 254, 251, 0.94);
+        --shadow-paper: 0 2px 12px rgba(0, 0, 0, 0.38);
       }
     }
     * { box-sizing: border-box; }
@@ -1847,9 +1849,10 @@ enum DocumentPreviewRenderer {
       max-width: 780px;
       margin: 0 auto;
       padding: 24px 28px;
-      background: #ffffff;
-      color: #1d1d1f;
-      border-radius: 8px;
+      background: var(--paper-card);
+      color: #1c1917;
+      border: 1px solid var(--border-soft);
+      border-radius: 10px;
       box-shadow: var(--shadow-paper);
       line-height: 1.6;
     }

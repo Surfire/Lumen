@@ -275,17 +275,16 @@ struct LauncherSettings: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("LUMEN")
-                    .font(.system(size: 11, weight: .bold))
-                    .tracking(2.0)
-                    .foregroundStyle(SettingsTheme.textTertiary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Lumen")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(LumenTheme.textPrimary)
                 Text(model.t("偏好设置", "Preferences"))
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(SettingsTheme.textPrimary)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(LumenTheme.textTertiary)
             }
             .padding(.horizontal, 16)
-            .padding(.top, 20)
+            .padding(.top, 34)
             .padding(.bottom, 14)
 
             ScrollView {
@@ -323,7 +322,7 @@ struct LauncherSettings: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(model.t("设置页面", "Settings Pages"))
         .frame(width: 198)
-        .background(SettingsTheme.sidebarBackground)
+        .background(LumenSidebarVisualEffect(material: .sidebar, blendingMode: .behindWindow))
     }
 
     private func navPill(_ item: SettingsPage) -> some View {
@@ -332,50 +331,43 @@ struct LauncherSettings: View {
         return Button {
             session.page = item
         } label: {
-            HStack(spacing: 6) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title(model))
-                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? SettingsTheme.navActiveTitle : SettingsTheme.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text(item.subtitle(model))
-                        .font(.system(size: 10))
-                        .foregroundStyle(selected ? SettingsTheme.navActiveSubtitle : SettingsTheme.textTertiary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                        .truncationMode(.tail)
-                }
+            HStack(spacing: 9) {
+                Image(systemName: item.symbol)
+                    .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? LumenTheme.amber : LumenTheme.textSecondary)
+                    .frame(width: 18, alignment: .center)
+                    .accessibilityHidden(true)
+                Text(item.title(model))
+                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? LumenTheme.navActiveTitle : LumenTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer(minLength: 2)
                 if showUpdateDot {
                     Circle()
-                        .fill(SettingsTheme.amber)
+                        .fill(LumenTheme.amber)
                         .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
+            .padding(.leading, 12)
+            .padding(.trailing, 10)
             .padding(.vertical, 8)
             .background(
-                RoundedRectangle(cornerRadius: SettingsTheme.cornerMD, style: .continuous)
-                    .fill(selected ? SettingsTheme.navActiveBackground : Color.clear)
+                RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                    .fill(selected ? LumenTheme.navActiveBackground : Color.clear)
             )
             .overlay(alignment: .leading) {
                 if selected {
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(SettingsTheme.navActiveIndicator)
-                        .frame(width: 3, height: 24)
+                        .fill(LumenTheme.navActiveIndicator)
+                        .frame(width: 3, height: 18)
                         .padding(.leading, 3)
                         .accessibilityHidden(true)
                 }
             }
-            .overlay {
-                if sidebarFocus == item {
-                    RoundedRectangle(cornerRadius: SettingsTheme.cornerMD, style: .continuous)
-                        .strokeBorder(SettingsTheme.amber.opacity(0.65), lineWidth: 1.5)
-                }
-            }
+            .lumenFocusRing(isFocused: sidebarFocus == item, cornerRadius: LumenTheme.cornerMD)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -485,7 +477,7 @@ struct LauncherSettings: View {
             HStack(alignment: .top, spacing: 12) {
                 LumenSettingsWell(padding: 12) {
                     VStack(alignment: .leading, spacing: 8) {
-                        wellKicker(model.t("外观主题", "APPEARANCE"))
+                        wellKicker(model.t("外观主题", "Appearance"))
                         Picker(model.t("外观", "Appearance"),
                                selection: Binding(get: { model.appearanceMode }, set: { model.setAppearanceMode($0) })) {
                             Text(model.t("跟随系统", "System")).tag(AppearanceMode.system)
@@ -501,7 +493,7 @@ struct LauncherSettings: View {
 
                 LumenSettingsWell(padding: 12) {
                     VStack(alignment: .leading, spacing: 8) {
-                        wellKicker(model.tr("settings.language.title").uppercased())
+                        wellKicker(model.tr("settings.language.title"))
                         Picker(model.tr("settings.language.title"),
                                selection: Binding(
                                    get: { LumenLocale.normalizeSetting(model.language) },
@@ -522,7 +514,7 @@ struct LauncherSettings: View {
 
             LumenSettingsWell(padding: 12) {
                 VStack(alignment: .leading, spacing: 8) {
-                    wellKicker(model.t("文件默认动作", "DEFAULT FILE ACTION"))
+                    wellKicker(model.t("文件默认动作", "Default File Action"))
                     Picker(model.t("文件默认动作", "Default File Action"),
                            selection: Binding(get: { model.fileDefaultAction }, set: { model.setFileDefaultAction($0) })) {
                         Text(model.t("直接打开", "Open File")).tag(FileDefaultAction.open)
@@ -577,10 +569,7 @@ struct LauncherSettings: View {
     private var startupWell: some View {
         LumenSettingsWell(padding: 10) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(model.t("启动行为", "STARTUP").uppercased())
-                    .font(.system(size: 10, weight: .semibold))
-                    .tracking(0.8)
-                    .foregroundStyle(SettingsTheme.textTertiary)
+                wellKicker(model.t("启动行为", "Startup"))
                 HStack(spacing: 8) {
                     Text(model.t("登录时启动", "Launch at Login"))
                         .font(.system(size: 12.5))
@@ -612,10 +601,7 @@ struct LauncherSettings: View {
     private var shortcutWell: some View {
         LumenSettingsWell(padding: 10) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(model.t("全局快捷键", "GLOBAL SHORTCUT").uppercased())
-                    .font(.system(size: 10, weight: .semibold))
-                    .tracking(0.8)
-                    .foregroundStyle(SettingsTheme.textTertiary)
+                wellKicker(model.t("全局快捷键", "Global Shortcut"))
                 HStack(spacing: 6) {
                     if let hotKey = model.hotKey {
                         ShortcutKeycaps(label: hotKey.label)
@@ -1416,8 +1402,6 @@ struct LauncherSettings: View {
             LumenSettingsHairline()
 
             LumenSettingsWell(padding: 12) {
-                LumenSettingsRow(label: model.t("版本", "Version"), value: version)
-                LumenSettingsHairline()
                 LumenSettingsRow(label: model.t("平台", "Platform"), value: "macOS 14+")
                 LumenSettingsHairline()
                 LumenSettingsRow(label: model.t("许可证", "License"), value: "MIT")
@@ -1569,10 +1553,9 @@ struct LauncherSettings: View {
     }
 
     private func wellKicker(_ title: String) -> some View {
-        Text(title.uppercased())
-            .font(.system(size: 10, weight: .semibold))
-            .tracking(0.8)
-            .foregroundStyle(SettingsTheme.textTertiary)
+        Text(title)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(LumenTheme.textSecondary)
     }
 
     private func note(_ text: String) -> some View {
@@ -1884,7 +1867,7 @@ private struct NoticeView: View {
     }
 }
 
-private struct ShortcutControl: NSViewRepresentable {
+struct ShortcutControl: NSViewRepresentable {
     @ObservedObject var model: Launcher
     let record: (NSEvent) -> Void
 

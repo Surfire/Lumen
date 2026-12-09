@@ -36,3 +36,4 @@ pub mod ui;
 pub mod updater;
 pub mod webview;
 pub mod window_mgmt;
+pub mod winhttp;

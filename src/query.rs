@@ -154,6 +154,10 @@ impl Terms {
         Some(terms)
     }
 
+    pub(crate) fn is_quoted(&self) -> bool {
+        self.quoted
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.words.is_empty()
             && self.suffix.is_none()

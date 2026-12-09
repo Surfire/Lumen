@@ -3,7 +3,10 @@
 
   const PREVIEW_ORIGIN = "https://lumen-local.invalid";
   const INITIAL_RENDER_LIMIT = 80;
-  const RENDER_CHUNK_SIZE = 80;
+  const VIRTUAL_ROW_HEIGHT = 44;
+  const VIRTUAL_CLIPBOARD_IMG_HEIGHT = 48;
+  const VIRTUAL_PREVIEW_ROW_HEIGHT = 60;
+  const VIRTUAL_OVERSCAN = 6;
 
   const dom = {
     root: document.documentElement,
@@ -177,7 +180,10 @@
   let currentIframeUrl = "";
   let iframePendingRevealUrl = "";
   let iframeRevealTimer = null;
-  let renderedRowLimit = INITIAL_RENDER_LIMIT;
+  let virtualOffsets = [0];
+  let virtualWindowStart = -1;
+  let virtualWindowEnd = -1;
+  let virtualScrollRaf = null;
   let pendingHeaderDrag = null;
   let pendingRowDrag = null;
   let suppressRowClickUntil = 0;
@@ -443,17 +449,23 @@
     const raw = state.locale || navigator.language || "en";
     if (window.LumenI18n) {
       const resolved = window.LumenI18n.resolveLocale(raw);
+      const localeChanged = lastAppliedLocaleTag !== resolved;
       dom.root.lang = resolved;
-      if (lastAppliedLocaleTag !== resolved) {
+      if (localeChanged) {
         lastAppliedLocaleTag = resolved;
         window.LumenI18n.setLocale(raw, () => {
           renderAll();
         });
+        window.LumenI18n.applyToDocument(document);
       }
-      window.LumenI18n.applyToDocument(document);
       return;
     }
-    dom.root.lang = isZh() ? "zh-CN" : "en";
+    const fallbackLang = isZh() ? "zh-CN" : "en";
+    if (lastAppliedLocaleTag === fallbackLang) {
+      return;
+    }
+    lastAppliedLocaleTag = fallbackLang;
+    dom.root.lang = fallbackLang;
     const attr = isZh() ? "data-aria-zh" : "data-aria-en";
     document.querySelectorAll("[data-aria-zh], [data-aria-en]").forEach((el) => {
       const val = el.getAttribute(attr);
@@ -1066,7 +1078,21 @@
       btn.type = "button";
       btn.className = "qs-pill" + (folder.pinned ? " qs-pill--pinned" : "");
       btn.title = folder.path;
-      btn.textContent = (folder.pinned ? "★ " : "") + folder.name;
+      if (folder.pinned) {
+        const star = createSvgElement("0 0 16 16", [
+          {
+            attrs: {
+              d: "M8 1.6l1.9 3.85 4.25.62-3.08 3 .73 4.23L8 11.3l-3.8 2 .73-4.23-3.08-3 4.25-.62L8 1.6Z",
+              fill: "currentColor",
+            },
+          },
+        ]);
+        star.setAttribute("class", "qs-pill-star");
+        btn.appendChild(star);
+      }
+      const pillLabel = document.createElement("span");
+      pillLabel.textContent = folder.name;
+      btn.appendChild(pillLabel);
       btn.addEventListener("click", () => {
         postToHost({ type: "quick_switch_select", path: folder.path, is_dir: true });
       });
@@ -1433,7 +1459,107 @@
     return el;
   }
 
+  function rowPixelHeight(row) {
+    if (!row) return VIRTUAL_ROW_HEIGHT;
+    if (row.has_preview && row.snippet) return VIRTUAL_PREVIEW_ROW_HEIGHT;
+    const iconUri = sanitizeIconUri(row.icon_data_uri);
+    if (isClipboardImageRow(row, iconUri)) return VIRTUAL_CLIPBOARD_IMG_HEIGHT;
+    return VIRTUAL_ROW_HEIGHT;
+  }
+
+  function rebuildVirtualMetrics(rows) {
+    const count = rows.length;
+    const offsets = new Array(count + 1);
+    offsets[0] = 0;
+    for (let i = 0; i < count; i++) {
+      offsets[i + 1] = offsets[i] + rowPixelHeight(rows[i]);
+    }
+    virtualOffsets = offsets;
+  }
+
+  function findRowIndexAtOffset(offsets, y) {
+    const count = offsets.length - 1;
+    if (count <= 0 || y <= 0) return 0;
+    let lo = 0;
+    let hi = count - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (offsets[mid + 1] <= y) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
+  function renderVirtualWindow(forceRebuild) {
+    if (isLocalQuickSwitchMode() || state.results.length === 0) return;
+    const total = state.results.length;
+    if (virtualOffsets.length !== total + 1) {
+      rebuildVirtualMetrics(state.results);
+    }
+    const totalHeight = virtualOffsets[total] || 0;
+    const scrollTop = Math.max(0, dom.resultsPane.scrollTop || 0);
+    const viewportHeight = Math.max(dom.resultsPane.clientHeight || 360, 260);
+    const firstVisible = findRowIndexAtOffset(virtualOffsets, scrollTop);
+    const lastVisible = findRowIndexAtOffset(virtualOffsets, scrollTop + viewportHeight);
+    const start = Math.max(0, firstVisible - VIRTUAL_OVERSCAN);
+    const end = Math.min(total, lastVisible + VIRTUAL_OVERSCAN + 1);
+
+    if (!forceRebuild && start === virtualWindowStart && end === virtualWindowEnd) {
+      return;
+    }
+    virtualWindowStart = start;
+    virtualWindowEnd = end;
+
+    const frag = document.createDocumentFragment();
+    const topHeight = virtualOffsets[start] || 0;
+    if (topHeight > 0) {
+      const topSpacer = document.createElement("div");
+      topSpacer.className = "virtual-spacer";
+      topSpacer.setAttribute("aria-hidden", "true");
+      topSpacer.style.height = `${topHeight}px`;
+      frag.appendChild(topSpacer);
+    }
+
+    for (let i = start; i < end; i++) {
+      frag.appendChild(
+        createResultRowNode(state.results[i], i, i === state.selectedIndex, false)
+      );
+    }
+
+    const bottomHeight = Math.max(0, totalHeight - (virtualOffsets[end] || 0));
+    if (bottomHeight > 0) {
+      const bottomSpacer = document.createElement("div");
+      bottomSpacer.className = "virtual-spacer";
+      bottomSpacer.setAttribute("aria-hidden", "true");
+      bottomSpacer.style.height = `${bottomHeight}px`;
+      frag.appendChild(bottomSpacer);
+    }
+
+    dom.resultsList.textContent = "";
+    dom.resultsList.appendChild(frag);
+  }
+
   function scrollSelectedRowIntoView() {
+    if (!isLocalQuickSwitchMode() && state.results.length > 0) {
+      const idx = Math.max(0, Math.min(state.results.length - 1, state.selectedIndex));
+      if (virtualOffsets.length !== state.results.length + 1) {
+        rebuildVirtualMetrics(state.results);
+      }
+      const rowTop = virtualOffsets[idx] || 0;
+      const rowBottom = virtualOffsets[idx + 1] || rowTop + VIRTUAL_ROW_HEIGHT;
+      const viewTop = dom.resultsPane.scrollTop || 0;
+      const viewHeight = dom.resultsPane.clientHeight || 360;
+      if (rowTop < viewTop) {
+        dom.resultsPane.scrollTop = rowTop;
+      } else if (rowBottom > viewTop + viewHeight) {
+        dom.resultsPane.scrollTop = Math.max(0, rowBottom - viewHeight);
+      }
+      renderVirtualWindow(false);
+      return;
+    }
     const selectedEl = dom.resultsList.querySelector(".result-row.is-selected");
     if (selectedEl && typeof selectedEl.scrollIntoView === "function") {
       selectedEl.scrollIntoView({ block: "nearest" });
@@ -1444,15 +1570,7 @@
     const localQuickSwitch = isLocalQuickSwitchMode();
     const targetIndex = localQuickSwitch ? state.localQuickSwitchIndex : state.selectedIndex;
 
-    if (!localQuickSwitch && targetIndex >= renderedRowLimit && targetIndex < state.results.length) {
-      const prevEnd = dom.resultsList.children.length;
-      renderedRowLimit = Math.min(state.results.length, targetIndex + RENDER_CHUNK_SIZE);
-      for (let i = prevEnd; i < renderedRowLimit; i++) {
-        dom.resultsList.appendChild(
-          createResultRowNode(state.results[i], i, i === targetIndex, false)
-        );
-      }
-    }
+    scrollSelectedRowIntoView();
 
     const rows = dom.resultsList.querySelectorAll(".result-row");
     rows.forEach((rowEl) => {
@@ -1461,7 +1579,6 @@
       rowEl.classList.toggle("is-selected", isSel);
       rowEl.setAttribute("aria-selected", isSel ? "true" : "false");
     });
-    scrollSelectedRowIntoView();
   }
 
   function renderResults() {
@@ -1474,10 +1591,12 @@
     }
     dom.resultsPane.classList.toggle("is-split", isInlinePreviewOpen());
     dom.resultsPane.classList.toggle("is-clipboard-split", isClipboardSplitOpen());
-    dom.resultsList.textContent = "";
 
     const localQuickSwitch = isLocalQuickSwitchMode();
     if (localQuickSwitch) {
+      virtualWindowStart = -1;
+      virtualWindowEnd = -1;
+      dom.resultsList.textContent = "";
       dom.resultsPane.classList.remove("is-empty");
       if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
       dom.emptyState.hidden = true;
@@ -1508,6 +1627,10 @@
     }
 
     if (state.results.length === 0) {
+      virtualOffsets = [0];
+      virtualWindowStart = -1;
+      virtualWindowEnd = -1;
+      dom.resultsList.textContent = "";
       dom.resultsPane.classList.add("is-empty");
       if (dom.launcherShell) dom.launcherShell.classList.add("is-empty");
       const hasQuery = dom.searchInput.value.trim().length > 0 || state.scopeStack.length > 0;
@@ -1528,20 +1651,9 @@
     if (dom.launcherShell) dom.launcherShell.classList.remove("is-empty");
     dom.emptyState.hidden = true;
 
-    const total = state.results.length;
-    if (state.selectedIndex >= renderedRowLimit) {
-      renderedRowLimit = Math.min(total, state.selectedIndex + RENDER_CHUNK_SIZE);
-    }
-    const end = Math.min(total, renderedRowLimit);
-
-    for (let i = 0; i < end; i++) {
-      const row = state.results[i];
-      dom.resultsList.appendChild(
-        createResultRowNode(row, i, i === state.selectedIndex, false)
-      );
-    }
-
+    rebuildVirtualMetrics(state.results);
     scrollSelectedRowIntoView();
+    renderVirtualWindow(true);
   }
 
   function applyPatchedIcons(icons) {
@@ -2834,8 +2946,8 @@
         state.query = String(msg.query || "");
         state.scopeStack = Array.isArray(msg.scope_stack) ? msg.scope_stack : [];
         state.results = Array.isArray(msg.results) ? msg.results : [];
-        if (state.query !== prevQuery || state.results.length <= INITIAL_RENDER_LIMIT) {
-          renderedRowLimit = INITIAL_RENDER_LIMIT;
+        if (state.query !== prevQuery) {
+          dom.resultsPane.scrollTop = 0;
         }
         if (
           state.query !== prevQuery ||
@@ -3476,6 +3588,21 @@
           `Page ${page} / ${total}`
         );
       }
+    } else if (msg.type === "lumen-preview-key") {
+      if (msg.key === "Escape") {
+        handleEscape();
+        if (dom.searchInput) dom.searchInput.focus();
+      } else if (msg.code === "Space" || msg.key === " ") {
+        postToHost({ type: "open_floating_preview" });
+      } else if (msg.key === "ArrowDown" && !msg.shiftKey) {
+        state.navigatedSelection = true;
+        postToHost({ type: "move_selection", delta: 1 });
+        if (dom.searchInput) dom.searchInput.focus();
+      } else if (msg.key === "ArrowUp" && !msg.shiftKey) {
+        state.navigatedSelection = true;
+        postToHost({ type: "move_selection", delta: -1 });
+        if (dom.searchInput) dom.searchInput.focus();
+      }
     }
   });
 
@@ -3643,12 +3770,12 @@
   });
 
   dom.resultsPane.addEventListener("scroll", () => {
-    if (renderedRowLimit >= state.results.length) return;
-    const { scrollTop, clientHeight, scrollHeight } = dom.resultsPane;
-    if (scrollTop + clientHeight >= scrollHeight - 160) {
-      renderedRowLimit = Math.min(state.results.length, renderedRowLimit + RENDER_CHUNK_SIZE);
-      renderResults();
-    }
+    if (isLocalQuickSwitchMode() || state.results.length === 0) return;
+    if (virtualScrollRaf !== null) return;
+    virtualScrollRaf = requestAnimationFrame(() => {
+      virtualScrollRaf = null;
+      renderVirtualWindow(false);
+    });
   });
 
   // Global keyboard shortcuts (strictly guarded against IME composition)

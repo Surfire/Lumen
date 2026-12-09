@@ -135,6 +135,43 @@ impl FileIconCache {
         })
     }
 
+    /// Returns a cacheable `https://lumen-local.invalid/icon/<key>` URL for `path` when cached,
+    /// slashing base64 JSON IPC overhead while preserving zero cloud hydration.
+    pub fn cached_icon_url_for_path(
+        &self,
+        path: &str,
+        is_dir: bool,
+        is_placeholder: bool,
+        registry: &std::sync::Arc<std::sync::Mutex<crate::preview::PreviewResourceRegistry>>,
+    ) -> Option<String> {
+        let (key, _) = classify_icon_key(path, is_dir, is_placeholder);
+        let uri = self.cached_icon_for_path(path, is_dir, is_placeholder)?;
+        if let Ok(mut reg) = registry.lock()
+            && let Some(url) = reg.register_icon_data_uri(&key, &uri)
+        {
+            return Some(url);
+        }
+        Some(uri)
+    }
+
+    /// Extracts (if needed) and registers `path`'s icon into `registry` as a virtual `PREVIEW_ORIGIN/icon/<key>` URL.
+    pub fn icon_url_for_path(
+        &self,
+        path: &str,
+        is_dir: bool,
+        is_placeholder: bool,
+        registry: &std::sync::Arc<std::sync::Mutex<crate::preview::PreviewResourceRegistry>>,
+    ) -> Option<String> {
+        let (key, _) = classify_icon_key(path, is_dir, is_placeholder);
+        let uri = self.icon_for_path(path, is_dir, is_placeholder)?;
+        if let Ok(mut reg) = registry.lock()
+            && let Some(url) = reg.register_icon_data_uri(&key, &uri)
+        {
+            return Some(url);
+        }
+        Some(uri)
+    }
+
     fn icon_for_path_with<F>(
         &self,
         path: &str,

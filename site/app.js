@@ -18,12 +18,27 @@
       ctaDownloadWin: "下载 Windows 版 (安装版 / 便携版)",
       ctaRepo: "查看 GitHub 源码",
       copyBtn: "复制命令",
-      copyUrlBtn: "复制链接",
+      copyUrlBtn: "复制命令",
       copiedBtn: "已复制",
+      winDirectExe: "直下 .exe",
       installCmdMac: "brew install --cask --no-quarantine surfire/tap/lumen",
-      installCmdWin: "https://github.com/Surfire/Lumen/releases",
-      brewNoteMac: "适用于 Apple Silicon（M1 及以上）与 macOS 14 Sonoma+。支持 App 内原位自动更新（含正式版/测试版通道）；若希望更新后永久保留辅助功能与目录权限，可执行一次 scripts/setup-local-signing.sh。",
-      brewNoteWin: "适用于 Windows 11 / 10（x64，内置 Edge WebView2 Runtime）。提供免 UAC 每用户安装版（setup.exe）与零残留便携版（portable.zip），内置资源管理器空格 QuickLook、连续滚动 PDF 预览与正式版/测试版双通道更新。",
+      installCmdWin: "winget install Lumen.Lumen",
+      brewNoteMac: "适用于 Apple Silicon（M1 及以上）与 macOS 14 Sonoma+，支持 App 内原位自动更新（正式版 / 测试版通道）。",
+      brewNoteWin: "适用于 Windows 11 / 10（x64，内置 Edge WebView2 Runtime），支持 WinGet 一键安装、免 UAC 每用户安装版（setup.exe）与零残留便携版（portable.zip）。",
+      devSigningSummary: "开发者提示：更新后保留辅助功能与目录权限",
+      devSigningBody: "从源码本地构建或希望跨版本永久保留 macOS 辅助功能 / 目录授权时，可在源码目录执行一次 scripts/setup-local-signing.sh 配置本地自签名证书。",
+      simTryLabel: "试试输入或点击体验：",
+      simPresetXm: "拼音秒搜",
+      simPresetSize: "大小过滤",
+      simPresetQa: "本地 RAG",
+      simPresetTr: "划词翻译",
+      simPresetWin: "窗口分屏",
+      simPlaceholder: "输入拼音 xm、s:>10mb、qa 总结、tr 或 win 21…",
+      simKeyOpen: "打开",
+      simKeyPreview: "预览",
+      simKeyMove: "切换",
+      simKeyHelp: "命令",
+      simStatus: "1,667,692 项全盘索引 · 0 云端下载",
       platformsTitle: "v0.9.1 双端原生：8 语全球化、极致轻量与双端体验拉齐",
       platformsLead: "共享同一套 Rust 内存索引核、本地目录 RAG 引擎、8 语单一词表与零云盘拉取安全边界，分别以原生系统壳贴合各自平台习惯。",
       platMacTag: "Apple Silicon · macOS 14+",
@@ -111,12 +126,27 @@
       ctaDownloadWin: "Download for Windows (Setup / Portable)",
       ctaRepo: "View Source on GitHub",
       copyBtn: "Copy",
-      copyUrlBtn: "Copy URL",
+      copyUrlBtn: "Copy",
       copiedBtn: "Copied",
+      winDirectExe: "Direct .exe",
       installCmdMac: "brew install --cask --no-quarantine surfire/tap/lumen",
-      installCmdWin: "https://github.com/Surfire/Lumen/releases",
-      brewNoteMac: "Requires Apple Silicon (M1+) and macOS 14 Sonoma+. Supports verified in-place auto-updates (Stable & Prerelease channels); run scripts/setup-local-signing.sh once to preserve Accessibility and folder permissions across updates.",
-      brewNoteWin: "Requires Windows 11 / 10 (x64, built-in Edge WebView2 Runtime). Ships as a zero-UAC per-user installer (setup.exe) and portable ZIP (portable.flag) with Explorer Space QuickLook, continuous PDF viewer, and dual update channels.",
+      installCmdWin: "winget install Lumen.Lumen",
+      brewNoteMac: "Requires Apple Silicon (M1+) and macOS 14 Sonoma+. Supports verified in-place auto-updates on Stable and Prerelease channels.",
+      brewNoteWin: "Requires Windows 11 / 10 (x64, built-in Edge WebView2 Runtime). Install via WinGet, zero-UAC per-user setup.exe, or portable ZIP.",
+      devSigningSummary: "Developer note: preserve Accessibility & folder permissions across updates",
+      devSigningBody: "When building from source or keeping macOS Accessibility / folder grants across updates, run scripts/setup-local-signing.sh once from the repo.",
+      simTryLabel: "Try live or click a preset:",
+      simPresetXm: "Pinyin",
+      simPresetSize: "Size Filter",
+      simPresetQa: "Local RAG",
+      simPresetTr: "Translate",
+      simPresetWin: "Window Tile",
+      simPlaceholder: "Type xm, s:>10mb, qa 总结, tr, or win 21…",
+      simKeyOpen: "Open",
+      simKeyPreview: "Preview",
+      simKeyMove: "Select",
+      simKeyHelp: "Commands",
+      simStatus: "1,667,692 indexed files · 0 cloud pulls",
       platformsTitle: "v0.9.1 Native Dual-Platform: 8 Languages, Low-RAM & Full Parity",
       platformsLead: "Both platforms share one Rust in-memory core, local folder RAG engine, 8-locale single-source catalog, and zero-hydration cloud guardrails—wrapped in true native OS shells.",
       platMacTag: "Apple Silicon · macOS 14+",
@@ -197,6 +227,8 @@
   var brewCmd = document.getElementById("brew-command");
   var installPrompt = document.getElementById("install-prompt");
   var installNote = document.getElementById("install-note");
+  var winExeCta = document.getElementById("win-exe-cta");
+  var macDevNote = document.getElementById("mac-dev-note");
   var platformTabs = document.querySelectorAll(".platform-tab");
   var previewImg = document.getElementById("search-preview-img");
   var darkQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
@@ -214,6 +246,8 @@
     if (installPrompt) installPrompt.textContent = isWin ? ">" : "$";
     if (brewCmd) brewCmd.textContent = isWin ? dict.installCmdWin : dict.installCmdMac;
     if (installNote) installNote.textContent = isWin ? dict.brewNoteWin : dict.brewNoteMac;
+    if (winExeCta) winExeCta.hidden = !isWin;
+    if (macDevNote) macDevNote.hidden = isWin;
     if (copyLabel && (!copyBtn || !copyBtn.classList.contains("copied"))) {
       copyLabel.textContent = isWin ? dict.copyUrlBtn : dict.copyBtn;
     }
@@ -291,6 +325,8 @@
       copyLabel.textContent = dict.copiedBtn;
     }
     syncInstallBox();
+    if (simInput) simInput.placeholder = dict.simPlaceholder;
+    renderSimulator();
     try {
       localStorage.setItem("lumen-lang", lang);
     } catch (e) {}
@@ -365,6 +401,397 @@
     } catch (e) {}
     document.body.removeChild(textarea);
   }
+
+  /* Interactive 0.8ms Hero Command Bar Simulator */
+  var simInput = document.getElementById("sim-input");
+  var simResults = document.getElementById("sim-results");
+  var simPreview = document.getElementById("sim-preview");
+  var simLatency = document.getElementById("sim-latency");
+  var simClear = document.getElementById("sim-clear");
+  var simChips = document.querySelectorAll(".sim-chip");
+  var simSelectedIndex = 0;
+  var simActiveItems = [];
+
+  var SIM_CORPUS = [
+    {
+      id: "xm-pdf",
+      keywords: "xm xiamen xiangmu 厦门 项目 方案 pdf",
+      icon: "PDF",
+      title: { zh: "厦门湾跨海项目架构方案_v3.pdf", en: "Xiamen_Bay_Project_Architecture_v3.pdf" },
+      sub: { zh: "~/Documents/Projects/2026-Q2", en: "~/Documents/Projects/2026-Q2" },
+      badge: { zh: "相关原文", en: "Related Excerpt" },
+      tag: { zh: "第 12 页 · PDF", en: "Page 12 · PDF" },
+      previewTitle: { zh: "厦门湾跨海项目架构方案_v3.pdf", en: "Xiamen_Bay_Project_Architecture_v3.pdf" },
+      previewHtml: {
+        zh: "<h4>3.2 厦门段低延迟同步与离线容灾</h4><p class=\"sim-preview-excerpt\">全量元数据索引常驻内存 <mark>144.7 MiB</mark>，针对<mark>厦门</mark>本地节点实现 <mark>0.79 ms</mark> 拼音首字母命中，云端占位文件严格零静默拉取。</p>",
+        en: "<h4>3.2 Xiamen Low-Latency Local Sync</h4><p class=\"sim-preview-excerpt\">Resident filename index stays within <mark>144.7 MiB</mark>, returning <mark>Xiamen</mark> pinyin &amp; prefix hits in <mark>0.79 ms</mark> with zero silent cloud materialization.</p>"
+      },
+      meta: ["4.8 MB", "2026-04-02", "SF_DATALESS safe"]
+    },
+    {
+      id: "xm-md",
+      keywords: "xm xiangmu 项目 复盘 notes markdown md",
+      icon: "MD",
+      title: { zh: "项目里程碑复盘-Q2.md", en: "Project_Milestone_Retro_Q2.md" },
+      sub: { zh: "~/Work/Notes/Quarterly", en: "~/Work/Notes/Quarterly" },
+      badge: null,
+      tag: { zh: "Markdown · 实时排版", en: "Markdown · Native" },
+      previewTitle: { zh: "项目里程碑复盘-Q2.md", en: "Project_Milestone_Retro_Q2.md" },
+      previewHtml: {
+        zh: "<h4>Q2 项目核心交付</h4><p class=\"sim-preview-excerpt\">已完成 <mark>项目</mark> 全盘索引器重构：冷启动 p95 降至 7.76 ms，较 Spotlight 快 6×；电池空闲 CPU 降低约 265×。</p>",
+        en: "<h4>Q2 Key Deliverables</h4><p class=\"sim-preview-excerpt\">Completed the <mark>project</mark> core indexer refactor: cold CLI p95 at 7.76 ms (6× faster than Spotlight) and 265× lower idle CPU on battery.</p>"
+      },
+      meta: ["42 KB", "Today 14:20", "UTF-8"]
+    },
+    {
+      id: "xm-xlsx",
+      keywords: "xm xiangmu 预算 budget excel xlsx 表格",
+      icon: "XLS",
+      title: { zh: "项目成本与算力预算_2026.xlsx", en: "Project_Budget_2026.xlsx" },
+      sub: { zh: "~/Documents/Finance", en: "~/Documents/Finance" },
+      badge: null,
+      tag: { zh: "3 个工作表 · XLSX", en: "3 Sheets · XLSX" },
+      previewTitle: { zh: "项目成本与算力预算_2026.xlsx", en: "Project_Budget_2026.xlsx" },
+      previewHtml: {
+        zh: "<h4>Sheet 1 · 本地推理成本对比</h4><p class=\"sim-preview-excerpt\">本地 Gemma 2 + NEON 向量检索月度 API 支出 <strong>¥0</strong>，支持离线 <mark>项目</mark> 目录溯源问答。</p>",
+        en: "<h4>Sheet 1 · Local Inference Cost</h4><p class=\"sim-preview-excerpt\">Local Gemma 2 + NEON vector scoring runs at <strong>$0/mo</strong> API cost with full offline <mark>project</mark> folder Q&amp;A.</p>"
+      },
+      meta: ["1.2 MB", "Yesterday", "Multi-sheet"]
+    },
+    {
+      id: "big-video",
+      keywords: "s:>10mb size 大小 视频 demo mp4 mov",
+      sizeMb: 84,
+      icon: "MOV",
+      title: { zh: "Lumen_v0.10_实机录屏_4K.mov", en: "Lumen_v0.10_Desktop_Capture_4K.mov" },
+      sub: { zh: "~/Movies/Releases · 84.2 MB", en: "~/Movies/Releases · 84.2 MB" },
+      badge: { zh: "84.2 MB", en: "84.2 MB" },
+      tag: { zh: "s:>10mb · 0.31 ms", en: "s:>10mb · 0.31 ms" },
+      previewTitle: { zh: "Lumen_v0.10_实机录屏_4K.mov", en: "Lumen_v0.10_Desktop_Capture_4K.mov" },
+      previewHtml: {
+        zh: "<h4>结构化大小过滤命中</h4><p>通过 <code>s:&gt;10mb</code> 亚毫秒筛选大体积素材，支持叠加 <code>m:7d</code>（最近 7 天）与 <code>kind:video</code>。</p>",
+        en: "<h4>Sub-Millisecond Size Filter</h4><p>Filtered instantly via <code>s:&gt;10mb</code>. Combine with <code>m:7d</code> (modified in 7 days) or <code>kind:video</code>.</p>"
+      },
+      meta: ["84.2 MB", "3840×2160", "60 fps"]
+    },
+    {
+      id: "big-dmg",
+      keywords: "s:>10mb size dmg installer 安装包",
+      sizeMb: 28,
+      icon: "DMG",
+      title: { zh: "Lumen-0.10.0-macos-arm64.dmg", en: "Lumen-0.10.0-macos-arm64.dmg" },
+      sub: { zh: "~/Downloads · 28.4 MB", en: "~/Downloads · 28.4 MB" },
+      badge: { zh: "28.4 MB", en: "28.4 MB" },
+      tag: { zh: "s:>10mb · 安装包", en: "s:>10mb · Disk Image" },
+      previewTitle: { zh: "Lumen-0.10.0-macos-arm64.dmg", en: "Lumen-0.10.0-macos-arm64.dmg" },
+      previewHtml: {
+        zh: "<h4>原生双端体积对比</h4><p>Rust + AppKit/SwiftUI 原生安装包仅 <strong>28.4 MB</strong>，告别 Electron 动辄 200+ MB 的运行开销。</p>",
+        en: "<h4>Native Footprint</h4><p>Rust + AppKit/SwiftUI bundle weighs just <strong>28.4 MB</strong>—no 200+ MB Electron runtime.</p>"
+      },
+      meta: ["28.4 MB", "Apple Silicon", "MIT"]
+    },
+    {
+      id: "big-pdf",
+      keywords: "s:>10mb size pdf report 报告 设计",
+      sizeMb: 16,
+      icon: "PDF",
+      title: { zh: "2026_产品设计规范全集.pdf", en: "2026_Design_System_Spec.pdf" },
+      sub: { zh: "~/Documents/Design · 16.5 MB", en: "~/Documents/Design · 16.5 MB" },
+      badge: { zh: "16.5 MB", en: "16.5 MB" },
+      tag: { zh: "148 页 · PDF", en: "148 Pages · PDF" },
+      previewTitle: { zh: "2026_产品设计规范全集.pdf", en: "2026_Design_System_Spec.pdf" },
+      previewHtml: {
+        zh: "<h4>40/60 无缝玻璃预览</h4><p>内嵌预览自动扩展至 960pt 宽画幅，PDF 命中页直接琥珀色高亮定位。</p>",
+        en: "<h4>40/60 Seamless Glass Preview</h4><p>Inline preview widens to 960pt with instant amber highlighting on matched PDF pages.</p>"
+      },
+      meta: ["16.5 MB", "148 pages", "Indexed"]
+    }
+  ];
+
+  function escapeHtml(str) {
+    return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function highlightText(text, query) {
+    var safe = escapeHtml(text);
+    var clean = query.trim();
+    if (!clean || clean.indexOf(":") !== -1 || /^(qa|tr|win)\b/i.test(clean)) return safe;
+    var parts = clean.split(/\s+/).filter(function (p) { return p.length >= 1; });
+    if (!parts.length) return safe;
+    // Highlight literal matches, or highlight 厦门/项目 for xm demo
+    if (clean.toLowerCase() === "xm") {
+      return safe.replace(/(厦门|项目|Xiamen|Project)/gi, "<mark>$1</mark>");
+    }
+    var escaped = parts.map(function (p) { return p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); });
+    var re = new RegExp("(" + escaped.join("|") + ")", "gi");
+    return safe.replace(re, "<mark>$1</mark>");
+  }
+
+  function buildSimScenario(rawQuery, lang) {
+    var q = (rawQuery || "").trim();
+    var lower = q.toLowerCase();
+
+    if (/^qa(\s|$)/i.test(lower)) {
+      return {
+        latency: "4.20 ms RAG",
+        items: [
+          {
+            icon: "AI",
+            title: lang === "zh" ? "本地目录 RAG 溯源总结" : "Local Folder RAG Summary",
+            sub: lang === "zh" ? "作用域：~/Documents/Projects · 零云端回源" : "Scope: ~/Documents/Projects · Zero Cloud",
+            badge: "Local AI",
+            tag: lang === "zh" ? "Gemma 2 · 离线" : "Gemma 2 · Offline",
+            previewTitle: lang === "zh" ? "基于 3 份本地文档的溯源回答" : "Grounded Answer from 3 Local Docs",
+            previewHtml: lang === "zh"
+              ? "<h4>核心结论</h4><p>1. 全盘索引内存稳定在 <strong>144.7 MiB</strong>，百万文件拼音检索 p50 为 <strong>0.79 ms</strong> <span class=\"sim-cite\">[1] P.12</span>。</p><p>2. 所有仅在线云盘文件通过 <code>SF_DATALESS</code> 硬隔离，零静默下载 <span class=\"sim-cite\">[2] P.4</span>。</p>"
+              : "<h4>Key Takeaways</h4><p>1. Filename index holds at <strong>144.7 MiB</strong> with <strong>0.79 ms</strong> p50 lookup across 1.67M files <span class=\"sim-cite\">[1] P.12</span>.</p><p>2. Online-only cloud files are strictly skipped via <code>SF_DATALESS</code> with zero silent downloads <span class=\"sim-cite\">[2] P.4</span>.</p>",
+            meta: ["[1] 厦门湾方案_v3.pdf P.12", "[2] 隐私边界.md", "0 bytes uploaded"]
+          },
+          {
+            icon: "PDF",
+            title: lang === "zh" ? "引用 [1] 厦门湾跨海项目架构方案_v3.pdf" : "Citation [1] Xiamen_Bay_Project_Architecture_v3.pdf",
+            sub: lang === "zh" ? "点击直跳第 12 页琥珀高亮" : "Click to jump directly to Page 12",
+            badge: "P.12",
+            tag: lang === "zh" ? "第 12 页 · 原文" : "Page 12 · Source",
+            previewTitle: lang === "zh" ? "引用原文 · 第 12 页" : "Cited Excerpt · Page 12",
+            previewHtml: lang === "zh"
+              ? "<p class=\"sim-preview-excerpt\">“全量元数据索引常驻内存 <mark>144.7 MiB</mark>，针对本地节点实现 <mark>0.79 ms</mark> 拼音首字母命中。”</p>"
+              : "<p class=\"sim-preview-excerpt\">\"Resident metadata index stays within <mark>144.7 MiB</mark>, delivering <mark>0.79 ms</mark> pinyin &amp; prefix lookups locally.\"</p>",
+            meta: ["Local PDF", "Amber Highlight", "⌘Y Inline"]
+          }
+        ]
+      };
+    }
+
+    if (/^tr(\s|$)/i.test(lower)) {
+      var customText = q.replace(/^tr\s*/i, "").trim();
+      return {
+        latency: "18 ms local",
+        items: [
+          {
+            icon: "译",
+            title: lang === "zh" ? "划词直通翻译 · ⌘↵ 原位替换" : "Selection Translation · ⌘↵ Replace",
+            sub: customText || (lang === "zh" ? "已捕获选区：Zero silent cloud pulls, sub-ms local search." : "Captured selection: 零云端偷下载，亚毫秒本地全盘搜。"),
+            badge: "⌘↵",
+            tag: lang === "zh" ? "英 → 中 · 本机模型" : "ZH → EN · Local",
+            previewTitle: lang === "zh" ? "即时翻译结果" : "Instant Translation",
+            previewHtml: lang === "zh"
+              ? "<h4>原文（来自当前应用选区）</h4><p>" + escapeHtml(customText || "Zero silent cloud pulls, sub-millisecond local search.") + "</p><h4>译文</h4><p><strong>" + (customText ? "（本机模型实时翻译）" + escapeHtml(customText) : "零云端静默拉取，亚毫秒级本地全盘检索。") + "</strong></p>"
+              : "<h4>Source (Active App Selection)</h4><p>" + escapeHtml(customText || "零云端静默拉取，亚毫秒级本地全盘检索。") + "</p><h4>Translation</h4><p><strong>" + (customText ? "(Local model live translation) " + escapeHtml(customText) : "Zero silent cloud pulls, sub-millisecond local whole-disk search.") + "</strong></p>",
+            meta: ["↵ Copy", "⌘↵ Replace in Place", "Password-field safe"]
+          }
+        ]
+      };
+    }
+
+    if (/^win(\s|$)/i.test(lower)) {
+      var layouts = [
+        {
+          icon: "◧",
+          title: lang === "zh" ? "左侧 2/3 分屏（2:1）" : "Left Two-Thirds (2:1)",
+          sub: lang === "zh" ? "适合代码编辑器 + 右侧预览/文档" : "Ideal for IDE + side preview/docs",
+          badge: "2:1",
+          ratio: [66, 34],
+          active: 0
+        },
+        {
+          icon: "◨",
+          title: lang === "zh" ? "右侧 1/3 分屏（1:2）" : "Right One-Third (1:2)",
+          sub: lang === "zh" ? "适合终端、AI 助手或参考文档" : "Ideal for terminal, AI chat, or docs",
+          badge: "1:2",
+          ratio: [66, 34],
+          active: 1
+        },
+        {
+          icon: "▣",
+          title: lang === "zh" ? "居中聚焦（70% 宽）" : "Center Focus (70%)",
+          sub: lang === "zh" ? "超宽屏阅读与写作黄金比例" : "Ultrawide reading & writing sweet spot",
+          badge: "70%",
+          ratio: [15, 70, 15],
+          active: 1
+        }
+      ];
+      return {
+        latency: "0.12 ms AX",
+        items: layouts.map(function (l) {
+          var panes = l.ratio.map(function (pct, idx) {
+            var cls = idx === l.active ? "sim-win-pane is-active" : "sim-win-pane";
+            return "<div class=\"" + cls + "\" style=\"flex:" + pct + "\">" + (idx === l.active ? (lang === "zh" ? "当前窗口" : "Active") : pct + "%") + "</div>";
+          }).join("");
+          return {
+            icon: l.icon,
+            title: l.title,
+            sub: l.sub,
+            badge: l.badge,
+            tag: "win 21",
+            previewTitle: l.title,
+            previewHtml: "<div class=\"sim-win-stage\">" + panes + "</div><p style=\"margin-top:10px;font-size:12.5px;color:var(--ink-3)\">" + escapeHtml(l.sub) + "</p>",
+            meta: ["↵ Apply Layout", "Multi-display aware", "Zero background daemon"]
+          };
+        })
+      };
+    }
+
+    if (/^(s|size):/i.test(lower)) {
+      var big = SIM_CORPUS.filter(function (c) { return c.sizeMb && c.sizeMb >= 10; });
+      return {
+        latency: "0.31 ms",
+        items: big.map(function (c) {
+          return {
+            icon: c.icon,
+            title: c.title[lang],
+            sub: c.sub[lang],
+            badge: c.badge ? c.badge[lang] : null,
+            tag: c.tag[lang],
+            previewTitle: c.previewTitle[lang],
+            previewHtml: c.previewHtml[lang],
+            meta: c.meta
+          };
+        })
+      };
+    }
+
+    var filtered = SIM_CORPUS.filter(function (c) {
+      if (!lower) return true;
+      var hay = (c.keywords + " " + c.title.zh + " " + c.title.en + " " + c.sub.zh).toLowerCase();
+      return lower.split(/\s+/).every(function (tok) { return hay.indexOf(tok) !== -1; });
+    });
+
+    if (!filtered.length) {
+      return {
+        latency: "0.42 ms",
+        items: [
+          {
+            icon: "?",
+            title: lang === "zh" ? "未命中演示样本 — 试试 xm / s:>10mb / qa 总结 / tr / win 21" : "No demo match — try xm / s:>10mb / qa 总结 / tr / win 21",
+            sub: lang === "zh" ? "真实客户端支持全盘 167 万文件拼音与全文秒搜" : "Real app searches 1.67M local files with pinyin & full-text",
+            badge: null,
+            tag: "Demo",
+            previewTitle: lang === "zh" ? "快捷语法参考" : "Quick Syntax Reference",
+            previewHtml: lang === "zh"
+              ? "<p>点击上方预设标签，或输入 <code>xm</code>、<code>s:&gt;10mb</code>、<code>qa 总结</code>、<code>tr</code>、<code>win 21</code> 立即体验。</p>"
+              : "<p>Click any preset chip above, or type <code>xm</code>, <code>s:&gt;10mb</code>, <code>qa 总结</code>, <code>tr</code>, or <code>win 21</code>.</p>",
+            meta: ["0.79 ms p50", "macOS & Windows"]
+          }
+        ]
+      };
+    }
+
+    return {
+      latency: lower === "xm" ? "0.79 ms" : "0.64 ms",
+      items: filtered.map(function (c) {
+        return {
+          icon: c.icon,
+          title: c.title[lang],
+          sub: c.sub[lang],
+          badge: c.badge ? c.badge[lang] : null,
+          tag: c.tag[lang],
+          previewTitle: c.previewTitle[lang],
+          previewHtml: c.previewHtml[lang],
+          meta: c.meta
+        };
+      })
+    };
+  }
+
+  function renderSimulatorPreview() {
+    if (!simPreview || !simActiveItems.length) return;
+    var item = simActiveItems[simSelectedIndex] || simActiveItems[0];
+    var metaHtml = (item.meta || []).map(function (m) {
+      return "<span class=\"sim-meta-pill\">" + escapeHtml(m) + "</span>";
+    }).join("");
+    simPreview.innerHTML =
+      "<div class=\"sim-preview-head\">" +
+        "<span class=\"sim-preview-title\">" + escapeHtml(item.previewTitle) + "</span>" +
+        "<span class=\"sim-preview-tag\">" + escapeHtml(item.tag) + "</span>" +
+      "</div>" +
+      "<div class=\"sim-preview-card\">" + item.previewHtml + "</div>" +
+      "<div class=\"sim-meta-row\">" + metaHtml + "</div>";
+  }
+
+  function renderSimulator() {
+    if (!simInput || !simResults || !simPreview) return;
+    var lang = resolveLang();
+    var q = simInput.value;
+    var scenario = buildSimScenario(q, lang);
+    simActiveItems = scenario.items;
+    if (simSelectedIndex >= simActiveItems.length) simSelectedIndex = 0;
+    if (simLatency) simLatency.textContent = scenario.latency;
+
+    simChips.forEach(function (chip) {
+      chip.classList.toggle("is-active", (chip.dataset.simQuery || "").toLowerCase() === q.trim().toLowerCase());
+    });
+
+    simResults.innerHTML = simActiveItems.map(function (item, idx) {
+      var selected = idx === simSelectedIndex;
+      return (
+        "<button type=\"button\" class=\"sim-row" + (selected ? " is-selected" : "") + "\" role=\"option\" aria-selected=\"" + (selected ? "true" : "false") + "\" data-sim-idx=\"" + idx + "\">" +
+          "<span class=\"sim-row-icon\" aria-hidden=\"true\">" + escapeHtml(item.icon) + "</span>" +
+          "<span class=\"sim-row-main\">" +
+            "<span class=\"sim-row-top\">" +
+              "<span class=\"sim-row-title\">" + highlightText(item.title, q) + "</span>" +
+              (item.badge ? "<span class=\"sim-badge\">" + escapeHtml(item.badge) + "</span>" : "") +
+            "</span>" +
+            "<span class=\"sim-row-sub\">" + escapeHtml(item.sub) + "</span>" +
+          "</span>" +
+        "</button>"
+      );
+    }).join("");
+
+    simResults.querySelectorAll(".sim-row").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        simSelectedIndex = Number(btn.dataset.simIdx) || 0;
+        renderSimulator();
+      });
+    });
+
+    renderSimulatorPreview();
+  }
+
+  if (simInput) {
+    simInput.addEventListener("input", function () {
+      simSelectedIndex = 0;
+      renderSimulator();
+    });
+    simInput.addEventListener("keydown", function (e) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (simActiveItems.length) {
+          simSelectedIndex = (simSelectedIndex + 1) % simActiveItems.length;
+          renderSimulator();
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (simActiveItems.length) {
+          simSelectedIndex = (simSelectedIndex - 1 + simActiveItems.length) % simActiveItems.length;
+          renderSimulator();
+        }
+      } else if (e.key === "Escape") {
+        simInput.value = "";
+        simSelectedIndex = 0;
+        renderSimulator();
+      }
+    });
+  }
+
+  if (simClear && simInput) {
+    simClear.addEventListener("click", function () {
+      simInput.value = "";
+      simSelectedIndex = 0;
+      renderSimulator();
+      simInput.focus();
+    });
+  }
+
+  simChips.forEach(function (chip) {
+    chip.addEventListener("click", function () {
+      if (!simInput) return;
+      simInput.value = chip.dataset.simQuery || "";
+      simSelectedIndex = 0;
+      renderSimulator();
+      simInput.focus();
+    });
+  });
 
   applyLang(resolveLang());
   syncThemeMedia();

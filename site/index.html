@@ -43,6 +43,7 @@
         <a href="#demos" data-i18n="navDemos">实机演示</a>
         <a href="#pillars" data-i18n="navPillars">核心能力</a>
         <a href="#benchmarks" data-i18n="navBenchmarks">性能实测</a>
+        <a href="#coexist" data-i18n="navCoexist">生态共存</a>
         <a href="#privacy" data-i18n="navPrivacy">隐私底线</a>
       </nav>
 
@@ -112,6 +113,7 @@
             <div class="brew-row">
               <span class="brew-prompt" id="install-prompt" aria-hidden="true">$</span>
               <code id="brew-command">brew install --cask --no-quarantine surfire/tap/lumen</code>
+              <a class="win-exe-cta" id="win-exe-cta" href="https://github.com/Surfire/Lumen/releases/latest" target="_blank" rel="noopener noreferrer" hidden data-i18n="winDirectExe">直下 .exe</a>
               <button type="button" class="copy-btn" id="copy-brew-btn" aria-live="polite">
                 <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="6" y="6" width="9" height="9" rx="2"/>
@@ -120,21 +122,62 @@
                 <span id="copy-brew-label" data-i18n="copyBtn">复制命令</span>
               </button>
             </div>
-            <p class="brew-note" id="install-note" data-i18n="brewNoteMac">适用于 Apple Silicon（M1 及以上）与 macOS 14 Sonoma+。支持 App 内原位自动更新（含正式版/测试版通道）；若希望更新后永久保留辅助功能与目录权限，可执行一次 scripts/setup-local-signing.sh。</p>
+            <p class="brew-note" id="install-note" data-i18n="brewNoteMac">适用于 Apple Silicon（M1 及以上）与 macOS 14 Sonoma+，支持 App 内原位自动更新（正式版 / 测试版通道）。</p>
+            <details class="dev-note" id="mac-dev-note">
+              <summary data-i18n="devSigningSummary">开发者提示：更新后保留辅助功能与目录权限</summary>
+              <p data-i18n="devSigningBody">从源码本地构建或希望跨版本永久保留 macOS 辅助功能 / 目录授权时，可在源码目录执行一次 <code>scripts/setup-local-signing.sh</code> 配置本地自签名证书。</p>
+            </details>
           </div>
         </div>
 
-        <figure class="media-frame hero-media">
-          <img
-            src="./assets/readme/lumen-hero-zh.png"
-            data-src-zh="./assets/readme/lumen-hero-zh.png"
-            data-src-en="./assets/readme/lumen-hero-en.png"
-            alt="Lumen：macOS 与 Windows 原生极速检索、文件弹窗 Quick Switch、划词直通与本地 AI"
-            data-alt-zh="Lumen：macOS 与 Windows 原生极速检索、文件弹窗 Quick Switch、划词直通与本地 AI"
-            data-alt-en="Lumen for macOS & Windows: instant whole-disk search, Open/Save Quick Switch, selection pass-through, and local AI"
-            width="2400"
-            height="860">
-        </figure>
+        <section class="lumen-sim-wrap" aria-label="Interactive Lumen command bar demo">
+          <div class="sim-presets" role="toolbar" aria-label="Try sample queries">
+            <span class="sim-presets-label" data-i18n="simTryLabel">试试输入或点击体验：</span>
+            <button type="button" class="sim-chip is-active" data-sim-query="xm"><code>xm</code> <span data-i18n="simPresetXm">拼音秒搜</span></button>
+            <button type="button" class="sim-chip" data-sim-query="s:>10mb"><code>s:&gt;10mb</code> <span data-i18n="simPresetSize">大小过滤</span></button>
+            <button type="button" class="sim-chip" data-sim-query="qa 总结"><code>qa 总结</code> <span data-i18n="simPresetQa">本地 RAG</span></button>
+            <button type="button" class="sim-chip" data-sim-query="tr"><code>tr</code> <span data-i18n="simPresetTr">划词翻译</span></button>
+            <button type="button" class="sim-chip" data-sim-query="win 21"><code>win 21</code> <span data-i18n="simPresetWin">窗口分屏</span></button>
+          </div>
+
+          <div class="lumen-sim" id="lumen-sim">
+            <div class="sim-header">
+              <svg class="sim-search-icon" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+                <circle cx="9" cy="9" r="5.5"/>
+                <path d="m16.5 16.5-3.4-3.4"/>
+              </svg>
+              <input
+                type="text"
+                id="sim-input"
+                class="sim-input"
+                value="xm"
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="Try Lumen search query"
+                placeholder="输入拼音、s:>10mb、qa 总结、tr 或 win 21…">
+              <span class="sim-latency" id="sim-latency" aria-live="polite">0.79 ms</span>
+              <button type="button" class="sim-clear-btn" id="sim-clear" aria-label="Clear query" title="Esc">×</button>
+            </div>
+
+            <div class="sim-body">
+              <div class="sim-results" id="sim-results" role="listbox" aria-label="Simulated search results"></div>
+              <div class="sim-preview" id="sim-preview" aria-live="polite"></div>
+            </div>
+
+            <div class="sim-footer">
+              <div class="sim-footer-keys">
+                <span class="sim-key"><kbd>↵</kbd> <span data-i18n="simKeyOpen">打开</span></span>
+                <span class="sim-key"><kbd>⌘Y</kbd> <span data-i18n="simKeyPreview">预览</span></span>
+                <span class="sim-key"><kbd>↑↓</kbd> <span data-i18n="simKeyMove">切换</span></span>
+                <span class="sim-key"><kbd>?</kbd> <span data-i18n="simKeyHelp">命令</span></span>
+              </div>
+              <div class="sim-footer-meta">
+                <img src="./assets/readme/lumen-logo.png" alt="" width="15" height="15" aria-hidden="true">
+                <span id="sim-status" data-i18n="simStatus">1,667,692 项全盘索引 · 0 云端下载</span>
+              </div>
+            </div>
+          </div>
+        </section>
       </div>
     </section>
 

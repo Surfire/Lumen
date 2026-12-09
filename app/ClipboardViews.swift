@@ -112,8 +112,8 @@ struct ClipboardHistoryView: View {
                             if item.pinned { Image(systemName: "pin.fill").foregroundStyle(.secondary) }
                         }
                         .padding(.horizontal, 8).frame(height: 34)
-                        .background(selected ? Color.accentColor.opacity(0.17) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 6))
+                        .background(selected ? LumenTheme.amber.opacity(0.17) : .clear,
+                                    in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous))
                         .contentShape(Rectangle())
                         .onTapGesture { clickRow(item.id) }
                         .accessibilityElement(children: .combine)
@@ -156,12 +156,12 @@ private struct ClipboardAliasBadge: View {
     var body: some View {
         Text(verbatim: alias)
             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-            .foregroundStyle(.secondary)
+            .foregroundStyle(LumenTheme.textSecondary)
             .lineLimit(1)
             .truncationMode(.tail)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Color.primary.opacity(0.08), in: Capsule())
+            .background(LumenTheme.wellBackground, in: Capsule())
     }
 }
 
@@ -203,9 +203,9 @@ private struct ClipboardItemPreview: View {
                     Group {
                         if let thumbnail {
                             Image(nsImage: thumbnail).resizable().interpolation(.high).scaledToFit()
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                                .clipShape(RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                                    .strokeBorder(LumenTheme.cardBorder, lineWidth: 0.75))
                                 .accessibilityLabel(t("图片预览", "Image Preview"))
                         } else if !loadingThumbnail {
                             Text(t("无法预览", "Preview unavailable")).foregroundStyle(.secondary)
@@ -256,9 +256,9 @@ private struct ClipboardItemPreview: View {
                 case .image(let image, let sizeLabel, _)?:
                     VStack(spacing: 4) {
                         Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                            .clipShape(RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                                .strokeBorder(LumenTheme.cardBorder, lineWidth: 0.75))
                             .accessibilityLabel(t("图片预览", "Image Preview"))
                         Text(verbatim: sizeLabel).font(.caption).foregroundStyle(.secondary)
                     }
@@ -344,12 +344,12 @@ struct ClipboardSettingsView: View {
                         get: { clipboard.enabled }, set: { clipboard.setEnabled($0) }
                     ))
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(SettingsTheme.textPrimary)
+                    .foregroundStyle(LumenTheme.textPrimary)
 
                     Text(t("文本、图片和文件路径仅保存在本机。关闭记录不会删除已有历史。",
                            "Text, images, and file paths are kept on this Mac. Turning off capture does not delete existing history."))
                         .font(.system(size: 12))
-                        .foregroundStyle(SettingsTheme.textSecondary)
+                        .foregroundStyle(LumenTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
 
                     LumenSettingsHairline()
@@ -358,11 +358,11 @@ struct ClipboardSettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(t("保留条数", "Retention Limit"))
                                 .font(.system(size: 13))
-                                .foregroundStyle(SettingsTheme.textPrimary)
+                                .foregroundStyle(LumenTheme.textPrimary)
                             Text(t("固定项目不会被自动删除，并计入保留条数。",
                                    "Pinned clips are never pruned and count toward the limit."))
                                 .font(.system(size: 11.5))
-                                .foregroundStyle(SettingsTheme.textTertiary)
+                                .foregroundStyle(LumenTheme.textTertiary)
                         }
                         Spacer(minLength: 8)
                         Picker(t("保留条数", "Retention Limit"), selection: Binding(get: { clipboard.limit }, set: { clipboard.setLimit($0) })) {
@@ -384,7 +384,7 @@ struct ClipboardSettingsView: View {
             if clipboard.failed {
                 Text(t("无法更新剪贴板历史。", "Could not update clipboard history."))
                     .font(.system(size: 12))
-                    .foregroundStyle(SettingsTheme.red)
+                    .foregroundStyle(LumenTheme.red)
             }
         }
     }

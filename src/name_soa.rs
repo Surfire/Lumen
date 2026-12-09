@@ -1,17 +1,28 @@
 //! Compact, immutable name-search snapshot. Row IDs are dense offsets into
 //! columns, never SQLite row IDs. Only the winning rows allocate hit paths.
 use crate::{
-    Hit, Result, open_read, pinyin,
+    Hit, Result, Scope, open_read, pinyin,
     query::{Kind, Terms},
 };
+use rusqlite::{Connection, OptionalExtension};
 use std::{
     borrow::Cow,
     cmp::{Ordering, Reverse},
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, hash_map::Entry},
     mem::size_of,
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    panic::{self, AssertUnwindSafe},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    thread,
 };
+
+pub(super) const MAX_INCREMENTAL_DELTA_ROWS: usize = 4_096;
+const COMPACT_TOMBSTONE_PERCENT: usize = 15;
+const TIER_ACRONYM: u8 = 5;
+const TIER_TYPO: u8 = 6;
 
 pub(crate) const LOW_RAM_INDEX_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const MAX_INDEX_BYTES: usize = 256 * 1024 * 1024;
@@ -150,6 +161,31 @@ impl Pool {
         self.try_push_capped(pieces, budget, u32::MAX as usize)
     }
 
+    fn try_push_tail(&mut self, pieces: &[&str], budget: usize) -> bool {
+        let Some(additional) = pieces
+            .iter()
+            .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
+        else {
+            return false;
+        };
+        let Some(new_len) = self.bytes.len().checked_add(additional) else {
+            return false;
+        };
+        let limit = budget.min(u32::MAX as usize);
+        if new_len > limit || self.ends.len() >= u32::MAX as usize {
+            return false;
+        }
+        if new_len > self.bytes.capacity() {
+            let grow = additional.max(4096).min(limit - self.bytes.len());
+            self.bytes.reserve_exact(grow);
+        }
+        for piece in pieces {
+            self.bytes.push_str(piece);
+        }
+        push_tail(&mut self.ends, new_len as u32);
+        true
+    }
+
     fn try_push_capped(&mut self, pieces: &[&str], budget: usize, cap: usize) -> bool {
         let Some(additional) = pieces
             .iter()
@@ -206,8 +242,216 @@ fn push<T>(column: &mut Vec<T>, value: T) {
     column.push(value);
 }
 
+fn push_tail<T>(column: &mut Vec<T>, value: T) {
+    if column.len() == column.capacity() {
+        column.reserve_exact(256);
+    }
+    column.push(value);
+}
+
 fn capacity_bytes<T>(column: &Vec<T>) -> usize {
     column.capacity() * size_of::<T>()
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn is_word_separator(b: u8) -> bool {
+    matches!(
+        b,
+        b'_' | b'-' | b' ' | b'.' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'+' | b'/' | b'\\'
+    )
+}
+
+/// Computes a 64-bit word-boundary bitmask over the original display basename.
+/// Bit `i` is set when byte `i` starts a camelCase, snake_case, kebab-case,
+/// space-delimited, or dot-delimited word. Non-ASCII basenames return `0`.
+#[inline]
+pub(crate) fn compute_word_mask(display: &str) -> u64 {
+    if !display.is_ascii() || display.is_empty() {
+        return 0;
+    }
+    let bytes = display.as_bytes();
+    let len = bytes.len().min(64);
+    let mut mask = 1u64;
+    for i in 1..len {
+        let cur = bytes[i];
+        let prev = bytes[i - 1];
+        let sep_boundary = is_word_separator(prev) && cur.is_ascii_alphanumeric();
+        let camel_boundary = cur.is_ascii_uppercase()
+            && (prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase()
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_lowercase()));
+        if sep_boundary || camel_boundary {
+            mask |= 1u64 << i;
+        }
+    }
+    mask
+}
+
+#[inline]
+fn is_acronym_eligible(text: &str) -> bool {
+    let len = text.len();
+    (2..=16).contains(&len)
+        && text.bytes().all(|b| b.is_ascii_alphanumeric())
+        && text.bytes().filter(|b| b.is_ascii_alphabetic()).count() >= 2
+}
+
+#[inline]
+fn is_typo_eligible(text: &str) -> bool {
+    let len = text.len();
+    (5..=64).contains(&len) && text.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Matches `query` as a word-boundary-anchored acronym or prefix-chain
+/// subsequence (e.g. `nf` -> `NameFast.rs`, `lfa` -> `LauncherFileActions`,
+/// `ns` -> `name_soa.rs`). Requires spanning at least 2 word boundaries so
+/// contiguous single-word prefixes stay in tiers 0..=2.
+#[inline]
+pub(crate) fn matches_word_subsequence(name: &[u8], word_mask: u64, query: &[u8]) -> bool {
+    if word_mask == 0 || word_mask.count_ones() < 2 || query.len() < 2 || name.len() < query.len() {
+        return false;
+    }
+    let q0 = query[0];
+    let limit_len = name.len().min(64);
+    let valid_mask = if limit_len == 64 {
+        word_mask
+    } else {
+        word_mask & ((1u64 << limit_len) - 1)
+    };
+    let mut starts = valid_mask;
+    while starts != 0 {
+        let pos = starts.trailing_zeros() as usize;
+        starts &= starts - 1;
+        if name[pos] == q0 {
+            let mut steps = 0usize;
+            if match_subseq_from(name, valid_mask, query, 1, pos, 1, &mut steps) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_subseq_from(
+    name: &[u8],
+    word_mask: u64,
+    query: &[u8],
+    qi: usize,
+    cur: usize,
+    boundaries_used: u8,
+    steps: &mut usize,
+) -> bool {
+    if qi == query.len() {
+        return boundaries_used >= 2;
+    }
+    if *steps >= 32 {
+        return false;
+    }
+    *steps += 1;
+    let qc = query[qi];
+    // Option 1: jump to a later word boundary matching `qc`.
+    if cur + 1 < 64 {
+        let mut next_boundaries = word_mask & !((1u64 << (cur + 1)) - 1);
+        while next_boundaries != 0 {
+            let bpos = next_boundaries.trailing_zeros() as usize;
+            next_boundaries &= next_boundaries - 1;
+            if name[bpos] == qc
+                && match_subseq_from(
+                    name,
+                    word_mask,
+                    query,
+                    qi + 1,
+                    bpos,
+                    boundaries_used.saturating_add(1),
+                    steps,
+                )
+            {
+                return true;
+            }
+        }
+    }
+    // Option 2: continue contiguously within the current word token.
+    if cur + 1 < name.len() && name[cur + 1] == qc {
+        let next_is_boundary = cur + 1 < 64 && ((word_mask >> (cur + 1)) & 1) != 0;
+        let next_boundaries_used = if next_is_boundary {
+            boundaries_used.saturating_add(1)
+        } else {
+            boundaries_used
+        };
+        if match_subseq_from(
+            name,
+            word_mask,
+            query,
+            qi + 1,
+            cur + 1,
+            next_boundaries_used,
+            steps,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Myers (1999) bit-parallel semi-global Levenshtein matcher for edit distance <= 1.
+pub(crate) struct MyersPattern {
+    peq: [u64; 256],
+    len: usize,
+    high_bit: u64,
+}
+
+impl MyersPattern {
+    pub(crate) fn new(pattern: &[u8]) -> Self {
+        debug_assert!(!pattern.is_empty() && pattern.len() <= 64);
+        let mut peq = [0u64; 256];
+        for (i, &b) in pattern.iter().enumerate() {
+            peq[b as usize] |= 1u64 << i;
+        }
+        Self {
+            peq,
+            len: pattern.len(),
+            high_bit: 1u64 << (pattern.len() - 1),
+        }
+    }
+
+    /// Returns true iff `pattern` occurs as a substring of `haystack` with Levenshtein distance <= 1.
+    #[inline]
+    pub(crate) fn matches_edit_le1(&self, haystack: &[u8]) -> bool {
+        let mut pv = !0u64;
+        let mut mv = 0u64;
+        let mut score = self.len;
+        for &b in haystack {
+            let eq = self.peq[b as usize];
+            let xv = eq | mv;
+            let xh = (((eq & pv).wrapping_add(pv)) ^ pv) | eq;
+            let mut ph = mv | !(xh | pv);
+            let mut mh = pv & xh;
+            if (ph & self.high_bit) != 0 {
+                score += 1;
+            } else if (mh & self.high_bit) != 0 {
+                score -= 1;
+            }
+            ph <<= 1;
+            mh <<= 1;
+            pv = mh | !(xv | ph);
+            mv = ph & xv;
+            if score <= 1 {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 // NFKC and lowercase leave Greek final sigma distinct; FTS5 folds it to σ.
@@ -475,6 +719,105 @@ pub(crate) fn decode_size_u16(code: u16) -> Option<u64> {
     Some(sig.checked_shl(shift).unwrap_or(u64::MAX))
 }
 
+pub(super) enum DeltaOutcome {
+    UpToDate,
+    Patched { needs_compact: bool },
+    NeedsFullReload,
+}
+
+struct StagedRow {
+    path: String,
+    display: String,
+    directory: bool,
+    availability: u8,
+    name: String,
+    full: String,
+    initials: String,
+    folded: String,
+    mtime: i64,
+    size_bytes: i64,
+}
+
+fn compute_parent_flags(parent: &str, home: Option<&Path>, scope: Option<&Scope>) -> u8 {
+    let parent_path = Path::new(parent);
+    (if home.is_some_and(|h| parent_path.starts_with(h)) {
+        USER_AREA
+    } else {
+        0
+    }) | (if is_installed_app_dir(parent_path, home) {
+        INSTALLED_APP
+    } else {
+        0
+    }) | (if path_has_noise_or_backup_segment(parent_path)
+        || scope.map_or_else(
+            || crate::sensitive_path(parent_path),
+            |s| s.is_sensitive_excluded(parent_path),
+        )
+        || scope.map_or_else(
+            || {
+                crate::system_path(parent_path)
+                    && crate::scope_paths::curated_app_match(parent_path)
+                        != Some(crate::scope_paths::CuratedMatch::Allowed)
+            },
+            |s| s.is_system_excluded(parent_path),
+        ) {
+        NOISE
+    } else {
+        0
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_item_flags(
+    pflags: u8,
+    parent: &str,
+    path: &str,
+    display: &str,
+    name: &str,
+    directory: bool,
+    availability: u8,
+    item_kind: Kind,
+    has_extra: bool,
+    scope: Option<&Scope>,
+) -> u8 {
+    let mut flags = pflags | availability;
+    if directory {
+        flags |= DIRECTORY;
+        if crate::index::opaque_package(Path::new(display)) {
+            flags |= PACKAGE;
+        }
+    }
+    if flags & USER_AREA != 0
+        && (crate::development_noise_name(display)
+            || crate::backup_or_archive_segment(display)
+            || scope.map_or_else(
+                || crate::sensitive_path(Path::new(display)),
+                |s| s.is_sensitive_excluded(Path::new(path)),
+            ))
+    {
+        flags |= NOISE;
+    }
+    if has_extra {
+        flags |= HAS_EXTRA;
+    }
+    #[cfg(windows)]
+    if item_kind != Kind::App
+        || (flags & INSTALLED_APP != 0
+            && is_windows_start_menu_dir(parent)
+            && (directory || strip_windows_app_suffix(name).is_none()))
+    {
+        flags &= !INSTALLED_APP;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (parent, name);
+        if item_kind != Kind::App {
+            flags &= !INSTALLED_APP;
+        }
+    }
+    flags
+}
+
 #[derive(Default)]
 pub(crate) struct NameIndex {
     pub(crate) names: Pool,
@@ -489,6 +832,19 @@ pub(crate) struct NameIndex {
     pub(crate) parent_paths: Pool,
     pub(crate) parent_folded: Pool,
     pub(crate) parent_flags: Vec<u8>,
+    pub(crate) word_masks: Vec<u64>,
+    tombstones: Vec<u64>,
+    tombstone_count: usize,
+    base_sqlite_ids: Vec<i64>,
+    tail_id_map: HashMap<i64, u32>,
+    parent_hash_first: HashMap<u64, u32>,
+    parent_hash_overflow: Vec<(u64, u32)>,
+    loaded_delta_seq: Option<i64>,
+    scope: Option<Scope>,
+    home: Option<PathBuf>,
+    has_mtime: bool,
+    has_item_size: bool,
+    budget: usize,
 }
 
 struct Word<'a> {
@@ -558,6 +914,78 @@ impl NameIndex {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_tombstoned(&self, id: usize) -> bool {
+        let word = id >> 6;
+        word < self.tombstones.len() && ((self.tombstones[word] >> (id & 63)) & 1) != 0
+    }
+
+    #[inline]
+    fn mark_tombstone(&mut self, id: usize) {
+        let word = id >> 6;
+        if word >= self.tombstones.len() {
+            self.tombstones.resize(word + 1, 0);
+        }
+        let bit = 1u64 << (id & 63);
+        if self.tombstones[word] & bit == 0 {
+            self.tombstones[word] |= bit;
+            self.tombstone_count += 1;
+        }
+    }
+
+    #[inline]
+    fn lookup_sqlite_id(&self, sqlite_id: i64) -> Option<usize> {
+        if let Some(&dense) = self.tail_id_map.get(&sqlite_id) {
+            return Some(dense as usize);
+        }
+        self.base_sqlite_ids.binary_search(&sqlite_id).ok()
+    }
+
+    fn find_parent(&self, parent: &str) -> Option<u32> {
+        let h = fnv1a_64(parent.as_bytes());
+        if let Some(&pid) = self.parent_hash_first.get(&h) {
+            if self.parent_paths.get(pid as usize) == parent {
+                return Some(pid);
+            }
+            for &(oh, opid) in &self.parent_hash_overflow {
+                if oh == h && self.parent_paths.get(opid as usize) == parent {
+                    return Some(opid);
+                }
+            }
+        }
+        None
+    }
+
+    fn register_parent(&mut self, parent: &str, pid: u32) {
+        let h = fnv1a_64(parent.as_bytes());
+        match self.parent_hash_first.entry(h) {
+            Entry::Vacant(e) => {
+                e.insert(pid);
+            }
+            Entry::Occupied(_) => {
+                self.parent_hash_overflow.push((h, pid));
+            }
+        }
+    }
+
+    pub(crate) fn tombstone_count(&self) -> usize {
+        self.tombstone_count
+    }
+
+    pub(crate) fn total_rows(&self) -> usize {
+        self.flags.len()
+    }
+
+    pub(crate) fn needs_compaction(&self) -> bool {
+        let total = self.flags.len();
+        if total == 0 {
+            return false;
+        }
+        let tail_rows = total.saturating_sub(self.base_sqlite_ids.len());
+        self.tombstone_count.saturating_mul(100) > total.saturating_mul(COMPACT_TOMBSTONE_PERCENT)
+            || tail_rows > MAX_INCREMENTAL_DELTA_ROWS
+    }
+
     pub(crate) fn load(
         db: &Path,
         cancel: &AtomicBool,
@@ -571,24 +999,30 @@ impl NameIndex {
         let Some(generation) = super::name_generation(&tx)? else {
             return Ok(None);
         };
+        let loaded_delta_seq = super::latest_delta_seq(&tx)?;
         #[cfg(test)]
         super::maybe_pause_load_for_test(db);
         let effective_budget = budget.min(u32::MAX as usize);
-        let mut index = Self::default();
-        let mut intern = HashMap::<Box<str>, u32>::new();
-        let mut used_bytes = 0usize;
-        let mtime = if super::has_mtime(&tx)? {
-            "i.mtime"
-        } else {
-            "0"
+        let has_mtime = super::has_mtime(&tx)?;
+        let has_item_size = super::has_item_size(&tx)?;
+        let mut index = Self {
+            loaded_delta_seq,
+            scope,
+            home,
+            has_mtime,
+            has_item_size,
+            budget: effective_budget,
+            ..Self::default()
         };
-        let (size_col, size_join) = if super::has_item_size(&tx)? {
+        let mut used_bytes = 0usize;
+        let mtime_col = if has_mtime { "i.mtime" } else { "0" };
+        let (size_col, size_join) = if has_item_size {
             ("coalesce(s.bytes,-1)", "LEFT JOIN item_size s ON s.id=i.id")
         } else {
             ("-1", "")
         };
         let mut stmt = tx.prepare(&format!(
-            "SELECT i.path,i.display,i.kind,i.availability,i.name,i.full,i.initials,i.searchable_path,{mtime},{size_col}
+            "SELECT i.id,i.path,i.display,i.kind,i.availability,i.name,i.full,i.initials,i.searchable_path,{mtime_col},{size_col}
              FROM item i {size_join} WHERE i.availability<>'unverified' ORDER BY i.id"
         ))?;
         let mut rows = stmt.query([])?;
@@ -596,21 +1030,22 @@ impl NameIndex {
             if cancel.load(Relaxed) {
                 return Ok(None);
             }
-            let path = row.get_ref(0)?.as_str()?;
-            let display = row.get_ref(1)?.as_str()?;
-            let directory = row.get_ref(2)?.as_str()? == "directory";
-            let availability = match row.get_ref(3)?.as_str()? {
+            let sqlite_id: i64 = row.get(0)?;
+            let path = row.get_ref(1)?.as_str()?;
+            let display = row.get_ref(2)?.as_str()?;
+            let directory = row.get_ref(3)?.as_str()? == "directory";
+            let availability = match row.get_ref(4)?.as_str()? {
                 "local" => LOCAL,
                 "provider_metadata_only" => PROVIDER,
                 "placeholder" => PLACEHOLDER,
                 _ => return Ok(None),
             };
-            let name = row.get_ref(4)?.as_str()?;
-            let full = row.get_ref(5)?.as_str()?;
-            let initials = row.get_ref(6)?.as_str()?;
-            let folded = row.get_ref(7)?.as_str()?;
-            let mtime: i64 = row.get(8)?;
-            let size_bytes: i64 = row.get(9)?;
+            let name = row.get_ref(5)?.as_str()?;
+            let full = row.get_ref(6)?.as_str()?;
+            let initials = row.get_ref(7)?.as_str()?;
+            let folded = row.get_ref(8)?.as_str()?;
+            let mtime: i64 = row.get(9)?;
+            let size_bytes: i64 = row.get(10)?;
             // In a Lumen catalog the two spellings share a parent boundary.
             // Fall back for unfamiliar rows instead of changing their paths.
             let (Some(parent), Some(folded_parent)) =
@@ -624,7 +1059,7 @@ impl NameIndex {
             {
                 return Ok(None);
             }
-            let existing_parent = intern.get(parent).copied();
+            let existing_parent = index.find_parent(parent);
             if let Some(parent_id) = existing_parent
                 && index.parent_folded_str(parent_id as usize) != folded_parent
             {
@@ -664,8 +1099,12 @@ impl NameIndex {
             } else {
                 0
             };
-            let fixed_row_bytes =
-                size_of::<u32>() * 4 + size_of::<u16>() + size_of::<u8>() + size_of::<Kind>();
+            let fixed_row_bytes = size_of::<u32>() * 4
+                + size_of::<u64>()
+                + size_of::<i64>()
+                + size_of::<u16>()
+                + size_of::<u8>()
+                + size_of::<Kind>();
             let Some(next_used) = used_bytes
                 .checked_add(new_parent_bytes)
                 .and_then(|n| n.checked_add(name.len()))
@@ -680,35 +1119,8 @@ impl NameIndex {
             let parent_id = if let Some(parent_id) = existing_parent {
                 parent_id
             } else {
-                let parent_path = Path::new(parent);
-                let flags = if home
-                    .as_ref()
-                    .is_some_and(|home| parent_path.starts_with(home))
-                {
-                    USER_AREA
-                } else {
-                    0
-                } | if is_installed_app_dir(parent_path, home.as_deref()) {
-                    INSTALLED_APP
-                } else {
-                    0
-                } | if path_has_noise_or_backup_segment(parent_path)
-                    || scope.as_ref().map_or_else(
-                        || crate::sensitive_path(parent_path),
-                        |scope| scope.is_sensitive_excluded(parent_path),
-                    )
-                    || scope.as_ref().map_or_else(
-                        || {
-                            crate::system_path(parent_path)
-                                && crate::scope_paths::curated_app_match(parent_path)
-                                    != Some(crate::scope_paths::CuratedMatch::Allowed)
-                        },
-                        |scope| scope.is_system_excluded(parent_path),
-                    ) {
-                    NOISE
-                } else {
-                    0
-                };
+                let pflags =
+                    compute_parent_flags(parent, index.home.as_deref(), index.scope.as_ref());
                 let id = index.parent_flags.len() as u32;
                 if !index.parent_paths.try_push(&[parent], effective_budget) {
                     return Ok(None);
@@ -724,28 +1136,11 @@ impl NameIndex {
                 {
                     return Ok(None);
                 }
-                push(&mut index.parent_flags, flags);
-                intern.insert(parent.into(), id);
+                push(&mut index.parent_flags, pflags);
+                index.register_parent(parent, id);
                 id
             };
             let pflags = index.parent_flags[parent_id as usize];
-            let mut flags = pflags | availability;
-            if directory {
-                flags |= DIRECTORY;
-                if crate::index::opaque_package(Path::new(display)) {
-                    flags |= PACKAGE;
-                }
-            }
-            if flags & USER_AREA != 0
-                && (crate::development_noise_name(display)
-                    || crate::backup_or_archive_segment(display)
-                    || scope.as_ref().map_or_else(
-                        || crate::sensitive_path(Path::new(display)),
-                        |scope| scope.is_sensitive_excluded(Path::new(path)),
-                    ))
-            {
-                flags |= NOISE;
-            }
             if !index.names.try_push(&[name], effective_budget) {
                 return Ok(None);
             }
@@ -753,45 +1148,48 @@ impl NameIndex {
                 if !index.extras.try_push(&[], effective_budget) {
                     return Ok(None);
                 }
-            } else {
-                flags |= HAS_EXTRA;
-                if !index.extras.try_push(
-                    &[
-                        if name != display { display } else { "" },
-                        "\0",
-                        full,
-                        "\0",
-                        initials,
-                    ],
-                    effective_budget,
-                ) {
-                    return Ok(None);
-                }
+            } else if !index.extras.try_push(
+                &[
+                    if name != display { display } else { "" },
+                    "\0",
+                    full,
+                    "\0",
+                    initials,
+                ],
+                effective_budget,
+            ) {
+                return Ok(None);
             }
             used_bytes = next_used;
             let item_kind = Kind::classify(name, directory);
-            #[cfg(windows)]
-            if item_kind != Kind::App
-                || (flags & INSTALLED_APP != 0
-                    && is_windows_start_menu_dir(parent)
-                    && (directory || strip_windows_app_suffix(name).is_none()))
-            {
-                flags &= !INSTALLED_APP;
-            }
-            #[cfg(not(windows))]
-            if item_kind != Kind::App {
-                flags &= !INSTALLED_APP;
-            }
+            let flags = compute_item_flags(
+                pflags,
+                parent,
+                path,
+                display,
+                name,
+                directory,
+                availability,
+                item_kind,
+                has_extra,
+                index.scope.as_ref(),
+            );
+            let word_mask = if display.is_ascii() && name.len() == display.len() {
+                compute_word_mask(display)
+            } else {
+                0
+            };
             push(&mut index.parent_ids, parent_id);
             push(&mut index.flags, flags);
             push(&mut index.kinds, item_kind);
             push(&mut index.mtime, mtime.clamp(0, i64::from(u32::MAX)) as u32);
             push(&mut index.size_codes, encode_size_u16(size_bytes));
+            push(&mut index.word_masks, word_mask);
+            push(&mut index.base_sqlite_ids, sqlite_id);
             if index.capacity_bytes() > effective_budget {
                 return Ok(None);
             }
         }
-        drop(intern);
         index.names.shrink_to_fit();
         index.extras.shrink_to_fit();
         index.parent_ids.shrink_to_fit();
@@ -799,10 +1197,274 @@ impl NameIndex {
         index.kinds.shrink_to_fit();
         index.mtime.shrink_to_fit();
         index.size_codes.shrink_to_fit();
+        index.word_masks.shrink_to_fit();
+        index.base_sqlite_ids.shrink_to_fit();
         index.parent_paths.shrink_to_fit();
         index.parent_folded.shrink_to_fit();
         index.parent_flags.shrink_to_fit();
+        index.parent_hash_first.shrink_to_fit();
+        index.parent_hash_overflow.shrink_to_fit();
         Ok(Some((generation, index)))
+    }
+
+    /// Incrementally patches `self` from `item_delta` rows since `self.loaded_delta_seq`.
+    /// Validates every fetched row and budget constraint before mutating any column so
+    /// failure leaves the warm snapshot intact and cleanly requests a full reload.
+    pub(super) fn apply_deltas(&mut self, conn: &Connection) -> Result<DeltaOutcome> {
+        let Some(since_seq) = self.loaded_delta_seq else {
+            return Ok(DeltaOutcome::NeedsFullReload);
+        };
+        if since_seq < super::delta_floor(conn)? {
+            return Ok(DeltaOutcome::NeedsFullReload);
+        }
+        let mut delta_stmt = conn.prepare_cached(
+            "SELECT seq, item_id FROM item_delta WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+        )?;
+        let limit = (MAX_INCREMENTAL_DELTA_ROWS + 1) as i64;
+        let mut rows = delta_stmt.query(rusqlite::params![since_seq, limit])?;
+        let mut max_seq = since_seq;
+        let mut count = 0usize;
+        let mut item_ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            count += 1;
+            if count > MAX_INCREMENTAL_DELTA_ROWS {
+                return Ok(DeltaOutcome::NeedsFullReload);
+            }
+            max_seq = row.get(0)?;
+            item_ids.push(row.get::<_, i64>(1)?);
+        }
+        drop(rows);
+        if count == 0 {
+            return Ok(DeltaOutcome::UpToDate);
+        }
+        item_ids.sort_unstable();
+        item_ids.dedup();
+
+        let sql = match (self.has_mtime, self.has_item_size) {
+            (true, true) => {
+                "SELECT i.path,i.display,i.kind,i.availability,i.name,i.full,i.initials,i.searchable_path,i.mtime,coalesce(s.bytes,-1)
+                 FROM item i LEFT JOIN item_size s ON s.id=i.id
+                 WHERE i.id=?1 AND i.availability<>'unverified'"
+            }
+            (true, false) => {
+                "SELECT i.path,i.display,i.kind,i.availability,i.name,i.full,i.initials,i.searchable_path,i.mtime,-1
+                 FROM item i WHERE i.id=?1 AND i.availability<>'unverified'"
+            }
+            (false, true) => {
+                "SELECT i.path,i.display,i.kind,i.availability,i.name,i.full,i.initials,i.searchable_path,0,coalesce(s.bytes,-1)
+                 FROM item i LEFT JOIN item_size s ON s.id=i.id
+                 WHERE i.id=?1 AND i.availability<>'unverified'"
+            }
+            (false, false) => {
+                "SELECT i.path,i.display,i.kind,i.availability,i.name,i.full,i.initials,i.searchable_path,0,-1
+                 FROM item i WHERE i.id=?1 AND i.availability<>'unverified'"
+            }
+        };
+        let mut fetch_stmt = conn.prepare_cached(sql)?;
+        let mut staged = Vec::<(i64, Option<StagedRow>)>::with_capacity(item_ids.len());
+        let mut extra_bytes = 0usize;
+        let mut new_parents_seen = HashMap::<String, String>::new();
+
+        for sqlite_id in item_ids {
+            let fetched: Option<StagedRow> = fetch_stmt
+                .query_row([sqlite_id], |row| {
+                    let availability = match row.get_ref(3)?.as_str()? {
+                        "local" => LOCAL,
+                        "provider_metadata_only" => PROVIDER,
+                        "placeholder" => PLACEHOLDER,
+                        _ => u8::MAX,
+                    };
+                    Ok(StagedRow {
+                        path: row.get(0)?,
+                        display: row.get(1)?,
+                        directory: row.get_ref(2)?.as_str()? == "directory",
+                        availability,
+                        name: row.get(4)?,
+                        full: row.get(5)?,
+                        initials: row.get(6)?,
+                        folded: row.get(7)?,
+                        mtime: row.get(8)?,
+                        size_bytes: row.get(9)?,
+                    })
+                })
+                .optional()?;
+            if let Some(ref r) = fetched {
+                if r.availability == u8::MAX {
+                    return Ok(DeltaOutcome::NeedsFullReload);
+                }
+                let (Some(parent), Some(folded_parent)) = (
+                    r.path.strip_suffix(r.display.as_str()),
+                    r.folded.strip_suffix(r.name.as_str()),
+                ) else {
+                    return Ok(DeltaOutcome::NeedsFullReload);
+                };
+                if [
+                    r.path.as_str(),
+                    r.display.as_str(),
+                    r.name.as_str(),
+                    r.full.as_str(),
+                    r.initials.as_str(),
+                    r.folded.as_str(),
+                ]
+                .iter()
+                .any(|s| s.contains('\0'))
+                {
+                    return Ok(DeltaOutcome::NeedsFullReload);
+                }
+                if let Some(parent_id) = self.find_parent(parent) {
+                    if self.parent_folded_str(parent_id as usize) != folded_parent {
+                        return Ok(DeltaOutcome::NeedsFullReload);
+                    }
+                } else if let Some(seen_folded) = new_parents_seen.get(parent) {
+                    if seen_folded != folded_parent {
+                        return Ok(DeltaOutcome::NeedsFullReload);
+                    }
+                } else {
+                    let total_parents = self.parent_flags.len() + new_parents_seen.len();
+                    if u32::try_from(total_parents).is_err() {
+                        return Ok(DeltaOutcome::NeedsFullReload);
+                    }
+                    let folded_len = if folded_parent != parent {
+                        folded_parent.len()
+                    } else {
+                        0
+                    };
+                    extra_bytes = extra_bytes
+                        .saturating_add(parent.len())
+                        .saturating_add(folded_len)
+                        .saturating_add(size_of::<u32>() * 2 + size_of::<u8>());
+                    new_parents_seen.insert(parent.to_owned(), folded_parent.to_owned());
+                }
+                let has_extra =
+                    !(r.name == r.display && r.full.is_empty() && r.initials.is_empty());
+                let row_extra = if has_extra {
+                    let disp_len = if r.name != r.display {
+                        r.display.len()
+                    } else {
+                        0
+                    };
+                    disp_len + r.full.len() + r.initials.len() + 2
+                } else {
+                    0
+                };
+                let fixed_row = size_of::<u32>() * 4
+                    + size_of::<u64>()
+                    + size_of::<u16>()
+                    + size_of::<u8>()
+                    + size_of::<Kind>()
+                    + size_of::<i64>()
+                    + size_of::<u32>();
+                extra_bytes = extra_bytes
+                    .saturating_add(r.name.len())
+                    .saturating_add(row_extra)
+                    .saturating_add(fixed_row);
+            }
+            staged.push((sqlite_id, fetched));
+        }
+
+        if self.flags.len().saturating_add(staged.len()) >= u32::MAX as usize
+            || self.capacity_bytes().saturating_add(extra_bytes) > self.budget
+        {
+            return Ok(DeltaOutcome::NeedsFullReload);
+        }
+
+        // Apply staged mutations atomically.
+        for (sqlite_id, row_opt) in staged {
+            if let Some(old_dense) = self.lookup_sqlite_id(sqlite_id) {
+                self.mark_tombstone(old_dense);
+            }
+            let Some(r) = row_opt else {
+                self.tail_id_map.remove(&sqlite_id);
+                continue;
+            };
+            let parent = r
+                .path
+                .strip_suffix(r.display.as_str())
+                .expect("validated parent suffix");
+            let folded_parent = r
+                .folded
+                .strip_suffix(r.name.as_str())
+                .expect("validated folded parent suffix");
+            let parent_id = if let Some(pid) = self.find_parent(parent) {
+                pid
+            } else {
+                let pflags =
+                    compute_parent_flags(parent, self.home.as_deref(), self.scope.as_ref());
+                let pid = self.parent_flags.len() as u32;
+                if !self.parent_paths.try_push_tail(&[parent], self.budget) {
+                    return Ok(DeltaOutcome::NeedsFullReload);
+                }
+                let folded_pieces: &[&str] = if folded_parent != parent {
+                    &[folded_parent]
+                } else {
+                    &[]
+                };
+                if !self.parent_folded.try_push_tail(folded_pieces, self.budget) {
+                    return Ok(DeltaOutcome::NeedsFullReload);
+                }
+                push_tail(&mut self.parent_flags, pflags);
+                self.register_parent(parent, pid);
+                pid
+            };
+            let pflags = self.parent_flags[parent_id as usize];
+            let has_extra = !(r.name == r.display && r.full.is_empty() && r.initials.is_empty());
+            if !self.names.try_push_tail(&[&r.name], self.budget) {
+                return Ok(DeltaOutcome::NeedsFullReload);
+            }
+            if !has_extra {
+                if !self.extras.try_push_tail(&[], self.budget) {
+                    return Ok(DeltaOutcome::NeedsFullReload);
+                }
+            } else if !self.extras.try_push_tail(
+                &[
+                    if r.name != r.display {
+                        r.display.as_str()
+                    } else {
+                        ""
+                    },
+                    "\0",
+                    r.full.as_str(),
+                    "\0",
+                    r.initials.as_str(),
+                ],
+                self.budget,
+            ) {
+                return Ok(DeltaOutcome::NeedsFullReload);
+            }
+            let item_kind = Kind::classify(&r.name, r.directory);
+            let flags = compute_item_flags(
+                pflags,
+                parent,
+                &r.path,
+                &r.display,
+                &r.name,
+                r.directory,
+                r.availability,
+                item_kind,
+                has_extra,
+                self.scope.as_ref(),
+            );
+            let word_mask = if r.display.is_ascii() && r.name.len() == r.display.len() {
+                compute_word_mask(&r.display)
+            } else {
+                0
+            };
+            let new_dense = self.flags.len() as u32;
+            push_tail(&mut self.parent_ids, parent_id);
+            push_tail(&mut self.flags, flags);
+            push_tail(&mut self.kinds, item_kind);
+            push_tail(
+                &mut self.mtime,
+                r.mtime.clamp(0, i64::from(u32::MAX)) as u32,
+            );
+            push_tail(&mut self.size_codes, encode_size_u16(r.size_bytes));
+            push_tail(&mut self.word_masks, word_mask);
+            self.tail_id_map.insert(sqlite_id, new_dense);
+        }
+        self.loaded_delta_seq = Some(max_seq);
+        Ok(DeltaOutcome::Patched {
+            needs_compact: self.needs_compaction(),
+        })
     }
 
     pub(super) fn capacity_bytes(&self) -> usize {
@@ -813,9 +1475,15 @@ impl NameIndex {
             + capacity_bytes(&self.kinds)
             + capacity_bytes(&self.mtime)
             + capacity_bytes(&self.size_codes)
+            + capacity_bytes(&self.word_masks)
+            + capacity_bytes(&self.tombstones)
+            + capacity_bytes(&self.base_sqlite_ids)
+            + self.tail_id_map.capacity() * (size_of::<i64>() + size_of::<u32>() + 1)
             + self.parent_paths.capacity_bytes()
             + self.parent_folded.capacity_bytes()
             + capacity_bytes(&self.parent_flags)
+            + self.parent_hash_first.capacity() * (size_of::<u64>() + size_of::<u32>() + 1)
+            + capacity_bytes(&self.parent_hash_overflow)
     }
 
     pub(crate) fn extras(&self, id: usize) -> (&str, &str, &str) {
@@ -888,7 +1556,9 @@ impl NameIndex {
                         _ => "local",
                     }
                     .to_owned(),
-                    matched_by: if row.score.0 {
+                    matched_by: if row.score.1 >= TIER_ACRONYM {
+                        "name"
+                    } else if row.score.0 {
                         "path"
                     } else if row.score.1 == 3 || row.score.2 == 3 {
                         "pinyin"
@@ -912,6 +1582,9 @@ impl NameIndex {
         id: usize,
         seed_tier: Option<(usize, u8)>,
     ) {
+        if self.tombstone_count != 0 && self.is_tombstoned(id) {
+            return;
+        }
         let flags = self.flags[id];
         let kind = self.kinds[id];
         let name = self.names.get(id);
@@ -1012,7 +1685,27 @@ impl NameIndex {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn search(&self, query: &str, terms: Option<&Terms>, limit: usize) -> Vec<Hit> {
+        self.search_impl(query, terms, limit, false)
+    }
+
+    pub(crate) fn search_with_fuzzy(
+        &self,
+        query: &str,
+        terms: Option<&Terms>,
+        limit: usize,
+    ) -> Vec<Hit> {
+        self.search_impl(query, terms, limit, true)
+    }
+
+    fn search_impl(
+        &self,
+        query: &str,
+        terms: Option<&Terms>,
+        limit: usize,
+        allow_fuzzy: bool,
+    ) -> Vec<Hit> {
         if terms.is_some_and(|t| t.conflicting || t.is_empty()) || self.flags.is_empty() {
             return Vec::new();
         }
@@ -1082,6 +1775,7 @@ impl NameIndex {
             path_state: path_state.as_deref(),
             limit,
         };
+        let has_tombstones = self.tombstone_count != 0;
 
         let mut merged = BinaryHeap::<Ranked<'_>>::with_capacity(limit);
         if let Some(p_idx) = primary_idx {
@@ -1090,6 +1784,9 @@ impl NameIndex {
             run_chunks(workers, n, limit, &mut merged, |start, end| {
                 let mut heap = BinaryHeap::<Ranked<'_>>::with_capacity(limit);
                 scan_pool_chunk(&self.names, start, end, needle, |id| {
+                    if has_tombstones && self.is_tombstoned(id) {
+                        return;
+                    }
                     let name = self.names.get(id);
                     let tier = if name == primary.text
                         || (self.flags[id] & INSTALLED_APP != 0
@@ -1104,7 +1801,8 @@ impl NameIndex {
                     self.consider(&mut heap, &ctx, id, Some((p_idx, tier)));
                 });
                 scan_pool_chunk(&self.extras, start, end, needle, |id| {
-                    if self.flags[id] & HAS_EXTRA == 0
+                    if (has_tombstones && self.is_tombstoned(id))
+                        || self.flags[id] & HAS_EXTRA == 0
                         || find_bytes(self.names.get(id).as_bytes(), needle).is_some()
                     {
                         return;
@@ -1114,7 +1812,8 @@ impl NameIndex {
                 if let Some(legacy) = &primary.legacy {
                     let legacy_bytes = legacy.key.as_bytes();
                     scan_pool_chunk(&self.extras, start, end, legacy_bytes, |id| {
-                        if self.flags[id] & HAS_EXTRA == 0
+                        if (has_tombstones && self.is_tombstoned(id))
+                            || self.flags[id] & HAS_EXTRA == 0
                             || find_bytes(self.names.get(id).as_bytes(), needle).is_some()
                             || find_bytes(self.extras.get(id).as_bytes(), needle).is_some()
                         {
@@ -1139,7 +1838,8 @@ impl NameIndex {
                 run_chunks(workers, n, limit, &mut merged, |start, end| {
                     let mut heap = BinaryHeap::<Ranked<'_>>::with_capacity(limit);
                     for id in start..end {
-                        if parent_hits[self.parent_ids[id] as usize]
+                        if (!has_tombstones || !self.is_tombstoned(id))
+                            && parent_hits[self.parent_ids[id] as usize]
                             && self.name_tier(id, primary).is_none()
                         {
                             self.consider(&mut heap, &ctx, id, Some((p_idx, 4)));
@@ -1148,11 +1848,97 @@ impl NameIndex {
                     heap
                 });
             }
+
+            // Tier-5 acronym/word-boundary subsequence and Tier-6 Myers 1-edit typo fallback.
+            // Strictly ranked below tiers 0..=4 and completely skipped whenever `merged` is full
+            // or a Pinyin reading already matched (preventing English fuzzy noise on Pinyin input).
+            let has_pinyin_hit = merged.iter().any(|r| r.score.1 == 3 || r.score.2 == 3);
+            if allow_fuzzy
+                && merged.len() < limit
+                && !has_pinyin_hit
+                && !terms.is_some_and(Terms::is_quoted)
+            {
+                let acronym_eligible = is_acronym_eligible(primary.text);
+                if acronym_eligible {
+                    run_chunks(workers, n, limit, &mut merged, |start, end| {
+                        let mut heap = BinaryHeap::<Ranked<'_>>::with_capacity(limit);
+                        for id in start..end {
+                            if has_tombstones && self.is_tombstoned(id) {
+                                continue;
+                            }
+                            let mask = self.word_masks[id];
+                            if mask.count_ones() < 2 {
+                                continue;
+                            }
+                            let name = self.names.get(id);
+                            if !matches_word_subsequence(name.as_bytes(), mask, needle) {
+                                continue;
+                            }
+                            let parent_folded =
+                                self.parent_folded_str(self.parent_ids[id] as usize);
+                            if self.name_tier(id, primary).is_some()
+                                || primary.matches_path(parent_folded, name)
+                            {
+                                continue;
+                            }
+                            self.consider(&mut heap, &ctx, id, Some((p_idx, TIER_ACRONYM)));
+                        }
+                        heap
+                    });
+                }
+
+                if merged.len() < limit && is_typo_eligible(primary.text) {
+                    let myers = MyersPattern::new(needle);
+                    let mid = needle.len() / 2;
+                    let left = &needle[..mid];
+                    let right = &needle[mid..];
+                    run_chunks(workers, n, limit, &mut merged, |start, end| {
+                        let mut heap = BinaryHeap::<Ranked<'_>>::with_capacity(limit);
+                        let mut eval_candidate = |id: usize, check_left_dup: bool| {
+                            if has_tombstones && self.is_tombstoned(id) {
+                                return;
+                            }
+                            let name = self.names.get(id);
+                            let nbytes = name.as_bytes();
+                            if !name.is_ascii()
+                                || nbytes.len() + 1 < needle.len()
+                                || (check_left_dup && find_bytes(nbytes, left).is_some())
+                                || !myers.matches_edit_le1(nbytes)
+                            {
+                                return;
+                            }
+                            let parent_folded =
+                                self.parent_folded_str(self.parent_ids[id] as usize);
+                            if self.name_tier(id, primary).is_some()
+                                || primary.matches_path(parent_folded, name)
+                                || (acronym_eligible
+                                    && matches_word_subsequence(
+                                        nbytes,
+                                        self.word_masks[id],
+                                        needle,
+                                    ))
+                            {
+                                return;
+                            }
+                            self.consider(&mut heap, &ctx, id, Some((p_idx, TIER_TYPO)));
+                        };
+                        scan_pool_chunk(&self.names, start, end, left, |id| {
+                            eval_candidate(id, false);
+                        });
+                        scan_pool_chunk(&self.names, start, end, right, |id| {
+                            eval_candidate(id, true);
+                        });
+                        heap
+                    });
+                }
+            }
         } else {
             run_chunks(workers, n, limit, &mut merged, |start, end| {
                 let mut heap = BinaryHeap::<Ranked<'_>>::with_capacity(limit);
                 for id in start..end {
-                    self.consider(&mut heap, &ctx, id, None);
+                    if !has_tombstones || !self.is_tombstoned(id) {
+                        self.consider(&mut heap, &ctx, id, None);
+                    }
                 }
                 heap
             });
@@ -1165,8 +1951,12 @@ impl NameIndex {
         if limit == 0 || self.flags.is_empty() {
             return Vec::new();
         }
+        let has_tombstones = self.tombstone_count != 0;
         let mut heap = BinaryHeap::<Ranked<'_>>::with_capacity(limit);
         for id in 0..self.flags.len() {
+            if has_tombstones && self.is_tombstoned(id) {
+                continue;
+            }
             let flags = self.flags[id];
             if flags & (DIRECTORY | NOISE | PLACEHOLDER) != 0 {
                 continue;
@@ -1242,6 +2032,207 @@ fn merge_heap<'a>(dst: &mut BinaryHeap<Ranked<'a>>, src: BinaryHeap<Ranked<'a>>,
     }
 }
 
+#[derive(Clone, Copy)]
+struct ChunkJob {
+    func: unsafe fn(*const (), usize, usize, *mut ()),
+    env: *const (),
+    start: usize,
+    end: usize,
+    out: *mut (),
+}
+
+// SAFETY: `ChunkJob` pointers refer to caller-owned `Sync` closures and disjoint
+// per-worker output slots that remain pinned until `remaining == 0`.
+unsafe impl Send for ChunkJob {}
+
+struct PoolShared {
+    generation: u64,
+    jobs: Vec<Option<ChunkJob>>,
+    remaining: usize,
+    panicked: bool,
+}
+
+struct SearchPool {
+    dispatch_lock: Mutex<()>,
+    shared: Arc<(Mutex<PoolShared>, Condvar, Condvar)>,
+    bg_workers: usize,
+}
+
+impl SearchPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<SearchPool> = OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let bg_workers =
+            thread::available_parallelism().map_or(0, |p| p.get().min(6).saturating_sub(1));
+        let shared = Arc::new((
+            Mutex::new(PoolShared {
+                generation: 0,
+                jobs: vec![None; bg_workers],
+                remaining: 0,
+                panicked: false,
+            }),
+            Condvar::new(),
+            Condvar::new(),
+        ));
+        let mut spawned = 0usize;
+        for worker_idx in 0..bg_workers {
+            let shared_ref = Arc::clone(&shared);
+            let res = thread::Builder::new()
+                .name(format!("lumen-soa-{worker_idx}"))
+                .spawn(move || {
+                    let (lock, job_cv, done_cv) = &*shared_ref;
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let job = {
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            while guard.generation == seen_gen {
+                                guard = match job_cv.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                            }
+                            seen_gen = guard.generation;
+                            guard.jobs[worker_idx].take()
+                        };
+                        if let Some(job) = job {
+                            let failed = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+                                (job.func)(job.env, job.start, job.end, job.out);
+                            }))
+                            .is_err();
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            if failed {
+                                guard.panicked = true;
+                            }
+                            guard.remaining = guard.remaining.saturating_sub(1);
+                            if guard.remaining == 0 {
+                                done_cv.notify_one();
+                            }
+                        }
+                    }
+                });
+            if res.is_ok() {
+                spawned += 1;
+            } else {
+                break;
+            }
+        }
+        Self {
+            dispatch_lock: Mutex::new(()),
+            shared,
+            bg_workers: spawned,
+        }
+    }
+
+    fn run<'a, F>(
+        &self,
+        workers: usize,
+        n: usize,
+        limit: usize,
+        merged: &mut BinaryHeap<Ranked<'a>>,
+        work: F,
+    ) where
+        F: Fn(usize, usize) -> BinaryHeap<Ranked<'a>> + Sync,
+    {
+        if workers <= 1 || self.bg_workers == 0 || n == 0 {
+            merge_heap(merged, work(0, n), limit);
+            return;
+        }
+        let Ok(_dispatch) = self.dispatch_lock.try_lock() else {
+            merge_heap(merged, work(0, n), limit);
+            return;
+        };
+        let total_workers = workers.min(self.bg_workers + 1);
+        let chunk_size = n.div_ceil(total_workers);
+        let bg_count = total_workers - 1;
+        let mut outputs: Vec<Option<BinaryHeap<Ranked<'a>>>> =
+            (0..bg_count).map(|_| None).collect();
+
+        unsafe fn invoke<'a, F>(env: *const (), start: usize, end: usize, out: *mut ())
+        where
+            F: Fn(usize, usize) -> BinaryHeap<Ranked<'a>> + Sync,
+        {
+            // SAFETY: `env` points to caller's `&F` and `out` to a disjoint `outputs[w]` slot,
+            // both valid for the entire duration until `remaining == 0`.
+            let f = unsafe { &*(env as *const F) };
+            let slot = unsafe { &mut *(out as *mut Option<BinaryHeap<Ranked<'a>>>) };
+            *slot = Some(f(start, end));
+        }
+
+        let env_ptr = (&raw const work).cast::<()>();
+        let (lock, job_cv, done_cv) = &*self.shared;
+        let mut active_bg = 0usize;
+        {
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.jobs.fill(None);
+            for (w, slot) in outputs.iter_mut().enumerate() {
+                let start = (w + 1) * chunk_size;
+                let end = ((w + 2) * chunk_size).min(n);
+                if start < end {
+                    guard.jobs[w] = Some(ChunkJob {
+                        func: invoke::<'a, F>,
+                        env: env_ptr,
+                        start,
+                        end,
+                        out: (slot as *mut Option<BinaryHeap<Ranked<'a>>>).cast::<()>(),
+                    });
+                    active_bg += 1;
+                }
+            }
+            guard.remaining = active_bg;
+            guard.panicked = false;
+            if active_bg > 0 {
+                guard.generation = guard.generation.wrapping_add(1);
+                job_cv.notify_all();
+            }
+        }
+
+        let local_end = chunk_size.min(n);
+        let local_res = panic::catch_unwind(AssertUnwindSafe(|| work(0, local_end)));
+
+        let bg_panicked = if active_bg > 0 {
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while guard.remaining > 0 {
+                guard = match done_cv.wait(guard) {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            guard.jobs.fill(None);
+            guard.panicked
+        } else {
+            false
+        };
+
+        match local_res {
+            Ok(local_heap) => {
+                if bg_panicked {
+                    panic!("lumen-soa worker panicked");
+                }
+                merge_heap(merged, local_heap, limit);
+                for heap in outputs.into_iter().flatten() {
+                    merge_heap(merged, heap, limit);
+                }
+            }
+            Err(payload) => panic::resume_unwind(payload),
+        }
+    }
+}
+
 fn run_chunks<'a>(
     workers: usize,
     n: usize,
@@ -1253,21 +2244,7 @@ fn run_chunks<'a>(
         merge_heap(merged, work(0, n), limit);
         return;
     }
-    let chunk_size = n.div_ceil(workers);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for w in 0..workers {
-            let start = w * chunk_size;
-            let end = ((w + 1) * chunk_size).min(n);
-            if start < end {
-                let work = &work;
-                handles.push(scope.spawn(move || work(start, end)));
-            }
-        }
-        for handle in handles {
-            merge_heap(merged, handle.join().unwrap(), limit);
-        }
-    });
+    SearchPool::global().run(workers, n, limit, merged, work);
 }
 
 #[inline]
@@ -2197,5 +3174,100 @@ mod tests {
         assert_eq!(cargo.matched_by, "path");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn word_mask_acronym_and_myers_bitparallel_match_dp_oracle() {
+        // Word-boundary bitmask checks across camelCase, snake_case, kebab-case, space, dot.
+        let nf_mask = compute_word_mask("NameFast.rs");
+        assert!(matches_word_subsequence(b"namefast.rs", nf_mask, b"nf"));
+        assert!(matches_word_subsequence(b"namefast.rs", nf_mask, b"nfr"));
+        assert!(matches_word_subsequence(b"namefast.rs", nf_mask, b"namf"));
+        assert!(!matches_word_subsequence(b"namefast.rs", nf_mask, b"na"));
+
+        let lfa_mask = compute_word_mask("LauncherFileActions.swift");
+        assert!(matches_word_subsequence(
+            b"launcherfileactions.swift",
+            lfa_mask,
+            b"lfa"
+        ));
+        assert!(matches_word_subsequence(
+            b"launcherfileactions.swift",
+            lfa_mask,
+            b"fa"
+        ));
+        assert!(!matches_word_subsequence(
+            b"launcherfileactions.swift",
+            lfa_mask,
+            b"xyz"
+        ));
+
+        let snake_mask = compute_word_mask("name_soa.rs");
+        assert!(matches_word_subsequence(b"name_soa.rs", snake_mask, b"ns"));
+        let kebab_mask = compute_word_mask("burst-coalescer.rs");
+        assert!(matches_word_subsequence(
+            b"burst-coalescer.rs",
+            kebab_mask,
+            b"bc"
+        ));
+        let xml_mask = compute_word_mask("XMLParser.rs");
+        assert!(matches_word_subsequence(b"xmlparser.rs", xml_mask, b"xp"));
+
+        // Exact semi-global Levenshtein DP oracle for verifying MyersPattern::matches_edit_le1.
+        fn oracle_semi_global_le1(haystack: &[u8], pattern: &[u8]) -> bool {
+            let m = pattern.len();
+            let mut prev: Vec<usize> = (0..=m).collect();
+            let mut curr = vec![0usize; m + 1];
+            for &hb in haystack {
+                curr[0] = 0;
+                for i in 1..=m {
+                    let cost = usize::from(pattern[i - 1] != hb);
+                    curr[i] = (prev[i] + 1).min(curr[i - 1] + 1).min(prev[i - 1] + cost);
+                }
+                if curr[m] <= 1 {
+                    return true;
+                }
+                std::mem::swap(&mut prev, &mut curr);
+            }
+            false
+        }
+
+        let patterns = [
+            "docment",
+            "document",
+            "report",
+            "launcher",
+            "coalescer",
+            "alpha",
+            "abcdef",
+        ];
+        let haystacks = [
+            "document.pdf",
+            "my_document_v2.pdf",
+            "documnt.txt",
+            "documemt.rs",
+            "documen.md",
+            "documment.md",
+            "totally_unrelated.bin",
+            "repot.pdf",
+            "reprot.pdf",
+            "launcer_actions.swift",
+            "burst_coaleser.rs",
+            "alpa",
+            "abxdef",
+            "abxyef",
+            "",
+        ];
+        for pat in patterns {
+            let myers = MyersPattern::new(pat.as_bytes());
+            for hay in haystacks {
+                assert_eq!(
+                    myers.matches_edit_le1(hay.as_bytes()),
+                    oracle_semi_global_le1(hay.as_bytes(), pat.as_bytes()),
+                    "Myers vs DP mismatch for pat={pat:?} hay={hay:?}"
+                );
+            }
+        }
+        assert!(MyersPattern::new(b"docment").matches_edit_le1(b"document.pdf"));
     }
 }

@@ -54,12 +54,57 @@ pub fn requires_human_approval(policy: ApprovalPolicy, risk: RiskLevel, handoff:
     }
 }
 
+/// Per-run session approval tracker that scopes `AllowSession` strictly to the
+/// approved risk level (so approving an L1 file edit NEVER disables L2 shell confirmation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionApprovalState {
+    pub policy: ApprovalPolicy,
+    pub allow_l1_session: bool,
+    pub allow_l2_session: bool,
+}
+
+impl SessionApprovalState {
+    pub fn new(policy: ApprovalPolicy) -> Self {
+        Self {
+            policy,
+            allow_l1_session: false,
+            allow_l2_session: false,
+        }
+    }
+
+    pub fn requires_approval(&self, risk: RiskLevel, handoff: bool) -> bool {
+        if handoff {
+            return true;
+        }
+        if !requires_human_approval(self.policy, risk, false) {
+            return false;
+        }
+        match risk {
+            RiskLevel::L0 => false,
+            RiskLevel::L1 => !self.allow_l1_session,
+            RiskLevel::L2 => !self.allow_l2_session,
+        }
+    }
+
+    pub fn grant_session(&mut self, risk: RiskLevel) {
+        match risk {
+            RiskLevel::L0 => {}
+            RiskLevel::L1 => self.allow_l1_session = true,
+            RiskLevel::L2 => self.allow_l2_session = true,
+        }
+    }
+}
+
 /// Conservative classifier for strictly read-only shell inspection commands (e.g. `git log`,
 /// `git status`, `cd repo && git diff`, `ls`, `rg`, `find` without `-exec`/`-delete`).
-/// Rejects file redirections, command substitution, elevation, and any mutating flags.
+/// Rejects file redirections, command substitution, elevation, and any mutating/exec flags.
 pub fn is_readonly_shell_command(command: &str) -> bool {
     let trimmed = command.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') || needs_terminal_handoff(trimmed) {
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || needs_terminal_handoff(trimmed)
+    {
         return false;
     }
     // Reject command substitutions and backticks which could hide arbitrary writes.
@@ -70,12 +115,9 @@ pub fn is_readonly_shell_command(command: &str) -> bool {
     {
         return false;
     }
-    // Normalize harmless stderr redirections (`2>/dev/null`, `2>&1`) before checking for output redirections.
-    let scrubbed = trimmed
-        .replace("2>/dev/null", "")
-        .replace("2> /dev/null", "")
-        .replace("2>&1", "");
-    if scrubbed.contains('>') {
+    // Normalize harmless stderr redirections (`2>/dev/null`, `2>&1`) outside quotes before checking for redirections.
+    let scrubbed = strip_harmless_stderr_redirects(trimmed);
+    if has_unquoted_redirection(&scrubbed) {
         return false;
     }
 
@@ -85,6 +127,86 @@ pub fn is_readonly_shell_command(command: &str) -> bool {
         return false;
     }
     segments.iter().all(|seg| is_readonly_segment(seg))
+}
+
+fn strip_harmless_stderr_redirects(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        if ch == '\\' && !in_single {
+            out.push(ch);
+            i += ch.len_utf8();
+            if i < bytes.len() {
+                let next = input[i..].chars().next().unwrap();
+                out.push(next);
+                i += next.len_utf8();
+            }
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            let rest = &input[i..];
+            let preceded_ok = out
+                .chars()
+                .last()
+                .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&'));
+            if preceded_ok
+                && let Some(matched) = ["2>/dev/null", "2> /dev/null", "2>&1"].iter().find(|pat| {
+                    rest.strip_prefix(*pat).is_some_and(|after| {
+                        after
+                            .chars()
+                            .next()
+                            .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&'))
+                    })
+                })
+            {
+                i += matched.len();
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn has_unquoted_redirection(input: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !in_single {
+            let _ = chars.next();
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && ch == '>' {
+            return true;
+        }
+    }
+    false
 }
 
 fn split_shell_segments(input: &str) -> Vec<String> {
@@ -157,85 +279,492 @@ fn split_shell_segments(input: &str) -> Vec<String> {
     out
 }
 
+/// Quote-aware POSIX-like tokenizer for a single shell pipeline segment.
+/// Returns `None` on unclosed quotes or dangling backslash (fail-closed).
+fn tokenize_shell_segment(segment: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = segment.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                let next = chars.next()?;
+                if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                    cur.push(next);
+                } else {
+                    cur.push('\\');
+                    cur.push(next);
+                }
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            '\\' => {
+                let next = chars.next()?;
+                cur.push(next);
+                has_token = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            other => {
+                cur.push(other);
+                has_token = true;
+            }
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    if has_token {
+        tokens.push(cur);
+    }
+    Some(tokens)
+}
+
+fn is_safe_inline_env_assignment(token: &str) -> bool {
+    let Some((name, _val)) = token.split_once('=') else {
+        return false;
+    };
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    matches!(
+        name,
+        "LC_ALL" | "LANG" | "LC_CTYPE" | "TZ" | "NO_COLOR" | "CLICOLOR" | "HOMEBREW_NO_AUTO_UPDATE"
+    )
+}
+
+fn token_references_blocked_path(tok: &str) -> bool {
+    if !tok.starts_with('-') && is_blocked_agent_path(Path::new(tok)) {
+        return true;
+    }
+    if tok.starts_with('-')
+        && let Some((_, rhs)) = tok.split_once('=')
+        && !rhs.is_empty()
+        && is_blocked_agent_path(Path::new(rhs))
+    {
+        return true;
+    }
+    false
+}
+
 fn is_readonly_segment(segment: &str) -> bool {
-    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    let Some(tokens) = tokenize_shell_segment(segment) else {
+        return false;
+    };
     if tokens.is_empty() {
         return false;
     }
-    // Skip leading `VAR=value` inline env assignments.
+    // Only allow a small strict allowlist of benign inline env assignments (forbid GIT_EXTERNAL_DIFF, LD_PRELOAD, etc.).
     let mut idx = 0usize;
     while idx < tokens.len()
         && tokens[idx].contains('=')
         && !tokens[idx].starts_with('-')
         && !tokens[idx].starts_with('/')
     {
+        if !is_safe_inline_env_assignment(&tokens[idx]) {
+            return false;
+        }
         idx += 1;
     }
     if idx >= tokens.len() {
         return false;
     }
     let cmd = tokens[idx]
-        .rsplit('/')
+        .rsplit(['/', '\\'])
         .next()
-        .unwrap_or(tokens[idx])
+        .unwrap_or(&tokens[idx])
         .to_ascii_lowercase();
     let args = &tokens[idx + 1..];
 
     // Never allow read-only shell commands to touch blocked credential/secret filenames.
-    for tok in args {
-        let stripped = tok.trim_matches(|c| c == '\'' || c == '"');
-        if !stripped.starts_with('-') && is_blocked_agent_path(Path::new(stripped)) {
-            return false;
-        }
+    if args.iter().any(|tok| token_references_blocked_path(tok)) {
+        return false;
     }
 
     match cmd.as_str() {
         "cd" | "ls" | "ll" | "pwd" | "echo" | "printf" | "cat" | "head" | "tail" | "wc"
         | "which" | "where" | "type" | "file" | "stat" | "du" | "df" | "uname" | "sw_vers"
-        | "whoami" | "id" | "hostname" | "date" | "ps" | "pgrep" | "rg" | "grep" | "egrep"
-        | "fgrep" | "cut" | "sort" | "uniq" | "tr" | "jq" | "tree" | "realpath" | "readlink"
-        | "dirname" | "basename" | "md5" | "shasum" | "sha256sum" | "sysctl" | "uptime"
-        | "system_profiler" => true,
-        "sed" => !args
-            .iter()
-            .any(|a| *a == "-i" || a.starts_with("-i") || *a == "--in-place"),
-        "awk" => !args.iter().any(|a| a.contains("system(") || *a == "-i"),
+        | "whoami" | "id" | "hostname" | "date" | "ps" | "pgrep" | "grep" | "egrep" | "fgrep"
+        | "cut" | "sort" | "uniq" | "tr" | "jq" | "tree" | "realpath" | "readlink" | "dirname"
+        | "basename" | "md5" | "shasum" | "sha256sum" | "sysctl" | "uptime" | "system_profiler" => {
+            true
+        }
+        "rg" => is_readonly_rg(args),
+        "sed" => is_readonly_sed(args),
+        "awk" => is_readonly_awk(args),
         "find" => !args.iter().any(|a| {
             matches!(
-                *a,
-                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf"
+                a.as_str(),
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
             )
         }),
         "git" => is_readonly_git(args),
-        "brew" => args.first().is_some_and(|sub| {
+        "brew" => args.first().map(String::as_str).is_some_and(|sub| {
             matches!(
-                *sub,
+                sub,
                 "list" | "ls" | "info" | "search" | "--version" | "-v" | "--prefix" | "outdated"
             )
         }),
-        "cargo" => args.first().is_some_and(|sub| {
+        "cargo" => args.first().map(String::as_str).is_some_and(|sub| {
             matches!(
-                *sub,
+                sub,
                 "--version" | "-V" | "metadata" | "tree" | "locate-project"
             )
         }),
         "winget" => args
             .first()
-            .is_some_and(|sub| matches!(*sub, "list" | "search" | "show" | "--version" | "-v")),
+            .map(String::as_str)
+            .is_some_and(|sub| matches!(sub, "list" | "search" | "show" | "--version" | "-v")),
         "rustc" | "node" | "npm" | "pnpm" | "python" | "python3" | "uv" | "go" | "swift" => args
             .first()
-            .is_some_and(|sub| matches!(*sub, "--version" | "-v" | "-V" | "version")),
-        "xcode-select" => args == ["-p"] || args == ["--print-path"] || args == ["--version"],
+            .map(String::as_str)
+            .is_some_and(|sub| matches!(sub, "--version" | "-v" | "-V" | "version")),
+        "xcode-select" => {
+            args.len() == 1 && matches!(args[0].as_str(), "-p" | "--print-path" | "--version")
+        }
         _ => false,
     }
 }
 
-fn is_readonly_git(args: &[&str]) -> bool {
+fn is_readonly_rg(args: &[String]) -> bool {
     let mut i = 0usize;
     while i < args.len() {
-        let a = args[i];
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--pre"
+            || a.starts_with("--pre=")
+            || a == "--pre-glob"
+            || a.starts_with("--pre-glob=")
+            || a == "--hostname-bin"
+            || a.starts_with("--hostname-bin=")
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_readonly_awk(args: &[String]) -> bool {
+    for a in args {
+        let s = a.as_str();
+        if s == "-i"
+            || s.starts_with("-i")
+            || s == "-f"
+            || s.starts_with("-f")
+            || s == "--file"
+            || s.starts_with("--file=")
+            || s == "--include"
+            || s.starts_with("--include=")
+            || s == "--inplace"
+            || s.starts_with("--inplace=")
+            || s.contains("system(")
+            || s.contains("getline")
+            || s.contains('>')
+            || s.contains('|')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strict read-only `sed` validator:
+/// - Allowlists only safe flags (`-n`, `-E`, `-r`, `-e`, `-z`, `--quiet`, `--silent`,
+///   `--regexp-extended`, `--expression`, `--null-data`, `--`); rejects `-i`, `-f`, etc.
+/// - Inspects every sed script to reject `e` (shell exec), `w`/`W` (file write),
+///   `r`/`R` (file read), and `s///` substitution flags containing `e` or `w`.
+fn is_readonly_sed(args: &[String]) -> bool {
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut saw_explicit_script = false;
+    let mut i = 0usize;
+    let mut after_double_dash = false;
+
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !after_double_dash && a == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && a.starts_with('-') && a.len() > 1 {
+            if let Some(expr) = a.strip_prefix("--expression=") {
+                scripts.push(expr);
+                saw_explicit_script = true;
+                i += 1;
+                continue;
+            }
+            match a {
+                "-n" | "--quiet" | "--silent" | "-E" | "-r" | "--regexp-extended" | "-z"
+                | "--null-data" => {
+                    i += 1;
+                    continue;
+                }
+                "-e" | "--expression" => {
+                    let Some(expr) = args.get(i + 1) else {
+                        return false;
+                    };
+                    scripts.push(expr.as_str());
+                    saw_explicit_script = true;
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    // Allow short flag clusters composed exclusively of safe flags (`n`, `E`, `r`, `z`),
+                    // optionally ending with `e` taking the next arg.
+                    if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+                        let chars: Vec<char> = cluster.chars().collect();
+                        if !chars.is_empty()
+                            && chars[..chars.len() - 1]
+                                .iter()
+                                .all(|c| matches!(c, 'n' | 'E' | 'r' | 'z'))
+                        {
+                            let last = *chars.last().unwrap();
+                            if matches!(last, 'n' | 'E' | 'r' | 'z') {
+                                i += 1;
+                                continue;
+                            }
+                            if last == 'e' {
+                                let Some(expr) = args.get(i + 1) else {
+                                    return false;
+                                };
+                                scripts.push(expr.as_str());
+                                saw_explicit_script = true;
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+        // First positional argument is the script unless `-e` / `--expression` was provided.
+        if !saw_explicit_script {
+            scripts.push(a);
+            saw_explicit_script = true;
+        }
+        i += 1;
+    }
+
+    if scripts.is_empty() {
+        return false;
+    }
+    scripts.iter().all(|s| is_readonly_sed_script(s))
+}
+
+fn is_readonly_sed_script(script: &str) -> bool {
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        // Skip whitespace, semicolons, braces, negation.
+        while i < chars.len()
+            && (chars[i].is_ascii_whitespace() || matches!(chars[i], ';' | '{' | '}' | '!'))
+        {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        // Comment to end of line.
+        if chars[i] == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip optional address range: numbers, `$`, `~`, `,`, `+`, `/regex/`, `\cregexc`.
+        loop {
+            while i < chars.len() && chars[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= chars.len() {
+                break;
+            }
+            if chars[i].is_ascii_digit() || matches!(chars[i], '$' | ',' | '~' | '+') {
+                i += 1;
+                continue;
+            }
+            if chars[i] == '/' {
+                i += 1;
+                if !skip_sed_delimited(&chars, &mut i, '/') {
+                    return false;
+                }
+                // Optional regex address flags (e.g. `I`, `M`).
+                while i < chars.len() && matches!(chars[i], 'I' | 'M') {
+                    i += 1;
+                }
+                continue;
+            }
+            if chars[i] == '\\' {
+                i += 1;
+                if i >= chars.len() {
+                    return false;
+                }
+                let delim = chars[i];
+                i += 1;
+                if !skip_sed_delimited(&chars, &mut i, delim) {
+                    return false;
+                }
+                while i < chars.len() && matches!(chars[i], 'I' | 'M') {
+                    i += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        while i < chars.len() && (chars[i].is_ascii_whitespace() || chars[i] == '!') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let cmd = chars[i];
+        i += 1;
+        match cmd {
+            // Safe zero-argument or simple commands.
+            'p' | 'P' | 'd' | 'D' | 'n' | 'N' | 'h' | 'H' | 'g' | 'G' | 'x' | '=' | 'l' | '{'
+            | '}' | ';' => {}
+            'q' | 'Q' => {
+                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == ' ') {
+                    i += 1;
+                }
+            }
+            ':' | 'b' | 't' | 'T' => {
+                // Label name up to separator or end.
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+            's' => {
+                if i >= chars.len() {
+                    return false;
+                }
+                let delim = chars[i];
+                if delim.is_ascii_whitespace() || delim == '\\' {
+                    return false;
+                }
+                i += 1;
+                if !skip_sed_delimited(&chars, &mut i, delim) {
+                    return false;
+                }
+                if !skip_sed_delimited(&chars, &mut i, delim) {
+                    return false;
+                }
+                // Substitution flags: ONLY allow pure read-only flags (`g`, `i`, `I`, `p`, `m`, `M`, digits).
+                // Explicitly rejects `e` (execute) and `w` (write to file)!
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}' | '#') {
+                    let f = chars[i];
+                    if f.is_ascii_whitespace() {
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(f, 'g' | 'i' | 'I' | 'p' | 'm' | 'M') || f.is_ascii_digit() {
+                        i += 1;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            'y' => {
+                if i >= chars.len() {
+                    return false;
+                }
+                let delim = chars[i];
+                if delim.is_ascii_whitespace() || delim == '\\' {
+                    return false;
+                }
+                i += 1;
+                if !skip_sed_delimited(&chars, &mut i, delim) {
+                    return false;
+                }
+                if !skip_sed_delimited(&chars, &mut i, delim) {
+                    return false;
+                }
+            }
+            // Explicitly forbidden (`e`, `w`, `W`, `r`, `R`) and any unknown command -> fail closed.
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn skip_sed_delimited(chars: &[char], i: &mut usize, delim: char) -> bool {
+    let mut in_bracket = false;
+    while *i < chars.len() {
+        let ch = chars[*i];
+        *i += 1;
+        if ch == '\\' {
+            if *i < chars.len() {
+                *i += 1;
+            }
+            continue;
+        }
+        if ch == '[' && !in_bracket {
+            in_bracket = true;
+            continue;
+        }
+        if ch == ']' && in_bracket {
+            in_bracket = false;
+            continue;
+        }
+        if ch == delim && !in_bracket {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_readonly_git(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
         match a {
-            "-C" | "-c" | "--git-dir" | "--work-tree" => {
+            // Strictly allowlist pre-subcommand options; explicitly FORBID `-c`, `--config-env`,
+            // `--exec-path`, `--paginate`, etc. which can execute arbitrary commands.
+            "-C" | "--git-dir" | "--work-tree" => {
+                if i + 1 >= args.len() {
+                    return false;
+                }
                 i += 2;
             }
             "--no-pager" | "--bare" | "--literal-pathspecs" => {
@@ -247,28 +776,93 @@ fn is_readonly_git(args: &[&str]) -> bool {
             _ => break,
         }
     }
-    let Some(&sub) = args.get(i) else {
+    let Some(sub) = args.get(i).map(String::as_str) else {
         return false;
     };
     let rest = &args[i + 1..];
+
+    // Reject dangerous flags on ALL git subcommands (`--ext-diff`, `--textconv`, `--output`, `-c`, etc.).
+    if rest.iter().any(|arg| {
+        let a = arg.as_str();
+        a == "--ext-diff"
+            || a == "--textconv"
+            || a == "-c"
+            || a.starts_with("-c=")
+            || a == "--config-env"
+            || a.starts_with("--config-env=")
+            || a == "--output"
+            || a.starts_with("--output=")
+            || a == "--exec"
+            || a.starts_with("--exec=")
+            || a == "--upload-pack"
+            || a.starts_with("--upload-pack=")
+    }) {
+        return false;
+    }
+
     match sub {
         "status" | "log" | "diff" | "show" | "rev-parse" | "describe" | "shortlog" | "ls-files"
         | "ls-tree" | "blame" | "reflog" | "grep" | "rev-list" | "cat-file" | "name-rev"
         | "--version" => true,
-        "branch" => !rest.iter().any(|a| {
-            matches!(
-                *a,
-                "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "-f" | "--delete" | "--move" | "--copy"
-            )
-        }),
-        "tag" => !rest
-            .iter()
-            .any(|a| matches!(*a, "-d" | "--delete" | "-a" | "-s" | "-f" | "-m")),
-        "remote" => rest.is_empty() || rest == ["-v"] || rest == ["--verbose"],
-        "worktree" => rest.first() == Some(&"list"),
-        "config" => rest
-            .iter()
-            .any(|a| matches!(*a, "--get" | "--get-all" | "--list" | "-l")),
+        "branch" => {
+            if rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-d" | "-D"
+                        | "-m"
+                        | "-M"
+                        | "-c"
+                        | "-C"
+                        | "-f"
+                        | "--delete"
+                        | "--move"
+                        | "--copy"
+                        | "--set-upstream-to"
+                        | "-u"
+                        | "--unset-upstream"
+                        | "--edit-description"
+                ) || a.starts_with("--set-upstream-to=")
+            }) {
+                return false;
+            }
+            // Reject creating a branch (`git branch new-branch`) unless `--list`/`-l` is explicit.
+            let has_list = rest.iter().any(|a| a == "-l" || a == "--list");
+            has_list || rest.iter().all(|a| a.starts_with('-'))
+        }
+        "tag" => {
+            if rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-d" | "--delete" | "-a" | "-s" | "-f" | "-m" | "-u" | "-F" | "-v"
+                )
+            }) {
+                return false;
+            }
+            let has_list = rest.iter().any(|a| a == "-l" || a == "--list");
+            has_list || rest.iter().all(|a| a.starts_with('-'))
+        }
+        "remote" => {
+            rest.is_empty() || (rest.len() == 1 && matches!(rest[0].as_str(), "-v" | "--verbose"))
+        }
+        "worktree" => rest.first().map(String::as_str) == Some("list"),
+        "config" => {
+            let has_read = rest
+                .iter()
+                .any(|a| matches!(a.as_str(), "--get" | "--get-all" | "--list" | "-l"));
+            let has_write = rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "-e" | "--edit"
+                        | "--add"
+                        | "--unset"
+                        | "--unset-all"
+                        | "--replace-all"
+                        | "--remove-section"
+                        | "--rename-section"
+                )
+            });
+            has_read && !has_write
+        }
         _ => false,
     }
 }
@@ -276,24 +870,144 @@ fn is_readonly_git(args: &[&str]) -> bool {
 /// Detects commands that require interactive elevation (`sudo`, UAC, interactive auth)
 /// so the UI offers a transparent "Open in Terminal" handoff instead of hanging on hidden stdin.
 pub fn needs_terminal_handoff(command: &str) -> bool {
-    let lower = format!(" {} ", command.trim().to_ascii_lowercase());
-    let patterns = [
-        " sudo ",
-        " doas ",
-        " su ",
-        " su -",
-        " runas ",
-        "-verb runas",
-        "gh auth login",
-        "npm login",
-        "docker login",
-        "brew doctor",
-        "xcode-select --install",
-        "passwd",
-        "chsh ",
-        " ssh ",
-    ];
-    patterns.iter().any(|p| lower.contains(p))
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower_full = trimmed.to_ascii_lowercase();
+    if lower_full.contains("-verb runas") {
+        return true;
+    }
+
+    // Split by shell control separators (`&&`, `||`, `;`, `|`, `\n`) even without surrounding spaces.
+    for seg in split_handoff_segments(trimmed) {
+        let tokens = tokenize_shell_segment(&seg).unwrap_or_else(|| {
+            seg.split_whitespace()
+                .map(|s| s.trim_matches(|c| c == '\'' || c == '"').to_owned())
+                .collect()
+        });
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut idx = 0usize;
+        // Skip leading `VAR=val` assignments and benign wrapper commands (`env`, `command`, `nohup`, `time`).
+        while idx < tokens.len() {
+            let tok = tokens[idx].as_str();
+            if tok.contains('=') && !tok.starts_with('-') && !tok.starts_with('/') {
+                idx += 1;
+                continue;
+            }
+            let base = tok
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(tok)
+                .to_ascii_lowercase();
+            if matches!(base.as_str(), "env" | "command" | "nohup" | "time") {
+                idx += 1;
+                // Skip wrapper flags like `env -i` or `command -p`.
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if idx >= tokens.len() {
+            continue;
+        }
+        let cmd_base = tokens[idx]
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&tokens[idx])
+            .to_ascii_lowercase();
+        let rest: Vec<String> = tokens[idx + 1..]
+            .iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+
+        if matches!(
+            cmd_base.as_str(),
+            "sudo" | "doas" | "su" | "runas" | "passwd" | "chsh" | "ssh"
+        ) {
+            return true;
+        }
+        if cmd_base == "gh"
+            && rest.first().map(String::as_str) == Some("auth")
+            && rest.get(1).map(String::as_str) == Some("login")
+        {
+            return true;
+        }
+        if cmd_base == "npm"
+            && matches!(rest.first().map(String::as_str), Some("login" | "adduser"))
+        {
+            return true;
+        }
+        if cmd_base == "docker" && rest.first().map(String::as_str) == Some("login") {
+            return true;
+        }
+        if cmd_base == "brew" && rest.first().map(String::as_str) == Some("doctor") {
+            return true;
+        }
+        if cmd_base == "xcode-select" && rest.iter().any(|a| a == "--install") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resilient separator splitter for `needs_terminal_handoff` (never fails open on odd quoting).
+fn split_handoff_segments(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && !in_single {
+            cur.push(ch);
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            }
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            cur.push(ch);
+            continue;
+        }
+        if !in_single && !in_double {
+            if matches!(ch, ';' | '\n' | '\r') {
+                let s = cur.trim().to_owned();
+                if !s.is_empty() {
+                    out.push(s);
+                }
+                cur.clear();
+                continue;
+            }
+            if ch == '|' || ch == '&' {
+                if chars.peek() == Some(&ch) {
+                    let _ = chars.next();
+                }
+                let s = cur.trim().to_owned();
+                if !s.is_empty() {
+                    out.push(s);
+                }
+                cur.clear();
+                continue;
+            }
+        }
+        cur.push(ch);
+    }
+    let tail = cur.trim().to_owned();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
 }
 
 /// Suggests an appropriate default timeout for shell commands (300s for package installs, 30s default).
@@ -446,6 +1160,7 @@ pub fn is_blocked_agent_path(path: &Path) -> bool {
         if matches!(
             lower.as_str(),
             "provider-keys.json"
+                | "mcp_servers.json"
                 | "agent.db"
                 | "agent.db-wal"
                 | "agent.db-shm"

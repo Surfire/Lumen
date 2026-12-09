@@ -185,28 +185,45 @@ pub fn resolve_virtual_request_lazy(
     if let Some(subpath) = extract_origin_subpath(uri, PREVIEW_ORIGIN)
         && !subpath.is_empty()
         && !has_invalid_subpath(subpath)
-        && let Some((doc_token, page)) = crate::preview::parse_pdf_page_subpath(subpath)
     {
-        let lookup = match registry.lock() {
-            Ok(guard) => guard.lookup_pdf_page_or_source(doc_token, page),
-            Err(_) => return VirtualResponse::forbidden(),
-        };
-        return match lookup {
-            crate::preview::PdfPageLookup::Hit(png_bytes) => {
-                VirtualResponse::ok_preview_cacheable("image/png", png_bytes)
-            }
-            crate::preview::PdfPageLookup::Miss(backing) => {
-                let Some(png_bytes) = crate::preview::render_pdf_page_from_backing(&backing, page)
-                else {
-                    return VirtualResponse::not_found();
+        if let Some(icon_key) = subpath.strip_prefix("icon/") {
+            if !icon_key.is_empty() && !icon_key.contains('/') {
+                let bytes_opt = match registry.lock() {
+                    Ok(guard) => guard.get_icon(icon_key).map(|b| b.to_vec()),
+                    Err(_) => return VirtualResponse::forbidden(),
                 };
-                if let Ok(mut guard) = registry.lock() {
-                    guard.cache_pdf_page(doc_token, page, png_bytes.clone());
-                }
-                VirtualResponse::ok_preview_cacheable("image/png", png_bytes)
+                return match bytes_opt {
+                    Some(png_bytes) => {
+                        VirtualResponse::ok_preview_cacheable("image/png", png_bytes)
+                    }
+                    None => VirtualResponse::not_found(),
+                };
             }
-            crate::preview::PdfPageLookup::NotFound => VirtualResponse::not_found(),
-        };
+            return VirtualResponse::not_found();
+        }
+        if let Some((doc_token, page)) = crate::preview::parse_pdf_page_subpath(subpath) {
+            let lookup = match registry.lock() {
+                Ok(guard) => guard.lookup_pdf_page_or_source(doc_token, page),
+                Err(_) => return VirtualResponse::forbidden(),
+            };
+            return match lookup {
+                crate::preview::PdfPageLookup::Hit(png_bytes) => {
+                    VirtualResponse::ok_preview_cacheable("image/png", png_bytes)
+                }
+                crate::preview::PdfPageLookup::Miss(backing) => {
+                    let Some(png_bytes) =
+                        crate::preview::render_pdf_page_from_backing(&backing, page)
+                    else {
+                        return VirtualResponse::not_found();
+                    };
+                    if let Ok(mut guard) = registry.lock() {
+                        guard.cache_pdf_page(doc_token, page, png_bytes.clone());
+                    }
+                    VirtualResponse::ok_preview_cacheable("image/png", png_bytes)
+                }
+                crate::preview::PdfPageLookup::NotFound => VirtualResponse::not_found(),
+            };
+        }
     }
 
     match registry.lock() {
@@ -255,6 +272,17 @@ pub fn resolve_virtual_request_with_range(
 
     if let Some(subpath) = extract_origin_subpath(uri, PREVIEW_ORIGIN) {
         if subpath.is_empty() || has_invalid_subpath(subpath) {
+            return VirtualResponse::not_found();
+        }
+        if let Some(icon_key) = subpath.strip_prefix("icon/") {
+            if !icon_key.is_empty() && !icon_key.contains('/') {
+                return match registry.get_icon(icon_key) {
+                    Some(png_bytes) => {
+                        VirtualResponse::ok_preview_cacheable("image/png", png_bytes.to_vec())
+                    }
+                    None => VirtualResponse::not_found(),
+                };
+            }
             return VirtualResponse::not_found();
         }
         let found = registry.get(subpath).or_else(|| {
@@ -436,6 +464,58 @@ pub fn probe_environment(user_data_dir: &Path) -> Result<String> {
     }
 }
 
+/// Cached `ICoreWebView2Environment` shared across Launcher, Floating Preview, Settings, and Agent
+/// windows so WebView2 spawns a single browser process group and avoids redundant cold starts.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct SharedWebViewEnvironment(
+    webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
+);
+
+#[cfg(windows)]
+impl SharedWebViewEnvironment {
+    /// Creates a shared `ICoreWebView2Environment` rooted at `user_data_dir`.
+    pub fn create(user_data_dir: &Path) -> Result<Self> {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use webview2_com::CreateCoreWebView2EnvironmentCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Environment,
+            ICoreWebView2EnvironmentOptions,
+        };
+        use windows::core::{HSTRING, PCWSTR};
+
+        std::fs::create_dir_all(user_data_dir)?;
+        let user_data_wide = HSTRING::from(user_data_dir.as_os_str());
+        let env_slot: Rc<RefCell<Option<ICoreWebView2Environment>>> = Rc::new(RefCell::new(None));
+        let env_slot_cb = Rc::clone(&env_slot);
+
+        CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+            Box::new(move |handler| unsafe {
+                CreateCoreWebView2EnvironmentWithOptions(
+                    PCWSTR::null(),
+                    &user_data_wide,
+                    None::<&ICoreWebView2EnvironmentOptions>,
+                    &handler,
+                )
+                .map_err(webview2_com::Error::WindowsError)
+            }),
+            Box::new(move |result, environment| {
+                result?;
+                *env_slot_cb.borrow_mut() = environment;
+                Ok(())
+            }),
+        )
+        .map_err(|err| anyhow::anyhow!("WebView2 environment creation failed: {err}"))?;
+
+        let env = env_slot
+            .borrow_mut()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("WebView2 environment unavailable"))?;
+        Ok(Self(env))
+    }
+}
+
 /// Configuration for creating a locked-down `WebViewHost` instance.
 #[cfg(windows)]
 pub struct WebViewConfig {
@@ -471,26 +551,32 @@ struct EventTokens {
 impl WebViewHost {
     /// Creates an embedded WebView2 environment and controller inside `config.parent_hwnd`.
     pub fn create(config: WebViewConfig) -> Result<Self> {
+        Self::create_with_env(config, None)
+    }
+
+    /// Creates an embedded WebView2 controller reusing `shared_env` when provided.
+    pub fn create_with_env(
+        config: WebViewConfig,
+        shared_env: Option<&SharedWebViewEnvironment>,
+    ) -> Result<Self> {
         use std::cell::RefCell;
         use std::rc::Rc;
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-            CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2_22, ICoreWebView2Controller,
-            ICoreWebView2Environment, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3,
+            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2_22,
+            ICoreWebView2Controller, ICoreWebView2Settings3,
         };
         use webview2_com::{
             AcceleratorKeyPressedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
-            CreateCoreWebView2EnvironmentCompletedHandler, NavigationStartingEventHandler,
-            NewWindowRequestedEventHandler, WebMessageReceivedEventHandler,
-            WebResourceRequestedEventHandler, take_pwstr,
+            NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+            WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
         };
         use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
         use windows::Win32::System::Com::STREAM_SEEK_SET;
         use windows::Win32::UI::Shell::SHCreateMemStream;
         use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_CLOSE};
-        use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
+        use windows::core::{HSTRING, Interface, PWSTR, w};
 
         if !is_allowed_webview_url(&config.initial_url) {
             anyhow::bail!(
@@ -498,34 +584,11 @@ impl WebViewHost {
                 config.initial_url
             );
         }
-        std::fs::create_dir_all(&config.user_data_dir)?;
 
-        let user_data_wide = HSTRING::from(config.user_data_dir.as_os_str());
-        let env_slot: Rc<RefCell<Option<ICoreWebView2Environment>>> = Rc::new(RefCell::new(None));
-        let env_slot_cb = Rc::clone(&env_slot);
-
-        CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
-            Box::new(move |handler| unsafe {
-                CreateCoreWebView2EnvironmentWithOptions(
-                    PCWSTR::null(),
-                    &user_data_wide,
-                    None::<&ICoreWebView2EnvironmentOptions>,
-                    &handler,
-                )
-                .map_err(webview2_com::Error::WindowsError)
-            }),
-            Box::new(move |result, environment| {
-                result?;
-                *env_slot_cb.borrow_mut() = environment;
-                Ok(())
-            }),
-        )
-        .map_err(|err| anyhow::anyhow!("WebView2 environment creation failed: {err}"))?;
-
-        let environment = env_slot
-            .borrow_mut()
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("WebView2 environment unavailable"))?;
+        let environment = match shared_env {
+            Some(existing) => existing.0.clone(),
+            None => SharedWebViewEnvironment::create(&config.user_data_dir)?.0,
+        };
 
         let parent_hwnd = config.parent_hwnd;
         let controller_slot: Rc<RefCell<Option<ICoreWebView2Controller>>> =
@@ -825,6 +888,53 @@ impl WebViewHost {
         Ok(())
     }
 
+    /// Requests WebView2 to suspend this hidden renderer (`ICoreWebView2_3::TrySuspend`)
+    /// so idle windows consume minimal CPU and working-set RAM.
+    pub fn try_suspend(&self) -> Result<()> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use webview2_com::TrySuspendCompletedHandler;
+        use windows::core::Interface;
+
+        if let Ok(wv3) = self.webview.cast::<ICoreWebView2_3>() {
+            let handler = TrySuspendCompletedHandler::create(Box::new(|_res, _successful| Ok(())));
+            unsafe {
+                let _ = wv3.TrySuspend(&handler);
+            }
+        }
+        Ok(())
+    }
+
+    /// Hints WebView2 to reclaim renderer memory while hidden (`COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW`).
+    pub fn set_low_memory_target(&self) -> Result<()> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_19,
+        };
+        use windows::core::Interface;
+
+        if let Ok(wv19) = self.webview.cast::<ICoreWebView2_19>() {
+            unsafe {
+                let _ = wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores normal memory budget when showing a previously hidden WebView2 surface.
+    pub fn set_normal_memory_target(&self) -> Result<()> {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_19,
+        };
+        use windows::core::Interface;
+
+        if let Ok(wv19) = self.webview.cast::<ICoreWebView2_19>() {
+            unsafe {
+                let _ =
+                    wv19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+            }
+        }
+        Ok(())
+    }
+
     /// Explicitly detaches event handlers and closes the WebView2 controller.
     pub fn close(&mut self) {
         if self.closed {
@@ -1052,5 +1162,43 @@ mod tests {
             resolve_virtual_request_lazy(&format!("{UI_ORIGIN}/index.html"), None, &shared);
         assert_eq!(ui_resp.status, 200);
         assert!(!ui_resp.body.is_empty());
+    }
+
+    #[test]
+    fn virtual_icon_endpoint_serves_cached_png_survives_preview_clear_and_blocks_traversal() {
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut reg = PreviewResourceRegistry::new();
+        let icon_url = reg.register_icon("app:notepad", png.clone());
+        assert!(icon_url.starts_with(&format!("{PREVIEW_ORIGIN}/icon/")));
+
+        // Clearing active preview documents must NOT evict cached icons.
+        reg.insert(
+            "doc/temp".to_string(),
+            "text/html".to_string(),
+            b"<p>hi</p>".to_vec(),
+        );
+        reg.clear();
+        assert!(reg.get("doc/temp").is_none());
+
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(reg));
+        let hit = resolve_virtual_request_lazy(&icon_url, None, &shared);
+        assert_eq!(hit.status, 200);
+        assert_eq!(hit.body, png);
+        assert!(hit.headers.contains("Content-Type: image/png"));
+        assert!(hit.headers.contains("Cache-Control: private, max-age=300"));
+
+        let missing = resolve_virtual_request_lazy(
+            &format!("{PREVIEW_ORIGIN}/icon/nonexistent"),
+            None,
+            &shared,
+        );
+        assert_eq!(missing.status, 404);
+
+        let traversal = resolve_virtual_request_lazy(
+            &format!("{PREVIEW_ORIGIN}/icon/../secret"),
+            None,
+            &shared,
+        );
+        assert_eq!(traversal.status, 404);
     }
 }

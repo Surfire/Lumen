@@ -1,0 +1,168 @@
+/*
+ * Lumen Shared Design Tokens (Windows WebView2 — Wave 2 ready)
+ * Mirrors macOS `LumenTheme` (Warm-Paper Light / Dark-Graphite Dark)
+ * Elevation ladder (Dark): sidebar < canvas < recessed well < elevated card < interactive input
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* Typography */
+  --lumen-font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --lumen-font-mono: "Cascadia Code", "Consolas", monospace;
+
+  /* Surfaces (Warm-Paper Light) */
+  --lumen-sidebar: #f5f2ed;
+  --lumen-canvas: #faf8f5;
+  --lumen-well: #efece6;
+  --lumen-card: #ffffff;
+  --lumen-input: #ffffff;
+  --lumen-nav-active: #eae4dc;
+  --lumen-nav-indicator: #c47b29;
+
+  /* Borders & Hairlines */
+  --lumen-border-card: rgba(28, 25, 23, 0.085);
+  --lumen-border-well: rgba(28, 25, 23, 0.07);
+  --lumen-border-input: rgba(28, 25, 23, 0.13);
+  --lumen-hairline: rgba(28, 25, 23, 0.08);
+  --lumen-rim-top: rgba(255, 255, 255, 0.72);
+  --lumen-rim-border: rgba(28, 25, 23, 0.10);
+
+  /* Brand Accents & Semantic Status */
+  --lumen-amber: #c47b29;
+  --lumen-amber-soft: rgba(196, 123, 41, 0.13);
+  --lumen-amber-border: rgba(196, 123, 41, 0.28);
+  --lumen-cta-fill: #c47619;
+  --lumen-cta-hover: #ad6511;
+  --lumen-cta-ink: #ffffff;
+  --lumen-green: #2d8a4e;
+  --lumen-red: #c93b32;
+
+  /* Match Highlights (high-contrast ink + subtle wash) */
+  --lumen-highlight-ink: #8f4a07;
+  --lumen-highlight-wash: rgba(217, 133, 31, 0.18);
+  --lumen-highlight-wash-selected: rgba(217, 133, 31, 0.26);
+
+  /* Text */
+  --lumen-text-primary: #1c1917;
+  --lumen-text-secondary: #57534e;
+  --lumen-text-tertiary: #78716c;
+
+  /* Focus Ring */
+  --lumen-focus-ring: rgba(196, 123, 41, 0.72);
+
+  /* Spacing & Radius */
+  --lumen-space-xs: 4px;
+  --lumen-space-sm: 8px;
+  --lumen-space-md: 12px;
+  --lumen-space-lg: 16px;
+  --lumen-space-xl: 24px;
+  --lumen-radius-sm: 6px;
+  --lumen-radius-md: 8px;
+  --lumen-radius-lg: 12px;
+
+  /* Motion */
+  --lumen-motion-fast: 140ms;
+  --lumen-motion-panel: 200ms;
+  --lumen-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.theme-light):not([data-theme="light"]) {
+    --lumen-sidebar: #141416;
+    --lumen-canvas: #18181b;
+    --lumen-well: #1d1d21;
+    --lumen-card: #242429;
+    --lumen-input: #2c2c32;
+    --lumen-nav-active: #2b2a30;
+    --lumen-nav-indicator: #e09843;
+
+    --lumen-border-card: rgba(255, 255, 255, 0.09);
+    --lumen-border-well: rgba(255, 255, 255, 0.07);
+    --lumen-border-input: rgba(255, 255, 255, 0.12);
+    --lumen-hairline: rgba(255, 255, 255, 0.085);
+    --lumen-rim-top: rgba(255, 255, 255, 0.13);
+    --lumen-rim-border: rgba(255, 255, 255, 0.095);
+
+    --lumen-amber: #e09843;
+    --lumen-amber-soft: rgba(224, 152, 67, 0.15);
+    --lumen-amber-border: rgba(224, 152, 67, 0.32);
+    --lumen-cta-fill: #b46511;
+    --lumen-cta-hover: #c97316;
+    --lumen-cta-ink: #ffffff;
+    --lumen-green: #52c47b;
+    --lumen-red: #ea6a60;
+
+    --lumen-highlight-ink: #ffd17a;
+    --lumen-highlight-wash: rgba(235, 158, 56, 0.22);
+    --lumen-highlight-wash-selected: rgba(235, 158, 56, 0.30);
+
+    --lumen-text-primary: #f4f4f6;
+    --lumen-text-secondary: #b0b0ba;
+    --lumen-text-tertiary: #848490;
+
+    --lumen-focus-ring: rgba(224, 152, 67, 0.78);
+  }
+}
+
+:root.dark,
+:root[data-theme="dark"] {
+  --lumen-sidebar: #141416;
+  --lumen-canvas: #18181b;
+  --lumen-well: #1d1d21;
+  --lumen-card: #242429;
+  --lumen-input: #2c2c32;
+  --lumen-nav-active: #2b2a30;
+  --lumen-nav-indicator: #e09843;
+
+  --lumen-border-card: rgba(255, 255, 255, 0.09);
+  --lumen-border-well: rgba(255, 255, 255, 0.07);
+  --lumen-border-input: rgba(255, 255, 255, 0.12);
+  --lumen-hairline: rgba(255, 255, 255, 0.085);
+  --lumen-rim-top: rgba(255, 255, 255, 0.13);
+  --lumen-rim-border: rgba(255, 255, 255, 0.095);
+
+  --lumen-amber: #e09843;
+  --lumen-amber-soft: rgba(224, 152, 67, 0.15);
+  --lumen-amber-border: rgba(224, 152, 67, 0.32);
+  --lumen-cta-fill: #b46511;
+  --lumen-cta-hover: #c97316;
+  --lumen-cta-ink: #ffffff;
+  --lumen-green: #52c47b;
+  --lumen-red: #ea6a60;
+
+  --lumen-highlight-ink: #ffd17a;
+  --lumen-highlight-wash: rgba(235, 158, 56, 0.22);
+  --lumen-highlight-wash-selected: rgba(235, 158, 56, 0.30);
+
+  --lumen-text-primary: #f4f4f6;
+  --lumen-text-secondary: #b0b0ba;
+  --lumen-text-tertiary: #848490;
+
+  --lumen-focus-ring: rgba(224, 152, 67, 0.78);
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --lumen-border-card: rgba(28, 25, 23, 0.24);
+    --lumen-border-well: rgba(28, 25, 23, 0.20);
+    --lumen-border-input: rgba(28, 25, 23, 0.30);
+    --lumen-hairline: rgba(28, 25, 23, 0.22);
+    --lumen-focus-ring: rgba(196, 123, 41, 0.95);
+  }
+  :root.dark,
+  :root[data-theme="dark"] {
+    --lumen-border-card: rgba(255, 255, 255, 0.26);
+    --lumen-border-well: rgba(255, 255, 255, 0.22);
+    --lumen-border-input: rgba(255, 255, 255, 0.30);
+    --lumen-hairline: rgba(255, 255, 255, 0.24);
+    --lumen-focus-ring: rgba(224, 152, 67, 0.95);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --lumen-motion-fast: 0ms;
+    --lumen-motion-panel: 0ms;
+  }
+}

@@ -3,11 +3,14 @@
 
 use crate::protocol::HostToUi;
 use crate::webview::UI_ORIGIN;
+use crate::winhttp::{RedirectPolicy, WinHttpRequest, WinHttpTimeouts, send_request_stream};
 use anyhow::{Result, ensure};
 use lumen::agent::provider::{HttpStreamOutcome, HttpStreamRequest, HttpTransport};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
+
+pub use crate::winhttp::parse_https_url;
 
 #[cfg(windows)]
 use crate::{preview::PreviewResourceRegistry, protocol::UiToHost};
@@ -18,6 +21,8 @@ use std::sync::{Arc, Mutex, mpsc::Sender};
 
 /// Registered Win32 window class name for Lumen's persistent AI Assistant window.
 pub const LUMEN_AGENT_CLASS: &str = "LumenWinAgent";
+
+const MAX_PENDING_MESSAGES: usize = 128;
 
 #[cfg_attr(not(windows), allow(dead_code))]
 const AGENT_LOGICAL_WIDTH: i32 = 940;
@@ -33,8 +38,9 @@ pub fn agent_url() -> String {
     format!("{UI_ORIGIN}/agent.html")
 }
 
-/// Native Windows HTTPS streaming transport backed by Win32 `WinHTTP`
-/// (automatically honors Windows system proxy, PAC, and Windows Cert Store).
+/// Native Windows HTTPS streaming transport backed by unified [`crate::winhttp`]
+/// (automatically honors Windows system proxy, PAC, Windows Cert Store, and immediate
+/// handle-close cancellation abort).
 #[derive(Default)]
 pub struct WinHttpAgentTransport;
 
@@ -45,15 +51,50 @@ impl HttpTransport for WinHttpAgentTransport {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
     ) -> Result<HttpStreamOutcome> {
-        #[cfg(windows)]
-        {
-            winhttp_post_stream(req, cancel, on_chunk)
+        let (host, port, path) = parse_https_url(&req.url)?;
+        let timeout_ms = (req.timeout_secs.clamp(10, 300) * 1000) as i32;
+        let win_req = WinHttpRequest {
+            method: "POST",
+            host: &host,
+            port,
+            path: &path,
+            is_https: true,
+            user_agent: "Lumen-Agent/0.10",
+            headers: &req.headers,
+            body: (!req.body.is_empty()).then_some(req.body.as_slice()),
+            timeouts: WinHttpTimeouts {
+                resolve_ms: 5_000,
+                connect_ms: 10_000,
+                send_ms: 15_000,
+                receive_ms: timeout_ms,
+            },
+            streaming_receive_ms: None,
+            redirect_policy: RedirectPolicy::Disallow,
+            allow_loopback_http: false,
+        };
+        let meta = send_request_stream(
+            &win_req,
+            cancel,
+            |meta| {
+                ensure!(
+                    !(300..400).contains(&meta.status),
+                    "provider returned HTTP redirect ({}); configure final URL directly",
+                    meta.status
+                );
+                Ok(())
+            },
+            |chunk| on_chunk(chunk),
+        )?;
+        if meta.cancelled {
+            return Ok(HttpStreamOutcome {
+                status: 0,
+                content_type: None,
+            });
         }
-        #[cfg(not(windows))]
-        {
-            let _ = (req, cancel, on_chunk);
-            anyhow::bail!("WinHTTP HTTPS transport requires Windows")
-        }
+        Ok(HttpStreamOutcome {
+            status: meta.status,
+            content_type: meta.content_type,
+        })
     }
 }
 
@@ -68,11 +109,15 @@ struct AgentWindowInner {
     #[cfg(windows)]
     webview: RefCell<Option<crate::webview::WebViewHost>>,
     dark_mode: Cell<bool>,
+    backdrop_active: Cell<bool>,
+    ready: Cell<bool>,
+    pending_messages: RefCell<Vec<HostToUi>>,
     title: RefCell<String>,
 }
 
 /// Lazy-initialized, resizable Win32 + WebView2 host for Lumen AI Assistant.
-/// Hides on `WM_CLOSE` so active agent runs / package installs continue undisturbed.
+/// Hides on `WM_CLOSE` so active agent runs / package installs continue undisturbed,
+/// and queues outbound `HostToUi` messages until `agent_window_ready` arrives.
 #[derive(Default)]
 pub struct AgentWindow {
     inner: Rc<AgentWindowInner>,
@@ -96,11 +141,25 @@ impl AgentWindow {
         }
     }
 
+    pub fn is_ready(&self) -> bool {
+        self.inner.ready.get()
+    }
+
+    pub fn backdrop_active(&self) -> bool {
+        self.inner.backdrop_active.get()
+    }
+
     pub fn set_dark_mode(&self, dark_mode: bool) {
         self.inner.dark_mode.set(dark_mode);
         #[cfg(windows)]
         if let Some(hwnd) = self.hwnd() {
-            let _ = crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
+            let active = crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
+            self.inner.backdrop_active.set(active);
+            if let Ok(guard) = self.inner.webview.try_borrow()
+                && let Some(wv) = guard.as_ref()
+            {
+                wv.set_transparent_background(active);
+            }
         }
     }
 
@@ -115,7 +174,17 @@ impl AgentWindow {
         }
     }
 
+    /// Sends `msg` immediately when `agent.js` has announced readiness, or queues it in FIFO order
+    /// until [`Self::mark_ready`] flushes it (preventing `approval_required` drop on first launch).
     pub fn send_to_ui(&self, msg: &HostToUi) {
+        if !self.inner.ready.get() {
+            let mut queue = self.inner.pending_messages.borrow_mut();
+            if queue.len() >= MAX_PENDING_MESSAGES {
+                queue.remove(0);
+            }
+            queue.push(msg.clone());
+            return;
+        }
         #[cfg(windows)]
         if let Ok(guard) = self.inner.webview.try_borrow()
             && let Some(wv) = guard.as_ref()
@@ -125,6 +194,33 @@ impl AgentWindow {
         #[cfg(not(windows))]
         {
             let _ = msg;
+        }
+    }
+
+    /// Marks the Agent WebView as ready and flushes any queued `HostToUi` messages in FIFO order.
+    pub fn mark_ready(&self) -> Vec<HostToUi> {
+        self.inner.ready.set(true);
+        let pending: Vec<HostToUi> = self.inner.pending_messages.borrow_mut().drain(..).collect();
+        #[cfg(windows)]
+        if let Ok(guard) = self.inner.webview.try_borrow()
+            && let Some(wv) = guard.as_ref()
+        {
+            for msg in &pending {
+                let _ = wv.post_message(msg);
+            }
+        }
+        pending
+    }
+
+    /// Suspends the hidden Agent WebView2 to release renderer memory while idle.
+    pub fn suspend_if_hidden(&self) {
+        #[cfg(windows)]
+        if !self.is_visible()
+            && let Ok(guard) = self.inner.webview.try_borrow()
+            && let Some(wv) = guard.as_ref()
+        {
+            let _ = wv.set_low_memory_target();
+            let _ = wv.try_suspend();
         }
     }
 
@@ -142,6 +238,7 @@ impl AgentWindow {
         &self,
         owner: Option<windows::Win32::Foundation::HWND>,
         user_data_dir: &Path,
+        shared_env: Option<&crate::webview::SharedWebViewEnvironment>,
         registry: Arc<Mutex<PreviewResourceRegistry>>,
         inbound_tx: Sender<UiToHost>,
         notify_msg: u32,
@@ -151,6 +248,7 @@ impl AgentWindow {
             &self.inner,
             owner,
             user_data_dir,
+            shared_env,
             registry,
             inbound_tx,
             notify_msg,
@@ -190,202 +288,6 @@ pub fn launch_terminal_handoff(command: &str, cwd: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Parses an `https://host[:port]/path` URL into `(host, port, path)` for WinHTTP.
-pub fn parse_https_url(url: &str) -> Result<(String, u16, String)> {
-    let rest = url
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| url.trim().strip_prefix("HTTPS://"))
-        .ok_or_else(|| anyhow::anyhow!("WinHTTP transport requires https:// URL"))?;
-    let (authority, path_raw) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    ensure!(
-        !authority.is_empty() && !authority.contains('@'),
-        "invalid HTTPS authority"
-    );
-    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
-        let close = after
-            .find(']')
-            .ok_or_else(|| anyhow::anyhow!("unclosed IPv6 bracket"))?;
-        let inner = &after[..close];
-        let tail = &after[close + 1..];
-        let port = if tail.is_empty() {
-            443
-        } else {
-            tail.strip_prefix(':')
-                .ok_or_else(|| anyhow::anyhow!("invalid port syntax"))?
-                .parse::<u16>()?
-        };
-        (inner.to_owned(), port)
-    } else if let Some((h, p)) = authority.split_once(':') {
-        (h.to_owned(), p.parse::<u16>()?)
-    } else {
-        (authority.to_owned(), 443)
-    };
-    ensure!(!host.is_empty() && port != 0, "invalid host or port");
-    Ok((host, port, path_raw.to_owned()))
-}
-
-#[cfg(windows)]
-fn winhttp_post_stream(
-    req: &HttpStreamRequest,
-    cancel: &AtomicBool,
-    on_chunk: &mut dyn FnMut(&[u8]) -> Result<bool>,
-) -> Result<HttpStreamOutcome> {
-    use anyhow::Context;
-    use std::sync::atomic::Ordering;
-    use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-        WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
-    };
-    use windows_core::PCWSTR;
-
-    struct HandleGuard(*mut core::ffi::c_void);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = WinHttpCloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    let (host, port, path) = parse_https_url(&req.url)?;
-    let agent_w = to_wide("Lumen-Agent/0.10");
-    let session = unsafe {
-        WinHttpOpen(
-            PCWSTR::from_raw(agent_w.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        )
-    };
-    ensure!(!session.is_null(), "WinHttpOpen failed");
-    let _session_g = HandleGuard(session);
-    let timeout_ms = (req.timeout_secs.clamp(10, 300) * 1000) as i32;
-    unsafe { WinHttpSetTimeouts(session, 5_000, 10_000, 15_000, timeout_ms) }
-        .context("WinHttpSetTimeouts failed")?;
-
-    let host_w = to_wide(&host);
-    let conn = unsafe { WinHttpConnect(session, PCWSTR::from_raw(host_w.as_ptr()), port, 0) };
-    ensure!(!conn.is_null(), "WinHttpConnect failed");
-    let _conn_g = HandleGuard(conn);
-
-    let verb_w = to_wide("POST");
-    let path_w = to_wide(&path);
-    let hreq = unsafe {
-        WinHttpOpenRequest(
-            conn,
-            PCWSTR::from_raw(verb_w.as_ptr()),
-            PCWSTR::from_raw(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    };
-    ensure!(!hreq.is_null(), "WinHttpOpenRequest failed");
-    let _req_g = HandleGuard(hreq);
-
-    let disable_redirects = WINHTTP_DISABLE_REDIRECTS.to_le_bytes();
-    unsafe {
-        WinHttpSetOption(
-            Some(hreq),
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            Some(&disable_redirects),
-        )
-    }
-    .context("WinHttpSetOption(WINHTTP_DISABLE_REDIRECTS) failed")?;
-
-    let mut header_block = String::new();
-    for (k, v) in &req.headers {
-        header_block.push_str(k);
-        header_block.push_str(": ");
-        header_block.push_str(v);
-        header_block.push_str("\r\n");
-    }
-    if !header_block.is_empty() {
-        let headers_u16: Vec<u16> = header_block.encode_utf16().collect();
-        unsafe {
-            WinHttpAddRequestHeaders(
-                hreq,
-                &headers_u16,
-                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-            )
-        }
-        .context("WinHttpAddRequestHeaders failed")?;
-    }
-
-    let body_len = u32::try_from(req.body.len())?;
-    let body_ptr = (!req.body.is_empty()).then_some(req.body.as_ptr().cast());
-    unsafe { WinHttpSendRequest(hreq, None, body_ptr, body_len, body_len, 0) }
-        .context("WinHttpSendRequest failed")?;
-    unsafe { WinHttpReceiveResponse(hreq, std::ptr::null_mut()) }
-        .context("WinHttpReceiveResponse failed")?;
-
-    let mut status: u32 = 0;
-    let mut status_len = std::mem::size_of::<u32>() as u32;
-    let mut idx: u32 = 0;
-    unsafe {
-        WinHttpQueryHeaders(
-            hreq,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&raw mut status).cast()),
-            &mut status_len,
-            &mut idx,
-        )
-    }
-    .context("WinHttpQueryHeaders(STATUS_CODE) failed")?;
-    ensure!(
-        !(300..400).contains(&status),
-        "provider returned HTTP redirect ({status}); configure final URL directly"
-    );
-
-    let mut buf = [0u8; 8192];
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(HttpStreamOutcome {
-                status: 0,
-                content_type: None,
-            });
-        }
-        let mut avail: u32 = 0;
-        unsafe { WinHttpQueryDataAvailable(hreq, &mut avail) }
-            .context("WinHttpQueryDataAvailable failed")?;
-        if avail == 0 {
-            break;
-        }
-        let to_read = (avail as usize).min(buf.len()) as u32;
-        let mut read: u32 = 0;
-        unsafe { WinHttpReadData(hreq, buf.as_mut_ptr().cast(), to_read, &mut read) }
-            .context("WinHttpReadData failed")?;
-        if read == 0 {
-            break;
-        }
-        if !on_chunk(&buf[..read as usize])? {
-            break;
-        }
-    }
-
-    Ok(HttpStreamOutcome {
-        status: status as u16,
-        content_type: None,
-    })
-}
-
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
@@ -393,15 +295,18 @@ mod windows_impl {
     use std::sync::OnceLock;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HBRUSH, HDC,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetClientRect,
-        GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MINMAXINFO, RegisterClassW, SW_RESTORE, SW_SHOW,
-        SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE,
-        WM_GETMINMAXINFO, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+        GetWindowLongPtrW, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO, PostMessageW,
+        RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_DPICHANGED,
+        WM_ERASEBKGND, WM_GETMINMAXINFO, WM_PAINT, WM_SETFOCUS, WM_SIZE, WNDCLASSW,
+        WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
     };
     use windows::core::{HSTRING, PCWSTR};
 
@@ -438,6 +343,7 @@ mod windows_impl {
         inner: &Rc<AgentWindowInner>,
         owner: Option<HWND>,
         user_data_dir: &Path,
+        shared_env: Option<&crate::webview::SharedWebViewEnvironment>,
         registry: Arc<Mutex<PreviewResourceRegistry>>,
         inbound_tx: Sender<UiToHost>,
         notify_msg: u32,
@@ -452,11 +358,27 @@ mod windows_impl {
         let existing_raw = inner.hwnd.get();
         if existing_raw != 0 {
             let hwnd = HWND(existing_raw as *mut core::ffi::c_void);
-            let _ = crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
+            let active = crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
+            inner.backdrop_active.set(active);
+            if let Ok(guard) = inner.webview.try_borrow()
+                && let Some(wv) = guard.as_ref()
+            {
+                wv.set_transparent_background(active);
+                let _ = wv.set_normal_memory_target();
+                let _ = wv.set_visible(true);
+            }
             unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = ShowWindow(hwnd, SW_SHOW);
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
                 let _ = SetForegroundWindow(hwnd);
+            }
+            if let Ok(guard) = inner.webview.try_borrow()
+                && let Some(wv) = guard.as_ref()
+            {
+                let _ = wv.focus();
             }
             return Ok(());
         }
@@ -479,7 +401,7 @@ mod windows_impl {
                 WS_EX_APPWINDOW,
                 PCWSTR(class_h.as_ptr()),
                 PCWSTR(title_h.as_ptr()),
-                WS_OVERLAPPEDWINDOW,
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 100,
                 80,
                 AGENT_LOGICAL_WIDTH,
@@ -517,18 +439,22 @@ mod windows_impl {
         unsafe {
             let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER);
         }
-        let _ = crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
+        let active = crate::settings_window::apply_window_theme_and_corners(hwnd, dark_mode);
+        inner.backdrop_active.set(active);
 
-        let host = crate::webview::WebViewHost::create(crate::webview::WebViewConfig {
-            parent_hwnd: hwnd,
-            user_data_dir: user_data_dir.to_path_buf(),
-            initial_url: agent_url(),
-            enable_web_messages: true,
-            transparent_background: false,
-            registry,
-            inbound_tx,
-            notify_msg,
-        })
+        let host = crate::webview::WebViewHost::create_with_env(
+            crate::webview::WebViewConfig {
+                parent_hwnd: hwnd,
+                user_data_dir: user_data_dir.to_path_buf(),
+                initial_url: agent_url(),
+                enable_web_messages: true,
+                transparent_background: active,
+                registry,
+                inbound_tx,
+                notify_msg,
+            },
+            shared_env,
+        )
         .context("create WebView2 for AgentWindow")?;
         *inner.webview.borrow_mut() = Some(host);
 
@@ -537,10 +463,14 @@ mod windows_impl {
             && let Some(wv) = inner.webview.borrow().as_ref()
         {
             let _ = wv.resize((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
+            let _ = wv.set_visible(true);
         }
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
+        }
+        if let Some(wv) = inner.webview.borrow().as_ref() {
+            let _ = wv.focus();
         }
         Ok(())
     }
@@ -552,15 +482,69 @@ mod windows_impl {
         lparam: LPARAM,
     ) -> LRESULT {
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AgentWindowInner;
+        if ptr.is_null() {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let inner = unsafe { &*ptr };
         match msg {
-            WM_SIZE if !ptr.is_null() => {
-                let inner = unsafe { &*ptr };
+            WM_ERASEBKGND => {
+                if inner.backdrop_active.get() {
+                    let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                    let mut rect = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut rect);
+                        let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                        let _ = FillRect(hdc, &rect, black);
+                    }
+                    return LRESULT(1);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_PAINT => {
+                if inner.backdrop_active.get() {
+                    let mut ps = PAINTSTRUCT::default();
+                    unsafe {
+                        let hdc = BeginPaint(hwnd, &mut ps);
+                        if !hdc.is_invalid() {
+                            let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                            let _ = FillRect(hdc, &ps.rcPaint, black);
+                        }
+                        let _ = EndPaint(hwnd, &ps);
+                    }
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_SETFOCUS => {
+                if let Ok(guard) = inner.webview.try_borrow()
+                    && let Some(wv) = guard.as_ref()
+                {
+                    let _ = wv.focus();
+                }
+                LRESULT(0)
+            }
+            WM_SIZE => {
                 let width = (lparam.0 & 0xFFFF) as i32;
                 let height = ((lparam.0 >> 16) & 0xFFFF) as i32;
                 if let Ok(guard) = inner.webview.try_borrow()
                     && let Some(wv) = guard.as_ref()
                 {
                     let _ = wv.resize(width.max(1), height.max(1));
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        (suggested.right - suggested.left).max(1),
+                        (suggested.bottom - suggested.top).max(1),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
                 }
                 LRESULT(0)
             }
@@ -576,12 +560,32 @@ mod windows_impl {
                 LRESULT(0)
             }
             WM_CLOSE => {
+                if let Ok(guard) = inner.webview.try_borrow()
+                    && let Some(wv) = guard.as_ref()
+                {
+                    let _ = wv.set_visible(false);
+                    let _ = wv.set_low_memory_target();
+                    let _ = wv.try_suspend();
+                }
                 unsafe {
-                    let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 LRESULT(0)
             }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            _ => {
+                let notify_msg = inner.notify_msg.get();
+                if notify_msg != 0 && msg == notify_msg {
+                    let owner_raw = inner.owner_hwnd.get();
+                    if owner_raw != 0 {
+                        let owner_hwnd = HWND(owner_raw as *mut core::ffi::c_void);
+                        unsafe {
+                            let _ = PostMessageW(Some(owner_hwnd), msg, wparam, lparam);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
     }
 }
@@ -609,5 +613,34 @@ mod tests {
             )
         );
         assert!(parse_https_url("http://127.0.0.1:8000/v1").is_err());
+    }
+
+    #[test]
+    fn agent_window_queues_messages_until_ready_and_flushes_fifo() {
+        let win = AgentWindow::new();
+        assert!(!win.is_ready());
+
+        let m1 = HostToUi::Toast {
+            message: "first".to_string(),
+            is_error: false,
+        };
+        let m2 = HostToUi::Toast {
+            message: "approval_required_preserved".to_string(),
+            is_error: false,
+        };
+        win.send_to_ui(&m1);
+        win.send_to_ui(&m2);
+
+        let flushed = win.mark_ready();
+        assert!(win.is_ready());
+        assert_eq!(flushed.len(), 2);
+        assert!(matches!(&flushed[0], HostToUi::Toast { message, .. } if message == "first"));
+        assert!(
+            matches!(&flushed[1], HostToUi::Toast { message, .. } if message == "approval_required_preserved")
+        );
+
+        // Once ready, subsequent mark_ready calls return empty and sends go direct (not re-queued).
+        win.send_to_ui(&m1);
+        assert!(win.mark_ready().is_empty());
     }
 }

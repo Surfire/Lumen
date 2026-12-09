@@ -163,7 +163,7 @@ enum AgentEventPayload: Sendable {
     case toolStart(runID: String, sessionID: String?, toolCallID: String, toolName: String, riskLevel: String, summary: String)
     case approvalRequired(prompt: AgentApprovalPrompt)
     case toolOutputDelta(runID: String, sessionID: String?, toolCallID: String, chunk: String)
-    case toolDone(runID: String, sessionID: String?, toolRun: AgentStoredToolRun)
+    case toolDone(runID: String, sessionID: String?, toolCallID: String?, toolRun: AgentStoredToolRun)
     case memoryUpdated(runID: String, bytes: Int)
     case workflowSaved(runID: String, kind: String, name: String, path: String)
     case turnDone(runID: String, sessionID: String?, answer: String, citations: [RagCitationPayload], usage: AgentTokenUsage?, transient: AgentTransientSnapshot?, cancelled: Bool)
@@ -224,7 +224,7 @@ enum AgentEventPayload: Sendable {
             return .toolOutputDelta(runID: raw.run_id ?? "", sessionID: raw.session_id, toolCallID: raw.tool_call_id ?? "", chunk: raw.chunk ?? "")
         case "tool_done":
             guard let tr = raw.tool_run else { return nil }
-            return .toolDone(runID: raw.run_id ?? "", sessionID: raw.session_id, toolRun: tr)
+            return .toolDone(runID: raw.run_id ?? "", sessionID: raw.session_id, toolCallID: raw.tool_call_id, toolRun: tr)
         case "memory_updated":
             return .memoryUpdated(runID: raw.run_id ?? "", bytes: raw.bytes ?? 0)
         case "workflow_saved":
@@ -247,18 +247,18 @@ enum AgentEventPayload: Sendable {
     }
 }
 
-// MARK: - Native URLSession Streaming Bridge for Rust FFI
+// MARK: - Native Persistent URLSession Streaming Bridge for Rust FFI
 
-private final class AgentHttpStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let sink: LumenHttpChunkSink
-    private let sinkCtx: UnsafeMutableRawPointer?
-    private let isCancelled: LumenCancelCheck
-    private let cancelCtx: UnsafeMutableRawPointer?
+private final class AgentHttpStreamTaskState: @unchecked Sendable {
+    let sink: LumenHttpChunkSink
+    let sinkCtx: UnsafeMutableRawPointer?
+    let isCancelled: LumenCancelCheck
+    let cancelCtx: UnsafeMutableRawPointer?
     private let done = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var finished = false
-    var statusCode: Int32 = -1
-    var errorMessage: String = ""
+    private var _statusCode: Int32 = -1
+    private var _errorMessage: String = ""
 
     init(
         sink: LumenHttpChunkSink,
@@ -272,16 +272,111 @@ private final class AgentHttpStreamDelegate: NSObject, URLSessionDataDelegate, @
         self.cancelCtx = cancelCtx
     }
 
+    var statusCode: Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _statusCode
+    }
+
+    var errorMessage: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return _errorMessage
+    }
+
+    func setStatus(_ code: Int32, error: String? = nil) {
+        lock.lock()
+        _statusCode = code
+        if let error { _errorMessage = error }
+        lock.unlock()
+    }
+
+    func setErrorIfUnset(_ code: Int32, error: String) {
+        lock.lock()
+        if _statusCode < 0 || _statusCode == 0 {
+            _statusCode = code
+            _errorMessage = error
+        }
+        lock.unlock()
+    }
+
     func wait() {
         done.wait()
     }
 
-    private func signalDone() {
+    func signalDone() {
         lock.lock()
         let shouldSignal = !finished
         finished = true
         lock.unlock()
         if shouldSignal { done.signal() }
+    }
+}
+
+/// Shared persistent URLSession pool so consecutive agent turns reuse TLS/HTTP2 connections
+/// instead of allocating and tearing down a fresh URLSession per request.
+private final class AgentNativeHttpSessionPool: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = AgentNativeHttpSessionPool()
+
+    private let lock = NSLock()
+    private var states: [Int: AgentHttpStreamTaskState] = [:]
+    private let delegateQueue: OperationQueue
+    private lazy var session: URLSession = {
+        let config = TranslationClient.sessionConfiguration(timeout: 300)
+        return URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
+    }()
+
+    private override init() {
+        let queue = OperationQueue()
+        queue.name = "io.github.surfire.lumen.agent-http"
+        queue.maxConcurrentOperationCount = 4
+        self.delegateQueue = queue
+        super.init()
+    }
+
+    func perform(
+        request: URLRequest,
+        sink: LumenHttpChunkSink,
+        sinkCtx: UnsafeMutableRawPointer?,
+        isCancelled: LumenCancelCheck,
+        cancelCtx: UnsafeMutableRawPointer?
+    ) -> (statusCode: Int32, errorMessage: String) {
+        let state = AgentHttpStreamTaskState(
+            sink: sink,
+            sinkCtx: sinkCtx,
+            isCancelled: isCancelled,
+            cancelCtx: cancelCtx
+        )
+        let task = session.dataTask(with: request)
+        lock.lock()
+        states[task.taskIdentifier] = state
+        lock.unlock()
+        task.resume()
+
+        // Poll cancel flag lightly so cancellation interrupts stalled TLS connects promptly.
+        let cancelTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        cancelTimer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
+        cancelTimer.setEventHandler {
+            if isCancelled(cancelCtx) {
+                task.cancel()
+            }
+        }
+        cancelTimer.resume()
+
+        state.wait()
+        cancelTimer.cancel()
+
+        lock.lock()
+        states.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+
+        return (state.statusCode, state.errorMessage)
+    }
+
+    private func state(for task: URLSessionTask) -> AgentHttpStreamTaskState? {
+        lock.lock()
+        defer { lock.unlock() }
+        return states[task.taskIdentifier]
     }
 
     func urlSession(
@@ -291,10 +386,7 @@ private final class AgentHttpStreamDelegate: NSObject, URLSessionDataDelegate, @
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        lock.lock()
-        statusCode = -2
-        errorMessage = "provider redirected request; configure final URL directly"
-        lock.unlock()
+        state(for: task)?.setStatus(-2, error: "provider redirected request; configure final URL directly")
         completionHandler(nil)
     }
 
@@ -304,32 +396,34 @@ private final class AgentHttpStreamDelegate: NSObject, URLSessionDataDelegate, @
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        if isCancelled(cancelCtx) {
-            lock.lock()
-            statusCode = 0
-            lock.unlock()
+        guard let st = state(for: dataTask) else {
+            completionHandler(.cancel)
+            return
+        }
+        if st.isCancelled(st.cancelCtx) {
+            st.setStatus(0)
             completionHandler(.cancel)
             return
         }
         if let http = response as? HTTPURLResponse {
-            lock.lock()
-            statusCode = Int32(http.statusCode)
-            lock.unlock()
+            st.setStatus(Int32(http.statusCode))
         }
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        if isCancelled(cancelCtx) {
-            lock.lock()
-            statusCode = 0
-            lock.unlock()
+        guard let st = state(for: dataTask) else {
+            dataTask.cancel()
+            return
+        }
+        if st.isCancelled(st.cancelCtx) {
+            st.setStatus(0)
             dataTask.cancel()
             return
         }
         let keepGoing = data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return true }
-            return sink(base, raw.count, sinkCtx)
+            return st.sink(base, raw.count, st.sinkCtx)
         }
         if !keepGoing {
             dataTask.cancel()
@@ -337,29 +431,20 @@ private final class AgentHttpStreamDelegate: NSObject, URLSessionDataDelegate, @
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let st = state(for: task) else { return }
         if let error {
             let nsErr = error as NSError
-            if isCancelled(cancelCtx) {
-                lock.lock()
-                statusCode = 0
-                lock.unlock()
+            if st.isCancelled(st.cancelCtx) {
+                st.setStatus(0)
             } else if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
                 // Early cancel after `[DONE]` or redirect rejection: preserve recorded statusCode.
             } else if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorTimedOut {
-                lock.lock()
-                statusCode = -3
-                errorMessage = "HTTPS request timed out"
-                lock.unlock()
+                st.setStatus(-3, error: "HTTPS request timed out")
             } else {
-                lock.lock()
-                if statusCode < 0 || statusCode == 0 {
-                    statusCode = -4
-                    errorMessage = error.localizedDescription
-                }
-                lock.unlock()
+                st.setErrorIfUnset(-4, error: error.localizedDescription)
             }
         }
-        signalDone()
+        st.signalDone()
     }
 }
 
@@ -399,37 +484,17 @@ private let agentNativeHttpsCallback: LumenHttpPostStreamCallback = { reqPtr, si
         request.setValue(pair[1], forHTTPHeaderField: pair[0])
     }
 
-    let config = TranslationClient.sessionConfiguration(timeout: timeout)
-    let delegate = AgentHttpStreamDelegate(
+    let result = AgentNativeHttpSessionPool.shared.perform(
+        request: request,
         sink: sink,
         sinkCtx: sinkCtx,
         isCancelled: isCancelled,
         cancelCtx: cancelCtx
     )
-    let opQueue = OperationQueue()
-    opQueue.maxConcurrentOperationCount = 1
-    let session = URLSession(configuration: config, delegate: delegate, delegateQueue: opQueue)
-    let task = session.dataTask(with: request)
-    task.resume()
-
-    // Poll cancel flag lightly so cancellation interrupts stalled TLS connects promptly.
-    let cancelTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-    cancelTimer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
-    cancelTimer.setEventHandler {
-        if isCancelled(cancelCtx) {
-            task.cancel()
-        }
+    if result.statusCode < 0 && !result.errorMessage.isEmpty {
+        writeErr(result.errorMessage)
     }
-    cancelTimer.resume()
-
-    delegate.wait()
-    cancelTimer.cancel()
-    session.invalidateAndCancel()
-
-    if delegate.statusCode < 0 && !delegate.errorMessage.isEmpty {
-        writeErr(delegate.errorMessage)
-    }
-    return delegate.statusCode
+    return result.statusCode
 }
 
 // MARK: - Swift Wrapper over LumenAgentHandle

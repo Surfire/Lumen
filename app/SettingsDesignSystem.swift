@@ -1,116 +1,58 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Appearance & Dynamic Palette
+// MARK: - Appearance, Motion & Vibrancy Helpers
 
-private extension NSAppearance {
-    var lumenIsDark: Bool {
-        bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+/// Backward-compatible alias while all surfaces converge onto canonical `LumenTheme`.
+typealias SettingsTheme = LumenTheme
+
+/// Native vibrancy sidebar backdrop with automatic Reduce Transparency fallback.
+@MainActor
+struct LumenSidebarVisualEffect: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .sidebar
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.state = .followsWindowActiveState
+        apply(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        apply(to: nsView)
+    }
+
+    private func apply(to view: NSVisualEffectView) {
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let targetMaterial: NSVisualEffectView.Material = reduced ? .windowBackground : material
+        let targetBlending: NSVisualEffectView.BlendingMode = reduced ? .withinWindow : blendingMode
+        if view.material != targetMaterial { view.material = targetMaterial }
+        if view.blendingMode != targetBlending { view.blendingMode = targetBlending }
     }
 }
 
-enum SettingsTheme {
-    private static func dynamic(
-        light: (CGFloat, CGFloat, CGFloat, CGFloat),
-        dark: (CGFloat, CGFloat, CGFloat, CGFloat)
-    ) -> Color {
-        Color(nsColor: NSColor(name: nil, dynamicProvider: { appearance in
-            let c = appearance.lumenIsDark ? dark : light
-            return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: c.3)
-        }))
+/// Unified motion tokens strictly gated on macOS Reduce Motion accessibility preference.
+enum LumenMotion {
+    static var prefersReducedMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
-    // Surfaces
-    /// Light: #F5F2ED | Dark: #161618
-    static let sidebarBackground = dynamic(
-        light: (0.9608, 0.9490, 0.9294, 1.0),
-        dark:  (0.0863, 0.0863, 0.0941, 1.0)
-    )
-    /// Light: #FAF8F5 | Dark: #1C1C1F
-    static let canvasBackground = dynamic(
-        light: (0.9804, 0.9725, 0.9608, 1.0),
-        dark:  (0.1098, 0.1098, 0.1216, 1.0)
-    )
-    /// Light: #FFFFFF | Dark: #232327
-    static let cardBackground = dynamic(
-        light: (1.0, 1.0, 1.0, 1.0),
-        dark:  (0.1373, 0.1373, 0.1529, 1.0)
-    )
-    /// Light: rgba(0,0,0,0.08) | Dark: rgba(255,255,255,0.085)
-    static let cardBorder = dynamic(
-        light: (0.0, 0.0, 0.0, 0.08),
-        dark:  (1.0, 1.0, 1.0, 0.085)
-    )
-    /// Light: #EFECE6 | Dark: #2B2B30
-    static let wellBackground = dynamic(
-        light: (0.9373, 0.9255, 0.9020, 1.0),
-        dark:  (0.1686, 0.1686, 0.1882, 1.0)
-    )
-    static let wellBorder = dynamic(
-        light: (0.0, 0.0, 0.0, 0.06),
-        dark:  (1.0, 1.0, 1.0, 0.065)
-    )
-    /// Light: #1C1917 | Dark: #32323A
-    static let navActiveBackground = dynamic(
-        light: (0.1098, 0.0980, 0.0902, 1.0),
-        dark:  (0.1961, 0.1961, 0.2275, 1.0)
-    )
-    /// Transparent in Light mode; warm amber bar in Dark mode.
-    static let navActiveIndicator = dynamic(
-        light: (0.0, 0.0, 0.0, 0.0),
-        dark:  (0.8784, 0.5961, 0.2627, 1.0)
-    )
-    static let navActiveTitle = Color.white
-    static let navActiveSubtitle = Color.white.opacity(0.72)
+    static func panelOpen(reduceMotion: Bool = prefersReducedMotion) -> Animation? {
+        reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.88)
+    }
 
-    // Accents & Status
-    /// Light: #C47B29 | Dark: #E09843
-    static let amber = dynamic(
-        light: (0.7686, 0.4824, 0.1608, 1.0),
-        dark:  (0.8784, 0.5961, 0.2627, 1.0)
-    )
-    /// Dedicated high-contrast fill for white-on-amber primary CTAs (WCAG AA in both themes).
-    static let primaryCtaFill = dynamic(
-        light: (0.7686, 0.4627, 0.0980, 1.0),
-        dark:  (0.7059, 0.3961, 0.0667, 1.0)
-    )
-    static let green = dynamic(
-        light: (0.1765, 0.5412, 0.3059, 1.0),
-        dark:  (0.3216, 0.7686, 0.4824, 1.0)
-    )
-    static let red = dynamic(
-        light: (0.7882, 0.2314, 0.1961, 1.0),
-        dark:  (0.9176, 0.4157, 0.3765, 1.0)
-    )
+    static func panelResize(reduceMotion: Bool = prefersReducedMotion) -> Animation? {
+        reduceMotion ? nil : .spring(response: 0.20, dampingFraction: 0.90)
+    }
 
-    // Typography & Hairlines
-    static let textPrimary = dynamic(
-        light: (0.1098, 0.0980, 0.0902, 1.0),
-        dark:  (0.9569, 0.9569, 0.9647, 1.0)
-    )
-    static let textSecondary = dynamic(
-        light: (0.3412, 0.3255, 0.3059, 1.0),
-        dark:  (0.6902, 0.6902, 0.7294, 1.0)
-    )
-    static let textTertiary = dynamic(
-        light: (0.4706, 0.4431, 0.4235, 1.0),
-        dark:  (0.5176, 0.5176, 0.5647, 1.0)
-    )
-    static let hairline = dynamic(
-        light: (0.0, 0.0, 0.0, 0.075),
-        dark:  (1.0, 1.0, 1.0, 0.08)
-    )
+    static func selectionSpring(reduceMotion: Bool = prefersReducedMotion) -> Animation? {
+        reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.86)
+    }
 
-    // Spacing & Geometry
-    static let spacingXS: CGFloat = 4
-    static let spacingSM: CGFloat = 8
-    static let spacingMD: CGFloat = 12
-    static let spacingLG: CGFloat = 16
-    static let spacingXL: CGFloat = 24
-
-    static let cornerSM: CGFloat = 6
-    static let cornerMD: CGFloat = 8
-    static let cornerLG: CGFloat = 12
+    static func quickFade(reduceMotion: Bool = prefersReducedMotion) -> Animation? {
+        reduceMotion ? nil : .easeOut(duration: 0.14)
+    }
 }
 
 // MARK: - Editorial Header
@@ -125,14 +67,14 @@ struct LumenSettingsHeader: View {
             Text(kicker.uppercased())
                 .font(.system(size: 10, weight: .semibold))
                 .tracking(1.3)
-                .foregroundStyle(SettingsTheme.textTertiary)
+                .foregroundStyle(LumenTheme.textTertiary)
             Text(title)
                 .font(.system(size: 22, weight: .bold))
-                .foregroundStyle(SettingsTheme.textPrimary)
+                .foregroundStyle(LumenTheme.textPrimary)
                 .accessibilityAddTraits(.isHeader)
             Text(description)
                 .font(.system(size: 12.5))
-                .foregroundStyle(SettingsTheme.textSecondary)
+                .foregroundStyle(LumenTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .lineSpacing(2)
         }
@@ -144,6 +86,7 @@ struct LumenSettingsHeader: View {
 // MARK: - Editorial Card
 
 struct LumenSettingsCard<Trailing: View, Content: View>: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     let title: String
     let icon: String?
     let trailing: Trailing
@@ -163,17 +106,16 @@ struct LumenSettingsCard<Trailing: View, Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 if let icon {
                     Image(systemName: icon)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(SettingsTheme.amber)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(LumenTheme.amber)
                         .accessibilityHidden(true)
                 }
-                Text(title.uppercased())
-                    .font(.system(size: 11, weight: .semibold))
-                    .tracking(1.1)
-                    .foregroundStyle(SettingsTheme.textTertiary)
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(LumenTheme.textPrimary)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 8)
                 trailing
@@ -183,12 +125,12 @@ struct LumenSettingsCard<Trailing: View, Content: View>: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: SettingsTheme.cornerLG, style: .continuous)
-                .fill(SettingsTheme.cardBackground)
+            RoundedRectangle(cornerRadius: LumenTheme.cornerLG, style: .continuous)
+                .fill(LumenTheme.cardBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: SettingsTheme.cornerLG, style: .continuous)
-                .strokeBorder(SettingsTheme.cardBorder, lineWidth: 1)
+            RoundedRectangle(cornerRadius: LumenTheme.cornerLG, style: .continuous)
+                .strokeBorder(LumenTheme.cardBorder(contrast: contrast), lineWidth: contrast == .increased ? 1.25 : 1)
                 .allowsHitTesting(false)
         )
     }
@@ -207,6 +149,7 @@ extension LumenSettingsCard where Trailing == EmptyView {
 // MARK: - Recessed Well
 
 struct LumenSettingsWell<Content: View>: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     var padding: CGFloat = 10
     let content: Content
 
@@ -222,12 +165,12 @@ struct LumenSettingsWell<Content: View>: View {
         .padding(padding)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: SettingsTheme.cornerMD, style: .continuous)
-                .fill(SettingsTheme.wellBackground)
+            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                .fill(LumenTheme.wellBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: SettingsTheme.cornerMD, style: .continuous)
-                .strokeBorder(SettingsTheme.wellBorder, lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                .strokeBorder(LumenTheme.wellBorder(contrast: contrast), lineWidth: contrast == .increased ? 1 : 0.75)
                 .allowsHitTesting(false)
         )
     }
@@ -244,11 +187,11 @@ struct LumenSettingsRow: View {
         HStack(alignment: .firstTextBaseline, spacing: 12) {
             Text(label)
                 .font(.system(size: 13))
-                .foregroundStyle(SettingsTheme.textPrimary)
+                .foregroundStyle(LumenTheme.textPrimary)
             Spacer(minLength: 8)
             Text(value)
                 .font(.system(size: 13, weight: .medium).monospacedDigit())
-                .foregroundStyle(statusColor ?? SettingsTheme.textSecondary)
+                .foregroundStyle(statusColor ?? LumenTheme.textSecondary)
                 .multilineTextAlignment(.trailing)
         }
         .padding(.vertical, 3)
@@ -256,10 +199,11 @@ struct LumenSettingsRow: View {
 }
 
 struct LumenSettingsMetricTile: View {
+    @Environment(\.colorSchemeContrast) private var contrast
     let label: String
     let value: String
     var subtitle: String? = nil
-    var accent: Color = SettingsTheme.amber
+    var accent: Color = LumenTheme.amber
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -270,17 +214,17 @@ struct LumenSettingsMetricTile: View {
                     .accessibilityHidden(true)
                 Text(label)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(SettingsTheme.textTertiary)
+                    .foregroundStyle(LumenTheme.textTertiary)
                     .lineLimit(1)
             }
             Text(value)
                 .font(.system(size: 20, weight: .bold).monospacedDigit())
-                .foregroundStyle(SettingsTheme.textPrimary)
+                .foregroundStyle(LumenTheme.textPrimary)
                 .lineLimit(1)
             if let subtitle, !subtitle.isEmpty {
                 Text(subtitle)
                     .font(.system(size: 11))
-                    .foregroundStyle(SettingsTheme.textSecondary)
+                    .foregroundStyle(LumenTheme.textSecondary)
                     .lineLimit(1)
             }
         }
@@ -288,12 +232,12 @@ struct LumenSettingsMetricTile: View {
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: SettingsTheme.cornerMD, style: .continuous)
-                .fill(SettingsTheme.wellBackground)
+            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                .fill(LumenTheme.wellBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: SettingsTheme.cornerMD, style: .continuous)
-                .strokeBorder(SettingsTheme.wellBorder, lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                .strokeBorder(LumenTheme.wellBorder(contrast: contrast), lineWidth: contrast == .increased ? 1 : 0.75)
                 .allowsHitTesting(false)
         )
     }
@@ -321,9 +265,11 @@ struct LumenStatusPill: View {
 }
 
 struct LumenSettingsHairline: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+
     var body: some View {
         Rectangle()
-            .fill(SettingsTheme.hairline)
+            .fill(LumenTheme.hairline(contrast: contrast))
             .frame(height: 1)
             .accessibilityHidden(true)
     }
@@ -341,8 +287,8 @@ struct LumenPrimaryButtonStyle: ButtonStyle {
             .padding(.horizontal, 14)
             .padding(.vertical, 6.5)
             .background(
-                RoundedRectangle(cornerRadius: SettingsTheme.cornerMD, style: .continuous)
-                    .fill(SettingsTheme.primaryCtaFill.opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1.0) : 0.42))
+                RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                    .fill(LumenTheme.primaryCtaFill.opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1.0) : 0.42))
             )
             .contentShape(Rectangle())
     }
@@ -350,48 +296,79 @@ struct LumenPrimaryButtonStyle: ButtonStyle {
 
 struct LumenSecondaryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorSchemeContrast) private var contrast
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(SettingsTheme.textPrimary.opacity(isEnabled ? 1.0 : 0.45))
+            .foregroundStyle(LumenTheme.textPrimary.opacity(isEnabled ? 1.0 : 0.45))
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: SettingsTheme.cornerMD, style: .continuous)
-                    .fill(SettingsTheme.wellBackground.opacity(configuration.isPressed ? 0.72 : 1.0))
+                RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                    .fill(LumenTheme.wellBackground.opacity(configuration.isPressed ? 0.72 : 1.0))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: SettingsTheme.cornerMD, style: .continuous)
-                    .strokeBorder(SettingsTheme.wellBorder, lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                    .strokeBorder(LumenTheme.wellBorder(contrast: contrast), lineWidth: contrast == .increased ? 1 : 0.75)
                     .allowsHitTesting(false)
             )
             .contentShape(Rectangle())
     }
 }
 
+/// Accessible warm-amber focus ring for `.plain` inputs and custom keyboard-focusable controls.
+struct LumenFocusRingModifier: ViewModifier {
+    let isFocused: Bool
+    var cornerRadius: CGFloat = LumenTheme.cornerMD
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if isFocused {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(
+                            LumenTheme.amber.opacity(contrast == .increased ? 0.95 : 0.72),
+                            lineWidth: contrast == .increased ? 2 : 1.5
+                        )
+                        .allowsHitTesting(false)
+                }
+            }
+    }
+}
+
 struct LumenWellFieldModifier: ViewModifier {
+    @Environment(\.colorSchemeContrast) private var contrast
+    @FocusState private var isFocused: Bool
+
     func body(content: Content) -> some View {
         content
             .textFieldStyle(.plain)
             .font(.system(size: 12.5))
-            .foregroundStyle(SettingsTheme.textPrimary)
+            .foregroundStyle(LumenTheme.textPrimary)
+            .focused($isFocused)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(
-                RoundedRectangle(cornerRadius: SettingsTheme.cornerMD, style: .continuous)
-                    .fill(SettingsTheme.wellBackground)
+                RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                    .fill(LumenTheme.inputBackground)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: SettingsTheme.cornerMD, style: .continuous)
-                    .strokeBorder(SettingsTheme.wellBorder, lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                    .strokeBorder(LumenTheme.inputBorder(contrast: contrast), lineWidth: contrast == .increased ? 1 : 0.75)
                     .allowsHitTesting(false)
             )
+            .modifier(LumenFocusRingModifier(isFocused: isFocused, cornerRadius: LumenTheme.cornerMD))
     }
 }
 
 extension View {
     func lumenWellField() -> some View {
         modifier(LumenWellFieldModifier())
+    }
+
+    func lumenFocusRing(isFocused: Bool, cornerRadius: CGFloat = LumenTheme.cornerMD) -> some View {
+        modifier(LumenFocusRingModifier(isFocused: isFocused, cornerRadius: cornerRadius))
     }
 }

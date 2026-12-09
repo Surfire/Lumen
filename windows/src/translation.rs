@@ -1145,7 +1145,6 @@ where
     Ok(HttpResponse { body: collected })
 }
 
-#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 fn perform_winhttp_https<F>(
     host: &str,
@@ -1161,177 +1160,64 @@ fn perform_winhttp_https<F>(
 where
     F: FnMut(&[u8]) -> Result<bool>,
 {
-    use windows::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-        WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
-    };
-    use windows_core::PCWSTR;
+    use crate::winhttp::{RedirectPolicy, WinHttpRequest, WinHttpTimeouts, send_request_stream};
 
-    struct WinHttpHandle(*mut core::ffi::c_void);
-    impl Drop for WinHttpHandle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = WinHttpCloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    let agent_w = to_wide_null("Lumen/0.9");
-    let session = unsafe {
-        WinHttpOpen(
-            PCWSTR::from_raw(agent_w.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        )
-    };
-    ensure!(!session.is_null(), "WinHttpOpen failed");
-    let _session_guard = WinHttpHandle(session);
-    unsafe { WinHttpSetTimeouts(session, 5_000, 5_000, 10_000, 30_000) }
-        .context("WinHttpSetTimeouts failed")?;
-
-    let host_clean = host.trim_start_matches('[').trim_end_matches(']');
-    let host_w = to_wide_null(host_clean);
-    let conn = unsafe { WinHttpConnect(session, PCWSTR::from_raw(host_w.as_ptr()), port, 0) };
-    ensure!(!conn.is_null(), "WinHttpConnect failed");
-    let _conn_guard = WinHttpHandle(conn);
-
-    let verb_w = to_wide_null(method);
-    let path_w = to_wide_null(path);
-    let req = unsafe {
-        WinHttpOpenRequest(
-            conn,
-            PCWSTR::from_raw(verb_w.as_ptr()),
-            PCWSTR::from_raw(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    };
-    ensure!(!req.is_null(), "WinHttpOpenRequest failed");
-    let _req_guard = WinHttpHandle(req);
-
-    let disable_redirects = WINHTTP_DISABLE_REDIRECTS.to_le_bytes();
-    unsafe {
-        WinHttpSetOption(
-            Some(req),
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            Some(&disable_redirects),
-        )
-    }
-    .context("WinHttpSetOption(WINHTTP_DISABLE_REDIRECTS) failed")?;
-
-    let mut headers = format!("Accept: {accept}\r\n");
+    let mut headers = vec![("Accept".to_string(), accept.to_string())];
     if body.is_some() {
-        headers.push_str("Content-Type: application/json\r\n");
+        headers.push(("Content-Type".to_string(), "application/json".to_string()));
     }
     if let Some(key) = api_key {
-        headers.push_str(&format!("Authorization: Bearer {key}\r\n"));
+        headers.push(("Authorization".to_string(), format!("Bearer {key}")));
     }
-    let headers_u16: Vec<u16> = headers.encode_utf16().collect();
-    unsafe {
-        WinHttpAddRequestHeaders(
-            req,
-            &headers_u16,
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-        )
-    }
-    .context("WinHttpAddRequestHeaders failed")?;
 
-    let (body_ptr, body_len) = match body {
-        Some(bytes) => (Some(bytes.as_ptr().cast()), u32::try_from(bytes.len())?),
-        None => (None, 0),
+    let req = WinHttpRequest {
+        method,
+        host,
+        port,
+        path,
+        is_https: true,
+        user_agent: "Lumen/0.10",
+        headers: &headers,
+        body,
+        timeouts: WinHttpTimeouts {
+            resolve_ms: 5_000,
+            connect_ms: 5_000,
+            send_ms: 10_000,
+            receive_ms: 30_000,
+        },
+        streaming_receive_ms: None,
+        redirect_policy: RedirectPolicy::Disallow,
+        allow_loopback_http: false,
     };
-    unsafe { WinHttpSendRequest(req, None, body_ptr, body_len, body_len, 0) }
-        .context("WinHttpSendRequest failed")?;
-    unsafe { WinHttpReceiveResponse(req, std::ptr::null_mut()) }
-        .context("WinHttpReceiveResponse failed")?;
-
-    let mut status: u32 = 0;
-    let mut status_len = std::mem::size_of::<u32>() as u32;
-    let mut index: u32 = 0;
-    unsafe {
-        WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&raw mut status).cast()),
-            &mut status_len,
-            &mut index,
-        )
-    }
-    .context("WinHttpQueryHeaders(STATUS_CODE) failed")?;
-    ensure!(
-        !(300..400).contains(&status),
-        "provider returned HTTP redirect ({status}); configure final URL directly"
-    );
-    ensure!(
-        (200..300).contains(&status),
-        "provider returned HTTP {status}"
-    );
 
     let mut collected = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(HttpResponse { body: collected });
-        }
-        let mut avail: u32 = 0;
-        unsafe { WinHttpQueryDataAvailable(req, &mut avail) }
-            .context("WinHttpQueryDataAvailable failed")?;
-        if avail == 0 {
-            break;
-        }
-        let to_read = (avail as usize).min(buf.len()) as u32;
-        let mut read: u32 = 0;
-        unsafe { WinHttpReadData(req, buf.as_mut_ptr().cast(), to_read, &mut read) }
-            .context("WinHttpReadData failed")?;
-        if read == 0 {
-            break;
-        }
-        let n = read as usize;
-        ensure!(
-            collected.len() + n <= MAX_RESPONSE_BYTES,
-            "provider response exceeded 512 KiB limit"
-        );
-        collected.extend_from_slice(&buf[..n]);
-        if !on_chunk(&buf[..n])? {
-            return Ok(HttpResponse { body: collected });
-        }
-    }
+    let _meta = send_request_stream(
+        &req,
+        cancel,
+        |meta| {
+            ensure!(
+                !(300..400).contains(&meta.status),
+                "provider returned HTTP redirect ({}); configure final URL directly",
+                meta.status
+            );
+            ensure!(
+                (200..300).contains(&meta.status),
+                "provider returned HTTP {}",
+                meta.status
+            );
+            Ok(())
+        },
+        |chunk| {
+            ensure!(
+                collected.len() + chunk.len() <= MAX_RESPONSE_BYTES,
+                "provider response exceeded 512 KiB limit"
+            );
+            collected.extend_from_slice(chunk);
+            on_chunk(chunk)
+        },
+    )?;
 
     Ok(HttpResponse { body: collected })
-}
-
-#[cfg(not(windows))]
-#[allow(clippy::too_many_arguments)]
-fn perform_winhttp_https<F>(
-    _host: &str,
-    _port: u16,
-    _method: &str,
-    _path: &str,
-    _api_key: Option<&str>,
-    _body: Option<&[u8]>,
-    _accept: &str,
-    _cancel: &AtomicBool,
-    _on_chunk: F,
-) -> Result<HttpResponse>
-where
-    F: FnMut(&[u8]) -> Result<bool>,
-{
-    bail!("HTTPS AI endpoints use WinHTTP on Windows")
 }
 
 #[cfg(test)]

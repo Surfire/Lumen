@@ -1,0 +1,13 @@
+[package]
+name = "lumen-preview"
+version = "0.10.0-rc.1"
+edition = "2024"
+license = "MIT"
+description = "Single-source-of-truth linear Markdown AST/HTML, strict offline HTML/CSP sanitizer, CSV/TSV, DOCX, and XLSX preview core for Lumen"
+
+[dependencies]
+anyhow = "1"
+quick-xml = "0.42"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }

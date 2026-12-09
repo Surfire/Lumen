@@ -31,10 +31,7 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<Extracted> {
 
     let mut doc = PdfDoc::open(bytes)?;
     let page_list = doc.collect_pages()?;
-    ensure!(
-        !page_list.is_empty() && page_list.len() <= MAX_PAGES,
-        "invalid PDF page count"
-    );
+    ensure!(!page_list.is_empty(), "invalid PDF page count");
 
     let mut output = Extracted {
         body: String::new(),
@@ -47,21 +44,38 @@ pub(crate) fn extract(bytes: &[u8]) -> Result<Extracted> {
         if page_text.is_empty() {
             continue;
         }
-        if !page_text.trim().is_empty() {
+        let start = output.body.len();
+        // Reserve 1 byte for trailing '\n' so `output.body.len() <= MAX_BODY_BYTES` (INV-42).
+        let remaining = MAX_BODY_BYTES.saturating_sub(start + 1);
+        if remaining == 0 {
+            break;
+        }
+        let slice = if page_text.len() <= remaining {
+            page_text.as_str()
+        } else {
+            let mut cut = remaining.min(page_text.len());
+            while cut > 0 && !page_text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let prefix = page_text[..cut].trim_end();
+            if prefix.is_empty() {
+                break;
+            }
+            prefix
+        };
+        if !slice.trim().is_empty() {
             has_non_whitespace = true;
         }
-        let start = output.body.len();
-        ensure!(
-            start + page_text.len() < MAX_BODY_BYTES,
-            "PDF output exceeded text limit"
-        );
-        output.body.push_str(&page_text);
+        output.body.push_str(slice);
         output.pages.push(PageSpan {
             number: (index + 1) as u32,
             start,
             end: output.body.len(),
         });
         output.body.push('\n');
+        if page_text.len() > remaining {
+            break;
+        }
     }
 
     ensure!(
@@ -476,7 +490,9 @@ impl<'a> PdfDoc<'a> {
         out: &mut Vec<PageNode>,
     ) -> Result<()> {
         ensure!(depth <= MAX_PAGES_DEPTH, "PDF /Pages tree depth exceeded");
-        ensure!(out.len() <= MAX_PAGES, "PDF page count exceeded limit");
+        if out.len() >= MAX_PAGES {
+            return Ok(());
+        }
         if let Some(id) = node_ref.as_ref() {
             ensure!(visited.insert(id), "cycle detected in PDF /Pages tree");
         }
@@ -492,7 +508,9 @@ impl<'a> PdfDoc<'a> {
             let kids_resolved = self.resolve(kids, 0)?;
             if let Some(arr) = kids_resolved.as_array() {
                 for kid in arr {
-                    ensure!(out.len() < MAX_PAGES, "PDF page count exceeded limit");
+                    if out.len() >= MAX_PAGES {
+                        break;
+                    }
                     self.walk_pages(kid.clone(), resources.clone(), depth + 1, visited, out)?;
                 }
                 return Ok(());
@@ -501,8 +519,7 @@ impl<'a> PdfDoc<'a> {
         let is_page = dict.get(b"Type".as_slice()).and_then(PdfObj::as_name)
             == Some(b"Page".as_slice())
             || dict.contains_key(b"Contents".as_slice());
-        if is_page {
-            ensure!(out.len() < MAX_PAGES, "PDF page count exceeded limit");
+        if is_page && out.len() < MAX_PAGES {
             out.push(PageNode {
                 contents: dict.get(b"Contents".as_slice()).cloned(),
                 resources,

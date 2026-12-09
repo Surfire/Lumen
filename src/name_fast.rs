@@ -18,7 +18,7 @@ pub(crate) use soa::{
     PROVIDER, Pool, contains_path, find_bytes, fold_sigma, rank_prefix, scan_pool_chunk,
     slash_path_leaf_tier,
 };
-use soa::{NameIndex, default_index_budget};
+use soa::{DeltaOutcome, NameIndex, default_index_budget};
 #[cfg(test)]
 pub(crate) fn prefix_end_test(query: &str) -> Option<String> {
     prefix_end(query)
@@ -47,6 +47,59 @@ pub(super) fn has_item_size(conn: &Connection) -> Result<bool> {
         [],
         |row| row.get(0),
     )?)
+}
+
+const DELTA_PRUNE_TRIGGER_SPAN: i64 = 16_384;
+const DELTA_RETAIN_SPAN: i64 = 8_192;
+
+pub(super) fn has_item_delta(conn: &Connection) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='item_delta')
+             AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
+                        AND name='item_name_generation_insert' AND instr(sql,'item_delta')>0)",
+        )?
+        .query_row([], |row| row.get(0))?)
+}
+
+pub(super) fn latest_delta_seq(conn: &Connection) -> Result<Option<i64>> {
+    if !has_item_delta(conn)? {
+        return Ok(None);
+    }
+    let seq: i64 = conn
+        .prepare_cached("SELECT coalesce(max(seq), 0) FROM item_delta")?
+        .query_row([], |row| row.get(0))?;
+    Ok(Some(seq))
+}
+
+pub(super) fn delta_floor(conn: &Connection) -> Result<i64> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM info WHERE key='name_delta_floor'), 0)",
+        )?
+        .query_row([], |row| row.get(0))?)
+}
+
+pub(crate) fn prune_item_delta(conn: &Connection) -> Result<()> {
+    if !has_item_delta(conn)? {
+        return Ok(());
+    }
+    let (min_seq, max_seq): (i64, i64) = conn
+        .prepare_cached("SELECT coalesce(min(seq), 0), coalesce(max(seq), 0) FROM item_delta")?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    if max_seq - min_seq < DELTA_PRUNE_TRIGGER_SPAN {
+        return Ok(());
+    }
+    let cutoff = max_seq - DELTA_RETAIN_SPAN;
+    conn.prepare_cached("DELETE FROM item_delta WHERE seq <= ?1")?
+        .execute([cutoff])?;
+    conn.prepare_cached(
+        "INSERT INTO info(key,value) VALUES('name_delta_floor', ?1)
+         ON CONFLICT(key) DO UPDATE SET value=CASE
+             WHEN CAST(value AS INTEGER) < ?1 THEN ?1 ELSE value END",
+    )?
+    .execute([cutoff])?;
+    Ok(())
 }
 
 pub(super) fn ensure_item_size_schema(conn: &Connection) -> Result<()> {
@@ -123,17 +176,51 @@ pub(super) fn install_generation(conn: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS image_embedding(
              id INTEGER PRIMARY KEY, model TEXT NOT NULL, stamp TEXT NOT NULL, vector BLOB NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS item_delta(
+             seq INTEGER PRIMARY KEY AUTOINCREMENT,
+             op INTEGER NOT NULL,
+             item_id INTEGER NOT NULL
+         );
          INSERT OR IGNORE INTO info(key,value) VALUES('name_generation',0),('doc_generation',0),('vec_generation',0),('img_generation',0);
-         CREATE TRIGGER IF NOT EXISTS item_name_generation_insert AFTER INSERT ON item BEGIN {adv_name} END;
-         CREATE TRIGGER IF NOT EXISTS item_name_generation_delete AFTER DELETE ON item BEGIN {adv_name} END;
-         CREATE TRIGGER IF NOT EXISTS item_size_name_generation_insert AFTER INSERT ON item_size BEGIN {adv_name} END;
-         CREATE TRIGGER IF NOT EXISTS item_size_name_generation_update AFTER UPDATE OF bytes ON item_size
-         WHEN old.bytes IS NOT new.bytes BEGIN {adv_name} END;
+         DROP TRIGGER IF EXISTS item_name_generation_insert;
+         CREATE TRIGGER item_name_generation_insert AFTER INSERT ON item
+         BEGIN
+             {adv_name}
+             INSERT INTO item_delta(op,item_id) VALUES(1,new.id);
+         END;
+         DROP TRIGGER IF EXISTS item_name_generation_delete;
+         CREATE TRIGGER item_name_generation_delete AFTER DELETE ON item
+         BEGIN
+             {adv_name}
+             INSERT INTO item_delta(op,item_id) VALUES(2,old.id);
+         END;
+         DROP TRIGGER IF EXISTS item_size_name_generation_insert;
+         CREATE TRIGGER item_size_name_generation_insert AFTER INSERT ON item_size
+         BEGIN
+             {adv_name}
+             INSERT INTO item_delta(op,item_id) VALUES(1,new.id);
+         END;
+         DROP TRIGGER IF EXISTS item_size_name_generation_update;
+         CREATE TRIGGER item_size_name_generation_update AFTER UPDATE OF bytes ON item_size
+         WHEN old.bytes IS NOT new.bytes
+         BEGIN
+             {adv_name}
+             INSERT INTO item_delta(op,item_id) VALUES(1,new.id);
+         END;
+         CREATE TRIGGER IF NOT EXISTS item_size_delta_delete AFTER DELETE ON item_size
+         WHEN EXISTS(SELECT 1 FROM item WHERE id=old.id)
+         BEGIN
+             INSERT INTO item_delta(op,item_id) VALUES(1,old.id);
+         END;
          DROP TRIGGER IF EXISTS item_name_generation_update;
          CREATE TRIGGER item_name_generation_update AFTER UPDATE ON item
          WHEN (old.id,old.path,old.display,old.kind,old.availability,old.name,old.full,old.initials,old.searchable_path,old.mtime)
            IS NOT (new.id,new.path,new.display,new.kind,new.availability,new.name,new.full,new.initials,new.searchable_path,new.mtime)
-         BEGIN {adv_name} END;
+         BEGIN
+             {adv_name}
+             INSERT INTO item_delta(op,item_id) VALUES(CASE WHEN new.availability='unverified' THEN 2 ELSE 1 END, new.id);
+             INSERT INTO item_delta(op,item_id) SELECT 2, old.id WHERE old.id <> new.id;
+         END;
          {doc_triggers}
          {doc_info}
          CREATE TRIGGER IF NOT EXISTS doc_generation_item_update AFTER UPDATE ON item
@@ -466,6 +553,17 @@ struct Build {
     worker: JoinHandle<Result<Option<(i64, NameIndex)>>>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NameIndexStats {
+    pub ready: bool,
+    pub total_rows: usize,
+    pub tombstones: usize,
+    pub delta_patches: u64,
+    pub disk_fallbacks: u64,
+    pub full_reloads: u64,
+    pub compacting: bool,
+}
+
 pub(super) struct NameFast {
     db: PathBuf,
     loaded_generation: Option<i64>,
@@ -475,6 +573,9 @@ pub(super) struct NameFast {
     next_build: Instant,
     build_delay: Duration,
     budget: usize,
+    delta_patches: u64,
+    disk_fallbacks: u64,
+    full_reloads: u64,
 }
 
 pub(super) fn data_version(conn: &Connection) -> Result<i64> {
@@ -506,6 +607,9 @@ impl NameFast {
             next_build: Instant::now(),
             build_delay: OVER_BUDGET_DELAY,
             budget,
+            delta_patches: 0,
+            disk_fallbacks: 0,
+            full_reloads: 0,
         };
         if let Ok(Some(generation)) = name_generation(conn) {
             fast.start(generation);
@@ -513,23 +617,85 @@ impl NameFast {
         fast
     }
 
-    pub(super) fn recent_files(&mut self, conn: &Connection, limit: usize) -> Result<Vec<Hit>> {
-        let limit = limit.clamp(1, 50);
-        let generation = name_generation(conn)?;
+    pub(super) fn stats(&self) -> NameIndexStats {
+        NameIndexStats {
+            ready: self.index.is_some(),
+            total_rows: self.index.as_ref().map_or(0, NameIndex::total_rows),
+            tombstones: self.index.as_ref().map_or(0, NameIndex::tombstone_count),
+            delta_patches: self.delta_patches,
+            disk_fallbacks: self.disk_fallbacks,
+            full_reloads: self.full_reloads,
+            compacting: self.build.is_some(),
+        }
+    }
+
+    fn poll_finished_build(&mut self, current_gen: Option<i64>) {
         if let Some(build) = &self.build
             && build.worker.is_finished()
         {
             let build = self.build.take().unwrap();
             let _building = self.building_generation.take();
-            if let Ok(Ok(Some((built_gen, index)))) = build.worker.join() {
-                self.build_delay = OVER_BUDGET_DELAY;
-                let previous = self.index.replace(index);
-                drop_off_hot_path(previous);
-                self.loaded_generation = Some(built_gen);
+            match build.worker.join() {
+                Ok(Ok(Some((built_gen, index)))) => {
+                    self.build_delay = OVER_BUDGET_DELAY;
+                    let previous = self.index.replace(index);
+                    drop_off_hot_path(previous);
+                    self.loaded_generation = Some(built_gen);
+                    self.full_reloads += 1;
+                    if current_gen.is_some_and(|current| current != built_gen) {
+                        self.next_build = Instant::now() + REBUILD_DELAY;
+                    }
+                }
+                _ if !build.cancel.load(Ordering::Relaxed) => self.back_off(),
+                _ => {}
             }
         }
+    }
+
+    fn sync_index(&mut self, conn: &Connection, generation: i64) -> Result<bool> {
+        if let Some(index) = self.index.as_mut() {
+            if self.loaded_generation != Some(generation) {
+                match index.apply_deltas(conn)? {
+                    DeltaOutcome::UpToDate => {
+                        self.loaded_generation = Some(generation);
+                    }
+                    DeltaOutcome::Patched { needs_compact } => {
+                        self.loaded_generation = Some(generation);
+                        self.delta_patches += 1;
+                        if needs_compact
+                            && self.build.is_none()
+                            && Instant::now() >= self.next_build
+                        {
+                            self.start(generation);
+                        }
+                    }
+                    DeltaOutcome::NeedsFullReload => {
+                        if self.build.is_none() && Instant::now() >= self.next_build {
+                            self.start(generation);
+                        }
+                        return Ok(false);
+                    }
+                }
+            } else if index.needs_compaction()
+                && self.build.is_none()
+                && Instant::now() >= self.next_build
+            {
+                self.start(generation);
+            }
+            return Ok(true);
+        }
+        if self.build.is_none() && Instant::now() >= self.next_build {
+            self.start(generation);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn recent_files(&mut self, conn: &Connection, limit: usize) -> Result<Vec<Hit>> {
+        let limit = limit.clamp(1, 50);
+        let generation = name_generation(conn)?;
+        self.poll_finished_build(generation);
         if let Some(current_gen) = generation
-            && self.loaded_generation == Some(current_gen)
+            && self.sync_index(conn, current_gen)?
             && let Some(index) = self.index.as_ref()
         {
             return Ok(index.recent_files(limit));
@@ -545,40 +711,17 @@ impl NameFast {
         limit: usize,
     ) -> Result<Option<(i64, Vec<Hit>)>> {
         let generation = name_generation(conn)?;
-        if let Some(build) = &self.build
-            && build.worker.is_finished()
+        self.poll_finished_build(generation);
+        if let Some(generation) = generation
+            && self.sync_index(conn, generation)?
+            && !query.contains('\0')
         {
-            let build = self.build.take().unwrap();
-            let _building = self.building_generation.take();
-            match build.worker.join() {
-                Ok(Ok(Some((built_gen, index)))) => {
-                    self.build_delay = OVER_BUDGET_DELAY;
-                    let previous = self.index.replace(index);
-                    drop_off_hot_path(previous);
-                    self.loaded_generation = Some(built_gen);
-                    if generation.is_some_and(|current| current != built_gen) {
-                        self.next_build = Instant::now() + REBUILD_DELAY;
-                    }
-                }
-                _ if !build.cancel.load(Ordering::Relaxed) => self.back_off(),
-                _ => {}
-            }
+            return Ok(self
+                .index
+                .as_ref()
+                .map(|index| (generation, index.search_with_fuzzy(query, terms, limit))));
         }
-        if let Some(generation) = generation {
-            let current = self.loaded_generation == Some(generation);
-            if self.build.is_none()
-                && (!current || self.index.is_none())
-                && Instant::now() >= self.next_build
-            {
-                self.start(generation);
-            }
-            if current && !query.contains('\0') {
-                return Ok(self
-                    .index
-                    .as_ref()
-                    .map(|index| (generation, index.search(query, terms, limit))));
-            }
-        }
+        self.disk_fallbacks += 1;
         Ok(None)
     }
 
@@ -824,28 +967,36 @@ mod tests {
         assert_eq!(hits[0].name, "alpha.txt");
         assert_eq!(fast.loaded_generation, Some(gen0));
 
-        // Arm a pause gate inside NameIndex::load so the gen1 rebuild stays active across burst writes.
+        // Trigger compaction by updating >15% of rows (1 out of 1 = 100% tombstoned) and
+        // arm a pause gate inside NameIndex::load so compaction stays active across burst writes.
         let gate = install_test_pause(&db);
+        writer.execute("UPDATE item SET mtime=25 WHERE id=1", [])?;
         writer.execute(
             "INSERT INTO item VALUES(2,'/scope/beta.txt','beta.txt','file','local','beta.txt','','','/scope/beta.txt',20)",
             [],
         )?;
         fast.next_build = Instant::now();
-        assert!(fast.search(&reader, "beta", None, 10)?.is_none());
+        // Incremental delta patching keeps serving from RAM (ZERO disk fallback) while compaction starts.
+        let (_, beta_hits) = fast
+            .search(&reader, "beta", None, 10)?
+            .expect("incremental delta must serve without disk fallback");
+        assert_eq!(beta_hits[0].name, "beta.txt");
+        assert_eq!(fast.stats().disk_fallbacks, 0);
         assert!(fast.build.is_some());
-        // Warm NameIndex from gen0 stays intact in memory while the rebuild runs.
         assert!(fast.index.is_some());
-        assert_eq!(fast.loaded_generation, Some(gen0));
         gate.wait_entered();
 
-        // Commit a burst of item mutations while gen1 rebuild is mid-flight.
+        // Commit a burst of item mutations while background compaction is mid-flight.
         for (id, name) in [(3, "gamma.txt"), (4, "delta.txt"), (5, "epsilon.txt")] {
             writer.execute(
                 "INSERT INTO item VALUES(?1,?2,?3,'file','local',?3,'','',?2,30)",
                 params![id, format!("/scope/{name}"), name],
             )?;
-            // Must NOT cancel the active build or discard the warm index; must fall back cleanly.
-            assert!(fast.search(&reader, "epsilon", None, 10)?.is_none());
+            // Must NOT cancel the active build or discard the warm index; must keep serving patched RAM hits.
+            let (_, live_hits) = fast
+                .search(&reader, name, None, 10)?
+                .expect("warm snapshot + applied deltas must serve during compaction");
+            assert_eq!(live_hits[0].name, name);
             let build = fast
                 .build
                 .as_ref()
@@ -857,28 +1008,19 @@ mod tests {
             assert!(fast.index.is_some(), "warm NameIndex must not be discarded");
         }
 
-        // Release the active gen1 build and let it swap in cleanly.
+        // Release the active compaction build; swapping it in immediately patches any deltas
+        // committed mid-flight and converges cleanly to final_gen with ZERO disk fallback.
         gate.release();
         finish_build(&fast);
-        let stale_gen = gen0 + 1;
-        let final_gen = gen0 + 4;
+        let final_gen = gen0 + 5;
         assert_eq!(name_generation(&reader)?, Some(final_gen));
-        // Because loaded_generation (stale_gen) != final_gen, query falls back to SQLite and
-        // schedules one coalesced follow-up rebuild after REBUILD_DELAY (1200ms).
-        let before_swap = Instant::now();
-        assert!(fast.search(&reader, "epsilon", None, 10)?.is_none());
-        assert_eq!(fast.loaded_generation, Some(stale_gen));
-        assert!(fast.build.is_none());
-        assert!(fast.next_build >= before_swap + REBUILD_DELAY);
-
-        // Once the coalesced delay elapses, one rebuild converges to final_gen.
-        fast.next_build = Instant::now();
-        assert!(fast.search(&reader, "epsilon", None, 10)?.is_none());
-        assert!(fast.build.is_some());
-        finish_build(&fast);
-        let (ram_gen, ram_hits) = fast.search(&reader, "epsilon", None, 10)?.unwrap();
+        let (ram_gen, ram_hits) = fast
+            .search(&reader, "epsilon", None, 10)?
+            .expect("post-compaction swap must catch up incrementally without disk fallback");
         assert_eq!(ram_gen, final_gen);
         assert_eq!(ram_hits[0].name, "epsilon.txt");
+        assert_eq!(fast.stats().disk_fallbacks, 0);
+        assert!(fast.build.is_none());
         Ok(())
     }
 
@@ -924,7 +1066,11 @@ mod tests {
         assert_eq!(name_generation(&reader)?, Some(generation + 1));
         writer.execute_batch("UPDATE item SET availability='unverified' WHERE id=1;")?;
         assert_eq!(name_generation(&reader)?, Some(generation + 2));
-        assert!(fast.search(&reader, "example", None, 10)?.is_none());
+        let (patched_gen, patched_hits) = fast
+            .search(&reader, "example", None, 10)?
+            .expect("unverified update must patch incrementally via tombstone");
+        assert_eq!(patched_gen, generation + 2);
+        assert!(patched_hits.is_empty());
         writer.execute_batch("DELETE FROM item WHERE id=1;")?;
         assert_eq!(name_generation(&reader)?, Some(generation + 3));
         Ok(())

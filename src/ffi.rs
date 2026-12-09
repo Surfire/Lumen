@@ -6,18 +6,55 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     ffi::{CStr, CString, c_char, c_void},
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, size_of},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     ptr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-pub struct LumenSessionHandle(SearchSession);
+pub struct LumenSessionHandle {
+    db_path: PathBuf,
+    search: Mutex<SearchSession>,
+    aux: Mutex<Option<SearchSession>>,
+}
+
+impl LumenSessionHandle {
+    fn with_search_session<T>(&self, f: impl FnOnce(&mut SearchSession) -> Result<T>) -> Result<T> {
+        let mut guard = self
+            .search
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session search lock poisoned"))?;
+        f(&mut guard)
+    }
+
+    fn with_aux_session<T>(&self, f: impl FnOnce(&SearchSession) -> Result<T>) -> Result<T> {
+        let mut aux_guard = self
+            .aux
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session aux lock poisoned"))?;
+        if aux_guard.is_none()
+            && let Ok(session) = SearchSession::open_with_names(&self.db_path, false)
+        {
+            *aux_guard = Some(session);
+        }
+        if let Some(aux) = aux_guard.as_ref() {
+            return f(aux);
+        }
+        drop(aux_guard);
+        let search_guard = self
+            .search
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session search lock poisoned"))?;
+        f(&search_guard)
+    }
+}
+
 pub struct LumenSemanticHandle {
     config: SemanticConfig,
     session: Option<OpenedSemantic>,
@@ -215,7 +252,11 @@ pub unsafe extern "C" fn lumen_session_open_lane(
             "empty path"
         );
         let session = SearchSession::open_with_names(Path::new(db), with_name_index)?;
-        Ok(Box::into_raw(Box::new(LumenSessionHandle(session))))
+        Ok(Box::into_raw(Box::new(LumenSessionHandle {
+            db_path: PathBuf::from(db),
+            search: Mutex::new(session),
+            aux: Mutex::new(None),
+        })))
     })
     .ok()
     .and_then(Result::ok)
@@ -260,7 +301,7 @@ unsafe fn request(
     json_response(|id| {
         let q: Request = serde_json::from_str(unsafe { input(json)? })?;
         *id = Some(q.id);
-        let session = &mut unsafe { handle.as_mut() }.context("null session handle")?.0;
+        let handle = unsafe { handle.as_ref() }.context("null session handle")?;
         ensure!(
             q.op.is_none_or(|value| value == op),
             "request op does not match entry point"
@@ -272,12 +313,14 @@ unsafe fn request(
                     matches!(q.mode, Mode::Name | Mode::Text),
                     "in-process search supports name and text only"
                 );
-                let hits = search_checked(
-                    q.limit.unwrap_or(20).clamp(1, 100),
-                    q.check_access.unwrap_or(false),
-                    100,
-                    |fetch| session.search(&query, q.mode, fetch),
-                )?;
+                let hits = handle.with_search_session(|session| {
+                    search_checked(
+                        q.limit.unwrap_or(20).clamp(1, 100),
+                        q.check_access.unwrap_or(false),
+                        100,
+                        |fetch| session.search(&query, q.mode, fetch),
+                    )
+                })?;
                 Ok(Reply::Search { id: q.id, hits })
             }
             Operation::Validate => {
@@ -294,16 +337,15 @@ unsafe fn request(
                         )
                     })
                     .collect();
-                Ok(Reply::Validate {
-                    id: q.id,
-                    valid: session.validate(&inputs),
-                })
+                let valid = handle.with_aux_session(|session| Ok(session.validate(&inputs)))?;
+                Ok(Reply::Validate { id: q.id, valid })
             }
             Operation::Status => {
                 let include_scope = q.include_scope.unwrap_or(false);
-                let status = match parse_local_openai(q.openai_url, q.openai_model)? {
+                let openai = parse_local_openai(q.openai_url, q.openai_model)?;
+                let status = handle.with_aux_session(|session| match openai.as_ref() {
                     Some(cfg) => crate::diagnose::read_snapshot(&session.conn, |snapshot| {
-                        let mut report = crate::status_with_local_openai(snapshot, &cfg)?;
+                        let mut report = crate::status_with_local_openai(snapshot, cfg)?;
                         if include_scope && let Some(scope) = crate::saved_index_scope(snapshot)? {
                             report["scope"] = serde_json::json!({
                                 "roots": scope.roots,
@@ -315,30 +357,32 @@ unsafe fn request(
                             });
                         }
                         Ok(report)
-                    })?,
-                    None => session.status(include_scope)?,
-                };
+                    }),
+                    None => session.status(include_scope),
+                })?;
                 Ok(Reply::Status { id: q.id, status })
             }
             Operation::Excerpt => {
                 let path = q.path.context("excerpt requires path")?;
-                Ok(Reply::Excerpt {
-                    id: q.id,
-                    context: session.excerpt(
+                let context = handle.with_aux_session(|session| {
+                    session.excerpt(
                         &path,
                         q.query.as_deref(),
                         q.snippet.as_deref(),
                         q.max_chars.unwrap_or(1600),
-                    )?,
-                })
+                    )
+                })?;
+                Ok(Reply::Excerpt { id: q.id, context })
             }
             Operation::Recent => {
-                let hits = search_checked(
-                    q.limit.unwrap_or(5).clamp(1, 50),
-                    q.check_access.unwrap_or(false),
-                    50,
-                    |fetch| session.recent_files(fetch),
-                )?;
+                let hits = handle.with_search_session(|session| {
+                    search_checked(
+                        q.limit.unwrap_or(5).clamp(1, 50),
+                        q.check_access.unwrap_or(false),
+                        50,
+                        |fetch| session.recent_files(fetch),
+                    )
+                })?;
                 Ok(Reply::Search { id: q.id, hits })
             }
         }
@@ -383,6 +427,293 @@ pub unsafe extern "C" fn lumen_session_recent_json(
     json: *const c_char,
 ) -> *mut c_char {
     unsafe { request(handle, json, Operation::Recent) }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy Binary Search Hot Path (No JSON, No CString per keystroke)
+// ---------------------------------------------------------------------------
+
+pub const LUMEN_BIN_MAGIC: u32 = 0x4E4D_554C; // "LUMN"
+pub const LUMEN_BIN_VERSION: u16 = 1;
+
+pub const LUMEN_BIN_OK: i32 = 0;
+pub const LUMEN_BIN_ERR_BUFFER_SMALL: i32 = 1;
+pub const LUMEN_BIN_ERR_INVALID_ARG: i32 = -1;
+pub const LUMEN_BIN_ERR_INTERNAL: i32 = -2;
+pub const LUMEN_BIN_ERR_PANIC: i32 = -3;
+
+pub const LUMEN_MODE_NAME: u32 = 0;
+pub const LUMEN_MODE_TEXT: u32 = 1;
+
+pub const LUMEN_HIT_FLAG_HAS_SNIPPET: u32 = 1 << 0;
+pub const LUMEN_HIT_FLAG_HAS_DOCUMENT_STAMP: u32 = 1 << 1;
+pub const LUMEN_HIT_FLAG_HAS_PDF_PAGE: u32 = 1 << 2;
+pub const LUMEN_HIT_FLAG_HAS_SCORE: u32 = 1 << 3;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LumenBinHitsHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub flags: u16,
+    pub hit_count: u32,
+    pub total_bytes: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LumenBinHitRecord {
+    pub path_off: u32,
+    pub path_len: u32,
+    pub name_off: u32,
+    pub name_len: u32,
+    pub kind_off: u32,
+    pub kind_len: u32,
+    pub availability_off: u32,
+    pub availability_len: u32,
+    pub matched_by_off: u32,
+    pub matched_by_len: u32,
+    pub snippet_off: u32,
+    pub snippet_len: u32,
+    pub document_stamp_off: u32,
+    pub document_stamp_len: u32,
+    pub pdf_page: u32,
+    pub flags: u32,
+    pub score: f64,
+}
+
+const _: () = assert!(size_of::<LumenBinHitsHeader>() == 16);
+const _: () = assert!(size_of::<LumenBinHitRecord>() == 72);
+
+unsafe fn write_required_bytes(out_required: *mut usize, value: usize) {
+    if !out_required.is_null() {
+        unsafe { ptr::write_unaligned(out_required, value) };
+    }
+}
+
+fn compute_bin_payload_size(hits: &[Hit]) -> Option<(usize, usize)> {
+    let header_bytes = size_of::<LumenBinHitsHeader>();
+    let records_bytes = hits.len().checked_mul(size_of::<LumenBinHitRecord>())?;
+    let arena_start = header_bytes.checked_add(records_bytes)?;
+    let mut total = arena_start;
+    for hit in hits {
+        total = total.checked_add(hit.path.len())?;
+        total = total.checked_add(hit.name.len())?;
+        total = total.checked_add(hit.kind.len())?;
+        total = total.checked_add(hit.availability.len())?;
+        total = total.checked_add(hit.matched_by.len())?;
+        if let Some(snippet) = hit.snippet.as_deref() {
+            total = total.checked_add(snippet.len())?;
+        }
+        if let Some(stamp) = hit.document_stamp.as_deref() {
+            total = total.checked_add(stamp.len())?;
+        }
+    }
+    if u32::try_from(hits.len()).is_err() || u32::try_from(total).is_err() {
+        return None;
+    }
+    Some((arena_start, total))
+}
+
+unsafe fn pack_hits_into_buffer(
+    hits: &[Hit],
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_required: *mut usize,
+) -> i32 {
+    let Some((arena_start, total_bytes)) = compute_bin_payload_size(hits) else {
+        unsafe { write_required_bytes(out_required, 0) };
+        return LUMEN_BIN_ERR_INTERNAL;
+    };
+    unsafe { write_required_bytes(out_required, total_bytes) };
+    if out_buf.is_null() || out_cap < total_bytes {
+        return LUMEN_BIN_ERR_BUFFER_SMALL;
+    }
+
+    let header = LumenBinHitsHeader {
+        magic: LUMEN_BIN_MAGIC,
+        version: LUMEN_BIN_VERSION,
+        flags: 0,
+        hit_count: hits.len() as u32,
+        total_bytes: total_bytes as u32,
+    };
+    unsafe {
+        ptr::write_unaligned(out_buf.cast::<LumenBinHitsHeader>(), header);
+    }
+
+    let mut str_cursor = arena_start;
+    let write_str = |cursor: &mut usize, text: &str| -> (u32, u32) {
+        let off = *cursor as u32;
+        let len = text.len();
+        if len > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(text.as_ptr(), out_buf.add(*cursor), len);
+            }
+            *cursor += len;
+        }
+        (off, len as u32)
+    };
+
+    for (idx, hit) in hits.iter().enumerate() {
+        let (path_off, path_len) = write_str(&mut str_cursor, &hit.path);
+        let (name_off, name_len) = write_str(&mut str_cursor, &hit.name);
+        let (kind_off, kind_len) = write_str(&mut str_cursor, &hit.kind);
+        let (availability_off, availability_len) = write_str(&mut str_cursor, &hit.availability);
+        let (matched_by_off, matched_by_len) = write_str(&mut str_cursor, &hit.matched_by);
+
+        let mut flags = 0u32;
+        let (snippet_off, snippet_len) = match hit.snippet.as_deref() {
+            Some(snippet) => {
+                flags |= LUMEN_HIT_FLAG_HAS_SNIPPET;
+                write_str(&mut str_cursor, snippet)
+            }
+            None => (0, 0),
+        };
+        let (document_stamp_off, document_stamp_len) = match hit.document_stamp.as_deref() {
+            Some(stamp) => {
+                flags |= LUMEN_HIT_FLAG_HAS_DOCUMENT_STAMP;
+                write_str(&mut str_cursor, stamp)
+            }
+            None => (0, 0),
+        };
+        let pdf_page = match hit.pdf_page {
+            Some(page) => {
+                flags |= LUMEN_HIT_FLAG_HAS_PDF_PAGE;
+                page
+            }
+            None => 0,
+        };
+        let score = match hit.score {
+            Some(value) => {
+                flags |= LUMEN_HIT_FLAG_HAS_SCORE;
+                value
+            }
+            None => 0.0,
+        };
+
+        let record = LumenBinHitRecord {
+            path_off,
+            path_len,
+            name_off,
+            name_len,
+            kind_off,
+            kind_len,
+            availability_off,
+            availability_len,
+            matched_by_off,
+            matched_by_len,
+            snippet_off,
+            snippet_len,
+            document_stamp_off,
+            document_stamp_len,
+            pdf_page,
+            flags,
+            score,
+        };
+        let rec_off = size_of::<LumenBinHitsHeader>() + idx * size_of::<LumenBinHitRecord>();
+        unsafe {
+            ptr::write_unaligned(out_buf.add(rec_off).cast::<LumenBinHitRecord>(), record);
+        }
+    }
+    debug_assert_eq!(str_cursor, total_bytes);
+    LUMEN_BIN_OK
+}
+
+fn bin_response(out_required: *mut usize, work: impl FnOnce() -> i32) -> i32 {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| {
+        unsafe { write_required_bytes(out_required, 0) };
+        LUMEN_BIN_ERR_PANIC
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_session_search_bin(
+    handle: *mut LumenSessionHandle,
+    query_ptr: *const u8,
+    query_len: usize,
+    mode: u32,
+    limit: u32,
+    check_access: bool,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_required_bytes: *mut usize,
+) -> i32 {
+    bin_response(out_required_bytes, || {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            unsafe { write_required_bytes(out_required_bytes, 0) };
+            return LUMEN_BIN_ERR_INVALID_ARG;
+        };
+        if query_len > isize::MAX as usize || (query_len > 0 && query_ptr.is_null()) {
+            unsafe { write_required_bytes(out_required_bytes, 0) };
+            return LUMEN_BIN_ERR_INVALID_ARG;
+        }
+        let query_bytes = if query_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(query_ptr, query_len) }
+        };
+        if query_bytes.contains(&0) {
+            unsafe { write_required_bytes(out_required_bytes, 0) };
+            return LUMEN_BIN_ERR_INVALID_ARG;
+        }
+        let Ok(query) = std::str::from_utf8(query_bytes) else {
+            unsafe { write_required_bytes(out_required_bytes, 0) };
+            return LUMEN_BIN_ERR_INVALID_ARG;
+        };
+        let mode = match mode {
+            LUMEN_MODE_NAME => Mode::Name,
+            LUMEN_MODE_TEXT => Mode::Text,
+            _ => {
+                unsafe { write_required_bytes(out_required_bytes, 0) };
+                return LUMEN_BIN_ERR_INVALID_ARG;
+            }
+        };
+        let requested_limit = if limit == 0 {
+            20
+        } else {
+            (limit as usize).clamp(1, 100)
+        };
+        let Ok(hits) = handle.with_search_session(|session| {
+            search_checked(requested_limit, check_access, 100, |fetch| {
+                session.search(query, mode, fetch)
+            })
+        }) else {
+            unsafe { write_required_bytes(out_required_bytes, 0) };
+            return LUMEN_BIN_ERR_INTERNAL;
+        };
+        unsafe { pack_hits_into_buffer(&hits, out_buf, out_cap, out_required_bytes) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_session_recent_bin(
+    handle: *mut LumenSessionHandle,
+    limit: u32,
+    check_access: bool,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_required_bytes: *mut usize,
+) -> i32 {
+    bin_response(out_required_bytes, || {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            unsafe { write_required_bytes(out_required_bytes, 0) };
+            return LUMEN_BIN_ERR_INVALID_ARG;
+        };
+        let requested_limit = if limit == 0 {
+            5
+        } else {
+            (limit as usize).clamp(1, 50)
+        };
+        let Ok(hits) = handle.with_search_session(|session| {
+            search_checked(requested_limit, check_access, 50, |fetch| {
+                session.recent_files(fetch)
+            })
+        }) else {
+            unsafe { write_required_bytes(out_required_bytes, 0) };
+            return LUMEN_BIN_ERR_INTERNAL;
+        };
+        unsafe { pack_hits_into_buffer(&hits, out_buf, out_cap, out_required_bytes) }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -583,8 +914,12 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
         match search_result {
             Ok(hits) => Ok(Reply::Search { id: q.id, hits }),
             Err(error) => {
-                // Drop a broken worker/runtime so the next request can reopen cleanly.
-                handle.session = None;
+                // Only tear down the warm semantic handle when a persistent local child
+                // worker process has fatally terminated. Transient HTTP/network/SQLite/query
+                // errors preserve the warm QuantizedMatrixCache and session state.
+                if should_reset_semantic_session(&handle.config, &error) {
+                    handle.session = None;
+                }
                 Err(error)
             }
         }
@@ -639,6 +974,348 @@ pub unsafe extern "C" fn lumen_string_free(string: *mut c_char) {
             drop(unsafe { CString::from_raw(string) })
         }));
     }
+}
+
+fn should_reset_semantic_session(config: &SemanticConfig, error: &anyhow::Error) -> bool {
+    // Local OpenAI sessions reconnect cleanly via LoopbackHttpPool on every request,
+    // so transient HTTP/5xx/socket/timeout errors must preserve the warm QuantizedMatrixCache.
+    if config.openai.is_some() {
+        return false;
+    }
+    for cause in error.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof
+            )
+        {
+            return true;
+        }
+        let msg = cause.to_string().to_ascii_lowercase();
+        if msg.contains("broken pipe")
+            || msg.contains("unexpected eof")
+            || msg.contains("worker exited")
+            || msg.contains("runtime exited")
+            || msg.contains("process exited")
+            || msg.contains("helper exited")
+            || msg.contains("child exited")
+            || msg.contains("closed stdout")
+            || msg.contains("closed stdin")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Shared Domain & Preview Crate C FFI Bridges (macOS Thin-Shell Consumption)
+// ---------------------------------------------------------------------------
+
+fn stateless_json_response(work: impl FnOnce() -> Result<serde_json::Value>) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let result = work().and_then(|value| {
+            Ok(CString::new(serde_json::to_vec(
+                &serde_json::json!({ "result": value }),
+            )?)?)
+        });
+        result.unwrap_or_else(|err| error_reply(None, &err.to_string()))
+    }))
+    .unwrap_or_else(|_| error_reply(None, "lumen core request panicked"))
+    .into_raw()
+}
+
+fn utc_local_date_time_now() -> lumen_domain::snippets::LocalDateTime {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = (rem / 3600) as u32;
+    let minute = ((rem % 3600) / 60) as u32;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (mp + if mp < 10 { 3 } else { -9 }) as u32;
+    let year = (y + if month <= 2 { 1 } else { 0 }) as i32;
+    lumen_domain::snippets::LocalDateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+    }
+}
+
+#[derive(Deserialize)]
+struct DomainCalcRequest {
+    query: String,
+    rates: Option<lumen_domain::calc::CurrencyRateSnapshot>,
+    options: Option<lumen_domain::calc::CalcOptions>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_domain_calc_json(request_json: *const c_char) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: DomainCalcRequest = serde_json::from_str(unsafe { input(request_json)? })?;
+        let rates = req
+            .rates
+            .unwrap_or_else(lumen_domain::calc::CurrencyRateSnapshot::fallback);
+        let options = req.options.unwrap_or_default();
+        let evaluated = lumen_domain::calc::evaluate_with_options(&req.query, &rates, &options);
+        Ok(serde_json::to_value(evaluated)?)
+    })
+}
+
+#[derive(Deserialize)]
+struct DomainSnippetExpandRequest {
+    template: String,
+    clipboard: Option<String>,
+    now: Option<lumen_domain::snippets::LocalDateTime>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_domain_snippet_expand_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: DomainSnippetExpandRequest =
+            serde_json::from_str(unsafe { input(request_json)? })?;
+        let now = req.now.unwrap_or_else(utc_local_date_time_now);
+        let has_variables = lumen_domain::snippets::contains_template_variables(&req.template);
+        let expanded =
+            lumen_domain::snippets::expand_template(&req.template, req.clipboard.as_deref(), now);
+        Ok(serde_json::json!({
+            "expanded": expanded,
+            "has_variables": has_variables,
+        }))
+    })
+}
+
+#[derive(Deserialize)]
+struct DomainWindowLayoutRequest {
+    op: Option<String>,
+    query: Option<String>,
+    displays: Option<Vec<lumen_domain::window_layout::DisplayInfo>>,
+    command: Option<lumen_domain::window_layout::WindowCommand>,
+    current: Option<lumen_domain::window_layout::Rect>,
+    previous: Option<lumen_domain::window_layout::Rect>,
+    window_count: Option<usize>,
+    display_index: Option<usize>,
+    ratio: Option<String>,
+    weights: Option<Vec<u32>>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_domain_window_layout_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: DomainWindowLayoutRequest = serde_json::from_str(unsafe { input(request_json)? })?;
+        let op = req.op.as_deref().unwrap_or_else(|| {
+            if req.window_count.is_some() {
+                "auto_tile"
+            } else if req.current.is_some() {
+                "placement"
+            } else {
+                "parse_command"
+            }
+        });
+        match op {
+            "parse_command" => {
+                let query = req.query.context("parse_command requires query")?;
+                let command = lumen_domain::window_layout::parse_window_command(&query);
+                Ok(serde_json::json!({ "command": command }))
+            }
+            "placement" => {
+                let displays = req.displays.context("placement requires displays")?;
+                let current = req.current.context("placement requires current rect")?;
+                let command = match (req.command, req.query.as_deref()) {
+                    (Some(cmd), _) => cmd,
+                    (None, Some(query)) => lumen_domain::window_layout::parse_window_command(query)
+                        .context("unrecognized window command query")?,
+                    (None, None) => bail!("placement requires command or query"),
+                };
+                let planner = lumen_domain::window_layout::WindowLayoutPlanner::new(displays);
+                let rect = planner.placement(&command, current, req.previous);
+                Ok(serde_json::json!({ "rect": rect }))
+            }
+            "auto_tile" => {
+                let displays = req.displays.context("auto_tile requires displays")?;
+                let window_count = req
+                    .window_count
+                    .context("auto_tile requires window_count")?;
+                let display_index = req.display_index.unwrap_or(0);
+                let parsed_ratio = match (req.ratio.as_deref(), req.weights) {
+                    (Some(raw), _) => Some(
+                        lumen_domain::window_layout::WindowSplitRatio::parse(raw)
+                            .context("invalid split ratio string")?,
+                    ),
+                    (None, Some(weights)) => Some(
+                        lumen_domain::window_layout::WindowSplitRatio::new(weights)
+                            .context("invalid split ratio weights")?,
+                    ),
+                    (None, None) => None,
+                };
+                let planner = lumen_domain::window_layout::WindowLayoutPlanner::new(displays);
+                let layout =
+                    planner.auto_tile_layout(window_count, display_index, parsed_ratio.as_ref());
+                let cells = layout
+                    .as_ref()
+                    .map(lumen_domain::window_layout::AutoTileLayout::cells)
+                    .unwrap_or_default();
+                Ok(serde_json::json!({
+                    "layout": layout,
+                    "cells": cells,
+                }))
+            }
+            other => bail!("unsupported window layout op: {other}"),
+        }
+    })
+}
+
+pub type LumenP256VerifyCallback =
+    unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut c_void) -> bool;
+
+#[derive(Deserialize)]
+struct DomainUpdateVerifyRequest {
+    envelope: serde_json::Value,
+    state: lumen_domain::update_envelope::AntiRollbackState,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_domain_update_verify_json(
+    request_json: *const c_char,
+    verify_cb: Option<LumenP256VerifyCallback>,
+    verify_ctx: *mut c_void,
+) -> *mut c_char {
+    stateless_json_response(|| {
+        let cb = verify_cb.context("p256 signature verifier callback is required")?;
+        let req: DomainUpdateVerifyRequest = serde_json::from_str(unsafe { input(request_json)? })?;
+        let envelope_bytes = match &req.envelope {
+            serde_json::Value::String(raw) => raw.as_bytes().to_vec(),
+            other => serde_json::to_vec(other)?,
+        };
+        let decision = lumen_domain::update_envelope::verify_and_evaluate_envelope(
+            &envelope_bytes,
+            &req.state,
+            |payload, sig| {
+                let valid = unsafe {
+                    cb(
+                        payload.as_ptr(),
+                        payload.len(),
+                        sig.as_ptr(),
+                        sig.len(),
+                        verify_ctx,
+                    )
+                };
+                ensure!(valid, "host P-256 signature verification rejected envelope");
+                Ok(())
+            },
+        )?;
+        Ok(serde_json::to_value(decision)?)
+    })
+}
+
+#[derive(Deserialize)]
+struct PreviewMarkdownHtmlRequest {
+    markdown: String,
+    #[serde(default)]
+    image_map: HashMap<String, String>,
+    #[serde(default)]
+    include_ast: bool,
+}
+
+fn is_safe_inline_data_image_uri(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("data:image/png;base64,")
+        || lower.starts_with("data:image/jpeg;base64,")
+        || lower.starts_with("data:image/jpg;base64,")
+        || lower.starts_with("data:image/gif;base64,")
+        || lower.starts_with("data:image/webp;base64,")
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_preview_markdown_html_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: PreviewMarkdownHtmlRequest =
+            serde_json::from_str(unsafe { input(request_json)? })?;
+        let mut parser = lumen_preview::MarkdownParser::new();
+        let doc = parser.parse(&req.markdown);
+        let html = lumen_preview::MarkdownParser::render_document_html(&doc, |raw_url, _alt| {
+            let trimmed = raw_url.trim();
+            if let Some(mapped) = req.image_map.get(trimmed) {
+                return match mapped.as_str() {
+                    "blocked_cloud" => lumen_preview::ResolvedImageSource::BlockedCloud,
+                    "invalid" | "" => lumen_preview::ResolvedImageSource::Invalid,
+                    local => lumen_preview::ResolvedImageSource::Local(local.to_owned()),
+                };
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                lumen_preview::ResolvedImageSource::Remote(trimmed.to_owned())
+            } else if is_safe_inline_data_image_uri(trimmed) || lower.starts_with("lumen-local://")
+            {
+                lumen_preview::ResolvedImageSource::Local(trimmed.to_owned())
+            } else {
+                lumen_preview::ResolvedImageSource::Invalid
+            }
+        });
+        let mut out = serde_json::json!({
+            "html": html,
+            "truncated": doc.truncated,
+        });
+        if req.include_ast {
+            out["blocks"] = serde_json::to_value(&doc.blocks)?;
+        }
+        Ok(out)
+    })
+}
+
+#[derive(Deserialize)]
+struct PreviewSanitizeHtmlRequest {
+    html: String,
+    mode: Option<String>,
+    #[serde(default)]
+    allow_classes: bool,
+    csp: Option<String>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_preview_sanitize_html_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: PreviewSanitizeHtmlRequest =
+            serde_json::from_str(unsafe { input(request_json)? })?;
+        ensure!(
+            req.html.len() <= lumen_preview::MAX_HTML_BYTES,
+            "HTML input exceeded {} byte limit",
+            lumen_preview::MAX_HTML_BYTES
+        );
+        let sanitized = match req.mode.as_deref().unwrap_or("fragment") {
+            "fragment" => lumen_preview::HTMLSanitizer::sanitize(
+                &req.html,
+                req.allow_classes,
+                |_src, _alt| None,
+            ),
+            "standalone_csp" => lumen_preview::inject_strict_offline_csp(
+                &req.html,
+                req.csp
+                    .as_deref()
+                    .unwrap_or(lumen_preview::DEFAULT_OFFLINE_CSP),
+            ),
+            other => bail!("unsupported sanitize mode: {other}"),
+        };
+        Ok(serde_json::json!({ "html": sanitized }))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,6 +1815,16 @@ mod tests {
             })),
             json!({"id":9,"error":"lumen core request panicked"})
         );
+    }
+
+    #[test]
+    fn bin_response_panics_return_err_panic() {
+        let mut required = 42usize;
+        let code = bin_response(&mut required, || {
+            panic!("binary hot-path panic");
+        });
+        assert_eq!(code, LUMEN_BIN_ERR_PANIC);
+        assert_eq!(required, 0);
     }
 
     #[test]

@@ -131,6 +131,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         store.onReloadScripts = { [weak self] in
             self?.scriptCatalog.reloadScripts()
         }
+        store.searchIndexFiles = { [weak self] query, complete in
+            guard let self else { complete([]); return }
+            self.engine.search(query, mode: "name") { result in
+                if case .success(let hits) = result {
+                    complete(hits)
+                } else {
+                    complete([])
+                }
+            }
+        }
         return store
     }()
     private lazy var agentWindow = AgentWindowController(
@@ -148,10 +158,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var searchFieldTrailingBeforeAlias: NSLayoutConstraint?
     private(set) var settings: NSPanel?
     private lazy var updateSettings = UpdateSettings(defaults: defaults ?? .standard)
-    private var isPositioningPanelProgrammatically = false
-    private var ephemeralSavedPanelTopLeftByScreen: [String: [String: Double]] = [:]
-    private var pendingPanelPositionSave: DispatchWorkItem?
-    private static let savedPanelTopLeftByScreenKey = "searchPanel.savedTopLeftByScreen"
+    private lazy var geometryController = PanelGeometryController(defaults: defaults)
+    private lazy var onboardingController = OnboardingWindowController(defaults: defaults)
+    private var isSmokeRun: Bool {
+        #if LUMEN_SMOKE
+        smoke != nil
+        #else
+        false
+        #endif
+    }
     private var shouldManageLoginItem: Bool {
         #if LUMEN_SMOKE
         smoke == nil
@@ -169,7 +184,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
     private var configuredKey: HotKey?
     private var actionInFlight = false
-    private var activeDisplayIsPortrait = false
     private enum BackgroundIndexTurn { case text, images }
     private var backgroundIndexTurn: BackgroundIndexTurn = .images
     private(set) var localPreview: LocalPreviewPanel?
@@ -239,6 +253,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard let self, self.model.activeContext != nil else { return false }
             self.dismissSelectionContext()
             return true
+        }
+        panel.onContextQuickAction = { [weak self] slot in
+            self?.triggerContextQuickAction(slot: slot) ?? false
+        }
+        panel.onShiftNavigate = { [weak self] delta in
+            self?.handleShiftFileMultiSelect(delta: delta) ?? false
+        }
+        panel.onAskAIWithSelectedFiles = { [weak self] in
+            self?.askAIWithSelectedFiles() ?? false
         }
         panel.isSearchFieldClick = { [weak self] point in
             guard let field = self?.searchField else { return false }
@@ -341,7 +364,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             replaceTranslationSelection: { [weak self] in _ = self?.replaceTranslationSelectionIfAvailable() },
             openCitation: { [weak self] citation in self?.openCitationPreview(citation) },
             applyFilterHint: { [weak self] replacement in self?.applyFilterHintCompletion(replacement) },
-            openAgentWindow: { [weak self] in self?.escalateOrOpenAgentWindow() }
+            openAgentWindow: { [weak self] in self?.escalateOrOpenAgentWindow() },
+            runContextQuickAction: { [weak self] action in self?.runContextQuickAction(action) },
+            toggleFileSelection: { [weak self] path in
+                self?.model.toggleFileSelection(path)
+                self?.updatePresentation()
+            },
+            askAIWithSelectedFiles: { [weak self] in _ = self?.askAIWithSelectedFiles() },
+            clearSelectedFiles: { [weak self] in
+                self?.model.clearFileSelection()
+                self?.updatePresentation()
+            }
         ))
         results.translatesAutoresizingMaskIntoConstraints = false
         results.sizingOptions = []
@@ -661,9 +694,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         startAutomaticUpdates()
         #endif
         loadApplicationCatalog()
+        presentOnboardingIfNeeded()
         #if LUMEN_SMOKE
         if let smoke { Task { @MainActor in await smoke.run(self) } }
         #endif
+    }
+
+    private func presentOnboardingIfNeeded() {
+        let hasContentRoots = !(defaults?.stringArray(forKey: "contentRootPaths") ?? []).isEmpty
+        guard OnboardingWindowController.shouldPresentOnLaunch(
+            defaults: defaults,
+            hasExistingDatabase: engine.hasDatabase,
+            hasConfiguredContentRoots: hasContentRoots,
+            isSmokeRun: isSmokeRun
+        ) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+            guard let self else { return }
+            self.onboardingController.show(
+                model: self.model,
+                translation: self.translation,
+                windowManagement: self.windowManagement,
+                recordShortcut: { [weak self] event in self?.recordShortcut(event) },
+                onComplete: { [weak self] folders, aiPreset in
+                    guard let self else { return }
+                    if !folders.isEmpty {
+                        var nextScope = self.model.settingsScope
+                        var roots = nextScope.content_roots ?? []
+                        for folder in folders where !roots.contains(folder) {
+                            roots.append(folder)
+                        }
+                        nextScope.content_roots = roots
+                        nextScope.documents = true
+                        self.model.applyScope(nextScope)
+                    }
+                    if aiPreset == "ollama" {
+                        self.translation.newProvider()
+                        self.translation.editDraft(\.name, value: "Ollama Local")
+                        self.translation.editDraft(\.endpoint, value: "http://127.0.0.1:11434/v1")
+                    } else if aiPreset == "omlx" {
+                        self.translation.newProvider()
+                        self.translation.editDraft(\.name, value: "oMLX Local")
+                        self.translation.editDraft(\.endpoint, value: "http://127.0.0.1:8000/v1")
+                    }
+                }
+            )
+        }
     }
 
     private func observeExternalVolumesAndWarmSearch() {
@@ -798,6 +873,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 model.setActiveContext(nil)
             } else {
                 model.setFileDialogContext(nil, finderFolders: [])
+                // Lightweight open Finder folder discovery is unlocked on normal showSearch too.
+                let finderFolders = fileDialogBridge.openFinderFolders()
+                if !finderFolders.isEmpty {
+                    model.setOpenFinderFolders(finderFolders)
+                }
                 #if LUMEN_SMOKE
                 let captured = smoke != nil
                     ? smoke?.captureSelectionContext(using: selectionContextBridge, frontmostApp: frontmostApp)
@@ -812,19 +892,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         searchPresented = true
         model.setSearchPresented(true)
         if firstShow {
-            positionSearchPanelOnShow()
+            geometryController.positionOnShow(panel)
         }
         updatePresentation()
         (panel.contentView as? SearchBackdrop)?.refreshTransparency()
-        #if LUMEN_SMOKE
-        if self.smoke == nil {
-            panel.alphaValue = 1
-            panel.makeKeyAndOrderFront(nil)
-        }
-        #else
-        panel.alphaValue = 1
-        panel.makeKeyAndOrderFront(nil)
-        #endif
+        geometryController.present(panel, firstShow: firstShow, instant: isSmokeRun)
         focusSearch()
         if firstShow {
             loadApplicationCatalog()
@@ -836,161 +908,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     static func screenStorageKey(for screen: NSScreen) -> String {
-        if let displayNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
-            return "display:\(displayNumber.uint32Value)"
-        }
-        let v = screen.visibleFrame
-        return "frame:\(Int(v.origin.x.rounded()))x\(Int(v.origin.y.rounded()))_\(Int(v.width.rounded()))x\(Int(v.height.rounded()))"
+        PanelGeometryController.screenStorageKey(for: screen)
     }
 
     func saveSearchPanelTopLeft(_ point: NSPoint, forScreenKey key: String) {
-        guard point.x.isFinite, point.y.isFinite, !key.isEmpty else { return }
-        let entry: [String: Double] = ["x": Double(point.x), "y": Double(point.y)]
-        if let store = defaults {
-            var map = (store.dictionary(forKey: Self.savedPanelTopLeftByScreenKey) as? [String: [String: Double]]) ?? [:]
-            map[key] = entry
-            store.set(map, forKey: Self.savedPanelTopLeftByScreenKey)
-        } else {
-            ephemeralSavedPanelTopLeftByScreen[key] = entry
-        }
+        geometryController.saveTopLeft(point, forScreenKey: key)
     }
 
     func savedSearchPanelTopLeft(forScreenKey key: String) -> NSPoint? {
-        guard !key.isEmpty else { return nil }
-        let map: [String: [String: Double]]?
-        if let store = defaults {
-            map = store.dictionary(forKey: Self.savedPanelTopLeftByScreenKey) as? [String: [String: Double]]
-        } else {
-            map = ephemeralSavedPanelTopLeftByScreen
-        }
-        guard let dict = map?[key],
-              let x = dict["x"],
-              let y = dict["y"],
-              x.isFinite, y.isFinite else { return nil }
-        return NSPoint(x: x, y: y)
+        geometryController.savedTopLeft(forScreenKey: key)
     }
 
     func resetSearchPanelTopLeft(forScreenKey key: String) {
-        guard !key.isEmpty else { return }
-        cancelPendingPanelPositionSave()
-        if let store = defaults {
-            var map = (store.dictionary(forKey: Self.savedPanelTopLeftByScreenKey) as? [String: [String: Double]]) ?? [:]
-            map.removeValue(forKey: key)
-            if map.isEmpty {
-                store.removeObject(forKey: Self.savedPanelTopLeftByScreenKey)
-            } else {
-                store.set(map, forKey: Self.savedPanelTopLeftByScreenKey)
-            }
-        } else {
-            ephemeralSavedPanelTopLeftByScreen.removeValue(forKey: key)
-        }
+        geometryController.resetTopLeft(forScreenKey: key)
     }
 
     func screenForCurrentPanel() -> NSScreen? {
-        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
-        return NSScreen.screens.first(where: { $0.frame.contains(center) })
-            ?? panel.screen
-            ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
-            ?? NSScreen.main
+        geometryController.screen(for: panel)
     }
 
     static func screenVisibleFrame(
         forPanelFrame panelFrame: NSRect,
         screens: [(frame: NSRect, visibleFrame: NSRect)]
     ) -> NSRect? {
-        let center = NSPoint(x: panelFrame.midX, y: panelFrame.midY)
-        return screens.first(where: { $0.frame.contains(center) })?.visibleFrame
+        PanelGeometryController.screenVisibleFrame(forPanelFrame: panelFrame, screens: screens)
     }
 
     static func clampedSearchPanelFrame(_ proposedFrame: NSRect, visibleFrame: NSRect) -> NSRect {
-        var frame = proposedFrame
-        frame.size.width = min(frame.size.width, visibleFrame.width)
-        frame.origin.x = min(max(frame.origin.x, visibleFrame.minX), max(visibleFrame.minX, visibleFrame.maxX - frame.width))
-        if frame.minY < visibleFrame.minY { frame.origin.y = visibleFrame.minY }
-        if frame.maxY > visibleFrame.maxY { frame.origin.y = visibleFrame.maxY - frame.height }
-        return frame
-    }
-
-    private func cancelPendingPanelPositionSave() {
-        pendingPanelPositionSave?.cancel()
-        pendingPanelPositionSave = nil
-    }
-
-    private func schedulePanelPositionSave() {
-        pendingPanelPositionSave?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            self?.commitCurrentPanelPosition()
-        }
-        pendingPanelPositionSave = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
-    }
-
-    private func commitCurrentPanelPosition() {
-        cancelPendingPanelPositionSave()
-        guard searchPresented, !isPositioningPanelProgrammatically else { return }
-        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) else { return }
-        let topLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
-        saveSearchPanelTopLeft(topLeft, forScreenKey: Self.screenStorageKey(for: screen))
+        PanelGeometryController.clampedSearchPanelFrame(proposedFrame, visibleFrame: visibleFrame)
     }
 
     func windowDidMove(_ notification: Notification) {
-        guard (notification.object as? NSWindow) === panel,
-              searchPresented,
-              !isPositioningPanelProgrammatically else { return }
-        let eventType = panel.currentEvent?.type ?? NSApp.currentEvent?.type
-        let isUserDrag = (NSEvent.pressedMouseButtons & 1) != 0
-            || eventType == .leftMouseDragged
-            || eventType == .leftMouseUp
-        guard isUserDrag else { return }
-        let center = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
-        guard NSScreen.screens.contains(where: { $0.frame.contains(center) }) else { return }
-        schedulePanelPositionSave()
-    }
-
-    private func defaultSearchPanelTopLeft(for visible: NSRect) -> NSPoint {
-        NSPoint(x: visible.midX - panel.frame.width / 2, y: visible.maxY - visible.height / 3)
-    }
-
-    private func clampedTopLeft(_ point: NSPoint, in visible: NSRect) -> NSPoint {
-        let width = min(panel.frame.width, visible.width)
-        let height = min(panel.frame.height, visible.height)
-        let maxX = max(visible.minX, visible.maxX - width)
-        let x = min(max(point.x, visible.minX), maxX)
-        let minTopY = visible.minY + height
-        let y = min(max(point.y, minTopY), visible.maxY)
-        return NSPoint(x: x, y: y)
-    }
-
-    private func positionSearchPanelOnShow() {
-        let mouse = NSEvent.mouseLocation
-        guard let activeScreen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else {
-            activeDisplayIsPortrait = false
-            return
-        }
-        let visible = activeScreen.visibleFrame
-        activeDisplayIsPortrait = visible.height > visible.width
-        let screenKey = Self.screenStorageKey(for: activeScreen)
-        if let saved = savedSearchPanelTopLeft(forScreenKey: screenKey) {
-            setPanelTopLeftProgrammatically(clampedTopLeft(saved, in: visible))
-        } else {
-            setPanelTopLeftProgrammatically(defaultSearchPanelTopLeft(for: visible))
+        guard (notification.object as? NSWindow) === panel else { return }
+        geometryController.handleWindowDidMove(panel, isPresented: searchPresented) { [weak self] in
+            self?.searchPresented == true
         }
     }
 
     func resetSearchPanelPosition() {
-        guard let screen = screenForCurrentPanel() else { return }
-        resetSearchPanelTopLeft(forScreenKey: Self.screenStorageKey(for: screen))
-        let visible = screen.visibleFrame
-        activeDisplayIsPortrait = visible.height > visible.width
-        setPanelTopLeftProgrammatically(defaultSearchPanelTopLeft(for: visible))
-    }
-
-    private func setPanelTopLeftProgrammatically(_ point: NSPoint) {
-        cancelPendingPanelPositionSave()
-        isPositioningPanelProgrammatically = true
-        defer { isPositioningPanelProgrammatically = false }
-        panel.setFrameTopLeftPoint(point)
+        geometryController.resetPosition(panel)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -1031,8 +987,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     @objc func dismissSearch() {
         guard searchPresented else { return }
-        if pendingPanelPositionSave != nil { commitCurrentPanelPosition() }
+        geometryController.flushPendingSaveIfNeeded(for: panel, isPresented: searchPresented)
         searchPresentationGeneration &+= 1
+        let dismissGeneration = searchPresentationGeneration
         searchPresented = false
         model.setSearchPresented(false)
         windowManagement.issue = nil
@@ -1049,21 +1006,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         contextActions.close()
         model.clearFileDialogContext()
         model.setActiveContext(nil)
+        model.clearFileSelection()
         // Release the field editor first so an earlier composition cannot be restored on reopen.
         panel.makeFirstResponder(nil)
         searchField.stringValue = ""
         applicationIcons.cancelPending()
         model.clear()
         updateHeaderScopeUI()
-        panel.orderOut(nil)
-        #if LUMEN_SMOKE
-        let allowDeactivate = smoke == nil
-        #else
-        let allowDeactivate = true
-        #endif
-        if allowDeactivate, NSApp.isActive, !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeKey }) {
-            NSApp.deactivate()
-        }
+        let allowDeactivate = !isSmokeRun
+        geometryController.dismiss(
+            panel,
+            instant: isSmokeRun,
+            isStillDismissed: { [weak self] in
+                guard let self else { return false }
+                return !self.searchPresented && self.searchPresentationGeneration == dismissGeneration
+            },
+            afterOrderOut: {
+                if allowDeactivate, NSApp.isActive, !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeKey }) {
+                    NSApp.deactivate()
+                }
+            }
+        )
     }
 
     @objc func startBackgroundIndex() {
@@ -1106,62 +1069,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             commands.closeDefinition()
         }
         let inDirectoryScope = model.activeScopedDirectory != nil
-        let parsedTranslation = (!inDirectoryScope && literalCommand == nil) ? TranslationCommand.parse(text) : nil
-        let translationCommand = parsedTranslation.map {
-            SelectionContextBridge.resolvedTranslation($0, with: model.activeContext)
-        }
-        let resolvedCandidate: LumenCommandResolution = literalCommand == nil
-            ? catalog.resolve(text, isExistingTranslation: { _ in translationCommand != nil })
-            : .search
-        var next: LumenCommandResolution
-        let isScopedQuestion: Bool
-        if case .question = resolvedCandidate {
-            isScopedQuestion = true
-        } else if case .missingArgument(let id) = resolvedCandidate, id == "qa" {
-            isScopedQuestion = true
-        } else {
-            isScopedQuestion = false
-        }
-        if !inDirectoryScope {
-            next = resolvedCandidate
-        } else if isScopedQuestion {
-            next = resolvedCandidate
-        } else {
-            next = .search
-        }
-        if !inDirectoryScope && literalCommand == nil {
-            switch next {
-            case .missingArgument(let commandID) where commandID == "qa":
-                if let resolved = SelectionContextBridge.resolvedQuestion(rawPayload: "", with: model.activeContext) {
-                    next = .question(resolved)
-                }
-            case .question(let payload):
-                if let resolved = SelectionContextBridge.resolvedQuestion(rawPayload: payload, with: model.activeContext) {
-                    next = .question(resolved)
-                }
-            case .missingArgument(let commandID) where commandID != "img" && commandID != "qa":
-                if let entry = catalog.entries.first(where: { $0.commandID == commandID }),
-                   let payload = SelectionContextBridge.resolvedWebPayload("", with: model.activeContext) {
-                    next = catalog.resolve("\(entry.keyword) \(payload)")
-                }
-            default:
-                break
-            }
-        }
+        let routed = CommandRouter.resolve(
+            raw: text,
+            literalCommand: literalCommand,
+            inDirectoryScope: inDirectoryScope,
+            activeContext: model.activeContext,
+            catalog: catalog
+        )
+        let next = routed.command
+        let translationCommand = routed.translationCommand
         if priorRaw != text || previousCommand != next {
             contextActions.close()
             resetInlinePreview(clearPin: true)
         }
         if previousCommand != next, case .window = next {
-            activeDisplayIsPortrait = windowManagement.activeDisplayIsPortrait(for: windowManagement.targetPID)
+            geometryController.setActiveDisplayPortrait(
+                windowManagement.activeDisplayIsPortrait(for: windowManagement.targetPID)
+            )
         }
         commands.update(next, raw: text, catalog: catalog)
         if priorRaw != text || previousCommand != next {
             commands.matchExecutables(executableActions, in: model, resetSelection: true)
             if case .window = next {
-                commands.updateWindowActions(isPortrait: activeDisplayIsPortrait, resetSelection: true)
+                commands.updateWindowActions(isPortrait: geometryController.activeDisplayIsPortrait, resetSelection: true)
             } else if case .window = previousCommand {
-                commands.updateWindowActions(isPortrait: activeDisplayIsPortrait, resetSelection: true)
+                commands.updateWindowActions(isPortrait: geometryController.activeDisplayIsPortrait, resetSelection: true)
             }
         }
         translation.setCommand(translationCommand)
@@ -1172,14 +1104,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if case .image(let term) = next {
             imageSearch.ensureStatus()
             if let projector = imageSearch.readyProjector {
-                model.setImageQuery(term, projector: projector)
+                model.setImageQuery(term, projector: projector, preserveDirectoryScope: routed.preservesDirectoryScope)
             } else if model.hasQuery {
-                model.clear()
+                model.clear(preserveDirectoryScope: routed.preservesDirectoryScope)
             }
         } else if next == .search {
             model.setQuery(text)
         } else if previousCommand == .search || model.isImageSearch {
-            model.clear(preserveDirectoryScope: isScopedQuestion)
+            model.clear(preserveDirectoryScope: routed.preservesDirectoryScope)
         }
         if panelState != previousState || priorRaw != text || previousCommand != next {
             updatePresentation()
@@ -1887,8 +1819,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             item("copy-path", "复制路径", "Copy Path", "link") { [weak self] in
                 self?.copyTextAndDismiss(folder.path)
             }
+        case .askAI:
+            item("ask-local-ai", "问本机 AI", "Ask Local AI", "sparkles") { [weak self] in self?.open(result) }
         }
         return items
+    }
+
+    private func triggerContextQuickAction(slot: Int) -> Bool {
+        guard searchPresented,
+              panelState.mode == .search,
+              panelState.overlay == .none,
+              !model.hasQuery,
+              let context = model.activeContext else { return false }
+        if context.textPayload != nil {
+            switch slot {
+            case 1: runContextQuickAction(.translate); return true
+            case 2: runContextQuickAction(.askAI); return true
+            case 3: runContextQuickAction(.summarize); return true
+            case 4: runContextQuickAction(.saveAsSnippet); return true
+            default: return false
+            }
+        } else {
+            switch slot {
+            case 1: runContextQuickAction(.askAI); return true
+            case 2: runContextQuickAction(.summarize); return true
+            default: return false
+            }
+        }
+    }
+
+    private func runContextQuickAction(_ action: ContextQuickAction) {
+        guard searchPresented, let context = model.activeContext else { return }
+        switch action {
+        case .translate:
+            setSearchFieldAndRoute("tr ")
+            if translation.canTranslate { activateTranslation() }
+        case .askAI:
+            if !context.filePaths.isEmpty {
+                let files = context.filePaths
+                let scope = model.activeScopedDirectory
+                dismissSearch()
+                agentStore.openWithSelectedFiles(files, workspace: scope)
+            } else {
+                setSearchFieldAndRoute("ai ")
+            }
+        case .summarize:
+            let prompt = model.zh ? "qa 总结要点" : "qa summarize key points"
+            setSearchFieldAndRoute(prompt)
+            activateCommand()
+        case .saveAsSnippet:
+            if let text = context.textPayload {
+                openSnippetsSettings(prefill: text)
+            }
+        }
+    }
+
+    private func setSearchFieldAndRoute(_ text: String) {
+        panel.browsing = false
+        if let editor = searchField.currentEditor() as? NSTextView {
+            editor.string = text
+            editor.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+        }
+        searchField.stringValue = text
+        literalCommand = nil
+        searchFieldAction()
+        updatePresentation()
+        focusSearch()
+        if let editor = searchField.currentEditor() as? NSTextView {
+            editor.setSelectedRange(NSRange(location: text.utf16.count, length: 0))
+        }
+    }
+
+    private func handleShiftFileMultiSelect(delta: Int) -> Bool {
+        guard searchPresented, panelState.mode == .search, panelState.overlay == .none else { return false }
+        guard case .file(let hit) = model.selectedResult else { return false }
+        panel.browsing = true
+        model.toggleFileSelection(hit.path)
+        model.moveSelection(delta)
+        updatePresentation()
+        return true
+    }
+
+    @discardableResult
+    private func askAIWithSelectedFiles() -> Bool {
+        guard searchPresented, !model.selectedFilePaths.isEmpty else { return false }
+        let files = model.selectedFilePaths
+        let scope = model.activeScopedDirectory
+        dismissSearch()
+        agentStore.openWithSelectedFiles(files, workspace: scope)
+        return true
     }
 
     private func pin(title: String, target: SavedShortcut.Target) {
@@ -2002,6 +2021,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     self.model.openingFailed()
                 }
             }
+        case .askAI(let prompt):
+            guard searchPresented else { return }
+            setSearchFieldAndRoute("qa \(prompt)")
+            activateCommand()
         }
     }
 
@@ -3062,7 +3085,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         #endif
         if settings == nil {
             let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 780, height: 620),
-                                 styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+                                 styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
             window.isReleasedWhenClosed = false
             window.hidesOnDeactivate = false
             window.contentMinSize = NSSize(width: 740, height: 560)
@@ -3465,6 +3490,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             && !(QueryFilterHints.suggestions(for: model.query)?.isEmpty ?? true)
         let hasExpandedCommandCard = state.mode == .commandCard
             && (commands.resolution == .discovery || commands.answer != .idle || !commands.ragCitations.isEmpty || commands.ragEmptyNotice != nil)
+        let hasContextQuickActions = state.mode == .search
+            && state.overlay == .none
+            && !model.hasQuery
+            && model.activeContext != nil
+        let hasMultiSelectBar = state.mode == .search
+            && state.overlay == .none
+            && !model.selectedFilePaths.isEmpty
         let target = PanelGeometry.size(
             for: state,
             rows: geometryRows,
@@ -3472,24 +3504,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             needsAccessibility: windowManagement.issue == .permissionRequired,
             hasFileDialogBanner: model.activeFileDialog != nil,
             hasContextBanner: model.activeContext != nil,
+            hasContextQuickActions: hasContextQuickActions,
+            hasMultiSelectBar: hasMultiSelectBar,
             hasFilterHintBar: hasFilterHintBar,
             hasExpandedCommandCard: hasExpandedCommandCard
         )
-        var frame = panel.frame
-        let widthDelta = target.width - frame.width
-        let heightDelta = target.height - frame.height
-        guard widthDelta != 0 || heightDelta != 0 else { return }
-        frame.origin.x -= widthDelta / 2
-        frame.origin.y -= heightDelta
-        frame.size = target
-        if let visible = screenForCurrentPanel()?.visibleFrame {
-            frame = Self.clampedSearchPanelFrame(frame, visibleFrame: visible)
-        }
-        if frame != panel.frame {
-            isPositioningPanelProgrammatically = true
-            defer { isPositioningPanelProgrammatically = false }
-            panel.setFrame(frame, display: true)
-        }
+        geometryController.applyTargetSize(target, to: panel, instant: isSmokeRun)
     }
 
     private func updatePresentation() {
@@ -3547,6 +3567,8 @@ final class SearchField: NSTextField {
 final class SearchBackdrop: NSView {
     static let cornerRadius: CGFloat = 16
     let effect = NSVisualEffectView()
+    private let continuousMaskLayer = CAShapeLayer()
+    private let specularRimLayer = CAShapeLayer()
     private var transparencyChange: AnyCancellable?
     var appearanceChanged: (() -> Void)?
 
@@ -3556,6 +3578,7 @@ final class SearchBackdrop: NSView {
         layer?.cornerRadius = Self.cornerRadius
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
+        layer?.mask = continuousMaskLayer
         effect.material = .popover
         effect.blendingMode = .behindWindow
         effect.state = .active
@@ -3563,6 +3586,12 @@ final class SearchBackdrop: NSView {
         effect.autoresizingMask = [.width, .height]
         effect.frame = bounds
         addSubview(effect)
+
+        specularRimLayer.fillColor = nil
+        specularRimLayer.lineWidth = 0.5
+        specularRimLayer.zPosition = 100
+        layer?.addSublayer(specularRimLayer)
+        updateSpecularRimColor()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -3570,11 +3599,20 @@ final class SearchBackdrop: NSView {
     override func layout() {
         super.layout()
         effect.frame = bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        continuousMaskLayer.frame = bounds
+        continuousMaskLayer.path = Self.continuousRoundedPath(in: bounds, radius: Self.cornerRadius)
+        let insetRect = bounds.insetBy(dx: 0.25, dy: 0.25)
+        specularRimLayer.frame = bounds
+        specularRimLayer.path = Self.continuousRoundedPath(in: insetRect, radius: max(0, Self.cornerRadius - 0.25))
+        CATransaction.commit()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         appearanceChanged?()
+        updateSpecularRimColor()
         transparencyChange = NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification)
             .receive(on: DispatchQueue.main)
@@ -3585,10 +3623,23 @@ final class SearchBackdrop: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         appearanceChanged?()
+        updateSpecularRimColor()
         refreshTransparency()
     }
 
+    private func updateSpecularRimColor() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        specularRimLayer.lineWidth = highContrast ? 1.0 : 0.5
+        if isDark {
+            specularRimLayer.strokeColor = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: highContrast ? 0.34 : 0.18).cgColor
+        } else {
+            specularRimLayer.strokeColor = NSColor(srgbRed: 0.11, green: 0.10, blue: 0.09, alpha: highContrast ? 0.28 : 0.12).cgColor
+        }
+    }
+
     func refreshTransparency() {
+        updateSpecularRimColor()
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         let material: NSVisualEffectView.Material = reduced ? .windowBackground : .popover
         let blending: NSVisualEffectView.BlendingMode = reduced ? .withinWindow : .behindWindow
@@ -3597,6 +3648,12 @@ final class SearchBackdrop: NSView {
         effect.blendingMode = blending
         effect.maskImage = Self.roundedMask(radius: Self.cornerRadius)
         window?.invalidateShadow()
+    }
+
+    private static func continuousRoundedPath(in rect: CGRect, radius: CGFloat) -> CGPath {
+        guard rect.width > 0 && rect.height > 0 else { return CGPath(rect: rect, transform: nil) }
+        let clamped = min(radius, min(rect.width, rect.height) / 2)
+        return CGPath(roundedRect: rect, cornerWidth: clamped, cornerHeight: clamped, transform: nil)
     }
 
     private static func roundedMask(radius: CGFloat) -> NSImage {
@@ -3636,6 +3693,9 @@ final class SearchPanel: NSPanel {
     var onSettings: (() -> Void)?
     var onCommandReturn: (() -> Bool)?
     var onDismissContext: (() -> Bool)?
+    var onContextQuickAction: ((Int) -> Bool)?
+    var onShiftNavigate: ((Int) -> Bool)?
+    var onAskAIWithSelectedFiles: (() -> Bool)?
     override var canBecomeKey: Bool { true }
 
     private func handleCommand(_ event: NSEvent) -> Bool {
@@ -3643,12 +3703,22 @@ final class SearchPanel: NSPanel {
         guard event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
         let key = event.charactersIgnoringModifiers?.lowercased()
         if modifiers == [.command], key == "," { onSettings?(); return true }
+        if modifiers == [.command], let key, let slot = Int(key), (1...4).contains(slot) {
+            if onContextQuickAction?(slot) == true { return true }
+        }
+        if modifiers == [.command, .shift], key == "a" {
+            if onAskAIWithSelectedFiles?() == true { return true }
+        }
         if modifiers == [.command, .shift],
            event.keyCode == kVK_Delete || event.keyCode == kVK_ForwardDelete {
             return onDismissContext?() ?? false
         }
         if modifiers == [.shift], event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter,
            onClipboardActions?() == true { return true }
+        if modifiers == [.shift] {
+            if event.keyCode == kVK_DownArrow, onShiftNavigate?(1) == true { return true }
+            if event.keyCode == kVK_UpArrow, onShiftNavigate?(-1) == true { return true }
+        }
         if modifiers == [.command] {
             if key == "y" { if !event.isARepeat { onFileAction?(.preview) } }
             else if key == "k" { onContextActions?() }

@@ -209,6 +209,7 @@ enum LauncherResult: Identifiable, Equatable {
     case dictionary(DictionaryQuickResult), bookmark(BookmarkHit), contact(ContactHit)
     case calendarEvent(CalendarEventHit), reminder(ReminderHit)
     case snippet(SavedSnippet), finderFolder(OpenFinderFolder)
+    case askAI(prompt: String)
 
     var id: String {
         switch self {
@@ -223,6 +224,7 @@ enum LauncherResult: Identifiable, Equatable {
         case .reminder(let r): return "rem:\(r.id)"
         case .snippet(let snippet): return snippet.rowID
         case .finderFolder(let folder): return "finder:\(folder.path)"
+        case .askAI(let prompt): return "ask-ai:\(prompt)"
         }
     }
 }

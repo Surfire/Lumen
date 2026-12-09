@@ -14,6 +14,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use crate::gemma_runtime::{ValidatedDownloadUrl, validate_download_url};
+pub use lumen_domain::crypto::base64_decode_strict as decode_base64_strict;
+pub use lumen_domain::update_envelope::{
+    AntiRollbackState, DeltaPatchMetadata, PreIdentifier, SemVer, SignedUpdateEnvelope,
+    UpdateDecision, UpdatePayload, compare_version_and_build, parse_build_number, parse_semver,
+};
 
 /// Default GitHub Releases manifest feed URL for Windows Lumen builds.
 pub const DEFAULT_UPDATE_FEED_URL: &str =
@@ -146,123 +151,6 @@ pub fn localize_updater_error(err: &str, is_zh: bool) -> String {
     }
 }
 
-/// Parsed SemVer 2.0.0 version supporting optional prerelease identifiers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SemVer {
-    pub major: u64,
-    pub minor: u64,
-    pub patch: u64,
-    pub pre: Vec<PreIdentifier>,
-}
-
-/// One dot-separated SemVer prerelease identifier.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PreIdentifier {
-    Numeric(u64),
-    AlphaNumeric(String),
-}
-
-impl Ord for PreIdentifier {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        match (self, other) {
-            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
-            (Self::Numeric(_), Self::AlphaNumeric(_)) => CmpOrdering::Less,
-            (Self::AlphaNumeric(_), Self::Numeric(_)) => CmpOrdering::Greater,
-            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
-        }
-    }
-}
-
-impl PartialOrd for PreIdentifier {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for SemVer {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        match (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)) {
-            CmpOrdering::Equal => match (self.pre.is_empty(), other.pre.is_empty()) {
-                (true, true) => CmpOrdering::Equal,
-                (true, false) => CmpOrdering::Greater,
-                (false, true) => CmpOrdering::Less,
-                (false, false) => self.pre.cmp(&other.pre),
-            },
-            non_eq => non_eq,
-        }
-    }
-}
-
-impl PartialOrd for SemVer {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn parse_semver_num(raw: &str) -> Result<u64> {
-    ensure!(
-        !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()),
-        "invalid numeric SemVer component '{raw}'"
-    );
-    ensure!(
-        raw == "0" || !raw.starts_with('0'),
-        "SemVer numeric component '{raw}' cannot have leading zeros"
-    );
-    raw.parse::<u64>()
-        .with_context(|| format!("SemVer numeric component '{raw}' out of range"))
-}
-
-/// Parses a SemVer string (`major.minor.patch[-prerelease][+build]`, optional leading `v`).
-pub fn parse_semver(raw: &str) -> Result<SemVer> {
-    let trimmed = raw.trim();
-    let without_v = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    let without_build = without_v
-        .split_once('+')
-        .map_or(without_v, |(core, _)| core);
-    let (core, pre_raw) = match without_build.split_once('-') {
-        Some((c, p)) => (c, Some(p)),
-        None => (without_build, None),
-    };
-
-    let mut parts = core.split('.');
-    let major = parse_semver_num(parts.next().context("missing major version")?)?;
-    let minor = parse_semver_num(parts.next().context("missing minor version")?)?;
-    let patch = parse_semver_num(parts.next().context("missing patch version")?)?;
-    ensure!(
-        parts.next().is_none(),
-        "unexpected extra version components in '{raw}'"
-    );
-
-    let mut pre = Vec::new();
-    if let Some(pre_str) = pre_raw {
-        ensure!(
-            !pre_str.is_empty(),
-            "empty prerelease suffix in SemVer '{raw}'"
-        );
-        for seg in pre_str.split('.') {
-            ensure!(
-                !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
-                "invalid SemVer prerelease identifier '{seg}'"
-            );
-            if seg.bytes().all(|b| b.is_ascii_digit()) {
-                pre.push(PreIdentifier::Numeric(parse_semver_num(seg)?));
-            } else {
-                pre.push(PreIdentifier::AlphaNumeric(seg.to_string()));
-            }
-        }
-    }
-
-    Ok(SemVer {
-        major,
-        minor,
-        patch,
-        pre,
-    })
-}
-
 /// Returns `true` when `candidate` is a valid SemVer strictly newer than `current`.
 pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     let Ok(cand) = parse_semver(candidate) else {
@@ -272,6 +160,52 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
         return false;
     };
     cand > curr
+}
+
+/// Returns `true` when `(candidate_version, candidate_build)` is strictly newer than
+/// `(current_version, current_build)` using [`compare_version_and_build`].
+pub fn is_newer_version_and_build(
+    candidate_version: &str,
+    candidate_build: &str,
+    current_version: &str,
+    current_build: &str,
+) -> bool {
+    let Ok(cand_ver) = parse_semver(candidate_version) else {
+        return false;
+    };
+    let Ok(curr_ver) = parse_semver(current_version) else {
+        return false;
+    };
+    let cand_b = parse_build_number(candidate_build).unwrap_or(0);
+    let curr_b = parse_build_number(current_build).unwrap_or(0);
+    compare_version_and_build(&cand_ver, cand_b, &curr_ver, curr_b) == CmpOrdering::Greater
+}
+
+/// Evaluates an atomic signed [`SignedUpdateEnvelope`] JSON blob via [`lumen_domain::update_envelope`]
+/// using platform ECDSA P-256 verification (Windows CNG / OpenSSL).
+pub fn evaluate_signed_envelope(
+    envelope_json: &[u8],
+    state: &AntiRollbackState,
+    pubkey_x963: &[u8; 65],
+) -> Result<UpdateDecision> {
+    lumen_domain::update_envelope::verify_and_evaluate_envelope(
+        envelope_json,
+        state,
+        |payload_bytes, sig_bytes| {
+            ensure!(
+                pubkey_x963[0] == 0x04,
+                "ECDSA P-256 public key must be uncompressed X9.63 (leading 0x04)"
+            );
+            ensure!(
+                sig_bytes.len() == 64,
+                "ECDSA P-256 signature must be 64 raw bytes (r || s), got {} bytes",
+                sig_bytes.len()
+            );
+            let mut sig_raw = [0u8; 64];
+            sig_raw.copy_from_slice(sig_bytes);
+            verify_p256_signature_platform(payload_bytes, &sig_raw, pubkey_x963)
+        },
+    )
 }
 
 /// Validates and extracts a safe leaf filename from a validated installer download URL.
@@ -306,79 +240,6 @@ pub fn is_pinned_github_releases_url(url: &str) -> bool {
     }
     validate_download_url(trimmed, false)
         .is_ok_and(|parsed| parsed.is_https && parsed.host == "github.com" && parsed.port == 443)
-}
-
-/// Strictly decodes standard Base64 (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`) after trimming outer
-/// whitespace and ignoring `\r`/`\n` line breaks.
-pub fn decode_base64_strict(raw: &str) -> Result<Vec<u8>> {
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-
-    let cleaned: Vec<u8> = raw
-        .trim()
-        .bytes()
-        .filter(|&b| b != b'\r' && b != b'\n')
-        .collect();
-    ensure!(!cleaned.is_empty(), "base64 input is empty");
-    ensure!(
-        cleaned.len().is_multiple_of(4),
-        "base64 input length ({}) must be a multiple of 4",
-        cleaned.len()
-    );
-
-    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    let (chunks, _) = cleaned.as_chunks::<4>();
-    let total_chunks = chunks.len();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = idx + 1 == total_chunks;
-        let pad_count = chunk.iter().rev().take_while(|&&b| b == b'=').count();
-        ensure!(
-            pad_count <= 2 && (pad_count == 0 || is_last),
-            "invalid base64 padding position"
-        );
-        ensure!(
-            !chunk[..4 - pad_count].contains(&b'='),
-            "unexpected '=' inside base64 quantum"
-        );
-
-        let v0 = val(chunk[0]).context("invalid base64 character")?;
-        let v1 = val(chunk[1]).context("invalid base64 character")?;
-        match pad_count {
-            0 => {
-                let v2 = val(chunk[2]).context("invalid base64 character")?;
-                let v3 = val(chunk[3]).context("invalid base64 character")?;
-                out.push((v0 << 2) | (v1 >> 4));
-                out.push((v1 << 4) | (v2 >> 2));
-                out.push((v2 << 6) | v3);
-            }
-            1 => {
-                let v2 = val(chunk[2]).context("invalid base64 character")?;
-                ensure!(
-                    (v2 & 0x03) == 0,
-                    "non-canonical trailing bits in base64 padding"
-                );
-                out.push((v0 << 2) | (v1 >> 4));
-                out.push((v1 << 4) | (v2 >> 2));
-            }
-            2 => {
-                ensure!(
-                    (v1 & 0x0f) == 0,
-                    "non-canonical trailing bits in base64 padding"
-                );
-                out.push((v0 << 2) | (v1 >> 4));
-            }
-            _ => unreachable!(),
-        }
-    }
-    Ok(out)
 }
 
 /// Verifies a Base64-encoded 64-byte raw IEEE P1363 ECDSA-P256-SHA256 signature (`r(32) || s(32)`)
@@ -981,10 +842,37 @@ impl ManifestFallbackConfig<'static> {
     }
 }
 
+fn try_decode_signed_envelope_manifest(
+    bytes: &[u8],
+    allow_loopback_http: bool,
+    require_pinned_release_url: bool,
+    pubkey_x963: &[u8; 65],
+) -> Option<Result<WindowsReleaseManifest>> {
+    let envelope: SignedUpdateEnvelope = serde_json::from_slice(bytes).ok()?;
+    let result = (|| -> Result<WindowsReleaseManifest> {
+        ensure!(
+            envelope.schema_version == lumen_domain::update_envelope::ENVELOPE_SCHEMA_VERSION,
+            "unsupported update envelope schema version {}",
+            envelope.schema_version
+        );
+        let payload_bytes =
+            decode_base64_strict(&envelope.payload_b64).context("failed to decode payload_b64")?;
+        verify_p256_signature(&payload_bytes, &envelope.sig_p256_b64, pubkey_x963)
+            .context("signed update envelope failed ECDSA P-256 verification")?;
+        parse_release_manifest_with_policy(
+            &payload_bytes,
+            allow_loopback_http,
+            require_pinned_release_url,
+        )
+    })();
+    Some(result)
+}
+
 fn try_fetch_signed_manifest<F>(
     manifest_url: &str,
     sig_url: &str,
     allow_loopback_http: bool,
+    require_pinned_release_url: bool,
     pubkey_x963: &[u8; 65],
     fetch_bytes: &mut F,
 ) -> Result<WindowsReleaseManifest>
@@ -993,19 +881,33 @@ where
 {
     let manifest_bytes = fetch_bytes(manifest_url, MAX_MANIFEST_BYTES, true)
         .with_context(|| format!("fetch signed manifest {manifest_url}"))?;
+    if let Some(envelope_res) = try_decode_signed_envelope_manifest(
+        &manifest_bytes,
+        allow_loopback_http,
+        require_pinned_release_url,
+        pubkey_x963,
+    ) {
+        return envelope_res
+            .with_context(|| format!("invalid signed envelope from {manifest_url}"));
+    }
     let sig_bytes = fetch_bytes(sig_url, MAX_SIGNATURE_BYTES, true)
         .with_context(|| format!("fetch signature {sig_url}"))?;
     let sig_str =
         std::str::from_utf8(&sig_bytes).context("detached signature is not valid UTF-8")?;
     verify_p256_signature(&manifest_bytes, sig_str, pubkey_x963)
         .with_context(|| format!("signature verification failed for {manifest_url}"))?;
-    parse_release_manifest_with_policy(&manifest_bytes, allow_loopback_http, true)
-        .with_context(|| format!("invalid signed manifest from {manifest_url}"))
+    parse_release_manifest_with_policy(
+        &manifest_bytes,
+        allow_loopback_http,
+        require_pinned_release_url,
+    )
+    .with_context(|| format!("invalid signed manifest from {manifest_url}"))
 }
 
-/// Fetches a Windows release manifest using direct GitHub first (short timeout), then signed
-/// `update-feed` CDN bases (requiring valid ECDSA P-256 signatures and pinned release URLs),
-/// and on the stable channel also signed GitHub mirror prefixes.
+/// Fetches a Windows release manifest using direct GitHub first (enforcing ECDSA P-256 `.sig`
+/// or atomic [`SignedUpdateEnvelope`] verification), then signed `update-feed` CDN bases,
+/// and on the stable channel also signed GitHub mirrors resolved from signed `mirrors.json`
+/// before falling back to `config.mirror_prefixes`.
 ///
 /// Returns `Ok(None)` only when the direct GitHub Releases API for prereleases succeeded with no
 /// eligible Windows manifest asset.
@@ -1019,9 +921,15 @@ where
     let mut errors = Vec::new();
 
     if config.channel == UpdateChannel::Stable {
-        match fetch_bytes(config.direct_stable_url, MAX_MANIFEST_BYTES, true)
-            .and_then(|bytes| parse_release_manifest(&bytes, config.allow_loopback_http))
-        {
+        let direct_sig_url = format!("{}.sig", config.direct_stable_url);
+        match try_fetch_signed_manifest(
+            config.direct_stable_url,
+            &direct_sig_url,
+            config.allow_loopback_http,
+            false,
+            config.pubkey_x963,
+            &mut fetch_bytes,
+        ) {
             Ok(manifest) => return Ok(Some(manifest)),
             Err(err) => errors.push(format!("direct: {err}")),
         }
@@ -1039,6 +947,7 @@ where
                 &manifest_url,
                 &sig_url,
                 config.allow_loopback_http,
+                true,
                 config.pubkey_x963,
                 &mut fetch_bytes,
             ) {
@@ -1047,7 +956,22 @@ where
             }
         }
 
-        for mirror in config.mirror_prefixes {
+        // Resolve signed mirrors.json from CDN before falling back to built-in mirror prefixes.
+        let never_cancel = AtomicBool::new(false);
+        let dynamic_mirrors = fetch_verified_mirrors_with_fetcher(
+            config.cdn_bases,
+            config.pubkey_x963,
+            &never_cancel,
+            &mut fetch_bytes,
+        );
+        let fallback_mirrors: Vec<String> = config
+            .mirror_prefixes
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let active_mirrors = dynamic_mirrors.unwrap_or(fallback_mirrors);
+
+        for mirror in &active_mirrors {
             let Ok(prefix) = sanitize_mirror_prefix(mirror) else {
                 continue;
             };
@@ -1057,6 +981,7 @@ where
                 &manifest_url,
                 &sig_url,
                 config.allow_loopback_http,
+                true,
                 config.pubkey_x963,
                 &mut fetch_bytes,
             ) {
@@ -1068,7 +993,7 @@ where
         bail!("all update sources failed: {}", errors.join("; "));
     }
 
-    // Prerelease channel: try direct GitHub Releases API first (short timeout), then signed CDN.
+    // Prerelease channel: try direct GitHub Releases API first (short timeout + P-256 sig), then signed CDN.
     match fetch_bytes(config.direct_releases_api_url, MAX_RELEASES_API_BYTES, true).and_then(
         |releases_bytes| {
             select_manifest_url_from_releases_json(
@@ -1080,9 +1005,15 @@ where
         },
     ) {
         Ok(Some(manifest_url)) => {
-            match fetch_bytes(&manifest_url, MAX_MANIFEST_BYTES, true)
-                .and_then(|bytes| parse_release_manifest(&bytes, config.allow_loopback_http))
-            {
+            let sig_url = format!("{manifest_url}.sig");
+            match try_fetch_signed_manifest(
+                &manifest_url,
+                &sig_url,
+                config.allow_loopback_http,
+                false,
+                config.pubkey_x963,
+                &mut fetch_bytes,
+            ) {
                 Ok(manifest) => return Ok(Some(manifest)),
                 Err(err) => errors.push(format!("direct-manifest: {err}")),
             }
@@ -1104,6 +1035,7 @@ where
             &manifest_url,
             &sig_url,
             config.allow_loopback_http,
+            true,
             config.pubkey_x963,
             &mut fetch_bytes,
         ) {
@@ -2507,5 +2439,73 @@ mod tests {
         assert_eq!(mirror_attempts_after_cancel, 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_github_enforces_p256_sig_resolves_mirrors_json_and_compares_build() {
+        // Build tie-breaking via lumen_domain::update_envelope::compare_version_and_build.
+        assert!(is_newer_version_and_build("1.0.0", "102", "1.0.0", "101"));
+        assert!(!is_newer_version_and_build("1.0.0", "101", "1.0.0", "101"));
+        assert!(!is_newer_version_and_build("1.0.0", "99", "1.0.0", "101"));
+        assert!(is_newer_version_and_build("1.0.1", "1", "1.0.0", "999"));
+
+        let cdn_bases = ["https://cdn1.example.com/feed/"];
+        let fallback_mirrors = ["https://fallback-only.example.com/"];
+        let cfg = ManifestFallbackConfig {
+            channel: UpdateChannel::Stable,
+            allow_loopback_http: false,
+            direct_stable_url: DEFAULT_UPDATE_FEED_URL,
+            direct_releases_api_url: DEFAULT_RELEASES_API_URL,
+            cdn_bases: &cdn_bases,
+            mirror_prefixes: &fallback_mirrors,
+            pubkey_x963: &TEST_P256_PUBKEY_X963,
+        };
+
+        // Direct GitHub returns unsigned manifest (missing .sig) -> rejected, falls back to CDN ->
+        // CDN manifest fails -> resolves signed mirrors.json (https://gh-proxy.org/) BEFORE fallback_mirrors!
+        let mut saw_dynamic_mirror = false;
+        let mirror_manifest_url = format!("https://gh-proxy.org/{DEFAULT_UPDATE_FEED_URL}");
+        let mirror_sig_url = format!("https://gh-proxy.org/{DEFAULT_UPDATE_FEED_URL}.sig");
+        let manifest = fetch_manifest_with_fallback(&cfg, |url, _, _| match url {
+            u if u == DEFAULT_UPDATE_FEED_URL => Ok(TEST_SIGNED_STABLE_MANIFEST.to_vec()),
+            u if u == format!("{DEFAULT_UPDATE_FEED_URL}.sig") => {
+                anyhow::bail!("missing direct .sig")
+            }
+            "https://cdn1.example.com/feed/windows-stable.json" => {
+                anyhow::bail!("cdn manifest 502")
+            }
+            "https://cdn1.example.com/feed/mirrors.json" => Ok(TEST_MIRRORS_MIXED_JSON.to_vec()),
+            "https://cdn1.example.com/feed/mirrors.json.sig" => {
+                Ok(TEST_MIRRORS_MIXED_SIG_B64.as_bytes().to_vec())
+            }
+            u if u == mirror_manifest_url => {
+                saw_dynamic_mirror = true;
+                Ok(TEST_SIGNED_STABLE_MANIFEST.to_vec())
+            }
+            u if u == mirror_sig_url => Ok(TEST_SIGNED_STABLE_SIG_B64.as_bytes().to_vec()),
+            other => anyhow::bail!("unexpected url: {other}"),
+        })
+        .expect("should reject unsigned direct manifest and recover via signed mirrors.json")
+        .expect("manifest");
+        assert!(saw_dynamic_mirror);
+        assert_eq!(manifest.version, "1.2.0");
+
+        // Atomic SignedUpdateEnvelope decoded transparently on direct endpoint (no extra .sig fetch!).
+        let envelope_json = serde_json::to_vec(&SignedUpdateEnvelope {
+            schema_version: 1,
+            payload_b64: crate::apps::base64_encode(TEST_SIGNED_STABLE_MANIFEST),
+            sig_p256_b64: TEST_SIGNED_STABLE_SIG_B64.to_string(),
+        })
+        .unwrap();
+        let envelope_manifest = fetch_manifest_with_fallback(&cfg, |url, _, _| {
+            assert_eq!(
+                url, DEFAULT_UPDATE_FEED_URL,
+                "atomic envelope needs no separate .sig request"
+            );
+            Ok(envelope_json.clone())
+        })
+        .expect("atomic envelope verified")
+        .expect("manifest");
+        assert_eq!(envelope_manifest.version, "1.2.0");
     }
 }

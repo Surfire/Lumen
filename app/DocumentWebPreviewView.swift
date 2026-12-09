@@ -249,7 +249,7 @@ final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDeleg
 
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        webView.setValue(true, forKey: "drawsBackground")
+        webView.setValue(false, forKey: "drawsBackground")
         webView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(webView)
 
@@ -340,10 +340,7 @@ final class DocumentWebPreviewContainer: NSView, WKNavigationDelegate, WKUIDeleg
     }
 
     private func syncWebAppearance() {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        webView.underPageBackgroundColor = isDark
-            ? NSColor(srgbRed: 0.11, green: 0.118, blue: 0.133, alpha: 1)
-            : NSColor.white
+        webView.underPageBackgroundColor = .clear
         matchBar.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
     }
 

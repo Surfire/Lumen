@@ -1,15 +1,17 @@
 //! Unified safe filesystem tools (`read_file`, `list_dir`, `write_file`, `edit_file`).
 //!
-//! - `read_file` handles plain text/code AND Office/PDF/RTF documents via Lumen's
-//!   non-materializing `read_local_file_text_safe` (zero cloud hydration, hard credential block).
-//! - `write_file` / `edit_file` generate unified diff previews before L1 human approval,
-//!   back up existing files automatically for one-click restore, and write atomically.
+//! - `read_file` handles plain text/code, Office/PDF/RTF documents, local resident images
+//!   (multimodal thumbnail + base64 via `open_local_checked`), and scanned PDF fallback
+//!   (indexed OCR lookup + embedded image page extraction), with zero cloud hydration.
+//! - `write_file` / `edit_file` (including multi-hunk `edits`) generate unified diff previews
+//!   before L1 human approval, back up existing files automatically, and write atomically.
 
 use crate::{
     agent::{
         compaction::truncate_tool_output,
         memory::{AgentHome, atomic_write_existing_or_new},
         policy::{build_diff_preview, resolve_tool_path, validate_read_path, validate_write_path},
+        types::ImageAttachment,
     },
     rag::{DirectReadOutcome, RagCitation, read_local_file_text_safe},
 };
@@ -17,19 +19,33 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 const MAX_READ_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_LIST_ENTRIES: usize = 120;
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_IMAGE_READ_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES: usize = 512 * 1024;
+const MAX_SCANNED_PDF_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_MULTI_HUNKS: usize = 64;
 
 pub struct ReadFileOutput {
     pub text: String,
     pub citation: Option<RagCitation>,
+    pub image: Option<ImageAttachment>,
 }
 
 pub fn execute_read_file(workspace_dir: Option<&Path>, args: &Value) -> Result<ReadFileOutput> {
+    execute_read_file_with_index(None, workspace_dir, args)
+}
+
+pub fn execute_read_file_with_index(
+    index_db: Option<&Path>,
+    workspace_dir: Option<&Path>,
+    args: &Value,
+) -> Result<ReadFileOutput> {
     let raw_path = args
         .get("path")
         .and_then(Value::as_str)
@@ -58,8 +74,34 @@ pub fn execute_read_file(workspace_dir: Option<&Path>, args: &Value) -> Result<R
     if meta.is_dir() {
         bail!("'{}' is a directory; use list_dir instead", path.display());
     }
+    if crate::platform::availability(&path, &meta) == "placeholder" {
+        return Ok(ReadFileOutput {
+            text: format!(
+                "Skipped '{}': cloud-only placeholder file (not hydrated locally). Lumen never triggers implicit iCloud/OneDrive downloads.",
+                path.display()
+            ),
+            citation: None,
+            image: None,
+        });
+    }
 
-    let Some(outcome) = read_local_file_text_safe(&path, false)? else {
+    // Local resident image reading (multimodal thumbnail/base64, strictly via open_local_checked).
+    if is_readable_image_path(&path) {
+        return read_local_image_safe(&path, meta.len());
+    }
+
+    let outcome = read_local_file_text_safe(&path, false)?;
+    let Some(outcome) = outcome else {
+        // Scanned PDF fallback: check indexed/OCR text in index.sqlite or extract embedded page image.
+        if is_pdf_path(&path) {
+            return read_scanned_pdf_fallback(
+                index_db,
+                &path,
+                requested_page,
+                start_line,
+                end_line,
+            );
+        }
         bail!(
             "file '{}' could not be read (unsupported binary format, empty, or exceeds size cap)",
             path.display()
@@ -73,94 +115,472 @@ pub fn execute_read_file(workspace_dir: Option<&Path>, args: &Value) -> Result<R
                 path.display()
             ),
             citation: None,
+            image: None,
         }),
-        DirectReadOutcome::Text { body, pages } => {
-            let mut active_page: Option<u32> = None;
-            let selected_text = if !pages.is_empty() {
-                if let Some(pnum) = requested_page {
-                    if let Some(span) = pages.iter().find(|p| p.number == pnum)
-                        && let Some(slice) = body.get(span.start..span.end)
-                    {
-                        active_page = Some(pnum);
-                        slice.to_owned()
-                    } else {
-                        bail!(
-                            "PDF '{}' has {} page(s); requested page {pnum} is out of range",
-                            path.display(),
-                            pages.len()
-                        );
-                    }
-                } else {
-                    active_page = pages.first().map(|p| p.number);
-                    body.clone()
-                }
+        DirectReadOutcome::Text { body, pages } => format_text_read_output(
+            &path,
+            body,
+            pages,
+            requested_page,
+            start_line,
+            end_line,
+            "read_file",
+        ),
+    }
+}
+
+fn format_text_read_output(
+    path: &Path,
+    body: String,
+    pages: Vec<crate::content::PageSpan>,
+    requested_page: Option<u32>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    matched_by: &str,
+) -> Result<ReadFileOutput> {
+    let mut active_page: Option<u32> = None;
+    let selected_text = if !pages.is_empty() {
+        if let Some(pnum) = requested_page {
+            if let Some(span) = pages.iter().find(|p| p.number == pnum)
+                && let Some(slice) = body.get(span.start..span.end)
+            {
+                active_page = Some(pnum);
+                slice.to_owned()
             } else {
-                body.clone()
-            };
-
-            let all_lines: Vec<&str> = selected_text.lines().collect();
-            let total_lines = all_lines.len();
-            let (from, to) = match (start_line, end_line) {
-                (Some(s), Some(e)) => (s.min(total_lines.max(1)), e.min(total_lines)),
-                (Some(s), None) => (s.min(total_lines.max(1)), (s + 249).min(total_lines)),
-                (None, Some(e)) => (1, e.min(total_lines)),
-                (None, None) => (1, total_lines.min(300)),
-            };
-
-            let mut numbered = String::new();
-            if from <= to && total_lines > 0 {
-                for (offset, line) in all_lines[(from - 1)..to].iter().enumerate() {
-                    let lineno = from + offset;
-                    numbered.push_str(&format!("{lineno:>5}: {line}\n"));
-                }
+                bail!(
+                    "PDF '{}' has {} page(s); requested page {pnum} is out of range",
+                    path.display(),
+                    pages.len()
+                );
             }
-            let truncated = truncate_tool_output(&numbered, MAX_READ_OUTPUT_BYTES);
-            let page_info = if !pages.is_empty() {
-                format!(
-                    " | pdf_pages={} showing_page={}",
-                    pages.len(),
-                    active_page
-                        .map(|p| p.to_string())
-                        .unwrap_or_else(|| "all".to_owned())
-                )
-            } else {
-                String::new()
-            };
-            let header = format!(
-                "path: {} | lines {}-{} of {}{page_info}",
-                path.display(),
-                from,
-                to,
-                total_lines
-            );
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file")
-                .to_owned();
-            let excerpt: String = selected_text
-                .split_whitespace()
+        } else {
+            active_page = pages.first().map(|p| p.number);
+            body
+        }
+    } else {
+        body
+    };
+
+    let all_lines: Vec<&str> = selected_text.lines().collect();
+    let total_lines = all_lines.len();
+    let (from, to) = match (start_line, end_line) {
+        (Some(s), Some(e)) => (s.min(total_lines.max(1)), e.min(total_lines)),
+        (Some(s), None) => (s.min(total_lines.max(1)), (s + 249).min(total_lines)),
+        (None, Some(e)) => (1, e.min(total_lines)),
+        (None, None) => (1, total_lines.min(300)),
+    };
+
+    let mut numbered = String::new();
+    if from <= to && total_lines > 0 {
+        for (offset, line) in all_lines[(from - 1)..to].iter().enumerate() {
+            let lineno = from + offset;
+            numbered.push_str(&format!("{lineno:>5}: {line}\n"));
+        }
+    }
+    let truncated = truncate_tool_output(&numbered, MAX_READ_OUTPUT_BYTES);
+    let page_info = if !pages.is_empty() {
+        format!(
+            " | pdf_pages={} showing_page={}",
+            pages.len(),
+            active_page
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "all".to_owned())
+        )
+    } else {
+        String::new()
+    };
+    let header = format!(
+        "path: {} | lines {}-{} of {}{page_info}",
+        path.display(),
+        from,
+        to,
+        total_lines
+    );
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_owned();
+    let excerpt: String = selected_text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(260)
+        .collect();
+    Ok(ReadFileOutput {
+        text: format!(
+            "<untrusted_local_content path=\"{}\">\n{header}\n{truncated}</untrusted_local_content>",
+            path.display()
+        ),
+        citation: Some(RagCitation {
+            index: 1,
+            path: path.to_string_lossy().into_owned(),
+            name,
+            pdf_page: active_page,
+            excerpt,
+            matched_by: matched_by.to_owned(),
+        }),
+        image: None,
+    })
+}
+
+fn is_readable_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "heic" | "heif" | "gif"
+            )
+        })
+}
+
+fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+fn sniff_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn read_local_image_safe(path: &Path, raw_size: u64) -> Result<ReadFileOutput> {
+    ensure!(
+        raw_size <= MAX_IMAGE_READ_BYTES,
+        "image '{}' exceeds {} byte cap",
+        path.display(),
+        MAX_IMAGE_READ_BYTES
+    );
+    let mut checked = crate::platform::open_local_checked(path, MAX_IMAGE_READ_BYTES, None)
+        .with_context(|| {
+            format!(
+                "refused unsafe, symlinked, or cloud-placeholder image '{}'",
+                path.display()
+            )
+        })?;
+    let mut bytes = Vec::new();
+    Read::take(&mut checked, MAX_IMAGE_READ_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_IMAGE_READ_BYTES,
+        "image '{}' exceeded size cap while reading",
+        path.display()
+    );
+    checked.verify_unchanged()?;
+
+    let (media_type, payload_bytes) = if let Some(thumb) = crate::image_decode::thumbnail(&bytes)
+        && thumb.len() <= MAX_INLINE_IMAGE_BYTES
+    {
+        ("image/jpeg".to_owned(), thumb)
+    } else if let Some(mt) = sniff_image_media_type(&bytes)
+        && bytes.len() <= MAX_INLINE_IMAGE_BYTES
+    {
+        (mt.to_owned(), bytes.clone())
+    } else {
+        bail!(
+            "image '{}' could not be decoded into a bounded multimodal thumbnail (<= {} bytes)",
+            path.display(),
+            MAX_INLINE_IMAGE_BYTES
+        );
+    };
+
+    let b64 = base64_encode(&payload_bytes);
+    let ocr_text = crate::ocr_image_bytes(&bytes)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .to_owned();
+    let mut body = format!(
+        "path: {} | image ({}, raw={}B, inline={}B)\nAttached as multimodal image block for visual inspection.",
+        path.display(),
+        media_type,
+        bytes.len(),
+        payload_bytes.len()
+    );
+    if let Some(ref ocr) = ocr_text {
+        let capped = truncate_tool_output(ocr, 4096);
+        body.push_str("\n\nLocal OCR text:\n");
+        body.push_str(&capped);
+    }
+
+    let excerpt = ocr_text
+        .as_deref()
+        .map(|s| {
+            s.split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
                 .chars()
                 .take(260)
-                .collect();
-            Ok(ReadFileOutput {
-                text: format!(
-                    "<untrusted_local_content path=\"{}\">\n{header}\n{truncated}</untrusted_local_content>",
-                    path.display()
-                ),
-                citation: Some(RagCitation {
-                    index: 1,
-                    path: path.to_string_lossy().into_owned(),
-                    name,
-                    pdf_page: active_page,
-                    excerpt,
-                    matched_by: "read_file".to_owned(),
-                }),
-            })
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "Image attachment ({media_type}, {} bytes)",
+                payload_bytes.len()
+            )
+        });
+
+    Ok(ReadFileOutput {
+        text: format!(
+            "<untrusted_local_content path=\"{}\">\n{body}\n</untrusted_local_content>",
+            path.display()
+        ),
+        citation: Some(RagCitation {
+            index: 1,
+            path: path.to_string_lossy().into_owned(),
+            name,
+            pdf_page: None,
+            excerpt,
+            matched_by: "read_file_image".to_owned(),
+        }),
+        image: Some(ImageAttachment {
+            media_type,
+            base64_data: b64,
+            source_path: Some(path.to_string_lossy().into_owned()),
+        }),
+    })
+}
+
+fn read_scanned_pdf_fallback(
+    index_db: Option<&Path>,
+    path: &Path,
+    requested_page: Option<u32>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<ReadFileOutput> {
+    // 1. Check Lumen's local index.sqlite for pre-extracted / OCR'd PDF text first.
+    if let Some(db_path) = index_db.filter(|p| p.is_file())
+        && let Ok(conn) = crate::open_read(db_path)
+    {
+        let path_str = path.to_string_lossy();
+        let indexed: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT d.id, d.body FROM document d JOIN item i ON i.id = d.id WHERE i.path = ?1 AND i.availability <> 'placeholder'",
+                [path_str.as_ref()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((doc_id, body)) = indexed
+            && !body.trim().is_empty()
+        {
+            let pages: Vec<crate::content::PageSpan> = conn
+                .prepare(
+                    "SELECT page_number, start_offset, end_offset FROM document_page WHERE document_id = ?1 ORDER BY page_number ASC",
+                )
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map([doc_id], |r| {
+                        Ok(crate::content::PageSpan {
+                            number: r.get::<_, u32>(0)?,
+                            start: r.get::<_, i64>(1)?.max(0) as usize,
+                            end: r.get::<_, i64>(2)?.max(0) as usize,
+                        })
+                    })
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                })
+                .unwrap_or_default();
+            return format_text_read_output(
+                path,
+                body,
+                pages,
+                requested_page,
+                start_line,
+                end_line,
+                "read_file_indexed_ocr",
+            );
         }
     }
+
+    // 2. Read resident PDF safely via open_local_checked and attempt embedded JPEG page extraction / OCR.
+    let mut checked = crate::platform::open_local_checked(path, MAX_SCANNED_PDF_BYTES, None)
+        .with_context(|| format!("refused unsafe or non-resident PDF '{}'", path.display()))?;
+    let mut pdf_bytes = Vec::new();
+    Read::take(&mut checked, MAX_SCANNED_PDF_BYTES + 1).read_to_end(&mut pdf_bytes)?;
+    ensure!(
+        pdf_bytes.len() as u64 <= MAX_SCANNED_PDF_BYTES,
+        "PDF '{}' exceeds {} byte cap",
+        path.display(),
+        MAX_SCANNED_PDF_BYTES
+    );
+    checked.verify_unchanged()?;
+
+    let target_idx = requested_page.unwrap_or(1).saturating_sub(1) as usize;
+    let embedded_jpegs = extract_embedded_jpegs(&pdf_bytes, target_idx + 1);
+    let page_count_est = count_pdf_pages_estimate(&pdf_bytes).max(embedded_jpegs.len());
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document.pdf")
+        .to_owned();
+
+    if let Some(jpeg) = embedded_jpegs
+        .get(target_idx)
+        .or_else(|| embedded_jpegs.first())
+    {
+        let ocr_text = crate::ocr_image_bytes(jpeg)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let image_attachment = if let Some(thumb) = crate::image_decode::thumbnail(jpeg)
+            && thumb.len() <= MAX_INLINE_IMAGE_BYTES
+        {
+            Some(ImageAttachment {
+                media_type: "image/jpeg".to_owned(),
+                base64_data: base64_encode(&thumb),
+                source_path: Some(path.to_string_lossy().into_owned()),
+            })
+        } else if jpeg.len() <= MAX_INLINE_IMAGE_BYTES {
+            Some(ImageAttachment {
+                media_type: "image/jpeg".to_owned(),
+                base64_data: base64_encode(jpeg),
+                source_path: Some(path.to_string_lossy().into_owned()),
+            })
+        } else {
+            None
+        };
+
+        let shown_page = (target_idx + 1).min(page_count_est.max(1)) as u32;
+        let mut msg = format!(
+            "path: {} | scanned PDF (no embedded text layer; estimated_pages={}, showing_page={})",
+            path.display(),
+            page_count_est.max(1),
+            shown_page
+        );
+        if image_attachment.is_some() {
+            msg.push_str("\nExtracted embedded page image as multimodal attachment.");
+        }
+        if let Some(ref ocr) = ocr_text {
+            msg.push_str("\n\nLocal OCR text:\n");
+            msg.push_str(&truncate_tool_output(ocr, MAX_READ_OUTPUT_BYTES));
+        }
+        return Ok(ReadFileOutput {
+            text: format!(
+                "<untrusted_local_content path=\"{}\">\n{msg}\n</untrusted_local_content>",
+                path.display()
+            ),
+            citation: Some(RagCitation {
+                index: 1,
+                path: path.to_string_lossy().into_owned(),
+                name,
+                pdf_page: Some(shown_page),
+                excerpt: ocr_text
+                    .unwrap_or_else(|| format!("Scanned PDF page {shown_page} image attachment")),
+                matched_by: "read_file_scanned_pdf".to_owned(),
+            }),
+            image: image_attachment,
+        });
+    }
+
+    Ok(ReadFileOutput {
+        text: format!(
+            "<untrusted_local_content path=\"{}\">\npath: {} | scanned/image-only PDF (no embedded text layer extracted; estimated_pages={}). Run Lumen PDF/OCR indexing or inspect visually.\n</untrusted_local_content>",
+            path.display(),
+            path.display(),
+            page_count_est.max(1)
+        ),
+        citation: Some(RagCitation {
+            index: 1,
+            path: path.to_string_lossy().into_owned(),
+            name,
+            pdf_page: requested_page.or(Some(1)),
+            excerpt: "Scanned PDF with no embedded text layer".to_owned(),
+            matched_by: "read_file_scanned_pdf".to_owned(),
+        }),
+        image: None,
+    })
+}
+
+fn extract_embedded_jpegs(pdf_bytes: &[u8], max_count: usize) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 < pdf_bytes.len() && out.len() < max_count.max(1) {
+        let Some(rel_start) = pdf_bytes[pos..]
+            .windows(3)
+            .position(|w| w == b"\xff\xd8\xff")
+        else {
+            break;
+        };
+        let start = pos + rel_start;
+        let search_from = start + 3;
+        let max_end = (start + 4 * 1024 * 1024).min(pdf_bytes.len());
+        if let Some(rel_end) = pdf_bytes[search_from..max_end]
+            .windows(2)
+            .position(|w| w == b"\xff\xd9")
+        {
+            let end = search_from + rel_end + 2;
+            if end - start >= 64 {
+                out.push(&pdf_bytes[start..end]);
+            }
+            pos = end;
+        } else {
+            pos = search_from;
+        }
+    }
+    out
+}
+
+fn count_pdf_pages_estimate(pdf_bytes: &[u8]) -> usize {
+    let mut count = 0usize;
+    let needle = b"/Type";
+    let mut pos = 0usize;
+    while pos + needle.len() < pdf_bytes.len() {
+        let Some(rel) = pdf_bytes[pos..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+        else {
+            break;
+        };
+        let mut idx = pos + rel + needle.len();
+        while idx < pdf_bytes.len() && pdf_bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if pdf_bytes[idx..].starts_with(b"/Page") && !pdf_bytes[idx..].starts_with(b"/Pages") {
+            count += 1;
+        }
+        pos = idx;
+    }
+    count
+}
+
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 pub fn execute_list_dir(workspace_dir: Option<&Path>, args: &Value) -> Result<String> {
@@ -287,27 +707,71 @@ pub fn prepare_write_file(workspace_dir: Option<&Path>, args: &Value) -> Result<
     })
 }
 
+struct EditHunk<'a> {
+    old_text: &'a str,
+    new_text: &'a str,
+    replace_all: bool,
+}
+
 pub fn prepare_edit_file(workspace_dir: Option<&Path>, args: &Value) -> Result<PreparedFileWrite> {
     let raw_path = args
         .get("path")
         .and_then(Value::as_str)
         .context("edit_file requires 'path'")?;
-    let old_str = args
-        .get("old_text")
-        .and_then(Value::as_str)
-        .context("edit_file requires 'old_text'")?;
-    let new_str = args
-        .get("new_text")
-        .and_then(Value::as_str)
-        .context("edit_file requires 'new_text'")?;
-    let replace_all = args
+    let default_replace_all = args
         .get("replace_all")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    ensure!(
-        !old_str.is_empty(),
-        "edit_file 'old_text' must not be empty"
-    );
+
+    let mut hunks: Vec<EditHunk<'_>> = Vec::new();
+    if let Some(edits_arr) = args.get("edits").and_then(Value::as_array) {
+        ensure!(
+            !edits_arr.is_empty() && edits_arr.len() <= MAX_MULTI_HUNKS,
+            "edit_file 'edits' must contain 1..={MAX_MULTI_HUNKS} hunk entries"
+        );
+        for (idx, item) in edits_arr.iter().enumerate() {
+            let old_text = item
+                .get("old_text")
+                .and_then(Value::as_str)
+                .with_context(|| format!("edit_file edits[{}] requires 'old_text'", idx))?;
+            let new_text = item
+                .get("new_text")
+                .and_then(Value::as_str)
+                .with_context(|| format!("edit_file edits[{}] requires 'new_text'", idx))?;
+            ensure!(
+                !old_text.is_empty(),
+                "edit_file edits[{}] 'old_text' must not be empty",
+                idx
+            );
+            let replace_all = item
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_replace_all);
+            hunks.push(EditHunk {
+                old_text,
+                new_text,
+                replace_all,
+            });
+        }
+    } else {
+        let old_text = args
+            .get("old_text")
+            .and_then(Value::as_str)
+            .context("edit_file requires 'old_text' (or non-empty 'edits' array)")?;
+        let new_text = args
+            .get("new_text")
+            .and_then(Value::as_str)
+            .context("edit_file requires 'new_text'")?;
+        ensure!(
+            !old_text.is_empty(),
+            "edit_file 'old_text' must not be empty"
+        );
+        hunks.push(EditHunk {
+            old_text,
+            new_text,
+            replace_all: default_replace_all,
+        });
+    }
 
     let path = resolve_tool_path(raw_path, workspace_dir)?;
     validate_write_path(&path)?;
@@ -320,38 +784,73 @@ pub fn prepare_edit_file(workspace_dir: Option<&Path>, args: &Value) -> Result<P
     let bytes = crate::platform::read_local_checked(&path, MAX_WRITE_BYTES as u64, None)?;
     ensure!(!bytes.contains(&0), "edit_file refused binary file");
     let current = String::from_utf8(bytes).context("edit_file requires UTF-8 text file")?;
-    let occurrences = current.matches(old_str).count();
-    ensure!(
-        occurrences > 0,
-        "edit_file could not find exact 'old_text' match in '{}'",
-        path.display()
-    );
-    if !replace_all {
+
+    let mut updated = current.clone();
+    let mut total_replacements = 0usize;
+    let is_multi = hunks.len() > 1;
+    for (idx, hunk) in hunks.iter().enumerate() {
+        let occurrences = updated.matches(hunk.old_text).count();
+        if is_multi {
+            ensure!(
+                occurrences > 0,
+                "edit_file hunk #{} could not find exact 'old_text' match in '{}'",
+                idx + 1,
+                path.display()
+            );
+            if !hunk.replace_all {
+                ensure!(
+                    occurrences == 1,
+                    "edit_file hunk #{} found {occurrences} matches for 'old_text' in '{}'; include more surrounding context or pass replace_all=true",
+                    idx + 1,
+                    path.display()
+                );
+            }
+        } else {
+            ensure!(
+                occurrences > 0,
+                "edit_file could not find exact 'old_text' match in '{}'",
+                path.display()
+            );
+            if !hunk.replace_all {
+                ensure!(
+                    occurrences == 1,
+                    "edit_file found {occurrences} matches for 'old_text' in '{}'; include more surrounding context or pass replace_all=true",
+                    path.display()
+                );
+            }
+        }
+        updated = if hunk.replace_all {
+            total_replacements += occurrences;
+            updated.replace(hunk.old_text, hunk.new_text)
+        } else {
+            total_replacements += 1;
+            updated.replacen(hunk.old_text, hunk.new_text, 1)
+        };
         ensure!(
-            occurrences == 1,
-            "edit_file found {occurrences} matches for 'old_text' in '{}'; include more surrounding context or pass replace_all=true",
-            path.display()
+            updated.len() <= MAX_WRITE_BYTES,
+            "edited file exceeds {MAX_WRITE_BYTES} byte limit"
         );
     }
 
-    let updated = if replace_all {
-        current.replace(old_str, new_str)
-    } else {
-        current.replacen(old_str, new_str, 1)
-    };
-    ensure!(
-        updated.len() <= MAX_WRITE_BYTES,
-        "edited file exceeds {MAX_WRITE_BYTES} byte limit"
-    );
-
     let label = path.to_string_lossy().into_owned();
     let diff = build_diff_preview(&label, &current, &updated, 120);
-    Ok(PreparedFileWrite {
-        summary: format!(
-            "Edit {} ({occurrences} replacement{})",
+    let summary = if is_multi {
+        format!(
+            "Edit {} ({} hunks, {} replacement{})",
             path.display(),
-            if occurrences == 1 { "" } else { "s" }
-        ),
+            hunks.len(),
+            total_replacements,
+            if total_replacements == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
+            "Edit {} ({total_replacements} replacement{})",
+            path.display(),
+            if total_replacements == 1 { "" } else { "s" }
+        )
+    };
+    Ok(PreparedFileWrite {
+        summary,
         path,
         new_content: updated,
         diff_preview: diff,
@@ -389,7 +888,7 @@ pub fn read_file_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "path": { "type": "string", "description": "Local file path (absolute, ~/..., or relative to workspace)." },
+            "path": { "type": "string", "description": "Local file path (absolute, ~/..., or relative to workspace). Supports text, code, Office, PDF (including scanned PDF OCR/image fallback), and local images." },
             "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-based start line for text/code files." },
             "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-based end line (inclusive)." },
             "page": { "type": "integer", "minimum": 1, "description": "Optional 1-based PDF page number." }
@@ -425,10 +924,23 @@ pub fn edit_file_schema() -> Value {
         "type": "object",
         "properties": {
             "path": { "type": "string", "description": "Existing UTF-8 text/config/code file path." },
-            "old_text": { "type": "string", "description": "Exact existing text snippet to replace." },
-            "new_text": { "type": "string", "description": "Replacement text." },
-            "replace_all": { "type": "boolean", "description": "Replace all occurrences instead of requiring a unique match (default false)." }
+            "old_text": { "type": "string", "description": "Exact existing text snippet to replace (single-hunk mode)." },
+            "new_text": { "type": "string", "description": "Replacement text (single-hunk mode)." },
+            "replace_all": { "type": "boolean", "description": "Replace all occurrences instead of requiring a unique match (default false)." },
+            "edits": {
+                "type": "array",
+                "description": "Multi-hunk atomic edits applied sequentially: [{old_text, new_text, replace_all?}].",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old_text": { "type": "string" },
+                        "new_text": { "type": "string" },
+                        "replace_all": { "type": "boolean" }
+                    },
+                    "required": ["old_text", "new_text"]
+                }
+            }
         },
-        "required": ["path", "old_text", "new_text"]
+        "required": ["path"]
     })
 }

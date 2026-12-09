@@ -1,6 +1,7 @@
 //! Embedded static frontend assets served over `UI_ORIGIN`.
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
+const TOKENS_CSS: &str = include_str!("../ui/tokens.css");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
 const I18N_JS: &str = include_str!("../ui/i18n.js");
 const APP_JS: &str = include_str!("../ui/app.js");
@@ -28,6 +29,7 @@ pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     let normalized = path_only.trim_start_matches('/');
     match normalized {
         "" | "index.html" => Some(("text/html; charset=utf-8", INDEX_HTML.as_bytes())),
+        "tokens.css" => Some(("text/css; charset=utf-8", TOKENS_CSS.as_bytes())),
         "styles.css" => Some(("text/css; charset=utf-8", STYLES_CSS.as_bytes())),
         "i18n.js" => Some(("text/javascript; charset=utf-8", I18N_JS.as_bytes())),
         "app.js" => Some(("text/javascript; charset=utf-8", APP_JS.as_bytes())),
@@ -101,6 +103,11 @@ mod tests {
             serve_ui_asset("/index.html?v=1").expect("index.html resolves");
         assert_eq!(index_mime, html_mime);
         assert_eq!(index_bytes, html_bytes);
+
+        let (tokens_mime, tokens_bytes) =
+            serve_ui_asset("/tokens.css").expect("tokens.css resolves");
+        assert_eq!(tokens_mime, "text/css; charset=utf-8");
+        assert!(!tokens_bytes.is_empty());
 
         let (css_mime, css_bytes) = serve_ui_asset("/styles.css").expect("styles.css resolves");
         assert_eq!(css_mime, "text/css; charset=utf-8");
@@ -182,6 +189,10 @@ mod tests {
             assert!(html.contains("http-equiv=\"Content-Security-Policy\""));
             assert!(html.contains(csp), "{name} missing strict CSP");
             assert!(
+                html.contains("<link rel=\"stylesheet\" href=\"tokens.css\" />"),
+                "{name} missing shared tokens.css stylesheet link"
+            );
+            assert!(
                 html.contains(&format!("<link rel=\"stylesheet\" href=\"{css_href}\" />")),
                 "{name} missing local stylesheet link"
             );
@@ -199,6 +210,7 @@ mod tests {
         }
 
         for (name, css) in [
+            ("tokens.css", TOKENS_CSS),
             ("styles.css", STYLES_CSS),
             ("settings.css", SETTINGS_CSS),
             ("preview.css", PREVIEW_CSS),
@@ -435,5 +447,7 @@ mod tests {
         assert!(STYLES_CSS.contains(".main-body.is-context-open > :not(.context-overlay)"));
         assert!(APP_JS.contains("is-context-open"));
         assert!(SETTINGS_CSS.contains("html.backdrop-active"));
+        assert!(AGENT_CSS.contains("html.backdrop-active"));
+        assert!(AGENT_JS.contains("backdrop-active"));
     }
 }

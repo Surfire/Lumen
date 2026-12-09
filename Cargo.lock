@@ -292,18 +292,51 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "0.10.0-rc.1"
+version = "0.10.0-rc.2"
 dependencies = [
  "anyhow",
  "clap",
  "flate2",
  "libc",
+ "lumen-domain",
+ "lumen-net",
+ "lumen-preview",
  "quick-xml",
  "rusqlite",
  "serde",
  "serde_json",
  "unicode-normalization",
  "windows",
+ "zip",
+]
+
+[[package]]
+name = "lumen-domain"
+version = "0.10.0-rc.1"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "lumen-net"
+version = "0.10.0-rc.1"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lumen-preview"
+version = "0.10.0-rc.1"
+dependencies = [
+ "anyhow",
+ "quick-xml",
+ "serde",
+ "serde_json",
  "zip",
 ]
 

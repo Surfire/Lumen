@@ -29,6 +29,10 @@ mod semantic;
 mod vector;
 mod watch;
 
+pub use lumen_domain as domain;
+pub use lumen_net as net;
+pub use lumen_preview as preview;
+
 pub use content::{
     ContentBatch, apply_content_scope, apply_content_scope_with_filter,
     apply_content_scope_with_image_ocr, index_content, preview_content_scope,
@@ -48,6 +52,7 @@ pub use local_openai::{
     LocalOpenAiConfig, LocalOpenAiWorker, ValidatedEndpoint, validate_loopback_url,
 };
 pub use model::{Model, ModelBackend};
+pub use name_fast::NameIndexStats;
 pub(crate) use name_fast::bucket_generation;
 pub use platform::{
     MemoryTier, effective_memory_gib, idle_matrix_ttl, low_power_mode, memory_tier,
@@ -119,6 +124,16 @@ pub fn ocr_image_bytes(bytes: &[u8]) -> Result<String> {
         let _ = bytes;
         bail!("Windows OCR requires Windows")
     }
+}
+
+/// Safely decode an `.xlsx` workbook byte slice into its preview JSON payload
+/// (`{"sheets":[{"name":...,"rows":...,"truncated":...}]}`) using `lumen-preview`,
+/// without requiring an `unsafe` C FFI round-trip.
+pub fn preview_xlsx_json(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || (bytes.len() as u64) > crate::docx::MAX_ARCHIVE {
+        return None;
+    }
+    lumen_preview::extract_xlsx_preview_json(bytes).ok()
 }
 
 pub fn standard_database() -> PathBuf {
@@ -882,11 +897,13 @@ fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Optio
     conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
     conn.pragma_update(None, "journal_size_limit", 67_108_864)?;
     conn.pragma_update(None, "cache_size", -16_000)?;
+    let _ = conn.pragma_update(None, "mmap_size", 67_108_864_i64);
     match catalog_schema(&conn)? {
         (DATABASE_APPLICATION_ID, SCHEMA_VERSION) => {
             if !name_fast::has_mtime(&conn)?
                 || !name_fast::has_generation_buckets(&conn)?
                 || !name_fast::has_item_size(&conn)?
+                || !name_fast::has_item_delta(&conn)?
             {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let added_mtime = if !name_fast::has_mtime(&tx)? {
@@ -903,7 +920,11 @@ fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Optio
                 } else {
                     false
                 };
-                if added_mtime || added_size || !name_fast::has_generation_buckets(&tx)? {
+                if added_mtime
+                    || added_size
+                    || !name_fast::has_generation_buckets(&tx)?
+                    || !name_fast::has_item_delta(&tx)?
+                {
                     name_fast::install_generation(&tx)?;
                     tx.commit()?;
                 }
@@ -1010,6 +1031,7 @@ pub fn open_read(path: &Path) -> Result<Connection> {
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(Duration::from_secs(3))?;
     connection.pragma_update(None, "cache_size", -8_000)?;
+    let _ = connection.pragma_update(None, "mmap_size", 67_108_864_i64);
     let (application, version) = catalog_schema(&connection)?;
     if application != DATABASE_APPLICATION_ID
         || (version != SCHEMA_VERSION && !LEGACY_SCHEMA_VERSIONS.contains(&version))
@@ -1556,6 +1578,10 @@ impl SearchSession {
         }
     }
 
+    pub fn name_index_stats(&self) -> Option<NameIndexStats> {
+        self.names.as_ref().map(name_fast::NameFast::stats)
+    }
+
     pub fn search(&mut self, query: &str, mode: Mode, limit: usize) -> Result<Vec<Hit>> {
         let mut hits =
             search_with_names(&self.conn, query, mode, limit, None, self.names.as_mut())?;
@@ -1585,11 +1611,17 @@ fn search_with_names(
         return Ok(vec![]);
     }
     let limit = limit.clamp(1, 100);
+    let hybrid_overfetch = mode == Mode::All && model.is_some();
+    let lex_limit = if hybrid_overfetch {
+        limit.saturating_mul(2).clamp(limit, 100)
+    } else {
+        limit
+    };
     let terms = query::Terms::parse(&q);
     let run = |snapshot: &Connection| -> Result<(Option<i64>, Vec<Hit>)> {
         let cached = if matches!(mode, Mode::Name | Mode::All) {
             match names {
-                Some(names) => names.search(snapshot, &q, terms.as_ref(), limit)?,
+                Some(names) => names.search(snapshot, &q, terms.as_ref(), lex_limit)?,
                 None => None,
             }
         } else {
@@ -1601,24 +1633,26 @@ fn search_with_names(
             let mut hits = if mode == Mode::Name && cached_names.is_some() {
                 cached_names.unwrap_or_default()
             } else if mode != Mode::Semantic {
-                query::search(snapshot, terms, mode, limit, cached_names)?
+                query::search(snapshot, terms, mode, lex_limit, cached_names)?
             } else {
                 Vec::new()
             };
             if terms.permits_semantic() {
                 append_semantic_hits(snapshot, query, mode, limit, model, &mut hits)?;
+            } else {
+                hits.truncate(limit);
             }
             return Ok((generation, hits));
         }
         let (version, mut hits) = cached.map_or((None, Vec::new()), |(v, hits)| (Some(v), hits));
         if version.is_none() && matches!(mode, Mode::Name | Mode::All) {
-            hits = name_fast::search_disk(snapshot, &q, limit)?;
+            hits = name_fast::search_disk(snapshot, &q, lex_limit)?;
         }
         let mut seen = std::collections::HashSet::new();
-        if mode == Mode::All && hits.len() < limit {
+        if mode == Mode::All && hits.len() < lex_limit {
             seen.extend(hits.iter().map(|hit| hit.path.clone()));
         }
-        if matches!(mode, Mode::Text | Mode::All) && hits.len() < limit
+        if matches!(mode, Mode::Text | Mode::All) && hits.len() < lex_limit
             // The short-text query can drive the join in item path order. An
             // empty document table should not lead to a catalog-wide pass.
             && (q.chars().count() >= 3 || snapshot.prepare_cached(
@@ -1641,7 +1675,7 @@ fn search_with_names(
                 )
             };
             let mut stmt = snapshot.prepare_cached(&sql)?;
-            let rows = stmt.query_map(params![fts_phrase(&q), q, limit as i64], |r| {
+            let rows = stmt.query_map(params![fts_phrase(&q), q, lex_limit as i64], |r| {
                 let mut h = row_hit(r, "text")?;
                 let text: String = r.get(4)?;
                 h.document_stamp = read_document_stamp(r)?;
@@ -1663,12 +1697,13 @@ fn search_with_names(
                 if seen.insert(h.path.clone()) {
                     hits.push(h);
                 }
-                if hits.len() == limit {
+                if hits.len() == lex_limit {
                     break;
                 }
             }
         }
         append_semantic_hits(snapshot, query, mode, limit, model, &mut hits)?;
+        hits.truncate(limit);
         Ok((version, hits))
     };
     let (version, hits) = if matches!(mode, Mode::All | Mode::Text) {
@@ -1686,6 +1721,19 @@ fn search_with_names(
     Ok(hits)
 }
 
+fn is_exact_filename_hit(hit: &Hit, q_norm: &str) -> bool {
+    if hit.matched_by != "name" || q_norm.is_empty() {
+        return false;
+    }
+    if norm(&hit.name) == q_norm {
+        return true;
+    }
+    Path::new(&hit.name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| !stem.is_empty() && norm(stem) == q_norm)
+}
+
 fn append_semantic_hits(
     conn: &Connection,
     query: &str,
@@ -1694,10 +1742,19 @@ fn append_semantic_hits(
     model: Option<ModelBackend<'_>>,
     hits: &mut Vec<Hit>,
 ) -> Result<()> {
-    if !matches!(mode, Mode::Semantic | Mode::All) || hits.len() >= limit {
+    if !matches!(mode, Mode::Semantic | Mode::All) {
         return Ok(());
     }
-    if let Some(model) = model {
+    let Some(model) = model else {
+        if mode == Mode::Semantic {
+            bail!("semantic mode requires a local model helper");
+        }
+        return Ok(());
+    };
+    if mode == Mode::Semantic {
+        if hits.len() >= limit {
+            return Ok(());
+        }
         let mut seen: std::collections::HashSet<_> =
             hits.iter().map(|hit| hit.path.clone()).collect();
         for hit in semantic::search(conn, query, limit, model)? {
@@ -1708,9 +1765,73 @@ fn append_semantic_hits(
                 break;
             }
         }
-    } else if mode == Mode::Semantic {
-        bail!("semantic mode requires a local model helper");
+        return Ok(());
     }
+
+    // Mode::All with an active semantic model: fuse lexical and dense semantic hits
+    // via Reciprocal Rank Fusion (`semantic::fuse_hybrid_rrf`) even when lexical hits
+    // already fill `limit`, while keeping exact filename matches pinned at the top.
+    let sem_limit = limit.saturating_mul(2).clamp(limit, 100);
+    let semantic_hits = semantic::search(conn, query, sem_limit, model)?;
+    if semantic_hits.is_empty() {
+        hits.truncate(limit);
+        return Ok(());
+    }
+    if hits.is_empty() {
+        *hits = semantic_hits;
+        hits.truncate(limit);
+        return Ok(());
+    }
+
+    let q_norm = norm(query.trim());
+    let lexical = std::mem::take(hits);
+    let mut pinned_exact = Vec::new();
+    let mut rest_lexical = Vec::with_capacity(lexical.len());
+    for hit in lexical {
+        if is_exact_filename_hit(&hit, &q_norm) {
+            pinned_exact.push(hit);
+        } else {
+            rest_lexical.push(hit);
+        }
+    }
+
+    if pinned_exact.is_empty() {
+        *hits =
+            semantic::fuse_hybrid_rrf(rest_lexical, semantic_hits, limit, semantic::DEFAULT_RRF_K);
+        return Ok(());
+    }
+
+    let mut pinned_index = std::collections::HashMap::with_capacity(pinned_exact.len());
+    for (idx, hit) in pinned_exact.iter().enumerate() {
+        pinned_index.insert(hit.path.clone(), idx);
+    }
+    let mut rest_semantic = Vec::with_capacity(semantic_hits.len());
+    for sem in semantic_hits {
+        if let Some(&idx) = pinned_index.get(&sem.path) {
+            let pinned = &mut pinned_exact[idx];
+            if pinned.snippet.is_none() {
+                pinned.snippet = sem.snippet;
+            }
+            if pinned.pdf_page.is_none() {
+                pinned.pdf_page = sem.pdf_page;
+            }
+        } else {
+            rest_semantic.push(sem);
+        }
+    }
+
+    pinned_exact.truncate(limit);
+    let remaining = limit.saturating_sub(pinned_exact.len());
+    if remaining > 0 {
+        let fused = semantic::fuse_hybrid_rrf(
+            rest_lexical,
+            rest_semantic,
+            remaining,
+            semantic::DEFAULT_RRF_K,
+        );
+        pinned_exact.extend(fused);
+    }
+    *hits = pinned_exact;
     Ok(())
 }
 

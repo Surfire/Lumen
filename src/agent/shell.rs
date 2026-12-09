@@ -111,31 +111,46 @@ where
         reader.map(|mut r| {
             thread::spawn(move || {
                 let mut buf = [0u8; 4096];
+                let mut decoder = Utf8StreamDecoder::new();
+                let emit_chunk = |text: &str| {
+                    if text.is_empty() {
+                        return;
+                    }
+                    callback(text);
+                    let mut guard = captured.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.0.len() < MAX_CAPTURED_BYTES {
+                        let remaining = MAX_CAPTURED_BYTES - guard.0.len();
+                        if text.len() <= remaining {
+                            guard.0.push_str(text);
+                        } else {
+                            let mut cut = remaining;
+                            while cut > 0 && !text.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            guard.0.push_str(&text[..cut]);
+                            guard.1 = true;
+                        }
+                    } else {
+                        guard.1 = true;
+                    }
+                };
                 loop {
                     match r.read(&mut buf) {
-                        Ok(0) => break,
+                        Ok(0) => {
+                            let tail = decoder.finish();
+                            emit_chunk(&tail);
+                            break;
+                        }
                         Ok(n) => {
-                            let text = String::from_utf8_lossy(&buf[..n]);
-                            callback(&text);
-                            let mut guard = captured.lock().unwrap_or_else(|e| e.into_inner());
-                            if guard.0.len() < MAX_CAPTURED_BYTES {
-                                let remaining = MAX_CAPTURED_BYTES - guard.0.len();
-                                if text.len() <= remaining {
-                                    guard.0.push_str(&text);
-                                } else {
-                                    let mut cut = remaining;
-                                    while cut > 0 && !text.is_char_boundary(cut) {
-                                        cut -= 1;
-                                    }
-                                    guard.0.push_str(&text[..cut]);
-                                    guard.1 = true;
-                                }
-                            } else {
-                                guard.1 = true;
-                            }
+                            let text = decoder.push(&buf[..n]);
+                            emit_chunk(&text);
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+                        Err(_) => {
+                            let tail = decoder.finish();
+                            emit_chunk(&tail);
+                            break;
+                        }
                     }
                 }
             })
@@ -262,7 +277,72 @@ fn build_platform_shell(command: &str, cwd: &Path) -> Command {
     }
 }
 
-fn terminate_process_tree(pid: u32, child: &mut std::process::Child) {
+/// Incremental UTF-8 decoder that carries incomplete trailing multi-byte sequences
+/// (1..=3 bytes) across fixed-size pipe reads so CJK/emoji output never splits into U+FFFD.
+#[derive(Default)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        let mut combined;
+        let data: &[u8] = if self.pending.is_empty() {
+            chunk
+        } else {
+            combined = std::mem::take(&mut self.pending);
+            combined.extend_from_slice(chunk);
+            &combined
+        };
+        let mut out = String::with_capacity(data.len());
+        let mut offset = 0usize;
+        while offset < data.len() {
+            match std::str::from_utf8(&data[offset..]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        // SAFETY: `from_utf8` verified `data[offset..offset + valid_len]` is valid UTF-8.
+                        out.push_str(
+                            std::str::from_utf8(&data[offset..offset + valid_len])
+                                .unwrap_or_default(),
+                        );
+                    }
+                    offset += valid_len;
+                    if let Some(bad_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        offset += bad_len;
+                    } else {
+                        // Incomplete trailing multi-byte UTF-8 sequence: carry into next read.
+                        self.pending.extend_from_slice(&data[offset..]);
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let rem = std::mem::take(&mut self.pending);
+        String::from_utf8_lossy(&rem).into_owned()
+    }
+}
+
+pub(crate) fn terminate_process_tree(pid: u32, child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pgid = -(pid as libc::pid_t);
@@ -291,7 +371,7 @@ fn terminate_process_tree(pid: u32, child: &mut std::process::Child) {
 }
 
 #[cfg(windows)]
-mod win_job {
+pub(crate) mod win_job {
     use std::{
         ffi::c_void,
         mem::{size_of, zeroed},

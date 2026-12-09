@@ -82,15 +82,16 @@ def check_preflight(version: str, expected_build: str | None) -> list[str]:
 
     # Build number parity between macOS Info.plist and Windows fallback build number
     mac_build = m_mac_build.group(1) if m_mac_build else None
-    shell_rs = read_text("windows/src/shell.rs")
+    shell_rel = "windows/src/shell/state.rs" if (ROOT / "windows/src/shell/state.rs").exists() else "windows/src/shell.rs"
+    shell_rs = read_text(shell_rel)
     m_win_build = re.search(r'option_env!\("LUMEN_BUILD_NUMBER"\)\s*\.unwrap_or\("(\d+)"\)', shell_rs)
     win_build = m_win_build.group(1) if m_win_build else None
     expect(mac_build is not None and mac_build.isdigit(), f"Invalid CFBundleVersion in scripts/build-app.sh: {mac_build}")
-    expect(win_build is not None, "Could not locate LUMEN_BUILD_NUMBER fallback in windows/src/shell.rs")
+    expect(win_build is not None, f"Could not locate LUMEN_BUILD_NUMBER fallback in {shell_rel}")
     if mac_build and win_build:
         expect(
             mac_build == win_build,
-            f"Build number mismatch: scripts/build-app.sh={mac_build} vs windows/src/shell.rs={win_build}",
+            f"Build number mismatch: scripts/build-app.sh={mac_build} vs {shell_rel}={win_build}",
         )
     if expected_build is not None:
         expect(mac_build == expected_build, f"Expected build {expected_build}, found {mac_build}")
@@ -116,7 +117,14 @@ def check_preflight(version: str, expected_build: str | None) -> list[str]:
         exists = (ROOT / "site" / rel).exists() or (ROOT / rel).exists()
         expect(exists, f"Broken website asset reference in site/index.html: {ref}")
 
-    for js_file in ("site/app.js", "windows/ui/app.js"):
+    for js_file in (
+        "site/app.js",
+        "windows/ui/app.js",
+        "windows/ui/agent.js",
+        "windows/ui/settings.js",
+        "windows/ui/preview.js",
+        "windows/ui/i18n.js",
+    ):
         rc, out = run_cmd(["node", "--check", js_file])
         expect(rc == 0, f"JS syntax check failed for {js_file}: {out}")
 

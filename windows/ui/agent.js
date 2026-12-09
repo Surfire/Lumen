@@ -4,8 +4,10 @@
   const state = {
     locale: "en",
     darkMode: false,
+    backdropActive: false,
     sessions: [],
     activeSessionId: null,
+    activeRunSessionId: null,
     messages: [],
     toolRuns: [],
     workspaceDir: "",
@@ -26,6 +28,81 @@
     nextRpcId: 1,
     pendingRpcs: new Map(),
   };
+
+  let lastAppliedLocale = "";
+  let liveRenderRafId = null;
+  let timelineFrozenLayer = null;
+  let timelineLiveLayer = null;
+  let liveProcessDetails = null;
+  let liveProcessSummary = null;
+  let liveProcessBody = null;
+  let liveAssistantBubble = null;
+  let liveAssistantContent = null;
+
+  function createIconSvg(kind, extraClass) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("class", "ui-icon" + (extraClass ? " " + extraClass : ""));
+    const add = (tag, attrs) => {
+      const node = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        node.setAttribute(k, v);
+      }
+      svg.appendChild(node);
+    };
+    if (kind === "pin") {
+      add("path", {
+        d: "M9.8 2.2l4 4-1.2 1.2-.9-.3-2.5 2.5.4 1.6-1.1 1.1-2.2-2.2-3.4 3.4-.9-.9 3.4-3.4-2.2-2.2 1.1-1.1 1.6.4 2.5-2.5-.3-.9 1.7-1.7Z",
+        fill: "currentColor",
+      });
+    } else if (kind === "star-filled") {
+      add("path", {
+        d: "M8 1.6l1.9 3.85 4.25.62-3.08 3 .73 4.23L8 11.3l-3.8 2 .73-4.23-3.08-3 4.25-.62L8 1.6Z",
+        fill: "currentColor",
+      });
+    } else if (kind === "star-outline") {
+      add("path", {
+        d: "M8 2.1l1.75 3.55 3.92.57-2.84 2.77.67 3.9L8 11.05l-3.5 1.84.67-3.9-2.84-2.77 3.92-.57L8 2.1Z",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.25",
+        "stroke-linejoin": "round",
+      });
+    } else if (kind === "close") {
+      add("path", {
+        d: "M4.2 4.2l7.6 7.6m0-7.6l-7.6 7.6",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.45",
+        "stroke-linecap": "round",
+      });
+    } else if (kind === "spinner") {
+      add("circle", {
+        cx: "8",
+        cy: "8",
+        r: "5.5",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.6",
+        opacity: "0.25",
+      });
+      add("path", {
+        d: "M8 2.5A5.5 5.5 0 0 1 13.5 8",
+        fill: "none",
+        stroke: "currentColor",
+        "stroke-width": "1.6",
+        "stroke-linecap": "round",
+      });
+    } else if (kind === "sparkle") {
+      add("path", {
+        d: "M8 1.5l1.4 4.1 4.1 1.4-4.1 1.4L8 12.5l-1.4-4.1L2.5 7l4.1-1.4L8 1.5Z",
+        fill: "currentColor",
+      });
+    }
+    return svg;
+  }
 
   const dom = {
     sidebar: document.getElementById("sidebar"),
@@ -162,7 +239,7 @@
   }
 
   function renderSessions() {
-    dom.sessionList.innerHTML = "";
+    dom.sessionList.textContent = "";
     if (!state.sessions.length) {
       const empty = document.createElement("p");
       empty.className = "pane-hint";
@@ -178,7 +255,12 @@
       top.className = "session-item-top";
       const name = document.createElement("span");
       name.className = "session-name";
-      name.textContent = (s.pinned ? "📌 " : "") + s.title;
+      if (s.pinned) {
+        name.appendChild(createIconSvg("pin", "ui-icon--sm ui-icon--accent"));
+      }
+      const titleText = document.createElement("span");
+      titleText.textContent = s.title;
+      name.appendChild(titleText);
       top.appendChild(name);
 
       const actions = document.createElement("div");
@@ -186,8 +268,10 @@
 
       const pinBtn = document.createElement("button");
       pinBtn.className = "mini-btn";
-      pinBtn.textContent = s.pinned ? "★" : "☆";
+      pinBtn.type = "button";
+      pinBtn.appendChild(createIconSvg(s.pinned ? "star-filled" : "star-outline", "ui-icon--sm"));
       pinBtn.title = tKey(s.pinned ? "agent.unpin" : "agent.pin");
+      pinBtn.setAttribute("aria-label", pinBtn.title);
       pinBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
         await callRpc({ op: "set_pinned", session_id: s.id, pinned: !s.pinned });
@@ -196,8 +280,10 @@
 
       const delBtn = document.createElement("button");
       delBtn.className = "mini-btn";
-      delBtn.textContent = "✕";
+      delBtn.type = "button";
+      delBtn.appendChild(createIconSvg("close", "ui-icon--sm"));
       delBtn.title = tKey("agent.delete");
+      delBtn.setAttribute("aria-label", delBtn.title);
       delBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
         await callRpc({ op: "delete_session", session_id: s.id });
@@ -228,7 +314,7 @@
   }
 
   function renderSkills() {
-    dom.skillsList.innerHTML = "";
+    dom.skillsList.textContent = "";
     if (!state.skills.length) {
       const empty = document.createElement("p");
       empty.className = "pane-hint";
@@ -260,7 +346,7 @@
 
   function renderProviderSelect() {
     if (!dom.providerSelect) return;
-    dom.providerSelect.innerHTML = "";
+    dom.providerSelect.textContent = "";
     if (!state.providers.length) {
       const opt = document.createElement("option");
       opt.value = "";
@@ -398,6 +484,75 @@
     return cells.length >= 2 && cells.every((c) => /^:?-{3,}:?$/.test(c));
   }
 
+  const CODE_KEYWORDS = new Set([
+    "async", "await", "break", "case", "catch", "class", "const", "continue", "crate",
+    "def", "default", "defer", "del", "do", "elif", "else", "enum", "export", "extends",
+    "extern", "false", "finally", "fn", "for", "from", "func", "function", "go", "if",
+    "impl", "import", "in", "interface", "is", "lambda", "let", "loop", "match", "mod",
+    "move", "mut", "new", "nil", "none", "not", "null", "or", "package", "pass", "pub",
+    "raise", "ref", "return", "select", "self", "static", "struct", "super", "switch",
+    "then", "this", "throw", "trait", "true", "try", "type", "typeof", "undefined",
+    "unsafe", "use", "var", "void", "where", "while", "with", "yield",
+    "SELECT", "FROM", "WHERE", "INSERT", "INTO", "UPDATE", "DELETE", "JOIN", "ORDER", "GROUP", "BY", "LIMIT",
+  ]);
+
+  function appendHighlightedCode(codeEl, rawCode, lang) {
+    const text = String(rawCode || "");
+    const lowerLang = String(lang || "").trim().toLowerCase();
+    const supportsHashComment =
+      lowerLang === "py" ||
+      lowerLang === "python" ||
+      lowerLang === "sh" ||
+      lowerLang === "bash" ||
+      lowerLang === "zsh" ||
+      lowerLang === "ps1" ||
+      lowerLang === "powershell" ||
+      lowerLang === "yaml" ||
+      lowerLang === "yml" ||
+      lowerLang === "toml";
+    const tokenRe = supportsHashComment
+      ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g
+      : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+
+    let last = 0;
+    let m;
+    const frag = document.createDocumentFragment();
+    while ((m = tokenRe.exec(text)) !== null) {
+      if (m.index > last) {
+        frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+      }
+      const tok = m[0];
+      let cls = "";
+      if (tok.startsWith("//") || tok.startsWith("/*") || (supportsHashComment && tok.startsWith("#"))) {
+        cls = "tok-com";
+      } else if (tok.startsWith("\"") || tok.startsWith("'") || tok.startsWith("`")) {
+        cls = "tok-str";
+      } else if (/^\d/.test(tok)) {
+        cls = "tok-num";
+      } else if (CODE_KEYWORDS.has(tok)) {
+        cls = "tok-kw";
+      } else if (/^[A-Z][A-Za-z0-9_]*$/.test(tok)) {
+        cls = "tok-type";
+      } else if (text[tokenRe.lastIndex] === "(") {
+        cls = "tok-fn";
+      }
+
+      if (cls) {
+        const span = document.createElement("span");
+        span.className = cls;
+        span.textContent = tok;
+        frag.appendChild(span);
+      } else {
+        frag.appendChild(document.createTextNode(tok));
+      }
+      last = tokenRe.lastIndex;
+    }
+    if (last < text.length) {
+      frag.appendChild(document.createTextNode(text.slice(last)));
+    }
+    codeEl.appendChild(frag);
+  }
+
   function renderMarkdown(rawText) {
     const root = document.createElement("div");
     root.className = "md-body";
@@ -414,6 +569,7 @@
 
       // Fenced code block
       if (trimmed.startsWith("```")) {
+        const lang = trimmed.slice(3).trim().split(/\s+/)[0] || "";
         i++;
         const codeLines = [];
         while (i < lines.length && !lines[i].trim().startsWith("```")) {
@@ -421,11 +577,37 @@
           i++;
         }
         if (i < lines.length) i++;
+        const rawCode = codeLines.join("\n");
+        const wrap = document.createElement("div");
+        wrap.className = "code-block-wrap";
+        if (lang) {
+          const header = document.createElement("div");
+          header.className = "code-block-header";
+          const langLabel = document.createElement("span");
+          langLabel.className = "code-block-lang";
+          langLabel.textContent = lang;
+          header.appendChild(langLabel);
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "mini-btn";
+          copyBtn.textContent = tKey("agent.copy_reply");
+          copyBtn.addEventListener("click", () => {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(rawCode).then(() => {
+                copyBtn.textContent = tKey("agent.copied");
+                setTimeout(() => { copyBtn.textContent = tKey("agent.copy_reply"); }, 1400);
+              }).catch(() => {});
+            }
+          });
+          header.appendChild(copyBtn);
+          wrap.appendChild(header);
+        }
         const pre = document.createElement("pre");
         const code = document.createElement("code");
-        code.textContent = codeLines.join("\n");
+        appendHighlightedCode(code, rawCode, lang);
         pre.appendChild(code);
-        root.appendChild(pre);
+        wrap.appendChild(pre);
+        root.appendChild(wrap);
         continue;
       }
 
@@ -539,34 +721,44 @@
     return root;
   }
 
+  function fillProcessSummary(summary, thinkingBlocks, tools, isRunning) {
+    summary.textContent = "";
+    const toolCount = tools.length;
+    const hasThinking = thinkingBlocks.length > 0;
+    let label = "";
+    if (isRunning) {
+      summary.appendChild(createIconSvg("spinner", "ui-icon--sm ui-icon--accent ui-icon--spin"));
+      const activeTool = [...tools].reverse().find((t) => t.status === "running");
+      if (activeTool) {
+        label = tKey("agent.running_step") + " " + activeTool.tool_name + "…";
+      } else if (hasThinking) {
+        label = tKey("agent.thinking_live");
+      } else {
+        label = tKey("agent.working_live");
+      }
+    } else if (toolCount > 0 && hasThinking) {
+      label = tKey("agent.process_thinking_and_tools", { count: String(toolCount) });
+    } else if (toolCount > 0) {
+      label = tKey("agent.process_tools_only", { count: String(toolCount) });
+    } else {
+      label = tKey("agent.process_thinking_only");
+    }
+    const span = document.createElement("span");
+    span.textContent = label;
+    summary.appendChild(span);
+  }
+
   function buildProcessCard(thinkingBlocks, tools, isRunning) {
     const details = document.createElement("details");
     details.className = "process-card";
     const summary = document.createElement("summary");
     summary.className = "process-summary";
-    const toolCount = tools.length;
-    const hasThinking = thinkingBlocks.length > 0;
-    if (isRunning) {
-      const activeTool = [...tools].reverse().find((t) => t.status === "running");
-      if (activeTool) {
-        summary.textContent = "⏳ " + tKey("agent.running_step") + " " + activeTool.tool_name + "…";
-      } else if (hasThinking) {
-        summary.textContent = "⏳ " + tKey("agent.thinking_live");
-      } else {
-        summary.textContent = "⏳ " + tKey("agent.working_live");
-      }
-    } else if (toolCount > 0 && hasThinking) {
-      summary.textContent = tKey("agent.process_thinking_and_tools", { count: String(toolCount) });
-    } else if (toolCount > 0) {
-      summary.textContent = tKey("agent.process_tools_only", { count: String(toolCount) });
-    } else {
-      summary.textContent = tKey("agent.process_thinking_only");
-    }
+    fillProcessSummary(summary, thinkingBlocks, tools, isRunning);
     details.appendChild(summary);
 
     const body = document.createElement("div");
     body.className = "process-body";
-    if (hasThinking) {
+    if (thinkingBlocks.length > 0) {
       const think = document.createElement("div");
       think.className = "thinking-box";
       think.textContent = thinkingBlocks.join("\n\n");
@@ -579,12 +771,161 @@
     return details;
   }
 
-  function renderTimeline() {
-    dom.timeline.innerHTML = "";
-    const turns = groupConversationTurns(state.messages, state.toolRuns);
-    const hasLive = Boolean(
+  function ensureTimelineLayers() {
+    if (!timelineFrozenLayer || !timelineLiveLayer || timelineFrozenLayer.parentElement !== dom.timeline) {
+      dom.timeline.textContent = "";
+      timelineFrozenLayer = document.createElement("div");
+      timelineFrozenLayer.className = "timeline-frozen";
+      timelineLiveLayer = document.createElement("div");
+      timelineLiveLayer.className = "timeline-live";
+      dom.timeline.appendChild(timelineFrozenLayer);
+      dom.timeline.appendChild(timelineLiveLayer);
+      resetLiveNodes();
+    }
+  }
+
+  function resetLiveNodes() {
+    if (timelineLiveLayer) {
+      timelineLiveLayer.textContent = "";
+    }
+    liveProcessDetails = null;
+    liveProcessSummary = null;
+    liveProcessBody = null;
+    liveAssistantBubble = null;
+    liveAssistantContent = null;
+  }
+
+  function isLiveVisibleForCurrentSession() {
+    if (
+      state.activeRunId &&
+      state.activeRunSessionId &&
+      state.activeSessionId &&
+      state.activeRunSessionId !== state.activeSessionId
+    ) {
+      return false;
+    }
+    return Boolean(
       state.streamingText || state.streamingThinking || state.liveTools.length || state.activeRunId
     );
+  }
+
+  function isNearTimelineBottom() {
+    return dom.timeline.scrollHeight - dom.timeline.scrollTop - dom.timeline.clientHeight < 96;
+  }
+
+  function cancelPendingLiveRender() {
+    if (liveRenderRafId !== null) {
+      cancelAnimationFrame(liveRenderRafId);
+      liveRenderRafId = null;
+    }
+  }
+
+  function scheduleLiveRender() {
+    if (liveRenderRafId !== null) return;
+    liveRenderRafId = requestAnimationFrame(() => {
+      liveRenderRafId = null;
+      patchLiveLayer();
+    });
+  }
+
+  function patchLiveLayer() {
+    ensureTimelineLayers();
+    const shouldStick = isNearTimelineBottom();
+    const showLive = isLiveVisibleForCurrentSession();
+
+    if (!showLive) {
+      resetLiveNodes();
+      if (!timelineFrozenLayer.childNodes.length) {
+        renderFrozenTimeline();
+      }
+      return;
+    }
+
+    // Remove welcome box if streaming starts on an empty chat without wiping frozen turns
+    const welcome = timelineFrozenLayer.querySelector(".welcome-box");
+    if (welcome) {
+      welcome.remove();
+    }
+
+    const needProcess = Boolean(
+      state.streamingThinking || state.liveTools.length || (state.activeRunId && !state.streamingText)
+    );
+    if (needProcess) {
+      const liveThink = state.streamingThinking.trim() ? [state.streamingThinking.trim()] : [];
+      if (!liveProcessDetails) {
+        liveProcessDetails = document.createElement("details");
+        liveProcessDetails.className = "process-card";
+        liveProcessSummary = document.createElement("summary");
+        liveProcessSummary.className = "process-summary";
+        liveProcessBody = document.createElement("div");
+        liveProcessBody.className = "process-body";
+        liveProcessDetails.appendChild(liveProcessSummary);
+        liveProcessDetails.appendChild(liveProcessBody);
+        timelineLiveLayer.insertBefore(liveProcessDetails, timelineLiveLayer.firstChild);
+      }
+      fillProcessSummary(liveProcessSummary, liveThink, state.liveTools, Boolean(state.activeRunId));
+
+      // Incrementally patch thinking text & tool cards inside liveProcessBody (preserving <details open>)
+      let thinkBox = liveProcessBody.querySelector(".thinking-box");
+      if (liveThink.length > 0) {
+        if (!thinkBox) {
+          thinkBox = document.createElement("div");
+          thinkBox.className = "thinking-box";
+          liveProcessBody.insertBefore(thinkBox, liveProcessBody.firstChild);
+        }
+        thinkBox.textContent = liveThink.join("\n\n");
+      } else if (thinkBox) {
+        thinkBox.remove();
+      }
+
+      const existingToolCards = Array.from(liveProcessBody.querySelectorAll(".tool-card"));
+      for (let i = 0; i < state.liveTools.length; i++) {
+        const nextCard = buildToolCard(state.liveTools[i]);
+        if (i < existingToolCards.length) {
+          liveProcessBody.replaceChild(nextCard, existingToolCards[i]);
+        } else {
+          liveProcessBody.appendChild(nextCard);
+        }
+      }
+      for (let i = state.liveTools.length; i < existingToolCards.length; i++) {
+        existingToolCards[i].remove();
+      }
+    } else if (liveProcessDetails) {
+      liveProcessDetails.remove();
+      liveProcessDetails = null;
+      liveProcessSummary = null;
+      liveProcessBody = null;
+    }
+
+    if (state.streamingText) {
+      if (!liveAssistantBubble) {
+        liveAssistantBubble = buildAssistantBubble("", true);
+        liveAssistantContent = liveAssistantBubble.querySelector(".md-body");
+        timelineLiveLayer.appendChild(liveAssistantBubble);
+      }
+      const nextBody = renderMarkdown(state.streamingText);
+      if (liveAssistantContent && liveAssistantContent.parentElement === liveAssistantBubble) {
+        liveAssistantBubble.replaceChild(nextBody, liveAssistantContent);
+      } else {
+        liveAssistantBubble.appendChild(nextBody);
+      }
+      liveAssistantContent = nextBody;
+    } else if (liveAssistantBubble) {
+      liveAssistantBubble.remove();
+      liveAssistantBubble = null;
+      liveAssistantContent = null;
+    }
+
+    if (shouldStick) {
+      dom.timeline.scrollTop = dom.timeline.scrollHeight;
+    }
+  }
+
+  function renderFrozenTimeline() {
+    ensureTimelineLayers();
+    timelineFrozenLayer.textContent = "";
+    const turns = groupConversationTurns(state.messages, state.toolRuns);
+    const hasLive = isLiveVisibleForCurrentSession();
     if (!turns.length && !hasLive) {
       const box = document.createElement("div");
       box.className = "welcome-box";
@@ -604,32 +945,32 @@
       box.appendChild(h2);
       box.appendChild(p);
       box.appendChild(chips);
-      dom.timeline.appendChild(box);
+      timelineFrozenLayer.appendChild(box);
       return;
     }
 
+    const frag = document.createDocumentFragment();
     for (const turn of turns) {
       if (turn.userMessage) {
         const el = document.createElement("div");
         el.className = "msg-user";
         el.textContent = turn.userMessage.content;
-        dom.timeline.appendChild(el);
+        frag.appendChild(el);
       }
       if (turn.thinkingBlocks.length || turn.toolRuns.length) {
-        dom.timeline.appendChild(buildProcessCard(turn.thinkingBlocks, turn.toolRuns, false));
+        frag.appendChild(buildProcessCard(turn.thinkingBlocks, turn.toolRuns, false));
       }
       for (const answer of turn.finalAnswers) {
-        dom.timeline.appendChild(buildAssistantBubble(answer, false));
+        frag.appendChild(buildAssistantBubble(answer, false));
       }
     }
+    timelineFrozenLayer.appendChild(frag);
+  }
 
-    if (state.streamingThinking || state.liveTools.length || (state.activeRunId && !state.streamingText)) {
-      const liveThink = state.streamingThinking.trim() ? [state.streamingThinking.trim()] : [];
-      dom.timeline.appendChild(buildProcessCard(liveThink, state.liveTools, Boolean(state.activeRunId)));
-    }
-    if (state.streamingText) {
-      dom.timeline.appendChild(buildAssistantBubble(state.streamingText, true));
-    }
+  function renderTimeline() {
+    cancelPendingLiveRender();
+    renderFrozenTimeline();
+    patchLiveLayer();
     dom.timeline.scrollTop = dom.timeline.scrollHeight;
   }
 
@@ -639,7 +980,11 @@
     const meta = document.createElement("div");
     meta.className = "msg-meta";
     const title = document.createElement("span");
-    title.textContent = streaming ? "✦ Lumen AI …" : "✦ Lumen AI";
+    title.className = "session-name";
+    title.appendChild(createIconSvg("sparkle", "ui-icon--sm ui-icon--accent"));
+    const label = document.createElement("span");
+    label.textContent = streaming ? "Lumen AI …" : "Lumen AI";
+    title.appendChild(label);
     meta.appendChild(title);
     if (!streaming) {
       const copyBtn = document.createElement("button");
@@ -765,34 +1110,60 @@
     });
   }
 
+  function isEventForActiveRun(ev) {
+    if (!ev) return false;
+    if (ev.run_id) {
+      if (!state.activeRunId || ev.run_id !== state.activeRunId) {
+        return false;
+      }
+    }
+    if (
+      ev.session_id &&
+      state.activeRunSessionId &&
+      ev.session_id !== state.activeRunSessionId
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   function handleAgentEvent(ev) {
     if (!ev || !ev.type) return;
     switch (ev.type) {
       case "run_started":
         state.activeRunId = ev.run_id;
-        if (ev.session_id) state.activeSessionId = ev.session_id;
+        if (ev.session_id) {
+          state.activeSessionId = ev.session_id;
+          state.activeRunSessionId = ev.session_id;
+        }
         updateRunControls();
+        scheduleLiveRender();
         refreshSessions();
         break;
       case "escalated_to_window":
         state.activeRunId = ev.run_id;
         state.activeSessionId = ev.session_id;
+        state.activeRunSessionId = ev.session_id;
         state.streamingText = "";
         state.streamingThinking = "";
         state.liveTools = [];
+        resetLiveNodes();
         updateRunControls();
         selectSession(ev.session_id);
         refreshSessions();
         break;
       case "text_delta":
+        if (!isEventForActiveRun(ev)) return;
         state.streamingText += ev.delta || "";
-        renderTimeline();
+        scheduleLiveRender();
         break;
       case "thinking_delta":
+        if (!isEventForActiveRun(ev)) return;
         state.streamingThinking += ev.delta || "";
-        renderTimeline();
+        scheduleLiveRender();
         break;
       case "tool_start":
+        if (!isEventForActiveRun(ev)) return;
         if (state.streamingText.trim()) {
           if (state.streamingThinking && !state.streamingThinking.endsWith("\n")) {
             state.streamingThinking += "\n\n";
@@ -807,27 +1178,32 @@
           status: "running",
           output_summary: ev.summary || "",
         });
-        renderTimeline();
+        scheduleLiveRender();
         break;
       case "tool_output_delta": {
+        if (!isEventForActiveRun(ev)) return;
         const t = state.liveTools.find((x) => x.id === ev.tool_call_id);
         if (t) {
           t.output_summary = (t.output_summary ? t.output_summary + "\n" : "") + (ev.chunk || "");
-          renderTimeline();
+          scheduleLiveRender();
         }
         break;
       }
       case "approval_required":
+        if (ev.prompt && ev.prompt.run_id && state.activeRunId && ev.prompt.run_id !== state.activeRunId) {
+          return;
+        }
         state.pendingApproval = ev.prompt;
         state.terminalHandoffOpened = false;
         renderApproval();
         break;
       case "tool_done": {
+        if (!isEventForActiveRun(ev)) return;
         const idx = state.liveTools.findIndex((x) => x.tool_name === ev.tool_run.tool_name && x.status === "running");
         if (idx >= 0) {
           state.liveTools[idx] = ev.tool_run;
         }
-        renderTimeline();
+        scheduleLiveRender();
         break;
       }
       case "memory_updated":
@@ -838,11 +1214,15 @@
         showStatus(tKey("agent.workflow_saved", { name: ev.name || "" }));
         break;
       case "turn_done":
+        if (!isEventForActiveRun(ev)) return;
+        cancelPendingLiveRender();
         state.activeRunId = null;
+        state.activeRunSessionId = null;
         state.streamingText = "";
         state.streamingThinking = "";
         state.liveTools = [];
         state.pendingApproval = null;
+        resetLiveNodes();
         updateRunControls();
         renderApproval();
         if (ev.session_id || state.activeSessionId) {
@@ -851,7 +1231,10 @@
         refreshSessions();
         break;
       case "error":
+        if (ev.run_id && state.activeRunId && ev.run_id !== state.activeRunId) return;
+        cancelPendingLiveRender();
         state.activeRunId = null;
+        state.activeRunSessionId = null;
         state.pendingApproval = null;
         updateRunControls();
         renderApproval();
@@ -867,6 +1250,10 @@
     switch (msg.type) {
       case "agent_init_state":
         state.darkMode = Boolean(msg.dark_mode);
+        state.backdropActive = Boolean(msg.backdrop_active);
+        document.documentElement.classList.toggle("dark", state.darkMode);
+        document.documentElement.classList.toggle("theme-light", !state.darkMode);
+        document.documentElement.classList.toggle("backdrop-active", state.backdropActive);
         document.body.classList.toggle("dark", state.darkMode);
         if (msg.workspace_dir && !state.workspaceDir) {
           state.workspaceDir = msg.workspace_dir;
@@ -886,12 +1273,20 @@
         state.selectedModelOverride = msg.selected_model_override || null;
         renderProviderSelect();
         if (msg.locale && window.LumenI18n && window.LumenI18n.setLocale) {
-          window.LumenI18n.setLocale(msg.locale).then(() => {
-            renderProviderSelect();
-            renderSessions();
-            renderSkills();
-            renderTimeline();
-          });
+          const resolved = window.LumenI18n.resolveLocale
+            ? window.LumenI18n.resolveLocale(msg.locale)
+            : msg.locale;
+          if (lastAppliedLocale !== resolved) {
+            lastAppliedLocale = resolved;
+            document.documentElement.lang = resolved;
+            window.LumenI18n.setLocale(msg.locale, () => {
+              window.LumenI18n.applyToDocument(document);
+              renderProviderSelect();
+              renderSessions();
+              renderSkills();
+              renderTimeline();
+            });
+          }
         }
         refreshSessions();
         refreshMemory();

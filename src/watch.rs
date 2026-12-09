@@ -171,10 +171,13 @@ mod engine {
     const MAX_PERSISTED_RECONCILIATION_AGE: Duration = Duration::from_secs(24 * 60 * 60);
     const BURST_WINDOW: Duration = Duration::from_secs(1);
     pub(super) const BURST_THRESHOLD: usize = 64;
+    pub(super) const GLOBAL_BURST_THRESHOLD: usize = 512;
+    pub(super) const GLOBAL_BURST_MIN_PARENTS: usize = 4;
     pub(super) const BURST_QUIET: Duration = Duration::from_secs(3);
     pub(super) const BURST_MAX_HOLD: Duration = Duration::from_secs(10);
     pub(super) const MAX_BURST_PARENTS: usize = 256;
     pub(super) const MAX_BURST_PENDING_PER_PARENT: usize = 1024;
+    pub(super) const MAX_GLOBAL_BURST_PENDING: usize = 2048;
     const MAX_UNREADABLE_RETRY_TARGETS: usize = 64;
     const UNREADABLE_BACKOFF_CAP_AC: Duration = Duration::from_secs(30 * 60);
     const UNREADABLE_BACKOFF_CAP_BATTERY: Duration = Duration::from_secs(60 * 60);
@@ -271,11 +274,14 @@ mod engine {
         pub(super) burst: Option<BurstWindow>,
     }
 
-    /// Coalesces FSEvents write storms per parent directory while leaving
-    /// non-bursting directories and `rearm` events completely unbuffered.
+    /// Coalesces FSEvents write storms both per parent directory and across
+    /// multiple directories (global rate burst) while leaving low-rate edits
+    /// and `rearm` events completely unbuffered.
     pub(super) struct BurstCoalescer {
         pub(super) parents: HashMap<PathBuf, ParentBurstState>,
         pub(super) seq: u64,
+        global_recent: VecDeque<Instant>,
+        pub(super) global_burst: Option<BurstWindow>,
         #[cfg(test)]
         quiet: Duration,
         #[cfg(test)]
@@ -288,6 +294,8 @@ mod engine {
             Self {
                 parents: HashMap::new(),
                 seq: 0,
+                global_recent: VecDeque::new(),
+                global_burst: None,
                 #[cfg(test)]
                 quiet: BURST_QUIET,
                 #[cfg(test)]
@@ -300,6 +308,8 @@ mod engine {
             Self {
                 parents: HashMap::new(),
                 seq: 0,
+                global_recent: VecDeque::new(),
+                global_burst: None,
                 quiet,
                 max_hold,
             }
@@ -329,12 +339,18 @@ mod engine {
 
         pub(super) fn clear(&mut self) {
             self.parents.clear();
+            self.global_recent.clear();
+            self.global_burst = None;
         }
 
         pub(super) fn has_pending(&self) -> bool {
-            self.parents
-                .values()
-                .any(|state| state.burst.as_ref().is_some_and(|b| !b.pending.is_empty()))
+            self.global_burst
+                .as_ref()
+                .is_some_and(|b| !b.pending.is_empty())
+                || self
+                    .parents
+                    .values()
+                    .any(|state| state.burst.as_ref().is_some_and(|b| !b.pending.is_empty()))
         }
 
         pub(super) fn next_deadline(&self) -> Option<Instant> {
@@ -347,6 +363,11 @@ mod engine {
                         .as_ref()
                         .map(|burst| burst.deadline(quiet, max_hold))
                 })
+                .chain(
+                    self.global_burst
+                        .as_ref()
+                        .map(|burst| burst.deadline(quiet, max_hold)),
+                )
                 .min()
         }
 
@@ -364,6 +385,16 @@ mod engine {
                     }
                 }
             }
+            if self
+                .global_burst
+                .as_ref()
+                .is_some_and(|burst| now >= burst.deadline(quiet, max_hold))
+                && let Some(burst) = self.global_burst.take()
+            {
+                for (path, subtree) in burst.pending {
+                    merge_target(targets, path, subtree);
+                }
+            }
         }
 
         pub(super) fn ingest_batch(
@@ -375,6 +406,7 @@ mod engine {
             for change in batch.iter() {
                 let parent = parent_key(&change.path);
                 self.observe_parent(parent, now, targets);
+                self.observe_global(now);
             }
             for change in batch.drain(..) {
                 let parent = parent_key(&change.path);
@@ -395,8 +427,70 @@ mod engine {
                         continue;
                     }
                     merge_target(&mut burst.pending, change.path, change.subtree);
+                } else if let Some(global) = self.global_burst.as_mut() {
+                    if !global.collapsed
+                        && global.pending.len() >= MAX_GLOBAL_BURST_PENDING
+                        && !global.pending.contains_key(&change.path)
+                    {
+                        let existing = std::mem::take(&mut global.pending);
+                        for (path, _) in existing {
+                            merge_target(
+                                &mut global.pending,
+                                parent_key(&path).to_path_buf(),
+                                true,
+                            );
+                        }
+                        global.collapsed = true;
+                    }
+                    if global.collapsed {
+                        let pbuf = parent.to_path_buf();
+                        if global.pending.len() >= MAX_GLOBAL_BURST_PENDING
+                            && !global.pending.contains_key(&pbuf)
+                        {
+                            merge_target(targets, pbuf, true);
+                        } else {
+                            merge_target(&mut global.pending, pbuf, true);
+                        }
+                    } else {
+                        merge_target(&mut global.pending, change.path, change.subtree);
+                    }
                 } else {
                     add_target(targets, change);
+                }
+            }
+        }
+
+        fn observe_global(&mut self, now: Instant) {
+            while self
+                .global_recent
+                .front()
+                .is_some_and(|&ts| now.saturating_duration_since(ts) >= BURST_WINDOW)
+            {
+                self.global_recent.pop_front();
+            }
+            self.global_recent.push_back(now);
+            if self.global_recent.len() > GLOBAL_BURST_THRESHOLD + 1 {
+                self.global_recent.pop_front();
+            }
+            if let Some(burst) = &mut self.global_burst {
+                burst.last_event = now;
+            } else if self.global_recent.len() > GLOBAL_BURST_THRESHOLD {
+                let active_parents = self
+                    .parents
+                    .values()
+                    .filter(|s| {
+                        s.recent
+                            .back()
+                            .is_some_and(|&ts| now.saturating_duration_since(ts) < BURST_WINDOW)
+                    })
+                    .count();
+                if active_parents >= GLOBAL_BURST_MIN_PARENTS {
+                    self.global_burst = Some(BurstWindow {
+                        started: now,
+                        last_event: now,
+                        pending: BTreeMap::new(),
+                        collapsed: false,
+                    });
                 }
             }
         }
@@ -2787,6 +2881,54 @@ mod macos {
             assert!(total_collapses > 0);
             assert!(total_evictions > 0);
             assert!(total_subtree_events > 0);
+        }
+
+        #[test]
+        fn cross_parent_global_burst_coalesces_and_gates_checkpoint_until_flush() {
+            let mut coalescer = BurstCoalescer::new();
+            let t0 = Instant::now();
+            // 60 distinct parents x 10 files each = 600 events (> GLOBAL_BURST_THRESHOLD=512),
+            // while NO single parent hits per-parent BURST_THRESHOLD=64.
+            let mut batch: Vec<Change> = (0..60)
+                .flat_map(|dir_i| {
+                    (0..10).map(move |file_i| {
+                        make_change(
+                            PathBuf::from(format!("/repo/pkg_{dir_i:02}/f_{file_i}.rs")),
+                            false,
+                        )
+                    })
+                })
+                .collect();
+            let mut targets = BTreeMap::new();
+            coalescer.ingest_batch(&mut batch, t0, &mut targets);
+
+            assert!(
+                targets.is_empty(),
+                "cross-parent global burst must hold uncommitted paths instead of emitting immediately"
+            );
+            assert!(coalescer.global_burst.is_some());
+            // INV-51..52: `has_pending()` MUST be true so FSEvents checkpoint cannot advance early.
+            assert!(coalescer.has_pending());
+            let deadline = coalescer
+                .next_deadline()
+                .expect("global burst must expose quiet/max_hold deadline");
+            assert_eq!(deadline, t0 + BURST_QUIET);
+
+            // Sustained cross-parent writes cannot hold paths beyond BURST_MAX_HOLD.
+            for step in 1..=5 {
+                let now = t0 + Duration::from_secs(step * 2);
+                let mut follow = vec![make_change(
+                    PathBuf::from(format!("/repo/pkg_00/extra_{step}.rs")),
+                    false,
+                )];
+                coalescer.ingest_batch(&mut follow, now, &mut targets);
+                coalescer.flush_due(now, &mut targets);
+            }
+            assert!(
+                !coalescer.has_pending(),
+                "global burst must flush at BURST_MAX_HOLD (10s)"
+            );
+            assert_eq!(targets.len(), 605);
         }
 
         #[test]

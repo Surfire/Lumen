@@ -1,6 +1,14 @@
-//! Packed IEEE-754 binary16 storage, with a reader for legacy binary32 blobs.
-use anyhow::Result;
+//! Packed IEEE-754 binary16 storage, with a reader for legacy binary32 blobs,
+//! plus a two-stage quantized vector engine (1-bit sign + scalar i8 + coarse IVF),
+//! monotonic incremental append, and private (`0o600`) binary sidecar caching.
+use anyhow::{Result, bail};
 use rusqlite::Connection;
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 fn to_half(value: f32) -> u16 {
     let bits = value.to_bits();
@@ -263,6 +271,7 @@ impl<T> Matrix<T> {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn approx_bytes(&self) -> usize {
         self.values.capacity() * std::mem::size_of::<u16>()
             + self.rows.capacity() * std::mem::size_of::<T>()
@@ -318,6 +327,7 @@ impl<T> Matrix<T> {
     }
 }
 
+#[cfg(test)]
 struct CachedMatrix<T> {
     version: i64,
     matrix: Matrix<T>,
@@ -327,14 +337,17 @@ struct CachedMatrix<T> {
 /// Owned by one search connection, with the model fixed by its loader. Read
 /// data_version inside the ranking transaction before other catalog reads so
 /// matrix rows, scope rules and hit metadata all belong to the same snapshot.
+#[cfg(test)]
 pub(super) struct MatrixCache<T>(Option<CachedMatrix<T>>);
 
+#[cfg(test)]
 impl<T> Default for MatrixCache<T> {
     fn default() -> Self {
         Self(None)
     }
 }
 
+#[cfg(test)]
 impl<T> MatrixCache<T> {
     fn get_with_version(
         &mut self,
@@ -372,12 +385,14 @@ impl<T> MatrixCache<T> {
         self.0.is_some()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn approx_bytes(&self) -> usize {
         self.0
             .as_ref()
             .map_or(0, |saved| saved.matrix.approx_bytes())
     }
 
+    #[allow(dead_code)]
     pub fn clear(&mut self) -> bool {
         self.0.take().is_some()
     }
@@ -415,6 +430,1524 @@ pub(super) fn adaptive_floor(scores: &[f32], min_cosine: f32, z_threshold: f64) 
         }
     }
     min_cosine
+}
+
+/// Exact dot product between a packed binary16 (or legacy binary32) SQLite BLOB
+/// and a float32 query vector, using zero heap allocations for Stage-2 rescoring.
+pub(crate) fn dot_blob_f32(bytes: &[u8], query: &[f32]) -> Option<f32> {
+    let dims = query.len();
+    if Some(bytes.len()) == dims.checked_mul(2) {
+        let mut buf = [0_u16; 64];
+        let mut sum = 0.0_f32;
+        let mut offset = 0usize;
+        for chunk in bytes.chunks(128) {
+            let count = chunk.len() / 2;
+            for (dst, pair) in buf[..count].iter_mut().zip(chunk.as_chunks::<2>().0) {
+                *dst = u16::from_le_bytes(*pair);
+            }
+            sum += dot_f16_f32(&buf[..count], &query[offset..offset + count]);
+            offset += count;
+        }
+        Some(sum)
+    } else if Some(bytes.len()) == dims.checked_mul(4) {
+        let sum = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(query)
+            .map(|(b, &q)| f32::from_le_bytes(*b) * q)
+            .sum();
+        Some(sum)
+    } else {
+        None
+    }
+}
+
+/// Minimum row count at which coarse IVF centroid partitioning activates.
+pub(crate) const IVF_MIN_ROWS: usize = 4096;
+
+/// Bytes per quantized vector row in RAM:
+/// `dims` bytes (`i8` scalar codes), `ceil(dims / 64) * 8` bytes (1-bit sign signature),
+/// and 8 bytes (`f32` scale + `f32` L2 norm).
+///
+/// At 768 dims this is `768 + 96 + 8 = 872` bytes vs 1,536 bytes for `f16` (and 3,072 for `f32`).
+pub(crate) const fn quantized_row_bytes(dims: usize) -> usize {
+    dims + dims.div_ceil(64) * 8 + 8
+}
+
+/// FNV-1a 64-bit hash used for sidecar scope fingerprints and payload integrity checks.
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[inline]
+pub(crate) fn dot_i8_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
+    assert_eq!(a.len(), b.len());
+    let mut acc = 0_i32;
+    for (&x, &y) in a.iter().zip(b) {
+        acc += i32::from(x) * i32::from(y);
+    }
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_i8_i8_neon_dotprod(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::{vaddq_s32, vaddvq_s32, vdupq_n_s32, vld1q_s8};
+
+    let (a_chunks64, a_rem64) = a.as_chunks::<64>();
+    let (b_chunks64, b_rem64) = b.as_chunks::<64>();
+    let mut acc0 = vdupq_n_s32(0);
+    let mut acc1 = vdupq_n_s32(0);
+    let mut acc2 = vdupq_n_s32(0);
+    let mut acc3 = vdupq_n_s32(0);
+
+    for (ac, bc) in a_chunks64.iter().zip(b_chunks64) {
+        let ap = ac.as_ptr();
+        let bp = bc.as_ptr();
+        // SAFETY: `as_chunks::<64>` guarantees 64 valid `i8` elements in both slices.
+        unsafe {
+            let a0 = vld1q_s8(ap);
+            let b0 = vld1q_s8(bp);
+            let a1 = vld1q_s8(ap.add(16));
+            let b1 = vld1q_s8(bp.add(16));
+            let a2 = vld1q_s8(ap.add(32));
+            let b2 = vld1q_s8(bp.add(32));
+            let a3 = vld1q_s8(ap.add(48));
+            let b3 = vld1q_s8(bp.add(48));
+            core::arch::asm!(
+                "sdot {acc0:v}.4s, {a0:v}.16b, {b0:v}.16b",
+                "sdot {acc1:v}.4s, {a1:v}.16b, {b1:v}.16b",
+                "sdot {acc2:v}.4s, {a2:v}.16b, {b2:v}.16b",
+                "sdot {acc3:v}.4s, {a3:v}.16b, {b3:v}.16b",
+                acc0 = inout(vreg) acc0,
+                acc1 = inout(vreg) acc1,
+                acc2 = inout(vreg) acc2,
+                acc3 = inout(vreg) acc3,
+                a0 = in(vreg) a0,
+                b0 = in(vreg) b0,
+                a1 = in(vreg) a1,
+                b1 = in(vreg) b1,
+                a2 = in(vreg) a2,
+                b2 = in(vreg) b2,
+                a3 = in(vreg) a3,
+                b3 = in(vreg) b3,
+                options(pure, nomem, nostack),
+            );
+        }
+    }
+
+    let (a_chunks16, a_tail) = a_rem64.as_chunks::<16>();
+    let (b_chunks16, b_tail) = b_rem64.as_chunks::<16>();
+    for (ac, bc) in a_chunks16.iter().zip(b_chunks16) {
+        // SAFETY: `as_chunks::<16>` guarantees 16 valid `i8` elements in both slices.
+        unsafe {
+            let va = vld1q_s8(ac.as_ptr());
+            let vb = vld1q_s8(bc.as_ptr());
+            core::arch::asm!(
+                "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+                acc = inout(vreg) acc0,
+                a = in(vreg) va,
+                b = in(vreg) vb,
+                options(pure, nomem, nostack),
+            );
+        }
+    }
+
+    let sum01 = vaddq_s32(acc0, acc1);
+    let sum23 = vaddq_s32(acc2, acc3);
+    let mut total = vaddvq_s32(vaddq_s32(sum01, sum23));
+    if !a_tail.is_empty() {
+        total += dot_i8_i8_scalar(a_tail, b_tail);
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn dot_i8_i8_neon_base(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::{
+        vaddq_s32, vaddvq_s32, vdupq_n_s32, vget_low_s8, vld1q_s8, vmull_high_s8, vmull_s8,
+        vpadalq_s16,
+    };
+
+    let (a_chunks, a_tail) = a.as_chunks::<16>();
+    let (b_chunks, b_tail) = b.as_chunks::<16>();
+    // SAFETY: `as_chunks::<16>` ensures every chunk contains 16 valid `i8` elements.
+    let mut total = unsafe {
+        let mut acc0 = vdupq_n_s32(0);
+        let mut acc1 = vdupq_n_s32(0);
+        for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+            let va = vld1q_s8(ac.as_ptr());
+            let vb = vld1q_s8(bc.as_ptr());
+            let lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+            let hi = vmull_high_s8(va, vb);
+            acc0 = vpadalq_s16(acc0, lo);
+            acc1 = vpadalq_s16(acc1, hi);
+        }
+        vaddvq_s32(vaddq_s32(acc0, acc1))
+    };
+    if !a_tail.is_empty() {
+        total += dot_i8_i8_scalar(a_tail, b_tail);
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn dot_i8_i8(a: &[i8], b: &[i8]) -> i32 {
+    assert_eq!(a.len(), b.len());
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        // SAFETY: runtime feature check confirmed ARMv8.2 DotProd (`sdot`) support.
+        unsafe { dot_i8_i8_neon_dotprod(a, b) }
+    } else {
+        dot_i8_i8_neon_base(a, b)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_i8_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+
+    let (a_chunks, a_tail) = a.as_chunks::<32>();
+    let (b_chunks, b_tail) = b.as_chunks::<32>();
+    let mut acc0 = _mm256_setzero_si256();
+    let mut acc1 = _mm256_setzero_si256();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+        let ap = ac.as_ptr();
+        let bp = bc.as_ptr();
+        // SAFETY: `as_chunks::<32>` guarantees 32 valid `i8` elements in both slices.
+        unsafe {
+            let a_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(ap.cast()));
+            let b_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.cast()));
+            let a_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(ap.add(16).cast()));
+            let b_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(bp.add(16).cast()));
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(a_lo, b_lo));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(a_hi, b_hi));
+        }
+    }
+    let sum256 = _mm256_add_epi32(acc0, acc1);
+    let hi128 = _mm256_extracti128_si256::<1>(sum256);
+    let lo128 = _mm256_castsi256_si128(sum256);
+    let sum128 = _mm_add_epi32(lo128, hi128);
+    let hi64 = _mm_unpackhi_epi64(sum128, sum128);
+    let sum64 = _mm_add_epi32(sum128, hi64);
+    let hi32 = _mm_shuffle_epi32::<0x01>(sum64);
+    let mut total = _mm_cvtsi128_si32(_mm_add_epi32(sum64, hi32));
+    if !a_tail.is_empty() {
+        total += dot_i8_i8_scalar(a_tail, b_tail);
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn dot_i8_i8(a: &[i8], b: &[i8]) -> i32 {
+    assert_eq!(a.len(), b.len());
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: runtime feature check confirmed AVX2 support.
+        unsafe { dot_i8_i8_avx2(a, b) }
+    } else {
+        dot_i8_i8_scalar(a, b)
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[inline]
+pub(crate) fn dot_i8_i8(a: &[i8], b: &[i8]) -> i32 {
+    dot_i8_i8_scalar(a, b)
+}
+
+#[inline]
+pub(crate) fn hamming_distance_u64(a: &[u64], b: &[u64]) -> u32 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut dist = 0_u32;
+    for (&x, &y) in a.iter().zip(b) {
+        dist += (x ^ y).count_ones();
+    }
+    dist
+}
+
+fn quantize_f32_into(
+    values: &[f32],
+    signs_out: &mut Vec<u64>,
+    codes_out: &mut Vec<i8>,
+) -> (f32, f32) {
+    let dims = values.len();
+    let sign_words = dims.div_ceil(64);
+    let mut max_abs = 0.0_f32;
+    let mut norm_sq = 0.0_f32;
+    for &v in values {
+        if v.is_finite() {
+            let av = v.abs();
+            if av > max_abs {
+                max_abs = av;
+            }
+            norm_sq += v * v;
+        }
+    }
+    let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
+    let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+    let norm = norm_sq.sqrt();
+
+    let sign_base = signs_out.len();
+    signs_out.resize(sign_base + sign_words, 0);
+    codes_out.reserve(dims);
+    for (j, &v) in values.iter().enumerate() {
+        let vf = if v.is_finite() { v } else { 0.0 };
+        if vf >= 0.0 {
+            signs_out[sign_base + (j >> 6)] |= 1_u64 << (j & 63);
+        }
+        let q = if scale > 0.0 {
+            (vf * inv_scale).round().clamp(-127.0, 127.0) as i8
+        } else {
+            0
+        };
+        codes_out.push(q);
+    }
+    (scale, norm)
+}
+
+fn decode_blob_to_f32(bytes: &[u8], dims: usize, scratch: &mut Vec<f32>) -> bool {
+    scratch.clear();
+    if Some(bytes.len()) == dims.checked_mul(2) {
+        scratch.extend(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| from_half(u16::from_le_bytes(*b))),
+        );
+        true
+    } else if Some(bytes.len()) == dims.checked_mul(4) {
+        scratch.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b)),
+        );
+        true
+    } else {
+        false
+    }
+}
+
+fn quantize_query_vec(query: &[f32]) -> (Vec<u64>, Vec<i8>, f32) {
+    let mut q_signs = Vec::with_capacity(query.len().div_ceil(64));
+    let mut q_codes = Vec::with_capacity(query.len());
+    let (q_scale, _) = quantize_f32_into(query, &mut q_signs, &mut q_codes);
+    (q_signs, q_codes, q_scale)
+}
+
+#[derive(Clone)]
+struct CoarseIvf {
+    dims: usize,
+    n_clusters: usize,
+    centroid_codes: Vec<i8>,
+    centroid_scales: Vec<f32>,
+    lists: Vec<Vec<u32>>,
+    built_rows: usize,
+}
+
+impl CoarseIvf {
+    fn approx_bytes(&self) -> usize {
+        self.centroid_codes.capacity()
+            + self.centroid_scales.capacity() * std::mem::size_of::<f32>()
+            + self.lists.capacity() * std::mem::size_of::<Vec<u32>>()
+            + self
+                .lists
+                .iter()
+                .map(|l| l.capacity() * std::mem::size_of::<u32>())
+                .sum::<usize>()
+    }
+
+    fn nearest_cluster(&self, row_codes: &[i8]) -> usize {
+        let mut best_c = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for c in 0..self.n_clusters {
+            let centroid = &self.centroid_codes[c * self.dims..(c + 1) * self.dims];
+            let score = dot_i8_i8(row_codes, centroid) as f32 * self.centroid_scales[c];
+            if score > best_score {
+                best_score = score;
+                best_c = c;
+            }
+        }
+        best_c
+    }
+
+    fn rank_clusters(&self, q_codes: &[i8], q_scale: f32) -> Vec<(usize, f32)> {
+        let mut ranked: Vec<(usize, f32)> = (0..self.n_clusters)
+            .map(|c| {
+                let centroid = &self.centroid_codes[c * self.dims..(c + 1) * self.dims];
+                let score =
+                    dot_i8_i8(q_codes, centroid) as f32 * (q_scale * self.centroid_scales[c]);
+                (c, score)
+            })
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked
+    }
+}
+
+/// Compact two-stage quantized vector matrix:
+/// - 1-bit sign signature (`ceil(dims/64) * 8` bytes, 96 B at 768d)
+/// - symmetric `i8` scalar codes (`dims` bytes, 768 B at 768d)
+/// - per-row `f32` scale & L2 norm (8 B)
+/// - monotonic `row_id` tracking for zero-reload incremental appends
+/// - optional coarse IVF partitioning when `rows.len() >= IVF_MIN_ROWS` (4096)
+pub(crate) struct QuantizedMatrix<T> {
+    dims: usize,
+    sign_words: usize,
+    signs: Vec<u64>,
+    codes: Vec<i8>,
+    scales: Vec<f32>,
+    norms: Vec<f32>,
+    row_ids: Vec<i64>,
+    pub rows: Vec<T>,
+    max_row_id: i64,
+    ivf: Option<CoarseIvf>,
+    scratch: Vec<f32>,
+}
+
+impl<T> QuantizedMatrix<T> {
+    pub fn new(dims: usize) -> Self {
+        Self {
+            dims,
+            sign_words: dims.div_ceil(64),
+            signs: Vec::new(),
+            codes: Vec::new(),
+            scales: Vec::new(),
+            norms: Vec::new(),
+            row_ids: Vec::new(),
+            rows: Vec::new(),
+            max_row_id: 0,
+            ivf: None,
+            scratch: Vec::with_capacity(dims),
+        }
+    }
+
+    pub fn dims(&self) -> usize {
+        self.dims
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn max_row_id(&self) -> i64 {
+        self.max_row_id
+    }
+
+    pub fn ivf_cluster_count(&self) -> usize {
+        self.ivf.as_ref().map_or(0, |ivf| ivf.n_clusters)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn approx_bytes(&self) -> usize {
+        self.signs.capacity() * std::mem::size_of::<u64>()
+            + self.codes.capacity() * std::mem::size_of::<i8>()
+            + self.scales.capacity() * std::mem::size_of::<f32>()
+            + self.norms.capacity() * std::mem::size_of::<f32>()
+            + self.row_ids.capacity() * std::mem::size_of::<i64>()
+            + self.rows.capacity() * std::mem::size_of::<T>()
+            + self.ivf.as_ref().map_or(0, CoarseIvf::approx_bytes)
+    }
+
+    /// Vector payload footprint excluding row metadata `T` (for memory budget comparisons).
+    #[allow(dead_code)]
+    pub fn vector_payload_bytes(&self) -> usize {
+        self.signs.len() * std::mem::size_of::<u64>()
+            + self.codes.len() * std::mem::size_of::<i8>()
+            + self.scales.len() * std::mem::size_of::<f32>()
+            + self.norms.len() * std::mem::size_of::<f32>()
+    }
+
+    /// Push a row from a packed binary16 or legacy binary32 BLOB with an explicit monotonic `row_id`.
+    pub fn push_with_id(&mut self, row_id: i64, row: T, bytes: &[u8]) -> bool {
+        if !decode_blob_to_f32(bytes, self.dims, &mut self.scratch) {
+            return false;
+        }
+        let (scale, norm) = quantize_f32_into(&self.scratch, &mut self.signs, &mut self.codes);
+        self.scales.push(scale);
+        self.norms.push(norm);
+        self.row_ids.push(row_id);
+        self.rows.push(row);
+        if row_id > self.max_row_id {
+            self.max_row_id = row_id;
+        }
+        let row_idx = self.rows.len() - 1;
+        if let Some(ref mut ivf) = self.ivf {
+            let row_codes = &self.codes[row_idx * self.dims..(row_idx + 1) * self.dims];
+            let c = ivf.nearest_cluster(row_codes);
+            if let Ok(idx_u32) = u32::try_from(row_idx) {
+                ivf.lists[c].push(idx_u32);
+            }
+        }
+        true
+    }
+
+    /// Push a row using an implicit monotonic `row_id` equal to `rows.len() + 1`.
+    pub fn push(&mut self, row: T, bytes: &[u8]) -> bool {
+        let next_id = self.max_row_id.max(self.rows.len() as i64) + 1;
+        self.push_with_id(next_id, row, bytes)
+    }
+
+    /// Incrementally append a batch of `(row_id, row, blob)` entries without rebuilding
+    /// existing quantized rows; incrementally updates IVF posting lists and only rebuilds IVF
+    /// when crossing `IVF_MIN_ROWS` or doubling in size.
+    pub fn append_rows<B: AsRef<[u8]>>(
+        &mut self,
+        entries: impl IntoIterator<Item = (i64, T, B)>,
+    ) -> usize {
+        let mut added = 0usize;
+        for (row_id, row, blob) in entries {
+            if self.push_with_id(row_id, row, blob.as_ref()) {
+                added += 1;
+            }
+        }
+        if added > 0 {
+            let needs_build = match &self.ivf {
+                None => self.rows.len() >= IVF_MIN_ROWS,
+                Some(ivf) => self.rows.len() >= ivf.built_rows.saturating_mul(2),
+            };
+            if needs_build {
+                self.build_ivf();
+            }
+        }
+        added
+    }
+
+    /// Build or refresh coarse IVF centroid partitions when `rows.len() >= IVF_MIN_ROWS`.
+    pub fn ensure_ivf(&mut self) {
+        if self.dims == 0 || self.rows.len() < IVF_MIN_ROWS {
+            self.ivf = None;
+            return;
+        }
+        if self
+            .ivf
+            .as_ref()
+            .is_some_and(|ivf| self.rows.len() < ivf.built_rows.saturating_mul(2))
+        {
+            return;
+        }
+        self.build_ivf();
+    }
+
+    fn build_ivf(&mut self) {
+        let n_rows = self.rows.len();
+        let dims = self.dims;
+        if dims == 0 || n_rows < IVF_MIN_ROWS {
+            self.ivf = None;
+            return;
+        }
+        let n_clusters = ((n_rows as f64).sqrt().round() as usize).clamp(32, 256);
+        let mut centroids = vec![0.0_f32; n_clusters * dims];
+        // Deterministic strided centroid initialization.
+        for c in 0..n_clusters {
+            let row_idx = (c * n_rows) / n_clusters;
+            let row_codes = &self.codes[row_idx * dims..(row_idx + 1) * dims];
+            let scale = self.scales[row_idx];
+            let norm = self.norms[row_idx];
+            let inv_norm = if norm > 1e-12 { scale / norm } else { scale };
+            let dst = &mut centroids[c * dims..(c + 1) * dims];
+            for (d, &code) in dst.iter_mut().zip(row_codes) {
+                *d = f32::from(code) * inv_norm;
+            }
+        }
+
+        // Fast 3-iteration Lloyd's k-means over a deterministic strided sample.
+        let sample_count = (n_clusters * 48).min(n_rows);
+        let sample_step = (n_rows / sample_count).max(1);
+        let mut c_codes = vec![0_i8; n_clusters * dims];
+        let mut c_scales = vec![0.0_f32; n_clusters];
+        let quantize_centroids =
+            |centroids: &[f32], c_codes: &mut Vec<i8>, c_scales: &mut [f32]| {
+                c_codes.clear();
+                let mut dummy_signs = Vec::new();
+                for c in 0..n_clusters {
+                    dummy_signs.clear();
+                    let slice = &centroids[c * dims..(c + 1) * dims];
+                    let (sc, _) = quantize_f32_into(slice, &mut dummy_signs, c_codes);
+                    c_scales[c] = sc;
+                }
+            };
+
+        let mut sums = vec![0.0_f32; n_clusters * dims];
+        let mut counts = vec![0_u32; n_clusters];
+        for _ in 0..3 {
+            quantize_centroids(&centroids, &mut c_codes, &mut c_scales);
+            sums.fill(0.0);
+            counts.fill(0);
+            let mut row_idx = 0usize;
+            while row_idx < n_rows {
+                let row_codes = &self.codes[row_idx * dims..(row_idx + 1) * dims];
+                let mut best_c = 0usize;
+                let mut best_s = f32::NEG_INFINITY;
+                for c in 0..n_clusters {
+                    let cc = &c_codes[c * dims..(c + 1) * dims];
+                    let s = dot_i8_i8(row_codes, cc) as f32 * c_scales[c];
+                    if s > best_s {
+                        best_s = s;
+                        best_c = c;
+                    }
+                }
+                counts[best_c] += 1;
+                let scale = self.scales[row_idx];
+                let dst = &mut sums[best_c * dims..(best_c + 1) * dims];
+                for (d, &code) in dst.iter_mut().zip(row_codes) {
+                    *d += f32::from(code) * scale;
+                }
+                row_idx += sample_step;
+            }
+            for c in 0..n_clusters {
+                if counts[c] == 0 {
+                    continue;
+                }
+                let src = &sums[c * dims..(c + 1) * dims];
+                let norm = src.iter().map(|&v| v * v).sum::<f32>().sqrt();
+                if norm > 1e-12 {
+                    let inv = 1.0 / norm;
+                    let dst = &mut centroids[c * dims..(c + 1) * dims];
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d = s * inv;
+                    }
+                }
+            }
+        }
+
+        quantize_centroids(&centroids, &mut c_codes, &mut c_scales);
+
+        // Assign all rows to nearest centroid (parallelized when large).
+        let mut assignments = vec![0_u16; n_rows];
+        if n_rows < 8192 {
+            for (row_idx, dst) in assignments.iter_mut().enumerate() {
+                let row_codes = &self.codes[row_idx * dims..(row_idx + 1) * dims];
+                let mut best_c = 0usize;
+                let mut best_s = f32::NEG_INFINITY;
+                for c in 0..n_clusters {
+                    let cc = &c_codes[c * dims..(c + 1) * dims];
+                    let s = dot_i8_i8(row_codes, cc) as f32 * c_scales[c];
+                    if s > best_s {
+                        best_s = s;
+                        best_c = c;
+                    }
+                }
+                *dst = best_c as u16;
+            }
+        } else {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8);
+            let rows_per_chunk = n_rows.div_ceil(threads);
+            let codes_ref = &self.codes;
+            let c_codes_ref = &c_codes;
+            let c_scales_ref = &c_scales;
+            std::thread::scope(|s| {
+                for (chunk_idx, out_chunk) in assignments.chunks_mut(rows_per_chunk).enumerate() {
+                    let base = chunk_idx * rows_per_chunk;
+                    s.spawn(move || {
+                        for (offset, dst) in out_chunk.iter_mut().enumerate() {
+                            let row_idx = base + offset;
+                            let row_codes = &codes_ref[row_idx * dims..(row_idx + 1) * dims];
+                            let mut best_c = 0usize;
+                            let mut best_s = f32::NEG_INFINITY;
+                            for c in 0..n_clusters {
+                                let cc = &c_codes_ref[c * dims..(c + 1) * dims];
+                                let score = dot_i8_i8(row_codes, cc) as f32 * c_scales_ref[c];
+                                if score > best_s {
+                                    best_s = score;
+                                    best_c = c;
+                                }
+                            }
+                            *dst = best_c as u16;
+                        }
+                    });
+                }
+            });
+        }
+
+        let mut lists = vec![Vec::<u32>::new(); n_clusters];
+        for (row_idx, &cluster) in assignments.iter().enumerate() {
+            if let Ok(idx_u32) = u32::try_from(row_idx) {
+                lists[usize::from(cluster)].push(idx_u32);
+            }
+        }
+
+        self.ivf = Some(CoarseIvf {
+            dims,
+            n_clusters,
+            centroid_codes: c_codes,
+            centroid_scales: c_scales,
+            lists,
+            built_rows: n_rows,
+        });
+    }
+
+    #[inline]
+    fn score_row_i8(&self, row_idx: usize, q_codes: &[i8], q_scale: f32) -> f32 {
+        let start = row_idx * self.dims;
+        let row_codes = &self.codes[start..start + self.dims];
+        dot_i8_i8(row_codes, q_codes) as f32 * (self.scales[row_idx] * q_scale)
+    }
+
+    /// Full-matrix Stage-1 Int8 SIMD scoring (parallelized above 4096 rows).
+    pub fn scores(&self, query: &[f32]) -> std::vec::IntoIter<f32> {
+        const PARALLEL_THRESHOLD: usize = 4096;
+        assert_eq!(query.len(), self.dims);
+        let n_rows = self.rows.len();
+        if self.dims == 0 || n_rows == 0 {
+            return vec![0.0_f32; n_rows].into_iter();
+        }
+        let (_, q_codes, q_scale) = quantize_query_vec(query);
+        if q_scale == 0.0 {
+            return vec![0.0_f32; n_rows].into_iter();
+        }
+        let mut out = vec![0.0_f32; n_rows];
+        if n_rows < PARALLEL_THRESHOLD {
+            for (idx, dst) in out.iter_mut().enumerate() {
+                *dst = self.score_row_i8(idx, &q_codes, q_scale);
+            }
+        } else {
+            let dims = self.dims;
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8);
+            let rows_per_chunk = n_rows.div_ceil(threads);
+            let codes_per_chunk = rows_per_chunk * dims;
+            let q_codes_ref = &q_codes;
+            std::thread::scope(|s| {
+                let mut code_chunks = self.codes.chunks(codes_per_chunk);
+                let mut scale_chunks = self.scales.chunks(rows_per_chunk);
+                let mut out_chunks = out.chunks_mut(rows_per_chunk);
+                let first = code_chunks
+                    .next()
+                    .zip(scale_chunks.next())
+                    .zip(out_chunks.next());
+                for ((cc, sc), oc) in code_chunks.zip(scale_chunks).zip(out_chunks) {
+                    s.spawn(move || {
+                        for ((row, &row_scale), dst) in
+                            cc.chunks_exact(dims).zip(sc).zip(oc.iter_mut())
+                        {
+                            *dst = dot_i8_i8(row, q_codes_ref) as f32 * (row_scale * q_scale);
+                        }
+                    });
+                }
+                if let Some(((cc, sc), oc)) = first {
+                    for ((row, &row_scale), dst) in cc.chunks_exact(dims).zip(sc).zip(oc.iter_mut())
+                    {
+                        *dst = dot_i8_i8(row, q_codes_ref) as f32 * (row_scale * q_scale);
+                    }
+                }
+            });
+        }
+        out.into_iter()
+    }
+
+    /// Stage-1 fast shortlist combining coarse IVF probing, 1-bit binary Hamming screening,
+    /// and scalar Int8 SIMD scoring. Returns up to `shortlist_k` `(row_idx, approx_score)`
+    /// sorted by score DESC.
+    pub fn shortlist(&self, query: &[f32], shortlist_k: usize) -> Vec<(usize, f32)> {
+        assert_eq!(query.len(), self.dims);
+        let n_rows = self.rows.len();
+        if self.dims == 0 || n_rows == 0 || shortlist_k == 0 {
+            return Vec::new();
+        }
+        let target_k = shortlist_k.min(n_rows);
+        let (q_signs, q_codes, q_scale) = quantize_query_vec(query);
+        if q_scale == 0.0 {
+            return (0..target_k).map(|i| (i, 0.0)).collect();
+        }
+
+        if let Some(ivf) = &self.ivf
+            && n_rows >= IVF_MIN_ROWS
+        {
+            let ranked_clusters = ivf.rank_clusters(&q_codes, q_scale);
+            let n_probe = (ivf.n_clusters / 4).clamp(12, 48).min(ivf.n_clusters);
+            let mut candidates: Vec<(usize, f32)> = Vec::with_capacity(target_k * 4);
+
+            // 1. Direct Int8 SIMD scan over top probed IVF clusters.
+            for &(cluster_id, _) in ranked_clusters.iter().take(n_probe) {
+                for &idx_u32 in &ivf.lists[cluster_id] {
+                    let row_idx = idx_u32 as usize;
+                    let s = self.score_row_i8(row_idx, &q_codes, q_scale);
+                    candidates.push((row_idx, s));
+                }
+            }
+
+            // 2. Ultra-fast 1-bit binary Hamming residual screen on remaining clusters so even
+            //    isotropic/unclustered nearest neighbors are never dropped.
+            if n_probe < ivf.n_clusters {
+                let binary_budget = (target_k * 12).max(512).min(n_rows);
+                let mut bin_hits: Vec<(u32, usize)> = Vec::new();
+                let mut max_kept_dist = u32::MAX;
+                for &(cluster_id, _) in ranked_clusters.iter().skip(n_probe) {
+                    for &idx_u32 in &ivf.lists[cluster_id] {
+                        let row_idx = idx_u32 as usize;
+                        let s_off = row_idx * self.sign_words;
+                        let dist = hamming_distance_u64(
+                            &self.signs[s_off..s_off + self.sign_words],
+                            &q_signs,
+                        );
+                        if bin_hits.len() < binary_budget || dist <= max_kept_dist {
+                            bin_hits.push((dist, row_idx));
+                            if bin_hits.len() >= binary_budget * 2 {
+                                bin_hits.select_nth_unstable_by_key(binary_budget - 1, |&(d, _)| d);
+                                bin_hits.truncate(binary_budget);
+                                max_kept_dist =
+                                    bin_hits.iter().map(|&(d, _)| d).max().unwrap_or(u32::MAX);
+                            }
+                        }
+                    }
+                }
+                if bin_hits.len() > binary_budget {
+                    bin_hits.select_nth_unstable_by_key(binary_budget - 1, |&(d, _)| d);
+                    bin_hits.truncate(binary_budget);
+                }
+                for &(_, row_idx) in &bin_hits {
+                    let s = self.score_row_i8(row_idx, &q_codes, q_scale);
+                    candidates.push((row_idx, s));
+                }
+            }
+
+            if candidates.len() > target_k {
+                candidates.select_nth_unstable_by(target_k - 1, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+                candidates.truncate(target_k);
+            }
+            candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            return candidates;
+        }
+
+        // Matrices below IVF threshold: full Int8 SIMD scan -> top-K selection.
+        let mut all: Vec<(usize, f32)> = self.scores(query).enumerate().collect();
+        if all.len() > target_k {
+            all.select_nth_unstable_by(target_k - 1, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            all.truncate(target_k);
+        }
+        all.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        all
+    }
+
+    /// Two-stage retrieval:
+    /// - Stage 1: fast binary/IVF + Int8 SIMD shortlist of `shortlist_k` candidates
+    /// - Stage 2: exact rescore via `rescore_exact(row_idx)` (e.g. exact f16/f32 dot product)
+    pub fn two_stage_top_k(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        shortlist_k: usize,
+        mut rescore_exact: impl FnMut(usize) -> Option<f32>,
+    ) -> Vec<(usize, f32)> {
+        if top_k == 0 || self.rows.is_empty() {
+            return Vec::new();
+        }
+        let stage1 = self.shortlist(query, shortlist_k.max(top_k));
+        let mut rescored: Vec<(usize, f32)> = stage1
+            .into_iter()
+            .map(|(idx, approx)| (idx, rescore_exact(idx).unwrap_or(approx)))
+            .collect();
+        rescored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        rescored.truncate(top_k);
+        rescored
+    }
+}
+
+/// Binary serialization trait for row metadata persisted in the optional `<db>-vec-<model>.bin`
+/// sidecar cache.
+pub(crate) trait SidecarRow: Sized {
+    fn write_sidecar(&self, out: &mut Vec<u8>);
+    fn read_sidecar(cur: &mut &[u8]) -> Option<Self>;
+}
+
+pub(crate) fn write_sidecar_str(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+pub(crate) fn read_sidecar_str(cur: &mut &[u8]) -> Option<Box<str>> {
+    let len = read_u32_le(cur)? as usize;
+    if cur.len() < len {
+        return None;
+    }
+    let (head, tail) = cur.split_at(len);
+    *cur = tail;
+    std::str::from_utf8(head).ok().map(Into::into)
+}
+
+pub(crate) fn read_u32_le(cur: &mut &[u8]) -> Option<u32> {
+    if cur.len() < 4 {
+        return None;
+    }
+    let (head, tail) = cur.split_at(4);
+    *cur = tail;
+    Some(u32::from_le_bytes(head.try_into().ok()?))
+}
+
+pub(crate) fn read_u64_le(cur: &mut &[u8]) -> Option<u64> {
+    if cur.len() < 8 {
+        return None;
+    }
+    let (head, tail) = cur.split_at(8);
+    *cur = tail;
+    Some(u64::from_le_bytes(head.try_into().ok()?))
+}
+
+pub(crate) fn read_i64_le(cur: &mut &[u8]) -> Option<i64> {
+    read_u64_le(cur).map(|v| v as i64)
+}
+
+pub(crate) fn read_f32_le(cur: &mut &[u8]) -> Option<f32> {
+    read_u32_le(cur).map(f32::from_bits)
+}
+
+impl SidecarRow for i64 {
+    fn write_sidecar(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+    fn read_sidecar(cur: &mut &[u8]) -> Option<Self> {
+        read_i64_le(cur)
+    }
+}
+
+impl SidecarRow for usize {
+    fn write_sidecar(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&(*self as u64).to_le_bytes());
+    }
+    fn read_sidecar(cur: &mut &[u8]) -> Option<Self> {
+        read_u64_le(cur).and_then(|v| usize::try_from(v).ok())
+    }
+}
+
+/// Watermark tracking the SQLite snapshot state at the matrix's `max_row_id` so incremental
+/// delta checks prove zero deletions or mutations occurred below the watermark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeltaWatermark {
+    pub sql_count_le: i64,
+    pub sql_sum_le: i64,
+}
+
+/// Outcome of an incremental delta check against SQLite.
+pub(crate) enum DeltaOutcome {
+    /// Delta succeeded in place (appended N new rows, 0 full reloads).
+    Applied(usize),
+    /// Deletions, scope changes, or in-place updates require a full SQLite reload.
+    NeedFullReload,
+}
+
+const SIDECAR_MAGIC: &[u8; 8] = b"LUMNQVB1";
+const SIDECAR_VERSION: u32 = 1;
+const SIDECAR_HEADER_BYTES: usize = 8 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8; // 80 bytes
+const MAX_SIDECAR_BYTES: u64 = 1536 * 1024 * 1024;
+static SIDECAR_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Build a safe private sidecar cache path `<db>-vec-<model>.bin` next to a disk SQLite database.
+/// Returns `None` for in-memory databases or unresolvable paths.
+pub(crate) fn sidecar_path_for(conn: &Connection, model_id: &str) -> Option<PathBuf> {
+    let raw = conn.path()?;
+    if raw.is_empty() || raw == ":memory:" {
+        return None;
+    }
+    let db_path = Path::new(raw);
+    let file_name = db_path.file_name()?.to_str()?;
+    let hash = fnv1a_64(model_id.as_bytes());
+    let mut slug: String = model_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    if slug.is_empty() {
+        slug.push_str("model");
+    }
+    let sidecar_name = format!("{file_name}-vec-{slug}-{hash:016x}.bin");
+    Some(db_path.with_file_name(sidecar_name))
+}
+
+fn serialize_sidecar<T: SidecarRow>(
+    matrix: &QuantizedMatrix<T>,
+    version: i64,
+    scope_hash: u64,
+    watermark: DeltaWatermark,
+) -> Vec<u8> {
+    let n_rows = matrix.rows.len();
+    let mut payload = Vec::with_capacity(
+        n_rows
+            .saturating_mul(quantized_row_bytes(matrix.dims) + 32)
+            .min(64 * 1024 * 1024),
+    );
+    for &id in &matrix.row_ids {
+        payload.extend_from_slice(&id.to_le_bytes());
+    }
+    for &w in &matrix.signs {
+        payload.extend_from_slice(&w.to_le_bytes());
+    }
+    for &c in &matrix.codes {
+        payload.push(c as u8);
+    }
+    for &s in &matrix.scales {
+        payload.extend_from_slice(&s.to_le_bytes());
+    }
+    for &n in &matrix.norms {
+        payload.extend_from_slice(&n.to_le_bytes());
+    }
+    for row in &matrix.rows {
+        row.write_sidecar(&mut payload);
+    }
+    // Persist coarse IVF tables if present for zero-compute warm start.
+    match &matrix.ivf {
+        Some(ivf) => {
+            payload.push(1);
+            payload.extend_from_slice(&(ivf.n_clusters as u32).to_le_bytes());
+            payload.extend_from_slice(&(ivf.built_rows as u64).to_le_bytes());
+            for &c in &ivf.centroid_codes {
+                payload.push(c as u8);
+            }
+            for &s in &ivf.centroid_scales {
+                payload.extend_from_slice(&s.to_le_bytes());
+            }
+            for list in &ivf.lists {
+                payload.extend_from_slice(&(list.len() as u32).to_le_bytes());
+                for &idx in list {
+                    payload.extend_from_slice(&idx.to_le_bytes());
+                }
+            }
+        }
+        None => payload.push(0),
+    }
+
+    let checksum = fnv1a_64(&payload);
+    let mut out = Vec::with_capacity(SIDECAR_HEADER_BYTES + payload.len());
+    out.extend_from_slice(SIDECAR_MAGIC);
+    out.extend_from_slice(&SIDECAR_VERSION.to_le_bytes());
+    out.extend_from_slice(&(matrix.dims as u32).to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&scope_hash.to_le_bytes());
+    out.extend_from_slice(&(n_rows as u64).to_le_bytes());
+    out.extend_from_slice(&matrix.max_row_id.to_le_bytes());
+    out.extend_from_slice(&watermark.sql_count_le.to_le_bytes());
+    out.extend_from_slice(&watermark.sql_sum_le.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&checksum.to_le_bytes());
+    debug_assert_eq!(out.len(), SIDECAR_HEADER_BYTES);
+    out.extend_from_slice(&payload);
+    out
+}
+
+struct LoadedSidecar<T> {
+    version: i64,
+    watermark: DeltaWatermark,
+    matrix: QuantizedMatrix<T>,
+}
+
+fn deserialize_sidecar<T: SidecarRow>(
+    bytes: &[u8],
+    expected_dims: usize,
+    expected_scope_hash: u64,
+) -> Option<LoadedSidecar<T>> {
+    if bytes.len() < SIDECAR_HEADER_BYTES {
+        return None;
+    }
+    let mut hdr = &bytes[..SIDECAR_HEADER_BYTES];
+    if &hdr[..8] != SIDECAR_MAGIC {
+        return None;
+    }
+    hdr = &hdr[8..];
+    let format_ver = read_u32_le(&mut hdr)?;
+    if format_ver != SIDECAR_VERSION {
+        return None;
+    }
+    let dims = read_u32_le(&mut hdr)? as usize;
+    if dims != expected_dims {
+        return None;
+    }
+    let version = read_i64_le(&mut hdr)?;
+    let scope_hash = read_u64_le(&mut hdr)?;
+    if scope_hash != expected_scope_hash {
+        return None;
+    }
+    let row_count = usize::try_from(read_u64_le(&mut hdr)?).ok()?;
+    let max_row_id = read_i64_le(&mut hdr)?;
+    let sql_count_le = read_i64_le(&mut hdr)?;
+    let sql_sum_le = read_i64_le(&mut hdr)?;
+    let payload_len = usize::try_from(read_u64_le(&mut hdr)?).ok()?;
+    let expected_checksum = read_u64_le(&mut hdr)?;
+
+    let payload = bytes.get(SIDECAR_HEADER_BYTES..)?;
+    if payload.len() != payload_len || fnv1a_64(payload) != expected_checksum {
+        return None;
+    }
+    let mut cur = payload;
+    let sign_words = dims.div_ceil(64);
+    let total_signs = row_count.checked_mul(sign_words)?;
+    let total_codes = row_count.checked_mul(dims)?;
+
+    let mut row_ids = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        row_ids.push(read_i64_le(&mut cur)?);
+    }
+    let mut signs = Vec::with_capacity(total_signs);
+    for _ in 0..total_signs {
+        signs.push(read_u64_le(&mut cur)?);
+    }
+    if cur.len() < total_codes {
+        return None;
+    }
+    let (code_bytes, rest) = cur.split_at(total_codes);
+    cur = rest;
+    let codes: Vec<i8> = code_bytes.iter().map(|&b| b as i8).collect();
+
+    let mut scales = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        scales.push(read_f32_le(&mut cur)?);
+    }
+    let mut norms = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        norms.push(read_f32_le(&mut cur)?);
+    }
+    let mut rows = Vec::with_capacity(row_count);
+    for _ in 0..row_count {
+        rows.push(T::read_sidecar(&mut cur)?);
+    }
+    let has_ivf = *cur.first()?;
+    cur = &cur[1..];
+    let ivf = match has_ivf {
+        0 => None,
+        1 => {
+            let n_clusters = read_u32_le(&mut cur)? as usize;
+            let built_rows = usize::try_from(read_u64_le(&mut cur)?).ok()?;
+            let total_c = n_clusters.checked_mul(dims)?;
+            if n_clusters == 0 || n_clusters > 1024 || cur.len() < total_c {
+                return None;
+            }
+            let (cc_bytes, rest) = cur.split_at(total_c);
+            cur = rest;
+            let centroid_codes: Vec<i8> = cc_bytes.iter().map(|&b| b as i8).collect();
+            let mut centroid_scales = Vec::with_capacity(n_clusters);
+            for _ in 0..n_clusters {
+                centroid_scales.push(read_f32_le(&mut cur)?);
+            }
+            let mut lists = Vec::with_capacity(n_clusters);
+            for _ in 0..n_clusters {
+                let list_len = read_u32_le(&mut cur)? as usize;
+                let mut list = Vec::with_capacity(list_len.min(row_count));
+                for _ in 0..list_len {
+                    let idx = read_u32_le(&mut cur)?;
+                    if (idx as usize) >= row_count {
+                        return None;
+                    }
+                    list.push(idx);
+                }
+                lists.push(list);
+            }
+            Some(CoarseIvf {
+                dims,
+                n_clusters,
+                centroid_codes,
+                centroid_scales,
+                lists,
+                built_rows,
+            })
+        }
+        _ => return None,
+    };
+    if !cur.is_empty() {
+        return None;
+    }
+
+    let mut matrix = QuantizedMatrix {
+        dims,
+        sign_words,
+        signs,
+        codes,
+        scales,
+        norms,
+        row_ids,
+        rows,
+        max_row_id,
+        ivf,
+        scratch: Vec::with_capacity(dims),
+    };
+    matrix.ensure_ivf();
+    Some(LoadedSidecar {
+        version,
+        watermark: DeltaWatermark {
+            sql_count_le,
+            sql_sum_le,
+        },
+        matrix,
+    })
+}
+
+/// Write a private (`0o600`, `O_NOFOLLOW_ANY` / no-symlink) binary sidecar via atomic rename.
+/// Fails cleanly (best-effort) on read-only directories or symlinked targets.
+pub(crate) fn write_private_sidecar(path: &Path, data: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("sidecar path missing parent"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("sidecar path missing UTF-8 filename"))?;
+    let seq = SIDECAR_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_result = (|| -> Result<()> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            #[cfg(target_os = "macos")]
+            let flags = libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
+            #[cfg(not(target_os = "macos"))]
+            let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(flags)
+                .open(&tmp_path)?;
+            let meta = f.metadata()?;
+            if !meta.is_file()
+                || meta.nlink() != 1
+                || meta.uid() != unsafe { libc::geteuid() }
+                || meta.permissions().mode() & 0o077 != 0
+            {
+                bail!("sidecar temp file failed 0600 ownership/link invariants");
+            }
+            f
+        };
+        #[cfg(windows)]
+        let mut file = {
+            use std::os::windows::fs::MetadataExt;
+            if let Ok(existing) = fs::symlink_metadata(path)
+                && (!existing.is_file()
+                    || crate::platform::is_windows_reparse_point(existing.file_attributes()))
+            {
+                bail!("refusing to overwrite reparse point sidecar");
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?
+        };
+        #[cfg(not(any(unix, windows)))]
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+
+        file.write_all(data)?;
+        file.flush()?;
+        drop(file);
+
+        // Refuse to replace a symlink target on Unix before atomic rename.
+        #[cfg(unix)]
+        if let Ok(existing) = fs::symlink_metadata(path)
+            && !existing.is_file()
+        {
+            bail!("refusing to overwrite non-regular sidecar path");
+        }
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
+}
+
+/// Read a private (`0o600`, `O_NOFOLLOW_ANY`) sidecar cache file. Returns `None` on missing,
+/// symlinked, wrong-permission, oversized, or unreadable files so callers cleanly fall back.
+pub(crate) fn read_private_sidecar(path: &Path) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+            .ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.permissions().mode() & 0o077 != 0
+            || meta.len() > MAX_SIDECAR_BYTES
+        {
+            return None;
+        }
+        f
+    };
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::MetadataExt;
+        let lmeta = fs::symlink_metadata(path).ok()?;
+        if !lmeta.is_file()
+            || crate::platform::is_windows_reparse_point(lmeta.file_attributes())
+            || lmeta.len() > MAX_SIDECAR_BYTES
+        {
+            return None;
+        }
+        let f = fs::OpenOptions::new().read(true).open(path).ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.is_file()
+            || crate::platform::is_windows_reparse_point(meta.file_attributes())
+            || meta.len() > MAX_SIDECAR_BYTES
+        {
+            return None;
+        }
+        f
+    };
+    #[cfg(not(any(unix, windows)))]
+    let mut file = {
+        let f = fs::OpenOptions::new().read(true).open(path).ok()?;
+        let meta = f.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_SIDECAR_BYTES {
+            return None;
+        }
+        f
+    };
+
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+struct CachedQuantized<T> {
+    version: i64,
+    scope_hash: u64,
+    model_id: String,
+    watermark: DeltaWatermark,
+    matrix: QuantizedMatrix<T>,
+    last_used: std::time::Instant,
+}
+
+/// Owned by one search connection. Supports bucket generation caching, incremental monotonic
+/// `append_rows` delta updates without full SQLite reload, and optional private (`0o600`)
+/// binary sidecar warm-start persistence.
+pub(crate) struct QuantizedMatrixCache<T> {
+    cached: Option<CachedQuantized<T>>,
+    full_loads: usize,
+    delta_appends: usize,
+    sidecar_hits: usize,
+}
+
+impl<T> Default for QuantizedMatrixCache<T> {
+    fn default() -> Self {
+        Self {
+            cached: None,
+            full_loads: 0,
+            delta_appends: 0,
+            sidecar_hits: 0,
+        }
+    }
+}
+
+impl<T> QuantizedMatrixCache<T> {
+    /// Drop-in compatible bucket loader (used by existing snapshot tests).
+    #[allow(dead_code)]
+    pub fn get_for_bucket(
+        &mut self,
+        snapshot: &Connection,
+        bucket_key: &str,
+        load: impl FnOnce(&Connection) -> Result<QuantizedMatrix<T>>,
+    ) -> Result<&QuantizedMatrix<T>> {
+        debug_assert!(!snapshot.is_autocommit());
+        let version = crate::bucket_generation(snapshot, bucket_key)?;
+        if self.cached.as_ref().is_none_or(|s| s.version != version) {
+            self.cached = None;
+            let mut matrix = load(snapshot)?;
+            matrix.ensure_ivf();
+            self.full_loads += 1;
+            self.cached = Some(CachedQuantized {
+                version,
+                scope_hash: 0,
+                model_id: String::new(),
+                watermark: DeltaWatermark::default(),
+                matrix,
+                last_used: std::time::Instant::now(),
+            });
+        } else if let Some(saved) = self.cached.as_mut() {
+            saved.last_used = std::time::Instant::now();
+        }
+        Ok(&self.cached.as_ref().expect("loaded matrix").matrix)
+    }
+
+    /// Bucket-versioned loader with:
+    /// 1. In-memory cache hit when `(version, scope_hash, model_id)` matches
+    /// 2. Optional private (`0o600`) binary sidecar warm start on cold cache
+    /// 3. Incremental `append_rows` delta path when `version` advanced append-only
+    /// 4. Clean fallback to full SQLite reload on scope change / delete / mismatch
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_update<FDelta, FLoad>(
+        &mut self,
+        snapshot: &Connection,
+        bucket_key: &str,
+        model_id: &str,
+        dims: usize,
+        scope_hash: u64,
+        sidecar_path: Option<&Path>,
+        try_delta: FDelta,
+        full_load: FLoad,
+    ) -> Result<&QuantizedMatrix<T>>
+    where
+        T: SidecarRow,
+        FDelta: FnOnce(
+            &Connection,
+            &mut QuantizedMatrix<T>,
+            &mut DeltaWatermark,
+        ) -> Result<DeltaOutcome>,
+        FLoad: FnOnce(&Connection) -> Result<(QuantizedMatrix<T>, DeltaWatermark)>,
+    {
+        debug_assert!(!snapshot.is_autocommit());
+        let version = crate::bucket_generation(snapshot, bucket_key)?;
+
+        // 1. Hot in-memory hit.
+        if self.cached.as_ref().is_some_and(|saved| {
+            saved.version == version
+                && saved.scope_hash == scope_hash
+                && saved.model_id == model_id
+                && saved.matrix.dims == dims
+        }) {
+            let saved = self.cached.as_mut().expect("checked");
+            saved.last_used = std::time::Instant::now();
+            return Ok(&saved.matrix);
+        }
+
+        // 2. Cold cache -> attempt private sidecar warm start.
+        if self.cached.is_none()
+            && let Some(path) = sidecar_path
+            && let Some(bytes) = read_private_sidecar(path)
+            && let Some(loaded) = deserialize_sidecar::<T>(&bytes, dims, scope_hash)
+            && loaded.version <= version
+        {
+            self.sidecar_hits += 1;
+            self.cached = Some(CachedQuantized {
+                version: loaded.version,
+                scope_hash,
+                model_id: model_id.to_owned(),
+                watermark: loaded.watermark,
+                matrix: loaded.matrix,
+                last_used: std::time::Instant::now(),
+            });
+            if loaded.version == version {
+                return Ok(&self.cached.as_ref().expect("sidecar matrix").matrix);
+            }
+        }
+
+        // 3. Incremental monotonic append when same scope & model advanced generation.
+        let mut applied_delta = false;
+        if self.cached.as_ref().is_some_and(|saved| {
+            saved.scope_hash == scope_hash
+                && saved.model_id == model_id
+                && saved.matrix.dims == dims
+        }) {
+            let saved = self.cached.as_mut().expect("checked");
+            match try_delta(snapshot, &mut saved.matrix, &mut saved.watermark)? {
+                DeltaOutcome::Applied(added) => {
+                    saved.version = version;
+                    saved.last_used = std::time::Instant::now();
+                    self.delta_appends += 1;
+                    if added > 0
+                        && let Some(path) = sidecar_path
+                    {
+                        let bytes =
+                            serialize_sidecar(&saved.matrix, version, scope_hash, saved.watermark);
+                        let _ = write_private_sidecar(path, &bytes);
+                    }
+                    applied_delta = true;
+                }
+                DeltaOutcome::NeedFullReload => {}
+            }
+        }
+        if applied_delta {
+            return Ok(&self.cached.as_ref().expect("delta matrix").matrix);
+        }
+
+        // 4. Full reload (drop old matrix first to avoid peak 2x RAM spike).
+        self.cached = None;
+        let (mut matrix, watermark) = full_load(snapshot)?;
+        matrix.ensure_ivf();
+        self.full_loads += 1;
+        if let Some(path) = sidecar_path {
+            let bytes = serialize_sidecar(&matrix, version, scope_hash, watermark);
+            let _ = write_private_sidecar(path, &bytes);
+        }
+        self.cached = Some(CachedQuantized {
+            version,
+            scope_hash,
+            model_id: model_id.to_owned(),
+            watermark,
+            matrix,
+            last_used: std::time::Instant::now(),
+        });
+        Ok(&self.cached.as_ref().expect("loaded matrix").matrix)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_loaded(&self) -> bool {
+        self.cached.is_some()
+    }
+
+    #[allow(dead_code)]
+    pub fn full_load_count(&self) -> usize {
+        self.full_loads
+    }
+
+    #[allow(dead_code)]
+    pub fn delta_append_count(&self) -> usize {
+        self.delta_appends
+    }
+
+    #[allow(dead_code)]
+    pub fn sidecar_hit_count(&self) -> usize {
+        self.sidecar_hits
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn approx_bytes(&self) -> usize {
+        self.cached
+            .as_ref()
+            .map_or(0, |saved| saved.matrix.approx_bytes())
+    }
+
+    pub fn clear(&mut self) -> bool {
+        self.cached.take().is_some()
+    }
+
+    pub fn evict_if_idle(&mut self, max_idle: std::time::Duration) -> bool {
+        if self
+            .cached
+            .as_ref()
+            .is_some_and(|saved| saved.last_used.elapsed() >= max_idle)
+        {
+            self.cached = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -786,5 +2319,33 @@ mod tests {
 
         drop((reader, writer));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dot_i8_simd_matches_scalar_across_all_dims_and_extremes() {
+        for dims in [0_usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 768] {
+            let a: Vec<i8> = (0..dims)
+                .map(|j| match j % 7 {
+                    0 => -127,
+                    1 => 127,
+                    2 => 0,
+                    3 => -128,
+                    _ => ((j as i32 * 37) % 255 - 127) as i8,
+                })
+                .collect();
+            let b: Vec<i8> = (0..dims)
+                .map(|j| match j % 5 {
+                    0 => 127,
+                    1 => -127,
+                    2 => -128,
+                    _ => ((j as i32 * 53) % 255 - 127) as i8,
+                })
+                .collect();
+            assert_eq!(
+                dot_i8_i8(&a, &b),
+                dot_i8_i8_scalar(&a, &b),
+                "i8 dot mismatch at dims={dims}"
+            );
+        }
     }
 }

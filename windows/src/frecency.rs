@@ -181,7 +181,8 @@ impl FrecencyStore {
     }
 }
 
-/// Computes `score * 0.5^(age_days / 14.0)` using millisecond timestamps.
+/// Computes `score * 0.5^(age_days / 14.0)` using millisecond timestamps,
+/// delegating exponential half-life math to [`lumen_domain::frecency::decay`].
 pub fn decay_score(score: f64, last_used_ms: u64, now_ms: u64) -> f64 {
     if !score.is_finite() || score <= 0.0 {
         return 0.0;
@@ -189,8 +190,7 @@ pub fn decay_score(score: f64, last_used_ms: u64, now_ms: u64) -> f64 {
     if now_ms <= last_used_ms {
         return score;
     }
-    let age_ms = (now_ms - last_used_ms) as f64;
-    score * 0.5_f64.powf(age_ms / HALF_LIFE_MS)
+    score * lumen_domain::frecency::decay(last_used_ms, now_ms, HALF_LIFE_MS)
 }
 
 /// Normalizes paths and launcher item IDs so Windows casing/slash variants share one frecency key.

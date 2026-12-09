@@ -8,7 +8,10 @@
 
 use crate::agent::{
     compaction::ModelMessage,
-    types::{AgentProviderConfig, ProviderApiFormat, ThinkingLevel, TokenUsage, ToolCallSpec},
+    types::{
+        AgentProviderConfig, ImageAttachment, ProviderApiFormat, ThinkingBlock, ThinkingLevel,
+        TokenUsage, ToolCallSpec,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -24,6 +27,7 @@ use std::{
 };
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_PREVIEW_BYTES: usize = 8 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 90;
 
 #[derive(Clone, Debug)]
@@ -94,6 +98,7 @@ pub struct ToolSchema {
 pub struct ModelTurnResult {
     pub text: String,
     pub thinking: String,
+    pub thinking_blocks: Vec<ThinkingBlock>,
     pub tool_calls: Vec<ToolCallSpec>,
     pub finish_reason: Option<String>,
     pub usage: Option<TokenUsage>,
@@ -143,14 +148,12 @@ pub fn normalize_provider_endpoint(
     );
 
     let without_trailing = trimmed.trim_end_matches('/');
+    let has_versioned = has_versioned_api_path(without_trailing);
     match api_format {
         ProviderApiFormat::OpenAiChat => {
             if without_trailing.ends_with("/chat/completions") {
                 Ok(without_trailing.to_owned())
-            } else if without_trailing.ends_with("/v1")
-                || without_trailing.contains("/v1/")
-                || without_trailing.ends_with("/openai")
-            {
+            } else if has_versioned || without_trailing.ends_with("/openai") {
                 Ok(format!("{without_trailing}/chat/completions"))
             } else {
                 Ok(format!("{without_trailing}/v1/chat/completions"))
@@ -159,13 +162,46 @@ pub fn normalize_provider_endpoint(
         ProviderApiFormat::AnthropicMessages => {
             if without_trailing.ends_with("/messages") {
                 Ok(without_trailing.to_owned())
-            } else if without_trailing.ends_with("/v1") {
+            } else if has_versioned {
                 Ok(format!("{without_trailing}/messages"))
             } else {
                 Ok(format!("{without_trailing}/v1/messages"))
             }
         }
     }
+}
+
+/// Returns true if the URL's path (excluding scheme and authority) contains a versioned API
+/// segment such as `/v1`, `/api/v3`, `/api/paas/v4`, `/v1beta`, `/v1beta/openai`.
+fn has_versioned_api_path(url_no_trailing: &str) -> bool {
+    let Some((_, after_scheme)) = url_no_trailing.split_once("://") else {
+        return false;
+    };
+    let Some((_, path)) = after_scheme.split_once('/') else {
+        return false;
+    };
+    path.split('/').any(is_version_segment)
+}
+
+fn is_version_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix('v') else {
+        return false;
+    };
+    let digit_count = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_count == 0 {
+        return false;
+    }
+    let suffix = &rest[digit_count..];
+    if suffix.is_empty() {
+        return true;
+    }
+    for tag in ["alpha", "beta", "rc"] {
+        if let Some(after) = suffix.strip_prefix(tag) {
+            return after.bytes().all(|b| b.is_ascii_digit());
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,6 +212,31 @@ pub fn stream_model_turn(
     history: &[ModelMessage],
     tools: &[ToolSchema],
     thinking_level: ThinkingLevel,
+    cancel: &AtomicBool,
+    on_delta: &mut dyn FnMut(StreamDelta<'_>),
+) -> Result<ModelTurnResult> {
+    stream_model_turn_with_cache_key(
+        transport,
+        provider,
+        system_prompt,
+        history,
+        tools,
+        thinking_level,
+        None,
+        cancel,
+        on_delta,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stream_model_turn_with_cache_key(
+    transport: &dyn HttpTransport,
+    provider: &AgentProviderConfig,
+    system_prompt: &str,
+    history: &[ModelMessage],
+    tools: &[ToolSchema],
+    thinking_level: ThinkingLevel,
+    prompt_cache_key: Option<&str>,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(StreamDelta<'_>),
 ) -> Result<ModelTurnResult> {
@@ -192,6 +253,7 @@ pub fn stream_model_turn(
             history,
             tools,
             thinking_level,
+            prompt_cache_key,
             cancel,
             on_delta,
         ),
@@ -209,6 +271,26 @@ pub fn stream_model_turn(
     }
 }
 
+fn openai_image_block(img: &ImageAttachment) -> Value {
+    json!({
+        "type": "image_url",
+        "image_url": {
+            "url": format!("data:{};base64,{}", img.media_type, img.base64_data),
+        }
+    })
+}
+
+fn anthropic_image_block(img: &ImageAttachment) -> Value {
+    json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": img.media_type,
+            "data": img.base64_data,
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_openai_turn(
     transport: &dyn HttpTransport,
@@ -218,15 +300,47 @@ fn stream_openai_turn(
     history: &[ModelMessage],
     tools: &[ToolSchema],
     thinking_level: ThinkingLevel,
+    prompt_cache_key: Option<&str>,
     cancel: &AtomicBool,
     on_delta: &mut dyn FnMut(StreamDelta<'_>),
 ) -> Result<ModelTurnResult> {
-    let mut messages = Vec::with_capacity(history.len() + 1);
+    let mut messages = Vec::with_capacity(history.len() + 2);
     messages.push(json!({
         "role": "system",
         "content": system_prompt,
     }));
+
+    let mut pending_tool_images: Vec<ImageAttachment> = Vec::new();
+    let flush_tool_images = |pending: &mut Vec<ImageAttachment>, msgs: &mut Vec<Value>| {
+        if !pending.is_empty() {
+            let mut parts = vec![json!({
+                "type": "text",
+                "text": "Visual image attachment(s) returned by the preceding tool call(s)."
+            })];
+            for img in std::mem::take(pending) {
+                parts.push(openai_image_block(&img));
+            }
+            msgs.push(json!({
+                "role": "user",
+                "content": parts,
+            }));
+        }
+    };
+
     for m in history {
+        if m.role == "tool" {
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": m.tool_call_id.as_deref().unwrap_or("call_0"),
+                "content": m.content,
+            }));
+            if !m.images.is_empty() {
+                pending_tool_images.extend(m.images.iter().cloned());
+            }
+            continue;
+        }
+        flush_tool_images(&mut pending_tool_images, &mut messages);
+
         if m.role == "assistant" && !m.tool_calls.is_empty() {
             let calls: Vec<Value> = m
                 .tool_calls
@@ -252,11 +366,17 @@ fn stream_openai_turn(
                 "content": content_val,
                 "tool_calls": calls,
             }));
-        } else if m.role == "tool" {
+        } else if m.role == "user" && !m.images.is_empty() {
+            let mut parts = Vec::with_capacity(m.images.len() + 1);
+            if !m.content.is_empty() {
+                parts.push(json!({ "type": "text", "text": m.content }));
+            }
+            for img in &m.images {
+                parts.push(openai_image_block(img));
+            }
             messages.push(json!({
-                "role": "tool",
-                "tool_call_id": m.tool_call_id.as_deref().unwrap_or("call_0"),
-                "content": m.content,
+                "role": "user",
+                "content": parts,
             }));
         } else {
             messages.push(json!({
@@ -265,12 +385,17 @@ fn stream_openai_turn(
             }));
         }
     }
+    flush_tool_images(&mut pending_tool_images, &mut messages);
 
     let mut payload = json!({
         "model": provider.model.trim(),
         "messages": messages,
         "stream": true,
+        "stream_options": { "include_usage": true },
     });
+    if let Some(key) = prompt_cache_key.map(str::trim).filter(|k| !k.is_empty()) {
+        payload["prompt_cache_key"] = Value::String(key.to_owned());
+    }
     if !tools.is_empty() {
         let tool_defs: Vec<Value> = tools
             .iter()
@@ -343,6 +468,8 @@ fn stream_openai_turn(
     let mut think_splitter = ThinkTagSplitter::new();
     let mut sniffing_sse: Option<bool> = None;
     let mut raw_buf = Vec::new();
+    let mut error_preview_buf = Vec::new();
+    let mut stream_err: Option<anyhow::Error> = None;
     let mut total_bytes = 0usize;
     let mut out = ModelTurnResult::default();
     let mut partial_calls: BTreeMap<usize, ToolCallSpec> = BTreeMap::new();
@@ -357,6 +484,11 @@ fn stream_openai_turn(
             total_bytes <= MAX_RESPONSE_BYTES,
             "provider response exceeded {MAX_RESPONSE_BYTES} byte limit"
         );
+        // Always capture leading bytes for non-2xx HTML/text/JSON error reporting before SSE sniffing.
+        if error_preview_buf.len() < MAX_ERROR_PREVIEW_BYTES {
+            let take = (MAX_ERROR_PREVIEW_BYTES - error_preview_buf.len()).min(chunk.len());
+            error_preview_buf.extend_from_slice(&chunk[..take]);
+        }
         if sniffing_sse.is_none() {
             if let Some(first) = chunk
                 .iter()
@@ -381,15 +513,20 @@ fn stream_openai_turn(
         }
 
         for event in sse.push(chunk) {
-            if process_openai_sse_event(
+            match process_openai_sse_event(
                 &event.data,
                 &mut out,
                 &mut partial_calls,
                 &mut think_splitter,
                 &mut done_seen,
                 on_delta,
-            )? {
-                return Ok(false);
+            ) {
+                Ok(true) => return Ok(false),
+                Ok(false) => {}
+                Err(err) => {
+                    stream_err = Some(err);
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -400,8 +537,15 @@ fn stream_openai_turn(
     }
 
     if !(200..300).contains(&outcome.status) {
-        let preview = sanitize_error_body(&raw_buf);
+        let preview = sanitize_error_body(if !raw_buf.is_empty() {
+            &raw_buf
+        } else {
+            &error_preview_buf
+        });
         bail!("HTTP {}: {}", outcome.status, preview);
+    }
+    if let Some(err) = stream_err {
+        return Err(err);
     }
 
     if sniffing_sse == Some(false) {
@@ -424,6 +568,38 @@ fn stream_openai_turn(
     Ok(out)
 }
 
+fn extract_openai_error_message(val: &Value) -> Option<String> {
+    let err = val.get("error").filter(|v| !v.is_null())?;
+    if let Some(msg) = err
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(msg.to_owned());
+    }
+    if let Some(s) = err.as_str().filter(|s| !s.trim().is_empty()) {
+        return Some(s.to_owned());
+    }
+    Some(err.to_string())
+}
+
+fn parse_openai_usage(usage: &Value) -> Option<TokenUsage> {
+    let p = usage.get("prompt_tokens").and_then(Value::as_u64)?;
+    let c = usage.get("completion_tokens").and_then(Value::as_u64)?;
+    let cached = usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+    Some(TokenUsage {
+        prompt_tokens: p,
+        completion_tokens: c,
+        cache_read_input_tokens: cached,
+        cache_creation_input_tokens: 0,
+    })
+}
+
 fn process_openai_sse_event(
     data: &[u8],
     out: &mut ModelTurnResult,
@@ -437,16 +613,11 @@ fn process_openai_sse_event(
         return Ok(true);
     }
     let val: Value = serde_json::from_slice(data).context("invalid OpenAI SSE JSON chunk")?;
-    if let Some(usage) = val.get("usage")
-        && let (Some(p), Some(c)) = (
-            usage.get("prompt_tokens").and_then(Value::as_u64),
-            usage.get("completion_tokens").and_then(Value::as_u64),
-        )
-    {
-        out.usage = Some(TokenUsage {
-            prompt_tokens: p,
-            completion_tokens: c,
-        });
+    if let Some(err_msg) = extract_openai_error_message(&val) {
+        bail!("{err_msg}");
+    }
+    if let Some(usage) = val.get("usage").and_then(parse_openai_usage) {
+        out.usage = Some(usage);
     }
     let Some(choice) = val
         .get("choices")
@@ -514,16 +685,11 @@ fn parse_openai_json_reply(
     on_delta: &mut dyn FnMut(StreamDelta<'_>),
 ) -> Result<()> {
     let val: Value = serde_json::from_slice(raw).context("invalid OpenAI JSON reply")?;
-    if let Some(usage) = val.get("usage")
-        && let (Some(p), Some(c)) = (
-            usage.get("prompt_tokens").and_then(Value::as_u64),
-            usage.get("completion_tokens").and_then(Value::as_u64),
-        )
-    {
-        out.usage = Some(TokenUsage {
-            prompt_tokens: p,
-            completion_tokens: c,
-        });
+    if let Some(err_msg) = extract_openai_error_message(&val) {
+        bail!("{err_msg}");
+    }
+    if let Some(usage) = val.get("usage").and_then(parse_openai_usage) {
+        out.usage = Some(usage);
     }
     let choice = val
         .get("choices")
@@ -613,16 +779,52 @@ fn stream_anthropic_turn(
 
     for m in history {
         if m.role == "tool" {
+            let content_val = if m.images.is_empty() {
+                Value::String(m.content.clone())
+            } else {
+                let mut blocks = Vec::with_capacity(m.images.len() + 1);
+                if !m.content.is_empty() {
+                    blocks.push(json!({ "type": "text", "text": m.content }));
+                }
+                for img in &m.images {
+                    blocks.push(anthropic_image_block(img));
+                }
+                Value::Array(blocks)
+            };
             pending_tool_results.push(json!({
                 "type": "tool_result",
                 "tool_use_id": m.tool_call_id.as_deref().unwrap_or("toolu_0"),
-                "content": m.content,
+                "content": content_val,
             }));
             continue;
         }
         flush_tool_results(&mut pending_tool_results, &mut messages);
-        if m.role == "assistant" && !m.tool_calls.is_empty() {
+        if m.role == "assistant" && (!m.tool_calls.is_empty() || !m.thinking_blocks.is_empty()) {
             let mut blocks = Vec::new();
+            // Anthropic requires thinking / redacted_thinking blocks to precede text & tool_use blocks.
+            for tb in &m.thinking_blocks {
+                match tb {
+                    ThinkingBlock::Thinking {
+                        thinking,
+                        signature,
+                    } => {
+                        let mut obj = json!({
+                            "type": "thinking",
+                            "thinking": thinking,
+                        });
+                        if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
+                            obj["signature"] = Value::String(sig.to_owned());
+                        }
+                        blocks.push(obj);
+                    }
+                    ThinkingBlock::RedactedThinking { data } => {
+                        blocks.push(json!({
+                            "type": "redacted_thinking",
+                            "data": data,
+                        }));
+                    }
+                }
+            }
             if !m.content.is_empty() {
                 blocks.push(json!({ "type": "text", "text": m.content }));
             }
@@ -637,6 +839,15 @@ fn stream_anthropic_turn(
                 }));
             }
             messages.push(json!({ "role": "assistant", "content": blocks }));
+        } else if m.role == "user" && !m.images.is_empty() {
+            let mut blocks = Vec::with_capacity(m.images.len() + 1);
+            if !m.content.is_empty() {
+                blocks.push(json!({ "type": "text", "text": m.content }));
+            }
+            for img in &m.images {
+                blocks.push(anthropic_image_block(img));
+            }
+            messages.push(json!({ "role": "user", "content": blocks }));
         } else {
             let role = if m.role == "assistant" {
                 "assistant"
@@ -647,6 +858,12 @@ fn stream_anthropic_turn(
         }
     }
     flush_tool_results(&mut pending_tool_results, &mut messages);
+
+    // Tag the last pre-turn history checkpoint with Anthropic ephemeral prompt cache_control.
+    if messages.len() >= 2 {
+        let pre_len = messages.len() - 1;
+        tag_anthropic_cache_checkpoint(&mut messages[..pre_len]);
+    }
 
     let (max_tokens, thinking_cfg) = match thinking_level {
         ThinkingLevel::Auto => (4096u64, None),
@@ -664,10 +881,15 @@ fn stream_anthropic_turn(
             Some(json!({ "type": "enabled", "budget_tokens": 16384 })),
         ),
     };
+    let system_blocks = vec![json!({
+        "type": "text",
+        "text": system_prompt,
+        "cache_control": { "type": "ephemeral" },
+    })];
     let mut payload = json!({
         "model": provider.model.trim(),
         "max_tokens": max_tokens,
-        "system": system_prompt,
+        "system": system_blocks,
         "messages": messages,
         "stream": true,
     });
@@ -675,7 +897,7 @@ fn stream_anthropic_turn(
         payload["thinking"] = thinking;
     }
     if !tools.is_empty() {
-        let tool_defs: Vec<Value> = tools
+        let mut tool_defs: Vec<Value> = tools
             .iter()
             .map(|t| {
                 json!({
@@ -685,6 +907,9 @@ fn stream_anthropic_turn(
                 })
             })
             .collect();
+        if let Some(last) = tool_defs.last_mut() {
+            last["cache_control"] = json!({ "type": "ephemeral" });
+        }
         payload["tools"] = Value::Array(tool_defs);
     }
 
@@ -712,9 +937,12 @@ fn stream_anthropic_turn(
     let mut sse = SseParser::new();
     let mut sniffing_sse: Option<bool> = None;
     let mut raw_buf = Vec::new();
+    let mut error_preview_buf = Vec::new();
+    let mut stream_err: Option<anyhow::Error> = None;
     let mut total_bytes = 0usize;
     let mut out = ModelTurnResult::default();
     let mut partial_calls: BTreeMap<usize, ToolCallSpec> = BTreeMap::new();
+    let mut partial_thinking: BTreeMap<usize, ThinkingBlock> = BTreeMap::new();
 
     let outcome = transport.post_stream(&req, cancel, &mut |chunk| {
         if cancel.load(Ordering::Acquire) {
@@ -725,6 +953,10 @@ fn stream_anthropic_turn(
             total_bytes <= MAX_RESPONSE_BYTES,
             "provider response exceeded {MAX_RESPONSE_BYTES} byte limit"
         );
+        if error_preview_buf.len() < MAX_ERROR_PREVIEW_BYTES {
+            let take = (MAX_ERROR_PREVIEW_BYTES - error_preview_buf.len()).min(chunk.len());
+            error_preview_buf.extend_from_slice(&chunk[..take]);
+        }
         if sniffing_sse.is_none() {
             if let Some(first) = chunk
                 .iter()
@@ -747,8 +979,19 @@ fn stream_anthropic_turn(
             return Ok(true);
         }
         for ev in sse.push(chunk) {
-            if process_anthropic_sse_event(&ev.data, &mut out, &mut partial_calls, on_delta)? {
-                return Ok(false);
+            match process_anthropic_sse_event(
+                &ev.data,
+                &mut out,
+                &mut partial_calls,
+                &mut partial_thinking,
+                on_delta,
+            ) {
+                Ok(true) => return Ok(false),
+                Ok(false) => {}
+                Err(err) => {
+                    stream_err = Some(err);
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -758,12 +1001,29 @@ fn stream_anthropic_turn(
         return Ok(out);
     }
     if !(200..300).contains(&outcome.status) {
-        bail!("HTTP {}: {}", outcome.status, sanitize_error_body(&raw_buf));
+        let preview = sanitize_error_body(if !raw_buf.is_empty() {
+            &raw_buf
+        } else {
+            &error_preview_buf
+        });
+        bail!("HTTP {}: {}", outcome.status, preview);
+    }
+    if let Some(err) = stream_err {
+        return Err(err);
     }
     if sniffing_sse == Some(false) {
         parse_anthropic_json_reply(&raw_buf, &mut out, on_delta)?;
     } else if let Some(tail) = sse.finish() {
-        let _ = process_anthropic_sse_event(&tail.data, &mut out, &mut partial_calls, on_delta)?;
+        let _ = process_anthropic_sse_event(
+            &tail.data,
+            &mut out,
+            &mut partial_calls,
+            &mut partial_thinking,
+            on_delta,
+        )?;
+    }
+    if !partial_thinking.is_empty() {
+        out.thinking_blocks = partial_thinking.into_values().collect();
     }
     if !partial_calls.is_empty() {
         out.tool_calls = partial_calls
@@ -779,50 +1039,132 @@ fn stream_anthropic_turn(
     Ok(out)
 }
 
+/// Attaches `cache_control: {"type": "ephemeral"}` to the last cacheable (non-thinking)
+/// content block in the pre-turn history slice.
+fn tag_anthropic_cache_checkpoint(pre_turn: &mut [Value]) {
+    for msg in pre_turn.iter_mut().rev() {
+        let Some(content) = msg.get_mut("content") else {
+            continue;
+        };
+        if let Some(text) = content.as_str() {
+            if !text.is_empty() {
+                *content = json!([{
+                    "type": "text",
+                    "text": text,
+                    "cache_control": { "type": "ephemeral" },
+                }]);
+                return;
+            }
+        } else if let Some(blocks) = content.as_array_mut() {
+            for blk in blocks.iter_mut().rev() {
+                let kind = blk.get("type").and_then(Value::as_str).unwrap_or("");
+                if !matches!(kind, "thinking" | "redacted_thinking") {
+                    blk["cache_control"] = json!({ "type": "ephemeral" });
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn merge_anthropic_usage(usage_obj: &Value, out: &mut ModelTurnResult) {
+    let usage = out.usage.get_or_insert_with(TokenUsage::default);
+    if let Some(inp) = usage_obj.get("input_tokens").and_then(Value::as_u64) {
+        usage.prompt_tokens = inp;
+    }
+    if let Some(out_tok) = usage_obj.get("output_tokens").and_then(Value::as_u64) {
+        usage.completion_tokens = out_tok;
+    }
+    if let Some(read_tok) = usage_obj
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+    {
+        usage.cache_read_input_tokens = read_tok;
+    }
+    if let Some(create_tok) = usage_obj
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+    {
+        usage.cache_creation_input_tokens = create_tok;
+    }
+}
+
 fn process_anthropic_sse_event(
     data: &[u8],
     out: &mut ModelTurnResult,
     partial_calls: &mut BTreeMap<usize, ToolCallSpec>,
+    partial_thinking: &mut BTreeMap<usize, ThinkingBlock>,
     on_delta: &mut dyn FnMut(StreamDelta<'_>),
 ) -> Result<bool> {
     let val: Value = serde_json::from_slice(data).context("invalid Anthropic SSE JSON")?;
     match val.get("type").and_then(Value::as_str).unwrap_or("") {
         "message_start" => {
-            if let Some(u) = val.get("message").and_then(|m| m.get("usage"))
-                && let Some(inp) = u.get("input_tokens").and_then(Value::as_u64)
-            {
-                let usage = out.usage.get_or_insert_with(TokenUsage::default);
-                usage.prompt_tokens = inp;
+            if let Some(u) = val.get("message").and_then(|m| m.get("usage")) {
+                merge_anthropic_usage(u, out);
             }
         }
         "content_block_start" => {
             let idx = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if let Some(block) = val.get("content_block")
-                && block.get("type").and_then(Value::as_str) == Some("tool_use")
-            {
-                let id = block
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("toolu_0")
-                    .to_owned();
-                let name = block
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let initial_args = block
-                    .get("input")
-                    .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
-                    .map(|v| v.to_string())
-                    .unwrap_or_default();
-                partial_calls.insert(
-                    idx,
-                    ToolCallSpec {
-                        id,
-                        name,
-                        arguments: initial_args,
-                    },
-                );
+            if let Some(block) = val.get("content_block") {
+                match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "tool_use" => {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("toolu_0")
+                            .to_owned();
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let initial_args = block
+                            .get("input")
+                            .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+                            .map(|v| v.to_string())
+                            .unwrap_or_default();
+                        partial_calls.insert(
+                            idx,
+                            ToolCallSpec {
+                                id,
+                                name,
+                                arguments: initial_args,
+                            },
+                        );
+                    }
+                    "thinking" => {
+                        let initial = block
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let sig = block
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        if !initial.is_empty() {
+                            out.thinking.push_str(&initial);
+                            on_delta(StreamDelta::Thinking(&initial));
+                        }
+                        partial_thinking.insert(
+                            idx,
+                            ThinkingBlock::Thinking {
+                                thinking: initial,
+                                signature: sig,
+                            },
+                        );
+                    }
+                    "redacted_thinking" => {
+                        let data = block
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        partial_thinking.insert(idx, ThinkingBlock::RedactedThinking { data });
+                    }
+                    _ => {}
+                }
             }
         }
         "content_block_delta" => {
@@ -843,6 +1185,30 @@ fn process_anthropic_sse_event(
                         {
                             out.thinking.push_str(t);
                             on_delta(StreamDelta::Thinking(t));
+                            let entry = partial_thinking.entry(idx).or_insert_with(|| {
+                                ThinkingBlock::Thinking {
+                                    thinking: String::new(),
+                                    signature: None,
+                                }
+                            });
+                            if let ThinkingBlock::Thinking { thinking, .. } = entry {
+                                thinking.push_str(t);
+                            }
+                        }
+                    }
+                    "signature_delta" => {
+                        if let Some(sig_part) = delta.get("signature").and_then(Value::as_str)
+                            && !sig_part.is_empty()
+                        {
+                            let entry = partial_thinking.entry(idx).or_insert_with(|| {
+                                ThinkingBlock::Thinking {
+                                    thinking: String::new(),
+                                    signature: None,
+                                }
+                            });
+                            if let ThinkingBlock::Thinking { signature, .. } = entry {
+                                signature.get_or_insert_with(String::new).push_str(sig_part);
+                            }
                         }
                     }
                     "input_json_delta" => {
@@ -864,13 +1230,8 @@ fn process_anthropic_sse_event(
             {
                 out.finish_reason = Some(reason.to_owned());
             }
-            if let Some(out_tok) = val
-                .get("usage")
-                .and_then(|u| u.get("output_tokens"))
-                .and_then(Value::as_u64)
-            {
-                let usage = out.usage.get_or_insert_with(TokenUsage::default);
-                usage.completion_tokens = out_tok;
+            if let Some(u) = val.get("usage") {
+                merge_anthropic_usage(u, out);
             }
         }
         "message_stop" => return Ok(true),
@@ -893,9 +1254,48 @@ fn parse_anthropic_json_reply(
     on_delta: &mut dyn FnMut(StreamDelta<'_>),
 ) -> Result<()> {
     let val: Value = serde_json::from_slice(raw).context("invalid Anthropic JSON reply")?;
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Anthropic error");
+        bail!("{msg}");
+    }
+    if let Some(u) = val.get("usage") {
+        merge_anthropic_usage(u, out);
+    }
     if let Some(blocks) = val.get("content").and_then(Value::as_array) {
         for block in blocks {
             match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                "thinking" => {
+                    let t = block
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let sig = block
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if !t.is_empty() {
+                        out.thinking.push_str(&t);
+                        on_delta(StreamDelta::Thinking(&t));
+                    }
+                    out.thinking_blocks.push(ThinkingBlock::Thinking {
+                        thinking: t,
+                        signature: sig,
+                    });
+                }
+                "redacted_thinking" => {
+                    let data = block
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    out.thinking_blocks
+                        .push(ThinkingBlock::RedactedThinking { data });
+                }
                 "text" => {
                     if let Some(t) = block.get("text").and_then(Value::as_str)
                         && !t.is_empty()

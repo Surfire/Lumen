@@ -452,6 +452,20 @@ mod tests {
         assert!(AGENT_CSS.contains("html.backdrop-active"));
         assert!(AGENT_JS.contains("backdrop-active"));
         assert!(AGENT_JS.contains("draft_prompt"));
+        assert!(
+            AGENT_JS.contains("window.LumenI18n.tKey"),
+            "agent.js must resolve locale keys via LumenI18n.tKey(...), never LumenI18n.t(...)"
+        );
+        assert!(
+            !AGENT_JS.contains("LumenI18n.t("),
+            "agent.js must not call LumenI18n.t(key) which leaks raw keys in zh-Hans"
+        );
+        assert!(
+            AGENT_HTML.contains("/lumen-icon.png"),
+            "agent.html must render the Lumen origami deer logo"
+        );
+        assert!(APP_JS.contains("selectFileRange("));
+        assert!(APP_JS.contains("has-multi-select"));
         assert!(INDEX_HTML.contains("context-quick-actions"));
         assert!(INDEX_HTML.contains("multi-select-bar"));
         assert!(INDEX_HTML.contains("onboarding-card"));

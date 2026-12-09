@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.10.0-rc.4（build 71）
+
+- **Windows 端实机体验修复（PR #54）**：
+  - **修复 AI 助手窗口图标与空白页原始键名**：`windows/src/agent_window.rs` 切换 `WNDCLASSEXW` 并调用 `load_embedded_app_icon` 设置大/小图标及 `WM_SETICON`（退出自动释放），并在侧边栏与欢迎页头部展示 Lumen 折纸鹿图标；修复 `windows/ui/agent.js` 中 `tKey()` 误调 `LumenI18n.t()` 导致中文下露出 `agent.welcome_title` / `agent.no_sessions` / `agent.suggest_*` 原始键名的问题，并新增静态回归断言。
+  - **完善鼠标与快捷键多选体验**：新增搜索结果行 **`Ctrl+点击`**（逐个切换多选）与 **`Shift+点击`**（区间连续多选），防止按住修饰键或点击勾选框误触发拖拽/双击打开；放开本地文件夹与文件统一多选（严守云占位文件零拉取），将勾选框升级为高对比圆形样式并在多选模式下全行常驻显示；修复 `Shift+↑↓` 乐观选中更新以支持快速连续按键，并新增 **`Ctrl+Space`** 原地切换勾选快捷键。
+
 ## 0.10.0-rc.3（build 70）
 
 - **双端交互体验、动效质感与 Electron/WebView 划词全面对齐**：

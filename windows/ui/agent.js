@@ -151,8 +151,8 @@
   }
 
   function tKey(key, vars) {
-    if (window.LumenI18n && typeof window.LumenI18n.t === "function") {
-      return window.LumenI18n.t(key, vars);
+    if (window.LumenI18n && typeof window.LumenI18n.tKey === "function") {
+      return window.LumenI18n.tKey(key, vars);
     }
     return key;
   }
@@ -929,8 +929,18 @@
     if (!turns.length && !hasLive) {
       const box = document.createElement("div");
       box.className = "welcome-box";
+      const head = document.createElement("div");
+      head.className = "welcome-head";
+      const logo = document.createElement("img");
+      logo.className = "welcome-logo";
+      logo.src = "/lumen-icon.png";
+      logo.alt = "";
+      logo.width = 32;
+      logo.height = 32;
       const h2 = document.createElement("h2");
       h2.textContent = tKey("agent.welcome_title");
+      head.appendChild(logo);
+      head.appendChild(h2);
       const p = document.createElement("p");
       p.textContent = tKey("agent.welcome_subtitle");
       const chips = document.createElement("div");
@@ -942,7 +952,7 @@
         btn.addEventListener("click", () => sendPrompt(tKey(k)));
         chips.appendChild(btn);
       }
-      box.appendChild(h2);
+      box.appendChild(head);
       box.appendChild(p);
       box.appendChild(chips);
       timelineFrozenLayer.appendChild(box);
@@ -1286,7 +1296,11 @@
               renderSkills();
               renderTimeline();
             });
+          } else {
+            renderTimeline();
           }
+        } else {
+          renderTimeline();
         }
         refreshSessions();
         refreshMemory();

@@ -1,5 +1,22 @@
 # 更新记录
 
+## 0.11.0-rc.1（build 73）
+
+- **Personal Agent 2.0 安全边界全面封堵、多轮体验修复与 MCP/多文件提速（PR #57）**：
+  - **L0 免审 Shell 去解释器直调与绕过封堵**：安全单段只读命令（`git`、`rg`、`ls`、`stat`、`wc`、`cat` 等）改为由 Rust `Command::new(bin).args(argv)` 直接执行，不经 PowerShell / zsh 解释器；Windows 禁止 PowerShell 命令降级为 L0；Unix 移出 `awk`、拦截 `=(...)`、`sysctl -w`/`=`、`sort -o`、双位置参数 `uniq`、非单引号通配符/变量及粘连短选项 `-f<敏感路径>`。
+  - **父目录软链接逃逸封堵与备份恢复护栏**：`validate_write_path` 自根向叶逐级检查所有祖先 `symlink_metadata` / Windows Reparse Point / `SF_DATALESS` 并 `canonicalize` 二次复核；`restore_backup` RPC 统一按会话 `workspace_dir` 调 `resolve_tool_path` 与 `validate_write_path`。
+  - **MCP 防 OOM、彻底清扫孙进程与持久连接池**：Stdio reader 改用 `take(2 MiB + 1).read_until` 在分配前硬拦截超长帧；Unix `terminate_process_tree` 兜底向 `-pgid` 补发 `SIGKILL`；`AgentRuntime` 内置 5 分钟 TTL `StdioMcpPool` 持久连接池与 `tools/list` 缓存。
+  - **多轮上下文、Compaction 与多文件首包提速**：多轮追问完整还原首轮 `selected_text`/`selected_files`/`grounded_context`；修复 Compaction `user`/`assistant` 角色交替、上代摘要继承与真实 DB `seq` 游标；新增按 `session_id` 并发互斥守卫；修正扫描版 PDF `pdf_page` SQL 表名；多选 `1..=5` 个已索引常驻文件时 `<5ms` 预装配带页码锚点摘录直出首轮流式回答。
+- **核心引擎 `mmap` 零拷贝冷启、满血 `CoarseIvf` ANN 与跨端底层加固**：
+  - **只读 `mmap` 平面缓存（`<db>-names.soa`）**：全量扫描/压缩后原子落盘 `0o600` 8 字节对齐平面缓存（CRC32 + `scope_hash` 校验），冷启直接只读映射并叠加内存 `item_delta` 增量层，支持运行期 Scope 变更免重启刷新 `NOISE` 降权位。
+  - **激活 `CoarseIvf` 两阶段 ANN 与共享向量 Sidecar**：`semantic.rs` / `image_search.rs` 启用 `matrix.shortlist()` 粗召回 + 精确重排与常驻 `VectorPool`（`<32k` 单线程 SIMD）；`rag_retrieve` 直接复用持久化向量 Sidecar，彻底消除查询期全表读 BLOB 与现场 k-means。
+  - **跨端稳定性与 FFI 安全**：Windows 内容提取批处理 Worker 新增 `ThreadedPipeTransport` 真实生效超时防管道死锁与 `WinJobObject`；`src/ffi.rs` 补齐 `LumenSessionHandle`/`LumenSemanticHandle` 并发锁与 `limit` clamp；移除 `fsevents.rs` 误调静态队列属性 `dispatch_release`。
+- **双端 `<5ms` 热键瞬开、防回滚验签闭环与 O(1) 流式 Markdown 渲染**：
+  - **双端热键零阻塞秒开**：macOS `showSearch()` 与 Windows `show_panel()` 均仅快照前台应用后 `<1ms` 立即亮窗聚焦，将 AX/UIA 选区、Finder/Explorer 与文件对话框探测移入串行后台队列渐进点亮；取消被动开窗阶段的 `90ms`/`140ms` 死睡与强行唤醒，改为显式划词动作按需深唤醒。
+  - **双端更新防回滚验签闭环**：macOS 社区版禁绝 `.sig` 缺失/失败吞错放行原地安装并接通 `lumen_domain_update_verify_json`；Windows 接通 `evaluate_signed_envelope` 并封堵生产无签名 `feed_override`；双端按通道持久化单调 `highest_seen_seq` 防降级重放。
+  - **macOS 专项**：接通 `lumen_session_search_bin` / `recent_bin` 二进制 FFI 与两段式 `trimIdle -> close`；收敛 Markdown/HTML 预览至共享 `lumen_preview_*` 净删 1,340+ 行冗余 Swift；`ClipboardManager` 落盘过滤补齐 1Password 与 `storeQueue` 串行读缩略图；`AgentBridge` 补齐 `NSCondition` 在途调用计数锁；落地 O(1) 块级冻结流式 Markdown（含未换行残行防碎裂保护）。
+  - **Windows 专项**：活跃 Agent run 跳过 `TrySuspend` 且审批自动唤醒隐藏/最小化 AI 窗口；退出显式销毁子窗口与 `pdf_deferral` TLS COM 句柄；PDF 翻页启用 `ICoreWebView2Deferral` 后台常驻 MTA 异步光栅化 + `PdfDocument` LRU 缓存与零拷贝媒体 Range；按键搜索热路径切换轻量 `ResultsUpdate` IPC，剪贴板截图改按需流式读取，双 JS 落地 O(1) 块级冻结流式 Markdown（含未换行残行防碎裂保护）。
+
 ## 0.10.0（build 72 · 正式版）
 
 - **内置跨平台 Personal Agent 2.0（`ai` 统一入口 + 独立驻留 AI 窗口 + 纯 Rust MCP 桥接）**：

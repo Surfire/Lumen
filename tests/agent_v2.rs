@@ -1,5 +1,7 @@
 #[cfg(unix)]
-use lumen::agent::shell::run_controlled_shell;
+use lumen::agent::{
+    policy::validate_write_path, shell::run_controlled_shell, tools::fs::prepare_write_file,
+};
 use lumen::{
     Scope,
     agent::{
@@ -11,7 +13,7 @@ use lumen::{
         memory::AgentHome,
         policy::{
             SessionApprovalState, is_blocked_agent_path, is_readonly_shell_command,
-            needs_terminal_handoff, parse_direct_readonly_command, validate_write_path,
+            needs_terminal_handoff, parse_direct_readonly_command,
         },
         provider::{
             HybridHttpTransport, normalize_provider_endpoint, stream_model_turn_with_cache_key,
@@ -21,7 +23,7 @@ use lumen::{
             fs::{
                 PREASSEMBLE_TOTAL_BYTES, apply_prepared_write, execute_read_file,
                 execute_read_file_with_index, preassemble_indexed_selected_files,
-                prepare_edit_file, prepare_write_file,
+                prepare_edit_file,
             },
             mcp::{
                 McpConfigFile, McpRegistry, McpServerConfig, StdioMcpPool, call_mcp_tool,

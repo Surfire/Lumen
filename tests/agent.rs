@@ -959,15 +959,29 @@ fn escalated_quick_run_gets_full_step_budget_and_max_steps_synthesizes_persisted
 #[test]
 fn approval_policies_readonly_shell_auto_safe_auto_all_and_allow_session() {
     // 1. Read-only shell classifier accuracy.
-    assert!(is_readonly_shell_command(
-        "cd /Users/alice/Lumen && git log --oneline -20"
-    ));
-    assert!(is_readonly_shell_command(
-        "git -C /Users/alice/Lumen log --oneline -20 2>/dev/null || git status"
-    ));
-    assert!(is_readonly_shell_command(
-        "ls -la && rg TODO src | head -n 20"
-    ));
+    #[cfg(not(windows))]
+    {
+        assert!(is_readonly_shell_command(
+            "cd /Users/alice/Lumen && git log --oneline -20"
+        ));
+        assert!(is_readonly_shell_command(
+            "git -C /Users/alice/Lumen log --oneline -20 2>/dev/null || git status"
+        ));
+        assert!(is_readonly_shell_command(
+            "ls -la && rg TODO src | head -n 20"
+        ));
+    }
+    #[cfg(windows)]
+    {
+        // Windows forbids downgrading PowerShell/shell-channel commands to L0, while direct binaries stay L0.
+        assert!(!is_readonly_shell_command(
+            "cd /Users/alice/Lumen && git log --oneline -20"
+        ));
+        assert!(!is_readonly_shell_command(
+            "ls -la && rg TODO src | head -n 20"
+        ));
+        assert!(is_readonly_shell_command("git status -s"));
+    }
     assert!(!is_readonly_shell_command("echo hi > /tmp/out.txt"));
     assert!(!is_readonly_shell_command("rm -rf /tmp/foo"));
     assert!(!is_readonly_shell_command("sudo ls -la"));

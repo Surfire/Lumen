@@ -27,6 +27,27 @@ struct SearchHit: Decodable, Equatable, Identifiable {
     let snippet: String?
     let document_stamp: String?
     let pdf_page: Int?
+
+    init(
+        path: String,
+        name: String,
+        kind: String,
+        availability: String,
+        matched_by: String,
+        snippet: String?,
+        document_stamp: String?,
+        pdf_page: Int?
+    ) {
+        self.path = path
+        self.name = name
+        self.kind = kind
+        self.availability = availability
+        self.matched_by = matched_by
+        self.snippet = snippet
+        self.document_stamp = document_stamp
+        self.pdf_page = pdf_page
+    }
+
     var id: String { path }
     var isPlaceholder: Bool { availability == "placeholder" }
     var isResident: Bool { availability == "local" || availability == "provider_metadata_only" }
@@ -1213,16 +1234,27 @@ struct SearchReply: Decodable {
     let hits: [SearchHit]?
     let valid: [Bool]?
     let error: String?
+
+    init(id: UInt64?, hits: [SearchHit]?, valid: [Bool]?, error: String?) {
+        self.id = id
+        self.hits = hits
+        self.valid = valid
+        self.error = error
+    }
 }
 
 // The handle is confined to this serial queue until the worker's last reference
 // is released. The main actor only schedules requests and delivers replies.
 final class CoreSearchWorker: @unchecked Sendable {
+    private static let initialBinBufferCapacity = 64 * 1024
+    private static let maxBinBufferCapacity = 16 * 1024 * 1024
+
     let queue: DispatchQueue
     private let database: URL
     private let root: URL?
     private let withNameIndex: Bool
     private var handle: OpaquePointer?
+    private var binBuffer: [UInt8] = [UInt8](repeating: 0, count: CoreSearchWorker.initialBinBufferCapacity)
 
     init(label: String, database: URL, root: URL?, withNameIndex: Bool = true) {
         self.queue = DispatchQueue(label: label, qos: .userInitiated)
@@ -1252,11 +1284,41 @@ final class CoreSearchWorker: @unchecked Sendable {
 
     func request(_ request: SearchRequest) throws -> SearchReply {
         guard let handle = open() else { throw SearchFailure("no usable index; run lumen index first") }
+        if request.op == "recent" {
+            let limit = UInt32(max(0, request.limit ?? 0))
+            let checkAccess = request.check_access ?? false
+            let hits = try executeBinaryHitsCall { outBuf, outCap, outRequired in
+                lumen_session_recent_bin(handle, limit, checkAccess, outBuf, outCap, outRequired)
+            }
+            return SearchReply(id: request.id, hits: hits, valid: nil, error: nil)
+        }
+        if request.op == nil || request.op == "search",
+           let mode = request.mode,
+           mode == "name" || mode == "text" {
+            let modeCode = mode == "name" ? UInt32(LUMEN_MODE_NAME) : UInt32(LUMEN_MODE_TEXT)
+            let limit = UInt32(max(0, request.limit ?? 0))
+            let checkAccess = request.check_access ?? false
+            let queryBytes = Array((request.query ?? "").utf8)
+            let hits = try queryBytes.withUnsafeBufferPointer { queryBuf in
+                try executeBinaryHitsCall { outBuf, outCap, outRequired in
+                    lumen_session_search_bin(
+                        handle,
+                        queryBuf.baseAddress,
+                        queryBuf.count,
+                        modeCode,
+                        limit,
+                        checkAccess,
+                        outBuf,
+                        outCap,
+                        outRequired
+                    )
+                }
+            }
+            return SearchReply(id: request.id, hits: hits, valid: nil, error: nil)
+        }
         let reply: SearchReply = try CoreFFI.decodeReply(request) { json in
             if request.op == "validate" {
                 return lumen_session_validate_json(handle, json)
-            } else if request.op == "recent" {
-                return lumen_session_recent_json(handle, json)
             }
             return lumen_session_search_json(handle, json)
         }
@@ -1265,6 +1327,102 @@ final class CoreSearchWorker: @unchecked Sendable {
         }
         if let error = reply.error { throw SearchFailure(error) }
         return reply
+    }
+
+    private func executeBinaryHitsCall(
+        _ call: (UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>) -> Int32
+    ) throws -> [SearchHit] {
+        for attempt in 0..<2 {
+            var required = 0
+            let cap = binBuffer.count
+            let status: Int32 = binBuffer.withUnsafeMutableBufferPointer { buf in
+                call(buf.baseAddress, cap, &required)
+            }
+            if status == Int32(LUMEN_BIN_OK) {
+                return try decodeBinaryHits(requiredBytes: required)
+            }
+            if status == Int32(LUMEN_BIN_ERR_BUFFER_SMALL),
+               attempt == 0,
+               required > binBuffer.count,
+               required <= Self.maxBinBufferCapacity {
+                let nextCap = min(Self.maxBinBufferCapacity, max(required, binBuffer.count * 2))
+                binBuffer = [UInt8](repeating: 0, count: nextCap)
+                continue
+            }
+            if status == Int32(LUMEN_BIN_ERR_INVALID_ARG) {
+                throw SearchFailure("Invalid binary search request")
+            }
+            throw SearchFailure("lumen core binary search failed (status \(status))")
+        }
+        throw SearchFailure("lumen core binary search buffer overflow")
+    }
+
+    private func decodeBinaryHits(requiredBytes: Int) throws -> [SearchHit] {
+        let headerSize = MemoryLayout<LumenBinHitsHeader>.size
+        let recordSize = MemoryLayout<LumenBinHitRecord>.size
+        guard requiredBytes >= headerSize, requiredBytes <= binBuffer.count else {
+            throw SearchFailure("Truncated binary search reply")
+        }
+        return try binBuffer.withUnsafeBytes { raw in
+            let header = raw.loadUnaligned(fromByteOffset: 0, as: LumenBinHitsHeader.self)
+            guard header.magic == UInt32(LUMEN_BIN_MAGIC),
+                  header.version == UInt16(LUMEN_BIN_VERSION) else {
+                throw SearchFailure("Invalid binary search header")
+            }
+            let totalBytes = Int(header.total_bytes)
+            let hitCount = Int(header.hit_count)
+            guard totalBytes >= headerSize,
+                  totalBytes <= requiredBytes,
+                  hitCount >= 0 else {
+                throw SearchFailure("Invalid binary search payload bounds")
+            }
+            let (recordsBytes, overflow) = hitCount.multipliedReportingOverflow(by: recordSize)
+            guard !overflow, recordsBytes <= totalBytes - headerSize else {
+                throw SearchFailure("Invalid binary search record table bounds")
+            }
+
+            func readUTF8(offset: UInt32, length: UInt32) throws -> String {
+                let start = Int(offset)
+                let len = Int(length)
+                guard start >= 0, len >= 0, start <= totalBytes, len <= totalBytes - start else {
+                    throw SearchFailure("Invalid binary search string slice")
+                }
+                guard len > 0 else { return "" }
+                return String(decoding: raw[start..<(start + len)], as: UTF8.self)
+            }
+
+            var hits: [SearchHit] = []
+            hits.reserveCapacity(hitCount)
+            for idx in 0..<hitCount {
+                let recOff = headerSize + idx * recordSize
+                let rec = raw.loadUnaligned(fromByteOffset: recOff, as: LumenBinHitRecord.self)
+                let path = try readUTF8(offset: rec.path_off, length: rec.path_len)
+                let name = try readUTF8(offset: rec.name_off, length: rec.name_len)
+                let kind = try readUTF8(offset: rec.kind_off, length: rec.kind_len)
+                let availability = try readUTF8(offset: rec.availability_off, length: rec.availability_len)
+                let matchedBy = try readUTF8(offset: rec.matched_by_off, length: rec.matched_by_len)
+                let snippet: String? = (rec.flags & UInt32(LUMEN_HIT_FLAG_HAS_SNIPPET)) != 0
+                    ? try readUTF8(offset: rec.snippet_off, length: rec.snippet_len)
+                    : nil
+                let documentStamp: String? = (rec.flags & UInt32(LUMEN_HIT_FLAG_HAS_DOCUMENT_STAMP)) != 0
+                    ? try readUTF8(offset: rec.document_stamp_off, length: rec.document_stamp_len)
+                    : nil
+                let pdfPage: Int? = (rec.flags & UInt32(LUMEN_HIT_FLAG_HAS_PDF_PAGE)) != 0
+                    ? Int(rec.pdf_page)
+                    : nil
+                hits.append(SearchHit(
+                    path: path,
+                    name: name,
+                    kind: kind,
+                    availability: availability,
+                    matched_by: matchedBy,
+                    snippet: snippet,
+                    document_stamp: documentStamp,
+                    pdf_page: pdfPage
+                ))
+            }
+            return hits
+        }
     }
 
     func requestStatus(_ request: SearchRequest) throws -> Data {
@@ -1634,6 +1792,36 @@ final class CoreSemanticLane {
     private func armIdleTimeout() {
         idleWorkItem?.cancel()
         let armedGeneration = generation
+        // Two-stage idle eviction:
+        // Stage 1 (short idle): release cached vector matrices via `trimIdle` while keeping the hot Gemma model loaded.
+        // Stage 2 (long idle): close the full semantic handle to reclaim model memory.
+        if idleTimeout >= 4 {
+            let trimDelay = max(1, min(60, floor(idleTimeout * 0.35)))
+            let closeDelay = max(1, idleTimeout - trimDelay)
+            let trimTTL = UInt64(max(1, Int(trimDelay) - 1))
+            let stage1 = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == armedGeneration,
+                          self.active == nil, self.queued.isEmpty else { return }
+                    self.worker.queue.async { [worker = self.worker] in
+                        _ = worker.trimIdle(maxIdleSeconds: trimTTL)
+                    }
+                    let stage2 = DispatchWorkItem { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self, self.generation == armedGeneration,
+                                  self.active == nil, self.queued.isEmpty else { return }
+                            self.idleWorkItem = nil
+                            self.worker.queue.async { [worker = self.worker] in worker.close() }
+                        }
+                    }
+                    self.idleWorkItem = stage2
+                    DispatchQueue.main.asyncAfter(deadline: .now() + closeDelay, execute: stage2)
+                }
+            }
+            idleWorkItem = stage1
+            DispatchQueue.main.asyncAfter(deadline: .now() + trimDelay, execute: stage1)
+            return
+        }
         let item = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.generation == armedGeneration,

@@ -35,89 +35,187 @@ struct AgentMarkdownListItem: Identifiable, Equatable {
     let text: String
 }
 
+/// Immutable split of a parsed Markdown message into frozen closed blocks and the trailing
+/// active block(s) still receiving tokens during streaming.
+struct AgentMarkdownSnapshot: Equatable {
+    let frozenBlocks: [AgentMarkdownBlock]
+    let activeBlocks: [AgentMarkdownBlock]
+    let frozenVersion: UInt64
+
+    var activeBlock: AgentMarkdownBlock? { activeBlocks.last }
+
+    var allBlocks: [AgentMarkdownBlock] {
+        frozenBlocks + activeBlocks
+    }
+}
+
 /// Bounded `@MainActor` block-incremental parser cache:
 /// - O(1) cache hits for historical conversation messages in `LazyVStack`
-/// - O(trailing active block) incremental re-parsing while streaming tokens
+/// - O(1) UTF-8 byte-offset prefix freeze + O(trailing active block) incremental re-parsing while streaming
 @MainActor
 final class AgentMarkdownBlockCache {
     static let shared = AgentMarkdownBlockCache()
 
     struct Entry {
         let normalized: String
-        let blocks: [AgentMarkdownBlock]
-        /// Start line index of the final block (the only block that can still grow while streaming).
-        let trailingBlockStartOffset: String.Index
-        let stableBlockCount: Int
+        let frozenBlocks: [AgentMarkdownBlock]
+        let activeBlocks: [AgentMarkdownBlock]
+        let frozenVersion: UInt64
+        /// UTF-8 byte count of the frozen prefix (O(1) index into native Swift UTF-8 String).
+        let frozenUTF8Count: Int
         let nextStableID: Int
+
+        var snapshot: AgentMarkdownSnapshot {
+            AgentMarkdownSnapshot(
+                frozenBlocks: frozenBlocks,
+                activeBlocks: activeBlocks,
+                frozenVersion: frozenVersion
+            )
+        }
     }
 
     private let maxEntries = 48
     private var entriesByHash: [Int: Entry] = [:]
     private var lruOrder: [Int] = []
     private var lastStreamingEntry: Entry?
+    private var nextVersionCounter: UInt64 = 1
+
+    private func allocateFrozenVersion() -> UInt64 {
+        defer { nextVersionCounter &+= 1 }
+        return nextVersionCounter
+    }
 
     func blocks(for raw: String) -> [AgentMarkdownBlock] {
-        let normalized = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        snapshot(for: raw).allBlocks
+    }
+
+    /// Computes the maximum number of leading blocks in `parsed` that are permanently closed and
+    /// safe to freeze: never freezes a continuable block (table, list, blockquote, paragraph) right
+    /// before an unterminated trailing line (missing `\n`), preventing mid-line streaming chunks
+    /// like `"| B1"` or `"2."` from splitting tables or ordered lists.
+    private static func safeFreezeCount(for parsed: AgentMarkdownParser.ParseResult, in text: String) -> Int {
+        let metas = parsed.metas
+        guard metas.count > 1 else { return 0 }
+        var candidate = metas.count - 1
+        while candidate > 0 {
+            let prev = metas[candidate - 1]
+            let next = metas[candidate]
+            let separatedByBlankLine = next.startLineIndex > prev.endLineIndex
+            let boundaryLineTerminated = text[next.startOffset...].utf8.contains(0x0A)
+            if prev.isSelfClosed || separatedByBlankLine || boundaryLineTerminated {
+                return candidate
+            }
+            candidate -= 1
+        }
+        return 0
+    }
+
+    private func buildIncrementalEntry(
+        normalized: String,
+        prev: Entry,
+        tail: String,
+        parsedTail: AgentMarkdownParser.ParseResult
+    ) -> Entry {
+        let addedFreezeCount = Self.safeFreezeCount(for: parsedTail, in: tail)
+        if addedFreezeCount > 0 {
+            let boundary = parsedTail.metas[addedFreezeCount]
+            let addedUTF8 = tail.utf8.distance(from: tail.utf8.startIndex, to: boundary.startOffset)
+            var merged = prev.frozenBlocks
+            merged.append(contentsOf: parsedTail.blocks.prefix(addedFreezeCount))
+            return Entry(
+                normalized: normalized,
+                frozenBlocks: merged,
+                activeBlocks: Array(parsedTail.blocks.dropFirst(addedFreezeCount)),
+                frozenVersion: allocateFrozenVersion(),
+                frozenUTF8Count: prev.frozenUTF8Count + addedUTF8,
+                nextStableID: boundary.startID
+            )
+        }
+        // Frozen prefix unchanged: reuse exact array and frozenVersion so SwiftUI skips
+        // diffing the entire frozen subtree in O(1).
+        return Entry(
+            normalized: normalized,
+            frozenBlocks: prev.frozenBlocks,
+            activeBlocks: parsedTail.blocks,
+            frozenVersion: prev.frozenVersion,
+            frozenUTF8Count: prev.frozenUTF8Count,
+            nextStableID: prev.nextStableID
+        )
+    }
+
+    func snapshot(for raw: String) -> AgentMarkdownSnapshot {
+        // Fast path 1: exact same snapshot re-evaluated by SwiftUI layout pass.
+        if let prev = lastStreamingEntry, !raw.utf8.contains(0x0D), prev.normalized == raw {
+            return prev.snapshot
+        }
+
+        // Fast path 2: incremental streaming append with O(1) UTF-8 byte-offset prefix slicing.
+        // Avoids full-document `\r` normalization, full-document hashing, and O(N) Character walks.
+        if let prev = lastStreamingEntry,
+           prev.frozenUTF8Count > 0,
+           !raw.utf8.contains(0x0D),
+           raw.utf8.count >= prev.frozenUTF8Count {
+            let prevEnd = prev.normalized.utf8.index(prev.normalized.utf8.startIndex, offsetBy: prev.frozenUTF8Count)
+            let rawEnd = raw.utf8.index(raw.utf8.startIndex, offsetBy: prev.frozenUTF8Count)
+            if raw[..<rawEnd] == prev.normalized[..<prevEnd] {
+                let tail = String(raw[rawEnd...])
+                let parsedTail = AgentMarkdownParser.parse(tail, startID: prev.nextStableID)
+                let entry = buildIncrementalEntry(normalized: raw, prev: prev, tail: tail, parsedTail: parsedTail)
+                lastStreamingEntry = entry
+                return entry.snapshot
+            }
+        }
+
+        let normalized = raw.utf8.contains(0x0D)
+            ? raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : raw
 
         let key = normalized.hashValue
         if let hit = entriesByHash[key], hit.normalized == normalized {
-            return hit.blocks
+            return hit.snapshot
         }
 
-        // Incremental fast path: if the new streaming snapshot still begins with the exact
-        // completed prefix of the previous streaming snapshot, reuse all completed blocks
-        // verbatim and re-parse only the trailing active block!
+        // Fallback incremental path for CR-normalized streaming inputs.
         if let prev = lastStreamingEntry,
-           prev.stableBlockCount > 0,
-           prev.trailingBlockStartOffset <= prev.normalized.endIndex {
-            let stablePrefix = prev.normalized[..<prev.trailingBlockStartOffset]
-            if normalized.count >= stablePrefix.count,
-               normalized.hasPrefix(stablePrefix) {
-                let tailStart = normalized.index(normalized.startIndex, offsetBy: stablePrefix.count)
-                let tail = String(normalized[tailStart...])
+           prev.frozenUTF8Count > 0,
+           normalized.utf8.count >= prev.frozenUTF8Count {
+            let prevEnd = prev.normalized.utf8.index(prev.normalized.utf8.startIndex, offsetBy: prev.frozenUTF8Count)
+            let normEnd = normalized.utf8.index(normalized.utf8.startIndex, offsetBy: prev.frozenUTF8Count)
+            if normalized[..<normEnd] == prev.normalized[..<prevEnd] {
+                let tail = String(normalized[normEnd...])
                 let parsedTail = AgentMarkdownParser.parse(tail, startID: prev.nextStableID)
-                let combined = Array(prev.blocks.prefix(prev.stableBlockCount)) + parsedTail.blocks
-                let newTrailingOffset: String.Index
-                let newStableCount: Int
-                let newNextID: Int
-                if parsedTail.blocks.count > 1, let tailRelStart = parsedTail.lastBlockStartOffset {
-                    let dist = tail.distance(from: tail.startIndex, to: tailRelStart)
-                    newTrailingOffset = normalized.index(tailStart, offsetBy: dist)
-                    newStableCount = prev.stableBlockCount + parsedTail.blocks.count - 1
-                    newNextID = parsedTail.lastBlockID
-                } else {
-                    newTrailingOffset = tailStart
-                    newStableCount = prev.stableBlockCount
-                    newNextID = prev.nextStableID
-                }
-                let entry = Entry(
-                    normalized: normalized,
-                    blocks: combined,
-                    trailingBlockStartOffset: newTrailingOffset,
-                    stableBlockCount: newStableCount,
-                    nextStableID: newNextID
-                )
+                let entry = buildIncrementalEntry(normalized: normalized, prev: prev, tail: tail, parsedTail: parsedTail)
                 lastStreamingEntry = entry
                 store(entry, key: key)
-                return combined
+                return entry.snapshot
             }
         }
 
         let parsed = AgentMarkdownParser.parse(normalized, startID: 0)
-        let stableCount = max(0, parsed.blocks.count - 1)
-        let trailingOffset = parsed.lastBlockStartOffset ?? normalized.startIndex
+        let freezeCount = Self.safeFreezeCount(for: parsed, in: normalized)
+        let frozenBlocks = freezeCount > 0 ? Array(parsed.blocks.prefix(freezeCount)) : []
+        let activeBlocks = Array(parsed.blocks.dropFirst(freezeCount))
+        let frozenUTF8Count: Int
+        let nextStableID: Int
+        if freezeCount > 0 {
+            let boundary = parsed.metas[freezeCount]
+            frozenUTF8Count = normalized.utf8.distance(from: normalized.utf8.startIndex, to: boundary.startOffset)
+            nextStableID = boundary.startID
+        } else {
+            frozenUTF8Count = 0
+            nextStableID = 0
+        }
         let entry = Entry(
             normalized: normalized,
-            blocks: parsed.blocks,
-            trailingBlockStartOffset: trailingOffset,
-            stableBlockCount: stableCount,
-            nextStableID: parsed.lastBlockID
+            frozenBlocks: frozenBlocks,
+            activeBlocks: activeBlocks,
+            frozenVersion: allocateFrozenVersion(),
+            frozenUTF8Count: frozenUTF8Count,
+            nextStableID: nextStableID
         )
         lastStreamingEntry = entry
         store(entry, key: key)
-        return parsed.blocks
+        return entry.snapshot
     }
 
     private func store(_ entry: Entry, key: Int) {
@@ -131,9 +229,164 @@ final class AgentMarkdownBlockCache {
     }
 }
 
+/// Bounded `@MainActor` cache for parsed inline Markdown `AttributedString`s so frozen paragraphs,
+/// list items, headings, and table cells never re-parse inline Markdown during streaming updates.
+@MainActor
+private final class AgentInlineMarkdownCache {
+    static let shared = AgentInlineMarkdownCache()
+
+    private let maxEntries = 512
+    private var cache: [String: AttributedString] = [:]
+    private var insertionOrder: [String] = []
+
+    func attributed(for raw: String) -> AttributedString {
+        if let hit = cache[raw] {
+            return hit
+        }
+        let parsed: AttributedString
+        if let attr = try? AttributedString(
+            markdown: raw,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            parsed = attr
+        } else {
+            parsed = AttributedString(raw)
+        }
+        cache[raw] = parsed
+        insertionOrder.append(raw)
+        if insertionOrder.count > maxEntries {
+            let evictCount = maxEntries / 4
+            for key in insertionOrder.prefix(evictCount) {
+                cache.removeValue(forKey: key)
+            }
+            insertionOrder.removeFirst(evictCount)
+        }
+        return parsed
+    }
+}
+
+/// Bounded `@MainActor` cache for syntax-highlighted code blocks, with O(1) prefix reuse
+/// across streaming lines inside a growing active code block.
+@MainActor
+private final class AgentCodeHighlightCache {
+    static let shared = AgentCodeHighlightCache()
+
+    private struct CacheKey: Hashable {
+        let code: String
+        let language: String
+        let isDark: Bool
+    }
+
+    private struct StreamingPrefix {
+        let language: String
+        let isDark: Bool
+        let prefixCode: String
+        let prefixUTF8Count: Int
+        let prefixAttributed: AttributedString
+    }
+
+    private let maxEntries = 96
+    private var cache: [CacheKey: AttributedString] = [:]
+    private var insertionOrder: [CacheKey] = []
+    private var lastStreamingPrefix: StreamingPrefix?
+
+    func highlighted(_ code: String, language: String?, colorScheme: ColorScheme) -> AttributedString {
+        let normalizedLang = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let isDark = colorScheme == .dark
+        let key = CacheKey(code: code, language: normalizedLang, isDark: isDark)
+        if let hit = cache[key] {
+            return hit
+        }
+
+        // Streaming active code-block fast path: reuse already-highlighted completed lines
+        // when the prefix contains no unclosed block comment or multiline template literal.
+        if let prev = lastStreamingPrefix,
+           prev.language == normalizedLang,
+           prev.isDark == isDark,
+           code.utf8.count >= prev.prefixUTF8Count {
+            let cut = code.utf8.index(code.utf8.startIndex, offsetBy: prev.prefixUTF8Count)
+            if code[..<cut] == prev.prefixCode {
+                let tail = String(code[cut...])
+                let tailAttr = AgentCodeSyntaxHighlighter.highlight(tail, language: normalizedLang, colorScheme: colorScheme)
+                var combined = prev.prefixAttributed
+                combined.append(tailAttr)
+                advanceStreamingPrefixIfSafe(code: code, language: normalizedLang, isDark: isDark, colorScheme: colorScheme, base: prev)
+                return combined
+            }
+        }
+
+        let full = AgentCodeSyntaxHighlighter.highlight(code, language: normalizedLang, colorScheme: colorScheme)
+        if code.count <= 24_000 {
+            if let lastNL = code.lastIndex(of: "\n") {
+                let prefixEnd = code.index(after: lastNL)
+                let prefixStr = String(code[..<prefixEnd])
+                if Self.isSafeLineSplitPrefix(prefixStr) {
+                    let prefixAttr = AgentCodeSyntaxHighlighter.highlight(prefixStr, language: normalizedLang, colorScheme: colorScheme)
+                    lastStreamingPrefix = StreamingPrefix(
+                        language: normalizedLang,
+                        isDark: isDark,
+                        prefixCode: prefixStr,
+                        prefixUTF8Count: prefixStr.utf8.count,
+                        prefixAttributed: prefixAttr
+                    )
+                }
+            }
+            cache[key] = full
+            insertionOrder.append(key)
+            if insertionOrder.count > maxEntries {
+                let evictCount = maxEntries / 4
+                for old in insertionOrder.prefix(evictCount) {
+                    cache.removeValue(forKey: old)
+                }
+                insertionOrder.removeFirst(evictCount)
+            }
+        }
+        return full
+    }
+
+    private func advanceStreamingPrefixIfSafe(
+        code: String,
+        language: String,
+        isDark: Bool,
+        colorScheme: ColorScheme,
+        base: StreamingPrefix
+    ) {
+        guard code.count <= 24_000 else { return }
+        let start = code.utf8.index(code.utf8.startIndex, offsetBy: base.prefixUTF8Count)
+        guard let lastNL = code[start...].lastIndex(of: "\n") else { return }
+        let newPrefixEnd = code.index(after: lastNL)
+        let delta = String(code[start..<newPrefixEnd])
+        guard !delta.isEmpty, Self.isSafeLineSplitPrefix(delta) else { return }
+        var nextAttr = base.prefixAttributed
+        nextAttr.append(AgentCodeSyntaxHighlighter.highlight(delta, language: language, colorScheme: colorScheme))
+        let nextPrefixStr = String(code[..<newPrefixEnd])
+        lastStreamingPrefix = StreamingPrefix(
+            language: language,
+            isDark: isDark,
+            prefixCode: nextPrefixStr,
+            prefixUTF8Count: nextPrefixStr.utf8.count,
+            prefixAttributed: nextAttr
+        )
+    }
+
+    /// Ensures no multiline `/* ... */` comment or template backtick crosses the split boundary.
+    private static func isSafeLineSplitPrefix(_ slice: String) -> Bool {
+        !slice.contains("/*") && !slice.contains("*/") && !slice.contains("`") && !slice.contains("\"\"\"")
+    }
+}
+
 enum AgentMarkdownParser {
+    struct BlockMeta {
+        let startOffset: String.Index
+        let startID: Int
+        let startLineIndex: Int
+        let endLineIndex: Int
+        let isSelfClosed: Bool
+    }
+
     struct ParseResult {
         let blocks: [AgentMarkdownBlock]
+        let metas: [BlockMeta]
         let lastBlockStartOffset: String.Index?
         let lastBlockID: Int
     }
@@ -154,6 +407,7 @@ enum AgentMarkdownParser {
         }
 
         var blocks: [AgentMarkdownBlock] = []
+        var metas: [BlockMeta] = []
         var idx = 0
         var nextID = startID
         var lastBlockStart: String.Index?
@@ -173,6 +427,7 @@ enum AgentMarkdownParser {
                 continue
             }
 
+            let blockStartLine = idx
             let blockStart = lineSlices[idx].start
             let blockIDStart = nextID
 
@@ -182,10 +437,12 @@ enum AgentMarkdownParser {
                 let langRaw = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces)
                 let lang = langRaw.isEmpty ? nil : String(langRaw)
                 var codeLines: [String] = []
+                var fenceClosed = false
                 idx += 1
                 while idx < lineSlices.count {
                     let cand = lineSlices[idx].text.trimmingCharacters(in: .whitespaces)
                     if cand.hasPrefix(marker) && cand.dropFirst(3).trimmingCharacters(in: .whitespaces).isEmpty {
+                        fenceClosed = true
                         idx += 1
                         break
                     }
@@ -195,6 +452,13 @@ enum AgentMarkdownParser {
                 lastBlockStart = blockStart
                 lastBlockID = blockIDStart
                 blocks.append(.codeBlock(id: makeID(), language: lang, code: codeLines.joined(separator: "\n")))
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: fenceClosed
+                ))
                 continue
             }
 
@@ -204,6 +468,13 @@ enum AgentMarkdownParser {
                 lastBlockID = blockIDStart
                 blocks.append(.divider(id: makeID()))
                 idx += 1
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: true
+                ))
                 continue
             }
 
@@ -213,6 +484,13 @@ enum AgentMarkdownParser {
                 lastBlockID = blockIDStart
                 blocks.append(.heading(id: makeID(), level: level, text: text))
                 idx += 1
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: true
+                ))
                 continue
             }
 
@@ -238,6 +516,13 @@ enum AgentMarkdownParser {
                 lastBlockStart = blockStart
                 lastBlockID = blockIDStart
                 blocks.append(.table(id: makeID(), headers: headers, rows: rows))
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: false
+                ))
                 continue
             }
 
@@ -255,6 +540,13 @@ enum AgentMarkdownParser {
                 lastBlockStart = blockStart
                 lastBlockID = blockIDStart
                 blocks.append(.blockquote(id: makeID(), text: quoteLines.joined(separator: "\n")))
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: false
+                ))
                 continue
             }
 
@@ -282,6 +574,13 @@ enum AgentMarkdownParser {
                 lastBlockStart = blockStart
                 lastBlockID = blockIDStart
                 blocks.append(.bulletList(id: makeID(), items: items))
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: false
+                ))
                 continue
             }
 
@@ -309,6 +608,13 @@ enum AgentMarkdownParser {
                 lastBlockStart = blockStart
                 lastBlockID = blockIDStart
                 blocks.append(.orderedList(id: makeID(), items: items))
+                metas.append(BlockMeta(
+                    startOffset: blockStart,
+                    startID: blockIDStart,
+                    startLineIndex: blockStartLine,
+                    endLineIndex: idx,
+                    isSelfClosed: false
+                ))
                 continue
             }
 
@@ -335,9 +641,16 @@ enum AgentMarkdownParser {
             lastBlockStart = blockStart
             lastBlockID = blockIDStart
             blocks.append(.paragraph(id: makeID(), text: paraLines.joined(separator: "\n")))
+            metas.append(BlockMeta(
+                startOffset: blockStart,
+                startID: blockIDStart,
+                startLineIndex: blockStartLine,
+                endLineIndex: idx,
+                isSelfClosed: false
+            ))
         }
 
-        return ParseResult(blocks: blocks, lastBlockStartOffset: lastBlockStart, lastBlockID: lastBlockID)
+        return ParseResult(blocks: blocks, metas: metas, lastBlockStartOffset: lastBlockStart, lastBlockID: lastBlockID)
     }
 
     private static func isHorizontalRule(_ trimmed: String) -> Bool {
@@ -626,24 +939,69 @@ struct AgentMarkdownView: View {
     let markdown: String
     var compact: Bool = false
 
-    private var blocks: [AgentMarkdownBlock] {
-        AgentMarkdownBlockCache.shared.blocks(for: markdown)
-    }
-
-    private var bodyFontSize: CGFloat { compact ? 13 : 13.5 }
     private var blockSpacing: CGFloat { compact ? 7 : 10 }
 
     var body: some View {
+        let snapshot = AgentMarkdownBlockCache.shared.snapshot(for: markdown)
         VStack(alignment: .leading, spacing: blockSpacing) {
-            ForEach(blocks) { block in
-                blockView(block)
+            if !snapshot.frozenBlocks.isEmpty {
+                FrozenMarkdownBlocksView(
+                    blocks: snapshot.frozenBlocks,
+                    frozenVersion: snapshot.frozenVersion,
+                    compact: compact,
+                    blockSpacing: blockSpacing
+                )
+                .equatable()
+            }
+            ForEach(snapshot.activeBlocks) { active in
+                AgentMarkdownBlockRow(block: active, compact: compact)
+                    .equatable()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder
-    private func blockView(_ block: AgentMarkdownBlock) -> some View {
+    fileprivate static func inlineTextView(_ raw: String) -> Text {
+        Text(AgentInlineMarkdownCache.shared.attributed(for: raw))
+    }
+}
+
+@MainActor
+private struct FrozenMarkdownBlocksView: View, Equatable {
+    let blocks: [AgentMarkdownBlock]
+    let frozenVersion: UInt64
+    let compact: Bool
+    let blockSpacing: CGFloat
+
+    nonisolated static func == (lhs: FrozenMarkdownBlocksView, rhs: FrozenMarkdownBlocksView) -> Bool {
+        lhs.frozenVersion == rhs.frozenVersion
+            && lhs.compact == rhs.compact
+            && lhs.blockSpacing == rhs.blockSpacing
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: blockSpacing) {
+            ForEach(blocks) { block in
+                AgentMarkdownBlockRow(block: block, compact: compact)
+                    .equatable()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+@MainActor
+private struct AgentMarkdownBlockRow: View, Equatable {
+    let block: AgentMarkdownBlock
+    let compact: Bool
+
+    nonisolated static func == (lhs: AgentMarkdownBlockRow, rhs: AgentMarkdownBlockRow) -> Bool {
+        lhs.compact == rhs.compact && lhs.block == rhs.block
+    }
+
+    private var bodyFontSize: CGFloat { compact ? 13 : 13.5 }
+
+    var body: some View {
         switch block {
         case .heading(_, let level, let text):
             VStack(alignment: .leading, spacing: compact ? 3 : 4) {
@@ -709,9 +1067,11 @@ struct AgentMarkdownView: View {
 
         case .table(_, let headers, let rows):
             AgentMarkdownTableView(headers: headers, rows: rows, compact: compact)
+                .equatable()
 
         case .codeBlock(_, let language, let code):
             AgentMarkdownCodeBlockView(language: language, code: code, compact: compact)
+                .equatable()
 
         case .blockquote(_, let text):
             HStack(alignment: .top, spacing: 10) {
@@ -754,18 +1114,8 @@ struct AgentMarkdownView: View {
         }
     }
 
-    fileprivate static func inlineTextView(_ raw: String) -> Text {
-        if let attr = try? AttributedString(
-            markdown: raw,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attr)
-        }
-        return Text(verbatim: raw)
-    }
-
     private func inlineText(_ raw: String) -> Text {
-        Self.inlineTextView(raw)
+        AgentMarkdownView.inlineTextView(raw)
     }
 }
 
@@ -779,13 +1129,17 @@ private struct TableWidthPreferenceKey: PreferenceKey {
 }
 
 @MainActor
-private struct AgentMarkdownTableView: View {
+private struct AgentMarkdownTableView: View, Equatable {
     @Environment(\.colorSchemeContrast) private var contrast
     let headers: [String]
     let rows: [[String]]
     var compact: Bool = false
     @State private var containerWidth: CGFloat = 0
     @State private var contentWidth: CGFloat = 0
+
+    nonisolated static func == (lhs: AgentMarkdownTableView, rhs: AgentMarkdownTableView) -> Bool {
+        lhs.compact == rhs.compact && lhs.headers == rhs.headers && lhs.rows == rhs.rows
+    }
 
     private var overflowsHorizontally: Bool {
         containerWidth > 0 && contentWidth > containerWidth + 2
@@ -876,13 +1230,17 @@ private struct AgentMarkdownTableView: View {
 // MARK: - Syntax-Highlighted Copyable Code Block Component
 
 @MainActor
-private struct AgentMarkdownCodeBlockView: View {
+private struct AgentMarkdownCodeBlockView: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     let language: String?
     let code: String
     var compact: Bool = false
     @State private var copied = false
+
+    nonisolated static func == (lhs: AgentMarkdownCodeBlockView, rhs: AgentMarkdownCodeBlockView) -> Bool {
+        lhs.compact == rhs.compact && lhs.language == rhs.language && lhs.code == rhs.code
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -919,7 +1277,7 @@ private struct AgentMarkdownCodeBlockView: View {
             Divider().opacity(0.4)
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(AgentCodeSyntaxHighlighter.highlight(code, language: language, colorScheme: colorScheme))
+                Text(AgentCodeHighlightCache.shared.highlighted(code, language: language, colorScheme: colorScheme))
                     .font(.system(size: compact ? 11.5 : 12, design: .monospaced))
                     .lineSpacing(3.5)
                     .textSelection(.enabled)

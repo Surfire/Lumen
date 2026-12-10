@@ -38,6 +38,7 @@
   let liveProcessBody = null;
   let liveAssistantBubble = null;
   let liveAssistantContent = null;
+  let liveMarkdownCache = null;
 
   function createIconSvg(kind, extraClass) {
     const ns = "http://www.w3.org/2000/svg";
@@ -553,9 +554,7 @@
     codeEl.appendChild(frag);
   }
 
-  function renderMarkdown(rawText) {
-    const root = document.createElement("div");
-    root.className = "md-body";
+  function appendMarkdownBlocks(target, rawText) {
     const lines = String(rawText || "").replace(/\r\n/g, "\n").split("\n");
     let i = 0;
 
@@ -607,7 +606,7 @@
         appendHighlightedCode(code, rawCode, lang);
         pre.appendChild(code);
         wrap.appendChild(pre);
-        root.appendChild(wrap);
+        target.appendChild(wrap);
         continue;
       }
 
@@ -617,7 +616,7 @@
         const level = Math.min(3, heading[1].length);
         const h = document.createElement("h" + level);
         appendInlineMarkdown(h, heading[2]);
-        root.appendChild(h);
+        target.appendChild(h);
         i++;
         continue;
       }
@@ -656,7 +655,7 @@
         }
         table.appendChild(tbody);
         wrap.appendChild(table);
-        root.appendChild(wrap);
+        target.appendChild(wrap);
         continue;
       }
 
@@ -669,7 +668,7 @@
         }
         const bq = document.createElement("blockquote");
         appendInlineMarkdown(bq, qLines.join("\n"));
-        root.appendChild(bq);
+        target.appendChild(bq);
         continue;
       }
 
@@ -682,7 +681,7 @@
           ul.appendChild(li);
           i++;
         }
-        root.appendChild(ul);
+        target.appendChild(ul);
         continue;
       }
 
@@ -695,7 +694,7 @@
           ol.appendChild(li);
           i++;
         }
-        root.appendChild(ol);
+        target.appendChild(ol);
         continue;
       }
 
@@ -716,9 +715,206 @@
       }
       const p = document.createElement("p");
       appendInlineMarkdown(p, para.join(" "));
-      root.appendChild(p);
+      target.appendChild(p);
     }
+  }
+
+  function renderMarkdown(rawText) {
+    const root = document.createElement("div");
+    root.className = "md-body";
+    appendMarkdownBlocks(root, rawText);
     return root;
+  }
+
+  function splitClosedMarkdownPrefix(tailText) {
+    const infos = [];
+    let pos = 0;
+    while (pos <= tailText.length) {
+      const nl = tailText.indexOf("\n", pos);
+      if (nl === -1) {
+        if (pos < tailText.length) {
+          infos.push({ text: tailText.slice(pos), start: pos, end: tailText.length, hasNl: false });
+        }
+        break;
+      }
+      infos.push({ text: tailText.slice(pos, nl), start: pos, end: nl + 1, hasNl: true });
+      pos = nl + 1;
+      if (pos === tailText.length) break;
+    }
+
+    let consumedLen = 0;
+    let i = 0;
+    while (i < infos.length) {
+      const info = infos[i];
+      const trimmed = info.text.trim();
+      if (!trimmed) {
+        if (info.hasNl) {
+          consumedLen = info.end;
+          i++;
+          continue;
+        }
+        break;
+      }
+
+      // Fenced code block: closed only when matching closing fence line ends with newline.
+      if (trimmed.startsWith("```")) {
+        let j = i + 1;
+        let closedAt = -1;
+        while (j < infos.length) {
+          if (infos[j].text.trim().startsWith("```")) {
+            if (infos[j].hasNl) {
+              closedAt = j;
+            }
+            break;
+          }
+          j++;
+        }
+        if (closedAt >= 0) {
+          consumedLen = infos[closedAt].end;
+          i = closedAt + 1;
+          continue;
+        }
+        break;
+      }
+
+      // Heading: closed once terminated by newline.
+      if (/^#{1,4}\s+/.test(trimmed)) {
+        if (info.hasNl) {
+          consumedLen = info.end;
+          i++;
+          continue;
+        }
+        break;
+      }
+
+      // Table: closed once followed by a complete (newline-terminated) blank or non-table line.
+      if (trimmed.includes("|") && i + 1 < infos.length && isTableSeparator(infos[i + 1].text)) {
+        let j = i + 2;
+        while (j < infos.length && infos[j].text.trim() && infos[j].text.trim().includes("|")) {
+          j++;
+        }
+        if (j < infos.length && infos[j].hasNl) {
+          consumedLen = infos[j - 1].end;
+          i = j;
+          continue;
+        }
+        break;
+      }
+
+      // Blockquote: closed once followed by a complete (newline-terminated) blank or non-blockquote line.
+      if (trimmed.startsWith(">")) {
+        let j = i + 1;
+        while (j < infos.length && infos[j].text.trim().startsWith(">")) {
+          j++;
+        }
+        if (j < infos.length && infos[j].hasNl) {
+          consumedLen = infos[j - 1].end;
+          i = j;
+          continue;
+        }
+        break;
+      }
+
+      // Unordered list: closed once followed by a complete (newline-terminated) blank or non-list line.
+      if (/^[-*+]\s+/.test(trimmed)) {
+        let j = i + 1;
+        while (j < infos.length && /^\s*[-*+]\s+/.test(infos[j].text)) {
+          j++;
+        }
+        if (j < infos.length && infos[j].hasNl) {
+          consumedLen = infos[j - 1].end;
+          i = j;
+          continue;
+        }
+        break;
+      }
+
+      // Ordered list: closed once followed by a complete (newline-terminated) blank or non-list line.
+      if (/^\d+[.)]\s+/.test(trimmed)) {
+        let j = i + 1;
+        while (j < infos.length && /^\s*\d+[.)]\s+/.test(infos[j].text)) {
+          j++;
+        }
+        if (j < infos.length && infos[j].hasNl) {
+          consumedLen = infos[j - 1].end;
+          i = j;
+          continue;
+        }
+        break;
+      }
+
+      // Paragraph: closed once terminated by a complete (newline-terminated) blank line or new block line.
+      let j = i + 1;
+      while (j < infos.length) {
+        const nt = infos[j].text.trim();
+        if (
+          !nt ||
+          nt.startsWith("```") ||
+          /^#{1,4}\s+/.test(nt) ||
+          nt.startsWith(">") ||
+          /^[-*+]\s+/.test(nt) ||
+          /^\d+[.)]\s+/.test(nt) ||
+          (nt.includes("|") && j + 1 < infos.length && isTableSeparator(infos[j + 1].text))
+        ) {
+          break;
+        }
+        j++;
+      }
+      if (j < infos.length && infos[j].hasNl) {
+        consumedLen = infos[j - 1].end;
+        i = j;
+        continue;
+      }
+      break;
+    }
+
+    return {
+      closedText: consumedLen > 0 ? tailText.slice(0, consumedLen) : "",
+      consumedLen,
+      activeTail: tailText.slice(consumedLen),
+    };
+  }
+
+  function createStreamingMarkdownCache() {
+    return { frozenOffset: 0, frozenPrefix: "", frozenCount: 0, lastText: "" };
+  }
+
+  function patchStreamingMarkdown(container, rawText, cache) {
+    const normalized = String(rawText || "").replace(/\r\n/g, "\n");
+    if (cache.lastText === normalized && container.childNodes.length >= cache.frozenCount) {
+      return;
+    }
+    if (
+      cache.frozenOffset > normalized.length ||
+      normalized.slice(0, cache.frozenOffset) !== cache.frozenPrefix
+    ) {
+      cache.frozenOffset = 0;
+      cache.frozenPrefix = "";
+      cache.frozenCount = 0;
+      container.textContent = "";
+    }
+
+    // Remove only the trailing unclosed active block node(s); all frozen prefix nodes stay intact.
+    while (container.childNodes.length > cache.frozenCount) {
+      container.lastChild.remove();
+    }
+
+    const tail = normalized.slice(cache.frozenOffset);
+    const { closedText, consumedLen, activeTail } = splitClosedMarkdownPrefix(tail);
+    if (consumedLen > 0) {
+      const frozenFrag = document.createDocumentFragment();
+      appendMarkdownBlocks(frozenFrag, closedText);
+      container.appendChild(frozenFrag);
+      cache.frozenCount = container.childNodes.length;
+      cache.frozenOffset += consumedLen;
+      cache.frozenPrefix = normalized.slice(0, cache.frozenOffset);
+    }
+    if (activeTail) {
+      const tailFrag = document.createDocumentFragment();
+      appendMarkdownBlocks(tailFrag, activeTail);
+      container.appendChild(tailFrag);
+    }
+    cache.lastText = normalized;
   }
 
   function fillProcessSummary(summary, thinkingBlocks, tools, isRunning) {
@@ -793,6 +989,7 @@
     liveProcessBody = null;
     liveAssistantBubble = null;
     liveAssistantContent = null;
+    liveMarkdownCache = null;
   }
 
   function isLiveVisibleForCurrentSession() {
@@ -901,19 +1098,23 @@
       if (!liveAssistantBubble) {
         liveAssistantBubble = buildAssistantBubble("", true);
         liveAssistantContent = liveAssistantBubble.querySelector(".md-body");
+        if (!liveAssistantContent) {
+          liveAssistantContent = document.createElement("div");
+          liveAssistantContent.className = "md-body";
+          liveAssistantBubble.appendChild(liveAssistantContent);
+        }
+        liveMarkdownCache = createStreamingMarkdownCache();
         timelineLiveLayer.appendChild(liveAssistantBubble);
       }
-      const nextBody = renderMarkdown(state.streamingText);
-      if (liveAssistantContent && liveAssistantContent.parentElement === liveAssistantBubble) {
-        liveAssistantBubble.replaceChild(nextBody, liveAssistantContent);
-      } else {
-        liveAssistantBubble.appendChild(nextBody);
+      if (!liveMarkdownCache) {
+        liveMarkdownCache = createStreamingMarkdownCache();
       }
-      liveAssistantContent = nextBody;
+      patchStreamingMarkdown(liveAssistantContent, state.streamingText, liveMarkdownCache);
     } else if (liveAssistantBubble) {
       liveAssistantBubble.remove();
       liveAssistantBubble = null;
       liveAssistantContent = null;
+      liveMarkdownCache = null;
     }
 
     if (shouldStick) {

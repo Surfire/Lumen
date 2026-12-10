@@ -402,6 +402,19 @@ pub enum HostToUi {
         #[serde(default)]
         show_onboarding: bool,
     },
+    /// Lightweight hot-path search results update avoiding cloning `captured_context`,
+    /// `pinned_snippets`, and static shell chrome on every keystroke.
+    ResultsUpdate {
+        query: String,
+        scope_stack: Vec<ScopeBreadcrumb>,
+        results: Vec<ResultRow>,
+        selected_index: usize,
+        panel_mode: String,
+        #[serde(default)]
+        show_onboarding: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clipboard_items: Vec<ClipboardItemView>,
+    },
     InlinePreviewUpdate {
         state: PreviewUiState,
     },
@@ -2312,6 +2325,7 @@ mod tests {
         fn host_to_ui_wire_type(msg: &HostToUi) -> &'static str {
             match msg {
                 HostToUi::StateUpdate { .. } => "state_update",
+                HostToUi::ResultsUpdate { .. } => "results_update",
                 HostToUi::InlinePreviewUpdate { .. } => "inline_preview_update",
                 HostToUi::FloatingPreviewUpdate { .. } => "floating_preview_update",
                 HostToUi::ScriptArgumentPrompt { .. } => "script_argument_prompt",
@@ -2350,6 +2364,15 @@ mod tests {
         }
 
         let sample_host = [
+            HostToUi::ResultsUpdate {
+                query: "abc".to_string(),
+                scope_stack: vec![],
+                results: vec![],
+                selected_index: 0,
+                panel_mode: "search".to_string(),
+                show_onboarding: false,
+                clipboard_items: vec![],
+            },
             HostToUi::SelectionUpdate { selected_index: 0 },
             HostToUi::IconsPatched { icons: vec![] },
             HostToUi::AgentInitState {
@@ -2484,6 +2507,7 @@ mod tests {
             "ask_agent_with_files",
             "complete_onboarding",
             "state_update",
+            "results_update",
             "inline_preview_update",
             "floating_preview_update",
             "script_argument_prompt",

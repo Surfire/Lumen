@@ -9,7 +9,8 @@ use std::{
     borrow::Cow,
     cmp::{Ordering, Reverse},
     collections::{BinaryHeap, HashMap, hash_map::Entry},
-    mem::size_of,
+    mem::{align_of, size_of},
+    ops::Index,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{
@@ -142,13 +143,437 @@ pub(crate) fn rank_prefix(
     )
 }
 
+// ---------------------------------------------------------------------------
+// Read-only OS `mmap` Region & Hybrid Zero-Copy Columns (`<db>-names.soa`)
+// ---------------------------------------------------------------------------
+
+const SOA_MAGIC: &[u8; 8] = b"LUMNSOA1";
+const SOA_FORMAT_VERSION: u32 = 1;
+const SOA_HEADER_BYTES: usize = 96;
+const SOA_FLAG_HAS_MTIME: u32 = 1 << 0;
+const SOA_FLAG_HAS_ITEM_SIZE: u32 = 1 << 1;
+const SOA_FLAG_HAS_DELTA_SEQ: u32 = 1 << 2;
+const MAX_SOA_CACHE_BYTES: usize = 512 * 1024 * 1024;
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+fn crc32_two(a: &[u8], b: &[u8]) -> u32 {
+    !crc32_update(crc32_update(0xFFFF_FFFF, a), b)
+}
+
+#[inline]
+const fn align8(offset: usize) -> Option<usize> {
+    match offset.checked_add(7) {
+        Some(n) => Some(n & !7),
+        None => None,
+    }
+}
+
+/// Private immutable OS file mapping (`PROT_READ` / `MAP_PRIVATE` on Unix,
+/// `PAGE_READONLY` / `FILE_MAP_READ` on Windows), unmapped automatically on `Drop`.
+struct MmapRegion {
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: `MmapRegion` is an immutable read-only OS mapping released only in `Drop`
+// once every `Arc<MmapRegion>` clone (held by `MmapSlice`/`MmapStr`) has been dropped.
+unsafe impl Send for MmapRegion {}
+unsafe impl Sync for MmapRegion {}
+
+impl MmapRegion {
+    #[cfg(unix)]
+    fn open_readonly(path: &Path, max_bytes: usize) -> Option<Arc<Self>> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.permissions().mode() & 0o077 != 0
+        {
+            return None;
+        }
+        let len = usize::try_from(meta.len()).ok()?;
+        if len < SOA_HEADER_BYTES || len > max_bytes.min(MAX_SOA_CACHE_BYTES) {
+            return None;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        // `file` closes immediately; the kernel keeps the mapping alive until `munmap`.
+        Some(Arc::new(Self {
+            ptr: ptr.cast::<u8>(),
+            len,
+        }))
+    }
+
+    #[cfg(windows)]
+    fn open_readonly(path: &Path, max_bytes: usize) -> Option<Arc<Self>> {
+        use std::ffi::c_void;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+        const PAGE_READONLY: u32 = 0x02;
+        const FILE_MAP_READ: u32 = 0x0004;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileMappingW(
+                h_file: *mut c_void,
+                lp_file_mapping_attributes: *const c_void,
+                fl_protect: u32,
+                dw_maximum_size_high: u32,
+                dw_maximum_size_low: u32,
+                lp_name: *const u16,
+            ) -> *mut c_void;
+            fn MapViewOfFile(
+                h_file_mapping_object: *mut c_void,
+                dw_desired_access: u32,
+                dw_file_offset_high: u32,
+                dw_file_offset_low: u32,
+                dw_number_of_bytes_to_map: usize,
+            ) -> *mut c_void;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        let lmeta = std::fs::symlink_metadata(path).ok()?;
+        if !lmeta.is_file() || crate::platform::is_windows_reparse_point(lmeta.file_attributes()) {
+            return None;
+        }
+        // Share read + delete only (omit FILE_SHARE_WRITE) so writers cannot truncate the
+        // mapped file in place while still allowing atomic replacement via temp + rename.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || crate::platform::is_windows_reparse_point(meta.file_attributes()) {
+            return None;
+        }
+        let len = usize::try_from(meta.len()).ok()?;
+        if len < SOA_HEADER_BYTES || len > max_bytes.min(MAX_SOA_CACHE_BYTES) {
+            return None;
+        }
+        let mapping = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle().cast(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if mapping.is_null() {
+            return None;
+        }
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+        unsafe { CloseHandle(mapping) };
+        if view.is_null() {
+            return None;
+        }
+        Some(Arc::new(Self {
+            ptr: view.cast::<u8>(),
+            len,
+        }))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn open_readonly(_path: &Path, _max_bytes: usize) -> Option<Arc<Self>> {
+        None
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is valid for `self.len` immutable bytes for the lifetime of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for MmapRegion {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            libc::munmap(self.ptr.cast_mut().cast(), self.len);
+        }
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
+            }
+            unsafe {
+                UnmapViewOfFile(self.ptr.cast());
+            }
+        }
+    }
+}
+
+struct MmapSlice<T: Copy> {
+    _region: Arc<MmapRegion>,
+    ptr: *const T,
+    len: usize,
+}
+
+// SAFETY: `MmapSlice` points into an immutable `Arc<MmapRegion>` validated for alignment,
+// bounds, and bit-pattern invariants before construction.
+unsafe impl<T: Copy + Sync> Send for MmapSlice<T> {}
+unsafe impl<T: Copy + Sync> Sync for MmapSlice<T> {}
+
+impl<T: Copy> MmapSlice<T> {
+    /// # Safety
+    /// Caller must ensure the bytes at `byte_off .. byte_off + count * size_of::<T>()`
+    /// represent valid bit patterns for `T`.
+    unsafe fn from_region(region: &Arc<MmapRegion>, byte_off: usize, count: usize) -> Option<Self> {
+        let byte_len = count.checked_mul(size_of::<T>())?;
+        let end = byte_off.checked_add(byte_len)?;
+        if end > region.len {
+            return None;
+        }
+        if count == 0 {
+            return Some(Self {
+                _region: Arc::clone(region),
+                ptr: std::ptr::NonNull::<T>::dangling().as_ptr(),
+                len: 0,
+            });
+        }
+        let raw_ptr = unsafe { region.ptr.add(byte_off) };
+        if !(raw_ptr as usize).is_multiple_of(align_of::<T>()) {
+            return None;
+        }
+        Some(Self {
+            _region: Arc::clone(region),
+            ptr: raw_ptr.cast::<T>(),
+            len: count,
+        })
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        if self.len == 0 {
+            &[]
+        } else {
+            // SAFETY: Validated non-null, aligned, in-bounds, and backed by `_region`.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+struct MmapStr {
+    _region: Arc<MmapRegion>,
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: `MmapStr` points to immutable UTF-8 bytes validated inside `Arc<MmapRegion>`.
+unsafe impl Send for MmapStr {}
+unsafe impl Sync for MmapStr {}
+
+impl MmapStr {
+    fn from_region(region: &Arc<MmapRegion>, byte_off: usize, len: usize) -> Option<Self> {
+        let end = byte_off.checked_add(len)?;
+        let bytes = region.as_bytes().get(byte_off..end)?;
+        std::str::from_utf8(bytes).ok()?;
+        Some(Self {
+            _region: Arc::clone(region),
+            ptr: if len == 0 {
+                std::ptr::NonNull::<u8>::dangling().as_ptr()
+            } else {
+                bytes.as_ptr()
+            },
+            len,
+        })
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        if self.len == 0 {
+            ""
+        } else {
+            // SAFETY: Validated UTF-8 and backed by `_region`.
+            unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.ptr, self.len)) }
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+/// Hybrid column: optional zero-copy `mmap` read-only base + writable in-memory delta tail.
+pub(crate) struct Col<T: Copy> {
+    base: Option<MmapSlice<T>>,
+    tail: Vec<T>,
+}
+
+impl<T: Copy> Default for Col<T> {
+    fn default() -> Self {
+        Self {
+            base: None,
+            tail: Vec::new(),
+        }
+    }
+}
+
+impl<T: Copy> Col<T> {
+    fn from_mmap(base: MmapSlice<T>) -> Self {
+        Self {
+            base: Some(base),
+            tail: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn base_len(&self) -> usize {
+        self.base.as_ref().map_or(0, MmapSlice::len)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.base_len() + self.tail.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn contiguous_slice(&self) -> &[T] {
+        debug_assert!(self.base.is_none() || self.tail.is_empty());
+        if let Some(ref base) = self.base {
+            base.as_slice()
+        } else {
+            &self.tail
+        }
+    }
+
+    #[inline]
+    fn push_build(&mut self, value: T) {
+        push(&mut self.tail, value);
+    }
+
+    #[inline]
+    fn push_tail(&mut self, value: T) {
+        push_tail(&mut self.tail, value);
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.tail.shrink_to_fit();
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.base_len() * size_of::<T>() + capacity_bytes(&self.tail)
+    }
+
+    /// Copy-on-write materialization of the read-only mmap base into `self.tail` for rare
+    /// runtime `scope` changes that recompute `NOISE` bits in place.
+    fn materialize_mut(&mut self) -> &mut Vec<T> {
+        if let Some(base) = self.base.take() {
+            let base_slice = base.as_slice();
+            let mut merged = Vec::with_capacity(base_slice.len() + self.tail.len());
+            merged.extend_from_slice(base_slice);
+            merged.extend_from_slice(&self.tail);
+            self.tail = merged;
+        }
+        &mut self.tail
+    }
+}
+
+impl<T: Copy> Index<usize> for Col<T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, idx: usize) -> &Self::Output {
+        let base_len = self.base_len();
+        if idx < base_len {
+            &self.base.as_ref().expect("base slice").as_slice()[idx]
+        } else {
+            &self.tail[idx - base_len]
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Pool {
+    base_bytes: Option<MmapStr>,
+    base_ends: Option<MmapSlice<u32>>,
     pub(crate) bytes: String,
     pub(crate) ends: Vec<u32>,
 }
 
 impl Pool {
+    fn from_mmap(bytes: MmapStr, ends: MmapSlice<u32>) -> Self {
+        Self {
+            base_bytes: Some(bytes),
+            base_ends: Some(ends),
+            bytes: String::new(),
+            ends: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn base_row_count(&self) -> usize {
+        self.base_ends.as_ref().map_or(0, MmapSlice::len)
+    }
+
     #[cfg(test)]
     pub(crate) fn push(&mut self, pieces: &[&str]) {
         assert!(
@@ -172,7 +597,9 @@ impl Pool {
             return false;
         };
         let limit = budget.min(u32::MAX as usize);
-        if new_len > limit || self.ends.len() >= u32::MAX as usize {
+        if new_len > limit
+            || self.base_row_count().saturating_add(self.ends.len()) >= u32::MAX as usize
+        {
             return false;
         }
         if new_len > self.bytes.capacity() {
@@ -197,7 +624,9 @@ impl Pool {
             return false;
         };
         let limit = budget.min(cap).min(u32::MAX as usize);
-        if new_len > limit || self.ends.len() >= u32::MAX as usize {
+        if new_len > limit
+            || self.base_row_count().saturating_add(self.ends.len()) >= u32::MAX as usize
+        {
             return false;
         }
         if new_len > self.bytes.capacity() {
@@ -211,22 +640,31 @@ impl Pool {
         true
     }
 
-    pub(crate) fn range(&self, id: usize) -> (usize, usize) {
-        let start = if id == 0 {
-            0
-        } else {
-            self.ends[id - 1] as usize
-        };
-        (start, self.ends[id] as usize)
-    }
-
+    #[inline]
     pub(crate) fn get(&self, id: usize) -> &str {
-        let (start, end) = self.range(id);
-        &self.bytes[start..end]
+        let base_n = self.base_row_count();
+        if id < base_n {
+            let ends = self.base_ends.as_ref().expect("base ends").as_slice();
+            let start = if id == 0 { 0 } else { ends[id - 1] as usize };
+            let end = ends[id] as usize;
+            &self.base_bytes.as_ref().expect("base bytes").as_str()[start..end]
+        } else {
+            let tid = id - base_n;
+            let start = if tid == 0 {
+                0
+            } else {
+                self.ends[tid - 1] as usize
+            };
+            let end = self.ends[tid] as usize;
+            &self.bytes[start..end]
+        }
     }
 
     fn capacity_bytes(&self) -> usize {
-        self.bytes.capacity() + capacity_bytes(&self.ends)
+        self.base_bytes.as_ref().map_or(0, MmapStr::len)
+            + self.base_row_count() * size_of::<u32>()
+            + self.bytes.capacity()
+            + capacity_bytes(&self.ends)
     }
 
     fn shrink_to_fit(&mut self) {
@@ -647,6 +1085,45 @@ pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[inline]
+fn scan_raw_pool_chunk(
+    slice: &[u8],
+    ends: &[u32],
+    local_start: usize,
+    local_end: usize,
+    row_offset: usize,
+    needle: &[u8],
+    on_hit: &mut impl FnMut(usize),
+) {
+    if local_start >= local_end || needle.is_empty() {
+        return;
+    }
+    let end_pos = ends[local_end - 1] as usize;
+    let mut row = local_start;
+    let mut pos = if local_start == 0 {
+        0
+    } else {
+        ends[local_start - 1] as usize
+    };
+    while row < local_end && pos + needle.len() <= end_pos {
+        let Some(rel) = find_bytes(&slice[pos..end_pos], needle) else {
+            break;
+        };
+        let hit = pos + rel;
+        while ends[row] as usize <= hit {
+            row += 1;
+        }
+        let row_end_byte = ends[row] as usize;
+        if hit + needle.len() <= row_end_byte {
+            on_hit(row_offset + row);
+        }
+        // Any later hit inside row < row_end_byte either belongs to the same matched row
+        // or exceeds row_end_byte, so jumping to row + 1 preserves every valid match.
+        row += 1;
+        pos = row_end_byte;
+    }
+}
+
+#[inline]
 pub(crate) fn scan_pool_chunk(
     pool: &Pool,
     row_start: usize,
@@ -657,30 +1134,30 @@ pub(crate) fn scan_pool_chunk(
     if row_start >= row_end || needle.is_empty() {
         return;
     }
-    let slice = pool.bytes.as_bytes();
-    let end_pos = pool.ends[row_end - 1] as usize;
-    let mut row = row_start;
-    let mut pos = if row_start == 0 {
-        0
-    } else {
-        pool.ends[row_start - 1] as usize
-    };
-    while row < row_end && pos + needle.len() <= end_pos {
-        let Some(rel) = find_bytes(&slice[pos..end_pos], needle) else {
-            break;
-        };
-        let hit = pos + rel;
-        while pool.ends[row] as usize <= hit {
-            row += 1;
-        }
-        let row_end_byte = pool.ends[row] as usize;
-        if hit + needle.len() <= row_end_byte {
-            on_hit(row);
-        }
-        // Any later hit inside row < row_end_byte either belongs to the same matched row
-        // or exceeds row_end_byte, so jumping to row + 1 preserves every valid match.
-        row += 1;
-        pos = row_end_byte;
+    let base_n = pool.base_row_count();
+    if row_start < base_n
+        && let (Some(base_bytes), Some(base_ends)) = (&pool.base_bytes, &pool.base_ends)
+    {
+        scan_raw_pool_chunk(
+            base_bytes.as_str().as_bytes(),
+            base_ends.as_slice(),
+            row_start,
+            row_end.min(base_n),
+            0,
+            needle,
+            &mut on_hit,
+        );
+    }
+    if row_end > base_n {
+        scan_raw_pool_chunk(
+            pool.bytes.as_bytes(),
+            &pool.ends,
+            row_start.saturating_sub(base_n),
+            row_end - base_n,
+            base_n,
+            needle,
+            &mut on_hit,
+        );
     }
 }
 
@@ -818,29 +1295,397 @@ fn compute_item_flags(
     flags
 }
 
+fn compute_scope_hash(raw: Option<&str>) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let tag = if raw.is_some() { 1_u8 } else { 0_u8 };
+    h ^= u64::from(tag);
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    if let Some(s) = raw {
+        for &b in s.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn compute_home_hash(home: Option<&Path>) -> u64 {
+    compute_scope_hash(home.and_then(|p| p.to_str()))
+}
+
+fn read_scope_raw_and_hash(conn: &Connection) -> Result<(Option<String>, u64)> {
+    let raw: Option<String> = conn
+        .prepare_cached("SELECT value FROM info WHERE key='scope'")?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    let hash = compute_scope_hash(raw.as_deref());
+    Ok((raw, hash))
+}
+
+fn parse_saved_index_scope(raw: Option<&str>) -> Option<Scope> {
+    raw.and_then(|scope| serde_json::from_str::<Scope>(scope).ok())
+        .filter(|scope| {
+            !scope.roots.is_empty()
+                && scope
+                    .roots
+                    .iter()
+                    .chain(&scope.allow)
+                    .chain(&scope.deny)
+                    .all(|path| {
+                        path.is_absolute()
+                            && !path
+                                .components()
+                                .any(|part| part == std::path::Component::ParentDir)
+                    })
+        })
+}
+
+pub(crate) fn soa_cache_path_for(db: &Path) -> Option<PathBuf> {
+    let raw = db.to_str()?;
+    if raw.is_empty() || raw == ":memory:" {
+        return None;
+    }
+    let mut os = db.as_os_str().to_os_string();
+    os.push("-names.soa");
+    Some(PathBuf::from(os))
+}
+
+fn pad_to_8(out: &mut Vec<u8>) {
+    let rem = out.len() & 7;
+    if rem != 0 {
+        out.resize(out.len() + (8 - rem), 0);
+    }
+}
+
+fn write_slice_bytes<T: Copy>(out: &mut Vec<u8>, slice: &[T]) {
+    pad_to_8(out);
+    if !slice.is_empty() {
+        let byte_len = std::mem::size_of_val(slice);
+        // SAFETY: `T` is a plain little-endian primitive or `#[repr(u8)]` enum with no padding.
+        let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+        out.extend_from_slice(raw);
+    }
+}
+
+#[cfg(target_endian = "little")]
+fn serialize_soa_cache(index: &NameIndex, generation: i64) -> Option<Vec<u8>> {
+    debug_assert_eq!(index.tombstone_count, 0);
+    let num_rows = u32::try_from(index.flags.len()).ok()?;
+    let num_parents = u32::try_from(index.parent_flags.len()).ok()?;
+    let names_bytes_len = u32::try_from(index.names.bytes.len()).ok()?;
+    let extras_bytes_len = u32::try_from(index.extras.bytes.len()).ok()?;
+    let parent_paths_bytes_len = u32::try_from(index.parent_paths.bytes.len()).ok()?;
+    let parent_folded_bytes_len = u32::try_from(index.parent_folded.bytes.len()).ok()?;
+
+    let mut payload = Vec::with_capacity(index.capacity_bytes().min(64 * 1024 * 1024));
+    write_slice_bytes(&mut payload, index.base_sqlite_ids.contiguous_slice());
+    write_slice_bytes(&mut payload, index.word_masks.contiguous_slice());
+    write_slice_bytes(&mut payload, index.parent_ids.contiguous_slice());
+    write_slice_bytes(&mut payload, index.mtime.contiguous_slice());
+    write_slice_bytes(&mut payload, &index.names.ends);
+    write_slice_bytes(&mut payload, &index.extras.ends);
+    write_slice_bytes(&mut payload, &index.parent_paths.ends);
+    write_slice_bytes(&mut payload, &index.parent_folded.ends);
+    write_slice_bytes(&mut payload, index.size_codes.contiguous_slice());
+    write_slice_bytes(&mut payload, index.flags.contiguous_slice());
+    write_slice_bytes(&mut payload, index.kinds.contiguous_slice());
+    write_slice_bytes(&mut payload, index.parent_flags.contiguous_slice());
+    write_slice_bytes(&mut payload, index.names.bytes.as_bytes());
+    write_slice_bytes(&mut payload, index.extras.bytes.as_bytes());
+    write_slice_bytes(&mut payload, index.parent_paths.bytes.as_bytes());
+    write_slice_bytes(&mut payload, index.parent_folded.bytes.as_bytes());
+
+    let mut flags_bits = 0u32;
+    if index.has_mtime {
+        flags_bits |= SOA_FLAG_HAS_MTIME;
+    }
+    if index.has_item_size {
+        flags_bits |= SOA_FLAG_HAS_ITEM_SIZE;
+    }
+    let latest_delta_seq = match index.loaded_delta_seq {
+        Some(seq) => {
+            flags_bits |= SOA_FLAG_HAS_DELTA_SEQ;
+            seq
+        }
+        None => 0,
+    };
+    let home_hash = compute_home_hash(index.home.as_deref());
+
+    let mut header = [0_u8; SOA_HEADER_BYTES];
+    header[0..8].copy_from_slice(SOA_MAGIC);
+    header[8..12].copy_from_slice(&SOA_FORMAT_VERSION.to_le_bytes());
+    header[12..16].copy_from_slice(&flags_bits.to_le_bytes());
+    header[16..24].copy_from_slice(&generation.to_le_bytes());
+    header[24..32].copy_from_slice(&latest_delta_seq.to_le_bytes());
+    header[32..40].copy_from_slice(&index.scope_hash.to_le_bytes());
+    header[40..48].copy_from_slice(&home_hash.to_le_bytes());
+    header[48..52].copy_from_slice(&num_rows.to_le_bytes());
+    header[52..56].copy_from_slice(&num_parents.to_le_bytes());
+    header[56..60].copy_from_slice(&names_bytes_len.to_le_bytes());
+    header[60..64].copy_from_slice(&extras_bytes_len.to_le_bytes());
+    header[64..68].copy_from_slice(&parent_paths_bytes_len.to_le_bytes());
+    header[68..72].copy_from_slice(&parent_folded_bytes_len.to_le_bytes());
+    header[72..80].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    let crc = crc32_two(&header[0..80], &payload);
+    header[80..84].copy_from_slice(&crc.to_le_bytes());
+
+    let mut out = Vec::with_capacity(SOA_HEADER_BYTES + payload.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&payload);
+    Some(out)
+}
+
+#[cfg(not(target_endian = "little"))]
+fn serialize_soa_cache(_index: &NameIndex, _generation: i64) -> Option<Vec<u8>> {
+    None
+}
+
+fn validate_pool_ends(ends: &[u32], text: &str) -> bool {
+    let bytes_len = text.len();
+    let mut prev = 0usize;
+    for &raw_end in ends {
+        let end = raw_end as usize;
+        if end < prev || end > bytes_len || !text.is_char_boundary(end) {
+            return false;
+        }
+        prev = end;
+    }
+    true
+}
+
+#[cfg(target_endian = "little")]
+#[allow(clippy::too_many_arguments)]
+fn open_mmap_soa_base(
+    path: &Path,
+    home: Option<&Path>,
+    scope: Option<Scope>,
+    expected_scope_hash: u64,
+    expected_has_mtime: bool,
+    expected_has_item_size: bool,
+    current_generation: i64,
+    budget: usize,
+) -> Option<(i64, NameIndex)> {
+    let region = MmapRegion::open_readonly(path, budget)?;
+    let bytes = region.as_bytes();
+    if bytes.len() < SOA_HEADER_BYTES || &bytes[0..8] != SOA_MAGIC {
+        return None;
+    }
+    let read_u32 =
+        |off: usize| -> u32 { u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) };
+    let read_u64 =
+        |off: usize| -> u64 { u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()) };
+    let read_i64 =
+        |off: usize| -> i64 { i64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()) };
+
+    let format_ver = read_u32(8);
+    if format_ver != SOA_FORMAT_VERSION {
+        return None;
+    }
+    let flags_bits = read_u32(12);
+    let has_mtime = (flags_bits & SOA_FLAG_HAS_MTIME) != 0;
+    let has_item_size = (flags_bits & SOA_FLAG_HAS_ITEM_SIZE) != 0;
+    let has_delta_seq = (flags_bits & SOA_FLAG_HAS_DELTA_SEQ) != 0;
+    if has_mtime != expected_has_mtime || has_item_size != expected_has_item_size {
+        return None;
+    }
+    let cached_gen = read_i64(16);
+    if cached_gen > current_generation {
+        return None;
+    }
+    let loaded_delta_seq = has_delta_seq.then(|| read_i64(24));
+    let scope_hash = read_u64(32);
+    if scope_hash != expected_scope_hash {
+        return None;
+    }
+    let home_hash = read_u64(40);
+    if home_hash != compute_home_hash(home) {
+        return None;
+    }
+    let num_rows = read_u32(48) as usize;
+    let num_parents = read_u32(52) as usize;
+    let names_bytes_len = read_u32(56) as usize;
+    let extras_bytes_len = read_u32(60) as usize;
+    let parent_paths_bytes_len = read_u32(64) as usize;
+    let parent_folded_bytes_len = read_u32(68) as usize;
+    let payload_len = usize::try_from(read_u64(72)).ok()?;
+    let expected_crc = read_u32(80);
+
+    let payload = bytes.get(SOA_HEADER_BYTES..)?;
+    if payload.len() != payload_len {
+        return None;
+    }
+    if crc32_two(&bytes[0..80], payload) != expected_crc {
+        return None;
+    }
+
+    let mut off = SOA_HEADER_BYTES;
+    let next_slice = |cursor: &mut usize, count: usize, elem_size: usize| -> Option<usize> {
+        let aligned = align8(*cursor)?;
+        let len_bytes = count.checked_mul(elem_size)?;
+        let end = aligned.checked_add(len_bytes)?;
+        if end > bytes.len() {
+            return None;
+        }
+        *cursor = end;
+        Some(aligned)
+    };
+
+    let base_sqlite_ids_off = next_slice(&mut off, num_rows, size_of::<i64>())?;
+    let word_masks_off = next_slice(&mut off, num_rows, size_of::<u64>())?;
+    let parent_ids_off = next_slice(&mut off, num_rows, size_of::<u32>())?;
+    let mtime_off = next_slice(&mut off, num_rows, size_of::<u32>())?;
+    let names_ends_off = next_slice(&mut off, num_rows, size_of::<u32>())?;
+    let extras_ends_off = next_slice(&mut off, num_rows, size_of::<u32>())?;
+    let parent_paths_ends_off = next_slice(&mut off, num_parents, size_of::<u32>())?;
+    let parent_folded_ends_off = next_slice(&mut off, num_parents, size_of::<u32>())?;
+    let size_codes_off = next_slice(&mut off, num_rows, size_of::<u16>())?;
+    let flags_off = next_slice(&mut off, num_rows, size_of::<u8>())?;
+    let kinds_off = next_slice(&mut off, num_rows, size_of::<u8>())?;
+    let parent_flags_off = next_slice(&mut off, num_parents, size_of::<u8>())?;
+    let names_bytes_off = next_slice(&mut off, names_bytes_len, 1)?;
+    let extras_bytes_off = next_slice(&mut off, extras_bytes_len, 1)?;
+    let parent_paths_bytes_off = next_slice(&mut off, parent_paths_bytes_len, 1)?;
+    let parent_folded_bytes_off = next_slice(&mut off, parent_folded_bytes_len, 1)?;
+    if off != bytes.len() {
+        return None;
+    }
+
+    // Validate `Kind` discriminants before constructing `MmapSlice<Kind>`.
+    let kind_raw = &bytes[kinds_off..kinds_off + num_rows];
+    if kind_raw.iter().any(|&b| b > Kind::Other as u8) {
+        return None;
+    }
+
+    // SAFETY: All integer/u8 primitives accept any bit pattern; `Kind` discriminants
+    // were validated <= `Kind::Other as u8` above; alignment & bounds are checked in `from_region`.
+    let base_sqlite_ids =
+        unsafe { MmapSlice::<i64>::from_region(&region, base_sqlite_ids_off, num_rows)? };
+    let word_masks = unsafe { MmapSlice::<u64>::from_region(&region, word_masks_off, num_rows)? };
+    let parent_ids = unsafe { MmapSlice::<u32>::from_region(&region, parent_ids_off, num_rows)? };
+    let mtime = unsafe { MmapSlice::<u32>::from_region(&region, mtime_off, num_rows)? };
+    let names_ends = unsafe { MmapSlice::<u32>::from_region(&region, names_ends_off, num_rows)? };
+    let extras_ends = unsafe { MmapSlice::<u32>::from_region(&region, extras_ends_off, num_rows)? };
+    let parent_paths_ends =
+        unsafe { MmapSlice::<u32>::from_region(&region, parent_paths_ends_off, num_parents)? };
+    let parent_folded_ends =
+        unsafe { MmapSlice::<u32>::from_region(&region, parent_folded_ends_off, num_parents)? };
+    let size_codes = unsafe { MmapSlice::<u16>::from_region(&region, size_codes_off, num_rows)? };
+    let flags = unsafe { MmapSlice::<u8>::from_region(&region, flags_off, num_rows)? };
+    let kinds = unsafe { MmapSlice::<Kind>::from_region(&region, kinds_off, num_rows)? };
+    let parent_flags =
+        unsafe { MmapSlice::<u8>::from_region(&region, parent_flags_off, num_parents)? };
+
+    let names_bytes = MmapStr::from_region(&region, names_bytes_off, names_bytes_len)?;
+    let extras_bytes = MmapStr::from_region(&region, extras_bytes_off, extras_bytes_len)?;
+    let parent_paths_bytes =
+        MmapStr::from_region(&region, parent_paths_bytes_off, parent_paths_bytes_len)?;
+    let parent_folded_bytes =
+        MmapStr::from_region(&region, parent_folded_bytes_off, parent_folded_bytes_len)?;
+
+    // Structural invariants: strictly sorted SQLite IDs, valid parent indices, monotonic UTF-8 pool ends.
+    if base_sqlite_ids.as_slice().windows(2).any(|w| w[0] >= w[1]) {
+        return None;
+    }
+    if parent_ids
+        .as_slice()
+        .iter()
+        .any(|&pid| (pid as usize) >= num_parents)
+    {
+        return None;
+    }
+    if !validate_pool_ends(names_ends.as_slice(), names_bytes.as_str())
+        || !validate_pool_ends(extras_ends.as_slice(), extras_bytes.as_str())
+        || !validate_pool_ends(parent_paths_ends.as_slice(), parent_paths_bytes.as_str())
+        || !validate_pool_ends(parent_folded_ends.as_slice(), parent_folded_bytes.as_str())
+    {
+        return None;
+    }
+
+    let names = Pool::from_mmap(names_bytes, names_ends);
+    let extras = Pool::from_mmap(extras_bytes, extras_ends);
+    let parent_paths = Pool::from_mmap(parent_paths_bytes, parent_paths_ends);
+    let parent_folded = Pool::from_mmap(parent_folded_bytes, parent_folded_ends);
+
+    // Every row marked HAS_EXTRA must contain two NUL delimiters inside `extras`.
+    for (id, &flag) in flags.as_slice().iter().enumerate() {
+        if flag & HAS_EXTRA != 0 {
+            let extra = extras.get(id);
+            let (_, rest) = extra.split_once('\0')?;
+            rest.split_once('\0')?;
+        }
+    }
+
+    let index = NameIndex {
+        names,
+        extras,
+        parent_ids: Col::from_mmap(parent_ids),
+        flags: Col::from_mmap(flags),
+        kinds: Col::from_mmap(kinds),
+        mtime: Col::from_mmap(mtime),
+        size_codes: Col::from_mmap(size_codes),
+        parent_paths,
+        parent_folded,
+        parent_flags: Col::from_mmap(parent_flags),
+        word_masks: Col::from_mmap(word_masks),
+        tombstones: Vec::new(),
+        tombstone_count: 0,
+        base_sqlite_ids: Col::from_mmap(base_sqlite_ids),
+        tail_id_map: HashMap::new(),
+        parent_hash_first: HashMap::new(),
+        parent_hash_overflow: Vec::new(),
+        loaded_delta_seq,
+        scope,
+        scope_hash,
+        home: home.map(Path::to_path_buf),
+        has_mtime,
+        has_item_size,
+        budget,
+    };
+    if index.capacity_bytes() > budget {
+        return None;
+    }
+    Some((cached_gen, index))
+}
+
+#[cfg(not(target_endian = "little"))]
+#[allow(clippy::too_many_arguments)]
+fn open_mmap_soa_base(
+    _path: &Path,
+    _home: Option<&Path>,
+    _scope: Option<Scope>,
+    _expected_scope_hash: u64,
+    _expected_has_mtime: bool,
+    _expected_has_item_size: bool,
+    _current_generation: i64,
+    _budget: usize,
+) -> Option<(i64, NameIndex)> {
+    None
+}
+
 #[derive(Default)]
 pub(crate) struct NameIndex {
     pub(crate) names: Pool,
     // Sparse data in a byte pool: original display (when it differs), full
     // pinyin, initials. Rows without any of these have an empty slice.
     pub(crate) extras: Pool,
-    pub(crate) parent_ids: Vec<u32>,
-    pub(crate) flags: Vec<u8>,
-    pub(crate) kinds: Vec<Kind>,
-    pub(crate) mtime: Vec<u32>,
-    pub(crate) size_codes: Vec<u16>,
+    pub(crate) parent_ids: Col<u32>,
+    pub(crate) flags: Col<u8>,
+    pub(crate) kinds: Col<Kind>,
+    pub(crate) mtime: Col<u32>,
+    pub(crate) size_codes: Col<u16>,
     pub(crate) parent_paths: Pool,
     pub(crate) parent_folded: Pool,
-    pub(crate) parent_flags: Vec<u8>,
-    pub(crate) word_masks: Vec<u64>,
+    pub(crate) parent_flags: Col<u8>,
+    pub(crate) word_masks: Col<u64>,
     tombstones: Vec<u64>,
     tombstone_count: usize,
-    base_sqlite_ids: Vec<i64>,
+    base_sqlite_ids: Col<i64>,
     tail_id_map: HashMap<i64, u32>,
     parent_hash_first: HashMap<u64, u32>,
     parent_hash_overflow: Vec<(u64, u32)>,
     loaded_delta_seq: Option<i64>,
     scope: Option<Scope>,
+    scope_hash: u64,
     home: Option<PathBuf>,
     has_mtime: bool,
     has_item_size: bool,
@@ -906,12 +1751,17 @@ impl PartialOrd for Ranked<'_> {
 
 impl NameIndex {
     pub(crate) fn parent_folded_str(&self, parent_id: usize) -> &str {
-        let (start, end) = self.parent_folded.range(parent_id);
-        if end > start {
-            &self.parent_folded.bytes[start..end]
+        let folded = self.parent_folded.get(parent_id);
+        if !folded.is_empty() {
+            folded
         } else {
             self.parent_paths.get(parent_id)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_mmap_backed(&self) -> bool {
+        self.names.base_bytes.is_some()
     }
 
     #[inline]
@@ -938,7 +1788,29 @@ impl NameIndex {
         if let Some(&dense) = self.tail_id_map.get(&sqlite_id) {
             return Some(dense as usize);
         }
-        self.base_sqlite_ids.binary_search(&sqlite_id).ok()
+        self.base_sqlite_ids
+            .contiguous_slice()
+            .binary_search(&sqlite_id)
+            .ok()
+    }
+
+    fn ensure_parent_hash_index(&mut self) {
+        if !self.parent_hash_first.is_empty() || self.parent_flags.is_empty() {
+            return;
+        }
+        let num_parents = self.parent_flags.len();
+        self.parent_hash_first.reserve(num_parents);
+        for pid in 0..num_parents {
+            let h = fnv1a_64(self.parent_paths.get(pid).as_bytes());
+            match self.parent_hash_first.entry(h) {
+                Entry::Vacant(e) => {
+                    e.insert(pid as u32);
+                }
+                Entry::Occupied(_) => {
+                    self.parent_hash_overflow.push((h, pid as u32));
+                }
+            }
+        }
     }
 
     fn find_parent(&self, parent: &str) -> Option<u32> {
@@ -981,9 +1853,78 @@ impl NameIndex {
         if total == 0 {
             return false;
         }
-        let tail_rows = total.saturating_sub(self.base_sqlite_ids.len());
+        let base_rows = self.base_sqlite_ids.len();
+        let tail_rows = total.saturating_sub(base_rows);
         self.tombstone_count.saturating_mul(100) > total.saturating_mul(COMPACT_TOMBSTONE_PERCENT)
+            || (base_rows > 0
+                && self.tombstone_count.saturating_mul(100)
+                    > base_rows.saturating_mul(COMPACT_TOMBSTONE_PERCENT))
             || tail_rows > MAX_INCREMENTAL_DELTA_ROWS
+    }
+
+    /// Checks whether the persisted `scope` JSON in SQLite changed since this snapshot was
+    /// loaded; if so, refreshes `self.scope` and recomputes all `NOISE` bits in place without
+    /// requiring a restart or full SQLite reload.
+    pub(crate) fn refresh_scope_if_changed(&mut self, conn: &Connection) -> Result<bool> {
+        let (raw, new_hash) = read_scope_raw_and_hash(conn)?;
+        if new_hash == self.scope_hash {
+            return Ok(false);
+        }
+        self.scope = parse_saved_index_scope(raw.as_deref());
+        self.scope_hash = new_hash;
+
+        // Materialize copy-on-write flags columns if this index was zero-copy mmap-backed.
+        let num_parents = self.parent_flags.len();
+        {
+            let pflags_vec = self.parent_flags.materialize_mut();
+            for (pid, slot) in pflags_vec.iter_mut().enumerate().take(num_parents) {
+                let parent = self.parent_paths.get(pid);
+                *slot = compute_parent_flags(parent, self.home.as_deref(), self.scope.as_ref());
+            }
+        }
+
+        let total_rows = self.flags.len();
+        let has_tombstones = self.tombstone_count != 0;
+        let mut path_buf = String::new();
+        let mut flags_vec = std::mem::take(self.flags.materialize_mut());
+        for (id, slot) in flags_vec.iter_mut().enumerate().take(total_rows) {
+            if has_tombstones && self.is_tombstoned(id) {
+                continue;
+            }
+            let pid = self.parent_ids[id] as usize;
+            let pflags = self.parent_flags[pid];
+            let mut f = *slot & !NOISE;
+            if pflags & NOISE != 0 {
+                f |= NOISE;
+            } else if f & USER_AREA != 0 {
+                let name = self.names.get(id);
+                let display = if f & HAS_EXTRA != 0 {
+                    let extra = self.extras.get(id);
+                    let (disp, _) = extra.split_once('\0').unwrap_or(("", ""));
+                    if disp.is_empty() { name } else { disp }
+                } else {
+                    name
+                };
+                let is_item_noise = crate::development_noise_name(display)
+                    || crate::backup_or_archive_segment(display)
+                    || match self.scope.as_ref() {
+                        None => crate::sensitive_path(Path::new(display)),
+                        Some(scope) => {
+                            let parent = self.parent_paths.get(pid);
+                            path_buf.clear();
+                            path_buf.push_str(parent);
+                            path_buf.push_str(display);
+                            scope.is_sensitive_excluded(Path::new(&path_buf))
+                        }
+                    };
+                if is_item_noise {
+                    f |= NOISE;
+                }
+            }
+            *slot = f;
+        }
+        *self.flags.materialize_mut() = flags_vec;
+        Ok(true)
     }
 
     pub(crate) fn load(
@@ -991,23 +1932,80 @@ impl NameIndex {
         cancel: &AtomicBool,
         budget: usize,
     ) -> Result<Option<(i64, Self)>> {
+        Self::load_inner(db, cancel, budget, false)
+    }
+
+    pub(super) fn load_compacted(
+        db: &Path,
+        cancel: &AtomicBool,
+        budget: usize,
+    ) -> Result<Option<(i64, Self)>> {
+        Self::load_inner(db, cancel, budget, true)
+    }
+
+    fn load_inner(
+        db: &Path,
+        cancel: &AtomicBool,
+        budget: usize,
+        force_rebuild: bool,
+    ) -> Result<Option<(i64, Self)>> {
         let home =
             crate::platform::home_env().and_then(|home| crate::absolute(Path::new(&home)).ok());
         let conn = open_read(db)?;
         let tx = conn.unchecked_transaction()?;
-        let scope = crate::saved_index_scope(&tx)?;
+        let (scope_raw, scope_hash) = read_scope_raw_and_hash(&tx)?;
+        let scope = parse_saved_index_scope(scope_raw.as_deref());
         let Some(generation) = super::name_generation(&tx)? else {
             return Ok(None);
         };
         let loaded_delta_seq = super::latest_delta_seq(&tx)?;
         #[cfg(test)]
         super::maybe_pause_load_for_test(db);
+        if cancel.load(Relaxed) {
+            return Ok(None);
+        }
         let effective_budget = budget.min(u32::MAX as usize);
         let has_mtime = super::has_mtime(&tx)?;
         let has_item_size = super::has_item_size(&tx)?;
+
+        // Cold-start fast path: attempt zero-copy read-only `mmap` of `<db>-names.soa`,
+        // overlaying any pending `item_delta` changes in RAM without rescanning SQLite.
+        let cache_path = soa_cache_path_for(db);
+        if !force_rebuild
+            && let Some(ref soa_path) = cache_path
+            && let Some((cached_gen, mut cached_index)) = open_mmap_soa_base(
+                soa_path,
+                home.as_deref(),
+                scope.clone(),
+                scope_hash,
+                has_mtime,
+                has_item_size,
+                generation,
+                effective_budget,
+            )
+        {
+            if cached_gen == generation && cached_index.loaded_delta_seq == loaded_delta_seq {
+                return Ok(Some((generation, cached_index)));
+            }
+            if cached_index.loaded_delta_seq.is_some()
+                && loaded_delta_seq.is_some()
+                && matches!(
+                    cached_index.apply_deltas(&tx)?,
+                    DeltaOutcome::UpToDate
+                        | DeltaOutcome::Patched {
+                            needs_compact: false
+                        }
+                )
+                && !cached_index.needs_compaction()
+            {
+                return Ok(Some((generation, cached_index)));
+            }
+        }
+
         let mut index = Self {
             loaded_delta_seq,
             scope,
+            scope_hash,
             home,
             has_mtime,
             has_item_size,
@@ -1136,7 +2134,7 @@ impl NameIndex {
                 {
                     return Ok(None);
                 }
-                push(&mut index.parent_flags, pflags);
+                index.parent_flags.push_build(pflags);
                 index.register_parent(parent, id);
                 id
             };
@@ -1179,13 +2177,15 @@ impl NameIndex {
             } else {
                 0
             };
-            push(&mut index.parent_ids, parent_id);
-            push(&mut index.flags, flags);
-            push(&mut index.kinds, item_kind);
-            push(&mut index.mtime, mtime.clamp(0, i64::from(u32::MAX)) as u32);
-            push(&mut index.size_codes, encode_size_u16(size_bytes));
-            push(&mut index.word_masks, word_mask);
-            push(&mut index.base_sqlite_ids, sqlite_id);
+            index.parent_ids.push_build(parent_id);
+            index.flags.push_build(flags);
+            index.kinds.push_build(item_kind);
+            index
+                .mtime
+                .push_build(mtime.clamp(0, i64::from(u32::MAX)) as u32);
+            index.size_codes.push_build(encode_size_u16(size_bytes));
+            index.word_masks.push_build(word_mask);
+            index.base_sqlite_ids.push_build(sqlite_id);
             if index.capacity_bytes() > effective_budget {
                 return Ok(None);
             }
@@ -1204,6 +2204,13 @@ impl NameIndex {
         index.parent_flags.shrink_to_fit();
         index.parent_hash_first.shrink_to_fit();
         index.parent_hash_overflow.shrink_to_fit();
+
+        // Persist private 0o600 aligned flat cache `<db>-names.soa` for instant mmap cold start.
+        if let Some(ref soa_path) = cache_path
+            && let Some(bytes) = serialize_soa_cache(&index, generation)
+        {
+            let _ = crate::vector::write_private_sidecar(soa_path, &bytes);
+        }
         Ok(Some((generation, index)))
     }
 
@@ -1211,6 +2218,7 @@ impl NameIndex {
     /// Validates every fetched row and budget constraint before mutating any column so
     /// failure leaves the warm snapshot intact and cleanly requests a full reload.
     pub(super) fn apply_deltas(&mut self, conn: &Connection) -> Result<DeltaOutcome> {
+        self.refresh_scope_if_changed(conn)?;
         let Some(since_seq) = self.loaded_delta_seq else {
             return Ok(DeltaOutcome::NeedsFullReload);
         };
@@ -1237,6 +2245,7 @@ impl NameIndex {
         if count == 0 {
             return Ok(DeltaOutcome::UpToDate);
         }
+        self.ensure_parent_hash_index();
         item_ids.sort_unstable();
         item_ids.dedup();
 
@@ -1402,7 +2411,7 @@ impl NameIndex {
                 if !self.parent_folded.try_push_tail(folded_pieces, self.budget) {
                     return Ok(DeltaOutcome::NeedsFullReload);
                 }
-                push_tail(&mut self.parent_flags, pflags);
+                self.parent_flags.push_tail(pflags);
                 self.register_parent(parent, pid);
                 pid
             };
@@ -1450,15 +2459,13 @@ impl NameIndex {
                 0
             };
             let new_dense = self.flags.len() as u32;
-            push_tail(&mut self.parent_ids, parent_id);
-            push_tail(&mut self.flags, flags);
-            push_tail(&mut self.kinds, item_kind);
-            push_tail(
-                &mut self.mtime,
-                r.mtime.clamp(0, i64::from(u32::MAX)) as u32,
-            );
-            push_tail(&mut self.size_codes, encode_size_u16(r.size_bytes));
-            push_tail(&mut self.word_masks, word_mask);
+            self.parent_ids.push_tail(parent_id);
+            self.flags.push_tail(flags);
+            self.kinds.push_tail(item_kind);
+            self.mtime
+                .push_tail(r.mtime.clamp(0, i64::from(u32::MAX)) as u32);
+            self.size_codes.push_tail(encode_size_u16(r.size_bytes));
+            self.word_masks.push_tail(word_mask);
             self.tail_id_map.insert(sqlite_id, new_dense);
         }
         self.loaded_delta_seq = Some(max_seq);
@@ -1470,18 +2477,18 @@ impl NameIndex {
     pub(super) fn capacity_bytes(&self) -> usize {
         self.names.capacity_bytes()
             + self.extras.capacity_bytes()
-            + capacity_bytes(&self.parent_ids)
-            + capacity_bytes(&self.flags)
-            + capacity_bytes(&self.kinds)
-            + capacity_bytes(&self.mtime)
-            + capacity_bytes(&self.size_codes)
-            + capacity_bytes(&self.word_masks)
+            + self.parent_ids.capacity_bytes()
+            + self.flags.capacity_bytes()
+            + self.kinds.capacity_bytes()
+            + self.mtime.capacity_bytes()
+            + self.size_codes.capacity_bytes()
+            + self.word_masks.capacity_bytes()
             + capacity_bytes(&self.tombstones)
-            + capacity_bytes(&self.base_sqlite_ids)
+            + self.base_sqlite_ids.capacity_bytes()
             + self.tail_id_map.capacity() * (size_of::<i64>() + size_of::<u32>() + 1)
             + self.parent_paths.capacity_bytes()
             + self.parent_folded.capacity_bytes()
-            + capacity_bytes(&self.parent_flags)
+            + self.parent_flags.capacity_bytes()
             + self.parent_hash_first.capacity() * (size_of::<u64>() + size_of::<u32>() + 1)
             + capacity_bytes(&self.parent_hash_overflow)
     }
@@ -1535,7 +2542,7 @@ impl NameIndex {
         word.matches_fts(name).then_some(4)
     }
 
-    fn finish_hits(heap: BinaryHeap<Ranked<'_>>, flags_col: &[u8]) -> Vec<Hit> {
+    fn finish_hits(heap: BinaryHeap<Ranked<'_>>, flags_col: &Col<u8>) -> Vec<Hit> {
         heap.into_sorted_vec()
             .into_iter()
             .map(|row| {
@@ -3269,5 +4276,253 @@ mod tests {
             }
         }
         assert!(MyersPattern::new(b"docment").matches_edit_le1(b"document.pdf"));
+    }
+
+    #[test]
+    fn soa_mmap_cache_cold_start_delta_overlay_crc_corruption_and_live_scope_refresh() {
+        // Verify standard IEEE CRC32 test vector.
+        assert_eq!(crc32_two(b"1234", b"56789"), 0xCBF4_3926);
+
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-soa-mmap-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("index.sqlite");
+        let home = crate::absolute(Path::new(&crate::platform::home_env().unwrap())).unwrap();
+        let under_home = |rel: &str| {
+            let mut p = home.clone();
+            for seg in rel.split('/') {
+                p.push(seg);
+            }
+            p
+        };
+
+        let (writer, _lease) = crate::open_write(&db, false).unwrap();
+        let initial_scope = crate::Scope {
+            roots: vec![home.clone()],
+            documents: true,
+            content_roots: None,
+            ..crate::Scope::default()
+        };
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO info(key,value) VALUES('scope', ?1)",
+                [serde_json::to_string(&initial_scope).unwrap()],
+            )
+            .unwrap();
+
+        let hidden_report = under_home(".my-hidden-vault/notes/quarterly-plan.md");
+        let backup_report = under_home("backups/quarterly-plan.md");
+        let plain_note = under_home("Documents/alpha-notes.md");
+        let chinese_doc = under_home("Documents/临床方案.pdf");
+
+        let insert_item = |conn: &Connection,
+                           id: i64,
+                           path: &Path,
+                           full: &str,
+                           init: &str,
+                           mtime: i64| {
+            let p_str = path.to_str().unwrap();
+            let disp = path.file_name().unwrap().to_str().unwrap();
+            conn.execute(
+                "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                 VALUES(?1,?2,?3,'file','local',?4,?5,?6,?7,?8)",
+                rusqlite::params![
+                    id,
+                    p_str,
+                    disp,
+                    crate::norm(disp),
+                    full,
+                    init,
+                    crate::norm(p_str),
+                    mtime
+                ],
+            )
+            .unwrap();
+        };
+
+        // Insert 20 baseline items so small delta overlays stay well under 15% compaction threshold.
+        for i in 1..=20_i64 {
+            insert_item(
+                &writer,
+                i,
+                &under_home(&format!("Documents/baseline_{i:02}.txt")),
+                "",
+                "",
+                100 + i,
+            );
+        }
+        insert_item(&writer, 101, &hidden_report, "", "", 700);
+        insert_item(&writer, 102, &backup_report, "", "", 950);
+        insert_item(&writer, 103, &plain_note, "", "", 500);
+        insert_item(
+            &writer,
+            104,
+            &chinese_doc,
+            "linchuangfanganpdf",
+            "lcfapdf",
+            600,
+        );
+
+        // 1. Initial load builds from SQLite and writes private 0o600 `<db>-names.soa`.
+        let soa_path = soa_cache_path_for(&db).unwrap();
+        assert!(!soa_path.exists());
+        let (gen1, idx1) = NameIndex::load(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(!idx1.is_mmap_backed());
+        assert!(soa_path.is_file(), "expected flat cache at {soa_path:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&soa_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                ".soa cache must have private 0o600 permissions"
+            );
+        }
+
+        // Before whitelisting `.my-hidden-vault`, both `.my-hidden-vault` and `backups/` are NOISE, so higher mtime (backups=950) wins!
+        let hits_before = idx1.search("quarterly-plan.md", None, 5);
+        assert_eq!(hits_before[0].path, backup_report.to_str().unwrap());
+
+        let summarize = |hits: Vec<Hit>| {
+            hits.into_iter()
+                .map(|h| (h.path, h.name, h.kind, h.availability, h.matched_by))
+                .collect::<Vec<_>>()
+        };
+
+        // 2. Cold restart with identical generation hits zero-copy read-only `mmap` cache
+        //    and returns bit-for-bit identical results to SQLite full scan.
+        let (gen2, mut idx2) = NameIndex::load(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen2, gen1);
+        assert!(
+            idx2.is_mmap_backed(),
+            "cold restart must mmap <db>-names.soa"
+        );
+        for q in ["quarterly-plan.md", "alpha-notes", "lcfa", "baseline_10"] {
+            assert_eq!(
+                summarize(idx2.search(q, None, 10)),
+                summarize(idx1.search(q, None, 10)),
+                "mmap cache result diverged from SQLite build for query {q:?}"
+            );
+        }
+
+        // 3. Runtime scope change (whitelisting `.my-hidden-vault`) refreshes NOISE flags live on the
+        //    mmap-backed index (via CoW) WITHOUT restart, immediately promoting `.my-hidden-vault` ahead of `backups/`!
+        let whitelisted_scope = crate::Scope {
+            roots: vec![home.clone()],
+            documents: true,
+            content_roots: Some(vec![under_home(".my-hidden-vault")]),
+            ..crate::Scope::default()
+        };
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO info(key,value) VALUES('scope', ?1)",
+                [serde_json::to_string(&whitelisted_scope).unwrap()],
+            )
+            .unwrap();
+        let reader = open_read(&db).unwrap();
+        assert!(
+            idx2.refresh_scope_if_changed(&reader).unwrap(),
+            "expected scope hash change to trigger live NOISE refresh"
+        );
+        assert!(
+            !idx2.refresh_scope_if_changed(&reader).unwrap(),
+            "unchanged scope hash must be a no-op"
+        );
+        let hits_after_live_refresh = idx2.search("quarterly-plan.md", None, 5);
+        assert_eq!(
+            hits_after_live_refresh[0].path,
+            hidden_report.to_str().unwrap(),
+            "whitelisted hidden dir must immediately lose NOISE demotion without restart"
+        );
+
+        // 4. Cold load after scope change detects `scope_hash` mismatch, rebuilds from SQLite,
+        //    and overwrites `<db>-names.soa`; next cold load mmaps the refreshed cache!
+        let (_, idx_rebuilt) = NameIndex::load(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !idx_rebuilt.is_mmap_backed(),
+            "scope_hash mismatch must fall back to SQLite rebuild and overwrite .soa"
+        );
+        assert_eq!(
+            idx_rebuilt.search("quarterly-plan.md", None, 5)[0].path,
+            hidden_report.to_str().unwrap()
+        );
+        let (_, idx_mmap_new) = NameIndex::load(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(idx_mmap_new.is_mmap_backed());
+
+        // 5. Commit incremental deltas (1 insert + 1 delete) while app is "closed", then cold
+        //    `NameIndex::load` must mmap the base `.soa` AND overlay `item_delta` + tombstones!
+        let delta_file = under_home("Documents/delta-overlay.rs");
+        insert_item(&writer, 200, &delta_file, "", "", 999);
+        writer.execute("DELETE FROM item WHERE id=103", []).unwrap();
+        let (_, idx_delta_cold) = NameIndex::load(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(
+            idx_delta_cold.is_mmap_backed(),
+            "small delta since .soa snapshot must mmap base + overlay item_delta in RAM"
+        );
+        assert_eq!(idx_delta_cold.tombstone_count(), 1);
+        assert_eq!(
+            idx_delta_cold.search("delta-overlay", None, 5)[0].path,
+            delta_file.to_str().unwrap()
+        );
+        assert!(
+            idx_delta_cold.search("alpha-notes", None, 5).is_empty(),
+            "deleted row must be tombstoned on top of mmap base"
+        );
+        // Parity check against forced full SQLite scan!
+        let (_, idx_full_oracle) =
+            NameIndex::load_compacted(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
+                .unwrap()
+                .unwrap();
+        for q in [
+            "delta-overlay",
+            "alpha-notes",
+            "quarterly-plan.md",
+            "lcfa",
+            "baseline_05",
+        ] {
+            assert_eq!(
+                summarize(idx_delta_cold.search(q, None, 10)),
+                summarize(idx_full_oracle.search(q, None, 10)),
+                "mmap+delta result diverged from full SQLite scan for {q:?}"
+            );
+        }
+
+        // 6. Tampering any byte in `<db>-names.soa` fails CRC32, safely rebuilds from SQLite,
+        //    and overwrites with a valid new cache!
+        let mut tampered = std::fs::read(&soa_path).unwrap();
+        let mid = tampered.len() - 1;
+        tampered[mid] ^= 0x5A;
+        std::fs::write(&soa_path, &tampered).unwrap();
+        let (_, idx_recovered) = NameIndex::load(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !idx_recovered.is_mmap_backed(),
+            "CRC32 tamper must reject corrupt .soa and rebuild from SQLite"
+        );
+        assert_eq!(
+            idx_recovered.search("delta-overlay", None, 5)[0].path,
+            delta_file.to_str().unwrap()
+        );
+        // Subsequent cold load succeeds via the healed `.soa` cache!
+        let (_, idx_healed) = NameIndex::load(&db, &AtomicBool::new(false), MAX_INDEX_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(idx_healed.is_mmap_backed());
+
+        drop((reader, writer, _lease));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

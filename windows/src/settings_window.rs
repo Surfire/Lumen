@@ -231,33 +231,43 @@ impl SettingsWindow {
     ) -> Option<PathBuf> {
         windows_impl::open_file_dialog(owner, title, false)
     }
+    /// Explicitly closes the Settings WebView2 controller and destroys its Win32 `HWND` before
+    /// `OleUninitialize` runs during shell shutdown. Safe and idempotent to call multiple times.
+    pub fn close_and_destroy(&self) {
+        #[cfg(windows)]
+        {
+            let wv = self.inner.webview.borrow_mut().take();
+            if let Some(mut wv) = wv {
+                wv.close();
+            }
+            let raw = self.inner.hwnd.replace(0);
+            if raw != 0 {
+                let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                }
+            }
+            for slot in [&self.inner.big_icon, &self.inner.small_icon] {
+                let raw_icon = slot.replace(0);
+                if raw_icon != 0 {
+                    let hicon = windows::Win32::UI::WindowsAndMessaging::HICON(
+                        raw_icon as *mut core::ffi::c_void,
+                    );
+                    if !hicon.is_invalid() {
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
 impl Drop for SettingsWindow {
     fn drop(&mut self) {
-        let wv = self.inner.webview.borrow_mut().take();
-        if let Some(mut wv) = wv {
-            wv.close();
-        }
-        if let Some(hwnd) = self.hwnd() {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-            }
-            self.inner.hwnd.set(0);
-        }
-        for slot in [&self.inner.big_icon, &self.inner.small_icon] {
-            let raw = slot.replace(0);
-            if raw != 0 {
-                let hicon =
-                    windows::Win32::UI::WindowsAndMessaging::HICON(raw as *mut core::ffi::c_void);
-                if !hicon.is_invalid() {
-                    unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
-                    }
-                }
-            }
-        }
+        self.close_and_destroy();
     }
 }
 

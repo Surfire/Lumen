@@ -57,7 +57,7 @@ impl LumenSessionHandle {
 
 pub struct LumenSemanticHandle {
     config: SemanticConfig,
-    session: Option<OpenedSemantic>,
+    session: Mutex<Option<OpenedSemantic>>,
 }
 
 #[derive(Clone)]
@@ -72,6 +72,22 @@ struct OwnedImageSession {
     session: ManuallyDrop<ImageSearchSession<'static>>,
     model: *mut GemmaModel,
 }
+
+// SAFETY: `OwnedImageSession` exclusively owns both `session` and the heap-allocated `model`
+// pointer (freed only in `Drop` after `session` drops), and both underlying types are `Send`.
+unsafe impl Send for OwnedImageSession {}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    fn assert_sync<T: Send + Sync>() {}
+    assert_send::<GemmaModel>();
+    assert_send::<ImageSearchSession<'static>>();
+    assert_send::<GemmaSearchSession>();
+    assert_sync::<LumenSessionHandle>();
+    assert_sync::<LumenSemanticHandle>();
+    assert_sync::<crate::agent::AgentRuntime>();
+    assert_sync::<LumenAgentHandle>();
+};
 
 impl OwnedImageSession {
     fn open(db: &Path, model: GemmaModel, projector: PathBuf) -> Result<Self> {
@@ -221,13 +237,13 @@ fn search_checked(
     let fetch = if check_access {
         requested.saturating_mul(4).min(100)
     } else {
-        limit
+        requested
     };
     let mut hits = search(fetch)?;
     if check_access {
         verify_cached_access(&mut hits);
-        hits.truncate(requested);
     }
+    hits.truncate(requested);
     Ok(hits)
 }
 
@@ -837,7 +853,7 @@ pub unsafe extern "C" fn lumen_semantic_open_json(
                 openai,
                 projector,
             },
-            session: None,
+            session: Mutex::new(None),
         })))
     }))
     .ok()
@@ -876,7 +892,7 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
     json_response(|id| {
         let q: SemanticSearchRequest = serde_json::from_str(unsafe { input(request_json)? })?;
         *id = Some(q.id);
-        let handle = unsafe { handle.as_mut() }.context("null semantic handle")?;
+        let handle = unsafe { handle.as_ref() }.context("null semantic handle")?;
         let query = q.query.context("semantic search requires query")?;
         let mode = match q.mode.as_deref() {
             None | Some("semantic") => SemanticMode::Semantic,
@@ -885,11 +901,14 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
         };
         let limit = q.limit.unwrap_or(20);
         let check_access = q.check_access.unwrap_or(false);
-        if handle.session.is_none() {
-            handle.session = Some(open_semantic_session(&handle.config)?);
-        }
-        let session = handle
+        let mut session_guard = handle
             .session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("semantic session lock poisoned"))?;
+        if session_guard.is_none() {
+            *session_guard = Some(open_semantic_session(&handle.config)?);
+        }
+        let session = session_guard
             .as_mut()
             .expect("semantic session initialized");
         let search_result = match session {
@@ -918,7 +937,7 @@ pub unsafe extern "C" fn lumen_semantic_search_json(
                 // worker process has fatally terminated. Transient HTTP/network/SQLite/query
                 // errors preserve the warm QuantizedMatrixCache and session state.
                 if should_reset_semantic_session(&handle.config, &error) {
-                    handle.session = None;
+                    *session_guard = None;
                 }
                 Err(error)
             }
@@ -935,8 +954,13 @@ pub unsafe extern "C" fn lumen_semantic_trim_idle(
         return 0;
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let handle = unsafe { &mut *handle };
-        let Some(session) = handle.session.as_mut() else {
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return 0;
+        };
+        let Ok(mut session_guard) = handle.session.lock() else {
+            return -1;
+        };
+        let Some(session) = session_guard.as_mut() else {
             return 0;
         };
         let ttl = if max_idle_secs == 0 {
@@ -1322,6 +1346,8 @@ pub unsafe extern "C" fn lumen_preview_sanitize_html_json(
 // Embedded Rust Pi-style Personal Agent C FFI
 // ---------------------------------------------------------------------------
 
+// `AgentRuntime` is internally synchronized (`Send + Sync`, all methods take `&self`),
+// so no outer `Mutex` is needed and slow sync RPCs never block concurrent cancel/approve calls.
 pub struct LumenAgentHandle(crate::agent::AgentRuntime);
 
 pub type LumenAgentEventCallback = unsafe extern "C" fn(*const c_char, *mut c_void);
@@ -2734,5 +2760,141 @@ mod tests {
             lumen_agent_close(handle);
             drop(Box::from_raw(tx_box));
         }
+    }
+
+    #[test]
+    fn search_checked_clamps_limit_even_when_check_access_is_false() {
+        let mut seen_fetch = Vec::new();
+        let mk_hit = |i: usize| Hit {
+            path: format!("/tmp/file-{i}.txt"),
+            name: format!("file-{i}.txt"),
+            kind: "file".into(),
+            availability: "local".into(),
+            matched_by: "semantic_candidate".into(),
+            snippet: None,
+            document_stamp: None,
+            pdf_page: None,
+            score: Some(0.9),
+        };
+
+        // limit = 0 with check_access = false must clamp up to 1.
+        let low = search_checked(0, false, 20, |fetch| {
+            seen_fetch.push(fetch);
+            Ok((0..fetch + 5).map(mk_hit).collect())
+        })
+        .unwrap();
+        assert_eq!(seen_fetch[0], 1);
+        assert_eq!(low.len(), 1);
+
+        // limit = 9999 with check_access = false must clamp down to `maximum` (20).
+        let high = search_checked(9999, false, 20, |fetch| {
+            seen_fetch.push(fetch);
+            Ok((0..fetch + 5).map(mk_hit).collect())
+        })
+        .unwrap();
+        assert_eq!(seen_fetch[1], 20);
+        assert_eq!(high.len(), 20);
+    }
+
+    #[test]
+    fn semantic_and_agent_handles_serialize_concurrent_ffi_calls_safely() {
+        let fixture = Fixture::new("concurrent-handles");
+        let root = fixture.0.join("docs");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("primary.txt"), "primary solar energy document").unwrap();
+        let db = fixture.0.join("index.sqlite");
+        crate::scan(
+            &db,
+            &crate::Scope {
+                roots: vec![root.clone()],
+                documents: true,
+                content_roots: Some(vec![root]),
+                ..crate::Scope::default()
+            },
+        )
+        .unwrap();
+        crate::index_content(&db, 16).unwrap();
+
+        let server = MockOpenAiServer::start();
+        let openai = LocalOpenAiConfig {
+            url: server.url.clone(),
+            model: "bge-m3".into(),
+        };
+        crate::embed_local_openai_batch(&db, &openai, 16).unwrap();
+
+        let c_db = cstr(&db.to_string_lossy());
+        let sem_cfg = cjson(&json!({
+            "openai_url": server.url,
+            "openai_model": "bge-m3"
+        }));
+        let sem_handle = unsafe { lumen_semantic_open_json(c_db.as_ptr(), sem_cfg.as_ptr()) };
+        assert!(!sem_handle.is_null());
+
+        let sem_ptr = sem_handle as usize;
+        let mut sem_threads = Vec::new();
+        for t in 0..4usize {
+            sem_threads.push(thread::spawn(move || {
+                let h = sem_ptr as *mut LumenSemanticHandle;
+                for i in 0..4usize {
+                    let req = cjson(&json!({
+                        "id": (t * 10 + i) as u64,
+                        "query": "primary",
+                        "mode": "semantic",
+                        "limit": 999,
+                        "check_access": false
+                    }));
+                    let res = unsafe { reply(lumen_semantic_search_json(h, req.as_ptr())) };
+                    assert!(res["hits"].is_array(), "unexpected semantic reply: {res}");
+                    let trim = unsafe { lumen_semantic_trim_idle(h, 3600) };
+                    assert!(trim == 0 || trim == 1);
+                }
+            }));
+        }
+        for th in sem_threads {
+            th.join().unwrap();
+        }
+        unsafe { lumen_semantic_close(sem_handle) };
+
+        let agent_db = cstr(&fixture.0.join("agent/agent.db").to_string_lossy());
+        let agent_home = cstr(&fixture.0.join("agent").to_string_lossy());
+        let agent_handle = unsafe {
+            lumen_agent_open(
+                agent_db.as_ptr(),
+                ptr::null(),
+                agent_home.as_ptr(),
+                ptr::null(),
+                None,
+                ptr::null_mut(),
+            )
+        };
+        assert!(!agent_handle.is_null());
+        let agent_ptr = agent_handle as usize;
+        let mut agent_threads = Vec::new();
+        for t in 0..4usize {
+            agent_threads.push(thread::spawn(move || {
+                let h = agent_ptr as *mut LumenAgentHandle;
+                for i in 0..5usize {
+                    let req = cjson(&json!({
+                        "op": "create_session",
+                        "title": format!("thread-{t}-{i}")
+                    }));
+                    let res = unsafe { reply(lumen_agent_rpc_json(h, req.as_ptr())) };
+                    assert!(res["result"]["session"]["id"].is_string(), "{res}");
+                    let cancel_id = cstr("nonexistent-run");
+                    assert!(!unsafe { lumen_agent_cancel_run(h, cancel_id.as_ptr()) });
+                }
+            }));
+        }
+        for th in agent_threads {
+            th.join().unwrap();
+        }
+        let listed = unsafe {
+            reply(lumen_agent_rpc_json(
+                agent_handle,
+                cjson(&json!({"op": "list_sessions", "limit": 50})).as_ptr(),
+            ))
+        };
+        assert_eq!(listed["result"]["sessions"].as_array().unwrap().len(), 20);
+        unsafe { lumen_agent_close(agent_handle) };
     }
 }

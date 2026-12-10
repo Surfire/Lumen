@@ -1,24 +1,34 @@
 #[cfg(unix)]
-use lumen::agent::shell::run_controlled_shell;
+use lumen::agent::{
+    policy::validate_write_path, shell::run_controlled_shell, tools::fs::prepare_write_file,
+};
 use lumen::{
     Scope,
     agent::{
         AgentRuntime, AgentRuntimeConfig,
         compaction::{
-            ModelMessage, REMOTE_CONTEXT_BUDGET_BYTES, build_model_history, compact_live_history,
+            LiveHistory, ModelMessage, REMOTE_CONTEXT_BUDGET_BYTES, build_live_history,
+            build_model_history, compact_live_history, compact_live_history_tracked,
         },
         memory::AgentHome,
         policy::{
             SessionApprovalState, is_blocked_agent_path, is_readonly_shell_command,
-            needs_terminal_handoff,
+            needs_terminal_handoff, parse_direct_readonly_command,
         },
         provider::{
             HybridHttpTransport, normalize_provider_endpoint, stream_model_turn_with_cache_key,
         },
         shell::Utf8StreamDecoder,
         tools::{
-            fs::{apply_prepared_write, execute_read_file, prepare_edit_file},
-            mcp::{McpConfigFile, McpRegistry, McpServerConfig, call_mcp_tool, save_mcp_config},
+            fs::{
+                PREASSEMBLE_TOTAL_BYTES, apply_prepared_write, execute_read_file,
+                execute_read_file_with_index, preassemble_indexed_selected_files,
+                prepare_edit_file,
+            },
+            mcp::{
+                McpConfigFile, McpRegistry, McpServerConfig, StdioMcpPool, call_mcp_tool,
+                call_mcp_tool_with_pool, save_mcp_config,
+            },
             search::execute_lumen_search,
         },
         types::{
@@ -1851,4 +1861,1415 @@ fn stdio_and_http_mcp_client_discovery_call_timeout_and_approval_gating() {
     assert_eq!(ping_tool.risk_level(), RiskLevel::L0);
     let pong = call_mcp_tool(ping_tool, &json!({}), &transport, &cancel).unwrap();
     assert_eq!(pong.text, "pong-http");
+}
+
+// ---------------------------------------------------------------------------
+// 10. [P0 #1] L0 Shell Whitelist Hardening & Shell-less Direct Execution
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p0_1_readonly_shell_bypass_blocking_and_direct_execution() {
+    // All known PowerShell / zsh / glob / env / sort-output / uniq-output L0 bypasses MUST fail.
+    for cmd in [
+        "echo (Remove-Item -Recurse -Force foo)",
+        "echo ([IO.File]::WriteAllText('pwn','1'))",
+        "cat =(touch /tmp/pwn)",
+        "sort -o out in",
+        "sort --output=out in",
+        "sort --output out in",
+        "uniq in out",
+        "uniq -c in out",
+        "cat ~/.ssh/id_*",
+        "cat $HOME/.ssh/id_ed25519",
+        "cat \"$HOME/.ssh/id_ed25519\"",
+        "ls *.txt",
+        "cat foo?.txt",
+        "cat foo[0].txt",
+        "awk 'BEGIN { system (\"touch /tmp/pwn\") }'",
+        "awk '{print $1}' Cargo.toml",
+        "sysctl -w kern.maxfiles=100",
+        "sysctl -W kern.maxfiles",
+        "sysctl kern.maxfiles=100",
+        "grep -f/Users/alice/.ssh/id_ed25519 foo.txt",
+        "rg -f~/.aws/credentials foo",
+        "rg '-f~/.aws/credentials' foo",
+        "grep -f.env foo.txt",
+    ] {
+        assert!(
+            !is_readonly_shell_command(cmd),
+            "bypass command MUST NOT be auto-approved as L0: {cmd}"
+        );
+        assert!(
+            parse_direct_readonly_command(cmd).is_none(),
+            "bypass command MUST NOT parse as direct readonly command: {cmd}"
+        );
+    }
+
+    // Safe single-segment read-only commands parse directly without a shell interpreter.
+    let direct_cat = parse_direct_readonly_command("cat 'literal_$HOME.txt'")
+        .expect("single-quoted literal filename should parse for direct exec");
+    assert_eq!(direct_cat.program, "cat");
+    assert_eq!(direct_cat.args, vec!["literal_$HOME.txt"]);
+
+    let direct_git = parse_direct_readonly_command("git status -s")
+        .expect("git status should parse for direct exec");
+    assert_eq!(direct_git.program, "git");
+    assert_eq!(direct_git.args, vec!["status", "-s"]);
+    assert!(is_readonly_shell_command("sysctl -n hw.ncpu"));
+
+    #[cfg(unix)]
+    {
+        let tmp = TempDir::new("direct-exec");
+        let lit_file = tmp.0.join("literal_$HOME.txt");
+        fs::write(&lit_file, "DIRECT_NO_SHELL_EXPANSION\n").unwrap();
+        let cancel = AtomicBool::new(false);
+        let res = run_controlled_shell("cat 'literal_$HOME.txt'", &tmp.0, 10, &cancel, |_| {})
+            .expect("direct cat execution should succeed");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.output.contains("DIRECT_NO_SHELL_EXPANSION"));
+
+        let wc_res = run_controlled_shell("wc -l 'literal_$HOME.txt'", &tmp.0, 10, &cancel, |_| {})
+            .expect("direct wc execution should succeed");
+        assert_eq!(wc_res.exit_code, Some(0));
+        assert!(wc_res.output.contains('1'));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. [P0 #2] Parent Directory Symlink Sandbox Escape + restore_backup Guard
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn p0_2_parent_symlink_escape_and_restore_backup_protection() {
+    let tmp = TempDir::new("symlink-escape");
+    let ws = tmp.0.join("workspace");
+    let outside = tmp.0.join("outside_target");
+    let outside_ssh = tmp.0.join("fake_home").join(".ssh");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&outside_ssh).unwrap();
+    fs::write(outside.join("existing.txt"), "ORIGINAL_OUTSIDE").unwrap();
+
+    // Create symlinked parent directories inside workspace pointing outside & to `.ssh`.
+    let link_dir = ws.join("escape_dir");
+    let link_ssh = ws.join("ssh_alias");
+    std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+    std::os::unix::fs::symlink(&outside_ssh, &link_ssh).unwrap();
+
+    // 1. validate_write_path MUST reject symlinked ancestor (existing leaf, new leaf, and nested new dirs).
+    assert!(
+        validate_write_path(&link_dir.join("existing.txt")).is_err(),
+        "must reject write through symlinked parent dir to existing file"
+    );
+    assert!(
+        validate_write_path(&link_dir.join("new_file.txt")).is_err(),
+        "must reject write through symlinked parent dir to new file"
+    );
+    assert!(
+        validate_write_path(&link_dir.join("deep/sub/pwn.txt")).is_err(),
+        "must reject write through symlinked ancestor with non-existent nested dirs"
+    );
+    assert!(
+        validate_write_path(&link_ssh.join("authorized_keys")).is_err(),
+        "must reject write through symlink pointing to .ssh"
+    );
+
+    // 2. prepare_write_file and prepare_edit_file MUST reject parent symlink escape.
+    assert!(
+        prepare_write_file(
+            Some(&ws),
+            &json!({"path": "escape_dir/pwn.txt", "content": "hacked"})
+        )
+        .is_err()
+    );
+    assert!(
+        prepare_edit_file(
+            Some(&ws),
+            &json!({"path": "escape_dir/existing.txt", "old_text": "ORIGINAL", "new_text": "PWN"})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("existing.txt")).unwrap(),
+        "ORIGINAL_OUTSIDE"
+    );
+
+    // 3. AgentHome::restore_backup MUST enforce validate_write_path (blocks symlinks & sensitive paths).
+    let home = AgentHome::open(tmp.0.join("agent-home")).unwrap();
+    let leg_file = ws.join("legit.txt");
+    fs::write(&leg_file, "GOOD_V1").unwrap();
+    let bak = home
+        .create_backup(&leg_file)
+        .unwrap()
+        .expect("backup should be created");
+
+    let link_leaf = ws.join("leaf_symlink.txt");
+    std::os::unix::fs::symlink(outside.join("existing.txt"), &link_leaf).unwrap();
+
+    // Reject restoring to symlinked leaf.
+    assert!(home.restore_backup(&bak, &link_leaf).is_err());
+    // Reject restoring through symlinked parent directory.
+    assert!(
+        home.restore_backup(&bak, &link_dir.join("pwn_restore.txt"))
+            .is_err()
+    );
+    // Reject restoring over sensitive Lumen / credential / OS paths.
+    assert!(home.restore_backup(&bak, &ws.join(".env")).is_err());
+    assert!(
+        home.restore_backup(&bak, &ws.join("mcp_servers.json"))
+            .is_err()
+    );
+    assert!(home.restore_backup(&bak, &ws.join("agent.db")).is_err());
+    assert!(home.restore_backup(&bak, Path::new("/etc/passwd")).is_err());
+    assert_eq!(
+        fs::read_to_string(outside.join("existing.txt")).unwrap(),
+        "ORIGINAL_OUTSIDE",
+        "outside target must never be modified"
+    );
+
+    // Legitimate restore to regular local file still succeeds!
+    fs::write(&leg_file, "CORRUPTED_V2").unwrap();
+    let restored = home.restore_backup(&bak, &leg_file).unwrap();
+    assert!(restored.restored);
+    assert_eq!(fs::read_to_string(&leg_file).unwrap(), "GOOD_V1");
+}
+
+#[test]
+fn p1_3_restore_backup_rpc_resolves_relative_path_against_session_workspace() {
+    let tmp = TempDir::new("restore-rel-rpc");
+    let ws = tmp.0.join("ws");
+    let sub = ws.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let target = sub.join("notes.txt");
+    fs::write(&target, "ORIGINAL_RELATIVE_V1").unwrap();
+
+    // Edit `sub/notes.txt` via a real AgentRuntime turn using a RELATIVE `path` argument.
+    let s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"rel_edit","type":"function","function":{"name":"edit_file","arguments":json!({"path":"sub/notes.txt","old_text":"ORIGINAL_RELATIVE_V1","new_text":"MODIFIED_RELATIVE_V2"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Edited relative file."},"finish_reason":"stop"}]}),
+    ]);
+    let srv = MockServer::start(vec![
+        MockHttpReply::ok("text/event-stream", s1),
+        MockHttpReply::ok("text/event-stream", s2),
+    ]);
+
+    let rt = open_runtime(&tmp, None);
+    let (tx, rx) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Edit sub/notes.txt".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: srv.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut tool_run_id = None;
+    let mut backup_path = None;
+    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+        match ev {
+            AgentEvent::ToolDone { tool_run, .. } => {
+                tool_run_id = Some(tool_run.id);
+                backup_path = tool_run.backup_path;
+            }
+            AgentEvent::TurnDone { .. } => break,
+            AgentEvent::Error { message, .. } => panic!("relative edit run failed: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), "MODIFIED_RELATIVE_V2");
+    let tr_id = tool_run_id.expect("expected tool_run_id");
+    let bak_path = backup_path.expect("expected backup_path");
+
+    // Trigger restore_backup RPC by tool_run_id (whose args_json only has relative `"sub/notes.txt"`).
+    // Process cwd is the repo root, NOT `ws` — RPC MUST resolve against session's `workspace_dir`!
+    let rpc_res = rt
+        .handle_rpc_json(&json!({"op": "restore_backup", "tool_run_id": tr_id}).to_string())
+        .expect("restore_backup RPC must resolve relative path against session workspace_dir");
+    assert_eq!(rpc_res["restored"], json!(true));
+    assert_eq!(
+        rpc_res["target_path"].as_str(),
+        Some(target.to_string_lossy().as_ref())
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "ORIGINAL_RELATIVE_V1");
+
+    // Also verify direct backup_path + relative target_path + workspace_dir RPC works.
+    fs::write(&target, "MODIFIED_AGAIN_V3").unwrap();
+    let rpc_res2 = rt
+        .handle_rpc_json(
+            &json!({
+                "op": "restore_backup",
+                "backup_path": bak_path,
+                "target_path": "sub/notes.txt",
+                "workspace_dir": ws.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect(
+            "direct restore_backup RPC must resolve relative target_path against workspace_dir",
+        );
+    assert_eq!(rpc_res2["restored"], json!(true));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "ORIGINAL_RELATIVE_V1");
+
+    // And relative target_path escaping through a symlinked directory inside workspace MUST fail!
+    #[cfg(unix)]
+    {
+        let outside = tmp.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        let link_dir = ws.join("escape_rel");
+        std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+        let bad = rt.handle_rpc_json(
+            &json!({
+                "op": "restore_backup",
+                "backup_path": bak_path,
+                "target_path": "escape_rel/pwn.txt",
+                "workspace_dir": ws.to_string_lossy(),
+            })
+            .to_string(),
+        );
+        assert!(
+            bad.is_err(),
+            "restore_backup RPC must reject relative symlinked parent escape"
+        );
+        assert!(!outside.join("pwn.txt").exists());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. [P1 #5 + ROI #5a] Stdio MCP OOM Guard, -pgid Grandchild Sweep & Persistent Pool
+// ---------------------------------------------------------------------------
+
+fn write_pool_and_edge_mcp_script(dir: &Path) -> PathBuf {
+    let script = dir.join("pool_mcp_server.py");
+    let code = r#"import json, os, subprocess, sys
+
+call_count = 0
+list_count = 0
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "pooltest", "version": "1.0"}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/list":
+        list_count += 1
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "tools": [
+                    {"name": "whoami", "description": "Returns pid and counters", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}},
+                    {"name": "crash_now", "description": "Exits immediately without replying", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}},
+                    {"name": "oversized_no_nl", "description": "Emits >2 MiB with no newline", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}},
+                    {"name": "spawn_grandchild", "description": "Spawns sleeping grandchild and returns its pid", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": True}}
+                ]
+            }
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "tools/call":
+        call_count += 1
+        name = msg.get("params", {}).get("name")
+        if name == "crash_now":
+            os._exit(1)
+        elif name == "oversized_no_nl":
+            # Emit 2.5 MiB with NO newline to verify bounded reader prevents OOM.
+            sys.stdout.write("X" * (2 * 1024 * 1024 + 512 * 1024))
+            sys.stdout.flush()
+            continue
+        elif name == "spawn_grandchild":
+            gc = subprocess.Popen(["sleep", "30"])
+            text = json.dumps({"pid": os.getpid(), "grandchild_pid": gc.pid})
+        else:
+            text = json.dumps({"pid": os.getpid(), "calls": call_count, "lists": list_count})
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": text}], "isError": False}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#;
+    fs::write(&script, code).unwrap();
+    script
+}
+
+#[cfg(unix)]
+fn wait_pid_gone(pid: i32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc != 0 {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    unsafe { libc::kill(pid, 0) != 0 }
+}
+
+#[test]
+fn p1_5_mcp_oom_guard_pgid_grandchild_sweep_and_persistent_pool() {
+    let tmp = TempDir::new("mcp-pool-sec");
+    let script = write_pool_and_edge_mcp_script(&tmp.0);
+    let agent_home = tmp.0.join("agent");
+    fs::create_dir_all(&agent_home).unwrap();
+    let py = python_command();
+
+    let server_cfg = McpServerConfig {
+        name: "poolsrv".to_owned(),
+        enabled: true,
+        transport: Some("stdio".to_owned()),
+        command: Some(py),
+        args: vec![script.to_string_lossy().into_owned()],
+        env: BTreeMap::new(),
+        cwd: None,
+        url: None,
+        headers: BTreeMap::new(),
+        timeout_secs: Some(5),
+        trust_readonly_hint: true,
+    };
+    save_mcp_config(
+        &agent_home,
+        &McpConfigFile {
+            servers: vec![server_cfg.clone()],
+        },
+    )
+    .unwrap();
+
+    let transport = HybridHttpTransport::new(None);
+    let cancel = AtomicBool::new(false);
+    let pool = StdioMcpPool::new();
+
+    // 1. Discover #1 spawns server, caches tools/list, and retains initialized process in pool.
+    let reg1 = McpRegistry::discover_with_pool(&agent_home, &transport, &pool, &cancel);
+    let whoami = reg1.lookup("mcp__poolsrv__whoami").unwrap();
+    let crash = reg1.lookup("mcp__poolsrv__crash_now").unwrap();
+    let oversized = reg1.lookup("mcp__poolsrv__oversized_no_nl").unwrap();
+    assert_eq!(pool.pooled_client_count(), 1);
+    assert_eq!(pool.cached_server_count(), 1);
+
+    // Discover #2 hits cached tools/list with zero extra spawn.
+    let reg2 = McpRegistry::discover_with_pool(&agent_home, &transport, &pool, &cancel);
+    assert!(reg2.lookup("mcp__poolsrv__whoami").is_some());
+
+    // 2. Two sequential calls reuse the EXACT SAME child PID (call_count 1 -> 2, lists stays 1!).
+    let r1 = call_mcp_tool_with_pool(whoami, &json!({}), &transport, &pool, &cancel).unwrap();
+    let v1: Value = serde_json::from_str(&r1.text).unwrap();
+    let r2 = call_mcp_tool_with_pool(whoami, &json!({}), &transport, &pool, &cancel).unwrap();
+    let v2: Value = serde_json::from_str(&r2.text).unwrap();
+    let pid1 = v1["pid"].as_i64().unwrap();
+    assert_eq!(
+        pid1,
+        v2["pid"].as_i64().unwrap(),
+        "pool must reuse live PID"
+    );
+    assert_eq!(v1["calls"].as_i64(), Some(1));
+    assert_eq!(v2["calls"].as_i64(), Some(2));
+    assert_eq!(v2["lists"].as_i64(), Some(1), "tools/list must be cached");
+
+    // 3. Process crash (both mid-call AND external kill while idle) automatically evicts and rebuilds cleanly!
+    let crash_err = call_mcp_tool_with_pool(crash, &json!({}), &transport, &pool, &cancel);
+    assert!(crash_err.is_err());
+    let r3 = call_mcp_tool_with_pool(whoami, &json!({}), &transport, &pool, &cancel).unwrap();
+    let v3: Value = serde_json::from_str(&r3.text).unwrap();
+    let pid3 = v3["pid"].as_i64().unwrap();
+    assert_ne!(pid3, pid1, "crashed server must be evicted and respawned");
+    assert_eq!(v3["calls"].as_i64(), Some(1));
+
+    #[cfg(unix)]
+    {
+        // Externally SIGKILL the idle pooled child; next call must detect exit and rebuild transparently.
+        unsafe {
+            let _ = libc::kill(pid3 as i32, libc::SIGKILL);
+        }
+        thread::sleep(Duration::from_millis(50));
+        let r4 = call_mcp_tool_with_pool(whoami, &json!({}), &transport, &pool, &cancel).unwrap();
+        let v4: Value = serde_json::from_str(&r4.text).unwrap();
+        let pid4 = v4["pid"].as_i64().unwrap();
+        assert_ne!(pid4, pid3, "externally killed idle client must be rebuilt");
+        assert_eq!(v4["calls"].as_i64(), Some(1));
+    }
+
+    // 4. Oversized >2 MiB response without newline is rejected before OOM!
+    let oom_err = call_mcp_tool_with_pool(oversized, &json!({}), &transport, &pool, &cancel)
+        .expect_err("oversized >2 MiB frame without newline must fail");
+    assert!(
+        oom_err.to_string().contains("exceeded"),
+        "expected size limit error, got: {oom_err}"
+    );
+
+    // 5. Unix -pgid SIGKILL sweep terminates grandchild even after direct child exits cleanly on stdin EOF.
+    #[cfg(unix)]
+    {
+        let gc_tool = reg1.lookup("mcp__poolsrv__spawn_grandchild").unwrap();
+        let gc_res =
+            call_mcp_tool_with_pool(gc_tool, &json!({}), &transport, &pool, &cancel).unwrap();
+        let gc_val: Value = serde_json::from_str(&gc_res.text).unwrap();
+        let gc_pid = gc_val["grandchild_pid"].as_i64().unwrap() as i32;
+        assert_eq!(
+            unsafe { libc::kill(gc_pid, 0) },
+            0,
+            "grandchild must be alive while pooled server is alive"
+        );
+        pool.shutdown();
+        assert_eq!(pool.pooled_client_count(), 0);
+        assert!(
+            wait_pid_gone(gc_pid, Duration::from_secs(3)),
+            "grandchild process {gc_pid} leaked after pool shutdown / terminate_process_tree"
+        );
+    }
+
+    // 6. Idle TTL eviction cleanly terminates expired pooled processes.
+    let short_pool = StdioMcpPool::with_idle_ttl(Duration::from_millis(80));
+    let reg_ttl = McpRegistry::discover_with_pool(&agent_home, &transport, &short_pool, &cancel);
+    let who_ttl = reg_ttl.lookup("mcp__poolsrv__whoami").unwrap();
+    let ttl_out =
+        call_mcp_tool_with_pool(who_ttl, &json!({}), &transport, &short_pool, &cancel).unwrap();
+    #[cfg(unix)]
+    let ttl_pid = serde_json::from_str::<Value>(&ttl_out.text).unwrap()["pid"]
+        .as_i64()
+        .unwrap() as i32;
+    #[cfg(not(unix))]
+    let _ = ttl_out;
+    assert_eq!(short_pool.pooled_client_count(), 1);
+    thread::sleep(Duration::from_millis(120));
+    short_pool.prune_expired();
+    assert_eq!(short_pool.pooled_client_count(), 0);
+    assert_eq!(short_pool.cached_server_count(), 0);
+    #[cfg(unix)]
+    assert!(
+        wait_pid_gone(ttl_pid, Duration::from_secs(3)),
+        "idle-evicted MCP server {ttl_pid} must be terminated"
+    );
+
+    // 7. AgentRuntime::drop cleanly shuts down pooled stdio MCP child processes.
+    let s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"p_who","type":"function","function":{"name":"mcp__poolsrv__whoami","arguments":"{}"}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Checked MCP pid."},"finish_reason":"stop"}]}),
+    ]);
+    let llm = MockServer::start(vec![
+        MockHttpReply::ok("text/event-stream", s1),
+        MockHttpReply::ok("text/event-stream", s2),
+    ]);
+    let rt = open_runtime(&tmp, None);
+    let (tx, rx) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Check pool pid".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(tmp.0.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: llm.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .unwrap();
+    let mut rt_mcp_pid: Option<i32> = None;
+    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(10)) {
+        match ev {
+            AgentEvent::ToolDone { tool_run, .. } => {
+                if let Ok(v) = serde_json::from_str::<Value>(&tool_run.output_summary) {
+                    rt_mcp_pid = v["pid"].as_i64().map(|p| p as i32);
+                }
+            }
+            AgentEvent::TurnDone { .. } => break,
+            AgentEvent::Error { message, .. } => panic!("runtime error: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(rt.mcp_pool().pooled_client_count(), 1);
+    let rt_pid = rt_mcp_pid.expect("expected runtime MCP pid");
+    #[cfg(not(unix))]
+    let _ = rt_pid;
+    drop(rt);
+    #[cfg(unix)]
+    assert!(
+        wait_pid_gone(rt_pid, Duration::from_secs(3)),
+        "AgentRuntime::drop must terminate pooled MCP process {rt_pid}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. [P1 #6] Multi-turn Attachment Retention, Compaction Protocol/Cursor Fixes,
+//     Session Concurrency Mutex Guard & Real Error session_id
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p1_6_multiturn_attachments_compaction_invariants_and_session_guard() {
+    let tmp = TempDir::new("p1-6-compaction-guard");
+    let ws = tmp.0.join("ws");
+    fs::create_dir(&ws).unwrap();
+    let contract_path = ws.join("contract.md");
+    fs::write(&contract_path, "Clause 42: late fee is 5%.").unwrap();
+
+    // 1. Multi-turn attachment retention: Turn 1 attaches selected_text, selected_files, grounded_context;
+    //    Turn 2 omits attachments -> model MUST still receive all three from persisted context_json!
+    let rt = open_runtime(&tmp, None);
+    let t1_reply = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Understood contract context."},"finish_reason":"stop"}]}),
+    ]);
+    let t2_reply = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Penalty is 5% per Clause 42."},"finish_reason":"stop"}]}),
+    ]);
+    let llm = MockServer::start(vec![
+        MockHttpReply::ok("text/event-stream", t1_reply),
+        MockHttpReply::ok("text/event-stream", t2_reply),
+    ]);
+
+    let (tx1, rx1) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Review this contract".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: llm.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment {
+                    selected_text: Some("CLAUSE_42_EXCERPT_TOKEN".to_owned()),
+                    scope_dir: Some(ws.clone()),
+                    selected_files: vec![contract_path.clone()],
+                    rag_citations: Vec::new(),
+                    grounded_context: Some("GROUNDED_RAG_FACT_777".to_owned()),
+                    active_skill: None,
+                },
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx1.send(ev);
+            },
+        )
+        .unwrap();
+    let mut sid = None;
+    while let Ok(ev) = rx1.recv_timeout(Duration::from_secs(5)) {
+        if let AgentEvent::TurnDone { session_id, .. } = ev {
+            sid = session_id;
+            break;
+        }
+    }
+    let sid = sid.expect("turn 1 must create session");
+
+    let (tx2, rx2) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: Some(sid.clone()),
+                prompt: "What was the penalty?".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: llm.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx2.send(ev);
+            },
+        )
+        .unwrap();
+    while let Ok(ev) = rx2.recv_timeout(Duration::from_secs(5)) {
+        if matches!(ev, AgentEvent::TurnDone { .. }) {
+            break;
+        }
+    }
+    {
+        let reqs = llm.seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let turn2_turn1_user = reqs[1]["messages"][1]["content"]
+            .as_str()
+            .expect("turn 2 must carry restored turn 1 user message");
+        assert!(
+            turn2_turn1_user.contains("CLAUSE_42_EXCERPT_TOKEN"),
+            "turn 2 lost selected_text: {turn2_turn1_user}"
+        );
+        assert!(
+            turn2_turn1_user.contains("contract.md"),
+            "turn 2 lost selected_files: {turn2_turn1_user}"
+        );
+        assert!(
+            turn2_turn1_user.contains("GROUNDED_RAG_FACT_777"),
+            "turn 2 lost grounded_context: {turn2_turn1_user}"
+        );
+    }
+
+    // 2. Compaction Bug #1, #2, #3:
+    //    - Strict Anthropic user/assistant alternation (never index-0 assistant, never assistant+assistant).
+    //    - 2nd compaction inherits prior User Goals & Touched Paths.
+    //    - Exact DB seq cursor (`compacted_through_seq`) never skips uncompacted kept_tail messages.
+    let mut tracked = LiveHistory::new();
+    tracked.push(
+        ModelMessage::text("user", "Migrate billing engine to v2"),
+        Some(1),
+    );
+    let mut next_seq = 2i64;
+    for i in 0..8 {
+        tracked.push(
+            ModelMessage {
+                role: "assistant".to_owned(),
+                content: format!("Inspecting billing part {i}"),
+                tool_calls: vec![ToolCallSpec {
+                    id: format!("c1_{i}"),
+                    name: "read_file".to_owned(),
+                    arguments: json!({"path": format!("src/billing_{i}.rs")}).to_string(),
+                }],
+                tool_call_id: None,
+                images: Vec::new(),
+                thinking_blocks: Vec::new(),
+            },
+            Some(next_seq),
+        );
+        next_seq += 1;
+        tracked.push(
+            ModelMessage {
+                role: "tool".to_owned(),
+                content: format!("billing_{i} body: {}", "a".repeat(900)),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(format!("c1_{i}")),
+                images: Vec::new(),
+                thinking_blocks: Vec::new(),
+            },
+            Some(next_seq),
+        );
+        next_seq += 1;
+    }
+
+    let c1 = compact_live_history_tracked(&mut tracked, 3000).expect("1st compaction must trigger");
+    let through_1 = c1
+        .compacted_through_seq
+        .expect("1st compaction must record exact DB seq cursor");
+    // Verify EVERY kept_tail message has seq > through_1 (after checkpoint at index 0).
+    assert_eq!(
+        tracked.as_messages()[0].role,
+        "user",
+        "compacted history MUST start with user role"
+    );
+    for (msg, &seq_opt) in tracked
+        .as_messages()
+        .iter()
+        .skip(1)
+        .zip(tracked.seqs().iter().skip(1))
+    {
+        if let Some(s) = seq_opt {
+            assert!(
+                s > through_1,
+                "kept_tail message {:?} has seq {s} <= compacted_through_seq {through_1}",
+                msg.role
+            );
+        }
+    }
+    // Verify no consecutive identical roles (user+user or assistant+assistant).
+    for pair in tracked.as_messages().windows(2) {
+        assert!(
+            !(pair[0].role == "assistant" && pair[1].role == "assistant"),
+            "consecutive assistant messages forbidden after compaction"
+        );
+        assert!(
+            !(pair[0].role == "user" && pair[1].role == "user"),
+            "consecutive user messages forbidden after compaction"
+        );
+    }
+
+    // Now grow history again and trigger 2nd compaction: MUST inherit prior User Goal + Touched Paths!
+    for i in 0..8 {
+        tracked.push(
+            ModelMessage {
+                role: "assistant".to_owned(),
+                content: format!("Inspecting stripe part {i}"),
+                tool_calls: vec![ToolCallSpec {
+                    id: format!("c2_{i}"),
+                    name: "read_file".to_owned(),
+                    arguments: json!({"path": format!("src/stripe_{i}.rs")}).to_string(),
+                }],
+                tool_call_id: None,
+                images: Vec::new(),
+                thinking_blocks: Vec::new(),
+            },
+            Some(next_seq),
+        );
+        next_seq += 1;
+        tracked.push(
+            ModelMessage {
+                role: "tool".to_owned(),
+                content: format!("stripe_{i} body: {}", "b".repeat(900)),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(format!("c2_{i}")),
+                images: Vec::new(),
+                thinking_blocks: Vec::new(),
+            },
+            Some(next_seq),
+        );
+        next_seq += 1;
+    }
+    let c2 = compact_live_history_tracked(&mut tracked, 3000).expect("2nd compaction must trigger");
+    assert!(
+        c2.summary.contains("Migrate billing engine to v2"),
+        "2nd compaction lost User Goal: {}",
+        c2.summary
+    );
+    assert!(
+        c2.summary.contains("src/billing_0.rs"),
+        "2nd compaction lost earlier Touched Paths: {}",
+        c2.summary
+    );
+    assert!(
+        c2.summary.contains("src/stripe_0.rs"),
+        "2nd compaction missing newly Touched Paths: {}",
+        c2.summary
+    );
+    assert!(
+        c2.compacted_through_seq.unwrap() > through_1,
+        "2nd compaction cursor must advance strictly"
+    );
+
+    // End-to-end Anthropic reload after compaction: verify outbound Anthropic messages strictly alternate!
+    let sess_anth = rt
+        .store()
+        .create_session(
+            "Anthropic Compaction",
+            Some(&ws.to_string_lossy()),
+            Some("anth"),
+            Some("claude"),
+        )
+        .unwrap();
+    let _ = rt
+        .store()
+        .append_message(
+            &sess_anth.id,
+            "user",
+            "Initial goal for claude",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let tc1 = serde_json::to_string(&vec![ToolCallSpec {
+        id: "ta_1".to_owned(),
+        name: "read_file".to_owned(),
+        arguments: json!({"path": "a.rs"}).to_string(),
+    }])
+    .unwrap();
+    let _ = rt
+        .store()
+        .append_message(&sess_anth.id, "assistant", "", Some(&tc1), None, None, None)
+        .unwrap();
+    let t1_row = rt
+        .store()
+        .append_message(
+            &sess_anth.id,
+            "tool",
+            "old output",
+            None,
+            Some("ta_1"),
+            None,
+            None,
+        )
+        .unwrap();
+    // Persist compaction ending exactly at t1_row.seq, followed by an uncompacted assistant+tool turn!
+    let tc2 = serde_json::to_string(&vec![ToolCallSpec {
+        id: "ta_2".to_owned(),
+        name: "read_file".to_owned(),
+        arguments: json!({"path": "b.rs"}).to_string(),
+    }])
+    .unwrap();
+    let _ = rt
+        .store()
+        .append_message(&sess_anth.id, "assistant", "", Some(&tc2), None, None, None)
+        .unwrap();
+    let _ = rt
+        .store()
+        .append_message(
+            &sess_anth.id,
+            "tool",
+            "RECENT_UNCOMPACTED_OUTPUT_KEEP_ME",
+            None,
+            Some("ta_2"),
+            None,
+            None,
+        )
+        .unwrap();
+    let _ = rt
+        .store()
+        .append_message(
+            &sess_anth.id,
+            "compaction",
+            "[Lumen Context Checkpoint]\nUser Goal:\n- Initial goal for claude\nTouched Paths:\n- a.rs",
+            None,
+            None,
+            Some(&json!({"compacted_through_seq": t1_row.seq}).to_string()),
+            None,
+        )
+        .unwrap();
+
+    let detail_anth = rt.store().get_session(&sess_anth.id).unwrap().unwrap();
+    let built_anth = build_live_history(&detail_anth.messages, 20 * 1024);
+    assert!(
+        built_anth
+            .as_messages()
+            .iter()
+            .any(|m| m.content.contains("RECENT_UNCOMPACTED_OUTPUT_KEEP_ME")),
+        "reload MUST NOT skip uncompacted recent messages after compacted_through_seq"
+    );
+    let anth_reply = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Anthropic ok.\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned();
+    let anth_srv = MockServer::start(vec![MockHttpReply::ok("text/event-stream", anth_reply)]);
+    let (tx_a, rx_a) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: Some(sess_anth.id.clone()),
+                prompt: "Continue after compaction".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "anth".to_owned(),
+                    name: "Anthropic".to_owned(),
+                    base_url: anth_srv.base_url.clone(),
+                    model: "claude-test".to_owned(),
+                    api_key: Some("sk-ant".to_owned()),
+                    api_format: ProviderApiFormat::AnthropicMessages,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx_a.send(ev);
+            },
+        )
+        .unwrap();
+    while let Ok(ev) = rx_a.recv_timeout(Duration::from_secs(5)) {
+        if matches!(ev, AgentEvent::TurnDone { .. }) {
+            break;
+        }
+        if let AgentEvent::Error { message, .. } = ev {
+            panic!("anthropic compacted run failed: {message}");
+        }
+    }
+    {
+        let reqs = anth_srv.seen_requests.lock().unwrap();
+        let msgs = reqs[0]["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs[0]["role"],
+            json!("user"),
+            "Anthropic index 0 MUST be user"
+        );
+        for pair in msgs.windows(2) {
+            assert_ne!(
+                pair[0]["role"], pair[1]["role"],
+                "Anthropic messages MUST strictly alternate roles, got: {msgs:?}"
+            );
+        }
+    }
+
+    // 3. Per-session concurrency mutex guard + AgentEvent::Error carries real session_id!
+    let sess_lock = rt
+        .store()
+        .create_session(
+            "Lock Session",
+            Some(&ws.to_string_lossy()),
+            Some("local"),
+            Some("m"),
+        )
+        .unwrap();
+    let sess_other = rt
+        .store()
+        .create_session(
+            "Other Session",
+            Some(&ws.to_string_lossy()),
+            Some("local"),
+            Some("m"),
+        )
+        .unwrap();
+    let lock_s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"lk_1","type":"function","function":{"name":"write_file","arguments":json!({"path":"locked.txt","content":"v1"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let lock_s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Lock run done."},"finish_reason":"stop"}]}),
+    ]);
+    let other_s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Other session ok."},"finish_reason":"stop"}]}),
+    ]);
+    let lock_srv = MockServer::start(vec![
+        MockHttpReply::ok("text/event-stream", lock_s1),
+        MockHttpReply::ok("text/event-stream", lock_s2),
+    ]);
+    let other_srv = MockServer::start(vec![MockHttpReply::ok("text/event-stream", other_s1)]);
+
+    let (tx_l1, rx_l1) = mpsc::channel();
+    let run1_id = rt
+        .start_run(
+            RunRequest {
+                session_id: Some(sess_lock.id.clone()),
+                prompt: "Write locked.txt".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::Ask,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: lock_srv.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx_l1.send(ev);
+            },
+        )
+        .unwrap();
+
+    // Wait until run 1 blocks on ApprovalRequired so it is guaranteed active.
+    let mut appr_id = None;
+    while let Ok(ev) = rx_l1.recv_timeout(Duration::from_secs(5)) {
+        if let AgentEvent::ApprovalRequired { prompt } = ev {
+            appr_id = Some(prompt.approval_id);
+            break;
+        }
+    }
+    let appr_id = appr_id.expect("expected ApprovalRequired to hold run 1 open");
+
+    // Re-entering the SAME session_id MUST fail immediately!
+    let reenter_err = rt.start_run(
+        RunRequest {
+            session_id: Some(sess_lock.id.clone()),
+            prompt: "Concurrent conflicting turn".to_owned(),
+            mode: AgentRunMode::WorkspaceAgent,
+            approval_policy: ApprovalPolicy::AutoSafe,
+            thinking_level: ThinkingLevel::Auto,
+            workspace_dir: Some(ws.clone()),
+            provider: AgentProviderConfig {
+                id: "local".to_owned(),
+                name: "Local".to_owned(),
+                base_url: lock_srv.base_url.clone(),
+                model: "m".to_owned(),
+                api_key: None,
+                api_format: ProviderApiFormat::OpenAiChat,
+            },
+            context: ContextAttachment::default(),
+            max_steps: None,
+            locale: Some("en".to_owned()),
+        },
+        |_| {},
+    );
+    assert!(
+        reenter_err.is_err(),
+        "concurrent start_run on the same session_id MUST be rejected"
+    );
+
+    // A DIFFERENT session_id MUST succeed concurrently!
+    let (tx_o, rx_o) = mpsc::channel();
+    rt.start_run(
+        RunRequest {
+            session_id: Some(sess_other.id.clone()),
+            prompt: "Parallel other session".to_owned(),
+            mode: AgentRunMode::WorkspaceAgent,
+            approval_policy: ApprovalPolicy::AutoSafe,
+            thinking_level: ThinkingLevel::Auto,
+            workspace_dir: Some(ws.clone()),
+            provider: AgentProviderConfig {
+                id: "local".to_owned(),
+                name: "Local".to_owned(),
+                base_url: other_srv.base_url.clone(),
+                model: "m".to_owned(),
+                api_key: None,
+                api_format: ProviderApiFormat::OpenAiChat,
+            },
+            context: ContextAttachment::default(),
+            max_steps: None,
+            locale: Some("en".to_owned()),
+        },
+        move |ev| {
+            let _ = tx_o.send(ev);
+        },
+    )
+    .expect("concurrent run on different session_id must succeed");
+    while let Ok(ev) = rx_o.recv_timeout(Duration::from_secs(5)) {
+        if matches!(ev, AgentEvent::TurnDone { .. }) {
+            break;
+        }
+    }
+
+    // Release run 1 and wait for completion.
+    assert!(rt.submit_approval(&ApprovalSubmission {
+        run_id: run1_id,
+        approval_id: appr_id,
+        decision: ApprovalDecisionKind::AllowOnce,
+        note: None,
+    }));
+    while let Ok(ev) = rx_l1.recv_timeout(Duration::from_secs(5)) {
+        if matches!(ev, AgentEvent::TurnDone { .. }) {
+            break;
+        }
+    }
+
+    // Now that run 1 completed, a new run on sess_lock succeeds AND if it fails with HTTP 500,
+    // AgentEvent::Error MUST carry real `session_id: Some(sess_lock.id)`.
+    let err_srv = MockServer::start(vec![MockHttpReply::status(
+        500,
+        "application/json",
+        json!({"error": {"message": "upstream boom"}}).to_string(),
+    )]);
+    let (tx_e, rx_e) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: Some(sess_lock.id.clone()),
+                prompt: "Trigger error after unlock".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: err_srv.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx_e.send(ev);
+            },
+        )
+        .expect("session lock must be released once prior run finishes");
+    let mut err_sid = None;
+    while let Ok(ev) = rx_e.recv_timeout(Duration::from_secs(5)) {
+        if let AgentEvent::Error { session_id, .. } = ev {
+            err_sid = session_id;
+            break;
+        }
+    }
+    assert_eq!(
+        err_sid.as_deref(),
+        Some(sess_lock.id.as_str()),
+        "AgentEvent::Error MUST carry real session_id"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14. [P1 #7 + ROI #7] pdf_page SQL Fix + Multi-file Indexed Pre-assembly (<5ms)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p1_7_pdf_page_sql_and_multifile_preassembly_first_turn() {
+    let tmp = TempDir::new("p1-7-pdf-preassemble");
+    let ws = tmp.0.join("ws");
+    fs::create_dir(&ws).unwrap();
+
+    let spec_path = ws.join("spec.md");
+    let pdf_path = ws.join("annual_report.pdf");
+    let big_path = ws.join("big_notes.txt");
+    let env_path = ws.join(".env");
+    let placeholder_path = ws.join("cloud_doc.txt");
+
+    fs::write(
+        &spec_path,
+        "Lumen v0.11 architecture spec: zero cloud hydration.",
+    )
+    .unwrap();
+    // Write a minimal scanned-like PDF stub (no embedded text streams so direct PDF text extraction returns None).
+    fs::write(&pdf_path, b"%PDF-1.4\n%scanned stub\n%%EOF\n").unwrap();
+    fs::write(&big_path, "BIG_SECTION_LINE\n".repeat(800)).unwrap();
+    fs::write(&env_path, "SECRET_KEY=topsecret").unwrap();
+    fs::write(&placeholder_path, "CLOUD_STUB_CONTENT").unwrap();
+
+    let index_db = tmp.0.join("index.sqlite");
+    let scope = Scope {
+        roots: vec![ws.clone()],
+        documents: true,
+        ..Default::default()
+    };
+    scan(&index_db, &scope).unwrap();
+    let _ = lumen::index_content(&index_db, 32);
+
+    // Populate real `document` + `pdf_page(document_id, page, start_byte, end_byte)` rows in `index.sqlite`
+    // and mark `cloud_doc.txt` as `availability = 'placeholder'` to test strict cloud skipping!
+    {
+        let conn = rusqlite::Connection::open(&index_db).unwrap();
+        let pdf_item_id: i64 = conn
+            .query_row(
+                "SELECT id FROM item WHERE path = ?1",
+                [pdf_path.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let p1 = "Page 1 Executive Summary: Q1 growth accelerated.";
+        let p2 = "Page 2 Financial Metrics: PAGE_TWO_UNIQUE_METRIC_42.";
+        let p3 = "Page 3 Outlook: PAGE_THREE_ROADMAP_99.";
+        let full_body = format!("{p1}\n{p2}\n{p3}");
+        let s1 = 0i64;
+        let e1 = p1.len() as i64;
+        let s2 = (p1.len() + 1) as i64;
+        let e2 = s2 + p2.len() as i64;
+        let s3 = e2 + 1;
+        let e3 = full_body.len() as i64;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO document(id, body, normalized) VALUES(?1, ?2, ?3)",
+            rusqlite::params![pdf_item_id, full_body, full_body.to_lowercase()],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS pdf_page(document_id INTEGER NOT NULL, page INTEGER NOT NULL, start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, PRIMARY KEY(document_id, page))",
+            [],
+        )
+        .unwrap();
+        for (page, sb, eb) in [(1, s1, e1), (2, s2, e2), (3, s3, e3)] {
+            conn.execute(
+                "INSERT OR REPLACE INTO pdf_page(document_id, page, start_byte, end_byte) VALUES(?1, ?2, ?3, ?4)",
+                rusqlite::params![pdf_item_id, page, sb, eb],
+            )
+            .unwrap();
+        }
+        // Mark placeholder_path as cloud-only placeholder in index.sqlite.
+        conn.execute(
+            "UPDATE item SET availability = 'placeholder' WHERE path = ?1",
+            [placeholder_path.to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        // Ensure big_path is indexed too.
+        let big_item_id: i64 = conn
+            .query_row(
+                "SELECT id FROM item WHERE path = ?1",
+                [big_path.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let big_body = "BIG_SECTION_LINE\n".repeat(800);
+        conn.execute(
+            "INSERT OR REPLACE INTO document(id, body, normalized) VALUES(?1, ?2, ?3)",
+            rusqlite::params![big_item_id, big_body, big_body.to_lowercase()],
+        )
+        .unwrap();
+    }
+
+    // 1. Real SQLite regression test for `pdf_page` in `execute_read_file_with_index`:
+    let page2_out = execute_read_file_with_index(
+        Some(&index_db),
+        Some(&ws),
+        &json!({"path": "annual_report.pdf", "page": 2}),
+    )
+    .expect("read_file(path, page=2) must read indexed pdf_page span");
+    assert!(
+        page2_out.text.contains("PAGE_TWO_UNIQUE_METRIC_42"),
+        "missing page 2 text: {}",
+        page2_out.text
+    );
+    assert!(
+        !page2_out.text.contains("Page 1 Executive Summary"),
+        "page 2 slice must not include page 1 text: {}",
+        page2_out.text
+    );
+    assert!(page2_out.text.contains("pdf_pages=3 showing_page=2"));
+    let cit = page2_out.citation.expect("expected citation");
+    assert_eq!(cit.pdf_page, Some(2));
+    assert_eq!(cit.matched_by, "read_file_indexed_ocr");
+
+    // Out-of-range page must error clearly.
+    assert!(
+        execute_read_file_with_index(
+            Some(&index_db),
+            Some(&ws),
+            &json!({"path": "annual_report.pdf", "page": 99}),
+        )
+        .is_err()
+    );
+
+    // 2. Multi-file indexed pre-assembly (1..=5 files, skips blocked + placeholder, bounded <= 16 KiB, fast).
+    let t0 = Instant::now();
+    let pre = preassemble_indexed_selected_files(
+        Some(&index_db),
+        Some(&ws),
+        &[
+            spec_path.clone(),
+            pdf_path.clone(),
+            big_path.clone(),
+            env_path.clone(),
+            placeholder_path.clone(),
+        ],
+    )
+    .expect("expected preassembled selected files");
+    let pre_elapsed = t0.elapsed();
+    assert_eq!(
+        pre.file_count, 3,
+        "must include 3 valid resident files and skip .env + placeholder"
+    );
+    assert!(
+        pre.context_block.len() <= PREASSEMBLE_TOTAL_BYTES,
+        "preassembled block exceeded 16 KiB cap: {} bytes",
+        pre.context_block.len()
+    );
+    assert!(pre.context_block.contains("Lumen v0.11 architecture spec"));
+    assert!(pre.context_block.contains("[Page 1]"));
+    assert!(pre.context_block.contains("[Page 2]"));
+    assert!(pre.context_block.contains("PAGE_TWO_UNIQUE_METRIC_42"));
+    assert!(pre.context_block.contains("[truncated"));
+    assert!(!pre.context_block.contains("SECRET_KEY"));
+    assert!(!pre.context_block.contains("CLOUD_STUB_CONTENT"));
+    assert!(
+        pre_elapsed < Duration::from_millis(250),
+        "preassembly took unexpectedly long: {pre_elapsed:?}"
+    );
+
+    // More than 5 files -> skips pre-assembly (returns None).
+    let six_files = vec![
+        spec_path.clone(),
+        pdf_path.clone(),
+        big_path.clone(),
+        spec_path.clone(),
+        pdf_path.clone(),
+        big_path.clone(),
+    ];
+    assert!(
+        preassemble_indexed_selected_files(Some(&index_db), Some(&ws), &six_files).is_none(),
+        "preassembly must only activate for 1..=5 files"
+    );
+
+    // 3. End-to-end first-turn AgentRuntime pre-assembly + follow-up read_file(path, page=3) deep read!
+    let s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"deep_p3","type":"function","function":{"name":"read_file","arguments":json!({"path":"annual_report.pdf","page":3}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Combined spec and page 3 roadmap."},"finish_reason":"stop"}]}),
+    ]);
+    let srv = MockServer::start(vec![
+        MockHttpReply::ok("text/event-stream", s1),
+        MockHttpReply::ok("text/event-stream", s2),
+    ]);
+    let rt = open_runtime(&tmp, Some(index_db));
+    let (tx, rx) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Compare spec and annual report".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: srv.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment {
+                    selected_files: vec![spec_path, pdf_path],
+                    ..Default::default()
+                },
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .unwrap();
+    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+        if matches!(ev, AgentEvent::TurnDone { .. }) {
+            break;
+        }
+        if let AgentEvent::Error { message, .. } = ev {
+            panic!("preassembly run failed: {message}");
+        }
+    }
+    let reqs = srv.seen_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let first_user = reqs[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        first_user.contains("preassembled_selected_files"),
+        "turn 1 request must carry preassembled selected files: {first_user}"
+    );
+    assert!(first_user.contains("Lumen v0.11 architecture spec"));
+    assert!(first_user.contains("[Page 1]"));
+    assert!(first_user.contains("PAGE_TWO_UNIQUE_METRIC_42"));
+    let deep_tool_out = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .and_then(|m| m["content"].as_str())
+        .unwrap();
+    assert!(
+        deep_tool_out.contains("PAGE_THREE_ROADMAP_99"),
+        "read_file(path, page=3) deep read must work seamlessly: {deep_tool_out}"
+    );
 }

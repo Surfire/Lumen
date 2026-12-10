@@ -67,7 +67,12 @@ where
         cwd.display()
     );
 
-    let mut cmd = build_platform_shell(trimmed, cwd);
+    let mut cmd = if let Some(direct) = crate::agent::policy::parse_direct_readonly_command(trimmed)
+    {
+        build_direct_readonly_command(&direct, cwd)
+    } else {
+        build_platform_shell(trimmed, cwd)
+    };
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -223,6 +228,77 @@ where
     })
 }
 
+#[cfg(not(windows))]
+fn augmented_unix_path() -> String {
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    for dir in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        if !existing_path.split(':').any(|p| p == dir) {
+            parts.push(dir.to_owned());
+        }
+    }
+    if !existing_path.is_empty() {
+        parts.push(existing_path);
+    }
+    parts.join(":")
+}
+
+#[cfg(not(windows))]
+fn resolve_direct_program(program: &str, search_path: &str) -> std::path::PathBuf {
+    if program.contains('/') {
+        return std::path::PathBuf::from(program);
+    }
+    for dir in search_path.split(':').filter(|d| !d.is_empty()) {
+        let candidate = Path::new(dir).join(program);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    std::path::PathBuf::from(program)
+}
+
+fn build_direct_readonly_command(
+    direct: &crate::agent::policy::DirectReadonlyCommand,
+    cwd: &Path,
+) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new(&direct.program);
+        cmd.args(&direct.args)
+            .current_dir(cwd)
+            .creation_flags(CREATE_NO_WINDOW);
+        for (k, v) in &direct.env_overrides {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let search_path = augmented_unix_path();
+        let resolved = resolve_direct_program(&direct.program, &search_path);
+        let mut cmd = Command::new(resolved);
+        cmd.args(&direct.args)
+            .current_dir(cwd)
+            .env("PATH", search_path)
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+            .env("DEBIAN_FRONTEND", "noninteractive");
+        for (k, v) in &direct.env_overrides {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+}
+
 fn build_platform_shell(command: &str, cwd: &Path) -> Command {
     #[cfg(windows)]
     {
@@ -252,25 +328,7 @@ fn build_platform_shell(command: &str, cwd: &Path) -> Command {
         cmd.args(["-c", command]);
         cmd.current_dir(cwd);
         // Ensure standard Homebrew & user bin paths are visible even from GUI-launched .app bundles.
-        let existing_path = std::env::var("PATH").unwrap_or_default();
-        let mut parts: Vec<String> = Vec::new();
-        for dir in [
-            "/opt/homebrew/bin",
-            "/opt/homebrew/sbin",
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin",
-            "/usr/sbin",
-            "/sbin",
-        ] {
-            if !existing_path.split(':').any(|p| p == dir) {
-                parts.push(dir.to_owned());
-            }
-        }
-        if !existing_path.is_empty() {
-            parts.push(existing_path);
-        }
-        cmd.env("PATH", parts.join(":"));
+        cmd.env("PATH", augmented_unix_path());
         cmd.env("HOMEBREW_NO_AUTO_UPDATE", "1");
         cmd.env("DEBIAN_FRONTEND", "noninteractive");
         cmd
@@ -345,22 +403,32 @@ impl Utf8StreamDecoder {
 pub(crate) fn terminate_process_tree(pid: u32, child: &mut std::process::Child) {
     #[cfg(unix)]
     {
-        let pgid = -(pid as libc::pid_t);
-        unsafe {
-            let _ = libc::kill(pgid, libc::SIGTERM);
+        let pgid = i32::try_from(pid).ok().filter(|&p| p > 0).map(|p| -p);
+        if let Some(pg) = pgid {
+            unsafe {
+                let _ = libc::kill(pg, libc::SIGTERM);
+            }
         }
         let grace = Instant::now() + Duration::from_millis(800);
+        let mut child_reaped = false;
         while Instant::now() < grace {
             if let Ok(Some(_)) = child.try_wait() {
-                return;
+                child_reaped = true;
+                break;
             }
             thread::sleep(Duration::from_millis(25));
         }
-        unsafe {
-            let _ = libc::kill(pgid, libc::SIGKILL);
+        // Always sweep the entire process group with SIGKILL even after the direct child
+        // exits, so wrapper-spawned grandchildren (`npx`, `uvx`, subshells) never leak.
+        if let Some(pg) = pgid {
+            unsafe {
+                let _ = libc::kill(pg, libc::SIGKILL);
+            }
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        if !child_reaped {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
     #[cfg(not(unix))]
     {
@@ -430,6 +498,11 @@ pub(crate) mod win_job {
     }
 
     pub struct JobGuard(*mut c_void);
+
+    // SAFETY: Win32 Job Object HANDLEs are process-global kernel handles with no thread affinity;
+    // `JobGuard` owns the handle exclusively and only closes it once in `Drop`.
+    unsafe impl Send for JobGuard {}
+    unsafe impl Sync for JobGuard {}
 
     impl JobGuard {
         pub fn attach(child: &Child) -> Option<Self> {

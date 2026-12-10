@@ -79,6 +79,10 @@ pub struct HostCore {
     pub(super) last_transient_qa: Option<lumen::agent::types::TransientTurnSnapshot>,
     pub(super) pending_agent_session_id: Option<String>,
     pub(super) pending_agent_draft_prompt: Option<String>,
+    pub(super) show_generation: u64,
+    pub(super) context_stripped_in_show: bool,
+    pub(super) dialog_dismissed_in_show: bool,
+    pub(super) cold_selection_retried_in_show: bool,
 }
 
 impl HostCore {
@@ -269,6 +273,10 @@ impl HostCore {
             last_transient_qa: None,
             pending_agent_session_id: None,
             pending_agent_draft_prompt: None,
+            show_generation: 0,
+            context_stripped_in_show: false,
+            dialog_dismissed_in_show: false,
+            cold_selection_retried_in_show: false,
         };
         if !core.settings.onboarding_completed
             && (core.engine.cached_status().total_items > 0
@@ -741,12 +749,103 @@ impl HostCore {
         self.prepare_for_show_with_context(0, None)
     }
 
+    /// Instant (<1ms) panel show preparation: snapshots `foreground_hwnd`, bumps monotonic
+    /// `show_generation`, and skips synchronous UIA / Explorer / File Dialog COM probes so
+    /// `ShowWindow` and search-box focus happen immediately. Background probe results are merged
+    /// via [`Self::apply_async_show_probe`].
+    pub fn prepare_for_instant_show(
+        &mut self,
+        foreground_hwnd: isize,
+        immediate_context: Option<CapturedContext>,
+    ) -> (u64, Vec<HostEffect>) {
+        self.show_generation = self.show_generation.wrapping_add(1).max(1);
+        self.context_stripped_in_show = false;
+        self.dialog_dismissed_in_show = false;
+        self.cold_selection_retried_in_show = false;
+        self.last_foreground_hwnd = foreground_hwnd;
+        self.captured_context = immediate_context;
+        self.ai_card_open = false;
+        self.script_card_open = false;
+        self.active_dialog = None;
+        self.quick_switch_folders.clear();
+        self.refresh_results();
+        (
+            self.show_generation,
+            vec![self.state_update_effect(), HostEffect::ResizePanel],
+        )
+    }
+
+    /// Merges asynchronous foreground selection / Explorer / Quick Switch probe results for
+    /// `generation`, discarding stale results if the panel was hidden or re-opened since.
+    pub fn apply_async_show_probe(
+        &mut self,
+        generation: u64,
+        captured_context: Option<CapturedContext>,
+        active_dialog: Option<DialogContext>,
+        explorer_folders: Vec<QuickSwitchFolder>,
+    ) -> Vec<HostEffect> {
+        if generation != self.show_generation {
+            return Vec::new();
+        }
+        let mut changed = false;
+        if !self.context_stripped_in_show
+            && captured_context.is_some()
+            && self.captured_context != captured_context
+        {
+            self.captured_context = captured_context;
+            changed = true;
+        }
+        if !self.dialog_dismissed_in_show && active_dialog.is_some() {
+            let merged =
+                merge_quick_switch_folders(&self.settings.quick_switch_folders, explorer_folders);
+            if self.active_dialog != active_dialog || self.quick_switch_folders != merged {
+                self.active_dialog = active_dialog;
+                self.quick_switch_folders = merged;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Vec::new();
+        }
+        self.refresh_results();
+        vec![self.state_update_effect(), HostEffect::ResizePanel]
+    }
+
+    /// Applies an on-demand cold-wake selection retry triggered by an explicit selection action
+    /// (e.g., translate / Ask AI with empty prompt) when the passive fast probe returned empty.
+    pub fn apply_cold_selection_retry_for_ai(
+        &mut self,
+        generation: u64,
+        captured_context: Option<CapturedContext>,
+        mode: String,
+        text: String,
+        target_lang: Option<String>,
+    ) -> Vec<HostEffect> {
+        if generation != self.show_generation {
+            return Vec::new();
+        }
+        self.cold_selection_retried_in_show = true;
+        if !self.context_stripped_in_show && captured_context.is_some() {
+            self.captured_context = captured_context;
+            self.refresh_results();
+        }
+        let mut effects = self.handle_run_ai_prompt(mode, text, target_lang);
+        if self.captured_context.is_some() {
+            effects.insert(0, self.state_update_effect());
+        }
+        effects
+    }
+
     /// Captures foreground dialog, selection/clipboard context, and prepares the panel to show.
     pub fn prepare_for_show_with_context(
         &mut self,
         foreground_hwnd: isize,
         captured_context: Option<CapturedContext>,
     ) -> Vec<HostEffect> {
+        self.show_generation = self.show_generation.wrapping_add(1).max(1);
+        self.context_stripped_in_show = false;
+        self.dialog_dismissed_in_show = false;
+        self.cold_selection_retried_in_show = false;
         self.last_foreground_hwnd = foreground_hwnd;
         self.captured_context = captured_context;
         self.ai_card_open = false;
@@ -894,7 +993,7 @@ impl HostCore {
         let url = format!("{PREVIEW_ORIGIN}/{token}");
 
         if let Ok(reg) = self.preview_registry.lock()
-            && reg.get(&token).is_some()
+            && reg.has_entry_or_resident_file(&token)
         {
             view.image_data_uri = Some(url);
             return true;
@@ -928,14 +1027,15 @@ impl HostCore {
         {
             return false;
         }
-        let Ok(bytes) = fs::read(&path_candidate) else {
-            return false;
-        };
-        if bytes.is_empty() || bytes.len() > MAX_IMAGE_PNG_BYTES {
-            return false;
-        }
+        // Register the validated local resident file path reference only (zero eager fs::read on
+        // the Win32 main UI thread); WebView2 streams bytes on demand when `/res/cb-{id}` loads.
         if let Ok(mut reg) = self.preview_registry.lock() {
-            reg.insert(token, mime.to_string(), bytes);
+            reg.register_resident_file(
+                token,
+                mime.to_string(),
+                path_candidate,
+                MAX_IMAGE_PNG_BYTES,
+            );
             view.image_data_uri = Some(url);
             true
         } else {
@@ -943,7 +1043,9 @@ impl HostCore {
         }
     }
 
-    pub fn state_update_message(&self) -> HostToUi {
+    fn resolve_panel_mode_and_clipboard_items(
+        &self,
+    ) -> (&'static str, Vec<crate::protocol::ClipboardItemView>) {
         let clipboard_tail = if self.active_dialog.is_none() {
             if self.mode.as_deref() == Some("clipboard") {
                 Some(self.query.trim())
@@ -979,7 +1081,10 @@ impl HostCore {
                 }
             }
         }
-        let is_zh = self.is_zh();
+        (panel_mode, clipboard_items)
+    }
+
+    fn clone_results_with_virtual_icons(&self) -> Vec<ResultRow> {
         let mut results = self.results.clone();
         if let Ok(mut reg) = self.preview_registry.lock() {
             for row in &mut results {
@@ -991,6 +1096,33 @@ impl HostCore {
                 }
             }
         }
+        results
+    }
+
+    /// Lightweight hot-path message emitted on keystroke searches and Lane 2 results arrival,
+    /// avoiding cloning `captured_context` (up to 16 KiB) and `pinned_snippets` twice per keystroke.
+    pub fn results_update_message(&self) -> HostToUi {
+        let (panel_mode, clipboard_items) = self.resolve_panel_mode_and_clipboard_items();
+        let results = self.clone_results_with_virtual_icons();
+        HostToUi::ResultsUpdate {
+            query: self.query.clone(),
+            scope_stack: self.scope_stack.clone(),
+            results,
+            selected_index: self.selected_index,
+            panel_mode: panel_mode.to_string(),
+            show_onboarding: self.should_show_onboarding(),
+            clipboard_items,
+        }
+    }
+
+    pub(super) fn results_update_effect(&self) -> HostEffect {
+        HostEffect::SendToUi(self.results_update_message())
+    }
+
+    pub fn state_update_message(&self) -> HostToUi {
+        let (panel_mode, clipboard_items) = self.resolve_panel_mode_and_clipboard_items();
+        let is_zh = self.is_zh();
+        let results = self.clone_results_with_virtual_icons();
         HostToUi::StateUpdate {
             query: self.query.clone(),
             scope_stack: self.scope_stack.clone(),

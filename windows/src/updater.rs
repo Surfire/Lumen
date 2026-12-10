@@ -139,6 +139,8 @@ pub fn localize_updater_error(err: &str, is_zh: bool) -> String {
         "安装包 SHA-256 校验不匹配，已拒绝执行".to_string()
     } else if lower.contains("signature") {
         "更新签名校验失败，已拒绝使用".to_string()
+    } else if lower.contains("anti-rollback") || lower.contains("rollback") {
+        "检测到更新回滚或重放异常，已拒绝使用".to_string()
     } else if lower.contains("missing installer") {
         "找不到已下载的安装包".to_string()
     } else if lower.contains("symlinked")
@@ -815,6 +817,43 @@ pub fn validate_downloaded_installer(path: &Path, manifest: &WindowsReleaseManif
     verify_file_size_and_sha256(path, manifest.size, &manifest.sha256)
 }
 
+/// Persisted updater anti-rollback state (`highest_seen_seq`) stored in the private Lumen data directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct UpdaterAntiRollbackStore {
+    #[serde(default)]
+    highest_seen_seq: u64,
+}
+
+/// Returns the default path for persisted Windows updater anti-rollback state.
+pub fn default_updater_state_path() -> PathBuf {
+    crate::paths::lumen_data_dir().join("updater-state.json")
+}
+
+/// Loads the highest verified signed update envelope `seq` persisted at `path` (or `0` if absent).
+pub fn load_highest_seen_seq(path: &Path) -> u64 {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return 0;
+    };
+    serde_json::from_str::<UpdaterAntiRollbackStore>(&raw)
+        .map(|store| store.highest_seen_seq)
+        .unwrap_or(0)
+}
+
+/// Monotonically persists `highest_seen_seq = max(existing, seq)` to `path` atomically.
+pub fn save_highest_seen_seq(path: &Path, seq: u64) -> Result<u64> {
+    let existing = load_highest_seen_seq(path);
+    let next = existing.max(seq);
+    if next > existing || !path.exists() {
+        let store = UpdaterAntiRollbackStore {
+            highest_seen_seq: next,
+        };
+        let mut payload = serde_json::to_vec_pretty(&store)?;
+        payload.push(b'\n');
+        crate::security::write_private_atomic(path, &payload)?;
+    }
+    Ok(next)
+}
+
 /// Configuration for [`fetch_manifest_with_fallback`].
 #[derive(Clone, Debug)]
 pub struct ManifestFallbackConfig<'a> {
@@ -825,6 +864,9 @@ pub struct ManifestFallbackConfig<'a> {
     pub cdn_bases: &'a [&'a str],
     pub mirror_prefixes: &'a [&'a str],
     pub pubkey_x963: &'a [u8; 65],
+    pub current_version: &'a str,
+    pub current_build: &'a str,
+    pub highest_seen_seq: u64,
 }
 
 impl ManifestFallbackConfig<'static> {
@@ -838,32 +880,172 @@ impl ManifestFallbackConfig<'static> {
             cdn_bases: UPDATE_FEED_CDN_BASES,
             mirror_prefixes: DEFAULT_GITHUB_MIRROR_PREFIXES,
             pubkey_x963: &EMBEDDED_UPDATE_PUBKEY_X963,
+            current_version: env!("CARGO_PKG_VERSION"),
+            current_build: "0",
+            highest_seen_seq: 0,
         }
     }
 }
 
+fn to_domain_channel(channel: UpdateChannel) -> lumen_domain::update_envelope::UpdateChannel {
+    match channel {
+        UpdateChannel::Stable => lumen_domain::update_envelope::UpdateChannel::Stable,
+        UpdateChannel::Prerelease => lumen_domain::update_envelope::UpdateChannel::Prerelease,
+    }
+}
+
+fn validate_outer_envelope_metadata_binding(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    payload: &UpdatePayload,
+) -> Result<()> {
+    let payload_channel_str = match payload.channel {
+        lumen_domain::update_envelope::UpdateChannel::Stable => "stable",
+        lumen_domain::update_envelope::UpdateChannel::Prerelease => "prerelease",
+    };
+    for key in ["target_os", "platform"] {
+        if let Some(val) = obj.get(key) {
+            let s = val
+                .as_str()
+                .with_context(|| format!("envelope outer '{key}' must be a string"))?;
+            ensure!(
+                s.eq_ignore_ascii_case(&payload.platform) && s.eq_ignore_ascii_case("windows"),
+                "envelope outer '{key}' ('{s}') does not match signed payload platform ('{}')",
+                payload.platform
+            );
+        }
+    }
+    if let Some(val) = obj.get("channel") {
+        let s = val
+            .as_str()
+            .context("envelope outer 'channel' must be a string")?;
+        ensure!(
+            s.eq_ignore_ascii_case(payload_channel_str),
+            "envelope outer 'channel' ('{s}') does not match signed payload channel ('{payload_channel_str}')"
+        );
+    }
+    if let Some(val) = obj.get("seq") {
+        let outer_seq = val
+            .as_u64()
+            .context("envelope outer 'seq' must be an unsigned integer")?;
+        ensure!(
+            outer_seq == payload.seq,
+            "envelope outer 'seq' ({outer_seq}) does not match signed payload seq ({})",
+            payload.seq
+        );
+    }
+    if let Some(val) = obj.get("version") {
+        let s = val
+            .as_str()
+            .context("envelope outer 'version' must be a string")?;
+        ensure!(
+            s == payload.version,
+            "envelope outer 'version' ('{s}') does not match signed payload version ('{}')",
+            payload.version
+        );
+    }
+    if let Some(val) = obj.get("build") {
+        let s = val
+            .as_str()
+            .context("envelope outer 'build' must be a string")?;
+        ensure!(
+            s == payload.build,
+            "envelope outer 'build' ('{s}') does not match signed payload build ('{}')",
+            payload.build
+        );
+    }
+    Ok(())
+}
+
 fn try_decode_signed_envelope_manifest(
     bytes: &[u8],
-    allow_loopback_http: bool,
+    config: &ManifestFallbackConfig<'_>,
     require_pinned_release_url: bool,
-    pubkey_x963: &[u8; 65],
-) -> Option<Result<WindowsReleaseManifest>> {
-    let envelope: SignedUpdateEnvelope = serde_json::from_slice(bytes).ok()?;
-    let result = (|| -> Result<WindowsReleaseManifest> {
-        ensure!(
-            envelope.schema_version == lumen_domain::update_envelope::ENVELOPE_SCHEMA_VERSION,
-            "unsupported update envelope schema version {}",
-            envelope.schema_version
-        );
+) -> Option<Result<(WindowsReleaseManifest, u64)>> {
+    let raw_obj = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.as_object().cloned())?;
+    if !raw_obj.contains_key("payload_b64") && !raw_obj.contains_key("sig_p256_b64") {
+        return None;
+    }
+
+    let result = (|| -> Result<(WindowsReleaseManifest, u64)> {
+        let domain_channel = to_domain_channel(config.channel);
+        let state = AntiRollbackState {
+            current_version: config.current_version.to_string(),
+            current_build: config.current_build.to_string(),
+            installed_sha256: None,
+            last_accepted_seq: config.highest_seen_seq,
+            channel: domain_channel,
+            expected_platform: "windows".to_string(),
+            allow_loopback_urls: config.allow_loopback_http,
+        };
+
+        // Full cryptographic ECDSA P-256 verification + domain anti-rollback/platform/semver checks.
+        let decision = evaluate_signed_envelope(bytes, &state, config.pubkey_x963)?;
+
+        let envelope: SignedUpdateEnvelope =
+            serde_json::from_slice(bytes).context("invalid signed update envelope JSON")?;
         let payload_bytes =
             decode_base64_strict(&envelope.payload_b64).context("failed to decode payload_b64")?;
-        verify_p256_signature(&payload_bytes, &envelope.sig_p256_b64, pubkey_x963)
-            .context("signed update envelope failed ECDSA P-256 verification")?;
-        parse_release_manifest_with_policy(
-            &payload_bytes,
-            allow_loopback_http,
-            require_pinned_release_url,
-        )
+        let payload: UpdatePayload =
+            serde_json::from_slice(&payload_bytes).context("invalid update payload JSON")?;
+
+        // Bind any outer envelope metadata strictly to the cryptographically verified inner payload.
+        validate_outer_envelope_metadata_binding(&raw_obj, &payload)?;
+
+        // Enforce strict target_os and channel policy.
+        ensure!(
+            payload.platform.eq_ignore_ascii_case("windows"),
+            "update payload platform '{}' is not windows",
+            payload.platform
+        );
+        if config.channel == UpdateChannel::Stable {
+            ensure!(
+                payload.channel == lumen_domain::update_envelope::UpdateChannel::Stable,
+                "update payload channel mismatch: prerelease payload rejected on stable channel"
+            );
+            let parsed_ver = parse_semver(&payload.version)?;
+            ensure!(
+                !parsed_ver.is_prerelease(),
+                "prerelease version '{}' rejected on stable channel",
+                payload.version
+            );
+        }
+
+        // Enforce monotonic anti-rollback seq >= highest_seen_seq (aligned with lumen-domain & macOS:
+        // rejects seq < highest_seen_seq and version downgrades, while allowing idempotent re-checks
+        // of the current latest release with equal seq).
+        let decision_seq = match &decision {
+            UpdateDecision::Available { payload: p, .. } => p.seq,
+            UpdateDecision::UpToDate { seq, .. } => *seq,
+        };
+        ensure!(
+            decision_seq == payload.seq && payload.seq >= config.highest_seen_seq,
+            "anti-rollback violation: envelope seq {} < highest_seen_seq {}",
+            payload.seq,
+            config.highest_seen_seq
+        );
+
+        let parsed_url = validate_download_url(&payload.url, config.allow_loopback_http)
+            .context("manifest download URL failed security validation")?;
+        if require_pinned_release_url && (!config.allow_loopback_http || parsed_url.is_https) {
+            ensure!(
+                is_pinned_github_releases_url(&parsed_url.original),
+                "manifest download URL failed security validation: fallback manifest must pin to {GITHUB_RELEASES_URL_PREFIX}"
+            );
+        }
+        extract_safe_installer_filename(&parsed_url)?;
+
+        let manifest = WindowsReleaseManifest {
+            version: payload.version,
+            build: payload.build,
+            url: payload.url,
+            sha256: normalize_sha256_hex(&payload.sha256)
+                .context("manifest sha256 must be 64 hexadecimal characters")?,
+            size: payload.size,
+            notes: payload.notes,
+        };
+        Ok((manifest, payload.seq))
     })();
     Some(result)
 }
@@ -871,50 +1053,49 @@ fn try_decode_signed_envelope_manifest(
 fn try_fetch_signed_manifest<F>(
     manifest_url: &str,
     sig_url: &str,
-    allow_loopback_http: bool,
+    config: &ManifestFallbackConfig<'_>,
     require_pinned_release_url: bool,
-    pubkey_x963: &[u8; 65],
     fetch_bytes: &mut F,
-) -> Result<WindowsReleaseManifest>
+) -> Result<(WindowsReleaseManifest, Option<u64>)>
 where
     F: FnMut(&str, usize, bool) -> Result<Vec<u8>>,
 {
     let manifest_bytes = fetch_bytes(manifest_url, MAX_MANIFEST_BYTES, true)
         .with_context(|| format!("fetch signed manifest {manifest_url}"))?;
-    if let Some(envelope_res) = try_decode_signed_envelope_manifest(
-        &manifest_bytes,
-        allow_loopback_http,
-        require_pinned_release_url,
-        pubkey_x963,
-    ) {
+    if let Some(envelope_res) =
+        try_decode_signed_envelope_manifest(&manifest_bytes, config, require_pinned_release_url)
+    {
         return envelope_res
+            .map(|(manifest, seq)| (manifest, Some(seq)))
             .with_context(|| format!("invalid signed envelope from {manifest_url}"));
     }
     let sig_bytes = fetch_bytes(sig_url, MAX_SIGNATURE_BYTES, true)
         .with_context(|| format!("fetch signature {sig_url}"))?;
     let sig_str =
         std::str::from_utf8(&sig_bytes).context("detached signature is not valid UTF-8")?;
-    verify_p256_signature(&manifest_bytes, sig_str, pubkey_x963)
+    verify_p256_signature(&manifest_bytes, sig_str, config.pubkey_x963)
         .with_context(|| format!("signature verification failed for {manifest_url}"))?;
-    parse_release_manifest_with_policy(
+    let manifest = parse_release_manifest_with_policy(
         &manifest_bytes,
-        allow_loopback_http,
+        config.allow_loopback_http,
         require_pinned_release_url,
     )
-    .with_context(|| format!("invalid signed manifest from {manifest_url}"))
+    .with_context(|| format!("invalid signed manifest from {manifest_url}"))?;
+    Ok((manifest, None))
 }
 
 /// Fetches a Windows release manifest using direct GitHub first (enforcing ECDSA P-256 `.sig`
-/// or atomic [`SignedUpdateEnvelope`] verification), then signed `update-feed` CDN bases,
-/// and on the stable channel also signed GitHub mirrors resolved from signed `mirrors.json`
-/// before falling back to `config.mirror_prefixes`.
+/// or atomic [`SignedUpdateEnvelope`] verification with anti-rollback `seq` validation), then
+/// signed `update-feed` CDN bases, and on the stable channel also signed GitHub mirrors resolved
+/// from signed `mirrors.json` before falling back to `config.mirror_prefixes`.
 ///
 /// Returns `Ok(None)` only when the direct GitHub Releases API for prereleases succeeded with no
-/// eligible Windows manifest asset.
-pub fn fetch_manifest_with_fallback<F>(
+/// eligible Windows manifest asset. When an atomic signed envelope is verified, also returns its
+/// verified monotonic `seq` so the caller can persist `highest_seen_seq`.
+pub fn fetch_manifest_with_fallback_and_seq<F>(
     config: &ManifestFallbackConfig<'_>,
     mut fetch_bytes: F,
-) -> Result<Option<WindowsReleaseManifest>>
+) -> Result<Option<(WindowsReleaseManifest, Option<u64>)>>
 where
     F: FnMut(&str, usize, bool) -> Result<Vec<u8>>,
 {
@@ -925,13 +1106,12 @@ where
         match try_fetch_signed_manifest(
             config.direct_stable_url,
             &direct_sig_url,
-            config.allow_loopback_http,
+            config,
             false,
-            config.pubkey_x963,
             &mut fetch_bytes,
         ) {
-            Ok(manifest) => return Ok(Some(manifest)),
-            Err(err) => errors.push(format!("direct: {err}")),
+            Ok(verified) => return Ok(Some(verified)),
+            Err(err) => errors.push(format!("direct: {err:#}")),
         }
 
         for base in config.cdn_bases {
@@ -943,16 +1123,10 @@ where
             };
             let manifest_url = format!("{normalized_base}windows-stable.json");
             let sig_url = format!("{normalized_base}windows-stable.json.sig");
-            match try_fetch_signed_manifest(
-                &manifest_url,
-                &sig_url,
-                config.allow_loopback_http,
-                true,
-                config.pubkey_x963,
-                &mut fetch_bytes,
-            ) {
-                Ok(manifest) => return Ok(Some(manifest)),
-                Err(err) => errors.push(format!("cdn({trimmed_base}): {err}")),
+            match try_fetch_signed_manifest(&manifest_url, &sig_url, config, true, &mut fetch_bytes)
+            {
+                Ok(verified) => return Ok(Some(verified)),
+                Err(err) => errors.push(format!("cdn({trimmed_base}): {err:#}")),
             }
         }
 
@@ -977,16 +1151,10 @@ where
             };
             let manifest_url = format!("{prefix}{}", config.direct_stable_url);
             let sig_url = format!("{prefix}{}.sig", config.direct_stable_url);
-            match try_fetch_signed_manifest(
-                &manifest_url,
-                &sig_url,
-                config.allow_loopback_http,
-                true,
-                config.pubkey_x963,
-                &mut fetch_bytes,
-            ) {
-                Ok(manifest) => return Ok(Some(manifest)),
-                Err(err) => errors.push(format!("mirror({prefix}): {err}")),
+            match try_fetch_signed_manifest(&manifest_url, &sig_url, config, true, &mut fetch_bytes)
+            {
+                Ok(verified) => return Ok(Some(verified)),
+                Err(err) => errors.push(format!("mirror({prefix}): {err:#}")),
             }
         }
 
@@ -1009,13 +1177,12 @@ where
             match try_fetch_signed_manifest(
                 &manifest_url,
                 &sig_url,
-                config.allow_loopback_http,
+                config,
                 false,
-                config.pubkey_x963,
                 &mut fetch_bytes,
             ) {
-                Ok(manifest) => return Ok(Some(manifest)),
-                Err(err) => errors.push(format!("direct-manifest: {err}")),
+                Ok(verified) => return Ok(Some(verified)),
+                Err(err) => errors.push(format!("direct-manifest: {err:#}")),
             }
         }
         Ok(None) => return Ok(None),
@@ -1031,16 +1198,9 @@ where
         };
         let manifest_url = format!("{normalized_base}windows-prerelease.json");
         let sig_url = format!("{normalized_base}windows-prerelease.json.sig");
-        match try_fetch_signed_manifest(
-            &manifest_url,
-            &sig_url,
-            config.allow_loopback_http,
-            true,
-            config.pubkey_x963,
-            &mut fetch_bytes,
-        ) {
-            Ok(manifest) => return Ok(Some(manifest)),
-            Err(err) => errors.push(format!("cdn({trimmed_base}): {err}")),
+        match try_fetch_signed_manifest(&manifest_url, &sig_url, config, true, &mut fetch_bytes) {
+            Ok(verified) => return Ok(Some(verified)),
+            Err(err) => errors.push(format!("cdn({trimmed_base}): {err:#}")),
         }
     }
 
@@ -1048,6 +1208,20 @@ where
         "all prerelease update sources failed: {}",
         errors.join("; ")
     )
+}
+
+/// Fetches a Windows release manifest using direct GitHub first (enforcing ECDSA P-256 `.sig`
+/// or atomic [`SignedUpdateEnvelope`] verification), then signed `update-feed` CDN bases,
+/// and on the stable channel also signed GitHub mirrors resolved from signed `mirrors.json`
+/// before falling back to `config.mirror_prefixes`.
+pub fn fetch_manifest_with_fallback<F>(
+    config: &ManifestFallbackConfig<'_>,
+    fetch_bytes: F,
+) -> Result<Option<WindowsReleaseManifest>>
+where
+    F: FnMut(&str, usize, bool) -> Result<Vec<u8>>,
+{
+    Ok(fetch_manifest_with_fallback_and_seq(config, fetch_bytes)?.map(|(m, _)| m))
 }
 
 fn fetch_bytes_via_winhttp(
@@ -1066,21 +1240,78 @@ fn fetch_bytes_via_winhttp(
     winhttp_download_bytes_with_timeouts(&parsed, max_bytes, cancel, allow_loopback_http, timeouts)
 }
 
-fn fetch_and_evaluate_manifest(
-    url: &str,
+fn check_for_updates_with_state_and_fetcher<F>(
+    feed_override: Option<&str>,
     current_version: &str,
     channel: UpdateChannel,
-    cancel: &AtomicBool,
     allow_loopback_http: bool,
-) -> UpdateCheckOutcome {
-    match fetch_bytes_via_winhttp(url, MAX_MANIFEST_BYTES, cancel, allow_loopback_http, false) {
-        Ok(bytes) => evaluate_manifest_bytes_for_channel(
-            &bytes,
-            current_version,
-            channel,
-            allow_loopback_http,
-        ),
-        Err(err) => UpdateCheckOutcome::Error(err.to_string()),
+    pubkey_x963: &[u8; 65],
+    state_path: &Path,
+    mut fetch_bytes: F,
+) -> UpdateCheckOutcome
+where
+    F: FnMut(&str, usize, bool) -> Result<Vec<u8>>,
+{
+    if let Err(err) = parse_semver(current_version) {
+        return UpdateCheckOutcome::Error(format!("invalid current version: {err}"));
+    }
+
+    let highest_seen_seq = load_highest_seen_seq(state_path);
+    let config = ManifestFallbackConfig {
+        channel,
+        allow_loopback_http,
+        direct_stable_url: DEFAULT_UPDATE_FEED_URL,
+        direct_releases_api_url: DEFAULT_RELEASES_API_URL,
+        cdn_bases: UPDATE_FEED_CDN_BASES,
+        mirror_prefixes: DEFAULT_GITHUB_MIRROR_PREFIXES,
+        pubkey_x963,
+        current_version,
+        current_build: "0",
+        highest_seen_seq,
+    };
+
+    if let Some(url) = feed_override {
+        let parsed = match validate_download_url(url, allow_loopback_http) {
+            Ok(p) => p,
+            Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
+        };
+        // Unsigned feed overrides are strictly restricted to explicit loopback HTTP test URLs.
+        if allow_loopback_http && !parsed.is_https {
+            return match fetch_bytes(url, MAX_MANIFEST_BYTES, false) {
+                Ok(bytes) => evaluate_manifest_bytes_for_channel(
+                    &bytes,
+                    current_version,
+                    channel,
+                    allow_loopback_http,
+                ),
+                Err(err) => UpdateCheckOutcome::Error(err.to_string()),
+            };
+        }
+        // Production / non-loopback feed_override MUST pass ECDSA P-256 signature & anti-rollback verification.
+        let sig_url = format!("{url}.sig");
+        return match try_fetch_signed_manifest(url, &sig_url, &config, true, &mut fetch_bytes) {
+            Ok((manifest, accepted_seq)) => {
+                if let Some(seq) = accepted_seq {
+                    let _ = save_highest_seen_seq(state_path, seq);
+                }
+                evaluate_parsed_manifest_for_channel(manifest, current_version, channel)
+            }
+            Err(err) => UpdateCheckOutcome::Error(format!("{err:#}")),
+        };
+    }
+
+    match fetch_manifest_with_fallback_and_seq(&config, fetch_bytes) {
+        Ok(Some((manifest, accepted_seq))) => {
+            if let Some(seq) = accepted_seq {
+                let _ = save_highest_seen_seq(state_path, seq);
+            }
+            evaluate_parsed_manifest_for_channel(manifest, current_version, channel)
+        }
+        Ok(None) => UpdateCheckOutcome::UpToDate {
+            current: current_version.to_string(),
+            latest: current_version.to_string(),
+        },
+        Err(err) => UpdateCheckOutcome::Error(format!("{err:#}")),
     }
 }
 
@@ -1111,33 +1342,19 @@ pub fn check_for_updates_for_channel(
     channel: UpdateChannel,
     allow_loopback_http: bool,
 ) -> UpdateCheckOutcome {
-    if let Err(err) = parse_semver(current_version) {
-        return UpdateCheckOutcome::Error(format!("invalid current version: {err}"));
-    }
     let cancel = AtomicBool::new(false);
-    if let Some(url) = feed_override {
-        return fetch_and_evaluate_manifest(
-            url,
-            current_version,
-            channel,
-            &cancel,
-            allow_loopback_http,
-        );
-    }
-
-    let config = ManifestFallbackConfig::default_for_channel(channel, allow_loopback_http);
-    match fetch_manifest_with_fallback(&config, |url, max_bytes, fast_probe| {
-        fetch_bytes_via_winhttp(url, max_bytes, &cancel, allow_loopback_http, fast_probe)
-    }) {
-        Ok(Some(manifest)) => {
-            evaluate_parsed_manifest_for_channel(manifest, current_version, channel)
-        }
-        Ok(None) => UpdateCheckOutcome::UpToDate {
-            current: current_version.to_string(),
-            latest: current_version.to_string(),
+    let state_path = default_updater_state_path();
+    check_for_updates_with_state_and_fetcher(
+        feed_override,
+        current_version,
+        channel,
+        allow_loopback_http,
+        &EMBEDDED_UPDATE_PUBKEY_X963,
+        &state_path,
+        |url, max_bytes, fast_probe| {
+            fetch_bytes_via_winhttp(url, max_bytes, &cancel, allow_loopback_http, fast_probe)
         },
-        Err(err) => UpdateCheckOutcome::Error(err.to_string()),
-    }
+    )
 }
 
 fn fetch_verified_mirrors_with_fetcher<F>(
@@ -2132,6 +2349,9 @@ mod tests {
             cdn_bases: &cdn_bases,
             mirror_prefixes: &mirrors,
             pubkey_x963: &TEST_P256_PUBKEY_X963,
+            current_version: "1.0.0",
+            current_build: "100",
+            highest_seen_seq: 0,
         };
 
         // Case 1: Direct fails; CDN1 missing .sig; CDN2 tampered sig; CDN3 valid signed manifest.
@@ -2218,6 +2438,9 @@ mod tests {
             cdn_bases: &cdn_bases,
             mirror_prefixes: DEFAULT_GITHUB_MIRROR_PREFIXES,
             pubkey_x963: &TEST_P256_PUBKEY_X963,
+            current_version: "1.0.0",
+            current_build: "100",
+            highest_seen_seq: 0,
         };
 
         // Direct Releases API rate-limited (HTTP 403) -> CDN1 tampered -> CDN2 valid signed prerelease.
@@ -2459,6 +2682,9 @@ mod tests {
             cdn_bases: &cdn_bases,
             mirror_prefixes: &fallback_mirrors,
             pubkey_x963: &TEST_P256_PUBKEY_X963,
+            current_version: "1.0.0",
+            current_build: "100",
+            highest_seen_seq: 0,
         };
 
         // Direct GitHub returns unsigned manifest (missing .sig) -> rejected, falls back to CDN ->
@@ -2490,22 +2716,404 @@ mod tests {
         assert!(saw_dynamic_mirror);
         assert_eq!(manifest.version, "1.2.0");
 
-        // Atomic SignedUpdateEnvelope decoded transparently on direct endpoint (no extra .sig fetch!).
+        // Atomic SignedUpdateEnvelope decoded transparently via evaluate_signed_envelope (no extra .sig fetch!).
+        let env_cfg = ManifestFallbackConfig {
+            pubkey_x963: &TEST_ENVELOPE_PUBKEY_X963,
+            ..cfg.clone()
+        };
         let envelope_json = serde_json::to_vec(&SignedUpdateEnvelope {
             schema_version: 1,
-            payload_b64: crate::apps::base64_encode(TEST_SIGNED_STABLE_MANIFEST),
-            sig_p256_b64: TEST_SIGNED_STABLE_SIG_B64.to_string(),
+            payload_b64: crate::apps::base64_encode(TEST_ENV_WIN_STABLE_SEQ10_PAYLOAD),
+            sig_p256_b64: TEST_ENV_WIN_STABLE_SEQ10_SIG_B64.to_string(),
         })
         .unwrap();
-        let envelope_manifest = fetch_manifest_with_fallback(&cfg, |url, _, _| {
-            assert_eq!(
-                url, DEFAULT_UPDATE_FEED_URL,
-                "atomic envelope needs no separate .sig request"
-            );
-            Ok(envelope_json.clone())
-        })
-        .expect("atomic envelope verified")
-        .expect("manifest");
+        let (envelope_manifest, envelope_seq) =
+            fetch_manifest_with_fallback_and_seq(&env_cfg, |url, _, _| {
+                assert_eq!(
+                    url, DEFAULT_UPDATE_FEED_URL,
+                    "atomic envelope needs no separate .sig request"
+                );
+                Ok(envelope_json.clone())
+            })
+            .expect("atomic envelope verified")
+            .expect("manifest");
         assert_eq!(envelope_manifest.version, "1.2.0");
+        assert_eq!(envelope_seq, Some(10));
+    }
+
+    const TEST_ENVELOPE_PUBKEY_X963: [u8; 65] = [
+        0x04, 0x2e, 0xde, 0x7e, 0xe2, 0x3f, 0x01, 0x68, 0x81, 0x49, 0x65, 0xcd, 0x1d, 0x77, 0x9f,
+        0xdd, 0x12, 0x94, 0xd3, 0xa8, 0xfd, 0xcb, 0xaf, 0xcc, 0x21, 0x92, 0xab, 0x10, 0x1b, 0x5c,
+        0x45, 0xb7, 0xf0, 0xd0, 0x3f, 0x7e, 0x37, 0x03, 0xb8, 0x59, 0x18, 0xe9, 0xe5, 0x1a, 0xda,
+        0x40, 0x7c, 0xaf, 0x94, 0x0b, 0xe5, 0x13, 0xc2, 0x39, 0xf1, 0x35, 0xa2, 0xe0, 0xbe, 0x88,
+        0x37, 0xe6, 0x49, 0x0b, 0xb1,
+    ];
+    const TEST_ENV_WIN_STABLE_SEQ10_PAYLOAD: &[u8] = br#"{"version":"1.2.0","build":"120","channel":"stable","platform":"windows","seq":10,"published_at":"2026-12-08T12:00:00Z","url":"https://github.com/Surfire/Lumen/releases/download/v1.2.0/Lumen-1.2.0-win64-setup.exe","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","size":1048576,"notes":"Signed envelope v1.2.0"}"#;
+    const TEST_ENV_WIN_STABLE_SEQ10_SIG_B64: &str =
+        "+FHUwxhlpvw78xYRi3vMpEpF/VVg333dwYSRcq+0/ObV3s8tMwh+ibYDcVThi/4KWZYQ+ZyocImW/sJBtmKNtw==";
+    const TEST_ENV_WIN_STABLE_SEQ11_PAYLOAD: &[u8] = br#"{"version":"1.3.0","build":"130","channel":"stable","platform":"windows","seq":11,"published_at":"2026-12-09T12:00:00Z","url":"https://github.com/Surfire/Lumen/releases/download/v1.3.0/Lumen-1.3.0-win64-setup.exe","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","size":1048576,"notes":"Signed envelope v1.3.0"}"#;
+    const TEST_ENV_WIN_STABLE_SEQ11_SIG_B64: &str =
+        "I9TSoIUTlekUGa+uhOhQzxQbOOpxD+ZRxC5/WAyR3PYOQnZVrOvuNq6kMqKVHBzIiMP2icNxr5NHGltAlCywKQ==";
+    const TEST_ENV_MACOS_WRONG_OS_PAYLOAD: &[u8] = br#"{"version":"1.5.0","build":"150","channel":"stable","platform":"macos","seq":20,"published_at":"2026-12-09T12:00:00Z","url":"https://github.com/Surfire/Lumen/releases/download/v1.5.0/Lumen-1.5.0-macos.dmg","sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","size":1048576,"notes":"Wrong OS"}"#;
+    const TEST_ENV_MACOS_WRONG_OS_SIG_B64: &str =
+        "qyK7xfVZEaCglEtFhJtL4ffGlrFXWZk4/oH+T5SajCpGdodmtitSxeAgGuZfe1gC733FmJSgJCFYpA9/wnUPvQ==";
+    const TEST_ENV_WIN_PRERELEASE_SEQ21_PAYLOAD: &[u8] = br#"{"version":"1.4.0-rc.1","build":"140","channel":"prerelease","platform":"windows","seq":21,"published_at":"2026-12-09T12:00:00Z","url":"https://github.com/Surfire/Lumen/releases/download/v1.4.0-rc.1/Lumen-1.4.0-rc.1-win64-setup.exe","sha256":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","size":2097152,"notes":"Prerelease envelope"}"#;
+    const TEST_ENV_WIN_PRERELEASE_SEQ21_SIG_B64: &str =
+        "XcQlMnbJC4oa7pVrzXp9ZQkfHair2DZsqMhHPCyByYDuCaodgKfTFqVcXOPEtL7pU+VkEPuBYI6npZkA33qwow==";
+    const TEST_ENV_WIN_DOWNGRADE_SEQ22_PAYLOAD: &[u8] = br#"{"version":"0.9.0","build":"90","channel":"stable","platform":"windows","seq":22,"published_at":"2026-12-09T12:00:00Z","url":"https://github.com/Surfire/Lumen/releases/download/v0.9.0/Lumen-0.9.0-win64-setup.exe","sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","size":1048576,"notes":"Downgrade attack"}"#;
+    const TEST_ENV_WIN_DOWNGRADE_SEQ22_SIG_B64: &str =
+        "oGK1U2FebQB/EWweqJtNOwJEAHuPTS+DktFvnoMhY3Ae1uz8gS0wRKXNLZgY9HCf4wQvYrVlhXNgQH6boufqwg==";
+
+    fn make_envelope_bytes(payload: &[u8], sig_b64: &str) -> Vec<u8> {
+        serde_json::to_vec(&SignedUpdateEnvelope {
+            schema_version: 1,
+            payload_b64: crate::apps::base64_encode(payload),
+            sig_p256_b64: sig_b64.to_string(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn signed_envelope_enforces_anti_rollback_target_os_channel_and_metadata_binding() {
+        let dir = unique_temp_dir("anti-rollback");
+        fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("updater-state.json");
+        assert_eq!(load_highest_seen_seq(&state_path), 0);
+
+        let seq10 = make_envelope_bytes(
+            TEST_ENV_WIN_STABLE_SEQ10_PAYLOAD,
+            TEST_ENV_WIN_STABLE_SEQ10_SIG_B64,
+        );
+        let seq11 = make_envelope_bytes(
+            TEST_ENV_WIN_STABLE_SEQ11_PAYLOAD,
+            TEST_ENV_WIN_STABLE_SEQ11_SIG_B64,
+        );
+
+        // 1) Initial check with seq=10 > 0 succeeds and persists highest_seen_seq=10.
+        let outcome1 = check_for_updates_with_state_and_fetcher(
+            None,
+            "1.0.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(seq10.clone())
+                } else {
+                    anyhow::bail!("unexpected fallback {url}")
+                }
+            },
+        );
+        assert!(
+            matches!(outcome1, UpdateCheckOutcome::Available(ref m) if m.version == "1.2.0"),
+            "expected Available(1.2.0), got {outcome1:?}"
+        );
+        assert_eq!(load_highest_seen_seq(&state_path), 10);
+
+        // 2) Re-checking the same latest release (equal seq 10 == 10) is idempotent:
+        //    returns Available when user is still on 1.0.0, and UpToDate once on 1.2.0.
+        let recheck_available = check_for_updates_with_state_and_fetcher(
+            None,
+            "1.0.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(seq10.clone())
+                } else {
+                    anyhow::bail!("unexpected fallback {url}")
+                }
+            },
+        );
+        assert!(
+            matches!(recheck_available, UpdateCheckOutcome::Available(ref m) if m.version == "1.2.0"),
+            "equal seq re-check for older installed version must remain Available, got {recheck_available:?}"
+        );
+        let recheck_up_to_date = check_for_updates_with_state_and_fetcher(
+            None,
+            "1.2.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(seq10.clone())
+                } else {
+                    anyhow::bail!("unexpected fallback {url}")
+                }
+            },
+        );
+        assert!(
+            matches!(
+                recheck_up_to_date,
+                UpdateCheckOutcome::UpToDate { ref current, ref latest }
+                    if current == "1.2.0" && latest == "1.2.0"
+            ),
+            "equal seq re-check when already on latest version must return UpToDate, got {recheck_up_to_date:?}"
+        );
+        assert_eq!(load_highest_seen_seq(&state_path), 10);
+
+        // 3) Advance to seq=11 succeeds and persists highest_seen_seq=11.
+        let outcome2 = check_for_updates_with_state_and_fetcher(
+            None,
+            "1.0.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(seq11.clone())
+                } else {
+                    anyhow::bail!("unexpected fallback {url}")
+                }
+            },
+        );
+        assert!(
+            matches!(outcome2, UpdateCheckOutcome::Available(ref m) if m.version == "1.3.0"),
+            "expected Available(1.3.0), got {outcome2:?}"
+        );
+        assert_eq!(load_highest_seen_seq(&state_path), 11);
+
+        // 4) Downgrade replay attack with lower seq (10 < 11) is HARD REJECTED.
+        let rollback_lt = check_for_updates_with_state_and_fetcher(
+            None,
+            "1.0.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(seq10.clone())
+                } else {
+                    anyhow::bail!("fallback blocked")
+                }
+            },
+        );
+        assert!(
+            matches!(rollback_lt, UpdateCheckOutcome::Error(ref e) if e.contains("anti-rollback")),
+            "lower seq rollback must be hard-rejected, got {rollback_lt:?}"
+        );
+        assert_eq!(load_highest_seen_seq(&state_path), 11);
+
+        // 5) Signed envelope for wrong target_os (macos) is HARD REJECTED.
+        let wrong_os = make_envelope_bytes(
+            TEST_ENV_MACOS_WRONG_OS_PAYLOAD,
+            TEST_ENV_MACOS_WRONG_OS_SIG_B64,
+        );
+        let wrong_os_outcome = check_for_updates_with_state_and_fetcher(
+            None,
+            "1.0.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(wrong_os.clone())
+                } else {
+                    anyhow::bail!("fallback blocked")
+                }
+            },
+        );
+        assert!(
+            matches!(wrong_os_outcome, UpdateCheckOutcome::Error(ref e) if e.contains("platform")),
+            "macos envelope must be rejected on windows, got {wrong_os_outcome:?}"
+        );
+
+        // 6) Signed prerelease envelope on Stable channel is HARD REJECTED.
+        let prerelease_env = make_envelope_bytes(
+            TEST_ENV_WIN_PRERELEASE_SEQ21_PAYLOAD,
+            TEST_ENV_WIN_PRERELEASE_SEQ21_SIG_B64,
+        );
+        let wrong_chan_outcome = check_for_updates_with_state_and_fetcher(
+            None,
+            "1.0.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(prerelease_env.clone())
+                } else {
+                    anyhow::bail!("fallback blocked")
+                }
+            },
+        );
+        assert!(
+            matches!(wrong_chan_outcome, UpdateCheckOutcome::Error(ref e) if e.contains("channel")),
+            "prerelease envelope on stable channel must be rejected, got {wrong_chan_outcome:?}"
+        );
+
+        // 7) Signed version downgrade (0.9.0 < current 1.0.0) even with higher seq=22 is HARD REJECTED.
+        let downgrade_env = make_envelope_bytes(
+            TEST_ENV_WIN_DOWNGRADE_SEQ22_PAYLOAD,
+            TEST_ENV_WIN_DOWNGRADE_SEQ22_SIG_B64,
+        );
+        let downgrade_outcome = check_for_updates_with_state_and_fetcher(
+            None,
+            "1.0.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(downgrade_env.clone())
+                } else {
+                    anyhow::bail!("fallback blocked")
+                }
+            },
+        );
+        assert!(
+            matches!(downgrade_outcome, UpdateCheckOutcome::Error(ref e) if e.contains("anti-rollback")),
+            "version downgrade must be rejected, got {downgrade_outcome:?}"
+        );
+
+        // 8) Tampered outer metadata (outer seq/target_os/channel disagrees with signed inner payload)
+        //    is HARD REJECTED.
+        let mut tampered_outer: serde_json::Value = serde_json::from_slice(&seq11).unwrap();
+        tampered_outer["target_os"] = serde_json::json!("linux");
+        let tampered_outer_bytes = serde_json::to_vec(&tampered_outer).unwrap();
+        let fresh_state = dir.join("fresh-state.json");
+        let tampered_outer_outcome = check_for_updates_with_state_and_fetcher(
+            None,
+            "1.0.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &fresh_state,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(tampered_outer_bytes.clone())
+                } else {
+                    anyhow::bail!("fallback blocked")
+                }
+            },
+        );
+        assert!(
+            matches!(tampered_outer_outcome, UpdateCheckOutcome::Error(ref e) if e.contains("target_os")),
+            "tampered outer metadata must be rejected, got {tampered_outer_outcome:?}"
+        );
+
+        // 9) Tampered inner payload bytes (signature mismatch) is HARD REJECTED.
+        let mut tampered_payload = TEST_ENV_WIN_STABLE_SEQ11_PAYLOAD.to_vec();
+        tampered_payload[15] ^= 0x01;
+        let tampered_sig_env =
+            make_envelope_bytes(&tampered_payload, TEST_ENV_WIN_STABLE_SEQ11_SIG_B64);
+        let tampered_sig_outcome = check_for_updates_with_state_and_fetcher(
+            None,
+            "1.0.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &fresh_state,
+            |url, _, _| {
+                if url == DEFAULT_UPDATE_FEED_URL {
+                    Ok(tampered_sig_env.clone())
+                } else {
+                    anyhow::bail!("fallback blocked")
+                }
+            },
+        );
+        assert!(
+            matches!(tampered_sig_outcome, UpdateCheckOutcome::Error(ref e) if e.contains("signature")),
+            "tampered payload signature must be rejected, got {tampered_sig_outcome:?}"
+        );
+        assert_eq!(load_highest_seen_seq(&fresh_state), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn production_feed_override_blocks_unsigned_manifest_bypass() {
+        let dir = unique_temp_dir("feed-override");
+        fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("updater-state.json");
+
+        // 1) Production path (allow_loopback_http=false) with unsigned HTTPS feed_override MUST fail.
+        let prod_unsigned = check_for_updates_with_state_and_fetcher(
+            Some("https://attacker.example.com/lumen-update-windows.json"),
+            "1.0.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |url, _, _| {
+                if url.ends_with(".sig") {
+                    anyhow::bail!("HTTP 404 no signature")
+                } else {
+                    Ok(TEST_SIGNED_STABLE_MANIFEST.to_vec())
+                }
+            },
+        );
+        assert!(
+            matches!(prod_unsigned, UpdateCheckOutcome::Error(_)),
+            "production feed_override must reject unsigned manifests, got {prod_unsigned:?}"
+        );
+
+        // 2) Even with allow_loopback_http=true, non-loopback HTTPS feed_override MUST still require signature.
+        let https_unsigned = check_for_updates_with_state_and_fetcher(
+            Some("https://attacker.example.com/lumen-update-windows.json"),
+            "1.0.0",
+            UpdateChannel::Stable,
+            true,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |url, _, _| {
+                if url.ends_with(".sig") {
+                    anyhow::bail!("HTTP 404 no signature")
+                } else {
+                    Ok(TEST_SIGNED_STABLE_MANIFEST.to_vec())
+                }
+            },
+        );
+        assert!(
+            matches!(https_unsigned, UpdateCheckOutcome::Error(_)),
+            "non-loopback HTTPS feed_override must never bypass signature verification, got {https_unsigned:?}"
+        );
+
+        // 3) Only explicit loopback HTTP (http://127.0.0.1:...) with allow_loopback_http=true allows unsigned test feed.
+        let loopback_unsigned = check_for_updates_with_state_and_fetcher(
+            Some("http://127.0.0.1:41234/feed.json"),
+            "1.0.0",
+            UpdateChannel::Stable,
+            true,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |_, _, _| Ok(TEST_SIGNED_STABLE_MANIFEST.to_vec()),
+        );
+        assert!(
+            matches!(loopback_unsigned, UpdateCheckOutcome::Available(ref m) if m.version == "1.2.0"),
+            "loopback HTTP test override should succeed, got {loopback_unsigned:?}"
+        );
+
+        // 4) Valid signed envelope over HTTPS feed_override succeeds and persists highest_seen_seq.
+        let seq10 = make_envelope_bytes(
+            TEST_ENV_WIN_STABLE_SEQ10_PAYLOAD,
+            TEST_ENV_WIN_STABLE_SEQ10_SIG_B64,
+        );
+        let prod_signed = check_for_updates_with_state_and_fetcher(
+            Some("https://mirror.example.com/lumen-update-windows.json"),
+            "1.0.0",
+            UpdateChannel::Stable,
+            false,
+            &TEST_ENVELOPE_PUBKEY_X963,
+            &state_path,
+            |_, _, _| Ok(seq10.clone()),
+        );
+        assert!(
+            matches!(prod_signed, UpdateCheckOutcome::Available(ref m) if m.version == "1.2.0"),
+            "valid signed envelope on feed_override should succeed, got {prod_signed:?}"
+        );
+        assert_eq!(load_highest_seen_seq(&state_path), 10);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

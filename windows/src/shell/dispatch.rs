@@ -80,6 +80,7 @@ impl HostCore {
                 }
             }
             UiToHost::QuickSwitchDismiss => {
+                self.dialog_dismissed_in_show = true;
                 self.active_dialog = None;
                 self.quick_switch_folders.clear();
                 self.refresh_results();
@@ -203,6 +204,7 @@ impl HostCore {
                 ]
             }
             UiToHost::StripCapturedContext => {
+                self.context_stripped_in_show = true;
                 self.captured_context = None;
                 self.mark_clipboard_consumed_or_stripped();
                 vec![self.state_update_effect(), HostEffect::ResizePanel]
@@ -1209,7 +1211,7 @@ impl HostCore {
         if let Some(async_effect) = self.build_schedule_async_search_effect(search_gen) {
             effects.push(async_effect);
         }
-        effects.push(self.state_update_effect());
+        effects.push(self.results_update_effect());
         effects.push(HostEffect::ResizePanel);
         effects
     }
@@ -1301,7 +1303,7 @@ impl HostCore {
                 if matches!(self.overlay, OverlayState::InlinePreview { .. }) {
                     effects.extend(self.refresh_inline_preview_for_selection());
                 }
-                effects.push(self.state_update_effect());
+                effects.push(self.results_update_effect());
                 effects.push(HostEffect::ResizePanel);
                 effects
             }
@@ -1360,7 +1362,7 @@ impl HostCore {
                     .preview_registry
                     .lock()
                     .ok()
-                    .is_some_and(|reg| reg.get(&token).is_some());
+                    .is_some_and(|reg| reg.has_entry_or_resident_file(&token));
             if !already_cached
                 && let Some(item) = self.clipboard.get_item(&row.id)
                 && (item.kind == "image"
@@ -1368,7 +1370,7 @@ impl HostCore {
                         && item.paths.len() == 1
                         && clipboard_image_mime_for_path(Path::new(&item.paths[0])).is_some()))
             {
-                effects.push(self.state_update_effect());
+                effects.push(self.results_update_effect());
             }
         }
         effects.push(HostEffect::PushSelectionUpdate(self.selected_index));

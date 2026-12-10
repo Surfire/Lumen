@@ -155,6 +155,7 @@ private enum DownloadError: LocalizedError {
 private enum SignatureError: LocalizedError {
     case cmsMismatch
     case p256Invalid
+    case missingOrUnreachable
 
     var errorDescription: String? {
         switch self {
@@ -162,8 +163,45 @@ private enum SignatureError: LocalizedError {
             "The release manifest's signature does not match this installation."
         case .p256Invalid:
             "The release manifest's ECDSA signature verification failed."
+        case .missingOrUnreachable:
+            "The release manifest's ECDSA signature could not be fetched for verification."
         }
     }
+}
+
+struct VerifiedEnvelopeResult: Equatable {
+    let release: LumenRelease?
+    let seq: UInt64
+}
+
+private final class P256VerifyContextBox {
+    let publicKeyX963: Data
+    init(publicKeyX963: Data) {
+        self.publicKeyX963 = publicKeyX963
+    }
+}
+
+private let lumenUpdaterP256VerifyCallback: LumenP256VerifyCallback = { payloadPtr, payloadLen, sigPtr, sigLen, ctx in
+    guard let payloadPtr, payloadLen > 0,
+          let sigPtr, sigLen > 0,
+          let ctx else {
+        return false
+    }
+    let box = Unmanaged<P256VerifyContextBox>.fromOpaque(ctx).takeUnretainedValue()
+    guard let publicKey = try? P256.Signing.PublicKey(x963Representation: box.publicKeyX963) else {
+        return false
+    }
+    let payload = Data(bytes: payloadPtr, count: payloadLen)
+    let sigBytes = Data(bytes: sigPtr, count: sigLen)
+    let signature: P256.Signing.ECDSASignature
+    if let raw = try? P256.Signing.ECDSASignature(rawRepresentation: sigBytes) {
+        signature = raw
+    } else if let der = try? P256.Signing.ECDSASignature(derRepresentation: sigBytes) {
+        signature = der
+    } else {
+        return false
+    }
+    return publicKey.isValidSignature(signature, for: payload)
 }
 
 final class LauncherUpdater: Sendable {
@@ -233,6 +271,9 @@ final class LauncherUpdater: Sendable {
     private let stableMirrorTarget: String
     private let prereleaseAPI: URL
     private let updateSigningPublicKeyX963: Data
+    private let seqDefaultsSuiteName: String?
+
+    private static let highestSeenSeqKeyPrefix = "updates.highestSeenSeq.v1."
 
     var bundleURL: URL { bundle }
 
@@ -244,7 +285,8 @@ final class LauncherUpdater: Sendable {
         mirrorPrefixes: [String] = LauncherUpdater.defaultMirrorPrefixes,
         stableMirrorTarget: String = LauncherUpdater.adHocFeed.absoluteString,
         prereleaseAPI: URL = LauncherUpdater.releasesAPI,
-        updateSigningPublicKeyX963: Data = LauncherUpdater.updateSigningPublicKeyX963
+        updateSigningPublicKeyX963: Data = LauncherUpdater.updateSigningPublicKeyX963,
+        seqDefaultsSuiteName: String? = nil
     ) {
         self.feed = feed
         self.mirrorFallbackEnabled = mirrorFallbackEnabled
@@ -253,6 +295,7 @@ final class LauncherUpdater: Sendable {
         self.stableMirrorTarget = stableMirrorTarget
         self.prereleaseAPI = prereleaseAPI
         self.updateSigningPublicKeyX963 = updateSigningPublicKeyX963
+        self.seqDefaultsSuiteName = seqDefaultsSuiteName
         transport = UpdateTransport(loopbackOnly: loopbackOnly)
         let config = URLSessionConfiguration.default
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -285,7 +328,7 @@ final class LauncherUpdater: Sendable {
         }
     }
 
-    convenience init(smokeFeed: URL? = nil, smokeMirrors: SmokeMirrorConfig? = nil) {
+    convenience init(smokeFeed: URL? = nil, smokeMirrors: SmokeMirrorConfig? = nil, seqDefaultsSuiteName: String? = nil) {
         let isLoopback = smokeFeed != nil
         let effectiveFeed = smokeFeed ?? Self.feed
         self.init(
@@ -297,7 +340,8 @@ final class LauncherUpdater: Sendable {
             stableMirrorTarget: smokeMirrors?.stableMirrorTarget
                 ?? (effectiveFeed == Self.feed ? Self.adHocFeed.absoluteString : effectiveFeed.absoluteString),
             prereleaseAPI: smokeMirrors?.prereleaseAPI ?? Self.releasesAPI,
-            updateSigningPublicKeyX963: smokeMirrors?.publicKeyX963 ?? Self.updateSigningPublicKeyX963
+            updateSigningPublicKeyX963: smokeMirrors?.publicKeyX963 ?? Self.updateSigningPublicKeyX963,
+            seqDefaultsSuiteName: seqDefaultsSuiteName ?? (isLoopback ? "io.github.surfire.lumen.smoke-seq.\(UUID().uuidString)" : nil)
         )
     }
     #else
@@ -404,6 +448,178 @@ final class LauncherUpdater: Sendable {
         return prefixes.isEmpty ? nil : prefixes
     }
 
+    private func seqDefaults() -> UserDefaults {
+        if let suite = seqDefaultsSuiteName, let custom = UserDefaults(suiteName: suite) {
+            return custom
+        }
+        return .standard
+    }
+
+    func highestSeenSeq(for channel: UpdateChannel) -> UInt64 {
+        let key = Self.highestSeenSeqKeyPrefix + channel.rawValue
+        let defaults = seqDefaults()
+        if let num = defaults.object(forKey: key) as? NSNumber {
+            return num.uint64Value
+        }
+        return 0
+    }
+
+    private func recordHighestSeenSeq(_ seq: UInt64, for channel: UpdateChannel) {
+        guard seq > 0 else { return }
+        let key = Self.highestSeenSeqKeyPrefix + channel.rawValue
+        let defaults = seqDefaults()
+        let current = (defaults.object(forKey: key) as? NSNumber)?.uint64Value ?? 0
+        if seq > current {
+            defaults.set(NSNumber(value: seq), forKey: key)
+        }
+    }
+
+    static func isSignedEnvelopePayload(_ data: Data) -> Bool {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return obj["payload_b64"] is String && obj["sig_p256_b64"] is String
+    }
+
+    static func verifySignedEnvelope(
+        _ envelopeData: Data,
+        channel: UpdateChannel = .stable,
+        lastAcceptedSeq: UInt64 = 0,
+        currentVersion: String? = nil,
+        currentBuild: String? = nil,
+        publicKeyX963: Data = updateSigningPublicKeyX963,
+        allowLoopback: Bool = false
+    ) throws -> VerifiedEnvelopeResult {
+        guard let envelopeString = String(data: envelopeData, encoding: .utf8) else {
+            throw UpdateError("Invalid signed update envelope UTF-8.")
+        }
+        let info = Bundle.main.infoDictionary ?? [:]
+        guard let resolvedVersion = currentVersion ?? (info["CFBundleShortVersionString"] as? String),
+              let resolvedBuild = currentBuild ?? (info["CFBundleVersion"] as? String) else {
+            throw UpdateError("Cannot determine current application version.")
+        }
+
+        struct AntiRollbackStatePayload: Encodable {
+            let current_version: String
+            let current_build: String
+            let installed_sha256: String?
+            let last_accepted_seq: UInt64
+            let channel: String
+            let expected_platform: String
+            let allow_loopback_urls: Bool
+        }
+        struct VerifyRequest: Encodable {
+            let envelope: String
+            let state: AntiRollbackStatePayload
+        }
+        struct DecodedUpdatePayload: Decodable {
+            let version: String
+            let build: String
+            let seq: UInt64
+            let url: String
+            let sha256: String
+            let notes: String
+        }
+        struct AvailableDecision: Decodable {
+            let payload: DecodedUpdatePayload
+        }
+        struct UpToDateDecision: Decodable {
+            let seq: UInt64
+        }
+        struct DecisionContainer: Decodable {
+            let Available: AvailableDecision?
+            let UpToDate: UpToDateDecision?
+        }
+        struct FfiEnvelope: Decodable {
+            let result: DecisionContainer?
+            let error: String?
+        }
+
+        let request = VerifyRequest(
+            envelope: envelopeString,
+            state: AntiRollbackStatePayload(
+                current_version: resolvedVersion,
+                current_build: resolvedBuild,
+                installed_sha256: nil,
+                last_accepted_seq: lastAcceptedSeq,
+                channel: channel.rawValue,
+                expected_platform: "macos",
+                allow_loopback_urls: allowLoopback
+            )
+        )
+        var reqBytes = try JSONEncoder().encode(request)
+        reqBytes.append(0)
+
+        let ctxBox = P256VerifyContextBox(publicKeyX963: publicKeyX963)
+        let replyPtr: UnsafeMutablePointer<CChar>? = withExtendedLifetime(ctxBox) {
+            let rawCtx = Unmanaged.passUnretained(ctxBox).toOpaque()
+            return reqBytes.withUnsafeBytes { buf in
+                lumen_domain_update_verify_json(
+                    buf.bindMemory(to: CChar.self).baseAddress,
+                    lumenUpdaterP256VerifyCallback,
+                    rawCtx
+                )
+            }
+        }
+        guard let replyPtr else {
+            throw UpdateError("Null response from signed update verifier.")
+        }
+        defer { lumen_string_free(replyPtr) }
+        let replyData = Data(bytesNoCopy: replyPtr, count: strlen(replyPtr), deallocator: .none)
+        let decoded = try JSONDecoder().decode(FfiEnvelope.self, from: replyData)
+        if let err = decoded.error {
+            let lower = err.lowercased()
+            if lower.contains("signature") || lower.contains("p-256") || lower.contains("p256") || lower.contains("sig_p256_b64") {
+                throw SignatureError.p256Invalid
+            }
+            throw UpdateError(err)
+        }
+        guard let decision = decoded.result else {
+            throw UpdateError("Missing signed update verification decision.")
+        }
+        if let available = decision.Available {
+            guard let releaseURL = URL(string: available.payload.url) else {
+                throw UpdateError("Invalid release download URL in signed envelope.")
+            }
+            let release = LumenRelease(
+                version: available.payload.version,
+                build: available.payload.build,
+                url: releaseURL,
+                sha256: available.payload.sha256,
+                notes: available.payload.notes
+            )
+            return VerifiedEnvelopeResult(release: release, seq: available.payload.seq)
+        }
+        if let upToDate = decision.UpToDate {
+            return VerifiedEnvelopeResult(release: nil, seq: upToDate.seq)
+        }
+        throw UpdateError("Unrecognized signed update verification decision.")
+    }
+
+    private func verifyAndRecordSignedEnvelope(
+        _ envelopeData: Data,
+        channel: UpdateChannel,
+        requirePinnedReleaseURL: Bool
+    ) throws -> LumenRelease? {
+        let verified = try Self.verifySignedEnvelope(
+            envelopeData,
+            channel: channel,
+            lastAcceptedSeq: highestSeenSeq(for: channel),
+            publicKeyX963: updateSigningPublicKeyX963,
+            allowLoopback: transport.loopbackOnly
+        )
+        if let release = verified.release {
+            guard transport.allows(release.url) else {
+                throw UpdateError("Invalid release manifest.")
+            }
+            if requirePinnedReleaseURL && !isPinnedCommunityReleaseURL(release.url) {
+                throw UpdateError("Release download URL must point to official GitHub Releases.")
+            }
+        }
+        recordHighestSeenSeq(verified.seq, for: channel)
+        return verified.release
+    }
+
     func check(from url: URL? = nil, channel: UpdateChannel = .stable, timeout: TimeInterval? = nil) async throws -> LumenRelease? {
         let (_, certificate) = try runningIdentity()
         let cms = try await downloadBytes(
@@ -412,10 +628,27 @@ final class LauncherUpdater: Sendable {
             message: "Invalid release manifest size.",
             timeout: timeout
         )
-        return try Self.parseAndCompareManifest(Self.signedContent(cms, certificate), transport: transport, channel: channel)
+        let content = try Self.signedContent(cms, certificate)
+        if Self.isSignedEnvelopePayload(content) {
+            return try verifyAndRecordSignedEnvelope(content, channel: channel, requirePinnedReleaseURL: false)
+        }
+        return try Self.parseAndCompareManifest(content, transport: transport, channel: channel)
+    }
+
+    struct AdHocCheckOutcome: Equatable {
+        let release: LumenRelease?
+        let signatureVerified: Bool
     }
 
     func checkAdHoc(from url: URL? = nil, channel: UpdateChannel = .stable, timeout: TimeInterval? = nil) async throws -> LumenRelease? {
+        try await checkAdHocDetailed(from: url, channel: channel, timeout: timeout).release
+    }
+
+    func checkAdHocDetailed(
+        from url: URL? = nil,
+        channel: UpdateChannel = .stable,
+        timeout: TimeInterval? = nil
+    ) async throws -> AdHocCheckOutcome {
         let manifestURL = url ?? Self.adHocFeed
         let payload = try await downloadBytes(
             manifestURL,
@@ -423,7 +656,21 @@ final class LauncherUpdater: Sendable {
             message: "Invalid release manifest size.",
             timeout: timeout
         )
-        // Verify detached ECDSA P-256 `.sig` whenever published alongside the community manifest.
+        // Prefer atomic SignedUpdateEnvelope verified via Rust anti-rollback domain bridge.
+        if Self.isSignedEnvelopePayload(payload) {
+            let release = try verifyAndRecordSignedEnvelope(
+                payload,
+                channel: channel,
+                requirePinnedReleaseURL: !transport.loopbackOnly
+            )
+            return AdHocCheckOutcome(release: release, signatureVerified: true)
+        }
+
+        // Legacy flat manifest: verify detached ECDSA P-256 `.sig`.
+        // On non-loopback production URLs, a missing `.sig` (404) never grants `signatureVerified`
+        // (blocking in-place auto-install), and a network error fetching `.sig` fails closed rather
+        // than silently downgrading to unsigned verification.
+        var signatureVerified = false
         if let sigURL = URL(string: manifestURL.absoluteString + ".sig") {
             do {
                 let sigData = try await downloadBytes(
@@ -440,15 +687,22 @@ final class LauncherUpdater: Sendable {
                       ) else {
                     throw SignatureError.p256Invalid
                 }
+                signatureVerified = true
             } catch DownloadError.notFound {
-                // Legacy releases or local smoke fixtures without a published `.sig` fall back cleanly.
+                // Legacy releases without a published `.sig` may still inform the user,
+                // but `signatureVerified` remains `false` so production builds cannot install in-place.
+                signatureVerified = false
             } catch let error as SignatureError {
                 throw error
             } catch {
-                // Transient signature fetch error on direct community check does not mask verified payload parsing.
+                if !transport.loopbackOnly {
+                    throw SignatureError.missingOrUnreachable
+                }
+                signatureVerified = false
             }
         }
-        return try Self.parseAndCompareManifest(payload, transport: transport, channel: channel)
+        let release = try Self.parseAndCompareManifest(payload, transport: transport, channel: channel)
+        return AdHocCheckOutcome(release: release, signatureVerified: signatureVerified)
     }
 
     private var adHocFallbackFeed: URL? {
@@ -496,13 +750,33 @@ final class LauncherUpdater: Sendable {
         signatureURL: URL,
         channel: UpdateChannel
     ) async throws -> LumenRelease? {
-        let payload = try await fetchSignedPayload(
-            payloadURL: manifestURL,
-            signatureURL: signatureURL,
+        let payload = try await downloadBytes(
+            manifestURL,
             limit: Self.manifestByteLimit,
-            sizeErrorMessage: "Invalid release manifest size.",
+            message: "Invalid release manifest size.",
             timeout: Self.fallbackMetadataTimeout
         )
+        if Self.isSignedEnvelopePayload(payload) {
+            return try verifyAndRecordSignedEnvelope(
+                payload,
+                channel: channel,
+                requirePinnedReleaseURL: true
+            )
+        }
+        let signatureData = try await downloadBytes(
+            signatureURL,
+            limit: Self.signatureByteLimit,
+            message: "Invalid release signature size.",
+            timeout: Self.fallbackMetadataTimeout
+        )
+        guard let signatureBase64 = String(data: signatureData, encoding: .utf8),
+              Self.verifyUpdateSignature(
+                  payload: payload,
+                  signatureBase64: signatureBase64,
+                  publicKeyX963: updateSigningPublicKeyX963
+              ) else {
+            throw SignatureError.p256Invalid
+        }
         let decoded = try JSONDecoder().decode(LumenRelease.self, from: payload)
         guard isPinnedCommunityReleaseURL(decoded.url) else {
             throw UpdateError("Release download URL must point to official GitHub Releases.")
@@ -624,12 +898,16 @@ final class LauncherUpdater: Sendable {
         case .localSigner, .adHoc:
             let manifestURL = adHocFallbackFeed ?? (feed.pathExtension == "json" ? feed : Self.adHocFeed)
             do {
-                let found = try await checkAdHoc(from: manifestURL, channel: channel, timeout: directTimeout)
-                let canInstall = isPinnedCommunityReleaseURL(manifestURL)
-                    && (found.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
-                return UpdateCheckResult(release: found, installableInPlace: canInstall)
-            } catch let error as SignatureError {
-                throw error
+                let outcome = try await checkAdHocDetailed(from: manifestURL, channel: channel, timeout: directTimeout)
+                let signatureAllowed = outcome.signatureVerified || transport.loopbackOnly
+                let canInstall = signatureAllowed
+                    && isPinnedCommunityReleaseURL(manifestURL)
+                    && (outcome.release.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
+                return UpdateCheckResult(release: outcome.release, installableInPlace: canInstall)
+            } catch SignatureError.p256Invalid {
+                throw SignatureError.p256Invalid
+            } catch SignatureError.cmsMismatch {
+                throw SignatureError.cmsMismatch
             } catch {
                 guard mirrorFallbackEnabled else { throw error }
                 return try await checkStableFallback(isReleaseSigned: false)
@@ -672,15 +950,19 @@ final class LauncherUpdater: Sendable {
                 let found = try await check(from: manifestURL, channel: .prerelease, timeout: Self.directProbeTimeout)
                 return UpdateCheckResult(release: found, installableInPlace: true)
             }
-            let found = try await checkAdHoc(from: manifestURL, channel: .prerelease, timeout: Self.directProbeTimeout)
+            let outcome = try await checkAdHocDetailed(from: manifestURL, channel: .prerelease, timeout: Self.directProbeTimeout)
             if isRelease {
-                return UpdateCheckResult(release: found, installableInPlace: false)
+                return UpdateCheckResult(release: outcome.release, installableInPlace: false)
             }
-            let canInstall = isPinnedCommunityReleaseURL(manifestURL)
-                && (found.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
-            return UpdateCheckResult(release: found, installableInPlace: canInstall)
-        } catch let error as SignatureError {
-            throw error
+            let signatureAllowed = outcome.signatureVerified || transport.loopbackOnly
+            let canInstall = signatureAllowed
+                && isPinnedCommunityReleaseURL(manifestURL)
+                && (outcome.release.map { isPinnedCommunityReleaseURL($0.url) } ?? true)
+            return UpdateCheckResult(release: outcome.release, installableInPlace: canInstall)
+        } catch SignatureError.p256Invalid {
+            throw SignatureError.p256Invalid
+        } catch SignatureError.cmsMismatch {
+            throw SignatureError.cmsMismatch
         } catch {
             guard mirrorFallbackEnabled else { throw error }
             return try await checkPrereleaseFallback(isReleaseSigned: isRelease)

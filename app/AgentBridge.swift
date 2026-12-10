@@ -518,8 +518,10 @@ final class AgentBridge: @unchecked Sendable {
         }
     }
 
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var handle: OpaquePointer?
+    private var activeCalls: Int = 0
+    private var closing: Bool = false
     private let agentDbPath: String
     private let indexDbPath: String?
     private let agentHomeDir: String
@@ -545,13 +547,30 @@ final class AgentBridge: @unchecked Sendable {
     }
 
     func close() {
-        lock.lock()
+        condition.lock()
+        if closing {
+            while closing {
+                condition.wait()
+            }
+            condition.unlock()
+            return
+        }
+        closing = true
+        while activeCalls > 0 {
+            condition.wait()
+        }
         let h = handle
         handle = nil
-        lock.unlock()
+        condition.unlock()
+
         if let h {
             lumen_agent_close(h)
         }
+
+        condition.lock()
+        closing = false
+        condition.broadcast()
+        condition.unlock()
     }
 
     private struct RpcEnvelope<Inner: Decodable>: Decodable {
@@ -559,51 +578,78 @@ final class AgentBridge: @unchecked Sendable {
         let error: String?
     }
 
-    private func ensureOpen() -> OpaquePointer? {
-        lock.lock()
-        defer { lock.unlock() }
-        if let existing = handle { return existing }
-        let scripts = self.scriptsDir
-        let opened: OpaquePointer? = agentDbPath.withCString { dbPtr in
-            agentHomeDir.withCString { homePtr in
-                let withScripts: (UnsafePointer<CChar>?) -> OpaquePointer? = { idxPtr in
-                    if let scripts {
-                        return scripts.withCString { sPtr in
-                            lumen_agent_open(dbPtr, idxPtr, homePtr, sPtr, agentNativeHttpsCallback, nil)
-                        }
-                    }
-                    return lumen_agent_open(dbPtr, idxPtr, homePtr, nil, agentNativeHttpsCallback, nil)
-                }
-                if let indexDbPath {
-                    return indexDbPath.withCString { idxPtr in withScripts(idxPtr) }
-                }
-                return withScripts(nil)
-            }
+    /// Acquires a live FFI handle while holding an active-call reference count so concurrent
+    /// `close()` must wait for all in-flight FFI calls to return before freeing the pointer.
+    private func withActiveHandle<R>(
+        openIfNeeded: Bool = true,
+        _ body: (OpaquePointer) throws -> R
+    ) throws -> R? {
+        condition.lock()
+        if closing {
+            condition.unlock()
+            return nil
         }
-        handle = opened
-        return opened
+        if handle == nil, openIfNeeded {
+            let scripts = self.scriptsDir
+            let opened: OpaquePointer? = agentDbPath.withCString { dbPtr in
+                agentHomeDir.withCString { homePtr in
+                    let withScripts: (UnsafePointer<CChar>?) -> OpaquePointer? = { idxPtr in
+                        if let scripts {
+                            return scripts.withCString { sPtr in
+                                lumen_agent_open(dbPtr, idxPtr, homePtr, sPtr, agentNativeHttpsCallback, nil)
+                            }
+                        }
+                        return lumen_agent_open(dbPtr, idxPtr, homePtr, nil, agentNativeHttpsCallback, nil)
+                    }
+                    if let indexDbPath {
+                        return indexDbPath.withCString { idxPtr in withScripts(idxPtr) }
+                    }
+                    return withScripts(nil)
+                }
+            }
+            handle = opened
+        }
+        guard let h = handle else {
+            condition.unlock()
+            return nil
+        }
+        activeCalls += 1
+        condition.unlock()
+
+        defer {
+            condition.lock()
+            activeCalls -= 1
+            if activeCalls == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
+        return try body(h)
     }
 
     func rpc<T: Decodable>(_ payload: [String: Any], decode type: T.Type) throws -> T {
-        guard let h = ensureOpen() else {
-            throw NSError(domain: "LumenAgent", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize Rust agent runtime"])
-        }
         let data = try JSONSerialization.data(withJSONObject: payload)
         guard let reqStr = String(data: data, encoding: .utf8) else {
             throw NSError(domain: "LumenAgent", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid RPC UTF-8"])
         }
-        let replyPtr = reqStr.withCString { lumen_agent_rpc_json(h, $0) }
-        guard let replyPtr else {
-            throw NSError(domain: "LumenAgent", code: 3, userInfo: [NSLocalizedDescriptionKey: "Null agent RPC reply"])
+        let result: T? = try withActiveHandle { h in
+            let replyPtr = reqStr.withCString { lumen_agent_rpc_json(h, $0) }
+            guard let replyPtr else {
+                throw NSError(domain: "LumenAgent", code: 3, userInfo: [NSLocalizedDescriptionKey: "Null agent RPC reply"])
+            }
+            defer { lumen_string_free(replyPtr) }
+            let replyData = Data(String(cString: replyPtr).utf8)
+            let env = try JSONDecoder().decode(RpcEnvelope<T>.self, from: replyData)
+            if let err = env.error {
+                throw NSError(domain: "LumenAgent", code: 4, userInfo: [NSLocalizedDescriptionKey: err])
+            }
+            guard let value = env.result else {
+                throw NSError(domain: "LumenAgent", code: 5, userInfo: [NSLocalizedDescriptionKey: "Missing RPC result"])
+            }
+            return value
         }
-        defer { lumen_string_free(replyPtr) }
-        let replyData = Data(String(cString: replyPtr).utf8)
-        let env = try JSONDecoder().decode(RpcEnvelope<T>.self, from: replyData)
-        if let err = env.error {
-            throw NSError(domain: "LumenAgent", code: 4, userInfo: [NSLocalizedDescriptionKey: err])
-        }
-        guard let result = env.result else {
-            throw NSError(domain: "LumenAgent", code: 5, userInfo: [NSLocalizedDescriptionKey: "Missing RPC result"])
+        guard let result else {
+            throw NSError(domain: "LumenAgent", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize Rust agent runtime"])
         }
         return result
     }
@@ -612,9 +658,6 @@ final class AgentBridge: @unchecked Sendable {
         _ request: AgentRunRequestPayload,
         onEvent: @escaping @Sendable (AgentEventPayload) -> Void
     ) throws -> String {
-        guard let h = ensureOpen() else {
-            throw NSError(domain: "LumenAgent", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize Rust agent runtime"])
-        }
         let reqData = try JSONEncoder().encode(request)
         guard let reqStr = String(data: reqData, encoding: .utf8) else {
             throw NSError(domain: "LumenAgent", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid RunRequest UTF-8"])
@@ -640,32 +683,41 @@ final class AgentBridge: @unchecked Sendable {
             }
         }
 
-        let replyPtr = reqStr.withCString { lumen_agent_start_run_json(h, $0, cb, boxPtr) }
-        guard let replyPtr else {
-            if box.claimRelease() { Unmanaged<CallbackBox>.fromOpaque(boxPtr).release() }
-            throw NSError(domain: "LumenAgent", code: 3, userInfo: [NSLocalizedDescriptionKey: "Null start_run reply"])
-        }
-        defer { lumen_string_free(replyPtr) }
+        let runID: String?
+        do {
+            runID = try withActiveHandle { h in
+                let replyPtr = reqStr.withCString { lumen_agent_start_run_json(h, $0, cb, boxPtr) }
+                guard let replyPtr else {
+                    throw NSError(domain: "LumenAgent", code: 3, userInfo: [NSLocalizedDescriptionKey: "Null start_run reply"])
+                }
+                defer { lumen_string_free(replyPtr) }
 
-        struct StartReply: Decodable {
-            let run_id: String?
-            let error: String?
-        }
-        let reply = try JSONDecoder().decode(StartReply.self, from: Data(String(cString: replyPtr).utf8))
-        if let err = reply.error {
+                struct StartReply: Decodable {
+                    let run_id: String?
+                    let error: String?
+                }
+                let reply = try JSONDecoder().decode(StartReply.self, from: Data(String(cString: replyPtr).utf8))
+                if let err = reply.error {
+                    throw NSError(domain: "LumenAgent", code: 4, userInfo: [NSLocalizedDescriptionKey: err])
+                }
+                guard let startedID = reply.run_id else {
+                    throw NSError(domain: "LumenAgent", code: 5, userInfo: [NSLocalizedDescriptionKey: "Missing run_id"])
+                }
+                return startedID
+            }
+        } catch {
             if box.claimRelease() { Unmanaged<CallbackBox>.fromOpaque(boxPtr).release() }
-            throw NSError(domain: "LumenAgent", code: 4, userInfo: [NSLocalizedDescriptionKey: err])
+            throw error
         }
-        guard let runID = reply.run_id else {
+        guard let runID else {
             if box.claimRelease() { Unmanaged<CallbackBox>.fromOpaque(boxPtr).release() }
-            throw NSError(domain: "LumenAgent", code: 5, userInfo: [NSLocalizedDescriptionKey: "Missing run_id"])
+            throw NSError(domain: "LumenAgent", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to initialize Rust agent runtime"])
         }
         return runID
     }
 
     @discardableResult
     func submitApproval(runID: String, approvalID: String, decision: String, note: String? = nil) -> Bool {
-        guard let h = ensureOpen() else { return false }
         var obj: [String: Any] = [
             "run_id": runID,
             "approval_id": approvalID,
@@ -673,19 +725,24 @@ final class AgentBridge: @unchecked Sendable {
         ]
         if let note, !note.isEmpty { obj["note"] = note }
         guard let data = try? JSONSerialization.data(withJSONObject: obj),
-              let str = String(data: data, encoding: .utf8),
-              let replyPtr = str.withCString({ lumen_agent_approve_json(h, $0) }) else {
+              let str = String(data: data, encoding: .utf8) else {
             return false
         }
-        defer { lumen_string_free(replyPtr) }
-        struct Reply: Decodable { let accepted: Bool? }
-        let decoded = try? JSONDecoder().decode(Reply.self, from: Data(String(cString: replyPtr).utf8))
-        return decoded?.accepted == true
+        return (try? withActiveHandle(openIfNeeded: false) { h -> Bool in
+            guard let replyPtr = str.withCString({ lumen_agent_approve_json(h, $0) }) else {
+                return false
+            }
+            defer { lumen_string_free(replyPtr) }
+            struct Reply: Decodable { let accepted: Bool? }
+            let decoded = try? JSONDecoder().decode(Reply.self, from: Data(String(cString: replyPtr).utf8))
+            return decoded?.accepted == true
+        }) ?? false
     }
 
     @discardableResult
     func cancelRun(_ runID: String) -> Bool {
-        guard let h = ensureOpen() else { return false }
-        return runID.withCString { lumen_agent_cancel_run(h, $0) }
+        (try? withActiveHandle(openIfNeeded: false) { h in
+            runID.withCString { lumen_agent_cancel_run(h, $0) }
+        }) ?? false
     }
 }

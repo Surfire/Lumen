@@ -8,14 +8,21 @@ use crate::{
     Result, content, docx,
     index::DocumentKind,
     legacy_office, norm, pdf_text, platform,
-    semantic::{DEFAULT_RRF_K, fuse_rrf_keys},
-    vector::{QuantizedMatrix, dot_blob_f32},
+    semantic::{self, DEFAULT_RRF_K, Paragraph, fuse_rrf_keys},
+    vector::{
+        DeltaOutcome, DeltaWatermark, QuantizedMatrix, QuantizedMatrixCache, dot_blob_f32,
+        sidecar_path_for,
+    },
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::UNIX_EPOCH,
 };
 use unicode_normalization::UnicodeNormalization;
@@ -1298,6 +1305,256 @@ fn build_prf_query_vector(conn: &Connection, seed_doc_ids: &[i64]) -> Option<(St
     Some((model_id?, accum))
 }
 
+const MAX_RAG_SEMANTIC_CACHES: usize = 2;
+
+struct RagSemanticCacheEntry {
+    db_path: PathBuf,
+    model_id: String,
+    cache: QuantizedMatrixCache<Paragraph>,
+}
+
+static RAG_SEMANTIC_CACHE: OnceLock<Mutex<Vec<RagSemanticCacheEntry>>> = OnceLock::new();
+static RAG_SIDECAR_REUSE_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn rag_semantic_cache() -> &'static Mutex<Vec<RagSemanticCacheEntry>> {
+    RAG_SEMANTIC_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[inline]
+fn path_matches_scope_prefix(path: &str, scope_prefix: &str) -> bool {
+    if scope_prefix.is_empty() {
+        return true;
+    }
+    if path.is_ascii() && scope_prefix.is_ascii() {
+        let p = path.as_bytes();
+        let s = scope_prefix.as_bytes();
+        return p.len() >= s.len() && p[..s.len()].eq_ignore_ascii_case(s);
+    }
+    norm(path).starts_with(scope_prefix)
+}
+
+fn try_retrieve_semantic_via_sidecar(
+    conn: &Connection,
+    scope_prefix: &str,
+    model_id: &str,
+    query_vec: &[f32],
+    min_cosine: f32,
+    max_docs: usize,
+) -> Option<Vec<SemanticDocMatch>> {
+    let dims = query_vec.len();
+    let sidecar = sidecar_path_for(conn, model_id)?;
+    let db_path = PathBuf::from(conn.path()?);
+
+    crate::diagnose::read_snapshot(conn, |snapshot| {
+        if !semantic::has_gemma_store(snapshot)? {
+            return Ok(None);
+        }
+        let (scope_raw, docs_enabled) = semantic::scope_state(snapshot)?;
+        if !docs_enabled {
+            return Ok(None);
+        }
+        let has_sidecar = sidecar.is_file();
+        let has_doc_state: bool = if has_sidecar {
+            true
+        } else {
+            snapshot
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM document_state LIMIT 1)")?
+                .query_row([], |r| r.get(0))?
+        };
+        if !has_doc_state {
+            return Ok(None);
+        }
+        let scope_hash = semantic::scope_fingerprint(model_id, scope_raw.as_deref());
+        let idle_ttl = platform::idle_matrix_ttl();
+
+        let mut caches = rag_semantic_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for entry in caches.iter_mut() {
+            entry.cache.evict_if_idle(idle_ttl);
+        }
+        caches.retain(|entry| {
+            entry.cache.is_loaded() || (entry.db_path == db_path && entry.model_id == model_id)
+        });
+
+        let pos = if let Some(idx) = caches
+            .iter()
+            .position(|e| e.db_path == db_path && e.model_id == model_id)
+        {
+            idx
+        } else {
+            if caches.len() >= MAX_RAG_SEMANTIC_CACHES {
+                caches.remove(0);
+            }
+            caches.push(RagSemanticCacheEntry {
+                db_path: db_path.clone(),
+                model_id: model_id.to_owned(),
+                cache: QuantizedMatrixCache::default(),
+            });
+            caches.len() - 1
+        };
+
+        let entry = &mut caches[pos];
+        let prev_full_loads = entry.cache.full_load_count();
+        let matrix = entry.cache.get_or_update(
+            snapshot,
+            "vec_generation",
+            model_id,
+            dims,
+            scope_hash,
+            Some(sidecar.as_path()),
+            |snap, matrix, watermark| {
+                let Some(scope) = crate::saved_index_scope(snap)?.filter(|s| s.documents) else {
+                    return Ok(DeltaOutcome::NeedFullReload);
+                };
+                semantic::try_append_quantized_paragraphs(
+                    snap, model_id, dims, &scope, matrix, watermark,
+                )
+            },
+            |snap| {
+                let Some(scope) = crate::saved_index_scope(snap)?.filter(|s| s.documents) else {
+                    return Ok((QuantizedMatrix::new(dims), DeltaWatermark::default()));
+                };
+                semantic::load_quantized_paragraphs(snap, dims, model_id, |path| {
+                    semantic::paragraph_path_allowed(&scope, path)
+                })
+            },
+        )?;
+
+        if matrix.is_empty() {
+            return Ok(None);
+        }
+
+        let mut matching_indices = Vec::new();
+        for (idx, row) in matrix.rows.iter().enumerate() {
+            if path_matches_scope_prefix(&row.path, scope_prefix) {
+                matching_indices.push(idx);
+            }
+        }
+        if matching_indices.is_empty() {
+            if entry.cache.full_load_count() == prev_full_loads {
+                RAG_SIDECAR_REUSE_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(Some(Vec::new()));
+        }
+
+        let shortlist_k = (max_docs * 8).clamp(32, 128).min(matching_indices.len());
+        let mut stage1: Vec<(usize, f32)> = if matrix.has_ivf()
+            && matching_indices.len().saturating_mul(4) >= matrix.len().saturating_mul(3)
+        {
+            matrix
+                .shortlist(query_vec, (shortlist_k * 2).min(matrix.len()))
+                .into_iter()
+                .filter(|&(idx, _)| path_matches_scope_prefix(&matrix.rows[idx].path, scope_prefix))
+                .take(shortlist_k)
+                .collect()
+        } else {
+            let mut scores = vec![0.0_f32; matching_indices.len()];
+            matrix.scores_subset_into(query_vec, &matching_indices, &mut scores);
+            let mut pairs: Vec<(usize, f32)> = matching_indices.into_iter().zip(scores).collect();
+            if pairs.len() > shortlist_k {
+                pairs.select_nth_unstable_by(shortlist_k - 1, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+                pairs.truncate(shortlist_k);
+            }
+            pairs
+        };
+
+        let mut exact_stmt = snapshot
+            .prepare_cached("SELECT vector FROM semantic_vector WHERE model=?1 AND chunk_id=?2")
+            .ok();
+        for (idx, score) in &mut stage1 {
+            let chunk_id = matrix.rows[*idx].chunk;
+            if let Some(stmt) = exact_stmt.as_mut()
+                && let Ok(Some(blob)) = stmt
+                    .query_row(params![model_id, chunk_id], |r| r.get::<_, Vec<u8>>(0))
+                    .optional()
+                && let Some(exact) = dot_blob_f32(&blob, query_vec)
+            {
+                *score = exact;
+            }
+        }
+
+        let mut best_by_doc: HashMap<i64, (f32, i64)> = HashMap::new();
+        for (idx, score) in stage1 {
+            if !score.is_finite() || score < min_cosine {
+                continue;
+            }
+            let row = &matrix.rows[idx];
+            best_by_doc
+                .entry(row.document)
+                .and_modify(|prior| {
+                    if score > prior.0 || (score == prior.0 && row.chunk < prior.1) {
+                        *prior = (score, row.chunk);
+                    }
+                })
+                .or_insert((score, row.chunk));
+        }
+        if entry.cache.full_load_count() == prev_full_loads {
+            RAG_SIDECAR_REUSE_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(caches);
+
+        let mut ranked_docs: Vec<(i64, f32, i64)> = best_by_doc
+            .into_iter()
+            .map(|(doc_id, (score, chunk_id))| (doc_id, score, chunk_id))
+            .collect();
+        ranked_docs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked_docs.truncate(max_docs);
+
+        let Ok(mut chunk_stmt) =
+            snapshot.prepare_cached("SELECT start_byte, end_byte FROM semantic_chunk WHERE id=?1")
+        else {
+            return Ok(Some(Vec::new()));
+        };
+        let Ok(mut doc_stmt) = snapshot.prepare_cached(
+            "SELECT i.path, i.display, d.body, coalesce(i.mtime, 0)
+             FROM item i JOIN document d ON d.id=i.id
+             WHERE i.id=?1 AND i.availability IN ('local','provider_metadata_only')",
+        ) else {
+            return Ok(Some(Vec::new()));
+        };
+
+        let mut out = Vec::with_capacity(ranked_docs.len());
+        for (doc_id, _, chunk_id) in ranked_docs {
+            let (chunk_start, chunk_end) = chunk_stmt
+                .query_row([chunk_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as usize,
+                        r.get::<_, i64>(1)?.max(0) as usize,
+                    ))
+                })
+                .optional()?
+                .unwrap_or((0, 0));
+            if let Ok(Some((path, name, body, mtime))) = doc_stmt
+                .query_row([doc_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .optional()
+            {
+                out.push(SemanticDocMatch {
+                    doc_id,
+                    path,
+                    name,
+                    body,
+                    mtime,
+                    chunk_start,
+                    chunk_end,
+                });
+            }
+        }
+        Ok(Some(out))
+    })
+    .ok()
+    .flatten()
+}
+
 fn retrieve_semantic_scope_matches(
     conn: &Connection,
     scope_prefix: &str,
@@ -1310,6 +1567,19 @@ fn retrieve_semantic_scope_matches(
     if dims == 0 || max_docs == 0 || !has_semantic_vector_tables(conn) {
         return Vec::new();
     }
+    if let Some(matches) = try_retrieve_semantic_via_sidecar(
+        conn,
+        scope_prefix,
+        model_id,
+        query_vec,
+        min_cosine,
+        max_docs,
+    ) {
+        return matches;
+    }
+
+    // Fallback when no persisted quantized sidecar or `document_state` exists (e.g. in-memory
+    // DBs or lightweight test fixtures): single-pass Int8 SIMD scan without throwaway k-means.
     let vec_bytes_f32 = (dims * 4) as i64;
     struct ChunkRow {
         doc_id: i64,
@@ -1375,23 +1645,31 @@ fn retrieve_semantic_scope_matches(
     if matrix.is_empty() {
         return Vec::new();
     }
-    matrix.ensure_ivf();
     let shortlist_k = (max_docs * 8).clamp(32, 128).min(matrix.len());
+    let mut stage1: Vec<(usize, f32)> = matrix.scores(query_vec).enumerate().collect();
+    if stage1.len() > shortlist_k {
+        stage1.select_nth_unstable_by(shortlist_k - 1, |a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
+        stage1.truncate(shortlist_k);
+    }
     let mut exact_stmt = conn
         .prepare_cached("SELECT vector FROM semantic_vector WHERE model=?1 AND chunk_id=?2")
         .ok();
-    let top_chunks = matrix.two_stage_top_k(query_vec, shortlist_k, shortlist_k, |idx| {
-        let chunk_id = matrix.rows[idx].chunk_id;
-        let stmt = exact_stmt.as_mut()?;
-        let blob = stmt
-            .query_row(params![model_id, chunk_id], |r| r.get::<_, Vec<u8>>(0))
-            .optional()
-            .ok()??;
-        dot_blob_f32(&blob, query_vec)
-    });
+    for (idx, score) in &mut stage1 {
+        let chunk_id = matrix.rows[*idx].chunk_id;
+        if let Some(stmt) = exact_stmt.as_mut()
+            && let Ok(Some(blob)) = stmt
+                .query_row(params![model_id, chunk_id], |r| r.get::<_, Vec<u8>>(0))
+                .optional()
+            && let Some(exact) = dot_blob_f32(&blob, query_vec)
+        {
+            *score = exact;
+        }
+    }
 
     let mut best_by_doc: HashMap<i64, (f32, usize, usize)> = HashMap::new();
-    for (idx, score) in top_chunks {
+    for (idx, score) in stage1 {
         if !score.is_finite() || score < min_cosine {
             continue;
         }
@@ -2682,6 +2960,165 @@ mod tests {
         )?;
         assert!(ctx_empty.citations.is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rag_retrieve_reuses_persisted_vector_sidecar_and_scopes_accurately() -> Result<()> {
+        let dir = std::fs::canonicalize(std::env::temp_dir())?
+            .join(format!("lumen-rag-sidecar-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("workspace");
+        let scope_a = root.join("alpha");
+        let scope_b = root.join("beta");
+        std::fs::create_dir_all(&scope_a)?;
+        std::fs::create_dir_all(&scope_b)?;
+        let db = dir.join("index.sqlite");
+
+        let p_a_hit = scope_a.join("resilience.md");
+        let p_a_miss = scope_a.join("unrelated.md");
+        let p_b_hit = scope_b.join("outside-scope.md");
+        let body_a_hit = "系统架构指南：跨机房双活容灾自动故障切换与零停机恢复设计。";
+        let body_a_miss = "办公室采购清单：打印纸、订书机与中性笔。";
+        let body_b_hit = "同主题但位于 beta 目录之外的高可用架构文档。";
+        std::fs::write(&p_a_hit, body_a_hit)?;
+        std::fs::write(&p_a_miss, body_a_miss)?;
+        std::fs::write(&p_b_hit, body_b_hit)?;
+
+        crate::scan(
+            &db,
+            &crate::Scope {
+                roots: vec![root.clone()],
+                documents: true,
+                content_roots: Some(vec![root.clone()]),
+                ..Default::default()
+            },
+        )?;
+        let (writer, _lease) = crate::open_write(&db, false)?;
+        let model = "rag-sidecar-test@16";
+        let mut qvec = vec![0.0_f32; 16];
+        qvec[0] = 1.0;
+        let mut v_hit = vec![0.0_f32; 16];
+        v_hit[0] = 0.96;
+        v_hit[1] = (1.0 - 0.96_f32 * 0.96).sqrt();
+        let mut v_miss = vec![0.0_f32; 16];
+        v_miss[2] = 1.0;
+
+        for (path, body, vec) in [
+            (&p_a_hit, body_a_hit, &v_hit),
+            (&p_a_miss, body_a_miss, &v_miss),
+            (&p_b_hit, body_b_hit, &v_hit),
+        ] {
+            let id: i64 = writer.query_row(
+                "SELECT id FROM item WHERE path=?1",
+                [path.to_str().unwrap()],
+                |r| r.get(0),
+            )?;
+            writer.execute(
+                "INSERT OR REPLACE INTO document(id,body,normalized) VALUES(?1,?2,?3)",
+                params![id, body, norm(body)],
+            )?;
+            writer.execute(
+                "INSERT OR REPLACE INTO document_state(id,stamp) VALUES(?1,'0:0:80:1:0:text-v1')",
+                [id],
+            )?;
+            writer.execute(
+                "INSERT OR REPLACE INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?1,0,?2)",
+                params![id, body.len() as i64],
+            )?;
+            writer.execute(
+                "INSERT OR REPLACE INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
+                params![model, id, crate::vector::pack(vec)],
+            )?;
+        }
+        drop((writer, _lease));
+
+        let reader = crate::open_read(&db)?;
+        let sidecar = sidecar_path_for(&reader, model).expect("disk db sidecar path");
+
+        // 1. First query populates the private 0o600 sidecar on disk.
+        {
+            let mut caches = rag_semantic_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            caches.clear();
+        }
+        let ctx1 = retrieve_with_query_vector(
+            Some(&reader),
+            &RagRequest {
+                query: "disaster recovery failover".into(),
+                scope_dir: Some(scope_a.clone()),
+                ..Default::default()
+            },
+            Some(&qvec),
+            Some(model),
+        )?;
+        assert!(
+            sidecar.is_file(),
+            "expected persisted sidecar at {sidecar:?}"
+        );
+        assert_eq!(ctx1.citations.len(), 1);
+        assert_eq!(ctx1.citations[0].name, "resilience.md");
+        assert_eq!(ctx1.citations[0].matched_by, "semantic_vector");
+
+        // 2. Evict in-memory cache so the next call MUST warm-start from the persisted sidecar
+        //    file on disk (zero full SQLite BLOB scan, zero k-means!).
+        {
+            let mut caches = rag_semantic_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            caches.clear();
+        }
+        let reuse_before = RAG_SIDECAR_REUSE_HITS.load(Ordering::Relaxed);
+        let ctx2 = retrieve_with_query_vector(
+            Some(&reader),
+            &RagRequest {
+                query: "disaster recovery failover".into(),
+                scope_dir: Some(scope_a.clone()),
+                ..Default::default()
+            },
+            Some(&qvec),
+            Some(model),
+        )?;
+        let reuse_after = RAG_SIDECAR_REUSE_HITS.load(Ordering::Relaxed);
+        assert!(
+            reuse_after > reuse_before,
+            "cold RAG query must reuse persisted vector sidecar instead of full SQLite scan"
+        );
+        assert_eq!(ctx2.citations.len(), 1);
+        assert_eq!(ctx2.citations[0].name, "resilience.md");
+        // Strictly scoped to `alpha/`: `outside-scope.md` in `beta/` must NOT leak in.
+        assert!(
+            !ctx2.citations.iter().any(|c| c.name == "outside-scope.md"),
+            "out-of-scope document leaked into scoped RAG results"
+        );
+
+        // 3. Corrupt sidecar must cleanly fall back and recover accurate results.
+        {
+            let mut caches = rag_semantic_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            caches.clear();
+        }
+        let mut raw = std::fs::read(&sidecar)?;
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        std::fs::write(&sidecar, &raw)?;
+        let ctx3 = retrieve_with_query_vector(
+            Some(&reader),
+            &RagRequest {
+                query: "disaster recovery failover".into(),
+                scope_dir: Some(scope_a),
+                ..Default::default()
+            },
+            Some(&qvec),
+            Some(model),
+        )?;
+        assert_eq!(ctx3.citations.len(), 1);
+        assert_eq!(ctx3.citations[0].name, "resilience.md");
+
+        drop(reader);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

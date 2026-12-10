@@ -798,6 +798,19 @@ fn stream_anthropic_turn(
             }));
             continue;
         }
+        // If a user turn immediately follows tool results (e.g. step-limit synthesis or follow-up),
+        // combine them into a single Anthropic `user` message to preserve strict role alternation.
+        if m.role == "user" && !pending_tool_results.is_empty() {
+            let mut blocks = std::mem::take(&mut pending_tool_results);
+            if !m.content.is_empty() {
+                blocks.push(json!({ "type": "text", "text": m.content }));
+            }
+            for img in &m.images {
+                blocks.push(anthropic_image_block(img));
+            }
+            messages.push(json!({ "role": "user", "content": blocks }));
+            continue;
+        }
         flush_tool_results(&mut pending_tool_results, &mut messages);
         if m.role == "assistant" && (!m.tool_calls.is_empty() || !m.thinking_blocks.is_empty()) {
             let mut blocks = Vec::new();

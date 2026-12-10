@@ -661,14 +661,14 @@ pub fn render_preview_with_synthetic_attrs(
     }
 }
 
-pub(super) enum ResidentRead {
+pub(crate) enum ResidentRead {
     Bytes(Vec<u8>),
     Header { bytes: Vec<u8>, total_len: u64 },
     Placeholder { name: String, provider: String },
     Unavailable(String),
 }
 
-pub(super) fn read_resident_bounded(path: &Path, max_bytes: usize) -> ResidentRead {
+pub(crate) fn read_resident_bounded(path: &Path, max_bytes: usize) -> ResidentRead {
     read_resident_impl(path, max_bytes, false)
 }
 

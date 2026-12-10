@@ -339,11 +339,9 @@ impl AgentHome {
             canonical_backup.starts_with(&canonical_backups),
             "refusing to restore backup outside Lumen agent backups directory"
         );
-        ensure!(
-            !crate::rag::is_blocked_direct_path(target_path),
-            "refusing to restore over protected credential path"
-        );
-        let bytes = fs::read(&canonical_backup)?;
+        crate::agent::policy::validate_write_path(target_path)?;
+        let bytes =
+            crate::platform::read_local_checked(&canonical_backup, MAX_SINGLE_BACKUP_BYTES, None)?;
         atomic_write_existing_or_new(target_path, &bytes)?;
         Ok(RestoreBackupResult {
             target_path: target_path.to_string_lossy().into_owned(),
@@ -666,12 +664,30 @@ pub fn atomic_write_existing_or_new(path: &Path, bytes: &[u8]) -> Result<()> {
         ".lumen-edit-{}",
         crate::agent::store::new_id("tmp")
     ));
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(flags)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());

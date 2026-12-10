@@ -58,9 +58,75 @@ struct ActiveRun {
     handle: Option<JoinHandle<()>>,
 }
 
+/// RAII mutex guard preventing concurrent runs from executing on the same `session_id`.
+pub(crate) struct SessionRunGuard {
+    active_sessions: Arc<Mutex<HashMap<String, String>>>,
+    run_id: String,
+    session_id: Option<String>,
+}
+
+impl SessionRunGuard {
+    fn new(
+        active_sessions: Arc<Mutex<HashMap<String, String>>>,
+        run_id: String,
+        initial_session_id: Option<String>,
+    ) -> Result<Self> {
+        if let Some(ref sid) = initial_session_id {
+            let mut guard = active_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing_run) = guard.get(sid) {
+                bail!("session '{sid}' already has an active run ({existing_run})");
+            }
+            guard.insert(sid.clone(), run_id.clone());
+        }
+        Ok(Self {
+            active_sessions,
+            run_id,
+            session_id: initial_session_id,
+        })
+    }
+
+    pub(crate) fn claim_session(&mut self, sid: &str) -> Result<()> {
+        if self.session_id.as_deref() == Some(sid) {
+            return Ok(());
+        }
+        let mut guard = self
+            .active_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing_run) = guard.get(sid)
+            && existing_run != &self.run_id
+        {
+            bail!("session '{sid}' already has an active run ({existing_run})");
+        }
+        if let Some(prev) = self.session_id.take()
+            && guard.get(&prev).is_some_and(|r| r == &self.run_id)
+        {
+            guard.remove(&prev);
+        }
+        guard.insert(sid.to_owned(), self.run_id.clone());
+        self.session_id = Some(sid.to_owned());
+        Ok(())
+    }
+}
+
+impl Drop for SessionRunGuard {
+    fn drop(&mut self) {
+        if let Some(sid) = self.session_id.take() {
+            let mut guard = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.get(&sid).is_some_and(|r| r == &self.run_id) {
+                guard.remove(&sid);
+            }
+        }
+    }
+}
+
 pub struct AgentRuntime {
     deps: Arc<loop_engine::LoopDeps>,
     runs: Arc<Mutex<HashMap<String, ActiveRun>>>,
+    active_sessions: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl AgentRuntime {
@@ -70,6 +136,7 @@ impl AgentRuntime {
         let transport: Arc<dyn HttpTransport> =
             Arc::new(HybridHttpTransport::new(config.remote_transport));
         let approvals = Arc::new(ApprovalBroker::new());
+        let mcp_pool = Arc::new(tools::mcp::StdioMcpPool::new());
         let deps = Arc::new(loop_engine::LoopDeps {
             store,
             home,
@@ -77,10 +144,12 @@ impl AgentRuntime {
             scripts_dir: config.scripts_dir,
             transport,
             approvals,
+            mcp_pool,
         });
         Ok(Self {
             deps,
             runs: Arc::new(Mutex::new(HashMap::new())),
+            active_sessions: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -92,7 +161,12 @@ impl AgentRuntime {
         &self.deps.home
     }
 
+    pub fn mcp_pool(&self) -> &tools::mcp::StdioMcpPool {
+        &self.deps.mcp_pool
+    }
+
     /// Starts a background agent turn thread and immediately returns its `run_id`.
+    /// Rejects concurrent re-entry on the same `session_id` while another run is active.
     pub fn start_run<F>(&self, req: RunRequest, on_event: F) -> Result<String>
     where
         F: Fn(AgentEvent) + Send + Sync + 'static,
@@ -101,25 +175,50 @@ impl AgentRuntime {
         self.reap_finished_runs();
 
         let run_id = new_id("run");
+        let req_session_id = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut session_guard = SessionRunGuard::new(
+            self.active_sessions.clone(),
+            run_id.clone(),
+            req_session_id.clone(),
+        )?;
+        let session_slot = Arc::new(Mutex::new(req_session_id));
+
         let cancel = Arc::new(AtomicBool::new(false));
         let deps = self.deps.clone();
         let runs_map = self.runs.clone();
         let rid_worker = run_id.clone();
         let cancel_worker = cancel.clone();
         let emit: Arc<dyn Fn(AgentEvent) + Send + Sync> = Arc::new(on_event);
+        let slot_worker = session_slot.clone();
 
         let handle = thread::Builder::new()
             .name(format!("lumen-agent-{run_id}"))
             .spawn(move || {
                 let emit_panic = emit.clone();
                 let rid_panic = rid_worker.clone();
+                let slot_panic = slot_worker.clone();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    loop_engine::execute_run(&deps, &rid_worker, req, cancel_worker, emit);
+                    let _keep_guard = &mut session_guard;
+                    loop_engine::execute_run_with_guard(
+                        &deps,
+                        &rid_worker,
+                        req,
+                        cancel_worker,
+                        emit,
+                        Some(_keep_guard),
+                        &slot_worker,
+                    );
                 }));
                 if res.is_err() {
+                    let real_sid = slot_panic.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     emit_panic(AgentEvent::Error {
                         run_id: rid_panic,
-                        session_id: None,
+                        session_id: real_sid,
                         code: "agent_panic".to_owned(),
                         message: "agent worker thread panicked".to_owned(),
                     });
@@ -339,7 +438,16 @@ impl AgentRuntime {
                         .and_then(Value::as_str)
                         .context("tool run args missing target path")?
                         .to_owned();
-                    (PathBuf::from(bak), PathBuf::from(target))
+                    let ws_dir = self
+                        .deps
+                        .store
+                        .get_session(&tr.session_id)?
+                        .and_then(|detail| detail.session.workspace_dir)
+                        .map(PathBuf::from)
+                        .or_else(|| rpc.workspace_dir.as_deref().map(PathBuf::from))
+                        .or_else(policy::user_home_dir);
+                    let resolved_target = policy::resolve_tool_path(&target, ws_dir.as_deref())?;
+                    (PathBuf::from(bak), resolved_target)
                 } else {
                     let bak = rpc
                         .backup_path
@@ -347,8 +455,21 @@ impl AgentRuntime {
                     let target = rpc
                         .target_path
                         .context("restore_backup requires target_path")?;
-                    (PathBuf::from(bak), PathBuf::from(target))
+                    let ws_dir = if let Some(sid) = rpc.session_id.as_deref() {
+                        self.deps
+                            .store
+                            .get_session(sid)?
+                            .and_then(|detail| detail.session.workspace_dir)
+                            .map(PathBuf::from)
+                    } else {
+                        None
+                    }
+                    .or_else(|| rpc.workspace_dir.as_deref().map(PathBuf::from))
+                    .or_else(policy::user_home_dir);
+                    let resolved_target = policy::resolve_tool_path(&target, ws_dir.as_deref())?;
+                    (PathBuf::from(bak), resolved_target)
                 };
+                policy::validate_write_path(&target_path)?;
                 let res = self.deps.home.restore_backup(&backup_path, &target_path)?;
                 Ok(serde_json::to_value(res)?)
             }
@@ -360,5 +481,6 @@ impl AgentRuntime {
 impl Drop for AgentRuntime {
     fn drop(&mut self) {
         self.cancel_all_and_wait();
+        self.deps.mcp_pool.shutdown();
     }
 }

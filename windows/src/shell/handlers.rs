@@ -1255,6 +1255,10 @@ impl HostCore {
         self.ime_composing = false;
         self.active_dialog = None;
         self.quick_switch_folders.clear();
+        self.show_generation = self.show_generation.wrapping_add(1).max(1);
+        self.context_stripped_in_show = false;
+        self.dialog_dismissed_in_show = false;
+        self.cold_selection_retried_in_show = false;
     }
 
     pub(super) fn activate_snippet_by_id(&mut self, id: &str) -> Vec<HostEffect> {
@@ -1618,6 +1622,19 @@ impl HostCore {
             .and_then(|c| c.text_payload())
         {
             ctx_text.to_string()
+        } else if self.last_foreground_hwnd != 0
+            && self.settings.selection_enabled
+            && !self.context_stripped_in_show
+            && !self.cold_selection_retried_in_show
+        {
+            self.cold_selection_retried_in_show = true;
+            return vec![HostEffect::RetryColdSelectionForAiPrompt {
+                generation: self.show_generation,
+                foreground_hwnd: self.last_foreground_hwnd,
+                mode,
+                text,
+                target_lang,
+            }];
         } else if !is_tr {
             self.dismiss_transient_state();
             return vec![

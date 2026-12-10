@@ -2619,56 +2619,76 @@
     flush();
   }
 
-  function renderQaMarkdown(container, rawText) {
-    const savedScroll = container.scrollTop;
-    const normalized = String(rawText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-    const lines = normalized.split("\n");
-    const frag = document.createDocumentFragment();
+  const qaMarkdownStreamState = {
+    container: null,
+    frozenOffset: 0,
+    frozenPrefix: "",
+    frozenCount: 0,
+    lastText: "",
+    rafId: null,
+    pendingText: null,
+  };
+
+  function resetQaMarkdownStreamState() {
+    if (qaMarkdownStreamState.rafId !== null) {
+      cancelAnimationFrame(qaMarkdownStreamState.rafId);
+      qaMarkdownStreamState.rafId = null;
+    }
+    qaMarkdownStreamState.pendingText = null;
+    qaMarkdownStreamState.container = null;
+    qaMarkdownStreamState.frozenOffset = 0;
+    qaMarkdownStreamState.frozenPrefix = "";
+    qaMarkdownStreamState.frozenCount = 0;
+    qaMarkdownStreamState.lastText = "";
+  }
+
+  function qaFenceOf(trimmed) {
+    if (trimmed.startsWith("```")) return "```";
+    if (trimmed.startsWith("~~~")) return "~~~";
+    return null;
+  }
+
+  function qaParseHeading(trimmed) {
+    const m = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+    return m ? { level: Math.min(m[1].length, 4), text: m[2].trim() } : null;
+  }
+
+  function qaIsRule(trimmed) {
+    const compact = trimmed.replace(/[ \t]/g, "");
+    return compact.length >= 3 && (/^-+$/.test(compact) || /^\*+$/.test(compact) || /^_+$/.test(compact));
+  }
+
+  function qaIsTableRow(trimmed) {
+    let pipes = 0;
+    for (let k = 0; k < trimmed.length; k += 1) {
+      if (trimmed[k] === "|") pipes += 1;
+    }
+    return pipes >= 2;
+  }
+
+  function qaParseTableCells(trimmed) {
+    let s = trimmed;
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|")) s = s.slice(0, -1);
+    return s.split("|").map((cell) => cell.trim());
+  }
+
+  function qaIsTableSep(trimmed) {
+    const cells = qaParseTableCells(trimmed);
+    return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+  }
+
+  function qaParseListLine(line) {
+    const mU = line.match(/^(\s*)[-*+]\s+(.+)$/);
+    if (mU) return { ordered: false, text: mU[2].trim() };
+    const mO = line.match(/^(\s*)\d+[.)]\s+(.+)$/);
+    if (mO) return { ordered: true, text: mO[2].trim() };
+    return null;
+  }
+
+  function appendQaMarkdownBlocks(frag, rawText) {
+    const lines = rawText.split("\n");
     let idx = 0;
-
-    function fenceOf(trimmed) {
-      if (trimmed.startsWith("```")) return "```";
-      if (trimmed.startsWith("~~~")) return "~~~";
-      return null;
-    }
-
-    function parseHeading(trimmed) {
-      const m = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*$/);
-      return m ? { level: Math.min(m[1].length, 4), text: m[2].trim() } : null;
-    }
-
-    function isRule(trimmed) {
-      const compact = trimmed.replace(/[ \t]/g, "");
-      return compact.length >= 3 && (/^-+$/.test(compact) || /^\*+$/.test(compact) || /^_+$/.test(compact));
-    }
-
-    function isTableRow(trimmed) {
-      let pipes = 0;
-      for (let k = 0; k < trimmed.length; k += 1) {
-        if (trimmed[k] === "|") pipes += 1;
-      }
-      return pipes >= 2;
-    }
-
-    function parseTableCells(trimmed) {
-      let s = trimmed;
-      if (s.startsWith("|")) s = s.slice(1);
-      if (s.endsWith("|")) s = s.slice(0, -1);
-      return s.split("|").map((cell) => cell.trim());
-    }
-
-    function isTableSep(trimmed) {
-      const cells = parseTableCells(trimmed);
-      return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
-    }
-
-    function parseListLine(line) {
-      const mU = line.match(/^(\s*)[-*+]\s+(.+)$/);
-      if (mU) return { ordered: false, text: mU[2].trim() };
-      const mO = line.match(/^(\s*)\d+[.)]\s+(.+)$/);
-      if (mO) return { ordered: true, text: mO[2].trim() };
-      return null;
-    }
 
     while (idx < lines.length) {
       const line = lines[idx];
@@ -2678,7 +2698,7 @@
         continue;
       }
 
-      const fence = fenceOf(trimmed);
+      const fence = qaFenceOf(trimmed);
       if (fence) {
         const codeLines = [];
         idx += 1;
@@ -2699,7 +2719,7 @@
         continue;
       }
 
-      const heading = parseHeading(trimmed);
+      const heading = qaParseHeading(trimmed);
       if (heading) {
         const h = document.createElement("h" + heading.level);
         appendMarkdownInline(h, heading.text);
@@ -2708,20 +2728,20 @@
         continue;
       }
 
-      if (isRule(trimmed)) {
+      if (qaIsRule(trimmed)) {
         frag.appendChild(document.createElement("hr"));
         idx += 1;
         continue;
       }
 
-      if (idx + 1 < lines.length && isTableRow(trimmed) && isTableSep(lines[idx + 1].trim())) {
-        const headers = parseTableCells(trimmed);
+      if (idx + 1 < lines.length && qaIsTableRow(trimmed) && qaIsTableSep(lines[idx + 1].trim())) {
+        const headers = qaParseTableCells(trimmed);
         idx += 2;
         const rows = [];
         while (idx < lines.length) {
           const rt = lines[idx].trim();
-          if (!rt || !isTableRow(rt)) break;
-          rows.push(parseTableCells(rt));
+          if (!rt || !qaIsTableRow(rt)) break;
+          rows.push(qaParseTableCells(rt));
           idx += 1;
         }
         const table = document.createElement("table");
@@ -2766,11 +2786,11 @@
         continue;
       }
 
-      const listFirst = parseListLine(line);
+      const listFirst = qaParseListLine(line);
       if (listFirst) {
         const listEl = document.createElement(listFirst.ordered ? "ol" : "ul");
         while (idx < lines.length) {
-          const cur = parseListLine(lines[idx]);
+          const cur = qaParseListLine(lines[idx]);
           if (!cur || cur.ordered !== listFirst.ordered) break;
           const li = document.createElement("li");
           appendMarkdownInline(li, cur.text);
@@ -2787,12 +2807,12 @@
         const nt = lines[idx].trim();
         if (
           !nt ||
-          fenceOf(nt) ||
-          parseHeading(nt) ||
-          isRule(nt) ||
+          qaFenceOf(nt) ||
+          qaParseHeading(nt) ||
+          qaIsRule(nt) ||
           nt.startsWith(">") ||
-          parseListLine(lines[idx]) ||
-          (idx + 1 < lines.length && isTableRow(nt) && isTableSep(lines[idx + 1].trim()))
+          qaParseListLine(lines[idx]) ||
+          (idx + 1 < lines.length && qaIsTableRow(nt) && qaIsTableSep(lines[idx + 1].trim()))
         ) {
           break;
         }
@@ -2806,12 +2826,213 @@
       });
       frag.appendChild(p);
     }
+  }
 
-    container.textContent = "";
-    container.appendChild(frag);
+  function splitClosedQaMarkdownPrefix(tailText) {
+    const infos = [];
+    let pos = 0;
+    while (pos <= tailText.length) {
+      const nl = tailText.indexOf("\n", pos);
+      if (nl === -1) {
+        if (pos < tailText.length) {
+          infos.push({ text: tailText.slice(pos), start: pos, end: tailText.length, hasNl: false });
+        }
+        break;
+      }
+      infos.push({ text: tailText.slice(pos, nl), start: pos, end: nl + 1, hasNl: true });
+      pos = nl + 1;
+      if (pos === tailText.length) break;
+    }
+
+    let consumedLen = 0;
+    let i = 0;
+    while (i < infos.length) {
+      const info = infos[i];
+      const trimmed = info.text.trim();
+      if (!trimmed) {
+        if (info.hasNl) {
+          consumedLen = info.end;
+          i += 1;
+          continue;
+        }
+        break;
+      }
+
+      const fence = qaFenceOf(trimmed);
+      if (fence) {
+        let j = i + 1;
+        let closedAt = -1;
+        while (j < infos.length) {
+          const ct = infos[j].text.trim();
+          if (ct.startsWith(fence) && ct.slice(fence.length).trim() === "") {
+            if (infos[j].hasNl) {
+              closedAt = j;
+            }
+            break;
+          }
+          j += 1;
+        }
+        if (closedAt >= 0) {
+          consumedLen = infos[closedAt].end;
+          i = closedAt + 1;
+          continue;
+        }
+        break;
+      }
+
+      if (qaParseHeading(trimmed) || qaIsRule(trimmed)) {
+        if (info.hasNl) {
+          consumedLen = info.end;
+          i += 1;
+          continue;
+        }
+        break;
+      }
+
+      if (i + 1 < infos.length && qaIsTableRow(trimmed) && qaIsTableSep(infos[i + 1].text.trim())) {
+        let j = i + 2;
+        while (j < infos.length) {
+          const rt = infos[j].text.trim();
+          if (!rt || !qaIsTableRow(rt)) break;
+          j += 1;
+        }
+        if (j < infos.length && infos[j].hasNl) {
+          consumedLen = infos[j - 1].end;
+          i = j;
+          continue;
+        }
+        break;
+      }
+
+      if (trimmed.startsWith(">")) {
+        let j = i + 1;
+        while (j < infos.length && infos[j].text.trim().startsWith(">")) {
+          j += 1;
+        }
+        if (j < infos.length && infos[j].hasNl) {
+          consumedLen = infos[j - 1].end;
+          i = j;
+          continue;
+        }
+        break;
+      }
+
+      const listFirst = qaParseListLine(info.text);
+      if (listFirst) {
+        let j = i + 1;
+        while (j < infos.length) {
+          const cur = qaParseListLine(infos[j].text);
+          if (!cur || cur.ordered !== listFirst.ordered) break;
+          j += 1;
+        }
+        if (j < infos.length && infos[j].hasNl) {
+          consumedLen = infos[j - 1].end;
+          i = j;
+          continue;
+        }
+        break;
+      }
+
+      let j = i + 1;
+      while (j < infos.length) {
+        const nt = infos[j].text.trim();
+        if (
+          !nt ||
+          qaFenceOf(nt) ||
+          qaParseHeading(nt) ||
+          qaIsRule(nt) ||
+          nt.startsWith(">") ||
+          qaParseListLine(infos[j].text) ||
+          (j + 1 < infos.length && qaIsTableRow(nt) && qaIsTableSep(infos[j + 1].text.trim()))
+        ) {
+          break;
+        }
+        j += 1;
+      }
+      if (j < infos.length && infos[j].hasNl) {
+        consumedLen = infos[j - 1].end;
+        i = j;
+        continue;
+      }
+      break;
+    }
+
+    return {
+      closedText: consumedLen > 0 ? tailText.slice(0, consumedLen) : "",
+      consumedLen,
+      activeTail: tailText.slice(consumedLen),
+    };
+  }
+
+  function renderQaMarkdown(container, rawText) {
+    const savedScroll = container.scrollTop;
+    const normalized = String(rawText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const st = qaMarkdownStreamState;
+    if (
+      st.container === container &&
+      st.lastText === normalized &&
+      container.childNodes.length >= st.frozenCount
+    ) {
+      return;
+    }
+    if (
+      st.container !== container ||
+      st.frozenOffset > normalized.length ||
+      normalized.slice(0, st.frozenOffset) !== st.frozenPrefix
+    ) {
+      st.container = container;
+      st.frozenOffset = 0;
+      st.frozenPrefix = "";
+      st.frozenCount = 0;
+      container.textContent = "";
+    }
+
+    // Remove only the trailing unclosed active block(s); frozen prefix DOM nodes remain stable.
+    while (container.childNodes.length > st.frozenCount) {
+      container.lastChild.remove();
+    }
+
+    const tail = normalized.slice(st.frozenOffset);
+    const { closedText, consumedLen, activeTail } = splitClosedQaMarkdownPrefix(tail);
+    if (consumedLen > 0) {
+      const frozenFrag = document.createDocumentFragment();
+      appendQaMarkdownBlocks(frozenFrag, closedText);
+      container.appendChild(frozenFrag);
+      st.frozenCount = container.childNodes.length;
+      st.frozenOffset += consumedLen;
+      st.frozenPrefix = normalized.slice(0, st.frozenOffset);
+    }
+    if (activeTail) {
+      const tailFrag = document.createDocumentFragment();
+      appendQaMarkdownBlocks(tailFrag, activeTail);
+      container.appendChild(tailFrag);
+    }
+    st.lastText = normalized;
     if (savedScroll > 0) {
       container.scrollTop = savedScroll;
     }
+  }
+
+  function scheduleQaMarkdownRender(container, rawText, isStreaming) {
+    if (!isStreaming) {
+      if (qaMarkdownStreamState.rafId !== null) {
+        cancelAnimationFrame(qaMarkdownStreamState.rafId);
+        qaMarkdownStreamState.rafId = null;
+      }
+      qaMarkdownStreamState.pendingText = null;
+      renderQaMarkdown(container, rawText);
+      return;
+    }
+    qaMarkdownStreamState.pendingText = rawText;
+    if (qaMarkdownStreamState.rafId !== null) return;
+    qaMarkdownStreamState.rafId = requestAnimationFrame(() => {
+      qaMarkdownStreamState.rafId = null;
+      const next = qaMarkdownStreamState.pendingText;
+      qaMarkdownStreamState.pendingText = null;
+      if (typeof next === "string") {
+        renderQaMarkdown(container, next);
+      }
+    });
   }
 
   function renderAiStreamCard() {
@@ -2895,11 +3116,12 @@
 
     if (!isTranslate && hasOutput) {
       dom.aiOutputText.classList.add("is-markdown");
-      if (dom.aiOutputText.dataset.mdSource !== ai.output) {
+      if (dom.aiOutputText.dataset.mdSource !== ai.output || !isBusy) {
         dom.aiOutputText.dataset.mdSource = ai.output;
-        renderQaMarkdown(dom.aiOutputText, ai.output);
+        scheduleQaMarkdownRender(dom.aiOutputText, ai.output, isBusy);
       }
     } else {
+      resetQaMarkdownStreamState();
       dom.aiOutputText.classList.remove("is-markdown");
       delete dom.aiOutputText.dataset.mdSource;
       dom.aiOutputText.textContent = ai.output || (isBusy ? t("正在等待模型响应…", "Waiting for model response…") : "");
@@ -3470,6 +3692,23 @@
     }
   }
 
+  function renderResultsHotPath() {
+    renderScopeChips();
+    renderHeaderControls();
+    renderContextQuickActions();
+    renderMultiSelectBar();
+    renderPinnedSnippets();
+    renderFilterHints();
+    renderOnboardingCard();
+    renderResults();
+    renderClipboardDetailPane();
+    renderAiStreamCard();
+    renderScriptArgPromptCard();
+    renderScriptOutputCard();
+    renderInlinePreview();
+    renderFooter();
+  }
+
   function renderAll() {
     applyTheme();
     applyLocale();
@@ -3553,6 +3792,40 @@
         }
         syncQueryFromHost(state.query);
         renderAll();
+        break;
+      }
+
+      case "results_update": {
+        const prevQuery = state.query;
+        const prevScopeLen = state.scopeStack.length;
+        state.query = String(msg.query || "");
+        state.scopeStack = Array.isArray(msg.scope_stack) ? msg.scope_stack : [];
+        state.results = Array.isArray(msg.results) ? msg.results : [];
+        if (state.query !== prevQuery) {
+          dom.resultsPane.scrollTop = 0;
+        }
+        if (
+          state.query !== prevQuery ||
+          state.scopeStack.length !== prevScopeLen ||
+          state.results.length === 0
+        ) {
+          state.navigatedSelection = false;
+          state.multiSelectAnchorIndex = -1;
+        }
+        state.selectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
+        state.panelMode = msg.panel_mode || "search";
+        state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
+        state.showOnboarding = Boolean(msg.show_onboarding);
+        if (
+          state.query === "" &&
+          state.scopeStack.length === 0 &&
+          state.results.length === 0 &&
+          !state.capturedContext
+        ) {
+          state.selectedFilePaths = [];
+        }
+        syncQueryFromHost(state.query);
+        renderResultsHotPath();
         break;
       }
 

@@ -571,6 +571,48 @@ final class LauncherSmoke {
               LauncherUpdater.parseMirrorsManifest(badVersionMirrorsJSON, transport: transport) == nil else {
             throw Failure("mirrors.json parsing failed unit assertions")
         }
+
+        // Verify lumen_domain_update_verify_json SignedUpdateEnvelope + monotonic seq anti-rollback + platform check.
+        func makeEnvelope(version: String, build: String, platform: String, seq: UInt64, key: P256.Signing.PrivateKey) throws -> Data {
+            let payloadJSON = """
+            {"version":"\(version)","build":"\(build)","channel":"stable","platform":"\(platform)","seq":\(seq),"published_at":"2026-12-09T12:00:00Z","url":"https://github.com/Surfire/Lumen/releases/download/v\(version)/Lumen.app.zip","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size":1024,"notes":"Envelope test","delta_patches":[]}
+            """
+            let payloadData = Data(payloadJSON.utf8)
+            let sig = try key.signature(for: payloadData)
+            let envObj: [String: Any] = [
+                "schema_version": 1,
+                "payload_b64": payloadData.base64EncodedString(),
+                "sig_p256_b64": sig.rawRepresentation.base64EncodedString(),
+            ]
+            return try JSONSerialization.data(withJSONObject: envObj)
+        }
+        let validEnv = try makeEnvelope(version: "0.11.0", build: "90", platform: "macos", seq: 42, key: testKey)
+        let verifiedEnv = try LauncherUpdater.verifySignedEnvelope(
+            validEnv,
+            channel: .stable,
+            lastAcceptedSeq: 41,
+            currentVersion: "0.10.0",
+            currentBuild: "72",
+            publicKeyX963: testPub,
+            allowLoopback: false
+        )
+        guard verifiedEnv.release?.version == "0.11.0", verifiedEnv.seq == 42 else {
+            throw Failure("SignedUpdateEnvelope verification failed to accept valid macOS update")
+        }
+        // Reject wrong platform ("windows").
+        let wrongPlatformEnv = try makeEnvelope(version: "0.11.0", build: "90", platform: "windows", seq: 43, key: testKey)
+        if (try? LauncherUpdater.verifySignedEnvelope(wrongPlatformEnv, channel: .stable, lastAcceptedSeq: 42, currentVersion: "0.10.0", currentBuild: "72", publicKeyX963: testPub)) != nil {
+            throw Failure("SignedUpdateEnvelope accepted wrong platform 'windows'")
+        }
+        // Reject monotonic seq rollback (seq 41 < lastAcceptedSeq 42).
+        let rollbackEnv = try makeEnvelope(version: "0.11.0", build: "90", platform: "macos", seq: 41, key: testKey)
+        if (try? LauncherUpdater.verifySignedEnvelope(rollbackEnv, channel: .stable, lastAcceptedSeq: 42, currentVersion: "0.10.0", currentBuild: "72", publicKeyX963: testPub)) != nil {
+            throw Failure("SignedUpdateEnvelope failed to reject monotonic seq rollback")
+        }
+        // Reject wrong signing key.
+        if (try? LauncherUpdater.verifySignedEnvelope(validEnv, channel: .stable, lastAcceptedSeq: 0, currentVersion: "0.10.0", currentBuild: "72", publicKeyX963: otherPub)) != nil {
+            throw Failure("SignedUpdateEnvelope accepted invalid P-256 signature")
+        }
     }
 
     @MainActor
@@ -1055,6 +1097,17 @@ final class LauncherSmoke {
         guard let pinned = history.items.first else { throw Failure("text capture did not reach history") }
         try check(history.items.count == 1 && pinned.text == invoice && pinned.capturedAt >= earliestCapture,
                   "captured text or timestamp did not round-trip")
+        // P1 #9 regression: 1Password pasteboard marker must NEVER be written to clipboard.sqlite.
+        do {
+            let secretItem = NSPasteboardItem()
+            secretItem.setString("1password-master-secret-do-not-store", forType: .string)
+            secretItem.setData(Data(), forType: NSPasteboard.PasteboardType("com.agilebits.onepassword"))
+            board.clearContents()
+            board.writeObjects([secretItem])
+            history.poll()
+            try check(history.items == [pinned] && !history.items.contains(where: { $0.text == "1password-master-secret-do-not-store" }),
+                      "ClipboardManager persisted com.agilebits.onepassword secret into clipboard.sqlite")
+        }
         try write(invoice)
         history.poll()
         try check(history.items == [pinned], "consecutive identical text captured twice")
@@ -1120,6 +1173,8 @@ final class LauncherSmoke {
               let full = NSBitmapImageRep(data: png), let thumb = NSBitmapImageRep(data: thumbnail) else {
             throw Failure("image capture did not produce a PNG and thumbnail")
         }
+        try check(history.thumbnail(id: clip.id) != nil,
+                  "ClipboardManager.thumbnail(id:) failed to decode via serialized storeQueue")
         try check(full.pixelsWide > thumb.pixelsWide && thumb.pixelsWide <= 240 && png.count <= 2 * 1024 * 1024 &&
                   png.starts(with: [137, 80, 78, 71]) && thumbnail.starts(with: [137, 80, 78, 71]),
                   "image payload or thumbnail had the wrong format or dimensions")
@@ -10191,13 +10246,14 @@ final class LauncherSmoke {
         simulatedFrontmostApp = NSRunningApplication.current
         app.dismissSearch()
         app.showSearch()
-        try check(model.activeFileDialog?.kind == .save &&
-                  model.openFinderFolders.map(\.path) == [spaceRootPath] &&
-                  model.visibleResults.first == .finderFolder(OpenFinderFolder(path: spaceRootPath, name: "Scope Space Dir")) &&
-                  app.panel.frame.size == PanelGeometry.size(
-                      for: app.panelState, rows: model.visibleResults, showsResults: model.showsResults, hasFileDialogBanner: true
-                  ),
-                  "AppDelegate showSearch did not present Quick Switch banner + Finder folder row")
+        try await until("AppDelegate showSearch did not present Quick Switch banner + Finder folder row") {
+            model.activeFileDialog?.kind == .save &&
+                model.openFinderFolders.map(\.path) == [spaceRootPath] &&
+                model.visibleResults.first == .finderFolder(OpenFinderFolder(path: spaceRootPath, name: "Scope Space Dir")) &&
+                app.panel.frame.size == PanelGeometry.size(
+                    for: app.panelState, rows: model.visibleResults, showsResults: model.showsResults, hasFileDialogBanner: true
+                )
+        }
         app.panel.contentView?.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(40))
         let fileDialogLight = try render(.aqua, window: app.panel)
@@ -10226,8 +10282,10 @@ final class LauncherSmoke {
 
         // Plain Return on .finderFolder navigates active dialog & clears activeFileDialog.
         app.showSearch()
-        try check(model.activeFileDialog?.kind == .save && model.selectedResult == .finderFolder(OpenFinderFolder(path: spaceRootPath, name: "Scope Space Dir")),
-                  "reopened Quick Switch did not auto-select Finder folder")
+        try await until("reopened Quick Switch did not auto-select Finder folder") {
+            model.activeFileDialog?.kind == .save &&
+                model.selectedResult == .finderFolder(OpenFinderFolder(path: spaceRootPath, name: "Scope Space Dir"))
+        }
         try key(kVK_Return, "\r", in: app)
         try await until("Return on .finderFolder navigated dialog via FileDialogBridge") {
             !app.searchPresented &&
@@ -10243,7 +10301,9 @@ final class LauncherSmoke {
         fileDialogAXAdapter.configureNode(openField, role: kAXOutlineRole as String)
         fileDialogAXAdapter.configureApp(pid: testPID, bundleID: "com.apple.Preview", focusedWindow: openWindow, focusedElement: openField)
         app.showSearch()
-        try check(model.activeFileDialog?.kind == .open, "AppDelegate did not detect Open dialog")
+        try await until("AppDelegate did not detect Open dialog") {
+            model.activeFileDialog?.kind == .open
+        }
         model.clearFileDialogContext()
         try check(model.activeFileDialog == nil && model.openFinderFolders.isEmpty,
                   "clearFileDialogContext did not clear Quick Switch state")
@@ -10458,7 +10518,8 @@ final class LauncherSmoke {
         ```swift
         let x = 1
         """
-        let mdBlocks = AgentMarkdownBlockCache.shared.blocks(for: mdSample)
+        let mdSnap1 = AgentMarkdownBlockCache.shared.snapshot(for: mdSample)
+        let mdBlocks = mdSnap1.allBlocks
         let hasHeading = mdBlocks.contains { if case .heading(_, 2, let t) = $0 { return t.contains("补充材料目录总结") }; return false }
         let hasParagraph = mdBlocks.contains { if case .paragraph(_, let t) = $0 { return t.contains("港高才申请") && t.contains("scan.pdf") && t.contains("[1]") }; return false }
         let hasDivider = mdBlocks.contains { if case .divider = $0 { return true }; return false }
@@ -10468,10 +10529,68 @@ final class LauncherSmoke {
         try check(hasHeading && hasParagraph && hasDivider && hasList && hasTable && hasCode,
                   "AgentMarkdownView block parser failed to parse structured Markdown blocks: \(mdBlocks)")
         let streamingNext = mdSample + "\nlet y = 2\n```"
-        let incrementalBlocks = AgentMarkdownBlockCache.shared.blocks(for: streamingNext)
+        let mdSnap2 = AgentMarkdownBlockCache.shared.snapshot(for: streamingNext)
+        let incrementalBlocks = mdSnap2.allBlocks
         try check(incrementalBlocks.count == mdBlocks.count &&
-                  incrementalBlocks.prefix(mdBlocks.count - 1).map(\.id) == mdBlocks.prefix(mdBlocks.count - 1).map(\.id),
-                  "AgentMarkdownBlockCache did not preserve stable prefix block IDs during incremental streaming")
+                  incrementalBlocks.prefix(mdBlocks.count - 1).map(\.id) == mdBlocks.prefix(mdBlocks.count - 1).map(\.id) &&
+                  mdSnap2.frozenVersion == mdSnap1.frozenVersion &&
+                  mdSnap2.frozenBlocks == mdSnap1.frozenBlocks,
+                  "AgentMarkdownBlockCache did not freeze completed blocks with constant frozenVersion during incremental streaming")
+        let mdSnap3 = AgentMarkdownBlockCache.shared.snapshot(for: streamingNext + "\n\nTrailing new paragraph.")
+        try check(mdSnap3.frozenBlocks.count == mdSnap2.frozenBlocks.count + 1 &&
+                  mdSnap3.frozenVersion != mdSnap2.frozenVersion,
+                  "AgentMarkdownBlockCache did not freeze closed code block when a new trailing block started")
+
+        // Streaming mid-line boundary regressions: partial table row ("| B1") and partial ordered list marker ("2.")
+        // must NOT prematurely freeze the preceding table/list before the trailing line completes with `\n`.
+        let partialTableChunk1 = "## Table Heading\n\n| Col1 | Col2 |\n| --- | --- |\n| A1 | A2 |\n| B1"
+        let partialTableSnap1 = AgentMarkdownBlockCache.shared.snapshot(for: partialTableChunk1)
+        try check(partialTableSnap1.frozenBlocks.count == 1,
+                  "Streaming partial table row prematurely froze the open table: frozen=\(partialTableSnap1.frozenBlocks)")
+        let partialTableChunk2 = partialTableChunk1 + " | B2 |\n| C1 | C2 |"
+        let partialTableSnap2 = AgentMarkdownBlockCache.shared.snapshot(for: partialTableChunk2)
+        let mergedTableBlocks = partialTableSnap2.allBlocks
+        let tableIntact: Bool = {
+            guard mergedTableBlocks.count == 2,
+                  case .heading(_, 2, "Table Heading") = mergedTableBlocks[0],
+                  case .table(_, let h, let r) = mergedTableBlocks[1] else { return false }
+            return h == ["Col1", "Col2"] && r == [["A1", "A2"], ["B1", "B2"], ["C1", "C2"]]
+        }()
+        try check(tableIntact,
+                  "Streaming partial table row fractured into raw text or split tables: \(mergedTableBlocks)")
+
+        let partialListChunk1 = "## List Heading\n\n1. First\n2."
+        let partialListSnap1 = AgentMarkdownBlockCache.shared.snapshot(for: partialListChunk1)
+        try check(partialListSnap1.frozenBlocks.count == 1,
+                  "Streaming partial ordered list marker prematurely froze the open list: frozen=\(partialListSnap1.frozenBlocks)")
+        let partialListChunk2 = partialListChunk1 + " Second\n3. Third"
+        let partialListSnap2 = AgentMarkdownBlockCache.shared.snapshot(for: partialListChunk2)
+        let mergedListBlocks = partialListSnap2.allBlocks
+        let listIntact: Bool = {
+            guard mergedListBlocks.count == 2,
+                  case .heading(_, 2, "List Heading") = mergedListBlocks[0],
+                  case .orderedList(_, let items) = mergedListBlocks[1] else { return false }
+            return items.map(\.marker) == ["1.", "2.", "3."] && items.map(\.text) == ["First", "Second", "Third"]
+        }()
+        try check(listIntact,
+                  "Streaming partial ordered list fractured into multiple lists: \(mergedListBlocks)")
+
+        // Standalone (no leading heading) partial table & ordered list chunks must also stay intact.
+        _ = AgentMarkdownBlockCache.shared.snapshot(for: "| Col1 | Col2 |\n| --- | --- |\n| A1 | A2 |\n| B1")
+        let standaloneTable = AgentMarkdownBlockCache.shared.blocks(for: "| Col1 | Col2 |\n| --- | --- |\n| A1 | A2 |\n| B1 | B2 |\n| C1 | C2 |")
+        let standaloneTableOK: Bool = {
+            guard standaloneTable.count == 1, case .table(_, let h, let r) = standaloneTable[0] else { return false }
+            return h == ["Col1", "Col2"] && r == [["A1", "A2"], ["B1", "B2"], ["C1", "C2"]]
+        }()
+        try check(standaloneTableOK, "Standalone streaming table fractured: \(standaloneTable)")
+
+        _ = AgentMarkdownBlockCache.shared.snapshot(for: "1. First\n2.")
+        let standaloneList = AgentMarkdownBlockCache.shared.blocks(for: "1. First\n2. Second\n3. Third")
+        let standaloneListOK: Bool = {
+            guard standaloneList.count == 1, case .orderedList(_, let items) = standaloneList[0] else { return false }
+            return items.map(\.marker) == ["1.", "2.", "3."] && items.map(\.text) == ["First", "Second", "Third"]
+        }()
+        try check(standaloneListOK, "Standalone streaming ordered list fractured: \(standaloneList)")
         let highlighted = AgentCodeSyntaxHighlighter.highlight("let x = 1 // comment", language: "swift", colorScheme: .dark)
         try check(highlighted.runs.count >= 3,
                   "AgentCodeSyntaxHighlighter did not tokenize keywords/numbers/comments")
@@ -10511,6 +10630,16 @@ final class LauncherSmoke {
         )
         electronSystemBridge.wokenFocused[electronAppNode] = electronLeafNode
         electronSystemBridge.wokenWindow[electronAppNode] = electronWindowNode
+
+        // Passive probe (`allowDeepWake: false`) must NEVER write AXManualAccessibility / AXEnhancedUserInterface.
+        let passiveElectronProbe = electronContextBridge.captureAccessibility(
+            pid: electronPID,
+            bundleIdentifier: "com.google.antigravity",
+            appName: "Antigravity",
+            allowDeepWake: false
+        )
+        try check(passiveElectronProbe == .none && electronSystemBridge.manualAXSetCount(for: electronAppNode) == 0,
+                  "Passive showSearch probe unexpectedly wrote AXManualAccessibility / AXEnhancedUserInterface")
 
         let electronCaptured = electronContextBridge.capture(
             pid: electronPID,
@@ -10700,11 +10829,12 @@ final class LauncherSmoke {
         contextCaptureEnabled = true
         simulatedFrontmostApp = NSRunningApplication.current
         app.showSearch()
-        try check(model.activeContext == .selectedText(text: "hello world", appName: NSRunningApplication.current.localizedName, canReplace: true) &&
-                  app.panel.frame.size == PanelGeometry.size(
-                      for: app.panelState, rows: model.visibleResults, showsResults: model.showsResults, hasContextBanner: true
-                  ),
-                  "showSearch did not capture AXSelectedText context or update panel geometry")
+        try await until("showSearch did not capture AXSelectedText context or update panel geometry") {
+            model.activeContext == .selectedText(text: "hello world", appName: NSRunningApplication.current.localizedName, canReplace: true) &&
+                app.panel.frame.size == PanelGeometry.size(
+                    for: app.panelState, rows: model.visibleResults, showsResults: model.showsResults, hasContextBanner: true
+                )
+        }
 
         // qa empty + non-empty instruction pass-through.
         try type("qa ", into: app)
@@ -10756,6 +10886,9 @@ final class LauncherSmoke {
         // 3. Submitted QA request excludes the dismissed context.
         // 4. Cmd+Shift+Delete when activeContext == nil returns false.
         app.showSearch()
+        try await until("reopened search did not capture context before banner check") {
+            model.activeContext == .selectedText(text: "hello world", appName: NSRunningApplication.current.localizedName, canReplace: true)
+        }
         app.panel.contentView?.layoutSubtreeIfNeeded()
         try await Task.sleep(for: .milliseconds(60))
         let bannerLight = try render(.aqua, window: app.panel)
@@ -10803,6 +10936,9 @@ final class LauncherSmoke {
         // Also test ForwardDelete (Fn+Cmd+Shift+Delete) dismissal preserving typed text.
         app.dismissSearch()
         app.showSearch()
+        try await until("reopened search did not capture context for ForwardDelete check") {
+            model.activeContext != nil
+        }
         try type("qa 总结", into: app)
         try check(model.activeContext != nil, "reopened search did not capture context for ForwardDelete check")
         try key(kVK_ForwardDelete, "\u{f728}", in: app, throughPanel: true, flags: [.command, .shift])
@@ -10818,12 +10954,14 @@ final class LauncherSmoke {
         contextPB.clearContents()
         contextPB.setString("dismissed clipboard context", forType: .string)
         app.showSearch()
-        try check(model.activeContext == .clipboardText(text: "dismissed clipboard context"),
-                  "showSearch did not capture fresh clipboard fallback context")
+        try await until("showSearch did not capture fresh clipboard fallback context") {
+            model.activeContext == .clipboardText(text: "dismissed clipboard context")
+        }
         try key(kVK_Delete, "\u{7f}", in: app, throughPanel: true, flags: [.command, .shift])
         try check(model.activeContext == nil, "Cmd+Shift+Delete did not clear clipboard context")
         app.dismissSearch()
         app.showSearch()
+        try await Task.sleep(for: .milliseconds(50))
         try check(model.activeContext == nil,
                   "dismissed clipboard context resurrected on next showSearch without a new copy")
         app.dismissSearch()

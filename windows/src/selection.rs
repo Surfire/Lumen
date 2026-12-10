@@ -180,6 +180,18 @@ pub enum SelectionProbe {
     Empty,
 }
 
+/// Controls whether foreground selection probing performs a single fast no-sleep pass
+/// (passive launcher open) or allows Chromium cold-accessibility wake retries (explicit user action).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectionProbeMode {
+    /// Single fast UIA/Shell pass with zero sleep — used for passive launcher open.
+    #[default]
+    Fast,
+    /// Explicit user-triggered selection action: allows Chromium cold-accessibility wake retries
+    /// when the initial fast probe returns `Empty`.
+    ColdWakeOnEmpty,
+}
+
 /// Mockable foreground selection / replacement adapter over OS accessibility and Shell APIs.
 pub trait SelectionAdapter {
     fn capture_foreground_context(&self, target_hwnd: isize) -> Option<CapturedContext>;
@@ -192,6 +204,17 @@ pub trait SelectionAdapter {
             None => SelectionProbe::Empty,
         }
     }
+
+    /// Probes foreground selection under `mode` (`Fast` = single no-sleep pass;
+    /// `ColdWakeOnEmpty` = cold-wake retry allowed on explicit user action).
+    fn probe_foreground_context_with_mode(
+        &self,
+        target_hwnd: isize,
+        mode: SelectionProbeMode,
+    ) -> SelectionProbe {
+        let _ = mode;
+        self.probe_foreground_context(target_hwnd)
+    }
 }
 
 /// Captures active context with strict priority order:
@@ -203,8 +226,26 @@ pub fn capture_context_with_fallback(
     clipboard: Option<&str>,
     selection_enabled: bool,
 ) -> Option<CapturedContext> {
+    capture_context_with_fallback_mode(
+        adapter,
+        target_hwnd,
+        clipboard,
+        selection_enabled,
+        SelectionProbeMode::Fast,
+    )
+}
+
+/// Captures active context using the explicit [`SelectionProbeMode`] (`Fast` for passive
+/// window open; `ColdWakeOnEmpty` for explicit user-triggered selection actions).
+pub fn capture_context_with_fallback_mode(
+    adapter: &dyn SelectionAdapter,
+    target_hwnd: isize,
+    clipboard: Option<&str>,
+    selection_enabled: bool,
+    mode: SelectionProbeMode,
+) -> Option<CapturedContext> {
     if selection_enabled && target_hwnd != 0 {
-        match adapter.probe_foreground_context(target_hwnd) {
+        match adapter.probe_foreground_context_with_mode(target_hwnd, mode) {
             SelectionProbe::PasswordBlocked => return None,
             SelectionProbe::Captured(ctx) => {
                 if let Some(normalized) = normalize_captured_context(ctx) {
@@ -359,6 +400,28 @@ where
         }
     }
     SelectionProbe::Empty
+}
+
+#[cfg(any(windows, test))]
+fn probe_with_mode<P, W, S>(
+    mode: SelectionProbeMode,
+    initial: SelectionProbe,
+    max_retries: usize,
+    wake: W,
+    sleep_step: S,
+    probe_once: P,
+) -> SelectionProbe
+where
+    P: FnMut() -> SelectionProbe,
+    W: FnMut(),
+    S: FnMut(),
+{
+    match mode {
+        SelectionProbeMode::Fast => initial,
+        SelectionProbeMode::ColdWakeOnEmpty => {
+            retry_cold_probe(initial, max_retries, wake, sleep_step, probe_once)
+        }
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -627,6 +690,14 @@ mod win32 {
         }
 
         fn probe_foreground_context(&self, target_hwnd: isize) -> SelectionProbe {
+            self.probe_foreground_context_with_mode(target_hwnd, SelectionProbeMode::Fast)
+        }
+
+        fn probe_foreground_context_with_mode(
+            &self,
+            target_hwnd: isize,
+            mode: SelectionProbeMode,
+        ) -> SelectionProbe {
             let Some((hwnd, pid)) = validate_target_window(target_hwnd) else {
                 return SelectionProbe::Empty;
             };
@@ -661,7 +732,8 @@ mod win32 {
             }
 
             let initial = probe_chromium_once(&automation, hwnd, pid, app_name.clone());
-            retry_cold_probe(
+            probe_with_mode(
+                mode,
                 initial,
                 CHROMIUM_WAKE_RETRIES,
                 || wake_chromium_accessibility(hwnd),
@@ -1731,6 +1803,61 @@ mod tests {
         );
         assert_eq!(blocked_initial, SelectionProbe::PasswordBlocked);
         assert_eq!((wake_calls, sleep_calls, probe_calls), (0, 0, 0));
+    }
+
+    #[test]
+    fn fast_probe_mode_never_sleeps_or_wakes_while_cold_wake_retries_on_demand() {
+        // Passive show mode (`Fast`): zero wakes, zero sleeps, zero retry probes even on Empty.
+        let mut wake_calls = 0usize;
+        let mut sleep_calls = 0usize;
+        let mut retry_probes = 0usize;
+        let fast_res = probe_with_mode(
+            SelectionProbeMode::Fast,
+            SelectionProbe::Empty,
+            CHROMIUM_WAKE_RETRIES,
+            || wake_calls += 1,
+            || sleep_calls += 1,
+            || {
+                retry_probes += 1;
+                SelectionProbe::Captured(CapturedContext::SelectedText {
+                    text: "should not run in fast mode".to_string(),
+                    app_name: Some("Chrome".to_string()),
+                    can_replace: false,
+                })
+            },
+        );
+        assert_eq!(fast_res, SelectionProbe::Empty);
+        assert_eq!((wake_calls, sleep_calls, retry_probes), (0, 0, 0));
+
+        // Explicit user-triggered mode (`ColdWakeOnEmpty`): wakes and retries when initial probe is Empty.
+        let mut cold_wakes = 0usize;
+        let mut cold_sleeps = 0usize;
+        let mut cold_probes = 0usize;
+        let cold_res = probe_with_mode(
+            SelectionProbeMode::ColdWakeOnEmpty,
+            SelectionProbe::Empty,
+            CHROMIUM_WAKE_RETRIES,
+            || cold_wakes += 1,
+            || cold_sleeps += 1,
+            || {
+                cold_probes += 1;
+                if cold_probes == 2 {
+                    SelectionProbe::Captured(CapturedContext::SelectedText {
+                        text: "woken selection".to_string(),
+                        app_name: Some("Chrome".to_string()),
+                        can_replace: false,
+                    })
+                } else {
+                    SelectionProbe::Empty
+                }
+            },
+        );
+        assert!(matches!(
+            cold_res,
+            SelectionProbe::Captured(CapturedContext::SelectedText { ref text, .. })
+                if text == "woken selection"
+        ));
+        assert_eq!((cold_wakes, cold_sleeps, cold_probes), (1, 2, 2));
     }
 
     #[test]

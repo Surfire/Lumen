@@ -311,7 +311,7 @@ pub(crate) fn local_openai_status_coverage(
     ))
 }
 
-fn has_gemma_store(conn: &Connection) -> Result<bool> {
+pub(crate) fn has_gemma_store(conn: &Connection) -> Result<bool> {
     Ok(conn
         .prepare_cached(
             "SELECT count(*)=2 FROM sqlite_schema
@@ -364,7 +364,7 @@ const LOCAL_OPENAI_CORPUS_MIN_COSINE: f32 = 0.25;
 const LOCAL_OPENAI_Z_THRESHOLD: f64 = 1.5;
 const GEMMA_MIN_CHUNK_BYTES: usize = 24;
 
-fn scope_state(conn: &Connection) -> Result<(Option<String>, bool)> {
+pub(crate) fn scope_state(conn: &Connection) -> Result<(Option<String>, bool)> {
     let saved: Option<String> = conn
         .query_row("SELECT value FROM info WHERE key='scope'", [], |row| {
             row.get(0)
@@ -2583,11 +2583,11 @@ fn search_gemma(
 const LEGACY: &str = "SELECT c.document_id, c.id, i.path, c.vector, c.end_byte - c.start_byte FROM semantic_chunk c
     JOIN item i ON i.id=c.document_id WHERE i.availability IN ('local','provider_metadata_only') AND c.vector IS NOT NULL";
 
-struct Paragraph {
-    document: i64,
-    chunk: i64,
-    path: Box<str>,
-    bytes: usize,
+pub(crate) struct Paragraph {
+    pub(crate) document: i64,
+    pub(crate) chunk: i64,
+    pub(crate) path: Box<str>,
+    pub(crate) bytes: usize,
 }
 
 impl SidecarRow for Paragraph {
@@ -2642,7 +2642,7 @@ fn load_paragraphs(
     Ok(matrix)
 }
 
-fn load_quantized_paragraphs(
+pub(crate) fn load_quantized_paragraphs(
     snapshot: &Connection,
     dims: usize,
     model_id: &str,
@@ -2679,7 +2679,7 @@ fn load_quantized_paragraphs(
     Ok((matrix, watermark))
 }
 
-fn try_append_quantized_paragraphs(
+pub(crate) fn try_append_quantized_paragraphs(
     snapshot: &Connection,
     model_id: &str,
     dims: usize,
@@ -2739,7 +2739,7 @@ fn try_append_quantized_paragraphs(
     Ok(DeltaOutcome::Applied(appended))
 }
 
-fn scope_fingerprint(model_id: &str, scope_raw: Option<&str>) -> u64 {
+pub(crate) fn scope_fingerprint(model_id: &str, scope_raw: Option<&str>) -> u64 {
     let mut buf = Vec::with_capacity(model_id.len() + 1 + scope_raw.map_or(0, str::len));
     buf.extend_from_slice(model_id.as_bytes());
     buf.push(0);
@@ -2749,7 +2749,7 @@ fn scope_fingerprint(model_id: &str, scope_raw: Option<&str>) -> u64 {
     fnv1a_64(&buf)
 }
 
-fn paragraph_path_allowed(scope: &Scope, path: &Path) -> bool {
+pub(crate) fn paragraph_path_allowed(scope: &Scope, path: &Path) -> bool {
     let filter = &scope.content_filter;
     let filter_roots = scope.content_roots.as_deref().unwrap_or(&scope.roots);
     !crate::external::is_external(path)
@@ -2822,6 +2822,93 @@ fn rank_model(
         },
     )?;
 
+    let (corpus_min_cosine, z_threshold) = if model_id == gemma::ID {
+        (GEMMA_CORPUS_MIN_COSINE, GEMMA_Z_THRESHOLD)
+    } else {
+        (LOCAL_OPENAI_CORPUS_MIN_COSINE, LOCAL_OPENAI_Z_THRESHOLD)
+    };
+
+    // Fast two-stage CoarseIvf path for large corpora (>= IVF_MIN_ROWS):
+    // Stage 1: O(1) strided sample for unbiased adaptive_floor + coarse IVF + binary/i8 shortlist.
+    // Stage 2: Exact f16/f32 dot-product rescore from SQLite PK over shortlisted rows only.
+    if matrix.has_ivf() {
+        let mut sample_scores =
+            matrix.sample_scores(query, 512, |row| row.bytes >= GEMMA_MIN_CHUNK_BYTES);
+        if sample_scores.len() < 8 {
+            sample_scores = matrix.sample_scores(query, 512, |_| true);
+        }
+        let min_cosine = if sample_scores.len() >= 8 {
+            corpus_min_cosine
+        } else {
+            GEMMA_MIN_COSINE
+        };
+        let floor = adaptive_floor(&sample_scores, min_cosine, z_threshold);
+
+        let stage1_k = (limit.saturating_mul(24)).clamp(128, 384).min(matrix.len());
+        let stage1 = matrix.shortlist(query, stage1_k);
+        let shortlist_cap = (limit.saturating_mul(16)).clamp(64, 256).min(stage1.len());
+
+        let mut doc_has_substantive: HashMap<i64, bool> = HashMap::new();
+        let mut sub_stmt = snapshot
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM semantic_chunk WHERE document_id=?1 AND end_byte-start_byte>=?2)",
+            )
+            .ok();
+        let mut candidates: Vec<(usize, f32)> = Vec::with_capacity(shortlist_cap);
+        for (idx, approx) in stage1 {
+            if !approx.is_finite() || f64::from(approx) < floor - 0.04 {
+                continue;
+            }
+            let row = &matrix.rows[idx];
+            if row.bytes < GEMMA_MIN_CHUNK_BYTES {
+                let has_sub = *doc_has_substantive.entry(row.document).or_insert_with(|| {
+                    sub_stmt
+                        .as_mut()
+                        .and_then(|s| {
+                            s.query_row(params![row.document, GEMMA_MIN_CHUNK_BYTES as i64], |r| {
+                                r.get::<_, bool>(0)
+                            })
+                            .ok()
+                        })
+                        .unwrap_or(false)
+                });
+                if has_sub {
+                    continue;
+                }
+            }
+            candidates.push((idx, approx));
+            if candidates.len() >= shortlist_cap {
+                break;
+            }
+        }
+
+        if !candidates.is_empty() && has_gemma_store(snapshot)? {
+            let mut exact_stmt = snapshot.prepare_cached(
+                "SELECT vector FROM semantic_vector WHERE model=?1 AND chunk_id=?2",
+            )?;
+            for (idx, score) in &mut candidates {
+                let chunk_id = matrix.rows[*idx].chunk;
+                if let Ok(Some(blob)) = exact_stmt
+                    .query_row(params![model_id, chunk_id], |r| r.get::<_, Vec<u8>>(0))
+                    .optional()
+                    && let Some(exact) = dot_blob_f32(&blob, query)
+                {
+                    *score = exact;
+                }
+            }
+        }
+
+        return rank_pairs(
+            snapshot,
+            candidates
+                .into_iter()
+                .map(|(idx, score)| (&matrix.rows[idx], score)),
+            limit,
+            "semantic_candidate",
+            |score| f64::from(score) >= floor,
+        );
+    }
+
     let mut substantive_docs = std::collections::HashSet::new();
     for row in &matrix.rows {
         if row.bytes >= GEMMA_MIN_CHUNK_BYTES {
@@ -2844,11 +2931,6 @@ fn rank_model(
         .collect();
 
     let finite_count = scores.iter().filter(|s| s.is_finite()).count();
-    let (corpus_min_cosine, z_threshold) = if model_id == gemma::ID {
-        (GEMMA_CORPUS_MIN_COSINE, GEMMA_Z_THRESHOLD)
-    } else {
-        (LOCAL_OPENAI_CORPUS_MIN_COSINE, LOCAL_OPENAI_Z_THRESHOLD)
-    };
     let min_cosine = if finite_count >= 8 {
         corpus_min_cosine
     } else {
@@ -3001,8 +3083,18 @@ fn rank(
     reason: &str,
     includes: impl Fn(f32) -> bool,
 ) -> Result<Vec<Hit>> {
+    rank_pairs(snapshot, rows.iter().zip(scores), limit, reason, includes)
+}
+
+fn rank_pairs<'a>(
+    snapshot: &Connection,
+    pairs: impl IntoIterator<Item = (&'a Paragraph, f32)>,
+    limit: usize,
+    reason: &str,
+    includes: impl Fn(f32) -> bool,
+) -> Result<Vec<Hit>> {
     let mut best = HashMap::<i64, (f32, &Paragraph)>::new();
-    for (row, score) in rows.iter().zip(scores) {
+    for (row, score) in pairs {
         if score.is_finite()
             && includes(score)
             && best.get(&row.document).is_none_or(|(prior, meta)| {
@@ -5332,5 +5424,126 @@ mod tests {
         drop(conn);
         drop(_lease);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rank_model_activates_coarse_ivf_shortlist_and_preserves_exact_top10_recall() {
+        const DIMS: usize = 32;
+        const ROWS: usize = 4_500; // >= IVF_MIN_ROWS (4096) activates CoarseIvf
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("lumen-sem-ivf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let db = root.join("index.sqlite");
+        let (mut writer, _lease) = open_write(&db, false).unwrap();
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO info(key,value) VALUES('scope', ?1)",
+                [serde_json::to_string(&scope).unwrap()],
+            )
+            .unwrap();
+
+        let model_id = "ivf-test-model@32";
+        let mut query = vec![0.0_f32; DIMS];
+        query[0] = 1.0;
+
+        // Deterministic unit-vector generator.
+        let mut seed = 0x5eed_cafe_0001_u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let u = ((z ^ (z >> 31)) >> 40) as f32 / ((1_u32 << 24) as f32);
+            u * 2.0 - 1.0
+        };
+
+        // Plant 10 strongly aligned documents at scattered positions in the 4,500-row corpus.
+        let planted: Vec<(usize, f32)> = (0..10)
+            .map(|rank| (rank * 431 + 19, 0.98 - (rank as f32) * 0.015))
+            .collect();
+        let planted_map: HashMap<usize, f32> = planted.iter().copied().collect();
+
+        let tx = writer.transaction().unwrap();
+        for idx in 0..ROWS {
+            let id = (idx + 1) as i64;
+            let name = format!("doc_{idx:04}.txt");
+            let path = docs.join(&name);
+            let path_s = path.to_str().unwrap();
+            let body = format!("Substantive document body text for semantic item {idx:04}.");
+            tx.execute(
+                "INSERT INTO item(id,path,display,kind,availability,name,full,initials,searchable_path,mtime)
+                 VALUES(?1,?2,?3,'file','local',?3,'','',?4,?1)",
+                params![id, path_s, name, path_s.to_lowercase()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO document(id,body,normalized) VALUES(?1,?2,?3)",
+                params![id, body, body.to_lowercase()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO document_state(id,stamp) VALUES(?1,'0:0:60:1:0:text-v1')",
+                [id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO semantic_chunk(id,document_id,start_byte,end_byte) VALUES(?1,?1,0,?2)",
+                params![id, body.len() as i64],
+            )
+            .unwrap();
+            let mut v: Vec<f32> = (0..DIMS).map(|_| next_f32()).collect();
+            if let Some(&alpha) = planted_map.get(&idx) {
+                v[0] = 0.0;
+                let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                let beta = (1.0 - alpha * alpha).sqrt();
+                for x in &mut v {
+                    *x = (*x / n) * beta;
+                }
+                v[0] = alpha;
+            } else {
+                // Keep background vectors near-orthogonal to query[0] so planted targets are uniquely Top-10.
+                v[0] *= 0.12;
+                let n = v.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+                for x in &mut v {
+                    *x /= n;
+                }
+            }
+            tx.execute(
+                "INSERT INTO semantic_vector(model,chunk_id,vector) VALUES(?1,?2,?3)",
+                params![model_id, id, pack(&v)],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop((writer, _lease));
+
+        let reader = crate::open_read(&db).unwrap();
+        let mut cache = QuantizedMatrixCache::<Paragraph>::default();
+        let hits = read_snapshot(&reader, |snapshot| {
+            rank_model(snapshot, model_id, DIMS, &query, 10, &mut cache)
+        })
+        .unwrap();
+
+        assert_eq!(hits.len(), 10);
+        let expected_names: Vec<String> = planted
+            .iter()
+            .map(|(idx, _)| format!("doc_{idx:04}.txt"))
+            .collect();
+        let got_names: Vec<String> = hits.into_iter().map(|h| h.name).collect();
+        assert_eq!(
+            got_names, expected_names,
+            "CoarseIvf two-stage rank_model must recover exact Top-10 ordering"
+        );
+        drop(reader);
+        let _ = fs::remove_dir_all(&root);
     }
 }

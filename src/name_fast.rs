@@ -654,6 +654,9 @@ impl NameFast {
 
     fn sync_index(&mut self, conn: &Connection, generation: i64) -> Result<bool> {
         if let Some(index) = self.index.as_mut() {
+            // `info.scope` updates intentionally do not bump `name_generation`; check `scope_hash`
+            // on every sync so whitelisting hidden dirs updates NOISE ranking immediately in RAM.
+            index.refresh_scope_if_changed(conn)?;
             if self.loaded_generation != Some(generation) {
                 match index.apply_deltas(conn)? {
                     DeltaOutcome::UpToDate => {
@@ -666,12 +669,12 @@ impl NameFast {
                             && self.build.is_none()
                             && Instant::now() >= self.next_build
                         {
-                            self.start(generation);
+                            self.start_compact(generation);
                         }
                     }
                     DeltaOutcome::NeedsFullReload => {
                         if self.build.is_none() && Instant::now() >= self.next_build {
-                            self.start(generation);
+                            self.start_compact(generation);
                         }
                         return Ok(false);
                     }
@@ -680,7 +683,7 @@ impl NameFast {
                 && self.build.is_none()
                 && Instant::now() >= self.next_build
             {
-                self.start(generation);
+                self.start_compact(generation);
             }
             return Ok(true);
         }
@@ -731,6 +734,14 @@ impl NameFast {
     }
 
     fn start(&mut self, generation: i64) {
+        self.start_build(generation, false);
+    }
+
+    fn start_compact(&mut self, generation: i64) {
+        self.start_build(generation, true);
+    }
+
+    fn start_build(&mut self, generation: i64, force_compact: bool) {
         let db = self.db.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancellation = Arc::clone(&cancel);
@@ -739,7 +750,13 @@ impl NameFast {
         let budget = self.budget;
         self.build = thread::Builder::new()
             .name("lumen-names".to_owned())
-            .spawn(move || NameIndex::load(&db, &cancellation, budget))
+            .spawn(move || {
+                if force_compact {
+                    NameIndex::load_compacted(&db, &cancellation, budget)
+                } else {
+                    NameIndex::load(&db, &cancellation, budget)
+                }
+            })
             .ok()
             .map(|worker| Build { cancel, worker });
         if self.build.is_none() {
@@ -1521,6 +1538,91 @@ mod tests {
             search_disk_with_sep(&conn, "nested/report", 10, false)?.is_empty(),
             "POSIX mode must keep slash and backslash distinct"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_scope_whitelist_immediately_removes_noise_demotion_without_restart() -> Result<()> {
+        let catalog = Catalog::new("live-scope-noise")?;
+        let db = catalog.db();
+        let (writer, _lease) = crate::open_write(&db, false)?;
+        let home = crate::absolute(Path::new(
+            &crate::platform::home_env().expect("HOME or USERPROFILE"),
+        ))?;
+        let under_home = |rel: &str| {
+            let mut p = home.clone();
+            for seg in rel.split('/') {
+                p.push(seg);
+            }
+            p
+        };
+
+        let initial_scope = crate::Scope {
+            roots: vec![home.clone()],
+            documents: true,
+            content_roots: None,
+            ..crate::Scope::default()
+        };
+        writer.execute(
+            "INSERT OR REPLACE INTO info(key,value) VALUES('scope', ?1)",
+            [serde_json::to_string(&initial_scope)?],
+        )?;
+
+        let hidden_file = under_home(".my-hidden-vault/notes/status-brief.md");
+        let backup_file = under_home("backups/status-brief.md");
+        for (id, path, mtime) in [
+            (1_i64, &hidden_file, 600_i64),
+            (2_i64, &backup_file, 950_i64),
+        ] {
+            let path_s = path.to_str().unwrap();
+            let display = path.file_name().unwrap().to_str().unwrap();
+            writer.execute(
+                "INSERT INTO item VALUES(?1,?2,?3,'file','local',?4,'','',?5,?6)",
+                params![
+                    id,
+                    path_s,
+                    display,
+                    crate::norm(display),
+                    crate::norm(path_s),
+                    mtime
+                ],
+            )?;
+        }
+
+        let reader = open_read(&db)?;
+        let mut fast = NameFast::new(&db, &reader);
+        finish_build(&fast);
+
+        // Initially `.my-hidden-vault` is treated as hidden NOISE (same tier as `backups/`), so higher
+        // mtime (backups=950) ranks #1.
+        let (_, before) = fast.search(&reader, "status-brief.md", None, 5)?.unwrap();
+        assert_eq!(before[0].path, backup_file.to_str().unwrap());
+        let fallbacks_before = fast.stats().disk_fallbacks;
+        let reloads_before = fast.stats().full_reloads;
+
+        // Whitelist `.my-hidden-vault` in `info.scope` at runtime WITHOUT touching `item` / `name_generation`
+        // and WITHOUT restarting `NameFast`.
+        let updated_scope = crate::Scope {
+            roots: vec![home.clone()],
+            documents: true,
+            content_roots: Some(vec![under_home(".my-hidden-vault")]),
+            ..crate::Scope::default()
+        };
+        writer.execute(
+            "INSERT OR REPLACE INTO info(key,value) VALUES('scope', ?1)",
+            [serde_json::to_string(&updated_scope)?],
+        )?;
+
+        // Immediate search on the SAME live `NameFast` must lift NOISE demotion on `.my-hidden-vault`
+        // so it ranks #1 ahead of `backups/`, with zero disk fallback and zero full reload!
+        let (_, after) = fast.search(&reader, "status-brief.md", None, 5)?.unwrap();
+        assert_eq!(
+            after[0].path,
+            hidden_file.to_str().unwrap(),
+            "whitelisted hidden directory must immediately lose NOISE demotion without restart"
+        );
+        assert_eq!(fast.stats().disk_fallbacks, fallbacks_before);
+        assert_eq!(fast.stats().full_reloads, reloads_before);
         Ok(())
     }
 }

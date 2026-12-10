@@ -39,12 +39,17 @@
     Quote: 0xde,
   };
 
+  const VK_LWIN = 0x5b;
+  const VK_RWIN = 0x5c;
+
   const VK_LABELS = {
     0x20: "Space",
     0x0d: "Enter",
     0x09: "Tab",
     0x1b: "Esc",
     0x08: "Backspace",
+    0x5b: "Win",
+    0x5c: "RWin",
     0xba: ";",
     0xbb: "=",
     0xbc: ",",
@@ -423,6 +428,7 @@
   let scopeDraft = cloneScope(snapshot.index_scope);
   let scopeDirty = false;
   let recordingHotkey = false;
+  let pendingStandaloneWinVk = null;
   let isComposing = false;
   let confirmClearClipboard = false;
   let editingProviderId = null;
@@ -595,10 +601,20 @@
     return VALID_TABS.includes(mapped) ? mapped : "general";
   }
 
-  function stopHotkeyRecording() {
-    if (!recordingHotkey) return;
-    recordingHotkey = false;
+  function setHotkeyRecording(active, notifyHost = true) {
+    const next = Boolean(active);
+    const changed = recordingHotkey !== next;
+    recordingHotkey = next;
+    pendingStandaloneWinVk = null;
     renderHotkeySection();
+    if (notifyHost && changed) {
+      postToHost({ type: "set_hotkey_recording", active: recordingHotkey });
+    }
+  }
+
+  function stopHotkeyRecording(notifyHost = true) {
+    if (!recordingHotkey) return;
+    setHotkeyRecording(false, notifyHost);
   }
 
   function setActiveTab(tabName, updateHash) {
@@ -741,6 +757,9 @@
   }
 
   function formatHotkeyString(modifiers, vk) {
+    if ((modifiers & 0x000f) === 0 && (vk === VK_LWIN || vk === VK_RWIN)) {
+      return vk === VK_RWIN ? "RWin" : "Win";
+    }
     const parts = [];
     if (modifiers & MOD_CONTROL) parts.push("Ctrl");
     if (modifiers & MOD_ALT) parts.push("Alt");
@@ -791,14 +810,21 @@
   }
 
   function renderHotkeySection() {
+    const resolvedMods =
+      typeof snapshot.hotkey_modifiers === "number" ? snapshot.hotkey_modifiers : MOD_ALT;
+    const resolvedVk =
+      typeof snapshot.hotkey_vk === "number" && snapshot.hotkey_vk > 0 ? snapshot.hotkey_vk : 0x20;
     const shortcutText =
       (snapshot.hotkey_status && snapshot.hotkey_status.shortcut) ||
-      formatHotkeyString(snapshot.hotkey_modifiers || MOD_ALT, snapshot.hotkey_vk || 0x20);
+      formatHotkeyString(resolvedMods, resolvedVk);
 
     dom.hotkeyKeycaps.textContent = "";
     if (recordingHotkey) {
       dom.hotkeyKeycaps.classList.add("is-recording");
-      dom.hotkeyKeycaps.textContent = t("请按下组合键（Esc 取消）", "Press Shortcut (Esc Cancels)");
+      dom.hotkeyKeycaps.textContent = t(
+        "请按下快捷键，支持单按 Win 键（Esc 取消）",
+        "Press shortcut or tap Win key (Esc cancels)"
+      );
       dom.hotkeyRecordBtn.textContent = t("取消录制", "Cancel");
     } else {
       dom.hotkeyKeycaps.classList.remove("is-recording");
@@ -2704,6 +2730,10 @@
 
       case "settings_snapshot": {
         snapshot = Object.assign({}, snapshot, msg);
+        if (recordingHotkey && snapshot.hotkey_recording === false) {
+          recordingHotkey = false;
+          pendingStandaloneWinVk = null;
+        }
         if (!scopeDirty) {
           scopeDraft = cloneScope(snapshot.index_scope);
         }
@@ -2877,26 +2907,30 @@
     });
 
     dom.hotkeyRecordBtn.addEventListener("click", () => {
-      recordingHotkey = !recordingHotkey;
-      renderHotkeySection();
+      setHotkeyRecording(!recordingHotkey, true);
       if (recordingHotkey) {
         dom.hotkeyKeycaps.focus();
       }
     });
 
     dom.hotkeyKeycaps.addEventListener("click", () => {
-      recordingHotkey = true;
-      renderHotkeySection();
+      if (!recordingHotkey) {
+        setHotkeyRecording(true, true);
+      }
       dom.hotkeyKeycaps.focus();
     });
 
     dom.hotkeyResetBtn.addEventListener("click", () => {
-      stopHotkeyRecording();
+      stopHotkeyRecording(false);
       postToHost({ type: "set_hotkey", modifiers: MOD_ALT, vk: 0x20 });
     });
 
-    window.addEventListener("blur", stopHotkeyRecording);
-    document.addEventListener("visibilitychange", stopHotkeyRecording);
+    window.addEventListener("blur", () => stopHotkeyRecording(true));
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        stopHotkeyRecording(true);
+      }
+    });
 
     document.addEventListener("keydown", (e) => {
       if (!recordingHotkey) return;
@@ -2908,23 +2942,33 @@
 
       const key = String(e.key || "");
       const code = String(e.code || "");
+      const isLeftWin = code === "MetaLeft" || code === "OSLeft";
+      const isRightWin = code === "MetaRight" || code === "OSRight";
+      if (isLeftWin || isRightWin || key === "Meta" || key === "OS") {
+        if (!e.ctrlKey && !e.altKey && !e.shiftKey) {
+          pendingStandaloneWinVk = isRightWin ? VK_RWIN : VK_LWIN;
+        } else {
+          pendingStandaloneWinVk = null;
+        }
+        return;
+      }
       if (
         MODIFIER_CODES.has(code) ||
         key === "Control" ||
         key === "Shift" ||
         key === "Alt" ||
-        key === "AltGraph" ||
-        key === "Meta" ||
-        key === "OS"
+        key === "AltGraph"
       ) {
+        pendingStandaloneWinVk = null;
         return;
       }
 
+      pendingStandaloneWinVk = null;
       e.preventDefault();
       e.stopPropagation();
 
       if (code === "Escape" || key === "Escape") {
-        stopHotkeyRecording();
+        stopHotkeyRecording(true);
         return;
       }
 
@@ -2941,13 +2985,38 @@
       }
       const isFunctionKey = vk >= 0x70 && vk <= 0x87;
       if (modifiers === 0 && !isFunctionKey) {
-        showToast(t("请至少搭配 Ctrl / Alt / Shift / Win 修饰键。", "Combine with Ctrl, Alt, Shift, or Win."), true);
+        showToast(
+          t(
+            "请搭配 Ctrl / Alt / Shift / Win 修饰键，或单按 Win / 功能键。",
+            "Combine with Ctrl, Alt, Shift, or Win, or tap Win / F-key."
+          ),
+          true
+        );
         return;
       }
 
-      recordingHotkey = false;
-      renderHotkeySection();
+      setHotkeyRecording(false, false);
       postToHost({ type: "set_hotkey", modifiers, vk });
+    }, true);
+
+    document.addEventListener("keyup", (e) => {
+      if (!recordingHotkey || pendingStandaloneWinVk === null) return;
+      const code = String(e.code || "");
+      const key = String(e.key || "");
+      const releasedVk =
+        code === "MetaLeft" || code === "OSLeft"
+          ? VK_LWIN
+          : code === "MetaRight" || code === "OSRight"
+            ? VK_RWIN
+            : key === "Meta" || key === "OS"
+              ? pendingStandaloneWinVk
+              : null;
+      if (releasedVk !== pendingStandaloneWinVk) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const vk = pendingStandaloneWinVk;
+      setHotkeyRecording(false, false);
+      postToHost({ type: "set_hotkey", modifiers: 0, vk });
     }, true);
 
     dom.themeSegmented.addEventListener("click", (e) => {

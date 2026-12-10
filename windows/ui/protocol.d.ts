@@ -196,6 +196,7 @@ export type UiToHost =
   | { type: "set_folder_alias"; alias: string; path: string }
   | { type: "remove_folder_alias"; alias: string }
   | { type: "set_hotkey"; modifiers: number; vk: number }
+  | { type: "set_hotkey_recording"; active: boolean }
   | { type: "ime_composition"; active: boolean }
   | { type: "preview_sheet_select"; index: number }
   | { type: "preview_pdf_page"; page: number }

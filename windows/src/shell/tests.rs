@@ -820,6 +820,84 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
         "SettingsSnapshot must precede RebindHotKey so live registration has the final say"
     );
 
+    // 1b. Standalone Win / RWin single-key wake hotkey & recording lifecycle.
+    let rec_start = core.handle_ui_message(UiToHost::SetHotKeyRecording { active: true });
+    assert!(
+        rec_start
+            .iter()
+            .any(|e| matches!(e, HostEffect::SetHotKeyRecording(true))),
+        "SetHotKeyRecording(true) must emit host recording hook effect"
+    );
+    assert!(
+        core.handle_ui_message(UiToHost::SetHotKeyRecording { active: true })
+            .is_empty(),
+        "duplicate SetHotKeyRecording(true) must be idempotent"
+    );
+
+    let bare_win = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: 0,
+        vk: crate::hotkey::VK_LWIN,
+    });
+    assert!(
+        bare_win.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.hotkey_modifiers == 0
+                    && s.hotkey_vk == crate::hotkey::VK_LWIN
+                    && !s.hotkey_recording
+                    && s.hotkey_status.as_ref().is_some_and(|st| st.shortcut == "Win")
+        )),
+        "standalone Win key must persist, clear hotkey_recording, and format as Win"
+    );
+    assert!(
+        bare_win.iter().any(|e| matches!(
+            e,
+            HostEffect::RebindHotKey(cfg)
+                if cfg.modifiers == 0 && cfg.vk == crate::hotkey::VK_LWIN && cfg.is_standalone_win_key()
+        )),
+        "standalone Win key must emit RebindHotKey"
+    );
+
+    let bare_rwin = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: 0,
+        vk: crate::hotkey::VK_RWIN,
+    });
+    assert!(
+        bare_rwin.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.hotkey_modifiers == 0
+                    && s.hotkey_vk == crate::hotkey::VK_RWIN
+                    && s.hotkey_status.as_ref().is_some_and(|st| st.shortcut == "RWin")
+        )),
+        "standalone Right Win key must format as RWin"
+    );
+
+    let invalid_mod_win = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: 0x0002,
+        vk: crate::hotkey::VK_LWIN,
+    });
+    assert!(
+        invalid_mod_win.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )),
+        "Ctrl+LWin as key must be rejected"
+    );
+
+    // Canceling recording emits SetHotKeyRecording(false) once and becomes idempotent.
+    let _ = core.handle_ui_message(UiToHost::SetHotKeyRecording { active: true });
+    let rec_stop = core.handle_ui_message(UiToHost::SetHotKeyRecording { active: false });
+    assert!(
+        rec_stop
+            .iter()
+            .any(|e| matches!(e, HostEffect::SetHotKeyRecording(false)))
+    );
+    assert!(
+        core.handle_ui_message(UiToHost::SetHotKeyRecording { active: false })
+            .is_empty()
+    );
+
     // 2. Shell/taskbar/tray classes are filtered so tray clicks preserve previous user window.
     for shell_cls in [
         "Shell_TrayWnd",

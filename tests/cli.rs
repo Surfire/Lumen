@@ -781,6 +781,11 @@ mod live {
 
     #[test]
     fn contextual_pinyin_searches_new_and_existing_catalog_rows() {
+        // Avoid macOS `/var/folders/xx/<random>/T` temp dirs whose random segments occasionally
+        // contain `"cd"` or `"cs"`, which would match every item via parent-path search.
+        #[cfg(unix)]
+        let f = Fixture::under(std::path::Path::new("/tmp"));
+        #[cfg(not(unix))]
         let f = Fixture::new();
         let root = f.0.join("scope");
         fs::create_dir(&root).unwrap();

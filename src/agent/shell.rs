@@ -499,6 +499,11 @@ pub(crate) mod win_job {
 
     pub struct JobGuard(*mut c_void);
 
+    // SAFETY: Win32 Job Object HANDLEs are process-global kernel handles with no thread affinity;
+    // `JobGuard` owns the handle exclusively and only closes it once in `Drop`.
+    unsafe impl Send for JobGuard {}
+    unsafe impl Sync for JobGuard {}
+
     impl JobGuard {
         pub fn attach(child: &Child) -> Option<Self> {
             unsafe {

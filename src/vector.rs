@@ -153,11 +153,11 @@ impl VectorPool {
                 Err(poisoned) => poisoned.into_inner(),
             };
             guard.jobs.fill(None);
-            for w in 0..bg_count {
+            for (w, slot) in guard.jobs.iter_mut().enumerate().take(bg_count) {
                 let start = (w + 1) * chunk_size;
                 let end = ((w + 2) * chunk_size).min(total);
                 if start < end {
-                    guard.jobs[w] = Some(VecChunkJob {
+                    *slot = Some(VecChunkJob {
                         func: invoke::<F>,
                         env: env_ptr,
                         start,

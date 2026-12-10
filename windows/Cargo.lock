@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "lumen"
-version = "0.10.0"
+version = "0.11.0-rc.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-domain"
-version = "0.10.0"
+version = "0.11.0-rc.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-net"
-version = "0.10.0"
+version = "0.11.0-rc.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-preview"
-version = "0.10.0"
+version = "0.11.0-rc.1"
 dependencies = [
  "anyhow",
  "quick-xml",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-win"
-version = "0.10.0"
+version = "0.11.0-rc.1"
 dependencies = [
  "anyhow",
  "lumen",

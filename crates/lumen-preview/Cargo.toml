@@ -1,6 +1,6 @@
 [package]
 name = "lumen-preview"
-version = "0.10.0"
+version = "0.11.0-rc.1"
 edition = "2024"
 license = "MIT"
 description = "Single-source-of-truth linear Markdown AST/HTML, strict offline HTML/CSP sanitizer, CSV/TSV, DOCX, and XLSX preview core for Lumen"

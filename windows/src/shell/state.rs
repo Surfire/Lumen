@@ -1232,7 +1232,7 @@ impl HostCore {
         SettingsSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             app_build: option_env!("LUMEN_BUILD_NUMBER")
-                .unwrap_or("72")
+                .unwrap_or("73")
                 .to_string(),
             theme_mode: self.settings.theme_mode.clone(),
             dark_mode: self.effective_dark_mode(),

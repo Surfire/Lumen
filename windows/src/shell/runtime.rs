@@ -329,9 +329,9 @@ impl Drop for CellFlagGuard<'_> {
     }
 }
 
-struct ComStaGuard;
+pub(super) struct ComStaGuard;
 impl ComStaGuard {
-    fn enter() -> Result<Self> {
+    pub(super) fn enter() -> Result<Self> {
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         hr.ok()?;
         Ok(Self)

@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.11.0-rc.2（build 74）
+
+- **Windows 新增单键 `Win` / `RWin` 全局唤醒快捷键（PR #59）**：
+  - 支持在设置页「全局呼出快捷键」直接录制左 `Win`（`VK_LWIN`）或右 `RWin`（`VK_RWIN`）作为单键唤醒快捷键（对齐 Raycast for Windows 习惯），无需搭配修饰键。
+  - 默认组合键继续沿用 Win32 `RegisterHotKey` 零钩子开销；配置为单键 `Win` / `RWin` 时自动启用轻量 `WH_KEYBOARD_LL` 三态状态机，仅在干净短按单敲（`<= 800ms` 且未按其他键或鼠标）松开瞬间原子注入未分配掩码键 `0xE8` + `Win UP` 屏蔽开始菜单并唤醒 Lumen（遇管理员提权窗口 UIPI 拦截自动回退放行物理 `Win UP`，绝不卡键），100% 保留 `Win+E`、`Win+D`、`Win+L`、`Win+V`、`Win+Shift+S`、`Win+Tab`、`Win+方向键` 等全部系统组合键。
+  - 录制期间主机自动暂挂旧热键并临时启用 `WinTapRecorderGuard`，单按 `Win` 录制不闪弹开始菜单；关闭设置窗、失焦或按 `Esc` 自动退出录制并恢复热键；修复前端 `modifiers == 0` 快捷键显示回退 `Alt+` 的历史问题。
+
 ## 0.11.0-rc.1（build 73）
 
 - **Personal Agent 2.0 安全边界全面封堵、多轮体验修复与 MCP/多文件提速（PR #57）**：

@@ -44,6 +44,7 @@ pub struct HostCore {
     pub(super) script_arg_prompt_open: bool,
     pub(super) ime_composing: bool,
     pub(super) hotkey_status: HotKeyStatus,
+    pub(super) hotkey_recording: bool,
     pub(super) system_dark_mode: bool,
     pub(super) system_locale: String,
     pub(super) locale: String,
@@ -235,6 +236,7 @@ impl HostCore {
             script_arg_prompt_open: false,
             ime_composing: false,
             hotkey_status,
+            hotkey_recording: false,
             system_dark_mode: dark_mode,
             system_locale: locale,
             locale: resolved_locale,
@@ -1242,6 +1244,7 @@ impl HostCore {
             hotkey_status: Some(HotKeyStatusView::from(&self.hotkey_status)),
             hotkey_modifiers: self.settings.hotkey.modifiers,
             hotkey_vk: self.settings.hotkey.vk,
+            hotkey_recording: self.hotkey_recording,
             folder_aliases: self
                 .settings
                 .folder_aliases

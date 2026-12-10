@@ -80,6 +80,10 @@ pub enum UiToHost {
         modifiers: u32,
         vk: u32,
     },
+    #[serde(rename = "set_hotkey_recording")]
+    SetHotKeyRecording {
+        active: bool,
+    },
     ImeComposition {
         active: bool,
     },
@@ -997,6 +1001,8 @@ pub struct SettingsSnapshot {
     pub hotkey_status: Option<HotKeyStatusView>,
     pub hotkey_modifiers: u32,
     pub hotkey_vk: u32,
+    #[serde(default)]
+    pub hotkey_recording: bool,
     pub folder_aliases: BTreeMap<String, String>,
     pub quick_switch_folders: Vec<QuickSwitchFolder>,
     pub clipboard_enabled: bool,
@@ -1068,6 +1074,7 @@ impl Default for SettingsSnapshot {
             hotkey_status: None,
             hotkey_modifiers: 0,
             hotkey_vk: 0,
+            hotkey_recording: false,
             folder_aliases: BTreeMap::new(),
             quick_switch_folders: Vec::new(),
             clipboard_enabled: false,
@@ -1289,6 +1296,7 @@ mod tests {
                 modifiers: 0x0001,
                 vk: 0x20,
             },
+            UiToHost::SetHotKeyRecording { active: true },
             UiToHost::ImeComposition { active: true },
             UiToHost::PreviewSheetSelect { index: 1 },
             UiToHost::HydrateAndPreview {
@@ -1640,6 +1648,7 @@ mod tests {
             }),
             hotkey_modifiers: 0x0001,
             hotkey_vk: 0x20,
+            hotkey_recording: false,
             folder_aliases: BTreeMap::from([(
                 "docs".to_string(),
                 r"C:\Users\alice\Documents".to_string(),
@@ -2232,6 +2241,7 @@ mod tests {
                 UiToHost::SetFolderAlias { .. } => "set_folder_alias",
                 UiToHost::RemoveFolderAlias { .. } => "remove_folder_alias",
                 UiToHost::SetHotKey { .. } => "set_hotkey",
+                UiToHost::SetHotKeyRecording { .. } => "set_hotkey_recording",
                 UiToHost::ImeComposition { .. } => "ime_composition",
                 UiToHost::PreviewSheetSelect { .. } => "preview_sheet_select",
                 UiToHost::PreviewPdfPage { .. } => "preview_pdf_page",
@@ -2352,6 +2362,7 @@ mod tests {
                 modifiers: 1,
                 vk: 0x20,
             },
+            UiToHost::SetHotKeyRecording { active: true },
             UiToHost::TestLocalOpenAiEmbedding {
                 url: "http://127.0.0.1:11434".to_string(),
                 model: "nomic".to_string(),
@@ -2419,6 +2430,7 @@ mod tests {
             "set_folder_alias",
             "remove_folder_alias",
             "set_hotkey",
+            "set_hotkey_recording",
             "ime_composition",
             "preview_sheet_select",
             "preview_pdf_page",

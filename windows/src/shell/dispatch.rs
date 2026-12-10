@@ -131,19 +131,20 @@ impl HostCore {
             }
             UiToHost::SetHotKey { modifiers, vk } => {
                 let clean_mods = modifiers & 0x000F;
-                let is_function_key = (0x70..=0x87).contains(&vk);
-                if vk == 0 || vk > 0xFE || (clean_mods == 0 && !is_function_key) {
-                    let msg = if self.is_zh() {
-                        "快捷键无效，请搭配 Ctrl / Alt / Shift / Win 或使用功能键"
-                    } else {
-                        "Invalid shortcut: combine with Ctrl / Alt / Shift / Win or use an F-key"
-                    };
-                    return vec![toast_error(msg), self.settings_snapshot_effect()];
-                }
-                self.settings.hotkey = HotKeyConfig {
+                let candidate = HotKeyConfig {
                     modifiers: clean_mods,
                     vk,
                 };
+                if !candidate.is_valid() {
+                    let msg = if self.is_zh() {
+                        "快捷键无效，请使用组合键、单按 Win / RWin 键或功能键"
+                    } else {
+                        "Invalid shortcut: use a modifier combo, standalone Win / RWin key, or F-key"
+                    };
+                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                }
+                self.hotkey_recording = false;
+                self.settings.hotkey = candidate;
                 self.hotkey_status = HotKeyStatus {
                     active: false,
                     shortcut: self.settings.hotkey.format_shortcut(),
@@ -153,6 +154,13 @@ impl HostCore {
                 effects.push(self.settings_snapshot_effect());
                 effects.push(HostEffect::RebindHotKey(self.settings.hotkey));
                 effects
+            }
+            UiToHost::SetHotKeyRecording { active } => {
+                if self.hotkey_recording == active {
+                    return Vec::new();
+                }
+                self.hotkey_recording = active;
+                vec![HostEffect::SetHotKeyRecording(active)]
             }
             UiToHost::ImeComposition { active } => {
                 self.ime_composing = active;

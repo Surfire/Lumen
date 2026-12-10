@@ -8,7 +8,7 @@ use crate::clipboard::{
     last_internal_clipboard_seq, restore_clipboard_item_with_seq, write_clipboard_text_with_seq,
 };
 use crate::engine::EngineEvent;
-use crate::hotkey::HotKeyRegistration;
+use crate::hotkey::{HotKeyRegistration, WinTapRecorderGuard};
 use crate::icons::load_embedded_app_icon;
 use crate::protocol::{IndexStatusView, ScriptOutputView};
 use crate::quicklook::{
@@ -112,6 +112,8 @@ pub(super) const WM_APP_SEARCH_EVENT: u32 = WM_APP + 9;
 const WM_APP_QUICKLOOK_TRIGGER: u32 = WM_APP + 10;
 pub(super) const WM_APP_AGENT_EVENT: u32 = WM_APP + 11;
 pub(super) const WM_APP_SHOW_PROBE_EVENT: u32 = WM_APP + 12;
+const WM_APP_WIN_TAP_HOTKEY: u32 = WM_APP + 13;
+const WM_APP_WIN_TAP_RECORDED: u32 = WM_APP + 14;
 
 const MAIN_CLASS_NAME: PCWSTR = w!("LumenWinLauncherHost");
 const MAIN_WINDOW_TITLE: PCWSTR = w!("Lumen");
@@ -814,6 +816,7 @@ pub(super) struct ShellRuntime {
     pub(super) active_quick_agent_run: RefCell<Option<(Arc<lumen::agent::AgentRuntime>, String)>>,
     pub(super) tray: RefCell<TrayController>,
     pub(super) hotkey: RefCell<Option<HotKeyRegistration>>,
+    pub(super) hotkey_recorder: RefCell<Option<WinTapRecorderGuard>>,
     pub(super) window_controller: RefCell<WindowController>,
     pub(super) inbound_rx: Receiver<UiToHost>,
     pub(super) inbound_tx: Sender<UiToHost>,
@@ -907,14 +910,41 @@ impl ShellRuntime {
         (raw != 0).then_some(HWND(raw as *mut core::ffi::c_void))
     }
 
+    fn set_hotkey_recording(self: &Rc<Self>, active: bool) {
+        let Some(hwnd) = self.main_hwnd() else {
+            return;
+        };
+        if active {
+            // Pause active wake hotkey while recording so tapping the current shortcut does not
+            // toggle the launcher mid-recording, and arm low-level capture for standalone Win taps.
+            *self.hotkey.borrow_mut() = None;
+            *self.hotkey_recorder.borrow_mut() = None;
+            if let Ok(guard) = WinTapRecorderGuard::install(hwnd, WM_APP_WIN_TAP_RECORDED) {
+                *self.hotkey_recorder.borrow_mut() = Some(guard);
+            }
+            return;
+        }
+        *self.hotkey_recorder.borrow_mut() = None;
+        if !self.shutting_down.get() && self.hotkey.borrow().is_none() {
+            let cfg = self.core.borrow().hotkey_config();
+            self.register_hotkey(cfg);
+        }
+    }
+
     fn register_hotkey(self: &Rc<Self>, config: HotKeyConfig) {
         let Some(hwnd) = self.main_hwnd() else {
             return;
         };
         let prev_cfg = self.last_active_hotkey.get();
-        // Drop previous registration before attempting the new shortcut.
+        // Drop any active recorder guard and previous registration before binding the new shortcut.
+        *self.hotkey_recorder.borrow_mut() = None;
         *self.hotkey.borrow_mut() = None;
-        let reg = HotKeyRegistration::register(Some(hwnd), HOTKEY_ID, config);
+        let reg = HotKeyRegistration::register_with_win_tap(
+            Some(hwnd),
+            HOTKEY_ID,
+            config,
+            WM_APP_WIN_TAP_HOTKEY,
+        );
         let mut status = reg.status().clone();
         if !status.active {
             if self.core.borrow().is_zh()
@@ -935,7 +965,12 @@ impl ShellRuntime {
                 && prev != config
             {
                 drop(reg);
-                let prev_reg = HotKeyRegistration::register(Some(hwnd), HOTKEY_ID, prev);
+                let prev_reg = HotKeyRegistration::register_with_win_tap(
+                    Some(hwnd),
+                    HOTKEY_ID,
+                    prev,
+                    WM_APP_WIN_TAP_HOTKEY,
+                );
                 if prev_reg.status().active {
                     let prev_status = prev_reg.status().clone();
                     *self.hotkey.borrow_mut() = Some(prev_reg);
@@ -2417,6 +2452,7 @@ impl ShellRuntime {
                 }
                 HostEffect::HideFloatingPreview => self.hide_floating_preview(!hiding_panel),
                 HostEffect::RebindHotKey(cfg) => self.register_hotkey(cfg),
+                HostEffect::SetHotKeyRecording(active) => self.set_hotkey_recording(active),
                 HostEffect::SyncQuickLookHook(enabled) => self.sync_quicklook_hook(enabled),
                 HostEffect::PerformShellAction { action_id, path } => {
                     self.spawn_deferred_shell_action(action_id, path);
@@ -2961,6 +2997,9 @@ impl ShellRuntime {
         }
         self.tray.borrow_mut().remove();
         self.quicklook_hook.borrow_mut().uninstall();
+        if let Some(mut rec) = self.hotkey_recorder.borrow_mut().take() {
+            rec.uninstall();
+        }
         if let Some(mut hk) = self.hotkey.borrow_mut().take() {
             hk.unregister();
         }
@@ -3105,6 +3144,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         active_quick_agent_run: RefCell::new(None),
         tray: RefCell::new(TrayController::new()),
         hotkey: RefCell::new(None),
+        hotkey_recorder: RefCell::new(None),
         window_controller: RefCell::new(WindowController::new()),
         inbound_rx,
         inbound_tx: inbound_tx.clone(),
@@ -3402,6 +3442,28 @@ fn handle_main_message(
         WM_HOTKEY => {
             if wparam.0 == HOTKEY_ID as usize {
                 runtime.toggle_panel();
+            }
+            LRESULT(0)
+        }
+        WM_APP_WIN_TAP_HOTKEY => {
+            runtime.toggle_panel();
+            LRESULT(0)
+        }
+        WM_APP_WIN_TAP_RECORDED => {
+            let vk = wparam.0 as u32;
+            *runtime.hotkey_recorder.borrow_mut() = None;
+            if runtime.settings_window.is_visible() {
+                let effects = runtime
+                    .core
+                    .borrow_mut()
+                    .handle_ui_message(UiToHost::SetHotKey { modifiers: 0, vk });
+                runtime.execute_effects(effects);
+            } else {
+                let effects = runtime
+                    .core
+                    .borrow_mut()
+                    .handle_ui_message(UiToHost::SetHotKeyRecording { active: false });
+                runtime.execute_effects(effects);
             }
             LRESULT(0)
         }
@@ -3832,6 +3894,9 @@ fn handle_main_message(
             let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
             runtime.tray.borrow_mut().remove();
             runtime.quicklook_hook.borrow_mut().uninstall();
+            if let Some(mut rec) = runtime.hotkey_recorder.borrow_mut().take() {
+                rec.uninstall();
+            }
             if let Some(mut hk) = runtime.hotkey.borrow_mut().take() {
                 hk.unregister();
             }

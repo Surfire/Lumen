@@ -73,6 +73,8 @@ struct SettingsWindowInner {
     notify_msg: Cell<u32>,
     #[cfg(windows)]
     webview: RefCell<Option<crate::webview::WebViewHost>>,
+    #[cfg(windows)]
+    inbound_tx: RefCell<Option<Sender<UiToHost>>>,
     dark_mode: Cell<bool>,
     backdrop_active: Cell<bool>,
     title: RefCell<String>,
@@ -572,6 +574,7 @@ mod windows_impl {
             created
         };
 
+        *inner.inbound_tx.borrow_mut() = Some(inbound_tx.clone());
         let needs_create = inner.webview.borrow().is_none();
         if needs_create {
             let host = WebViewHost::create_with_env(
@@ -681,6 +684,24 @@ mod windows_impl {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_CLOSE => {
+                // Ensure any in-progress hotkey recording hook is released before WebView2 suspends.
+                if let Ok(tx_guard) = inner.inbound_tx.try_borrow()
+                    && let Some(tx) = tx_guard.as_ref()
+                {
+                    let _ = tx.send(UiToHost::SetHotKeyRecording { active: false });
+                    let owner_raw = inner.owner_hwnd.get();
+                    let notify_msg = inner.notify_msg.get();
+                    if owner_raw != 0 && notify_msg != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(owner_raw as *mut core::ffi::c_void)),
+                                notify_msg,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
                 if let Ok(guard) = inner.webview.try_borrow()
                     && let Some(wv) = guard.as_ref()
                 {

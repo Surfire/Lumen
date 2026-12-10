@@ -8,6 +8,13 @@ pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
 
+/// Win32 virtual-key code for the Left Windows key.
+pub const VK_LWIN: u32 = 0x5B;
+/// Win32 virtual-key code for the Right Windows key.
+pub const VK_RWIN: u32 = 0x5C;
+/// Maximum duration (ms) for a bare Windows key press-and-release to count as a tap.
+pub const MAX_WIN_TAP_HOLD_MS: u64 = 800;
+
 /// Global shortcut configuration (Win32 modifier mask + virtual-key code).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotKeyConfig {
@@ -26,12 +33,52 @@ impl Default for HotKeyConfig {
 }
 
 impl HotKeyConfig {
+    /// Returns `true` when this shortcut is a standalone bare Windows key (`Win` / `RWin`),
+    /// which requires a low-level `WH_KEYBOARD_LL` tap hook rather than Win32 `RegisterHotKey`.
+    pub fn is_standalone_win_key(&self) -> bool {
+        (self.modifiers & 0x000F) == 0 && matches!(self.vk, VK_LWIN | VK_RWIN)
+    }
+
+    /// Returns `true` when this shortcut is valid for global registration on Windows.
+    pub fn is_valid(&self) -> bool {
+        let clean_mods = self.modifiers & 0x000F;
+        if self.vk == 0 || self.vk > 0xFE {
+            return false;
+        }
+        if matches!(self.vk, VK_LWIN | VK_RWIN) {
+            return clean_mods == 0;
+        }
+        let is_function_key = (0x70..=0x87).contains(&self.vk);
+        clean_mods != 0 || is_function_key
+    }
+
     /// Parses a human-readable shortcut specification such as `"Alt+Space"`,
-    /// `"Ctrl+Shift+Space"`, or `"Win+Space"` into a Win32 modifier mask and virtual key.
+    /// `"Ctrl+Shift+Space"`, `"Win+Space"`, or standalone `"Win"` / `"RWin"`
+    /// into a Win32 modifier mask and virtual key.
     pub fn parse(spec: &str) -> Option<Self> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
             return None;
+        }
+
+        // Single standalone Windows key (`Win`, `LWin`, `RWin`, `Right Win`, etc.).
+        if !trimmed.contains('+') {
+            match trimmed.to_ascii_lowercase().as_str() {
+                "win" | "lwin" | "leftwin" | "left win" | "left_win" | "super" | "meta" | "cmd"
+                | "command" => {
+                    return Some(Self {
+                        modifiers: 0,
+                        vk: VK_LWIN,
+                    });
+                }
+                "rwin" | "rightwin" | "right win" | "right_win" => {
+                    return Some(Self {
+                        modifiers: 0,
+                        vk: VK_RWIN,
+                    });
+                }
+                _ => {}
+            }
         }
 
         let mut modifiers = 0u32;
@@ -58,15 +105,18 @@ impl HotKeyConfig {
         }
 
         let key = vk?;
-        let is_function_key = (0x70..=0x87).contains(&key);
-        if modifiers == 0 && !is_function_key {
-            return None;
-        }
-        Some(Self { modifiers, vk: key })
+        let candidate = Self { modifiers, vk: key };
+        candidate.is_valid().then_some(candidate)
     }
 
     /// Formats the modifier mask and virtual key into a human-readable shortcut label.
     pub fn format_shortcut(&self) -> String {
+        if self.is_standalone_win_key() {
+            return match self.vk {
+                VK_RWIN => "RWin".to_string(),
+                _ => "Win".to_string(),
+            };
+        }
         let mut parts = Vec::new();
         if self.modifiers & MOD_CONTROL != 0 {
             parts.push("Ctrl".to_string());
@@ -86,6 +136,8 @@ impl HotKeyConfig {
             0x09 => "Tab".to_string(),
             0x1B => "Esc".to_string(),
             0x08 => "Backspace".to_string(),
+            VK_LWIN => "Win".to_string(),
+            VK_RWIN => "RWin".to_string(),
             0x70..=0x87 => format!("F{}", self.vk - 0x70 + 1),
             0x41..=0x5A | 0x30..=0x39 => (self.vk as u8 as char).to_string(),
             other => format!("VK_{other:#X}"),
@@ -154,7 +206,351 @@ impl From<&HotKeyStatus> for HotKeyStatusView {
     }
 }
 
+/// Target key selector for [`WinTapStateMachine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinTapTarget {
+    /// Matches one specific Windows key (`VK_LWIN` or `VK_RWIN`) for global wake.
+    Single(u32),
+    /// Matches either `VK_LWIN` or `VK_RWIN` during Settings shortcut recording.
+    AnyWin,
+}
+
+impl WinTapTarget {
+    pub fn matches(self, vk: u32) -> bool {
+        match self {
+            Self::Single(expected) => vk == expected,
+            Self::AnyWin => matches!(vk, VK_LWIN | VK_RWIN),
+        }
+    }
+}
+
+/// Decision returned by [`WinTapStateMachine::on_key_event`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinTapAction {
+    /// Pass the hardware key event straight through to Windows unchanged.
+    PassThrough,
+    /// Clean standalone Windows key tap completed: suppress Start Menu with an unassigned mask key
+    /// and notify Lumen with the triggered virtual-key code (`VK_LWIN` or `VK_RWIN`).
+    TriggerAndMaskStartMenu(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WinTapPhase {
+    Idle,
+    Armed { vk: u32, pressed_at_ms: u64 },
+    DisarmedWhileHeld { vk: u32 },
+}
+
+/// Pure, cross-platform testable state machine distinguishing a clean single-tap of the Windows
+/// key from any composite `Win+<key>` / `Ctrl+Win+<key>` / `Win+Click` chord or aborted long hold.
+#[derive(Clone, Copy, Debug)]
+pub struct WinTapStateMachine {
+    target: WinTapTarget,
+    phase: WinTapPhase,
+}
+
+impl WinTapStateMachine {
+    pub const fn new(target: WinTapTarget) -> Self {
+        Self {
+            target,
+            phase: WinTapPhase::Idle,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = WinTapPhase::Idle;
+    }
+
+    pub fn on_key_event(
+        &mut self,
+        is_down: bool,
+        vk: u32,
+        now_ms: u64,
+        other_modifier_or_mouse_down: bool,
+    ) -> WinTapAction {
+        if is_down {
+            match self.phase {
+                WinTapPhase::Idle => {
+                    if self.target.matches(vk) {
+                        self.phase = if other_modifier_or_mouse_down {
+                            WinTapPhase::DisarmedWhileHeld { vk }
+                        } else {
+                            WinTapPhase::Armed {
+                                vk,
+                                pressed_at_ms: now_ms,
+                            }
+                        };
+                    }
+                }
+                WinTapPhase::Armed { vk: armed_vk, .. } => {
+                    if vk != armed_vk {
+                        self.phase = WinTapPhase::DisarmedWhileHeld { vk: armed_vk };
+                    }
+                }
+                WinTapPhase::DisarmedWhileHeld { .. } => {}
+            }
+            return WinTapAction::PassThrough;
+        }
+
+        match self.phase {
+            WinTapPhase::Idle => WinTapAction::PassThrough,
+            WinTapPhase::Armed {
+                vk: armed_vk,
+                pressed_at_ms,
+            } => {
+                if vk == armed_vk {
+                    self.phase = WinTapPhase::Idle;
+                    if !other_modifier_or_mouse_down
+                        && now_ms.saturating_sub(pressed_at_ms) <= MAX_WIN_TAP_HOLD_MS
+                    {
+                        return WinTapAction::TriggerAndMaskStartMenu(armed_vk);
+                    }
+                } else {
+                    self.phase = WinTapPhase::DisarmedWhileHeld { vk: armed_vk };
+                }
+                WinTapAction::PassThrough
+            }
+            WinTapPhase::DisarmedWhileHeld { vk: held_vk } => {
+                if vk == held_vk {
+                    self.phase = WinTapPhase::Idle;
+                }
+                WinTapAction::PassThrough
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_tap_hook {
+    use super::*;
+    use std::mem::size_of;
+    use std::sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicIsize, AtomicU32, Ordering},
+    };
+    use std::time::Instant;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON,
+        VK_LWIN as WIN32_VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN as WIN32_VK_RWIN,
+        VK_SHIFT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
+        PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
+        WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+    use windows_core::PCWSTR;
+
+    /// Magic tag placed in `KEYBDINPUT::dwExtraInfo` so our own `WH_KEYBOARD_LL` callback
+    /// ignores the synthetic Start Menu mask sequence without touching any lock.
+    const LUMEN_WIN_MASK_EXTRA: usize = 0x4C55_4D4E_0000_00E8_u64 as usize;
+    /// Unassigned Win32 virtual-key code used to mask Windows Explorer's lone-Win Start Menu trigger.
+    const VK_START_MENU_MASK: u16 = 0xE8;
+
+    static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    static HOOK_TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
+    static HOOK_TRIGGER_MSG: AtomicU32 = AtomicU32::new(0);
+    static HOOK_EPOCH: OnceLock<Instant> = OnceLock::new();
+    static TAP_MACHINE: OnceLock<Mutex<WinTapStateMachine>> = OnceLock::new();
+
+    fn tap_machine() -> &'static Mutex<WinTapStateMachine> {
+        TAP_MACHINE.get_or_init(|| Mutex::new(WinTapStateMachine::new(WinTapTarget::AnyWin)))
+    }
+
+    fn monotonic_ms() -> u64 {
+        let epoch = HOOK_EPOCH.get_or_init(Instant::now);
+        u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn current_hook() -> Option<HHOOK> {
+        let raw = HOOK_HANDLE.load(Ordering::Acquire);
+        (raw != 0).then_some(HHOOK(raw as *mut core::ffi::c_void))
+    }
+
+    fn other_modifier_or_mouse_down(win_vk: u32) -> bool {
+        let other_win = if win_vk == VK_LWIN {
+            WIN32_VK_RWIN
+        } else {
+            WIN32_VK_LWIN
+        };
+        unsafe {
+            GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+                || GetAsyncKeyState(VK_MENU.0 as i32) < 0
+                || GetAsyncKeyState(VK_SHIFT.0 as i32) < 0
+                || GetAsyncKeyState(other_win.0 as i32) < 0
+                || GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0
+                || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+                || GetAsyncKeyState(VK_MBUTTON.0 as i32) < 0
+        }
+    }
+
+    fn send_start_menu_mask_and_win_up(vk: u32) -> bool {
+        let mask_vk = VIRTUAL_KEY(VK_START_MENU_MASK);
+        let win_vk = VIRTUAL_KEY(vk as u16);
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: mask_vk,
+                        wScan: 0,
+                        dwFlags: KEYBD_EVENT_FLAGS(0),
+                        time: 0,
+                        dwExtraInfo: LUMEN_WIN_MASK_EXTRA,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: mask_vk,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: LUMEN_WIN_MASK_EXTRA,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: win_vk,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: LUMEN_WIN_MASK_EXTRA,
+                    },
+                },
+            },
+        ];
+        let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+        sent == inputs.len() as u32
+    }
+
+    pub(super) fn install(
+        target_hwnd: isize,
+        trigger_msg: u32,
+        target: WinTapTarget,
+    ) -> Result<isize, String> {
+        if target_hwnd == 0 || trigger_msg == 0 {
+            return Err("invalid target window or message for Win key hook".to_string());
+        }
+        // Tear down any lingering previous hook handle before replacing globals.
+        let prev = HOOK_HANDLE.swap(0, Ordering::AcqRel);
+        if prev != 0 {
+            let _ = unsafe { UnhookWindowsHookEx(HHOOK(prev as *mut core::ffi::c_void)) };
+        }
+        {
+            let mut guard = match tap_machine().lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = WinTapStateMachine::new(target);
+        }
+        HOOK_TARGET_HWND.store(target_hwnd, Ordering::Release);
+        HOOK_TRIGGER_MSG.store(trigger_msg, Ordering::Release);
+
+        let hmod = unsafe { GetModuleHandleW(PCWSTR::null()) }
+            .ok()
+            .map(|m| HINSTANCE(m.0));
+        let hhook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(win_tap_hook_proc), hmod, 0) }
+            .map_err(|err| format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}"))?;
+        let raw = hhook.0 as isize;
+        HOOK_HANDLE.store(raw, Ordering::Release);
+        Ok(raw)
+    }
+
+    pub(super) fn uninstall(raw_hook: isize) {
+        if raw_hook != 0 {
+            let _ = HOOK_HANDLE.compare_exchange(raw_hook, 0, Ordering::AcqRel, Ordering::Acquire);
+            let _ = unsafe { UnhookWindowsHookEx(HHOOK(raw_hook as *mut core::ffi::c_void)) };
+        }
+        if HOOK_HANDLE.load(Ordering::Acquire) == 0 {
+            HOOK_TARGET_HWND.store(0, Ordering::Release);
+            HOOK_TRIGGER_MSG.store(0, Ordering::Release);
+            let mut guard = match tap_machine().lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.reset();
+        }
+    }
+
+    unsafe extern "system" fn win_tap_hook_proc(
+        ncode: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let hook = current_hook();
+        if ncode < 0 || lparam.0 == 0 {
+            return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+        }
+
+        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        // Ignore our own Start Menu mask sequence and all injected synthetic events before locking.
+        if kb.dwExtraInfo == LUMEN_WIN_MASK_EXTRA
+            || kb.flags.contains(LLKHF_INJECTED)
+            || kb.flags.contains(LLKHF_LOWER_IL_INJECTED)
+        {
+            return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) };
+        }
+
+        let msg = wparam.0 as u32;
+        let is_down = match msg {
+            WM_KEYDOWN | WM_SYSKEYDOWN => true,
+            WM_KEYUP | WM_SYSKEYUP => false,
+            _ => return unsafe { CallNextHookEx(hook, ncode, wparam, lparam) },
+        };
+
+        let now_ms = monotonic_ms();
+        let other_down = if matches!(kb.vkCode, VK_LWIN | VK_RWIN) {
+            other_modifier_or_mouse_down(kb.vkCode)
+        } else {
+            false
+        };
+
+        // Release the mutex before SendInput / PostMessageW / CallNextHookEx to avoid re-entrancy deadlocks.
+        let action = {
+            let mut guard = match tap_machine().lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.on_key_event(is_down, kb.vkCode, now_ms, other_down)
+        };
+
+        if let WinTapAction::TriggerAndMaskStartMenu(triggered_vk) = action {
+            // Atomically inject unassigned mask key 0xE8 + synthetic Win UP before swallowing the
+            // original Win UP. If UIPI blocks SendInput over an elevated window, fall through so
+            // the Windows key never gets stuck down.
+            if send_start_menu_mask_and_win_up(triggered_vk) {
+                let target_raw = HOOK_TARGET_HWND.load(Ordering::Acquire);
+                let trigger_msg = HOOK_TRIGGER_MSG.load(Ordering::Acquire);
+                if target_raw != 0 && trigger_msg != 0 {
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(HWND(target_raw as *mut core::ffi::c_void)),
+                            trigger_msg,
+                            WPARAM(triggered_vk as usize),
+                            LPARAM(0),
+                        )
+                    };
+                }
+                return LRESULT(1);
+            }
+        }
+
+        unsafe { CallNextHookEx(hook, ncode, wparam, lparam) }
+    }
+}
+
 /// Active Win32 global hotkey registration that cleanly unregisters on drop.
+/// Uses Win32 `RegisterHotKey` for modifier combinations and F-keys, and switches seamlessly to a
+/// low-level `WH_KEYBOARD_LL` tap hook only when the user configures a standalone `Win` / `RWin` key.
 #[cfg(windows)]
 #[derive(Debug)]
 pub struct HotKeyRegistration {
@@ -162,6 +558,7 @@ pub struct HotKeyRegistration {
     id: i32,
     config: HotKeyConfig,
     status: HotKeyStatus,
+    win_tap_hook: isize,
 }
 
 #[cfg(windows)]
@@ -172,12 +569,71 @@ impl HotKeyRegistration {
         id: i32,
         config: HotKeyConfig,
     ) -> Self {
+        Self::register_with_win_tap(hwnd, id, config, 0)
+    }
+
+    /// Registers `config`, using `win_tap_msg` posted to `hwnd` when `config` is a standalone
+    /// `Win` / `RWin` tap shortcut.
+    pub fn register_with_win_tap(
+        hwnd: Option<windows::Win32::Foundation::HWND>,
+        id: i32,
+        config: HotKeyConfig,
+        win_tap_msg: u32,
+    ) -> Self {
+        let shortcut = config.format_shortcut();
+        let hwnd_raw = hwnd.map(|h| h.0 as isize);
+
+        if config.is_standalone_win_key() {
+            let (status, hook_raw) = match hwnd_raw {
+                Some(target_raw) if target_raw != 0 && win_tap_msg != 0 => {
+                    match win_tap_hook::install(
+                        target_raw,
+                        win_tap_msg,
+                        WinTapTarget::Single(config.vk),
+                    ) {
+                        Ok(raw) => (
+                            HotKeyStatus {
+                                active: true,
+                                shortcut,
+                                conflict: None,
+                            },
+                            raw,
+                        ),
+                        Err(err) => (
+                            HotKeyStatus {
+                                active: false,
+                                shortcut: shortcut.clone(),
+                                conflict: Some(format!("Failed to register {shortcut}: {err}")),
+                            },
+                            0,
+                        ),
+                    }
+                }
+                _ => (
+                    HotKeyStatus {
+                        active: false,
+                        shortcut: shortcut.clone(),
+                        conflict: Some(format!(
+                            "Failed to register {shortcut}: host window unavailable"
+                        )),
+                    },
+                    0,
+                ),
+            };
+            return Self {
+                hwnd: hwnd_raw,
+                id,
+                config,
+                status,
+                win_tap_hook: hook_raw,
+            };
+        }
+
         use windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED;
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey,
         };
 
-        let shortcut = config.format_shortcut();
         let modifiers = HOT_KEY_MODIFIERS(config.modifiers) | MOD_NOREPEAT;
         let result = unsafe { RegisterHotKey(hwnd, id, modifiers, config.vk) };
 
@@ -204,10 +660,11 @@ impl HotKeyRegistration {
         };
 
         Self {
-            hwnd: hwnd.map(|h| h.0 as isize),
+            hwnd: hwnd_raw,
             id,
             config,
             status,
+            win_tap_hook: 0,
         }
     }
 
@@ -223,8 +680,14 @@ impl HotKeyRegistration {
         self.id
     }
 
-    /// Unregisters the hotkey if currently active.
+    /// Unregisters the hotkey or low-level tap hook if currently active.
     pub fn unregister(&mut self) {
+        if self.win_tap_hook != 0 {
+            win_tap_hook::uninstall(self.win_tap_hook);
+            self.win_tap_hook = 0;
+            self.status.active = false;
+            return;
+        }
         if !self.status.active {
             return;
         }
@@ -242,6 +705,40 @@ impl HotKeyRegistration {
 impl Drop for HotKeyRegistration {
     fn drop(&mut self) {
         self.unregister();
+    }
+}
+
+/// Temporary `WH_KEYBOARD_LL` guard active only while Settings shortcut recording is open, so the
+/// user can tap `Win` or `RWin` to record it without Windows popping open the Start Menu.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct WinTapRecorderGuard {
+    hhook: isize,
+}
+
+#[cfg(windows)]
+impl WinTapRecorderGuard {
+    pub fn install(
+        target_hwnd: windows::Win32::Foundation::HWND,
+        recorded_msg: u32,
+    ) -> Result<Self, String> {
+        let hhook =
+            win_tap_hook::install(target_hwnd.0 as isize, recorded_msg, WinTapTarget::AnyWin)?;
+        Ok(Self { hhook })
+    }
+
+    pub fn uninstall(&mut self) {
+        if self.hhook != 0 {
+            win_tap_hook::uninstall(self.hhook);
+            self.hhook = 0;
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinTapRecorderGuard {
+    fn drop(&mut self) {
+        self.uninstall();
     }
 }
 
@@ -329,6 +826,152 @@ mod tests {
             let formatted = cfg.format_shortcut();
             assert_eq!(HotKeyConfig::parse(&formatted), Some(cfg), "{formatted}");
         }
+    }
+
+    #[test]
+    fn parses_standalone_win_keys_and_roundtrips() {
+        for spec in ["Win", "win", "LWin", "Left Win", "Super", "Meta"] {
+            assert_eq!(
+                HotKeyConfig::parse(spec),
+                Some(HotKeyConfig {
+                    modifiers: 0,
+                    vk: VK_LWIN
+                }),
+                "{spec}"
+            );
+        }
+        for spec in ["RWin", "rwin", "Right Win", "right_win"] {
+            assert_eq!(
+                HotKeyConfig::parse(spec),
+                Some(HotKeyConfig {
+                    modifiers: 0,
+                    vk: VK_RWIN
+                }),
+                "{spec}"
+            );
+        }
+
+        let left = HotKeyConfig {
+            modifiers: 0,
+            vk: VK_LWIN,
+        };
+        assert!(left.is_standalone_win_key());
+        assert!(left.is_valid());
+        assert_eq!(left.format_shortcut(), "Win");
+        assert_eq!(HotKeyConfig::parse(&left.format_shortcut()), Some(left));
+
+        let right = HotKeyConfig {
+            modifiers: 0,
+            vk: VK_RWIN,
+        };
+        assert!(right.is_standalone_win_key());
+        assert!(right.is_valid());
+        assert_eq!(right.format_shortcut(), "RWin");
+        assert_eq!(HotKeyConfig::parse(&right.format_shortcut()), Some(right));
+
+        // Reject invalid modified Win-as-key configs.
+        assert!(
+            !HotKeyConfig {
+                modifiers: MOD_CONTROL,
+                vk: VK_LWIN
+            }
+            .is_valid()
+        );
+        assert!(
+            !HotKeyConfig {
+                modifiers: MOD_WIN,
+                vk: VK_LWIN
+            }
+            .is_valid()
+        );
+    }
+
+    #[test]
+    fn win_tap_state_machine_triggers_only_on_clean_short_tap() {
+        let mut sm = WinTapStateMachine::new(WinTapTarget::Single(VK_LWIN));
+
+        // Clean short tap triggers and masks Start Menu.
+        assert_eq!(
+            sm.on_key_event(true, VK_LWIN, 100, false),
+            WinTapAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(false, VK_LWIN, 240, false),
+            WinTapAction::TriggerAndMaskStartMenu(VK_LWIN)
+        );
+
+        // Unconfigured RWin never triggers Single(VK_LWIN).
+        assert_eq!(
+            sm.on_key_event(true, VK_RWIN, 300, false),
+            WinTapAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(false, VK_RWIN, 360, false),
+            WinTapAction::PassThrough
+        );
+
+        // Win+E combo (including Win key auto-repeat while held) must NOT trigger.
+        assert_eq!(
+            sm.on_key_event(true, VK_LWIN, 400, false),
+            WinTapAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(true, b'E' as u32, 430, false),
+            WinTapAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(true, VK_LWIN, 460, false),
+            WinTapAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(false, b'E' as u32, 490, false),
+            WinTapAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(false, VK_LWIN, 520, false),
+            WinTapAction::PassThrough
+        );
+
+        // Ctrl+Win chord (other modifier already down when Win pressed) must NOT trigger.
+        assert_eq!(
+            sm.on_key_event(true, VK_LWIN, 600, true),
+            WinTapAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(false, VK_LWIN, 650, false),
+            WinTapAction::PassThrough
+        );
+
+        // Win+Click (mouse button held on release) must NOT trigger.
+        assert_eq!(
+            sm.on_key_event(true, VK_LWIN, 700, false),
+            WinTapAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(false, VK_LWIN, 760, true),
+            WinTapAction::PassThrough
+        );
+
+        // Aborted long hold (> MAX_WIN_TAP_HOLD_MS) must NOT trigger.
+        assert_eq!(
+            sm.on_key_event(true, VK_LWIN, 1_000, false),
+            WinTapAction::PassThrough
+        );
+        assert_eq!(
+            sm.on_key_event(false, VK_LWIN, 1_000 + MAX_WIN_TAP_HOLD_MS + 1, false),
+            WinTapAction::PassThrough
+        );
+
+        // AnyWin recorder mode captures both LWin and RWin independently.
+        let mut rec = WinTapStateMachine::new(WinTapTarget::AnyWin);
+        assert_eq!(
+            rec.on_key_event(true, VK_RWIN, 2_000, false),
+            WinTapAction::PassThrough
+        );
+        assert_eq!(
+            rec.on_key_event(false, VK_RWIN, 2_120, false),
+            WinTapAction::TriggerAndMaskStartMenu(VK_RWIN)
+        );
     }
 
     #[test]

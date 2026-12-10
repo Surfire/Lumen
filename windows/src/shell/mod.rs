@@ -201,6 +201,7 @@ pub enum HostEffect {
     ShowFloatingPreview(PreviewUiState),
     HideFloatingPreview,
     RebindHotKey(HotKeyConfig),
+    SetHotKeyRecording(bool),
     SyncQuickLookHook(bool),
     PerformShellAction {
         action_id: String,

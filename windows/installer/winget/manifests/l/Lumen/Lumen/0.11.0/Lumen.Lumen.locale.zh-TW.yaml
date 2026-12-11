@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+
+PackageIdentifier: Lumen.Lumen
+PackageVersion: 0.11.0
+PackageLocale: zh-TW
+Publisher: Lumen
+PublisherUrl: https://github.com/Surfire/Lumen
+PublisherSupportUrl: https://github.com/Surfire/Lumen/issues
+Author: Surfire
+PackageName: Lumen
+PackageUrl: https://github.com/Surfire/Lumen
+License: MIT
+LicenseUrl: https://github.com/Surfire/Lumen/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Surfire
+ShortDescription: 極速原生 Rust 全碟檔案與文件搜尋啟動器，整合個人 AI 助手、檔案對話框秒切、選取翻譯、常用片語與本機語意搜圖。
+Description: |-
+  Lumen 是一款開源免費的 Windows 原生效率啟動器，基於自研 Rust 搜尋引擎與輕量 WebView2 介面打造。
+  支援亞毫秒增量全碟與拼音搜尋、內建 Personal AI 助手（支援獨立 AI 視窗、MCP 與技能擴充）、開啟／儲存檔案對話框 Quick Switch 目錄秒切、選取文字即時翻譯與問答、獨立常用片語庫、剪貼簿歷史、視窗分屏管理，以及量化混合語意與本機以文搜圖，並嚴格守護 OneDrive 等雲端預留位置檔案絕不誤觸發下載。
+Tags:
+  - 搜尋
+  - 啟動器
+  - 效率工具
+  - 本機搜尋
+  - 翻譯
+  - 剪貼簿
+  - OCR
+  - 人工智慧
+ReleaseNotesUrl: https://github.com/Surfire/Lumen/releases/tag/v0.11.0
+ManifestType: locale
+ManifestVersion: 1.6.0

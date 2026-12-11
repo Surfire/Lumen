@@ -11,7 +11,7 @@
 ### 1. 呼出、导航与窗口控制
 | 功能 | macOS | Windows | 说明 |
 | :--- | :--- | :--- | :--- |
-| **全局呼出 / 隐藏 Lumen** | `⌥Space`（默认，可改 `⌘Space` 等） | `Alt+Space`（默认，可改 `Ctrl+Space` 等） | 在设置 → 通用中自定义录制 |
+| **全局呼出 / 隐藏 Lumen** | `⌥Space`（默认，可改 `⌘Space` 等） | `Alt+Space`（默认，可改单键 `Win` / `RWin`、`Ctrl+Space` 等） | 在设置 → 通用中自定义录制；Windows 单键 `Win` 完整保留 `Win+*` 系统组合键 |
 | **打开设置窗口** | `⌘,` | `Ctrl+,` | 随当前场景自动定位对应设置页 |
 | **聚焦并全选搜索框** | — | `Ctrl+L` | 快速重新输入新查询 |
 | **上下移动选中项** | `↑` / `↓` | `↑` / `↓` | 组字期间尊重中文输入法，不误触 |
@@ -67,20 +67,20 @@
 
 ---
 
-## 三、macOS 与 Windows 双端能力对照（v0.10.0）
+## 三、macOS 与 Windows 双端能力对照（v0.11.0）
 
-| 能力模块 | macOS (`v0.10.0`) | Windows (`v0.10.0`) |
+| 能力模块 | macOS (`v0.11.0`) | Windows (`v0.11.0`) |
 | :--- | :--- | :--- |
-| Rust 增量热索引、驼峰/拼写容错与 8 GB 低内存档 | ✅ `0.13–0.29 ms` 增量热补丁 + 二进制 FFI（`2.51×`） | ✅ `0.13–0.29 ms` 增量热补丁 + AVX2（50 万仅 `42.6 MiB`） |
-| Personal Agent 2.0（`ai` 独立窗口 / 记忆 / 技能 / MCP） | ✅ 原生 SwiftUI 窗口 + 块级高亮 Markdown + 审批 Diff | ✅ 共享 WebView2 独立窗口 + 块级高亮 Markdown + 审批 Diff |
-| 量化 ANN 混合 RRF 本地 RAG & 多选文件直通 AI | ✅ `872 B/条` 量化向量 + `⇧↓`/`⇧⌘A` 多选 + `⌘1`–`⌘4` 快捷胶囊 | ✅ `872 B/条` 量化向量 + `Ctrl/Shift+点击`/`Shift+↑↓`/`Ctrl+Shift+A` + `Ctrl+1`–`4` |
+| Rust `mmap` 冷启、增量热索引与 `<5ms` 零阻塞瞬开 | ✅ `<db>-names.soa` 零拷贝 + 二进制 FFI + `<5ms` 瞬开 | ✅ `<db>-names.soa` 零拷贝 + `<5ms` 瞬开 + 单键 `Win`/`RWin` 唤醒 |
+| Personal Agent 2.0（`ai` 独立窗口 / 记忆 / 技能 / MCP） | ✅ 原生 SwiftUI 窗口 + O(1) 流式 Markdown + L0 直调与持久 MCP 池 | ✅ 共享 WebView2 窗口 + O(1) 流式 Markdown + 审批自动唤窗 + 持久 MCP 池 |
+| 满血 `CoarseIvf` ANN 混合 RRF 本地 RAG & 多选直通 AI | ✅ `872 B/条` 粗召回重排 + `1..=5` 文件 `<5ms` 预装配 + `⌘1`–`⌘4` | ✅ `872 B/条` 粗召回重排 + `Ctrl/Shift+点击`/`Ctrl+Shift+A` + `Ctrl+1`–`4` |
 | 全新安装 3 步轻引导、微动效与原生质感 | ✅ `LumenTheme`/`LumenMotion` + `960pt` 40/60 玻璃预览 | ✅ `tokens.css` 统一微动效 + Win11 Acrylic/Mica + 5s 空闲休眠 |
 | 在 AI 工具中打开（桌面端 & CLI）& 直接拖出文件 | ✅ 懒加载二级菜单 + `.onDrag` 文件拖出 | ✅ 懒加载二级菜单（`-EncodedCommand`）+ OLE `DoDragDrop` 拖出 |
 | 自定义 Web 快捷链接、置顶应用 & 配置包迁移 | ✅ 完整支持 + 预览确认迁移 | ✅ **完整支持** + 跨端 `quicklinks` 双向迁移 |
 | `Tab` 多层目录作用域、`s:`/`m:` 亚毫秒过滤补全 & 项目别名 | ✅ 支持（`0.28–0.42 ms`） | ✅ 支持（`0.28–0.42 ms`） |
 | 8 语原生界面 & 免代理 ECDSA P-256 签名镜像更新 | ✅ `CryptoKit.P256` + `setup-local-signing.sh` 保留授权 | ✅ Win32 CNG `BCryptVerifySignature` + 8 语零 UAC 安装向导 |
 | 电池模式静音降耗（`0%` 稳态空闲 CPU） | ✅ 零轮询 `PowerStateMonitor`（空闲 CPU 降 ~265×） | ✅ `WM_POWERBROADCAST` + `EcoQoS`（稳态 `0%`） |
-| 内嵌预览 (`⌘Y`/`Ctrl+Y`) & 独立悬浮预览 | ✅ `960pt` 无抖动预览 + PDFKit / WebKit | ✅ WebView2 沙盒 + 连续滚动缩放 PDF + 无锁 Word |
+| 内嵌预览 (`⌘Y`/`Ctrl+Y`) & 独立悬浮预览 | ✅ `960pt` 无抖动预览 + 统一 `lumen_preview_*` / PDFKit | ✅ WebView2 沙盒 + 后台 MTA 异步光栅化 PDF + LRU 缓存 + 零拷贝媒体 |
 | 文件管理器空格 QuickLook | 系统原生自带 | ✅ **Windows 独享**（含 Win11 标签页 & RDP 兼容） |
 | 打开/保存文件弹窗 Quick Switch | ✅ 支持（含沙盒文件弹窗） | ✅ 支持（`IFileDialog` / `#32770` + Win11 标签页） |
 | 划词直通（含 Electron/Antigravity）& 60s 剪贴板 & 原位替换 | ✅ AX 双属性唤醒 + `SystemWide` + 深度 BFS + `⌘↩` 替换 | ✅ UIA 64 跳 + `FindAll` 嵌套 WebView 文档 + `Ctrl+↩` 替换 |
@@ -91,7 +91,7 @@
 | 本地离线图像 OCR | ✅ Apple Vision OCR（常驻 `--batch` 池） | ✅ WinRT `Windows.Media.Ocr` |
 | 多浏览器书签检索 | Chrome / Canary / Edge / Brave / Arc / Vivaldi / Dia / **Safari** | Chrome / Canary / Edge / Brave / Arc / Vivaldi / **Firefox** |
 | 本地可执行脚本（`@lumen.*`） | ✅ 任意可执行脚本 | ✅ `.ps1` / `.cmd` / `.bat` |
-| 平台专属扩展 | **Apple 快捷指令**、**通用设置系统权限中心**、**通讯录 / 日历 / 提醒事项**（默认关闭） | **以管理员身份运行**（`Ctrl+Shift+↩`）、**免注册表便携版**（`portable.flag`）、**默认零 UAC NTFS MFT 加速**、**资源管理器空格 QuickLook** |
+| 平台专属扩展 | **Apple 快捷指令**、**通用设置系统权限中心**、**通讯录 / 日历 / 提醒事项**（默认关闭） | **单键 `Win`/`RWin` 唤醒**、**以管理员身份运行**（`Ctrl+Shift+↩`）、**免注册表便携版**（`portable.flag`）、**默认零 UAC NTFS MFT 加速**、**资源管理器空格 QuickLook** |
 
 ---
 

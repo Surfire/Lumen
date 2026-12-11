@@ -37,9 +37,10 @@ if [ "${LUMEN_SMOKE:-0}" = "1" ]; then
     SMOKE_FLAG=-DLUMEN_SMOKE
     SMOKE_SOURCE=app/LauncherSmoke.swift
 fi
+SWIFT_OPT="${LUMEN_SWIFT_OPT:--O}"
 # The archive supplies SQLite for Rust and Swift's SQLite3 calls. Strip unused
 # archive code and dylibs (including the SQLite3 module's system autolink).
-xcrun swiftc -O -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGET" -module-cache-path "$PWD/target/SwiftModuleCache" -parse-as-library \
+xcrun swiftc "$SWIFT_OPT" -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGET" -module-cache-path "$PWD/target/SwiftModuleCache" -parse-as-library \
     -import-objc-header include/lumen_core.h target/release/liblumen.a -larchive \
     -Xlinker -dead_strip -Xlinker -dead_strip_dylibs \
     -framework DiskArbitration -framework IOKit -framework WebKit -framework Contacts -framework EventKit \
@@ -54,10 +55,10 @@ xcrun swiftc -O -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGE
     app/InlinePreview.swift app/MacPreview.swift app/DocumentPreviewRenderer.swift app/DocumentWebPreviewView.swift app/MacInlinePreviewView.swift app/LauncherInlinePreview.swift \
     app/TranslationClient.swift app/TranslationModel.swift app/TranslationPanel.swift app/LauncherExternalVolumes.swift app/GemmaAssetManager.swift -o "$APP/Contents/MacOS/Lumen"
 if [ ! -x "$APP/Contents/Resources/LumenPdfExtractor" ] || [ app/ExtractPdf.swift -nt "$APP/Contents/Resources/LumenPdfExtractor" ]; then
-    xcrun swiftc -O -swift-version 5 -target "$SWIFT_TARGET" -module-cache-path "$PWD/target/SwiftModuleCache" app/ExtractPdf.swift -o "$APP/Contents/Resources/LumenPdfExtractor"
+    xcrun swiftc "$SWIFT_OPT" -swift-version 5 -target "$SWIFT_TARGET" -module-cache-path "$PWD/target/SwiftModuleCache" app/ExtractPdf.swift -o "$APP/Contents/Resources/LumenPdfExtractor"
 fi
 if [ ! -x "$APP/Contents/Resources/LumenImageOcrExtractor" ] || [ app/ExtractImageOcr.swift -nt "$APP/Contents/Resources/LumenImageOcrExtractor" ]; then
-    xcrun swiftc -O -swift-version 5 -target "$SWIFT_TARGET" -module-cache-path "$PWD/target/SwiftModuleCache" app/ExtractImageOcr.swift -o "$APP/Contents/Resources/LumenImageOcrExtractor"
+    xcrun swiftc "$SWIFT_OPT" -swift-version 5 -target "$SWIFT_TARGET" -module-cache-path "$PWD/target/SwiftModuleCache" app/ExtractImageOcr.swift -o "$APP/Contents/Resources/LumenImageOcrExtractor"
 fi
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -69,8 +70,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
  <key>CFBundleName</key><string>Lumen</string>
  <key>CFBundleIconFile</key><string>Lumen.icns</string>
  <key>CFBundlePackageType</key><string>APPL</string>
- <key>CFBundleShortVersionString</key><string>0.11.0-rc.2</string>
- <key>CFBundleVersion</key><string>74</string>
+ <key>CFBundleShortVersionString</key><string>0.11.0</string>
+ <key>CFBundleVersion</key><string>75</string>
  <key>LSMinimumSystemVersion</key><string>14.0</string>
  <key>LSUIElement</key><true/>
  <key>NSAppleEventsUsageDescription</key><string>Lumen uses macOS automation only when you run a system action such as Empty Trash or Toggle Dark Mode.</string>

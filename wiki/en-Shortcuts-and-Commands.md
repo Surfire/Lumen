@@ -11,7 +11,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 ### Summon, Navigation & Window Control
 | Action | macOS | Windows | Notes |
 | :--- | :--- | :--- | :--- |
-| **Summon / Hide Lumen** | `⌥Space` (default; customizable e.g. `⌘Space`) | `Alt+Space` (default; customizable e.g. `Ctrl+Space`) | Record any custom shortcut in Settings → General |
+| **Summon / Hide Lumen** | `⌥Space` (default; customizable e.g. `⌘Space`) | `Alt+Space` (default; supports standalone `Win` / `RWin`, `Ctrl+Space`, etc.) | Record any custom shortcut in Settings → General; standalone `Win` preserves all `Win+*` combos |
 | **Open Settings** | `⌘,` | `Ctrl+,` | Opens contextually to the relevant tab |
 | **Focus & Select Search Input** | — | `Ctrl+L` | Quickly start a new query |
 | **Move Selection** | `↑` / `↓` | `↑` / `↓` | Fully IME-safe during CJK composition |
@@ -67,20 +67,20 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ---
 
-## 3. macOS vs. Windows Feature Parity (v0.10.0)
+## 3. macOS vs. Windows Feature Parity (v0.11.0)
 
-| Feature | macOS (`v0.10.0`) | Windows (`v0.10.0`) |
+| Feature | macOS (`v0.11.0`) | Windows (`v0.11.0`) |
 | :--- | :--- | :--- |
-| Rust live incremental index, typo tolerance & 8 GB Low-RAM | ✅ `0.13–0.29 ms` delta patch + binary FFI (`2.51×`) | ✅ `0.13–0.29 ms` delta patch + AVX2 (`42.6 MiB` / 500K) |
-| Personal Agent 2.0 (`ai` window, Memory, Skills, MCP) | ✅ Native SwiftUI window + syntax Markdown + diff approvals | ✅ Shared WebView2 window + syntax Markdown + diff approvals |
-| Quantized ANN hybrid RRF RAG & multi-file AI handoff | ✅ `872 B/vec` + `⇧↓`/`⇧⌘A` multi-select + `⌘1`–`⌘4` pills | ✅ `872 B/vec` + `Ctrl/Shift+Click`/`Shift+↑↓`/`Ctrl+Shift+A` + `Ctrl+1`–`4` |
+| Rust `mmap` cold start, live delta index & `<5ms` wake | ✅ `<db>-names.soa` zero-copy + binary FFI + `<5ms` wake | ✅ `<db>-names.soa` zero-copy + `<5ms` wake + standalone `Win`/`RWin` |
+| Personal Agent 2.0 (`ai` window, Memory, Skills, MCP) | ✅ Native SwiftUI + O(1) streaming Markdown + direct-exec L0 & MCP pool | ✅ Shared WebView2 + O(1) streaming Markdown + auto-surface approvals & MCP pool |
+| Active `CoarseIvf` ANN hybrid RRF RAG & multi-file AI | ✅ `872 B/vec` shortlist + `<5ms` 1..=5 file pre-assembly + `⌘1`–`⌘4` | ✅ `872 B/vec` shortlist + `Ctrl/Shift+Click`/`Ctrl+Shift+A` + `Ctrl+1`–`4` |
 | 3-step first-run onboarding, micro-motion & native surfaces | ✅ `LumenTheme`/`LumenMotion` + `960pt` 40/60 glass preview | ✅ `tokens.css` motion + Win11 Acrylic/Mica + 5s idle suspend |
 | Open in AI Tools (Desktop & CLI) & File Drag-Out | ✅ Lazy submenu + `.onDrag` resident file drag | ✅ Lazy submenu (`-EncodedCommand`) + OLE `DoDragDrop` |
 | Custom Web Quicklinks, Pinned Apps & Migration | ✅ Supported + preview-confirmed import | ✅ **Full parity** + cross-platform `quicklinks` bundle sync |
 | Multi-level `Tab` scope, live `s:`/`m:` autocomplete & aliases | ✅ Supported (`0.28–0.42 ms`) | ✅ Supported (`0.28–0.42 ms`) |
 | 8 Native Languages & ECDSA P-256 Signed Mirror Updates | ✅ `CryptoKit.P256` + `setup-local-signing.sh` trust | ✅ Win32 CNG `BCryptVerifySignature` + 8-lang zero-UAC installer |
 | Battery-Quiet Power Mode (`0%` steady idle CPU) | ✅ Zero-polling `PowerStateMonitor` (~265× lower idle CPU) | ✅ `WM_POWERBROADCAST` + `EcoQoS` (`0%` steady idle) |
-| Inline (`⌘Y`/`Ctrl+Y`) & Floating previews | ✅ `960pt` jitter-free glass split + PDFKit / WebKit | ✅ Sandboxed WebView2 + continuous zoomable PDF + non-blocking Word |
+| Inline (`⌘Y`/`Ctrl+Y`) & Floating previews | ✅ `960pt` jitter-free glass split + shared `lumen_preview_*` / PDFKit | ✅ Sandboxed WebView2 + async MTA PDF rasterization + LRU + zero-copy media |
 | File Explorer Spacebar QuickLook | Native macOS feature | ✅ **Windows-exclusive** (incl. Win11 tabs & RDP support) |
 | Open/Save Dialog Quick Switch | ✅ Supported (incl. sandboxed sheets) | ✅ Supported (`IFileDialog` / `#32770` + Win11 tabs) |
 | Selection Pass-Through (incl. Electron/AGY), 60s clipboard & replace | ✅ Dual AX wake + `SystemWide` + deep BFS + `⌘↩` replace | ✅ UIA 64-hop + `FindAll` nested WebView docs + `Ctrl+↩` replace |
@@ -91,7 +91,7 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 | Local Offline Image OCR | ✅ Apple Vision OCR (persistent `--batch` pool) | ✅ WinRT `Windows.Media.Ocr` |
 | Multi-Browser Bookmarks | Chrome / Canary / Edge / Brave / Arc / Vivaldi / Dia / **Safari** | Chrome / Canary / Edge / Brave / Arc / Vivaldi / **Firefox** |
 | Local Executable Scripts (`@lumen.*`) | ✅ Any executable script | ✅ `.ps1` / `.cmd` / `.bat` |
-| Platform-Specific Extras | **Apple Shortcuts**, **General Settings System Permissions card**, opt-in **Contacts / Calendar / Reminders** | **Run as Administrator** (`Ctrl+Shift+↩`), **Portable mode** (`portable.flag`), **default zero-UAC NTFS MFT**, **Explorer Spacebar QuickLook** |
+| Platform-Specific Extras | **Apple Shortcuts**, **General Settings System Permissions card**, opt-in **Contacts / Calendar / Reminders** | **Standalone `Win`/`RWin` wake**, **Run as Administrator** (`Ctrl+Shift+↩`), **Portable mode** (`portable.flag`), **default zero-UAC NTFS MFT**, **Explorer Spacebar QuickLook** |
 
 ---
 

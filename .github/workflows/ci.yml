@@ -7,8 +7,21 @@ on:
       - 'docs/**'
       - 'wiki/**'
       - 'site/**'
+      - 'packaging/**'
+      - 'windows/installer/winget/**'
       - '*.md'
   pull_request:
+  workflow_dispatch:
+    inputs:
+      warm_only:
+        description: 'Only warm the Windows release dependency cache on main'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  pull-requests: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,26 +29,17 @@ concurrency:
 
 jobs:
   verify:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) }}
     runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: lumen-cargo
-
-      - name: Verify Rust formatting, lints, and tests
-        run: |
-          cargo fmt --all --check
-          cargo clippy --workspace --locked --all-targets -- -D warnings
-          cargo test --workspace --locked
+      - name: Determine CI scope
+        id: scope
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/check-verified-ci.py ci-scope --pr "${{ github.event.pull_request.number }}"
 
       - name: Verify shell and Python scripts
         run: |
@@ -44,30 +48,63 @@ jobs:
           python3 -B scripts/check-i18n.py
           python3 -B scripts/check-release-readiness.py
 
+      - name: Setup Rust toolchain
+        if: steps.scope.outputs.run_macos_rust == 'true' || steps.scope.outputs.run_macos_app == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        if: steps.scope.outputs.run_macos_rust == 'true' || steps.scope.outputs.run_macos_app == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lumen-cargo
+
+      - name: Verify Rust formatting, lints, and tests
+        if: steps.scope.outputs.run_macos_rust == 'true'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked
+
       - name: Build release app bundle and run headless smoke
+        if: steps.scope.outputs.run_macos_app == 'true'
+        env:
+          LUMEN_SWIFT_OPT: -Onone
         run: |
           scripts/build-app.sh
           test -f target/Lumen.app/Contents/Resources/gemma-assets.json
           python3 -B scripts/smoke-app.py
 
       - name: Verify community DMG/ZIP/SHA256 packaging pipeline
+        if: steps.scope.outputs.run_macos_app == 'true'
         run: |
           printf 'CI packaging dry-run\n' > /tmp/lumen-ci-notes.txt
           LUMEN_ALLOW_UNSIGNED=1 LUMEN_PREBUILT_APP=target/Lumen.app scripts/package-release.sh /tmp/lumen-ci-dist /tmp/lumen-ci-notes.txt
           (cd /tmp/lumen-ci-dist && shasum -a 256 -c SHA256SUMS.txt)
 
   verify-windows:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Determine CI scope
+        id: scope
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -B scripts/check-verified-ci.py ci-scope --pr "${{ github.event.pull_request.number }}"
+
       - name: Setup Rust toolchain
+        if: steps.scope.outputs.run_win_root == 'true' || steps.scope.outputs.run_win_app == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
+        if: steps.scope.outputs.run_win_root == 'true' || steps.scope.outputs.run_win_app == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: lumen-cargo
@@ -76,19 +113,48 @@ jobs:
             windows -> target
 
       - name: Check Rust formatting
+        if: steps.scope.outputs.run_win_root == 'true'
         run: cargo fmt --all --check
 
       - name: Check Windows launcher formatting
+        if: steps.scope.outputs.run_win_app == 'true'
         run: cargo fmt --manifest-path windows/Cargo.toml --check
 
       - name: Run Clippy lints
+        if: steps.scope.outputs.run_win_root == 'true'
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
       - name: Run Windows launcher Clippy lints
+        if: steps.scope.outputs.run_win_app == 'true'
         run: cargo clippy --manifest-path windows/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Run Rust tests
+        if: steps.scope.outputs.run_win_root == 'true'
         run: cargo test --workspace --locked
 
       - name: Run Windows launcher tests
+        if: steps.scope.outputs.run_win_app == 'true'
         run: cargo test --manifest-path windows/Cargo.toml --locked
+
+  warm-windows-release-cache:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Windows release dependencies
+        id: rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lumen-win-release
+          workspaces: |
+            windows -> target
+
+      - name: Warm Windows release dependency cache
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: cargo build --manifest-path windows/Cargo.toml --locked --release

@@ -5,8 +5,8 @@
 <h1 align="center">Lumen</h1>
 
 <p align="center">
-  <strong>Everything-speed whole-disk search + Personal AI Agent (v0.10.0) — 100% open source on macOS &amp; Windows.</strong><br>
-  One shared Rust incremental core wrapped in true native OS shells (AppKit/SwiftUI on macOS, Win32/WebView2 on Windows)—unifying ~1 ms typo-tolerant search across 1.6M+ files, quantized hybrid BM25/Dense RAG, built-in <code>ai</code> Personal Agent (Memory, Skills, MCP &amp; diff approvals), multi-file AI handoff, Open/Save Quick Switch, Windows Explorer Space QuickLook, and signed mirror auto-updates with zero subscriptions.
+  <strong>Everything-speed whole-disk search + Personal AI Agent (v0.11.0) — 100% open source on macOS &amp; Windows.</strong><br>
+  One shared Rust incremental &amp; <code>mmap</code> core wrapped in true native OS shells (AppKit/SwiftUI on macOS, Win32/WebView2 on Windows)—unifying <code>&lt;5ms</code> instant panel wake, ~1 ms typo-tolerant search across 1.6M+ files, active <code>CoarseIvf</code> ANN hybrid RAG, hardened <code>ai</code> Personal Agent (direct-exec L0, persistent MCP pool, Memory &amp; Skills), Windows standalone <code>Win</code> key wake &amp; Explorer Space QuickLook, and rollback-proof signed auto-updates with zero subscriptions.
 </p>
 
 <p align="center">
@@ -104,8 +104,8 @@
 
 ## Six Everyday Workflows Solved in One Bar
 
-### 01 · Whole-Disk ~1 ms Incremental Lookup Without Fighting Spotlight (v0.10.0 Core Upgrade)
-- **~1 ms Across 1.67M Files &amp; 0.13–0.29 ms Live Incremental Patching**: Shared Rust core crates (`lumen-domain`/`lumen-net`/`lumen-preview`) add SQLite `item_delta` incremental patching (`disk_fallbacks == 0`), a persistent `SearchPool`, camelCase/underscore acronym hits, 1-char Myers typo tolerance, and a **2.51× faster** zero-JSON binary FFI hot path. **500K files fit inside 70.1 MiB (0.36 ms p50)** on macOS and **42.6 MiB (0.93 ms p50)** on Windows 11, while 1,667,692 real disk items fit in **144.7 MiB** (pinyin initials **0.79 ms**).
+### 01 · Whole-Disk ~1 ms Lookup, `mmap` Cold Start &amp; `<5ms` Wake (v0.11.0 Core Hardening)
+- **~1 ms Across 1.67M Files, `mmap` Cold Start &amp; 0.13–0.29 ms Live Patching**: Shared Rust core crates (`lumen-domain`/`lumen-net`/`lumen-preview`) add a read-only `mmap` flat cache (`<db>-names.soa` with CRC32 + `scope_hash`), SQLite `item_delta` live patching (`disk_fallbacks == 0`), a persistent `SearchPool`, camelCase/underscore acronym hits, 1-char Myers typo tolerance, **2.51× faster** binary FFI, and `<5ms` non-blocking panel wake on both OSes. **500K files fit inside 70.1 MiB (0.36 ms p50)** on macOS and **42.6 MiB (0.93 ms p50)** on Windows 11, while 1,667,692 real disk items fit in **144.7 MiB** (pinyin initials **0.79 ms**).
 - **Sub-Millisecond Structured Filters &amp; Built-In Pinyin**: Zero extra `stat()` calls power **0.28–0.42 ms** `s:` / `m:` filtering with autocomplete hints, paired with full pinyin/initials, shorthand aliases (`vsc`, `ps`, `wx`), and hashed local usage affinity.
 - **Inspect Any Format Before Opening It**: Press **`⌘Y` / `Ctrl+Y`** for inline preview or **`Space`** for an adaptive floating window—rendering offline Markdown (local images &amp; light/dark media, never hanging on external badges), lock-free cancellable Word/RTF (zero blank stalls on rapid switching), multi-sheet Excel tabs, code, and PDFs (amber-highlighted match pages on macOS, **continuous scrollable &amp; zoomable viewer** on Windows). Windows also brings **Explorer Space QuickLook** (images, streaming video, code, Office, PDF—toggleable in Settings).
 - **True Native Shells &amp; 8 Native Languages (Zero Electron)**: `AppKit / SwiftUI` + `FSEvents` on macOS 14+; `Win32 + WebView2` + `ReadDirectoryChangesW` (auto zero-UAC NTFS MFT acceleration + portable `portable.flag`) on Windows 11/10. Ships in **English, Simplified/Traditional Chinese, Japanese, Korean, French, German, and Spanish** across UI and Windows installer.
@@ -256,7 +256,7 @@ Download either package from [GitHub Releases](https://github.com/Surfire/Lumen/
 - **Per-User Installer (Recommended)**: `Lumen-<version>-win64-setup.exe` — installs with **zero UAC / admin prompt**, with built-in Stable/Prerelease auto-update checks.
 - **Portable Archive**: `Lumen-<version>-win64-portable.zip` — unzip and run anywhere (`portable.flag` keeps index, settings, and models inside local `data/`).
 
-> Default global hotkey is `Alt+Space` (configurable in Settings). Windows-exclusive **File Explorer Space QuickLook** is enabled by default and toggleable in Settings.
+> Default global hotkey is `Alt+Space`, and Settings also supports recording standalone **`Win` / `RWin`** single-tap wake (clean tap suppresses Start Menu while preserving `Win+E`/`D`/`L`/`V`/`Shift+S`/`Tab` combos). Windows-exclusive **File Explorer Space QuickLook** is enabled by default and toggleable in Settings.
 
 ### 2. Homebrew Cask (macOS)
 

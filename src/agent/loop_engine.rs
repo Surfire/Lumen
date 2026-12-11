@@ -76,7 +76,7 @@ pub(crate) fn execute_run_with_guard(
     req: RunRequest,
     cancel: Arc<AtomicBool>,
     emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
-    session_guard: Option<&mut SessionRunGuard>,
+    mut session_guard: Option<&mut SessionRunGuard>,
     session_slot: &Mutex<Option<String>>,
 ) {
     let result = execute_run_inner(
@@ -85,20 +85,29 @@ pub(crate) fn execute_run_with_guard(
         req,
         cancel.clone(),
         emit.clone(),
-        session_guard,
+        session_guard.as_deref_mut(),
         session_slot,
     );
-    if let Err(err) = result {
-        let real_sid = session_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        emit(AgentEvent::Error {
-            run_id: run_id.to_owned(),
-            session_id: real_sid,
-            code: classify_error_code(&err),
-            message: err.to_string(),
-        });
+    // Release the per-session concurrency lock before emitting the terminal
+    // TurnDone / Error event so callers reacting immediately to completion
+    // can start a follow-up turn without racing against stack unwind drop order.
+    if let Some(sg) = session_guard {
+        sg.release();
+    }
+    match result {
+        Ok(terminal_event) => emit(terminal_event),
+        Err(err) => {
+            let real_sid = session_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            emit(AgentEvent::Error {
+                run_id: run_id.to_owned(),
+                session_id: real_sid,
+                code: classify_error_code(&err),
+                message: err.to_string(),
+            });
+        }
     }
 }
 
@@ -110,7 +119,7 @@ fn execute_run_inner(
     emit: Arc<dyn Fn(AgentEvent) + Send + Sync>,
     mut session_guard: Option<&mut SessionRunGuard>,
     session_slot: &Mutex<Option<String>>,
-) -> Result<()> {
+) -> Result<AgentEvent> {
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() {
         anyhow::bail!("prompt must not be empty");
@@ -293,7 +302,7 @@ fn execute_run_inner(
 
     loop {
         if cancel.load(Ordering::Acquire) {
-            emit(AgentEvent::TurnDone {
+            return Ok(AgentEvent::TurnDone {
                 run_id: run_id.to_owned(),
                 session_id: session_id.clone(),
                 answer: final_answer,
@@ -302,7 +311,6 @@ fn execute_run_inner(
                 transient: None,
                 cancelled: true,
             });
-            return Ok(());
         }
 
         let cache_key = session_id
@@ -469,7 +477,7 @@ fn execute_run_inner(
         )?;
 
         if cancel.load(Ordering::Acquire) {
-            emit(AgentEvent::TurnDone {
+            return Ok(AgentEvent::TurnDone {
                 run_id: run_id.to_owned(),
                 session_id: session_id.clone(),
                 answer: final_answer,
@@ -478,7 +486,6 @@ fn execute_run_inner(
                 transient: None,
                 cancelled: true,
             });
-            return Ok(());
         }
 
         if let Some(u) = turn.usage {
@@ -839,7 +846,7 @@ fn execute_run_inner(
         None
     };
 
-    emit(AgentEvent::TurnDone {
+    Ok(AgentEvent::TurnDone {
         run_id: run_id.to_owned(),
         session_id,
         answer: final_answer,
@@ -847,8 +854,7 @@ fn execute_run_inner(
         usage: has_usage.then_some(total_usage),
         transient,
         cancelled: cancel.load(Ordering::Acquire),
-    });
-    Ok(())
+    })
 }
 
 struct SingleToolOutcome {

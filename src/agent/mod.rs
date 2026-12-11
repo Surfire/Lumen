@@ -107,10 +107,8 @@ impl SessionRunGuard {
         self.session_id = Some(sid.to_owned());
         Ok(())
     }
-}
 
-impl Drop for SessionRunGuard {
-    fn drop(&mut self) {
+    pub(crate) fn release(&mut self) {
         if let Some(sid) = self.session_id.take() {
             let mut guard = self
                 .active_sessions
@@ -120,6 +118,12 @@ impl Drop for SessionRunGuard {
                 guard.remove(&sid);
             }
         }
+    }
+}
+
+impl Drop for SessionRunGuard {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

@@ -14,9 +14,17 @@ on:
         description: 'Optional release summary line'
         required: false
         type: string
+      force_full_checks:
+        description: 'Force re-running fmt/clippy/test even if exact tree already passed CI'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
+  checks: read
+  actions: read
+  pull-requests: read
 
 jobs:
   build-macos:
@@ -33,6 +41,17 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
+      - name: Check whether exact tree already passed macOS CI
+        id: ci_verified
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B scripts/check-verified-ci.py verify-release-ci \
+            --sha "$(git rev-parse HEAD)" \
+            --job "verify" \
+            --required-step "Verify Rust formatting, lints, and tests" \
+            --force-full "${{ inputs.force_full_checks || false }}"
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -44,13 +63,17 @@ jobs:
           shared-key: lumen-cargo
           save-if: false
 
-      - name: Run core verification gates
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
+      - name: Run Rust formatting, lints, and tests
+        if: steps.ci_verified.outputs.skip_tests != 'true'
         run: |
           cargo fmt --all --check
           cargo clippy --workspace --locked --all-targets -- -D warnings
           cargo test --workspace --locked
+
+      - name: Build release app bundle and verify readiness
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
           scripts/build-app.sh
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           TARGET_VERSION="${TAG#v}"
@@ -171,12 +194,38 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
 
+      - name: Check whether exact tree already passed Windows CI
+        id: ci_verified
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $headSha = (git rev-parse HEAD).Trim()
+          python -B scripts/check-verified-ci.py verify-release-ci `
+            --sha $headSha `
+            --job "verify-windows" `
+            --required-step "Run Clippy lints" `
+            --required-step "Run Windows launcher Clippy lints" `
+            --required-step "Run Rust tests" `
+            --required-step "Run Windows launcher tests" `
+            --force-full "${{ inputs.force_full_checks || false }}"
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
+      - name: Cache Cargo release dependencies
+        if: steps.ci_verified.outputs.skip_tests == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lumen-win-release
+          workspaces: |
+            windows -> target
+          save-if: false
+
       - name: Cache Cargo dependencies
+        if: steps.ci_verified.outputs.skip_tests != 'true'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: lumen-cargo
@@ -209,6 +258,7 @@ jobs:
           }
 
       - name: Verify Rust formatting, lints, and tests
+        if: steps.ci_verified.outputs.skip_tests != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

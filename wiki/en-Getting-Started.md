@@ -2,7 +2,7 @@
 
 # Installation & 1-Minute Setup
 
-This guide covers installing **Lumen v0.10.0** on **macOS** and **Windows**, 8 native UI languages, the 3-step first-run onboarding card, macOS System Permissions center, 1-click migration, signed mirror auto-updates, and preserving macOS permissions across upgrades.
+This guide covers installing **Lumen v0.11.0** on **macOS** and **Windows**, 8 native UI languages, the 3-step first-run onboarding card, macOS System Permissions center, Windows standalone `Win`/`RWin` wake hotkey, 1-click migration, rollback-proof signed auto-updates, and preserving macOS permissions across upgrades.
 
 ---
 
@@ -75,7 +75,7 @@ To take over **`⌘Space`** from Spotlight on macOS:
 2. Open Lumen Settings (`⌘,`) → **General → Global Hotkey**, click **Record…**, and press `⌘Space`.
 3. Lumen tests real shortcut registration directly with macOS without pre-banning `⌘Space`.
 
-> On Windows Remote Desktop (RDP) or if `Alt+Space` is taken by another launcher, open Settings (`Ctrl+,`) → **General** and switch to `Ctrl+Space` or `Alt+Q`.
+> On Windows Remote Desktop (RDP) or if you prefer Raycast-style single-key wake, open Settings (`Ctrl+,`) → **General** and switch to `Ctrl+Space`, `Alt+Q`, or record a standalone **`Win` / `RWin`** tap (suppresses the Start Menu on clean short tap while preserving all `Win+E`/`D`/`L`/`V`/`Shift+S`/`Tab` system combos).
 
 ### Step 2: Manage Permissions via the System Permissions Card (macOS)
 Lumen follows a **minimal-permission design**. Whole-disk search, previews, Snippets, Dictionary, bookmarks, and currency math work immediately with zero extra permissions. Open **Settings (`⌘,`) → General** to see live status badges and 1-click grant buttons in the **System Permissions** card (auto-refreshes when returning to Lumen):

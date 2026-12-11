@@ -1,5 +1,23 @@
 # 更新记录
 
+## 0.11.0（build 75 · 正式版）
+
+- **Windows 新增单键 `Win` / `RWin` 全局唤醒快捷键（对齐 Raycast 习惯，PR #59）**：
+  - 设置页「全局呼出快捷键」支持直接录制左 `Win`（`VK_LWIN`）或右 `RWin`（`VK_RWIN`）单键唤醒；默认组合键继续沿用 Win32 `RegisterHotKey` 零钩子开销，仅单键模式启用轻量 `WH_KEYBOARD_LL` 三态状态机，干净短按松开瞬间原子注入 `0xE8` + `Win UP` 屏蔽开始菜单（遇提权窗口 UIPI 拦截自动回退放行物理 `Win UP`，绝不卡键），100% 保留 `Win+E` / `Win+D` / `Win+L` / `Win+V` / `Win+Shift+S` / `Win+Tab` / `Win+方向键` 等全部系统组合键。
+  - 录制期间自动暂挂旧热键并临时启用 `WinTapRecorderGuard`，单按 `Win` 录制不闪弹开始菜单；修复前端 `modifiers == 0` 显示回退 `Alt+` 的历史问题。
+- **双端 `<5ms` 零阻塞热键瞬开、防回滚验签闭环与 O(1) 流式 Markdown 渲染（PR #57）**：
+  - **热键瞬开**：macOS `showSearch()` 与 Windows `show_panel()` 仅快照前台应用即 `<1ms` 亮窗聚焦，将 AX/UIA 选区、Finder/Explorer 与文件弹窗探测迁入串行后台队列渐进点亮，移除被动开窗 `90ms` / `140ms` 阻塞等待。
+  - **防降级回滚更新闭环**：双端接通共享 `lumen-domain` 签名信封校验，严禁 `.sig` 缺失/失败吞错放行并按通道持久化单调 `highest_seen_seq`。
+  - **渲染与桌面专项提速**：双端落地 O(1) 块级冻结流式 Markdown（含未换行残行防碎裂保护）；macOS 接通二进制 FFI 搜索/最近列表、两段式 `trimIdle -> close`、统一 `lumen_preview_*` 净删 1,340+ 行冗余代码并补齐 1Password 剪贴板过滤与 `AgentBridge` 并发护栏；Windows 新增 `ICoreWebView2Deferral` 后台常驻 MTA 异步 PDF 光栅化 + `PdfDocument` LRU 缓存、零拷贝媒体 Range、轻量 `ResultsUpdate` IPC、按需流式剪贴板缩略图、审批自动唤醒隐藏/最小化 AI 窗口与退出显式 COM 清理。
+- **核心引擎 `mmap` 零拷贝冷启、满血 `CoarseIvf` ANN 与跨端底层加固（PR #57）**：
+  - 新增 `0o600` 8 字节对齐只读 `mmap` 平面缓存（`<db>-names.soa`，CRC32 + `scope_hash` 校验 + 内存 `item_delta` 叠加 + 运行期 Scope `NOISE` 热刷新），显著压缩百万文件冷启耗时。
+  - 正式激活 `CoarseIvf` 两阶段粗召回 + 常驻 `VectorPool`（`<32k` 单线程 SIMD），`rag_retrieve` 直接复用持久化向量 Sidecar 消除全表读 BLOB 与现场 k-means；Windows 内容批处理 Worker 补齐 `ThreadedPipeTransport` 真实超时与 `WinJobObject`，修复 `src/ffi.rs` 并发锁与 `fsevents.rs` 静态属性误释放。
+- **Personal Agent 2.0 安全边界封堵、多轮修复与 MCP/多文件提速（PR #57）**：
+  - L0 只读命令改为 `Command::new(bin).args(argv)` 无解释器直调（Windows 禁止 PowerShell 降级 L0；Unix 移除 `awk` 并封堵 `=(...)`、`sysctl -w`/`=`、`sort -o`、双参 `uniq`、通配符/变量及粘连短参绕过）；`validate_write_path` 与 `restore_backup` 补齐祖先链软链接/重解析点/`SF_DATALESS` + `canonicalize` 复核。
+  - MCP Stdio 补齐 2 MiB 读前硬上限、`-pgid` `SIGKILL` 孙进程清扫与 5 分钟 TTL 持久连接池；修复多轮 `context_json` 还原、Compaction 严格角色交替/摘要继承/真实 DB `seq` 游标与扫描 PDF 表名，多选 `1..=5` 个已索引本地文件 `<5ms` 预装配直出首轮流式回答。
+- **CI 与双端发布流水线提速**：
+  - CI 引入按变更路径精准分流（文档/官网/Wiki/包管理器清单 PR 免重编双端二进制，约 ~20 秒通过）与 PR 侧 Swift `-Onone` 编译提速；Release 流水线基于 Git 树哈希校验复用已通过 CI 的测试结果并增加 Windows Release 依赖缓存预热，大幅缩短每次发版等待时间。
+
 ## 0.11.0-rc.2（build 74）
 
 - **Windows 新增单键 `Win` / `RWin` 全局唤醒快捷键（PR #59）**：

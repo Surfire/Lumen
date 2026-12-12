@@ -58,6 +58,19 @@ struct SearchHit: Decodable, Equatable, Identifiable {
     var isRelatedHit: Bool { isSemanticCandidate || isImageMatch }
     var hasPreview: Bool { isResident && snippet != nil }
 
+    func mergingEvidence(from textHit: SearchHit) -> SearchHit {
+        SearchHit(
+            path: path,
+            name: name,
+            kind: kind,
+            availability: availability,
+            matched_by: matched_by,
+            snippet: snippet ?? textHit.snippet,
+            document_stamp: document_stamp ?? textHit.document_stamp,
+            pdf_page: pdf_page ?? textHit.pdf_page
+        )
+    }
+
     func pathStamp() -> String? {
         Self.pathStamp(at: path, kind: kind, permitsDatalessLeaf: isCloudReference)
     }
@@ -1210,6 +1223,63 @@ private enum CoreFFI {
             throw SearchFailure("Missing \(payloadKey) from lumen core")
         }
         return try JSONSerialization.data(withJSONObject: payload, options: [.fragmentsAllowed])
+    }
+}
+
+struct FusedLexicalRef: Decodable, Equatable {
+    let source: String
+    let index: Int
+    let merged_text_index: Int?
+}
+
+struct LexicalFusionOrder: Decodable, Equatable {
+    let items: [FusedLexicalRef]
+    let strong_count: Int
+}
+
+private struct LexicalFusionKeyInput: Encodable {
+    let key: String
+    let is_weak_path: Bool
+}
+
+private struct LexicalFusionRequest: Encodable {
+    let name_hits: [LexicalFusionKeyInput]
+    let text_hits: [LexicalFusionKeyInput]
+    let include_weak_paths: Bool
+    let limit: Int
+}
+
+private struct LexicalFusionReply: Decodable {
+    let result: LexicalFusionOrder?
+    let error: String?
+}
+
+extension LauncherEngine {
+    static func fuseLexicalOrder(
+        nameHits: [SearchHit],
+        textHits: [SearchHit],
+        includeWeakPaths: Bool,
+        limit: Int
+    ) -> LexicalFusionOrder? {
+        guard limit > 0, (!nameHits.isEmpty || !textHits.isEmpty) else {
+            return LexicalFusionOrder(items: [], strong_count: 0)
+        }
+        let request = LexicalFusionRequest(
+            name_hits: nameHits.map {
+                LexicalFusionKeyInput(key: $0.path, is_weak_path: $0.matched_by == "path")
+            },
+            text_hits: textHits.map {
+                LexicalFusionKeyInput(key: $0.path, is_weak_path: false)
+            },
+            include_weak_paths: includeWeakPaths,
+            limit: limit
+        )
+        guard let reply: LexicalFusionReply = try? CoreFFI.decodeReply(request, call: { ptr in
+            lumen_fuse_lexical_lanes_json(ptr)
+        }) else {
+            return nil
+        }
+        return reply.result
     }
 }
 

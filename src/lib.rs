@@ -1599,6 +1599,48 @@ impl SearchSession {
     }
 }
 
+pub(crate) fn fuse_lexical_hits(
+    name_hits: Vec<Hit>,
+    text_hits: Vec<Hit>,
+    limit: usize,
+) -> Vec<Hit> {
+    use lumen_domain::search_fusion::{
+        LexicalFusionOptions, LexicalItem, fuse_lexical_lanes, is_weak_path_match,
+    };
+    let name_items = name_hits
+        .into_iter()
+        .map(|hit| LexicalItem {
+            key: hit.path.clone(),
+            is_weak_path: is_weak_path_match(&hit.matched_by),
+            value: hit,
+        })
+        .collect();
+    let text_items = text_hits
+        .into_iter()
+        .map(|hit| LexicalItem {
+            key: hit.path.clone(),
+            is_weak_path: false,
+            value: hit,
+        })
+        .collect();
+    fuse_lexical_lanes(
+        name_items,
+        text_items,
+        LexicalFusionOptions::new(true, limit),
+        |existing, text_hit| {
+            if existing.snippet.is_none() {
+                existing.snippet = text_hit.snippet;
+            }
+            if existing.pdf_page.is_none() {
+                existing.pdf_page = text_hit.pdf_page;
+            }
+            if existing.document_stamp.is_none() {
+                existing.document_stamp = text_hit.document_stamp;
+            }
+        },
+    )
+}
+
 fn search_with_names(
     conn: &Connection,
     query: &str,
@@ -1645,15 +1687,13 @@ fn search_with_names(
             }
             return Ok((generation, hits));
         }
-        let (version, mut hits) = cached.map_or((None, Vec::new()), |(v, hits)| (Some(v), hits));
+        let (version, mut name_hits) =
+            cached.map_or((None, Vec::new()), |(v, hits)| (Some(v), hits));
         if version.is_none() && matches!(mode, Mode::Name | Mode::All) {
-            hits = name_fast::search_disk(snapshot, &q, lex_limit)?;
+            name_hits = name_fast::search_disk(snapshot, &q, lex_limit)?;
         }
-        let mut seen = std::collections::HashSet::new();
-        if mode == Mode::All && hits.len() < lex_limit {
-            seen.extend(hits.iter().map(|hit| hit.path.clone()));
-        }
-        if matches!(mode, Mode::Text | Mode::All) && hits.len() < lex_limit
+        let mut text_hits = Vec::new();
+        if matches!(mode, Mode::Text | Mode::All)
             // The short-text query can drive the join in item path order. An
             // empty document table should not lead to a catalog-wide pass.
             && (q.chars().count() >= 3 || snapshot.prepare_cached(
@@ -1694,15 +1734,15 @@ fn search_with_names(
                 Ok(h)
             })?;
             for hit in rows {
-                let h = hit?;
-                if seen.insert(h.path.clone()) {
-                    hits.push(h);
-                }
-                if hits.len() == lex_limit {
-                    break;
-                }
+                text_hits.push(hit?);
             }
         }
+        let mut hits = match mode {
+            Mode::Name => name_hits,
+            Mode::Text => text_hits,
+            Mode::All => fuse_lexical_hits(name_hits, text_hits, lex_limit),
+            Mode::Semantic => Vec::new(),
+        };
         append_semantic_hits(snapshot, query, mode, limit, model, &mut hits)?;
         hits.truncate(limit);
         Ok((version, hits))

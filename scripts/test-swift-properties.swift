@@ -2572,7 +2572,9 @@ private func testPhase2BCalculationBookmarksAndLauncherModel() async throws {
     m82.setQuery("ad alpha")
     let d82Search = ContinuousClock.now + .seconds(3)
     let serveQueriesURL = tmp.appendingPathComponent("serve-queries")
-    while !FileManager.default.fileExists(atPath: serveQueriesURL.path) && ContinuousClock.now < d82Search {
+    // Wait until both pre-close lanes (name + 25ms-debounced text) finish and settle before snapshotting.
+    while (!FileManager.default.fileExists(atPath: serveQueriesURL.path) || m82.searching)
+            && ContinuousClock.now < d82Search {
         try await Task.sleep(for: .milliseconds(20))
     }
     let queriesBeforeClose = (try? String(contentsOf: serveQueriesURL, encoding: .utf8)) ?? ""

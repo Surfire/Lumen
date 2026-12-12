@@ -1246,6 +1246,38 @@ pub unsafe extern "C" fn lumen_domain_update_verify_json(
     })
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct FuseLexicalLanesRequest {
+    #[serde(default)]
+    name_hits: Vec<lumen_domain::search_fusion::LexicalKeyInput>,
+    #[serde(default)]
+    text_hits: Vec<lumen_domain::search_fusion::LexicalKeyInput>,
+    #[serde(default = "default_true")]
+    include_weak_paths: bool,
+    limit: usize,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_fuse_lexical_lanes_json(request_json: *const c_char) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: FuseLexicalLanesRequest = serde_json::from_str(unsafe { input(request_json)? })?;
+        let options = lumen_domain::search_fusion::LexicalFusionOptions::new(
+            req.include_weak_paths,
+            req.limit,
+        );
+        let fused = lumen_domain::search_fusion::fuse_lexical_order(
+            &req.name_hits,
+            &req.text_hits,
+            options,
+        );
+        Ok(serde_json::to_value(fused)?)
+    })
+}
+
 #[derive(Deserialize)]
 struct PreviewMarkdownHtmlRequest {
     markdown: String,
@@ -2896,5 +2928,57 @@ mod tests {
         };
         assert_eq!(listed["result"]["sessions"].as_array().unwrap().len(), 20);
         unsafe { lumen_agent_close(agent_handle) };
+    }
+
+    #[test]
+    fn fuse_lexical_lanes_ffi_orders_strong_body_weak_and_merges_evidence() {
+        let mut name_hits = vec![json!({"key": "/root/青松月报清单.txt", "is_weak_path": false})];
+        for i in 0..70 {
+            name_hits.push(json!({
+                "key": format!("/root/青松月报/file_{i:02}.txt"),
+                "is_weak_path": true
+            }));
+        }
+        let text_hits = vec![
+            json!({"key": "/root/青松月报清单.txt", "is_weak_path": false}),
+            json!({"key": "/root/会议纪要.md", "is_weak_path": false}),
+        ];
+
+        let req = cjson(&json!({
+            "name_hits": name_hits,
+            "text_hits": text_hits,
+            "include_weak_paths": true,
+            "limit": 24
+        }));
+        let res = unsafe { reply(lumen_fuse_lexical_lanes_json(req.as_ptr())) };
+        let items = res["result"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 24);
+        assert_eq!(res["result"]["strong_count"], json!(2));
+        // Strong name stays #0 and records merged_text_index = 0.
+        assert_eq!(
+            items[0],
+            json!({"source": "name", "index": 0, "merged_text_index": 0})
+        );
+        // Body hit ranks #1 ahead of weak path filler (#2..#23).
+        assert_eq!(items[1], json!({"source": "text", "index": 1}));
+        assert_eq!(items[2], json!({"source": "name", "index": 1}));
+
+        // Provisional mode hides weak path filler.
+        let provisional = cjson(&json!({
+            "name_hits": name_hits,
+            "text_hits": [],
+            "include_weak_paths": false,
+            "limit": 24
+        }));
+        let prov_res = unsafe { reply(lumen_fuse_lexical_lanes_json(provisional.as_ptr())) };
+        assert_eq!(
+            prov_res["result"]["items"],
+            json!([{"source": "name", "index": 0}])
+        );
+        assert_eq!(prov_res["result"]["strong_count"], json!(1));
+
+        // Null pointer returns structured error JSON safely.
+        let null_err = unsafe { reply(lumen_fuse_lexical_lanes_json(ptr::null())) };
+        assert!(null_err["error"].is_string());
     }
 }

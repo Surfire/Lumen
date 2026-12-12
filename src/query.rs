@@ -769,27 +769,28 @@ pub(super) fn search(
         .then(|| conn.unchecked_transaction())
         .transpose()?;
     let snapshot = tx.as_deref().unwrap_or(conn);
-    let mut hits = if let Some(names) = cached_names {
+    let name_hits = if let Some(names) = cached_names {
         names
     } else if matches!(mode, Mode::Name | Mode::All) {
         find_names(snapshot, terms, limit)?
     } else {
         Vec::new()
     };
-    if matches!(mode, Mode::Text | Mode::All) && hits.len() < limit && !terms.words.is_empty() {
+    let text_hits = if matches!(mode, Mode::Text | Mode::All)
+        && !terms.words.is_empty()
+        && terms.kind != Some(Kind::Folder)
+    {
         let words = serde_json::to_string(&terms.words)?;
-        let content = find_text(snapshot, terms, &words, limit + hits.len())?;
-        let mut seen: std::collections::HashSet<_> =
-            hits.iter().map(|hit| hit.path.clone()).collect();
-        for hit in content {
-            if seen.insert(hit.path.clone()) {
-                hits.push(hit);
-            }
-            if hits.len() == limit {
-                break;
-            }
-        }
-    }
+        find_text(snapshot, terms, &words, limit)?
+    } else {
+        Vec::new()
+    };
+    let hits = match mode {
+        Mode::Name => name_hits,
+        Mode::Text => text_hits,
+        Mode::All => crate::fuse_lexical_hits(name_hits, text_hits, limit),
+        Mode::Semantic => Vec::new(),
+    };
     if let Some(tx) = tx {
         tx.commit()?;
     }

@@ -264,11 +264,10 @@ pub(crate) fn resolve_local_openai_target(
     resolve_stored_local_openai_model(conn, model)
 }
 
-pub(crate) fn local_openai_status_coverage(
+fn coverage_for_optional_target(
     conn: &Connection,
-    config: &LocalOpenAiConfig,
+    target: Option<(String, usize)>,
 ) -> Result<(Option<String>, Option<usize>, GemmaCoverage)> {
-    let target = resolve_local_openai_target(conn, config)?;
     if let Some((model_id, dims)) = target {
         let coverage = local_openai_coverage(conn, &model_id, dims)?;
         return Ok((Some(model_id), Some(dims), coverage));
@@ -309,6 +308,20 @@ pub(crate) fn local_openai_status_coverage(
             chunk_limit: 0,
         },
     ))
+}
+
+/// Read-only stored coverage check for a local OpenAI embedding model without network probes.
+pub fn local_openai_stored_coverage(conn: &Connection, model_name: &str) -> Result<GemmaCoverage> {
+    let target = resolve_stored_local_openai_model(conn, model_name.trim())?;
+    Ok(coverage_for_optional_target(conn, target)?.2)
+}
+
+pub(crate) fn local_openai_status_coverage(
+    conn: &Connection,
+    config: &LocalOpenAiConfig,
+) -> Result<(Option<String>, Option<usize>, GemmaCoverage)> {
+    let target = resolve_local_openai_target(conn, config)?;
+    coverage_for_optional_target(conn, target)
 }
 
 pub(crate) fn has_gemma_store(conn: &Connection) -> Result<bool> {

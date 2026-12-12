@@ -136,10 +136,20 @@ struct WatchControl {
 }
 
 #[derive(Default)]
-struct ContentDrainControl {
+struct ContentDrainState {
+    active: bool,
+    pending: bool,
+    immediate: bool,
     stop: Option<Arc<AtomicBool>>,
-    thread: Option<JoinHandle<()>>,
     last_started: Option<Instant>,
+    notifier: Option<Arc<dyn Fn(EngineEvent) + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct ContentDrainControl {
+    state: Mutex<ContentDrainState>,
+    condvar: Condvar,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Persistent in-process search session handle backed by `lumen`.
@@ -164,9 +174,11 @@ pub struct EngineHandle {
     write_lock: Arc<Mutex<()>>,
     watch_ctrl_lock: Arc<Mutex<()>>,
     watch_control: Arc<Mutex<WatchControl>>,
-    content_drain: Arc<Mutex<ContentDrainControl>>,
+    content_drain: Arc<ContentDrainControl>,
     #[cfg(test)]
     session_open_count: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    drain_cooldown_override: Arc<Mutex<Option<Duration>>>,
 }
 
 impl EngineHandle {
@@ -219,9 +231,11 @@ impl EngineHandle {
             write_lock: Arc::new(Mutex::new(())),
             watch_ctrl_lock: Arc::new(Mutex::new(())),
             watch_control: Arc::new(Mutex::new(WatchControl::default())),
-            content_drain: Arc::new(Mutex::new(ContentDrainControl::default())),
+            content_drain: Arc::new(ContentDrainControl::default()),
             #[cfg(test)]
             session_open_count: Arc::new(std::sync::atomic::AtomicUsize::new(initial_opens)),
+            #[cfg(test)]
+            drain_cooldown_override: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -279,9 +293,10 @@ impl EngineHandle {
             .is_some_and(|wc| wc.thread.is_some());
         let drain_active = self
             .content_drain
+            .state
             .lock()
             .ok()
-            .is_some_and(|cd| cd.thread.is_some());
+            .is_some_and(|st| st.active);
         let watch_started = self.state.lock().is_ok_and(|st| st.watch_started);
         watch_active || drain_active || watch_started
     }
@@ -809,11 +824,25 @@ impl EngineHandle {
 
     fn stop_content_drain(&self) {
         let handle = {
-            let mut cd = self.content_drain.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(stop) = cd.stop.take() {
-                stop.store(true, Ordering::Release);
+            let mut thread_guard = self
+                .content_drain
+                .thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            {
+                let mut st = self
+                    .content_drain
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                st.pending = false;
+                st.immediate = false;
+                if let Some(stop) = st.stop.as_ref() {
+                    stop.store(true, Ordering::Release);
+                }
+                self.content_drain.condvar.notify_all();
             }
-            cd.thread.take()
+            thread_guard.take()
         };
         if let Some(join) = handle {
             let _ = join.join();
@@ -1082,10 +1111,154 @@ impl EngineHandle {
         res.map(|()| images_indexed)
     }
 
-    /// Starts the unified, resumable background pipeline:
+    fn content_drain_cooldown(&self) -> Duration {
+        let low_power = lumen::low_power_mode();
+        let on_battery = lumen::on_battery_power();
+        #[cfg(test)]
+        {
+            if let Some(custom) = self.drain_cooldown_override.lock().ok().and_then(|g| *g) {
+                return custom;
+            }
+        }
+        watch_content_drain_cooldown(on_battery, low_power)
+    }
+
+    fn has_pending_pipeline_work(
+        &self,
+        has_docs: bool,
+        has_image_scope: bool,
+        low_power: bool,
+    ) -> bool {
+        let Ok(conn) = lumen::open_read(&self.db_path) else {
+            return false;
+        };
+        if has_docs {
+            let content_pending = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM content_job WHERE stamp IS NULL)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false);
+            if content_pending {
+                return true;
+            }
+        }
+        if low_power {
+            return false;
+        }
+        let embed_cfg = self.current_embedding_config();
+        if has_docs && embed_cfg.enabled {
+            let semantic_pending =
+                if crate::settings::normalize_embedding_backend(&embed_cfg.backend)
+                    == "local_openai"
+                {
+                    let trimmed_model = embed_cfg.local_openai_model.trim();
+                    if trimmed_model.is_empty()
+                        || lumen::validate_loopback_url(&embed_cfg.local_openai_url).is_err()
+                    {
+                        false
+                    } else {
+                        lumen::local_openai_stored_coverage(&conn, trimmed_model)
+                            .map(|c| c.pending && !c.limited)
+                            .unwrap_or(false)
+                    }
+                } else {
+                    lumen::gemma_coverage(&conn)
+                        .map(|c| c.pending && !c.limited)
+                        .unwrap_or(false)
+                };
+            if semantic_pending {
+                return true;
+            }
+        }
+        has_image_scope
+            && lumen::image_coverage(&conn)
+                .map(|c| c.pending && !c.limited)
+                .unwrap_or(false)
+    }
+
+    fn run_single_pipeline_pass(
+        &self,
+        stop_worker: &AtomicBool,
+        notifier: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>,
+    ) {
+        let saved_scope = self.saved_scope();
+        let has_docs = saved_scope.as_ref().is_some_and(|s| {
+            s.documents && s.content_roots.as_ref().is_some_and(|r| !r.is_empty())
+        });
+        let has_image_scope = saved_scope.as_ref().is_some_and(|s| {
+            s.documents
+                && s.content_filter.enable_images
+                && s.content_roots.as_ref().is_some_and(|r| !r.is_empty())
+        });
+        if !has_docs && !has_image_scope {
+            return;
+        }
+        let should_abort = || {
+            stop_worker.load(Ordering::Acquire)
+                || self.reindexing.load(Ordering::Acquire)
+                || self.indexing_paused.load(Ordering::Acquire)
+        };
+
+        if has_docs && !should_abort() {
+            let _ = self.run_content_stage(stop_worker, notifier);
+        }
+
+        let embed_cfg = self.current_embedding_config();
+        if embed_cfg.enabled && has_docs && !should_abort() && !lumen::low_power_mode() {
+            if crate::settings::normalize_embedding_backend(&embed_cfg.backend) == "local_openai" {
+                let trimmed_model = embed_cfg.local_openai_model.trim();
+                if !trimmed_model.is_empty()
+                    && lumen::validate_loopback_url(&embed_cfg.local_openai_url).is_ok()
+                {
+                    let cfg = LocalOpenAiConfig {
+                        url: embed_cfg.local_openai_url.trim().to_string(),
+                        model: trimmed_model.to_string(),
+                    };
+                    let _ = self.run_local_openai_embed_stage(&cfg, stop_worker, notifier);
+                }
+            } else if let Ok(model) =
+                lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
+            {
+                let st = model.install_status();
+                if st.has_model && st.has_runtime {
+                    match model.inspect(false) {
+                        Ok(()) => {
+                            let _ = self.run_gemma_embed_stage(&model, stop_worker, notifier);
+                        }
+                        Err(err) => {
+                            if let Ok(mut state) = self.state.lock() {
+                                state.semantic_error = Some(err.to_string());
+                            }
+                            self.emit_pipeline_update(notifier, true);
+                        }
+                    }
+                }
+            }
+        }
+
+        if has_image_scope
+            && !should_abort()
+            && !lumen::low_power_mode()
+            && let Ok(model) = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
+        {
+            let st = model.install_status();
+            if st.has_model && st.has_projector && st.has_runtime && model.inspect(false).is_ok() {
+                let projector = model.home().join("mmproj-embeddinggemma-2-Q8_0.gguf");
+                let _ = self.run_image_embed_stage(&model, &projector, stop_worker, notifier);
+            }
+        }
+    }
+
+    /// Starts or coalesces the unified, resumable background pipeline:
     /// 1) `ContentBatch::stream` until pending == 0;
     /// 2) `EmbedBatch::stream` (Gemma or Local OpenAI) when enabled;
     /// 3) `ImageSearchSession::index_stream` when `enable_images` + projector available.
+    ///
+    /// When `throttle` is true, requests arriving during an active run or within the
+    /// cooldown window are coalesced into a single trailing catch-up pass once the
+    /// cooldown elapses, and the worker exits back to 0 idle threads when drained.
     pub fn maybe_start_background_index_pipeline(
         &self,
         notifier: Option<Arc<dyn Fn(EngineEvent) + Send + Sync>>,
@@ -1110,153 +1283,217 @@ impl EngineHandle {
             return;
         }
 
-        let low_power = lumen::low_power_mode();
-        let on_battery = lumen::on_battery_power();
-        if throttle {
-            let status = self.cached_status();
-            let content_pending = status
-                .content_coverage
-                .as_ref()
-                .is_some_and(|c| c.pending > 0);
-            let embed_cfg = self.current_embedding_config();
-            let semantic_actionable = !low_power
-                && embed_cfg.enabled
-                && has_docs
-                && status
-                    .semantic_coverage
-                    .as_ref()
-                    .is_some_and(|s| s.pending && !s.limited);
-            let image_actionable = !low_power
-                && has_image_scope
-                && status
-                    .image_coverage
-                    .as_ref()
-                    .is_some_and(|im| im.pending && !im.limited);
-            if !content_pending && !semantic_actionable && !image_actionable {
+        if throttle
+            && !self.has_pending_pipeline_work(has_docs, has_image_scope, lumen::low_power_mode())
+        {
+            return;
+        }
+
+        // Fast path: if a worker is already active (running or parked in cooldown),
+        // coalesce this request into its trailing-edge state without spawning a thread.
+        {
+            let mut st = self
+                .content_drain
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.active {
+                st.pending = true;
+                if !throttle {
+                    st.immediate = true;
+                }
+                if notifier.is_some() {
+                    st.notifier = notifier;
+                }
+                if !throttle {
+                    self.content_drain.condvar.notify_all();
+                }
                 return;
             }
         }
 
-        let mut cd = self.content_drain.lock().unwrap_or_else(|e| e.into_inner());
-        if cd.thread.as_ref().is_some_and(|t| t.is_finished()) {
-            cd.stop = None;
-            if let Some(finished) = cd.thread.take() {
-                let _ = finished.join();
-            }
-        }
-        if cd.thread.is_some() {
-            return;
-        }
-        let cooldown = watch_content_drain_cooldown(on_battery, low_power);
-        if throttle
-            && cd
-                .last_started
-                .is_some_and(|last| last.elapsed() < cooldown)
+        // Slow path: acquire `thread` before `state` (strict lock order) to reap any
+        // finished handle and spawn a single worker thread.
+        let mut thread_guard = self
+            .content_drain
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if thread_guard.as_ref().is_some_and(|t| t.is_finished())
+            && let Some(finished) = thread_guard.take()
         {
+            let _ = finished.join();
+        }
+        let mut st = self
+            .content_drain
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if st.active {
+            st.pending = true;
+            if !throttle {
+                st.immediate = true;
+            }
+            if notifier.is_some() {
+                st.notifier = notifier;
+            }
+            if !throttle {
+                self.content_drain.condvar.notify_all();
+            }
             return;
+        }
+        if let Some(prev) = thread_guard.take() {
+            drop(st);
+            let _ = prev.join();
+            st = self
+                .content_drain
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if st.active {
+                st.pending = true;
+                if !throttle {
+                    st.immediate = true;
+                }
+                if notifier.is_some() {
+                    st.notifier = notifier;
+                }
+                if !throttle {
+                    self.content_drain.condvar.notify_all();
+                }
+                return;
+            }
         }
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
         let handle = self.clone();
-        cd.last_started = Some(Instant::now());
-        if let Ok(join) = std::thread::Builder::new()
+        st.active = true;
+        st.pending = true;
+        if !throttle {
+            st.immediate = true;
+        }
+        if notifier.is_some() {
+            st.notifier = notifier;
+        }
+        st.stop = Some(stop);
+
+        match std::thread::Builder::new()
             .name("lumen-win-content-drain".to_string())
             .spawn(move || {
                 lumen::set_background_thread_priority();
                 struct ClearPipelineFlags(EngineHandle);
                 impl Drop for ClearPipelineFlags {
                     fn drop(&mut self) {
-                        if let Ok(mut st) = self.0.state.lock() {
-                            st.content_running = false;
-                            st.semantic_running = false;
-                            st.image_running = false;
+                        if let Ok(mut rt) = self.0.state.lock() {
+                            rt.content_running = false;
+                            rt.semantic_running = false;
+                            rt.image_running = false;
+                        }
+                        if let Ok(mut st) = self.0.content_drain.state.lock() {
+                            st.active = false;
+                            st.pending = false;
+                            st.immediate = false;
+                            st.stop = None;
                         }
                     }
                 }
                 let _guard = ClearPipelineFlags(handle.clone());
-                let should_abort = || {
-                    stop_worker.load(Ordering::Acquire)
-                        || handle.reindexing.load(Ordering::Acquire)
-                        || handle.indexing_paused.load(Ordering::Acquire)
-                };
 
-                if has_docs && !should_abort() {
-                    let _ = handle.run_content_stage(&stop_worker, notifier.as_ref());
-                }
-
-                let embed_cfg = handle.current_embedding_config();
-                if embed_cfg.enabled && has_docs && !should_abort() && !lumen::low_power_mode() {
-                    if crate::settings::normalize_embedding_backend(&embed_cfg.backend)
-                        == "local_openai"
-                    {
-                        let trimmed_model = embed_cfg.local_openai_model.trim();
-                        if !trimmed_model.is_empty()
-                            && lumen::validate_loopback_url(&embed_cfg.local_openai_url).is_ok()
-                        {
-                            let cfg = LocalOpenAiConfig {
-                                url: embed_cfg.local_openai_url.trim().to_string(),
-                                model: trimmed_model.to_string(),
-                            };
-                            let _ = handle.run_local_openai_embed_stage(
-                                &cfg,
-                                &stop_worker,
-                                notifier.as_ref(),
-                            );
-                        }
-                    } else if let Ok(model) =
-                        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
-                    {
-                        let st = model.install_status();
-                        if st.has_model && st.has_runtime {
-                            match model.inspect(false) {
-                                Ok(()) => {
-                                    let _ = handle.run_gemma_embed_stage(
-                                        &model,
-                                        &stop_worker,
-                                        notifier.as_ref(),
-                                    );
-                                }
-                                Err(err) => {
-                                    if let Ok(mut state) = handle.state.lock() {
-                                        state.semantic_error = Some(err.to_string());
+                loop {
+                    let (pass_notifier, is_immediate) = {
+                        let mut st = handle
+                            .content_drain
+                            .state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if stop_worker.load(Ordering::Acquire)
+                                || handle.reindexing.load(Ordering::Acquire)
+                                || handle.indexing_paused.load(Ordering::Acquire)
+                            {
+                                st.pending = false;
+                                st.immediate = false;
+                                st.active = false;
+                                st.stop = None;
+                                return;
+                            }
+                            if !st.pending {
+                                st.active = false;
+                                st.stop = None;
+                                return;
+                            }
+                            if !st.immediate {
+                                let cooldown = handle.content_drain_cooldown();
+                                if let Some(last) = st.last_started {
+                                    let elapsed = last.elapsed();
+                                    if elapsed < cooldown {
+                                        let wait = cooldown - elapsed;
+                                        let (guard, _) = handle
+                                            .content_drain
+                                            .condvar
+                                            .wait_timeout(st, wait)
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        st = guard;
+                                        continue;
                                     }
-                                    handle.emit_pipeline_update(notifier.as_ref(), true);
                                 }
                             }
+                            let immediate = st.immediate;
+                            st.pending = false;
+                            st.immediate = false;
+                            st.last_started = Some(Instant::now());
+                            break (st.notifier.clone(), immediate);
+                        }
+                    };
+
+                    if !is_immediate {
+                        let saved_scope = handle.saved_scope();
+                        let has_docs = saved_scope.as_ref().is_some_and(|s| {
+                            s.documents && s.content_roots.as_ref().is_some_and(|r| !r.is_empty())
+                        });
+                        let has_image_scope = saved_scope.as_ref().is_some_and(|s| {
+                            s.documents
+                                && s.content_filter.enable_images
+                                && s.content_roots.as_ref().is_some_and(|r| !r.is_empty())
+                        });
+                        if !handle.has_pending_pipeline_work(
+                            has_docs,
+                            has_image_scope,
+                            lumen::low_power_mode(),
+                        ) {
+                            continue;
                         }
                     }
-                }
 
-                if has_image_scope
-                    && !should_abort()
-                    && !lumen::low_power_mode()
-                    && let Ok(model) =
-                        lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
-                {
-                    let st = model.install_status();
-                    if st.has_model
-                        && st.has_projector
-                        && st.has_runtime
-                        && model.inspect(false).is_ok()
-                    {
-                        let projector = model.home().join("mmproj-embeddinggemma-2-Q8_0.gguf");
-                        let _ = handle.run_image_embed_stage(
-                            &model,
-                            &projector,
-                            &stop_worker,
-                            notifier.as_ref(),
-                        );
-                    }
+                    handle.run_single_pipeline_pass(&stop_worker, pass_notifier.as_ref());
+                    let _ = handle.reload();
+                    handle.emit_pipeline_update(pass_notifier.as_ref(), true);
                 }
-
-                let _ = handle.reload();
-                handle.emit_pipeline_update(notifier.as_ref(), true);
-            })
-        {
-            cd.stop = Some(stop);
-            cd.thread = Some(join);
+            }) {
+            Ok(join) => {
+                *thread_guard = Some(join);
+            }
+            Err(_) => {
+                st.active = false;
+                st.pending = false;
+                st.immediate = false;
+                st.stop = None;
+            }
         }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn handle_watch_updated(&self, notifier: &Arc<dyn Fn(EngineEvent) + Send + Sync>) {
+        let _ = self.reload();
+        if let Ok(mut st) = self.state.lock() {
+            st.watcher_state = "watching".to_string();
+            st.watcher_error = None;
+        }
+        self.set_runtime_state(false, None);
+        let _ = self.maybe_refresh_cached_status(false);
+        self.maybe_start_background_index_pipeline(Some(Arc::clone(notifier)), true);
+        notifier(EngineEvent::Updated);
     }
 
     #[cfg(windows)]
@@ -1371,19 +1608,7 @@ impl EngineHandle {
                         notifier(EngineEvent::Ready);
                     }
                     lumen::WatchEvent::Updated => {
-                        let _ = self.reload();
-                        if let Ok(mut st) = self.state.lock() {
-                            st.watcher_state = "watching".to_string();
-                            st.watcher_error = None;
-                        }
-                        self.set_runtime_state(false, None);
-                        if self.maybe_refresh_cached_status(false) {
-                            self.maybe_start_background_index_pipeline(
-                                Some(Arc::clone(&notifier)),
-                                true,
-                            );
-                        }
-                        notifier(EngineEvent::Updated);
+                        self.handle_watch_updated(&notifier);
                     }
                 }
                 Ok(())
@@ -3446,7 +3671,7 @@ mod tests {
         assert!(saw_ready, "expected EngineEvent::Ready");
 
         // Wait for the background content drain worker to finish naturally (without cancelling it).
-        let drain_thread = engine.content_drain.lock().unwrap().thread.take();
+        let drain_thread = engine.content_drain.thread.lock().unwrap().take();
         if let Some(join) = drain_thread {
             join.join().expect("content drain thread panicked");
         }
@@ -3997,5 +4222,585 @@ mod tests {
         // Right after index_directory refreshed status, an immediate non-forced watch refresh is throttled.
         assert!(engine.maybe_refresh_cached_status(true));
         assert!(!engine.maybe_refresh_cached_status(false));
+    }
+
+    #[test]
+    fn last_save_during_status_throttle_and_cooldown_converges_content_and_semantic() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_server);
+
+        let server = std::thread::spawn(move || {
+            let vector_for = |text: &str| -> Vec<f32> {
+                let mut vec = vec![0.0_f32; 16];
+                let lower = text.to_ascii_lowercase();
+                if lower.contains("quantum") || lower.contains("entanglement") {
+                    vec[0] = 1.0;
+                } else if lower.contains("solar") || lower.contains("photovoltaic") {
+                    vec[1] = 1.0;
+                } else {
+                    vec[2] = 1.0;
+                }
+                vec
+            };
+
+            while !stop_clone.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut n = 0usize;
+                        loop {
+                            match stream.read(&mut buf[n..]) {
+                                Ok(0) => break,
+                                Ok(read) => {
+                                    n += read;
+                                    if let Some(hdr_end) =
+                                        buf[..n].windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let headers = String::from_utf8_lossy(&buf[..hdr_end]);
+                                        let content_len = headers
+                                            .lines()
+                                            .find_map(|line| {
+                                                let (k, v) = line.split_once(':')?;
+                                                k.trim()
+                                                    .eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(0);
+                                        if n >= hdr_end + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(err)
+                                    if err.kind() == std::io::ErrorKind::WouldBlock
+                                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let Some((_, body)) = req.split_once("\r\n\r\n") else {
+                            continue;
+                        };
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body).unwrap_or_default();
+                        let inputs: Vec<String> = parsed["input"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let data: Vec<serde_json::Value> = inputs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, text)| {
+                                serde_json::json!({
+                                    "index": i,
+                                    "embedding": vector_for(text),
+                                })
+                            })
+                            .collect();
+                        let payload =
+                            serde_json::to_string(&serde_json::json!({ "data": data })).unwrap();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/v1");
+        let model = "nomic-embed-text";
+
+        let temp = make_temp_dir("last-save-trailing-drain");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("briefing.txt");
+        let filler = docs.join("control.txt");
+        fs::write(&filler, "Unrelated neutral baking log.\n").unwrap();
+
+        let write_version = |path: &Path, body: &str, secs: u64| {
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+
+        // Initial seed before v1/v2 rapid edits.
+        write_version(&note, "initial baseline draft\n", 1_700_000_000);
+        let db_path = temp.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        lumen::scan(&db_path, &scope).unwrap();
+
+        let engine = EngineHandle::open(&db_path).unwrap();
+        *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_millis(250));
+        engine.set_settings_visible(false);
+        let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(|_| {});
+        engine.record_notifier(&notifier);
+        engine.set_embedding_config(EmbeddingRuntimeConfig {
+            enabled: true,
+            backend: "local_openai".to_string(),
+            local_openai_url: url.clone(),
+            local_openai_model: model.to_string(),
+        });
+
+        // Wait until baseline seed is indexed & idle.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if engine
+                .search("initial baseline draft", Mode::Text, 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.name == "briefing.txt")
+                && engine.local_openai_coverage_count(&url, model) >= 2
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Save v1 while Settings is CLOSED (status refresh is now throttled for 15s!).
+        write_version(
+            &note,
+            "v1 solar photovoltaic collector specification\n",
+            1_700_000_100,
+        );
+        lumen::scan(&db_path, &scope).unwrap();
+        engine.handle_watch_updated(&notifier);
+
+        // Immediately save v2 within BOTH the 15s status refresh window AND the drain cooldown,
+        // then sit completely idle with no Settings open and no further file events!
+        std::thread::sleep(Duration::from_millis(40));
+        write_version(
+            &note,
+            "v2 quantum entanglement resonator blueprint\n",
+            1_700_000_200,
+        );
+        lumen::scan(&db_path, &scope).unwrap();
+        engine.handle_watch_updated(&notifier);
+
+        // Filename search must stay responsive immediately.
+        let name_hits = engine.search("briefing.txt", Mode::Name, 5).unwrap();
+        assert!(
+            name_hits.iter().any(|h| h.name == "briefing.txt"),
+            "filename search must remain available"
+        );
+
+        // Sit idle without opening Settings or generating new file events:
+        // trailing catch-up must converge BOTH FTS content AND semantic embeddings to v2!
+        let converge_deadline = Instant::now() + Duration::from_secs(4);
+        let mut content_ok = false;
+        let mut semantic_ok = false;
+        while Instant::now() < converge_deadline {
+            let text_v2 = engine
+                .search("quantum entanglement resonator", Mode::Text, 5)
+                .unwrap();
+            let text_v1 = engine
+                .search("solar photovoltaic collector", Mode::Text, 5)
+                .unwrap();
+            content_ok = text_v2.iter().any(|h| h.name == "briefing.txt") && text_v1.is_empty();
+            if content_ok {
+                let sem_v2 = engine
+                    .search_semantic_with_config(
+                        "quantum entanglement",
+                        5,
+                        "local_openai",
+                        &url,
+                        model,
+                    )
+                    .unwrap_or_default();
+                semantic_ok = sem_v2.first().is_some_and(|h| h.name == "briefing.txt");
+                if semantic_ok {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        // Verify the drain worker cleanly returns to 0 active threads once drained (0Hz idle).
+        let idle_deadline = Instant::now() + Duration::from_secs(2);
+        let mut returned_idle = false;
+        while Instant::now() < idle_deadline {
+            if !engine.content_drain.state.lock().unwrap().active {
+                returned_idle = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        stop_server.store(true, Ordering::Release);
+        let _ = server.join();
+        engine.stop_content_drain();
+
+        assert!(
+            content_ok,
+            "content FTS index failed to converge to last saved version v2 while sitting idle"
+        );
+        assert!(
+            semantic_ok,
+            "semantic index failed to converge to last saved version v2 while sitting idle"
+        );
+        assert!(
+            returned_idle,
+            "content drain worker must exit back to 0 active threads after converging"
+        );
+    }
+
+    #[test]
+    fn stop_content_drain_wakes_cooldown_parked_worker_immediately() {
+        let temp = make_temp_dir("stop-wakes-cooldown");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("draft.txt");
+        fs::write(&note, "version one draft\n").unwrap();
+
+        let db_path = temp.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        lumen::scan(&db_path, &scope).unwrap();
+
+        let engine = EngineHandle::open(&db_path).unwrap();
+        *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_secs(60));
+        let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(|_| {});
+
+        // Run first pass immediately (sets last_started = now).
+        engine.maybe_start_background_index_pipeline(Some(Arc::clone(&notifier)), false);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if !engine.content_drain.state.lock().unwrap().active {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Write a second version inside the 60s cooldown so the worker parks on Condvar.
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&note)
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"version two parked\n").unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_500))
+            .unwrap();
+        lumen::scan(&db_path, &scope).unwrap();
+        engine.handle_watch_updated(&notifier);
+        assert!(
+            engine.content_drain.state.lock().unwrap().active,
+            "worker should be parked waiting for the trailing cooldown pass"
+        );
+
+        let started_stop = Instant::now();
+        engine.stop_content_drain();
+        assert!(
+            started_stop.elapsed() < Duration::from_secs(2),
+            "stop_content_drain must wake cooldown-parked worker immediately, took {:?}",
+            started_stop.elapsed()
+        );
+        assert!(!engine.content_drain.state.lock().unwrap().active);
+    }
+
+    #[test]
+    fn non_document_watch_update_does_not_spawn_content_drain() {
+        let temp = make_temp_dir("non-doc-no-drain");
+        let root = temp.0.join("workspace");
+        let docs = root.join("docs");
+        let misc = root.join("misc");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&misc).unwrap();
+        fs::write(docs.join("readme.txt"), "indexed content\n").unwrap();
+
+        let db_path = temp.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![root.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        lumen::scan(&db_path, &scope).unwrap();
+        let stop = AtomicBool::new(false);
+        lumen::ContentBatch::stream(&db_path, 64, &stop, |_| Ok(())).unwrap();
+
+        let engine = EngineHandle::open(&db_path).unwrap();
+        let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(|_| {});
+
+        // Mutate a file OUTSIDE content_roots; watch updates filename table only.
+        fs::write(misc.join("cache.bin"), b"0123456789").unwrap();
+        lumen::scan(&db_path, &scope).unwrap();
+        engine.handle_watch_updated(&notifier);
+
+        assert!(
+            !engine.content_drain.state.lock().unwrap().active,
+            "non-document file churn must not spawn a background content drain thread"
+        );
+        assert!(
+            engine.content_drain.thread.lock().unwrap().is_none(),
+            "no drain thread handle should be created when nothing is pending"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_live_watcher_two_consecutive_saves_converge_content_and_semantic_while_idle() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn vector_for(text: &str) -> [f32; 8] {
+            let lower = text.to_lowercase();
+            if lower.contains("quantum") || lower.contains("entanglement") {
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            } else if lower.contains("solar") || lower.contains("photovoltaic") {
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            } else {
+                [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_server);
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let mut n = 0usize;
+                        loop {
+                            match stream.read(&mut buf[n..]) {
+                                Ok(0) => break,
+                                Ok(k) => {
+                                    n += k;
+                                    if let Some(hdr_end) =
+                                        buf[..n].windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let hdr = String::from_utf8_lossy(&buf[..hdr_end]);
+                                        let content_len = hdr
+                                            .lines()
+                                            .find_map(|l| {
+                                                let (k, v) = l.split_once(':')?;
+                                                k.trim()
+                                                    .eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(0);
+                                        if n >= hdr_end + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(err)
+                                    if err.kind() == std::io::ErrorKind::WouldBlock
+                                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let Some((_, body)) = req.split_once("\r\n\r\n") else {
+                            continue;
+                        };
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body).unwrap_or_default();
+                        let inputs: Vec<String> = parsed["input"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let data: Vec<serde_json::Value> = inputs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, text)| {
+                                serde_json::json!({
+                                    "index": i,
+                                    "embedding": vector_for(text),
+                                })
+                            })
+                            .collect();
+                        let payload =
+                            serde_json::to_string(&serde_json::json!({ "data": data })).unwrap();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/v1");
+        let model = "nomic-embed-text";
+
+        let temp = make_temp_dir("win-live-two-saves");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let note = docs.join("live_briefing.txt");
+        fs::write(docs.join("control.txt"), "Unrelated neutral baking log.\n").unwrap();
+        fs::write(&note, "initial live draft\n").unwrap();
+
+        let db_path = temp.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        lumen::scan(&db_path, &scope).unwrap();
+
+        let engine = EngineHandle::open(&db_path).unwrap();
+        *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_millis(1200));
+        engine.set_settings_visible(false);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine.ensure_background_watch(move |ev| {
+            let _ = tx.send(ev);
+        });
+        let ready_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let rem = ready_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for Windows watcher Ready"
+            );
+            if rx.recv_timeout(rem).unwrap() == EngineEvent::Ready {
+                break;
+            }
+        }
+
+        engine.set_embedding_config(EmbeddingRuntimeConfig {
+            enabled: true,
+            backend: "local_openai".to_string(),
+            local_openai_url: url.clone(),
+            local_openai_model: model.to_string(),
+        });
+        let seed_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < seed_deadline {
+            if engine
+                .search("initial live draft", Mode::Text, 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.name == "live_briefing.txt")
+                && engine.local_openai_coverage_count(&url, model) >= 2
+                && !engine.content_drain.state.lock().unwrap().active
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Save v1 directly on disk (Settings CLOSED, status refresh throttled for 15s).
+        fs::write(&note, "v1 solar photovoltaic collector specification\n").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        // Save v2 consecutively within BOTH status throttle and drain cooldown, then sit idle!
+        fs::write(&note, "v2 quantum entanglement resonator blueprint\n").unwrap();
+
+        // Filename search remains immediately responsive.
+        assert!(
+            engine
+                .search("live_briefing.txt", Mode::Name, 5)
+                .unwrap()
+                .iter()
+                .any(|h| h.name == "live_briefing.txt")
+        );
+
+        // Sit completely idle (no Settings, no further file events) until FTS + semantic converge to v2.
+        let converge_deadline = Instant::now() + Duration::from_secs(12);
+        let mut content_ok = false;
+        let mut semantic_ok = false;
+        while Instant::now() < converge_deadline {
+            let text_v2 = engine
+                .search("quantum entanglement resonator", Mode::Text, 5)
+                .unwrap();
+            let text_v1 = engine
+                .search("solar photovoltaic collector", Mode::Text, 5)
+                .unwrap();
+            content_ok =
+                text_v2.iter().any(|h| h.name == "live_briefing.txt") && text_v1.is_empty();
+            if content_ok {
+                let sem_v2 = engine
+                    .search_semantic_with_config(
+                        "quantum entanglement",
+                        5,
+                        "local_openai",
+                        &url,
+                        model,
+                    )
+                    .unwrap_or_default();
+                semantic_ok = sem_v2
+                    .first()
+                    .is_some_and(|h| h.name == "live_briefing.txt");
+                if semantic_ok && !engine.content_drain.state.lock().unwrap().active {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        engine.pause_watcher();
+        stop_server.store(true, Ordering::Release);
+        let _ = server.join();
+
+        assert!(
+            content_ok,
+            "live Windows watcher failed to converge FTS content to last saved version v2 while idle"
+        );
+        assert!(
+            semantic_ok,
+            "live Windows watcher failed to converge semantic index to last saved version v2 while idle"
+        );
+        assert!(
+            !engine.content_drain.state.lock().unwrap().active,
+            "live Windows drain worker must exit back to idle after converging"
+        );
     }
 }

@@ -45,7 +45,8 @@ pub use diagnose::{
 pub use external::{VolumeStatus, forget_volume, index_volume, volumes};
 pub use gemma::{GemmaBackend, GemmaInstallStatus, GemmaModel, ID as GEMMA_MODEL_ID};
 pub use image_search::{
-    ImageSearchSession, MODEL_ID as IMAGE_MODEL_ID, image_batch, image_scope, image_status,
+    ImageCoverage, ImageSearchSession, MODEL_ID as IMAGE_MODEL_ID, coverage as image_coverage,
+    image_batch, image_scope, image_status,
 };
 pub use index::{scan, scan_with_progress};
 pub use local_openai::{
@@ -66,7 +67,7 @@ pub(crate) use scope_paths::{
 pub use semantic::{
     EmbedBatch, GemmaCoverage, GemmaSearchSession, SemanticSearchSession, embed, embed_batch,
     embed_local_openai, embed_local_openai_batch, embed_with_backend, gemma_coverage,
-    local_openai_coverage, stream_local_openai,
+    local_openai_coverage, local_openai_stored_coverage, stream_local_openai,
 };
 pub use watch::{
     WatchEvent, WatchStop, watch, watch_with_control, watch_with_launch_progress,

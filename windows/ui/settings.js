@@ -119,6 +119,11 @@
     migrationExportBtn: document.getElementById("migration-export-btn"),
     migrationImportBundleBtn: document.getElementById("migration-import-bundle-btn"),
     selectionEnabledToggle: document.getElementById("selection-enabled-toggle"),
+    clipboardMigrationBanner: document.getElementById("clipboard-migration-banner"),
+    clipboardMigrationText: document.getElementById("clipboard-migration-text"),
+    clipboardMigrationKeepBtn: document.getElementById("clipboard-migration-keep-btn"),
+    clipboardMigrationClearBtn: document.getElementById("clipboard-migration-clear-btn"),
+    clipboardMigrationDismissBtn: document.getElementById("clipboard-migration-dismiss-btn"),
     clipboardEnabledToggle: document.getElementById("clipboard-enabled-toggle"),
     clipboardLimitRange: document.getElementById("clipboard-limit-range"),
     clipboardLimitInput: document.getElementById("clipboard-limit-input"),
@@ -347,7 +352,8 @@
     custom_quicklinks: [],
     pinned_apps: [],
     backdrop_active: false,
-    clipboard_enabled: true,
+    clipboard_enabled: false,
+    clipboard_migration_pending: false,
     clipboard_limit: 200,
     clipboard_items: [],
     selection_enabled: true,
@@ -894,6 +900,17 @@
 
     dom.selectionEnabledToggle.checked = Boolean(snapshot.selection_enabled);
     dom.clipboardEnabledToggle.checked = Boolean(snapshot.clipboard_enabled);
+
+    if (dom.clipboardMigrationBanner) {
+      const migrationPending = Boolean(snapshot.clipboard_migration_pending);
+      dom.clipboardMigrationBanner.hidden = !migrationPending;
+      if (migrationPending && dom.clipboardMigrationText) {
+        dom.clipboardMigrationText.textContent = t(
+          "出于隐私保护，剪贴板历史已改为默认关闭并暂停新记录；您此前的历史记录已完整保留。",
+          "For privacy, clipboard history is now off by default and new capture is paused. Your existing history was preserved."
+        );
+      }
+    }
 
     const limit = Math.max(20, Math.min(1000, Number(snapshot.clipboard_limit) || 200));
     if (document.activeElement !== dom.clipboardLimitRange && document.activeElement !== dom.clipboardLimitInput) {
@@ -3074,6 +3091,36 @@
     dom.clipboardEnabledToggle.addEventListener("change", () => {
       commitClipboardLimit(dom.clipboardLimitInput.value);
     });
+
+    if (dom.clipboardMigrationKeepBtn) {
+      dom.clipboardMigrationKeepBtn.addEventListener("click", () => {
+        postToHost({
+          type: "resolve_clipboard_migration",
+          keep_enabled: true,
+          clear_history: false,
+        });
+      });
+    }
+
+    if (dom.clipboardMigrationClearBtn) {
+      dom.clipboardMigrationClearBtn.addEventListener("click", () => {
+        postToHost({
+          type: "resolve_clipboard_migration",
+          keep_enabled: false,
+          clear_history: true,
+        });
+      });
+    }
+
+    if (dom.clipboardMigrationDismissBtn) {
+      dom.clipboardMigrationDismissBtn.addEventListener("click", () => {
+        postToHost({
+          type: "resolve_clipboard_migration",
+          keep_enabled: false,
+          clear_history: false,
+        });
+      });
+    }
 
     dom.clipboardLimitRange.addEventListener("input", () => {
       dom.clipboardLimitInput.value = dom.clipboardLimitRange.value;

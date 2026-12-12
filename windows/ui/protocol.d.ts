@@ -213,6 +213,7 @@ export type UiToHost =
   | { type: "export_config_bundle"; path?: string | null }
   | { type: "set_launch_at_login"; enabled: boolean }
   | { type: "set_clipboard_config"; enabled: boolean; limit: number }
+  | { type: "resolve_clipboard_migration"; keep_enabled: boolean; clear_history?: boolean }
   | { type: "clipboard_action"; action: string; id?: string | null }
   | { type: "set_selection_enabled"; enabled: boolean }
   | { type: "set_bookmarks_enabled"; enabled: boolean }
@@ -335,6 +336,7 @@ export type HostToUi =
       pinned_snippets?: SnippetItemView[];
       theme_mode?: string;
       clipboard_items?: ClipboardItemView[];
+      clipboard_migration_pending?: boolean;
       backdrop_active?: boolean;
       show_onboarding?: boolean;
     }

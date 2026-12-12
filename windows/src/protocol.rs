@@ -137,6 +137,11 @@ pub enum UiToHost {
         enabled: bool,
         limit: usize,
     },
+    ResolveClipboardMigration {
+        keep_enabled: bool,
+        #[serde(default)]
+        clear_history: bool,
+    },
     ClipboardAction {
         action: String,
         #[serde(default)]
@@ -401,6 +406,8 @@ pub enum HostToUi {
         theme_mode: String,
         #[serde(default)]
         clipboard_items: Vec<ClipboardItemView>,
+        #[serde(default)]
+        clipboard_migration_pending: bool,
         #[serde(default)]
         backdrop_active: bool,
         #[serde(default)]
@@ -1006,6 +1013,8 @@ pub struct SettingsSnapshot {
     pub folder_aliases: BTreeMap<String, String>,
     pub quick_switch_folders: Vec<QuickSwitchFolder>,
     pub clipboard_enabled: bool,
+    #[serde(default)]
+    pub clipboard_migration_pending: bool,
     pub clipboard_limit: usize,
     pub clipboard_items: Vec<ClipboardItemView>,
     pub selection_enabled: bool,
@@ -1078,6 +1087,7 @@ impl Default for SettingsSnapshot {
             folder_aliases: BTreeMap::new(),
             quick_switch_folders: Vec::new(),
             clipboard_enabled: false,
+            clipboard_migration_pending: false,
             clipboard_limit: 0,
             clipboard_items: Vec::new(),
             selection_enabled: false,
@@ -1319,6 +1329,10 @@ mod tests {
             UiToHost::SetClipboardConfig {
                 enabled: true,
                 limit: 200,
+            },
+            UiToHost::ResolveClipboardMigration {
+                keep_enabled: false,
+                clear_history: true,
             },
             UiToHost::ClipboardAction {
                 action: "pin".to_string(),
@@ -1587,6 +1601,7 @@ mod tests {
             pinned_snippets: vec![snippet.clone()],
             theme_mode: "dark".to_string(),
             clipboard_items: Vec::new(),
+            clipboard_migration_pending: false,
             backdrop_active: false,
             show_onboarding: false,
         };
@@ -1659,6 +1674,7 @@ mod tests {
                 pinned: false,
             }],
             clipboard_enabled: true,
+            clipboard_migration_pending: false,
             clipboard_limit: 250,
             clipboard_items: vec![ClipboardItemView {
                 id: "clip-1".to_string(),
@@ -2258,6 +2274,7 @@ mod tests {
                 UiToHost::ExportConfigBundle { .. } => "export_config_bundle",
                 UiToHost::SetLaunchAtLogin { .. } => "set_launch_at_login",
                 UiToHost::SetClipboardConfig { .. } => "set_clipboard_config",
+                UiToHost::ResolveClipboardMigration { .. } => "resolve_clipboard_migration",
                 UiToHost::ClipboardAction { .. } => "clipboard_action",
                 UiToHost::SetSelectionEnabled { .. } => "set_selection_enabled",
                 UiToHost::SetBookmarksEnabled { .. } => "set_bookmarks_enabled",
@@ -2447,6 +2464,7 @@ mod tests {
             "export_config_bundle",
             "set_launch_at_login",
             "set_clipboard_config",
+            "resolve_clipboard_migration",
             "clipboard_action",
             "set_selection_enabled",
             "set_bookmarks_enabled",

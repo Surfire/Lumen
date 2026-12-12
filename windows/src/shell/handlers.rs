@@ -1382,7 +1382,7 @@ impl HostCore {
                         self.t("未找到该剪贴板条目", "Clipboard entry not found"),
                     )];
                 }
-                if let Err(err) = self.clipboard.save() {
+                if let Err(err) = self.save_clipboard_and_flush() {
                     return vec![toast_error(if self.is_zh() {
                         format!("保存剪贴板历史失败：{err}")
                     } else {
@@ -1401,7 +1401,7 @@ impl HostCore {
                 if !self.clipboard.delete(&target_id) {
                     return Vec::new();
                 }
-                if let Err(err) = self.clipboard.save() {
+                if let Err(err) = self.save_clipboard_and_flush() {
                     return vec![toast_error(if self.is_zh() {
                         format!("保存剪贴板历史失败：{err}")
                     } else {
@@ -1420,7 +1420,7 @@ impl HostCore {
                 ) {
                     self.captured_context = None;
                 }
-                if let Err(err) = self.clipboard.save() {
+                if let Err(err) = self.save_clipboard_and_flush() {
                     return vec![toast_error(if self.is_zh() {
                         format!("保存剪贴板历史失败：{err}")
                     } else {
@@ -1436,7 +1436,7 @@ impl HostCore {
             }
             "clear" | "clear_unpinned" => {
                 self.clipboard.clear_unpinned();
-                if let Err(err) = self.clipboard.save() {
+                if let Err(err) = self.save_clipboard_and_flush() {
                     return vec![toast_error(if self.is_zh() {
                         format!("保存剪贴板历史失败：{err}")
                     } else {

@@ -244,8 +244,12 @@ pub struct WinSettings {
     pub locale: Option<String>,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub clipboard_enabled: bool,
+    #[serde(default)]
+    pub clipboard_default_migrated: bool,
+    #[serde(default)]
+    pub clipboard_migration_pending: bool,
     #[serde(default = "default_clipboard_limit")]
     pub clipboard_limit: usize,
     #[serde(default = "default_true")]
@@ -311,7 +315,9 @@ impl Default for WinSettings {
             hotkey: HotKeyConfig::default(),
             locale: None,
             theme_mode: default_theme_mode(),
-            clipboard_enabled: true,
+            clipboard_enabled: false,
+            clipboard_default_migrated: true,
+            clipboard_migration_pending: false,
             clipboard_limit: DEFAULT_CLIPBOARD_LIMIT,
             selection_enabled: true,
             bookmarks_enabled: true,
@@ -366,7 +372,19 @@ impl WinSettings {
             .with_context(|| format!("failed to read settings at {}", path.display()))?;
         let mut loaded: Self = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse settings at {}", path.display()))?;
+        let mut needs_migration_persist = false;
+        if !loaded.clipboard_default_migrated {
+            loaded.clipboard_default_migrated = true;
+            if loaded.clipboard_enabled {
+                loaded.clipboard_enabled = false;
+                loaded.clipboard_migration_pending = true;
+                needs_migration_persist = true;
+            }
+        }
         loaded.normalize();
+        if needs_migration_persist {
+            let _ = loaded.save(path);
+        }
         Ok(loaded)
     }
 
@@ -490,9 +508,19 @@ impl WinSettings {
     }
 
     /// Updates clipboard history enablement and clamped retention limit (`20..=1000`).
+    /// Explicitly changing clipboard settings also resolves any pending default-off migration notice.
     pub fn set_clipboard_config(&mut self, enabled: bool, limit: usize) {
         self.clipboard_enabled = enabled;
         self.clipboard_limit = clamp_clipboard_limit(limit);
+        self.clipboard_default_migrated = true;
+        self.clipboard_migration_pending = false;
+    }
+
+    /// Resolves the one-time clipboard default-off upgrade migration banner.
+    pub fn resolve_clipboard_migration(&mut self, keep_enabled: bool) {
+        self.clipboard_default_migrated = true;
+        self.clipboard_migration_pending = false;
+        self.clipboard_enabled = keep_enabled;
     }
 
     /// Updates the default translation target language code when non-empty.
@@ -1144,7 +1172,9 @@ mod tests {
         assert!(loaded.quick_switch_folders.is_empty());
         assert_eq!(loaded.hotkey, HotKeyConfig::default());
         assert_eq!(loaded.theme_mode, "system");
-        assert!(loaded.clipboard_enabled);
+        assert!(!loaded.clipboard_enabled);
+        assert!(loaded.clipboard_default_migrated);
+        assert!(!loaded.clipboard_migration_pending);
         assert_eq!(loaded.clipboard_limit, 200);
         assert!(loaded.selection_enabled);
         assert!(loaded.bookmarks_enabled);
@@ -1232,7 +1262,9 @@ mod tests {
         assert_eq!(loaded.default_file_action, DefaultFileAction::Reveal);
         assert_eq!(loaded.locale.as_deref(), Some("en-US"));
         assert_eq!(loaded.theme_mode, "system");
-        assert!(loaded.clipboard_enabled);
+        assert!(!loaded.clipboard_enabled);
+        assert!(loaded.clipboard_default_migrated);
+        assert!(!loaded.clipboard_migration_pending);
         assert_eq!(loaded.clipboard_limit, 200);
         assert!(loaded.selection_enabled);
         assert!(loaded.bookmarks_enabled);
@@ -1598,6 +1630,109 @@ mod tests {
         assert!(reloaded.pinned_apps.is_empty());
         assert!(reloaded.delete_custom_quicklink(&created.id));
         assert!(reloaded.custom_quicklinks.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_default_off_and_one_time_upgrade_migration_matrix() {
+        let dir = unique_temp_dir("clipboard-migration");
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Fresh install (settings.json missing): default off, migrated=true, pending=false.
+        let fresh_path = dir.join("fresh-settings.json");
+        let fresh = WinSettings::load(&fresh_path).expect("fresh load");
+        assert!(!fresh.clipboard_enabled);
+        assert!(fresh.clipboard_default_migrated);
+        assert!(!fresh.clipboard_migration_pending);
+        assert!(!fresh_path.exists());
+
+        // 2. Legacy JSON missing clipboard_enabled & clipboard_default_migrated: defaults off, no banner.
+        let missing_field_path = dir.join("legacy-missing.json");
+        fs::write(&missing_field_path, r#"{"theme_mode":"dark"}"#).unwrap();
+        let legacy_missing = WinSettings::load(&missing_field_path).expect("legacy missing load");
+        assert!(!legacy_missing.clipboard_enabled);
+        assert!(legacy_missing.clipboard_default_migrated);
+        assert!(!legacy_missing.clipboard_migration_pending);
+
+        // 3. Legacy v0.11.0 JSON with "clipboard_enabled": true and missing clipboard_default_migrated:
+        //    flips to disabled, sets pending banner, persists once, and NEVER touches clipboard-history.json.
+        let upgrade_dir = dir.join("v011-upgrade");
+        fs::create_dir_all(&upgrade_dir).unwrap();
+        let upgrade_settings_path = upgrade_dir.join("windows-settings.json");
+        let upgrade_history_path = upgrade_dir.join("clipboard-history.json");
+        let existing_history =
+            r#"{"items":[{"id":"legacy-1","kind":"text","text":"keep me","captured_at_ms":42}]}"#;
+        fs::write(&upgrade_history_path, existing_history).unwrap();
+        fs::write(
+            &upgrade_settings_path,
+            r#"{"clipboard_enabled":true,"clipboard_limit":150}"#,
+        )
+        .unwrap();
+
+        let migrated = WinSettings::load(&upgrade_settings_path).expect("v0.11.0 upgrade load");
+        assert!(!migrated.clipboard_enabled);
+        assert!(migrated.clipboard_default_migrated);
+        assert!(migrated.clipboard_migration_pending);
+        assert_eq!(migrated.clipboard_limit, 150);
+
+        // Updated settings persisted immediately on disk, and clipboard-history.json untouched.
+        let persisted_raw = fs::read_to_string(&upgrade_settings_path).unwrap();
+        let persisted_val: serde_json::Value = serde_json::from_str(&persisted_raw).unwrap();
+        assert_eq!(persisted_val["clipboard_enabled"], false);
+        assert_eq!(persisted_val["clipboard_default_migrated"], true);
+        assert_eq!(persisted_val["clipboard_migration_pending"], true);
+        assert_eq!(
+            fs::read_to_string(&upgrade_history_path).unwrap(),
+            existing_history
+        );
+
+        // Reloading before user resolves keeps pending=true & enabled=false without re-migrating.
+        let reloaded_pending = WinSettings::load(&upgrade_settings_path).expect("reload pending");
+        assert!(!reloaded_pending.clipboard_enabled);
+        assert!(reloaded_pending.clipboard_default_migrated);
+        assert!(reloaded_pending.clipboard_migration_pending);
+
+        // Resolving with keep_enabled=true persists cleanly and never re-triggers migration.
+        let mut resolved = reloaded_pending;
+        resolved.resolve_clipboard_migration(true);
+        resolved.save(&upgrade_settings_path).unwrap();
+        let after_keep = WinSettings::load(&upgrade_settings_path).expect("reload after keep");
+        assert!(after_keep.clipboard_enabled);
+        assert!(after_keep.clipboard_default_migrated);
+        assert!(!after_keep.clipboard_migration_pending);
+
+        // Explicit set_clipboard_config also clears clipboard_migration_pending.
+        let mut via_toggle = WinSettings {
+            clipboard_enabled: false,
+            clipboard_default_migrated: true,
+            clipboard_migration_pending: true,
+            ..WinSettings::default()
+        };
+        via_toggle.set_clipboard_config(true, 300);
+        assert!(via_toggle.clipboard_enabled);
+        assert!(!via_toggle.clipboard_migration_pending);
+        assert_eq!(via_toggle.clipboard_limit, 300);
+
+        // 4. Portable directory mode resolves `<exe_dir>/data` and runs the exact same defaults & migration.
+        let portable_exe_dir = dir.join("portable-app");
+        fs::create_dir_all(&portable_exe_dir).unwrap();
+        fs::write(portable_exe_dir.join("portable.flag"), b"").unwrap();
+        let portable_data_dir = crate::paths::resolve_data_dir_for(Some(&portable_exe_dir));
+        assert_eq!(portable_data_dir, portable_exe_dir.join("data"));
+        let portable_settings_path = portable_data_dir.join("windows-settings.json");
+        let portable_fresh = WinSettings::load(&portable_settings_path).expect("portable fresh");
+        assert!(!portable_fresh.clipboard_enabled);
+        assert!(portable_fresh.clipboard_default_migrated);
+        assert!(!portable_fresh.clipboard_migration_pending);
+
+        fs::create_dir_all(&portable_data_dir).unwrap();
+        fs::write(&portable_settings_path, r#"{"clipboard_enabled":true}"#).unwrap();
+        let portable_migrated =
+            WinSettings::load(&portable_settings_path).expect("portable upgrade");
+        assert!(!portable_migrated.clipboard_enabled);
+        assert!(portable_migrated.clipboard_default_migrated);
+        assert!(portable_migrated.clipboard_migration_pending);
 
         let _ = fs::remove_dir_all(&dir);
     }

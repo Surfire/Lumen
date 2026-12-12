@@ -26,6 +26,11 @@
     headerPreviewLabel: document.getElementById("header-preview-label"),
     headerActionsBtn: document.getElementById("header-actions-btn"),
     headerActionsLabel: document.getElementById("header-actions-label"),
+    clipboardMigrationBanner: document.getElementById("clipboard-migration-banner"),
+    clipboardMigrationText: document.getElementById("clipboard-migration-text"),
+    clipboardMigrationKeepBtn: document.getElementById("clipboard-migration-keep-btn"),
+    clipboardMigrationClearBtn: document.getElementById("clipboard-migration-clear-btn"),
+    clipboardMigrationDismissBtn: document.getElementById("clipboard-migration-dismiss-btn"),
     contextStrip: document.getElementById("context-strip"),
     contextBadge: document.getElementById("context-badge"),
     contextApp: document.getElementById("context-app"),
@@ -175,6 +180,7 @@
     capturedContext: null,
     pinnedSnippets: [],
     clipboardItems: [],
+    clipboardMigrationPending: false,
     inlinePreview: { type: "hidden" },
     inlinePdfContinuousReady: false,
     currentPlaceholderPath: "",
@@ -1362,6 +1368,32 @@
     const dismissLabel = t("关闭快速切换", "Dismiss Quick Switch");
     dom.quickSwitchDismiss.title = dismissLabel;
     dom.quickSwitchDismiss.setAttribute("aria-label", dismissLabel);
+  }
+
+  function renderClipboardMigrationBanner() {
+    if (!dom.clipboardMigrationBanner) return;
+    if (!state.clipboardMigrationPending) {
+      dom.clipboardMigrationBanner.hidden = true;
+      return;
+    }
+    dom.clipboardMigrationBanner.hidden = false;
+    if (dom.clipboardMigrationText) {
+      dom.clipboardMigrationText.textContent = t(
+        "剪贴板历史已改为默认关闭（旧记录已保留）",
+        "Clipboard history is now off by default (existing history kept)"
+      );
+    }
+    if (dom.clipboardMigrationKeepBtn) {
+      dom.clipboardMigrationKeepBtn.textContent = t("保持开启", "Keep Enabled");
+    }
+    if (dom.clipboardMigrationClearBtn) {
+      dom.clipboardMigrationClearBtn.textContent = t("关闭并清空", "Keep Off & Clear");
+    }
+    if (dom.clipboardMigrationDismissBtn) {
+      const dismissLabel = t("保持关闭并保留历史", "Keep Off & Keep History");
+      dom.clipboardMigrationDismissBtn.title = dismissLabel;
+      dom.clipboardMigrationDismissBtn.setAttribute("aria-label", dismissLabel);
+    }
   }
 
   function renderScopeChips() {
@@ -3713,6 +3745,7 @@
     applyTheme();
     applyLocale();
     renderQuickSwitchBanner();
+    renderClipboardMigrationBanner();
     renderScopeChips();
     renderHeaderControls();
     renderContextStrip();
@@ -3775,6 +3808,7 @@
         state.capturedContext = msg.captured_context || null;
         state.pinnedSnippets = Array.isArray(msg.pinned_snippets) ? msg.pinned_snippets : [];
         state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
+        state.clipboardMigrationPending = Boolean(msg.clipboard_migration_pending);
         state.showOnboarding = Boolean(msg.show_onboarding);
         if (
           state.query === "" &&
@@ -4333,6 +4367,39 @@
     postToHost({ type: "quick_switch_dismiss" });
     dom.searchInput.focus();
   });
+
+  if (dom.clipboardMigrationKeepBtn) {
+    dom.clipboardMigrationKeepBtn.addEventListener("click", () => {
+      postToHost({
+        type: "resolve_clipboard_migration",
+        keep_enabled: true,
+        clear_history: false,
+      });
+      dom.searchInput.focus();
+    });
+  }
+
+  if (dom.clipboardMigrationClearBtn) {
+    dom.clipboardMigrationClearBtn.addEventListener("click", () => {
+      postToHost({
+        type: "resolve_clipboard_migration",
+        keep_enabled: false,
+        clear_history: true,
+      });
+      dom.searchInput.focus();
+    });
+  }
+
+  if (dom.clipboardMigrationDismissBtn) {
+    dom.clipboardMigrationDismissBtn.addEventListener("click", () => {
+      postToHost({
+        type: "resolve_clipboard_migration",
+        keep_enabled: false,
+        clear_history: false,
+      });
+      dom.searchInput.focus();
+    });
+  }
 
   dom.clearQueryBtn.addEventListener("click", () => {
     dom.searchInput.value = "";

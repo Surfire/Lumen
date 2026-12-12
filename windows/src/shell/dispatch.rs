@@ -290,12 +290,58 @@ impl HostCore {
             },
             UiToHost::SetClipboardConfig { enabled, limit } => {
                 self.settings.set_clipboard_config(enabled, limit);
+                let before_len = self.clipboard.items.len();
                 self.clipboard.set_limit(self.settings.clipboard_limit);
-                let _ = self.clipboard.save();
+                if self.clipboard.items.len() != before_len {
+                    let _ = self.save_clipboard_and_flush();
+                }
                 let mut effects = self.persist_settings();
                 self.refresh_results();
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
+                effects.push(HostEffect::ResizePanel);
+                effects
+            }
+            UiToHost::ResolveClipboardMigration {
+                keep_enabled,
+                clear_history,
+            } => {
+                self.settings.resolve_clipboard_migration(keep_enabled);
+                let mut effects = Vec::new();
+                if clear_history {
+                    let removed = self.clipboard.clear_all();
+                    self.mark_clipboard_consumed_or_stripped();
+                    if matches!(
+                        self.captured_context,
+                        Some(CapturedContext::ClipboardText { .. })
+                    ) {
+                        self.captured_context = None;
+                    }
+                    if (removed > 0 || self.clipboard.path().exists())
+                        && let Err(err) = self.save_clipboard_and_flush()
+                    {
+                        effects.push(toast_error(if self.is_zh() {
+                            format!("清空剪贴板历史失败：{err}")
+                        } else {
+                            format!("Failed to clear clipboard history: {err}")
+                        }));
+                    }
+                }
+                effects.extend(self.persist_settings());
+                self.refresh_results();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(HostEffect::ResizePanel);
+                if keep_enabled {
+                    effects.push(toast_info(
+                        self.t("已保持开启剪贴板历史", "Kept clipboard history enabled"),
+                    ));
+                } else if clear_history {
+                    effects.push(toast_info(self.t(
+                        "已保持关闭并清空剪贴板历史",
+                        "Kept clipboard history off and cleared history",
+                    )));
+                }
                 effects
             }
             UiToHost::ClipboardAction { action, id } => self.handle_clipboard_action(&action, id),

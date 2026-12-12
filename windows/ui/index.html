@@ -83,6 +83,20 @@
       </div>
     </header>
 
+    <!-- One-time Clipboard Privacy Migration Notice -->
+    <div id="clipboard-migration-banner" class="clipboard-migration-banner" role="status" hidden>
+      <span id="clipboard-migration-text" class="clipboard-migration-text"></span>
+      <div class="clipboard-migration-actions">
+        <button id="clipboard-migration-keep-btn" class="panel-btn panel-btn--primary" type="button">保持开启</button>
+        <button id="clipboard-migration-clear-btn" class="panel-btn panel-btn--danger" type="button">关闭并清空</button>
+        <button id="clipboard-migration-dismiss-btn" class="icon-btn icon-btn--sm" type="button" title="保持关闭" aria-label="保持关闭" data-aria-zh="保持关闭" data-aria-en="Dismiss">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4.5 4.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+
     <!-- Selection / Clipboard Context Strip -->
     <div id="context-strip" class="context-strip" hidden>
       <div class="context-strip-lead">

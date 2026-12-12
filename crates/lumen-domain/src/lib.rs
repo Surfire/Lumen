@@ -8,6 +8,7 @@ pub mod bookmarks;
 pub mod calc;
 pub mod crypto;
 pub mod frecency;
+pub mod search_fusion;
 pub mod snippets;
 pub mod update_envelope;
 pub mod window_layout;

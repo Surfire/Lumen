@@ -2991,47 +2991,9 @@ fn rank_model(
     )
 }
 
-/// Default Reciprocal Rank Fusion smoothing constant (`1 / (k + rank)`).
-pub(crate) const DEFAULT_RRF_K: f64 = 60.0;
-
-/// Fuse two ranked key lists (lexical + dense semantic) via weighted Reciprocal Rank Fusion:
-/// `score(key) = lex_weight / (k + lex_rank) + vec_weight / (k + vec_rank)` (1-based ranks).
-/// Returns `(key, fused_score)` sorted by score DESC, preferring lexical matches on exact ties.
-pub(crate) fn fuse_rrf_keys<K: Eq + std::hash::Hash + Ord + Clone>(
-    lexical: &[K],
-    semantic: &[K],
-    k: f64,
-    lex_weight: f64,
-    vec_weight: f64,
-) -> Vec<(K, f64)> {
-    let k = k.max(1.0);
-    let mut scores: HashMap<K, (f64, bool, usize)> =
-        HashMap::with_capacity(lexical.len().saturating_add(semantic.len()));
-    for (idx, key) in lexical.iter().enumerate() {
-        let contrib = lex_weight / (k + (idx + 1) as f64);
-        let entry = scores.entry(key.clone()).or_insert((0.0, false, idx));
-        entry.0 += contrib;
-        entry.1 = true;
-    }
-    for (idx, key) in semantic.iter().enumerate() {
-        let contrib = vec_weight / (k + (idx + 1) as f64);
-        let entry = scores
-            .entry(key.clone())
-            .or_insert((0.0, false, lexical.len() + idx));
-        entry.0 += contrib;
-    }
-    let mut ranked: Vec<(K, f64, bool, usize)> = scores
-        .into_iter()
-        .map(|(key, (score, in_lex, first_rank))| (key, score, in_lex, first_rank))
-        .collect();
-    ranked.sort_unstable_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.3.cmp(&b.3))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    ranked.into_iter().map(|(k, s, _, _)| (k, s)).collect()
-}
+/// Default Reciprocal Rank Fusion smoothing constant and weighted RRF key fusion,
+/// sourced from `lumen_domain::search_fusion` as the single cross-platform implementation.
+pub(crate) use lumen_domain::search_fusion::{DEFAULT_RRF_K, fuse_rrf_keys};
 
 /// Fuse lexical (`Hit`) and dense semantic (`Hit`) result lists via Reciprocal Rank Fusion
 /// (`1 / (k + rank)`), deduplicating by `path` and boosting dual-evidence hits.

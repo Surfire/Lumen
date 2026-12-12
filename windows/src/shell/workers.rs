@@ -13,7 +13,9 @@ use crate::gemma_runtime::{
 use crate::preview::hydrate_cloud_placeholder;
 use crate::scripts::execute_script_with_selected_paths;
 use crate::search::{
-    apply_frecency_bonus, hit_to_row_with_options, plan_lane2_query, score_for_hit,
+    apply_frecency_bonus, fuse_lane2_lexical_rows, hit_to_row_with_options,
+    merge_semantic_hits_into_rows, normalize_cmp_path as normalize_search_cmp_path,
+    plan_lane2_query, score_for_hit,
 };
 use crate::security::ensure_private_dir;
 use crate::translation::{list_models, test_provider};
@@ -168,13 +170,14 @@ impl ShellRuntime {
     }
 
     pub(super) fn normalize_cmp_key(s: &str) -> String {
-        s.trim().replace('/', "\\").to_ascii_lowercase()
+        normalize_search_cmp_path(s)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_semantic_hits(
         sem_hits: Vec<lumen::Hit>,
         merged_rows: &mut Vec<ResultRow>,
+        weak_path_keys: &mut HashSet<String>,
         seen_paths: &mut HashSet<String>,
         seen_ids: &mut HashSet<String>,
         highlight_terms: &[String],
@@ -186,36 +189,24 @@ impl ShellRuntime {
         tx: &Sender<SearchWorkerEvent>,
         hwnd_raw: isize,
     ) {
-        let mut appended: Vec<(i32, usize, ResultRow)> = Vec::new();
-        for (idx, hit) in sem_hits.into_iter().enumerate() {
-            let cmp = Self::normalize_cmp_key(&hit.path);
-            if !seen_paths.insert(cmp) {
-                continue;
-            }
-            let row = hit_to_row_with_options(hit, highlight_terms, file_icons, is_zh, false);
-            if !seen_ids.insert(row.id.clone()) {
-                continue;
-            }
-            let score = apply_frecency_bonus(68, &row, Some(frecency), now_ms);
-            appended.push((score, idx, row));
-        }
-        if !appended.is_empty() {
-            appended.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let mut added = false;
-            for (_, _, row) in appended {
-                if merged_rows.len() >= 24 {
-                    break;
-                }
-                merged_rows.push(row);
-                added = true;
-            }
-            if added {
-                let _ = tx.send(SearchWorkerEvent::ResultsReady {
-                    generation,
-                    rows: merged_rows.clone(),
-                });
-                post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
-            }
+        if merge_semantic_hits_into_rows(
+            sem_hits,
+            merged_rows,
+            weak_path_keys,
+            seen_paths,
+            seen_ids,
+            highlight_terms,
+            file_icons,
+            is_zh,
+            Some(frecency),
+            now_ms,
+            24,
+        ) {
+            let _ = tx.send(SearchWorkerEvent::ResultsReady {
+                generation,
+                rows: merged_rows.clone(),
+            });
+            post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
         }
     }
 
@@ -294,7 +285,7 @@ impl ShellRuntime {
 
                     // Hydrate missing icons for visible Lane 1 rows off the UI thread.
                     let mut patched_icons = Vec::new();
-                    for row in job.lane1_rows.iter().take(24) {
+                    for row in job.lane1_rows.iter_mut().take(24) {
                         if is_stale(job.generation) {
                             break;
                         }
@@ -323,6 +314,7 @@ impl ShellRuntime {
                             is_placeholder,
                             &preview_registry,
                         ) {
+                            row.icon_data_uri = Some(uri.clone());
                             patched_icons.push((row.id.clone(), uri));
                         }
                     }
@@ -385,13 +377,7 @@ impl ShellRuntime {
                     }
 
                     let mut merged_rows = std::mem::take(&mut job.lane1_rows);
-                    let mut seen_paths: HashSet<String> = merged_rows
-                        .iter()
-                        .filter_map(|r| r.path.as_deref())
-                        .map(&normalize_cmp_key)
-                        .collect();
-                    let mut seen_ids: HashSet<String> =
-                        merged_rows.iter().map(|r| r.id.clone()).collect();
+                    let mut weak_path_keys: HashSet<String> = HashSet::new();
                     let mut lexical_count = merged_rows
                         .iter()
                         .filter(|r| {
@@ -399,69 +385,39 @@ impl ShellRuntime {
                         })
                         .count();
 
-                    if plan.allow_text
-                        && !plan.engine_query.is_empty()
-                        && let Ok(text_hits) =
-                            engine.search_lane_slow(&plan.engine_query, Mode::Text, 24)
-                    {
+                    if plan.allow_text && !plan.engine_query.is_empty() {
+                        let name_hits = if plan.allow_name {
+                            engine
+                                .search(&plan.engine_query, Mode::Name, 24)
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                         if is_stale(job.generation) {
                             continue;
                         }
-                        lexical_count += text_hits.len();
-                        let mut updated_any = false;
-                        let mut appended: Vec<(i32, usize, ResultRow)> = Vec::new();
-                        for (idx, hit) in text_hits.into_iter().enumerate() {
-                            let cmp = normalize_cmp_key(&hit.path);
-                            if seen_paths.contains(&cmp) {
-                                if let Some(snippet) = hit.snippet.as_ref()
-                                    && let Some(existing) = merged_rows.iter_mut().find(|r| {
-                                        r.path.as_deref().map(&normalize_cmp_key).as_deref()
-                                            == Some(cmp.as_str())
-                                    })
-                                    && existing.snippet.is_none()
-                                {
-                                    existing.snippet = Some(snippet.clone());
-                                    updated_any = true;
-                                }
-                                continue;
-                            }
-                            seen_paths.insert(cmp);
-                            let base = score_for_hit(&hit);
-                            let row = hit_to_row_with_options(
-                                hit,
-                                &plan.highlight_terms,
-                                &file_icons,
-                                is_zh,
-                                false,
-                            );
-                            if !seen_ids.insert(row.id.clone()) {
-                                continue;
-                            }
-                            let score =
-                                apply_frecency_bonus(base, &row, Some(&job.frecency), job.now_ms);
-                            appended.push((score, idx, row));
+                        let text_hits = engine
+                            .search_lane_slow(&plan.engine_query, Mode::Text, 24)
+                            .unwrap_or_default();
+                        if is_stale(job.generation) {
+                            continue;
                         }
-                        if !appended.is_empty() {
-                            let trailing_nl = merged_rows
-                                .iter()
-                                .position(|r| r.id == "ai:nl-suggest")
-                                .map(|idx| merged_rows.remove(idx));
-                            appended.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                            for (_, _, row) in appended {
-                                if merged_rows.len() >= 24 {
-                                    break;
-                                }
-                                merged_rows.push(row);
-                                updated_any = true;
-                            }
-                            if let Some(nl) = trailing_nl {
-                                if merged_rows.len() >= 24 {
-                                    merged_rows.pop();
-                                }
-                                merged_rows.push(nl);
-                            }
-                        }
-                        if updated_any && !is_stale(job.generation) {
+                        let prev_rows = merged_rows.clone();
+                        let fused = fuse_lane2_lexical_rows(
+                            merged_rows,
+                            name_hits,
+                            text_hits,
+                            &plan.highlight_terms,
+                            &file_icons,
+                            is_zh,
+                            Some(&job.frecency),
+                            job.now_ms,
+                            24,
+                        );
+                        merged_rows = fused.rows;
+                        weak_path_keys = fused.weak_path_keys;
+                        lexical_count = fused.strong_lexical_count;
+                        if merged_rows != prev_rows && !is_stale(job.generation) {
                             let _ = tx.send(SearchWorkerEvent::ResultsReady {
                                 generation: job.generation,
                                 rows: merged_rows.clone(),
@@ -469,6 +425,14 @@ impl ShellRuntime {
                             post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
                         }
                     }
+
+                    let mut seen_paths: HashSet<String> = merged_rows
+                        .iter()
+                        .filter_map(|r| r.path.as_deref())
+                        .map(&normalize_cmp_key)
+                        .collect();
+                    let mut seen_ids: HashSet<String> =
+                        merged_rows.iter().map(|r| r.id.clone()).collect();
 
                     // Try cached/warm semantic search first, then 120ms total debounce (95ms remaining)
                     // before cold/remote semantic search (supporting both Gemma and local_openai).
@@ -492,6 +456,7 @@ impl ShellRuntime {
                                 Self::emit_semantic_hits(
                                     sem_hits,
                                     &mut merged_rows,
+                                    &mut weak_path_keys,
                                     &mut seen_paths,
                                     &mut seen_ids,
                                     &plan.highlight_terms,
@@ -546,6 +511,7 @@ impl ShellRuntime {
                                 Self::emit_semantic_hits(
                                     sem_hits,
                                     &mut merged_rows,
+                                    &mut weak_path_keys,
                                     &mut seen_paths,
                                     &mut seen_ids,
                                     &plan.highlight_terms,

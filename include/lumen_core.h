@@ -154,6 +154,15 @@ char *lumen_domain_update_verify_json(
     void *verify_ctx
 );
 
+/* Fuse lexical name and body-text lanes via lumen-domain::search_fusion
+ * (strong names -> body text -> optional weak path filler, with dedup & evidence merge).
+ * request_json: {"name_hits":[{"key":str,"is_weak_path"?:bool}],
+ *                "text_hits":[{"key":str,"is_weak_path"?:bool}],
+ *                "include_weak_paths"?:bool,"limit":usize}.
+ * Reply carries {"result":{"items":[{"source":"name"|"text","index":usize,"merged_text_index"?:usize}],"strong_count":usize}}
+ * or {"error":str}. Free every reply with lumen_string_free. */
+char *lumen_fuse_lexical_lanes_json(const char *request_json);
+
 /* Parse Markdown in linear O(N) time and render sanitized HTML via lumen-preview::markdown.
  * request_json: {"markdown":str,"image_map"?:{raw:mapped},"include_ast"?:bool}. */
 char *lumen_preview_markdown_html_json(const char *request_json);

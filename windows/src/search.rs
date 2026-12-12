@@ -19,7 +19,10 @@ use crate::snippets::SnippetLibrary;
 use crate::translation;
 use crate::window_mgmt;
 use lumen::{Hit, Mode};
-use std::collections::HashSet;
+use lumen_domain::search_fusion::{
+    LexicalFusionOptions, LexicalItem, fuse_lexical_lanes, is_weak_path_match, strong_lexical_count,
+};
+use std::collections::{HashMap, HashSet};
 
 const MAX_RESULTS: usize = 24;
 
@@ -186,10 +189,298 @@ pub(crate) fn score_for_hit(hit: &Hit) -> i32 {
 pub(crate) struct Lane2FilePlan {
     pub engine_query: String,
     pub highlight_terms: Vec<String>,
+    pub allow_name: bool,
     pub allow_text: bool,
     pub allow_semantic: bool,
     pub is_image_query: Option<String>,
     pub scoped_mode: bool,
+}
+
+/// Output of fusing Windows Lane 1 rows with background `Mode::Name` and `Mode::Text` hits.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub(crate) struct Lane2LexicalFusion {
+    /// Final merged rows (non-file rows + fused file rows + optional trailing `ai:nl-suggest`),
+    /// capped at `limit`.
+    pub rows: Vec<ResultRow>,
+    /// Normalized paths (`normalize_cmp_path`) of rows currently in `rows` that came from weak
+    /// parent-path matches (`matched_by == "path"`).
+    pub weak_path_keys: HashSet<String>,
+    /// Strong lexical file/text hit count (excluding weak `path` filler) for semantic gating.
+    pub strong_lexical_count: usize,
+}
+
+/// Fuse Windows Lane 1 rows with `Mode::Name` and `Mode::Text` file hits via the shared
+/// `lumen_domain::search_fusion::fuse_lexical_lanes` engine.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fuse_lane2_lexical_rows(
+    lane1_rows: Vec<ResultRow>,
+    name_hits: Vec<Hit>,
+    text_hits: Vec<Hit>,
+    highlight_terms: &[String],
+    file_icons: &FileIconCache,
+    is_zh: bool,
+    frecency: Option<&FrecencyStore>,
+    now_ms: u64,
+    limit: usize,
+) -> Lane2LexicalFusion {
+    if limit == 0 {
+        return Lane2LexicalFusion {
+            rows: Vec::new(),
+            weak_path_keys: HashSet::new(),
+            strong_lexical_count: 0,
+        };
+    }
+
+    let mut icon_by_key: HashMap<String, String> = HashMap::new();
+    let mut trailing_nl: Option<ResultRow> = None;
+    let mut non_file_rows: Vec<ResultRow> = Vec::new();
+    let mut non_file_paths: HashSet<String> = HashSet::new();
+
+    for row in lane1_rows {
+        if let (Some(path), Some(icon)) = (row.path.as_deref(), row.icon_data_uri.as_ref()) {
+            icon_by_key.insert(normalize_cmp_path(path), icon.clone());
+        }
+        if row.id == "ai:nl-suggest" {
+            trailing_nl = Some(row);
+        } else if row.kind != ResultKind::File {
+            if matches!(row.kind, ResultKind::App | ResultKind::QuickSwitchFolder)
+                && let Some(path) = row.path.as_deref()
+            {
+                non_file_paths.insert(normalize_cmp_path(path));
+            }
+            non_file_rows.push(row);
+        }
+    }
+
+    let nl_slots = usize::from(trailing_nl.is_some());
+    let max_non_file = limit.saturating_sub(nl_slots);
+    non_file_rows.truncate(max_non_file);
+    let file_limit = limit
+        .saturating_sub(non_file_rows.len())
+        .saturating_sub(nl_slots);
+
+    type RankedLexicalEntry = (i32, usize, LexicalItem<(ResultRow, bool)>);
+
+    let build_entry = |idx: usize, hit: Hit| -> Option<RankedLexicalEntry> {
+        let cmp = normalize_cmp_path(&hit.path);
+        if non_file_paths.contains(&cmp) {
+            return None;
+        }
+        let is_weak = is_weak_path_match(&hit.matched_by);
+        let base = score_for_hit(&hit);
+        let cached_icon = icon_by_key.get(&cmp).cloned();
+        let mut row = hit_to_row_with_options(
+            hit,
+            highlight_terms,
+            file_icons,
+            is_zh,
+            cached_icon.is_some(),
+        );
+        if row.icon_data_uri.is_none() {
+            row.icon_data_uri = cached_icon;
+        }
+        let score = apply_frecency_bonus(base, &row, frecency, now_ms);
+        Some((
+            score,
+            idx,
+            LexicalItem {
+                key: cmp,
+                is_weak_path: is_weak,
+                value: (row, is_weak),
+            },
+        ))
+    };
+
+    let mut strong_name_entries = Vec::new();
+    let mut weak_path_entries = Vec::new();
+    for (idx, hit) in name_hits.into_iter().enumerate() {
+        if let Some(entry) = build_entry(idx, hit) {
+            if entry.2.is_weak_path {
+                weak_path_entries.push(entry);
+            } else {
+                strong_name_entries.push(entry);
+            }
+        }
+    }
+    strong_name_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    weak_path_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let name_items: Vec<LexicalItem<(ResultRow, bool)>> = strong_name_entries
+        .into_iter()
+        .chain(weak_path_entries)
+        .map(|(_, _, item)| item)
+        .collect();
+
+    let mut text_entries: Vec<RankedLexicalEntry> = text_hits
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, hit)| {
+            build_entry(idx, hit).map(|(score, i, mut item)| {
+                item.is_weak_path = false;
+                item.value.1 = false;
+                (score, i, item)
+            })
+        })
+        .collect();
+    text_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let text_items: Vec<LexicalItem<(ResultRow, bool)>> =
+        text_entries.into_iter().map(|(_, _, item)| item).collect();
+
+    let fused_files = fuse_lexical_lanes(
+        name_items,
+        text_items,
+        LexicalFusionOptions::new(true, file_limit),
+        |(existing, _), (text_row, _)| {
+            if existing.snippet.is_none() && text_row.snippet.is_some() {
+                existing.snippet = text_row.snippet;
+            }
+            if !existing.has_preview && text_row.has_preview {
+                existing.has_preview = true;
+            }
+            if existing.icon_data_uri.is_none() && text_row.icon_data_uri.is_some() {
+                existing.icon_data_uri = text_row.icon_data_uri;
+            }
+        },
+    );
+
+    let strong_count = strong_lexical_count(&fused_files, |(_, is_weak)| *is_weak);
+    let mut weak_path_keys = HashSet::new();
+    for (row, is_weak) in &fused_files {
+        if *is_weak && let Some(path) = row.path.as_deref() {
+            weak_path_keys.insert(normalize_cmp_path(path));
+        }
+    }
+
+    let mut rows = Vec::with_capacity(limit);
+    rows.extend(non_file_rows);
+    rows.extend(fused_files.into_iter().map(|(row, _)| row));
+    if let Some(nl) = trailing_nl {
+        rows.push(nl);
+    }
+
+    Lane2LexicalFusion {
+        rows,
+        weak_path_keys,
+        strong_lexical_count: strong_count,
+    }
+}
+
+/// Merge semantic hits into `merged_rows` up to `limit`, allowing semantic hits to displace
+/// trailing weak parent-path filler (`weak_path_keys`) without ever displacing strong names,
+/// body hits, or non-file rows. Returns `true` if `merged_rows` changed.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_semantic_hits_into_rows(
+    sem_hits: Vec<Hit>,
+    merged_rows: &mut Vec<ResultRow>,
+    weak_path_keys: &mut HashSet<String>,
+    seen_paths: &mut HashSet<String>,
+    seen_ids: &mut HashSet<String>,
+    highlight_terms: &[String],
+    file_icons: &FileIconCache,
+    is_zh: bool,
+    frecency: Option<&FrecencyStore>,
+    now_ms: u64,
+    limit: usize,
+) -> bool {
+    if limit == 0 || sem_hits.is_empty() {
+        return false;
+    }
+
+    let mut batch_seen = HashSet::with_capacity(sem_hits.len());
+    let mut candidates: Vec<(i32, usize, String, ResultRow, bool)> = Vec::new();
+    for (idx, hit) in sem_hits.into_iter().enumerate() {
+        let cmp = normalize_cmp_path(&hit.path);
+        if !batch_seen.insert(cmp.clone()) {
+            continue;
+        }
+        let promotes_weak = weak_path_keys.contains(&cmp);
+        if !promotes_weak && seen_paths.contains(&cmp) {
+            continue;
+        }
+        let row = hit_to_row_with_options(hit, highlight_terms, file_icons, is_zh, false);
+        if !promotes_weak && seen_ids.contains(&row.id) {
+            continue;
+        }
+        let score = apply_frecency_bonus(68, &row, frecency, now_ms);
+        candidates.push((score, idx, cmp, row, promotes_weak));
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let trailing_nl = merged_rows
+        .iter()
+        .position(|r| r.id == "ai:nl-suggest")
+        .map(|idx| merged_rows.remove(idx));
+    let effective_cap = limit.saturating_sub(usize::from(trailing_nl.is_some()));
+
+    let is_weak_row = |row: &ResultRow, weak_keys: &HashSet<String>| -> bool {
+        row.kind == ResultKind::File
+            && row
+                .path
+                .as_deref()
+                .map(normalize_cmp_path)
+                .is_some_and(|k| weak_keys.contains(&k))
+    };
+
+    let mut changed = false;
+    for (_, _, cmp, mut row, promotes_weak) in candidates {
+        if promotes_weak {
+            if let Some(old_idx) = merged_rows.iter().position(|r| {
+                r.kind == ResultKind::File
+                    && r.path.as_deref().map(normalize_cmp_path).as_deref() == Some(cmp.as_str())
+            }) {
+                let old = merged_rows.remove(old_idx);
+                if row.icon_data_uri.is_none() {
+                    row.icon_data_uri = old.icon_data_uri;
+                }
+            }
+            weak_path_keys.remove(&cmp);
+            let insert_idx = merged_rows
+                .iter()
+                .position(|r| is_weak_row(r, weak_path_keys))
+                .unwrap_or(merged_rows.len());
+            seen_paths.insert(cmp);
+            seen_ids.insert(row.id.clone());
+            merged_rows.insert(insert_idx, row);
+            changed = true;
+            continue;
+        }
+
+        if merged_rows.len() >= effective_cap {
+            if let Some(evict_idx) = merged_rows
+                .iter()
+                .rposition(|r| is_weak_row(r, weak_path_keys))
+            {
+                let evicted = merged_rows.remove(evict_idx);
+                if let Some(evicted_path) = evicted.path.as_deref() {
+                    let evicted_key = normalize_cmp_path(evicted_path);
+                    weak_path_keys.remove(&evicted_key);
+                    seen_paths.remove(&evicted_key);
+                }
+                seen_ids.remove(&evicted.id);
+            } else {
+                break;
+            }
+        }
+
+        let insert_idx = merged_rows
+            .iter()
+            .position(|r| is_weak_row(r, weak_path_keys))
+            .unwrap_or(merged_rows.len());
+        seen_paths.insert(cmp);
+        seen_ids.insert(row.id.clone());
+        merged_rows.insert(insert_idx, row);
+        changed = true;
+    }
+
+    if let Some(nl) = trailing_nl {
+        merged_rows.push(nl);
+    }
+    changed
 }
 
 pub(crate) fn plan_lane2_query(
@@ -213,6 +504,7 @@ pub(crate) fn plan_lane2_query(
                 return Some(Lane2FilePlan {
                     engine_query: String::new(),
                     highlight_terms: sub.split_whitespace().map(str::to_string).collect(),
+                    allow_name: false,
                     allow_text: false,
                     allow_semantic: false,
                     is_image_query: Some(sub.to_string()),
@@ -241,6 +533,7 @@ pub(crate) fn plan_lane2_query(
         return None;
     }
     let mode = parse_mode(state.mode.as_deref());
+    let allow_name = matches!(mode, Mode::Name | Mode::All);
     let allow_text = matches!(mode, Mode::Text | Mode::All);
     let allow_semantic = settings.gemma_semantic_enabled
         && !scoped_mode
@@ -252,6 +545,7 @@ pub(crate) fn plan_lane2_query(
     Some(Lane2FilePlan {
         engine_query,
         highlight_terms: file_query.highlight_terms(),
+        allow_name,
         allow_text,
         allow_semantic,
         is_image_query: None,
@@ -578,7 +872,7 @@ fn evaluate_search_core(
     }
 
     let mut seen_file_paths = HashSet::with_capacity(hits.len());
-    let lexical_hit_count = hits.len();
+    let lexical_hit_count = strong_lexical_count(&hits, |h| is_weak_path_match(&h.matched_by));
     for hit in hits {
         let cmp = normalize_cmp_path(&hit.path);
         seen_file_paths.insert(cmp.clone());
@@ -3246,7 +3540,7 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     merged
 }
 
-fn normalize_cmp_path(path: &str) -> String {
+pub(crate) fn normalize_cmp_path(path: &str) -> String {
     strip_windows_verbatim_prefix(&path.trim().replace('/', "\\"))
         .trim_end_matches('\\')
         .to_ascii_lowercase()
@@ -4698,6 +4992,259 @@ mod tests {
                 && r.title == "Visual Studio Code"
                 && r.path.as_deref() == Some(r"C:\Apps\Visual Studio Code.lnk")
         }));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lane2_qingsong_fusion_evicts_weak_paths_and_preserves_semantic_gate() {
+        let root = unique_temp_dir("qingsong-win-fusion");
+        let workspace = root.join("workspace");
+        let crowded = workspace.join("青松月报");
+        fs::create_dir_all(&crowded).unwrap();
+
+        for i in 0..70 {
+            fs::write(
+                crowded.join(format!("file_{i:02}.txt")),
+                format!("archive record {i}"),
+            )
+            .unwrap();
+        }
+        fs::write(
+            workspace.join("青松月报清单.txt"),
+            "本月青松月报清单，含交付明细。",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join("会议纪要.md"),
+            "# 会议纪要\n\n核对青松月报审校进度。\n",
+        )
+        .unwrap();
+
+        let db = root.join("index.sqlite");
+        scan(
+            &db,
+            &Scope {
+                roots: vec![workspace.clone()],
+                documents: true,
+                content_roots: Some(vec![workspace.clone()]),
+                ..Scope::default()
+            },
+        )
+        .unwrap();
+        lumen::index_content(&db, 200).unwrap();
+
+        let engine = EngineHandle::open(&db).unwrap();
+        let file_icons = FileIconCache::new();
+        let apps = AppCatalog::new(Vec::new());
+        let settings = WinSettings::default();
+        let rates = CurrencyRateSnapshot::fallback();
+        let snippets = SnippetLibrary::load(root.join("Snippets").join("snippets.json")).unwrap();
+        let clipboard = ClipboardHistoryStore::load(root.join("clipboard.json"), 50).unwrap();
+        let bookmarks = BookmarkLibrary::new(false);
+        let scripts = ScriptCatalog::default();
+
+        let services = SearchServices {
+            engine: &engine,
+            apps: &apps,
+            file_icons: &file_icons,
+            settings: &settings,
+            currency_rates: &rates,
+            snippets: &snippets,
+            clipboard: &clipboard,
+            bookmarks: &bookmarks,
+            scripts: &scripts,
+            captured_context: None,
+            resolved_locale: Some("zh-Hans"),
+        };
+
+        // Lane 1 (fast_lane_only = true) fills cap 24 with strong names + weak path filler.
+        let mut lane1_rows = evaluate_search_with_options(
+            &QueryState {
+                query: "青松月报".to_string(),
+                ..Default::default()
+            },
+            &services,
+            SearchEvalOptions {
+                cached_icons_only: true,
+                fast_lane_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(lane1_rows.len(), MAX_RESULTS);
+        assert!(
+            !lane1_rows.iter().any(|r| r.title == "会议纪要.md"),
+            "fast lane should not run text search"
+        );
+        // Simulate a hydrated icon on a Lane 1 row and an Ask AI trailing row to verify preservation.
+        if let Some(list_row) = lane1_rows
+            .iter_mut()
+            .find(|r| r.title == "青松月报清单.txt")
+        {
+            list_row.icon_data_uri = Some("data:image/png;base64,CACHED".to_string());
+        }
+        lane1_rows.pop();
+        lane1_rows.push(ResultRow {
+            id: "ai:nl-suggest".to_string(),
+            title: "问 AI：青松月报".to_string(),
+            subtitle: "按 Enter 提问".to_string(),
+            path: Some("青松月报".to_string()),
+            kind: ResultKind::QuickAnswer,
+            availability: None,
+            category_badge: Some("AI".to_string()),
+            icon_data_uri: None,
+            symbol: Some("quick_answer".to_string()),
+            snippet: None,
+            has_preview: false,
+            highlight_ranges: Vec::new(),
+        });
+
+        let name_hits = engine.search("青松月报", Mode::Name, MAX_RESULTS).unwrap();
+        let text_hits = engine
+            .search_lane_slow("青松月报", Mode::Text, MAX_RESULTS)
+            .unwrap();
+
+        let fused = fuse_lane2_lexical_rows(
+            lane1_rows,
+            name_hits,
+            text_hits,
+            &["青松月报".to_string()],
+            &file_icons,
+            true,
+            None,
+            0,
+            MAX_RESULTS,
+        );
+
+        assert_eq!(fused.rows.len(), MAX_RESULTS);
+        assert_eq!(fused.rows.last().unwrap().id, "ai:nl-suggest");
+        // Strong count counts ONLY strong names + body hits (never weak path filler -> < 5).
+        assert!(
+            fused.strong_lexical_count < 5,
+            "weak path filler must not inflate strong_lexical_count: {}",
+            fused.strong_lexical_count
+        );
+        assert!(!fused.weak_path_keys.is_empty());
+
+        let strong_pos = fused
+            .rows
+            .iter()
+            .position(|r| r.title == "青松月报清单.txt")
+            .expect("missing 青松月报清单.txt");
+        let body_pos = fused
+            .rows
+            .iter()
+            .position(|r| r.title == "会议纪要.md")
+            .expect("body hit 会议纪要.md must evict weak path filler at cap 24");
+        let first_weak_pos = fused
+            .rows
+            .iter()
+            .position(|r| {
+                r.path
+                    .as_deref()
+                    .map(normalize_cmp_path)
+                    .is_some_and(|k| fused.weak_path_keys.contains(&k))
+            })
+            .expect("expected trailing weak path filler");
+
+        assert!(strong_pos < body_pos);
+        assert!(body_pos < first_weak_pos);
+        // Evidence merge + cached icon preservation on dual-matched strong name hit.
+        assert!(
+            fused.rows[strong_pos]
+                .snippet
+                .as_deref()
+                .is_some_and(|s| s.contains("青松月报"))
+        );
+        assert!(fused.rows[strong_pos].has_preview);
+        assert_eq!(
+            fused.rows[strong_pos].icon_data_uri.as_deref(),
+            Some("data:image/png;base64,CACHED")
+        );
+
+        // Semantic arrival displaces weak path filler at cap 24 without displacing strong/body/AI rows.
+        let mut merged_rows = fused.rows;
+        let mut weak_keys = fused.weak_path_keys;
+        let mut seen_paths: HashSet<String> = merged_rows
+            .iter()
+            .filter_map(|r| r.path.as_deref())
+            .map(normalize_cmp_path)
+            .collect();
+        let mut seen_ids: HashSet<String> = merged_rows.iter().map(|r| r.id.clone()).collect();
+        let sem_hit = Hit {
+            path: workspace.join("年度规划.md").to_string_lossy().into_owned(),
+            name: "年度规划.md".to_string(),
+            kind: "file".to_string(),
+            availability: "local".to_string(),
+            matched_by: "semantic_candidate".to_string(),
+            snippet: Some("相关月度复盘规划".to_string()),
+            document_stamp: None,
+            pdf_page: None,
+            score: Some(0.82),
+        };
+
+        let changed = merge_semantic_hits_into_rows(
+            vec![sem_hit],
+            &mut merged_rows,
+            &mut weak_keys,
+            &mut seen_paths,
+            &mut seen_ids,
+            &["青松月报".to_string()],
+            &file_icons,
+            true,
+            None,
+            0,
+            MAX_RESULTS,
+        );
+        assert!(changed);
+        assert_eq!(merged_rows.len(), MAX_RESULTS);
+        assert_eq!(merged_rows.last().unwrap().id, "ai:nl-suggest");
+        let sem_pos = merged_rows
+            .iter()
+            .position(|r| r.title == "年度规划.md")
+            .expect("semantic hit should displace a weak path row");
+        let new_weak_pos = merged_rows
+            .iter()
+            .position(|r| {
+                r.path
+                    .as_deref()
+                    .map(normalize_cmp_path)
+                    .is_some_and(|k| weak_keys.contains(&k))
+            })
+            .expect("remaining weak paths should still trail semantic hit");
+        assert!(body_pos < sem_pos && sem_pos < new_weak_pos);
+
+        // When no weak path rows remain at cap 24, semantic hits must NOT displace strong rows.
+        weak_keys.clear();
+        let extra_sem = Hit {
+            path: workspace
+                .join("不会覆盖强命中.md")
+                .to_string_lossy()
+                .into_owned(),
+            name: "不会覆盖强命中.md".to_string(),
+            kind: "file".to_string(),
+            availability: "local".to_string(),
+            matched_by: "semantic_candidate".to_string(),
+            snippet: Some("extra".to_string()),
+            document_stamp: None,
+            pdf_page: None,
+            score: Some(0.75),
+        };
+        let changed_when_full = merge_semantic_hits_into_rows(
+            vec![extra_sem],
+            &mut merged_rows,
+            &mut weak_keys,
+            &mut seen_paths,
+            &mut seen_ids,
+            &["青松月报".to_string()],
+            &file_icons,
+            true,
+            None,
+            0,
+            MAX_RESULTS,
+        );
+        assert!(!changed_when_full);
+        assert!(!merged_rows.iter().any(|r| r.title == "不会覆盖强命中.md"));
 
         let _ = fs::remove_dir_all(&root);
     }

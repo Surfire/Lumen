@@ -1169,6 +1169,52 @@ final class Launcher: ObservableObject {
         search(revision: current, watchRefresh: keepAction)
     }
 
+    /// Rank each lexical tier with frecency and delegate dedup, evidence merging, tier ordering
+    /// (`strong names -> body hits -> optional weak paths`), and truncation to shared Rust
+    /// `lumen_fuse_lexical_lanes_json`.
+    func fuseLexicalHits(
+        nameHits: [SearchHit],
+        bodyHits: [SearchHit],
+        query: String,
+        includeWeakPaths: Bool,
+        limit: Int = 60
+    ) -> [SearchHit] {
+        guard limit > 0, (!nameHits.isEmpty || !bodyHits.isEmpty) else { return [] }
+        let strongNames = frecency.rankFiles(nameHits.filter { $0.matched_by != "path" }, query: query)
+        let weakPaths = includeWeakPaths
+            ? frecency.rankFiles(nameHits.filter { $0.matched_by == "path" }, query: query)
+            : []
+        let rankedNames = strongNames + weakPaths
+        let rankedBody = frecency.rankFiles(bodyHits, query: query)
+        guard let order = LauncherEngine.fuseLexicalOrder(
+            nameHits: rankedNames,
+            textHits: rankedBody,
+            includeWeakPaths: includeWeakPaths,
+            limit: limit
+        ) else {
+            return []
+        }
+        var fused: [SearchHit] = []
+        fused.reserveCapacity(order.items.count)
+        for item in order.items {
+            switch item.source {
+            case "name":
+                guard item.index < rankedNames.count else { continue }
+                var hit = rankedNames[item.index]
+                if let textIndex = item.merged_text_index, textIndex < rankedBody.count {
+                    hit = hit.mergingEvidence(from: rankedBody[textIndex])
+                }
+                fused.append(hit)
+            case "text":
+                guard item.index < rankedBody.count else { continue }
+                fused.append(rankedBody[item.index])
+            default:
+                continue
+            }
+        }
+        return fused
+    }
+
     private func search(revision: UInt64, watchRefresh: Bool) {
         let term = query
         if let imageProjector {
@@ -1199,13 +1245,15 @@ final class Launcher: ObservableObject {
             // They remain nonactionable until refreshed, and watch independently drops a stale stamp.
             guard complete || !keepStablePreviewRows else { return }
             let nameHits = (try? names?.get()) ?? []
-            let strongNames = nameHits.filter { $0.matched_by != "path" }
             let bodyHits = (try? text?.get()) ?? []
             // Keep provisional path filler below body hits and out of the first result update.
-            let weakPaths = complete ? nameHits.filter { $0.matched_by == "path" } : []
-            var seen = Set<String>()
-            let ranked = [strongNames, bodyHits, weakPaths].flatMap { self.frecency.rankFiles($0, query: context.raw) }
-            let lexical = Array(ranked.filter { seen.insert($0.path).inserted }.prefix(60))
+            let lexical = self.fuseLexicalHits(
+                nameHits: nameHits,
+                bodyHits: bodyHits,
+                query: context.raw,
+                includeWeakPaths: complete,
+                limit: 60
+            )
             guard complete || !lexical.isEmpty else { return }
             self.presentedQuery = term
             self.presentedScope = scope
@@ -2543,12 +2591,14 @@ final class Launcher: ObservableObject {
                 return
             }
             let nameHits = (try? names?.get()) ?? []
-            let strongNames = nameHits.filter { $0.matched_by != "path" }
             let bodyHits = (try? text?.get()) ?? []
-            let weakPaths = nameHits.filter { $0.matched_by == "path" }
-            var seen = Set<String>()
-            let ranked = [strongNames, bodyHits, weakPaths].flatMap { self.frecency.rankFiles($0, query: context.raw) }
-            let lexical = Array(ranked.filter { seen.insert($0.path).inserted }.prefix(60))
+            let lexical = self.fuseLexicalHits(
+                nameHits: nameHits,
+                bodyHits: bodyHits,
+                query: context.raw,
+                includeWeakPaths: true,
+                limit: 60
+            )
             let candidateKind = self.relatedSearchKind(directCount: lexical.count)
             let relatedKind: RelatedSearchKind? = candidateKind.flatMap { kind in
                 (!self.requiresTextModel(for: kind) || self.localModelState == .ready) ? kind : nil

@@ -3862,6 +3862,7 @@ mod tests {
             while !stop_clone.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = vec![0u8; 64 * 1024];
                         let mut n = 0usize;
@@ -4320,6 +4321,7 @@ mod tests {
             while !stop_clone.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = vec![0u8; 64 * 1024];
                         let mut n = 0usize;

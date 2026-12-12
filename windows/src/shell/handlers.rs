@@ -807,7 +807,7 @@ impl HostCore {
             clipboard: &self.clipboard,
             bookmarks: &self.bookmarks,
             scripts: &self.scripts,
-            captured_context: self.captured_context.as_ref(),
+            captured_context: self.captured_context.as_deref(),
             resolved_locale: Some(self.locale.as_str()),
         };
         let mut rows = evaluate_search_with_options(
@@ -1003,7 +1003,7 @@ impl HostCore {
             let p = PathBuf::from(&folder.path);
             if !alias.is_empty() && !self.settings.folder_aliases.contains_key(&alias) && p.exists()
             {
-                self.settings.folder_aliases.insert(alias, p);
+                self.settings_mut().folder_aliases.insert(alias, p);
                 imported_aliases += 1;
             } else {
                 skipped += 1;
@@ -1048,7 +1048,7 @@ impl HostCore {
                 continue;
             }
             if self
-                .settings
+                .settings_mut()
                 .upsert_custom_quicklink(None, &ql.name, &keyword, &url_template, false)
                 .is_ok()
             {
@@ -1194,7 +1194,7 @@ impl HostCore {
         url_template: String,
         pinned: bool,
     ) -> Vec<HostEffect> {
-        match self.settings.upsert_custom_quicklink(
+        match self.settings_mut().upsert_custom_quicklink(
             id.as_deref(),
             &name,
             &keyword,
@@ -1221,7 +1221,7 @@ impl HostCore {
     }
 
     pub(super) fn handle_delete_custom_quicklink(&mut self, id: &str) -> Vec<HostEffect> {
-        if self.settings.delete_custom_quicklink(id) {
+        if self.settings_mut().delete_custom_quicklink(id) {
             let mut effects = self.persist_settings();
             self.refresh_results();
             effects.push(self.state_update_effect());
@@ -1238,7 +1238,7 @@ impl HostCore {
     }
 
     pub(super) fn handle_toggle_custom_quicklink_pin(&mut self, id: &str) -> Vec<HostEffect> {
-        match self.settings.toggle_custom_quicklink_pin(id) {
+        match self.settings_mut().toggle_custom_quicklink_pin(id) {
             Some(pinned) => {
                 let mut effects = self.persist_settings();
                 self.refresh_results();
@@ -1259,7 +1259,7 @@ impl HostCore {
     }
 
     pub(super) fn handle_unpin_app(&mut self, path: &str) -> Vec<HostEffect> {
-        if self.settings.unpin_app(Path::new(path)) {
+        if self.settings_mut().unpin_app(Path::new(path)) {
             let mut effects = self.persist_settings();
             self.refresh_results();
             effects.push(self.state_update_effect());
@@ -1458,7 +1458,7 @@ impl HostCore {
                 self.clipboard.clear_all();
                 self.mark_clipboard_consumed_or_stripped();
                 if matches!(
-                    self.captured_context,
+                    self.captured_context.as_deref(),
                     Some(CapturedContext::ClipboardText { .. })
                 ) {
                     self.captured_context = None;
@@ -1548,7 +1548,7 @@ impl HostCore {
         if let Err(err) = validate_endpoint(&base_url) {
             return vec![toast_error(err.to_string())];
         }
-        let saved = self.settings.upsert_ai_provider(
+        let saved = self.settings_mut().upsert_ai_provider(
             id.as_deref(),
             &name,
             &base_url,
@@ -1645,7 +1645,7 @@ impl HostCore {
         let resolved_text = if !trimmed.is_empty() {
             if !is_tr
                 && let Some(CapturedContext::SelectedText { text: sel, .. }) =
-                    self.captured_context.as_ref()
+                    self.captured_context.as_deref()
             {
                 let sel_trimmed = sel.trim();
                 if !sel_trimmed.is_empty()
@@ -1770,7 +1770,7 @@ impl HostCore {
 
         let (grounded_context, citations, rag_notice) = if !is_tr {
             let scope_dir = self.scope_stack.last().map(|s| PathBuf::from(&s.path));
-            let selected_files: Vec<PathBuf> = match self.captured_context.as_ref() {
+            let selected_files: Vec<PathBuf> = match self.captured_context.as_deref() {
                 Some(CapturedContext::SelectedFiles { paths, .. }) => {
                     paths.iter().map(PathBuf::from).collect()
                 }
@@ -1992,7 +1992,7 @@ impl HostCore {
                 // Auto-enable and kick off initial local semantic/image indexing right after
                 // verified download so one-click setup requires zero follow-up configuration.
                 let was_enabled = self.settings.gemma_semantic_enabled;
-                self.settings.gemma_semantic_enabled = true;
+                self.settings_mut().gemma_semantic_enabled = true;
                 self.sync_engine_embedding_config();
                 if !was_enabled {
                     effects.extend(self.persist_settings());

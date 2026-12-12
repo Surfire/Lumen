@@ -2710,6 +2710,182 @@ func testLauncherSemVerAndUpdaterComparison(rng: inout SplitMix64) throws {
     }
 }
 
+@MainActor
+private func testAgentMarkdownStreamingAndTimings() throws {
+    // Helper to compare structural block equality ignoring stable ID offsets (though IDs should also match).
+    func stripIDs(_ blocks: [AgentMarkdownBlock]) -> [AgentMarkdownBlock] {
+        blocks.map { block in
+            switch block {
+            case .heading(_, let level, let text): return .heading(id: 0, level: level, text: text)
+            case .paragraph(_, let text): return .paragraph(id: 0, text: text)
+            case .bulletList(_, let items):
+                return .bulletList(id: 0, items: items.map { AgentMarkdownListItem(id: 0, marker: $0.marker, indent: $0.indent, text: $0.text) })
+            case .orderedList(_, let items):
+                return .orderedList(id: 0, items: items.map { AgentMarkdownListItem(id: 0, marker: $0.marker, indent: $0.indent, text: $0.text) })
+            case .table(_, let headers, let rows): return .table(id: 0, headers: headers, rows: rows)
+            case .codeBlock(_, let language, let code): return .codeBlock(id: 0, language: language, code: code)
+            case .blockquote(_, let text): return .blockquote(id: 0, text: text)
+            case .divider(_): return .divider(id: 0)
+            }
+        }
+    }
+
+    func makeChunks(_ text: String, step: Int) -> [String] {
+        var chunks: [String] = []
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let next = text.index(idx, offsetBy: step, limitedBy: text.endIndex) ?? text.endIndex
+            chunks.append(String(text[..<next]))
+            idx = next
+        }
+        return chunks
+    }
+
+    // Build 4 realistic streaming workloads.
+    var longCodeLines = ["# Code Architecture", "", "Here is the generated implementation:", "", "```swift"]
+    for i in 0..<120 {
+        longCodeLines.append("func computeStep_\(i)(input: Int) -> Int { return (input &* \(i + 3)) ^ 0x5A }")
+    }
+    longCodeLines.append("```")
+    longCodeLines.append("")
+    longCodeLines.append("Summary complete.")
+    let workloadLongCode = longCodeLines.joined(separator: "\n")
+
+    var longParagraph = "## Deep Dive\n\n"
+    for i in 0..<40 {
+        longParagraph += "Sentence \(i) explains **incremental** `UTF-8` caching with *zero* unnecessary scans and [ref \(i)](https://example.com/\(i)). "
+    }
+
+    var wideTableLines = [
+        "## Benchmark Matrix",
+        "",
+        "| Metric | Platform | Corpus | p50 | p95 | p99 | RSS | Notes |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for i in 0..<25 {
+        wideTableLines.append("| Query `q\(i)` | macOS arm64 | 1,667,692 | `0.\(30 + i) ms` | `0.\(60 + i) ms` | `1.\(10 + i) ms` | 144.7 MiB | **verified** run #\(i) |")
+    }
+    let workloadWideTable = wideTableLines.joined(separator: "\n")
+
+    var multiBlockParts: [String] = ["# Complete Analysis", ""]
+    for sec in 1...6 {
+        multiBlockParts.append("## Section \(sec): Overview")
+        multiBlockParts.append("This paragraph covers **phase \(sec)** with `inline_code_\(sec)` and details.")
+        multiBlockParts.append("")
+        multiBlockParts.append("- First bullet for section \(sec) with `fast_path`")
+        multiBlockParts.append("- Second bullet for section \(sec) with *emphasis*")
+        multiBlockParts.append("")
+        multiBlockParts.append("1. Ordered step one in section \(sec)")
+        multiBlockParts.append("2. Ordered step two in section \(sec)")
+        multiBlockParts.append("")
+        multiBlockParts.append("> Blockquote note for section \(sec): keep frozen prefixes immutable.")
+        multiBlockParts.append("")
+        multiBlockParts.append("```rust\nfn step_\(sec)(x: usize) -> usize { x + \(sec) }\n```")
+        multiBlockParts.append("")
+        multiBlockParts.append("---")
+        multiBlockParts.append("")
+    }
+    let workloadMultiBlock = multiBlockParts.joined(separator: "\n")
+
+    let workloads: [(name: String, text: String, chunkStep: Int)] = [
+        ("long_fenced_code", workloadLongCode, 28),
+        ("long_single_paragraph", longParagraph, 18),
+        ("wide_table", workloadWideTable, 24),
+        ("normal_multi_block", workloadMultiBlock, 16),
+    ]
+
+    let cache = AgentMarkdownBlockCache.shared
+    for (name, fullText, step) in workloads {
+        cache.resetForTesting()
+        let frames = makeChunks(fullText, step: step)
+        var durationsUs: [Double] = []
+        durationsUs.reserveCapacity(frames.count)
+        var lastSnapshot: AgentMarkdownSnapshot?
+
+        for frame in frames {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let snap = cache.snapshot(for: frame)
+            let dtUs = (CFAbsoluteTimeGetCurrent() - t0) * 1_000_000.0
+            durationsUs.append(dtUs)
+            lastSnapshot = snap
+        }
+
+        let expected = AgentMarkdownParser.parse(fullText, startID: 0).blocks
+        let actual = lastSnapshot?.allBlocks ?? []
+        try propCheck(
+            stripIDs(actual) == stripIDs(expected),
+            "Streaming parity failed for workload \(name): got \(actual.count) blocks vs expected \(expected.count)"
+        )
+
+        let sorted = durationsUs.sorted()
+        let p50 = sorted[sorted.count / 2]
+        let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))]
+        print(String(
+            format: "  [MD-STREAM] %-22s frames=%3d  p50=%7.1f us  p95=%7.1f us",
+            (name as NSString).utf8String!,
+            frames.count,
+            p50,
+            p95
+        ))
+    }
+
+    // Multi-pane bounded LRU (4 entries): alternating 3 streaming panes must keep frozenVersion stable.
+    cache.resetForTesting()
+    var paneA = "# Pane A\n\nFrozen A.\n\nActive A"
+    var paneB = "# Pane B\n\nFrozen B.\n\nActive B"
+    var paneC = "# Pane C\n\nFrozen C.\n\nActive C"
+    let vA0 = cache.snapshot(for: paneA).frozenVersion
+    let vB0 = cache.snapshot(for: paneB).frozenVersion
+    let vC0 = cache.snapshot(for: paneC).frozenVersion
+    for i in 1...10 {
+        paneA += " a\(i)"
+        paneB += " b\(i)"
+        paneC += " c\(i)"
+        let sA = cache.snapshot(for: paneA)
+        let sB = cache.snapshot(for: paneB)
+        let sC = cache.snapshot(for: paneC)
+        try propCheck(sA.frozenVersion == vA0, "Pane A frozenVersion thrashed on round \(i)")
+        try propCheck(sB.frozenVersion == vB0, "Pane B frozenVersion thrashed on round \(i)")
+        try propCheck(sC.frozenVersion == vC0, "Pane C frozenVersion thrashed on round \(i)")
+    }
+
+    // Mutating a byte inside the frozen prefix must fall back cleanly to exact full-parse parity.
+    let editedA = paneA.replacingOccurrences(of: "Pane A", with: "Pane X")
+    let editedSnap = cache.snapshot(for: editedA)
+    let editedExpected = AgentMarkdownParser.parse(editedA, startID: 0).blocks
+    try propCheck(
+        stripIDs(editedSnap.allBlocks) == stripIDs(editedExpected),
+        "Edited frozen prefix must produce exact parity with full parse"
+    )
+
+    // Appending CRLF must normalize cleanly with exact parity.
+    let crlfAppend = paneB + "\r\n\r\nTrailing **CRLF** paragraph"
+    let crlfSnap = cache.snapshot(for: crlfAppend)
+    let crlfNorm = crlfAppend.replacingOccurrences(of: "\r\n", with: "\n")
+    let crlfExpected = AgentMarkdownParser.parse(crlfNorm, startID: 0).blocks
+    try propCheck(
+        stripIDs(crlfSnap.allBlocks) == stripIDs(crlfExpected),
+        "CRLF streaming append must normalize cleanly with full-parse parity"
+    )
+
+    // Inline Markdown cache: streaming active partials (`cacheResult: false`) must NOT pollute cache.
+    let inlineCache = AgentInlineMarkdownCache.shared
+    inlineCache.resetForTesting()
+    _ = inlineCache.attributed(for: "Frozen **paragraph** with `code`.", cacheResult: true)
+    try propCheck(inlineCache.entryCount == 1, "Expected 1 cached frozen inline entry, got \(inlineCache.entryCount)")
+    var partial = "Streaming **partial"
+    for i in 0..<100 {
+        partial += " tok\(i)"
+        _ = inlineCache.attributed(for: partial, cacheResult: false)
+    }
+    try propCheck(
+        inlineCache.entryCount == 1,
+        "Streaming active partials polluted AgentInlineMarkdownCache: count=\(inlineCache.entryCount)"
+    )
+    _ = inlineCache.attributed(for: "Second frozen item", cacheResult: true)
+    try propCheck(inlineCache.entryCount == 2, "Expected 2 cached frozen inline entries, got \(inlineCache.entryCount)")
+}
+
 // MARK: - Entry Point
 
 @main
@@ -2776,6 +2952,9 @@ struct SwiftPropertyRunner {
         }
         try runSuite("LauncherUpdater SemVer 2.0.0 & Prerelease Comparison") {
             try testLauncherSemVerAndUpdaterComparison(rng: &rng)
+        }
+        try runSuite("AgentMarkdownView Streaming Parity, Cache Hygiene & 4-Workload Timings") {
+            try testAgentMarkdownStreamingAndTimings()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

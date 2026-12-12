@@ -234,10 +234,10 @@ pub enum HostEffect {
         generation: u64,
         state: QueryState,
         lane1_rows: Vec<ResultRow>,
-        settings: WinSettings,
-        captured_context: Option<CapturedContext>,
+        settings: Arc<WinSettings>,
+        captured_context: Option<Arc<CapturedContext>>,
         locale: String,
-        frecency: FrecencyStore,
+        frecency: Arc<FrecencyStore>,
         now_ms: u64,
     },
     StartPreviewRender {

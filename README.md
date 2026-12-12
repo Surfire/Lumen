@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>macOS 与 Windows 统一原生极速搜索 + 个人 AI 助手（v0.11.0）—— 毫秒全盘秒搜、本地文件 RAG 与可控 Agent，全免费开源。</strong><br>
-  共享自研 Rust 毫秒级增量与 <code>mmap</code> 零拷贝索引核，把 <code>&lt;5ms</code> 瞬开面板、满血 <code>CoarseIvf</code> ANN 混合语义检索、内置 <code>ai</code> 个人助手（L0 直调加固/记忆/技能/持久 MCP 池/审批 Diff）、Windows 单键 <code>Win</code> 唤醒与资源管理器空格 QuickLook、以及防回滚验签更新，塞进一个零订阅的原生热键里。
+  共享自研 Rust 毫秒级增量与 <code>mmap</code> 零拷贝索引核，把零阻塞热键唤起、满血 <code>CoarseIvf</code> ANN 混合语义检索、内置 <code>ai</code> 个人助手（L0 直调加固/记忆/技能/持久 MCP 池/审批 Diff）、Windows 单键 <code>Win</code> 唤醒与资源管理器空格 QuickLook、以及防回滚验签更新，塞进一个零订阅的原生热键里。
 </p>
 
 <p align="center">
@@ -107,8 +107,8 @@
 
 ## 六大核心痛点一次搞定
 
-### 01 · 全盘百万文件秒搜、mmap 冷启与 `<5ms` 瞬开（v0.11.0 双端提速与加固）
-- **167 万实盘 ~1 ms、`mmap` 零拷贝冷启与 `0.13–0.29 ms` 增量热更新**：自研 Rust 共享核心（`lumen-domain`/`lumen-net`/`lumen-preview`）新增只读 `mmap` 平面缓存（`<db>-names.soa`，CRC32 + `scope_hash` 校验）、SQLite `item_delta` 增量热补丁（`disk_fallbacks == 0`）、常驻 `SearchPool`、驼峰/下划线缩写与 1 字符拼写容错，并接通双端二进制 FFI（热路径提速 **2.51×**）与 `<5ms` 零阻塞热键瞬开。`8gb` 档 50 万文件仅占 **70.1 MiB**（macOS, p50 **0.36 ms**）/ **42.6 MiB**（Windows, p50 **0.93 ms**），167 万真实磁盘文件仅占 **144.7 MiB**、拼音首字母 **0.79 ms**。
+### 01 · 全盘百万文件秒搜、mmap 冷启与非阻塞热键唤起（v0.11.0 双端提速与加固）
+- **167 万实盘 ~1 ms、`mmap` 零拷贝冷启与 `0.13–0.29 ms` 增量热更新**：自研 Rust 共享核心（`lumen-domain`/`lumen-net`/`lumen-preview`）新增只读 `mmap` 平面缓存（`<db>-names.soa`，CRC32 + `scope_hash` 校验）、SQLite `item_delta` 增量热补丁（`disk_fallbacks == 0`）、常驻 `SearchPool`、驼峰/下划线缩写与 1 字符拼写容错，并接通双端二进制 FFI（热路径提速 **2.51×**）与零阻塞热键唤起（`ShowWindow` / `orderFront` 前零同步 UIA/COM 探测；冷/热/休眠恢复 GUI 首帧唤起按 [基准协议](docs/BENCHMARK.md) 单独度量，热态目标 `p95 ≤ 100 ms`）。`8gb` 档 50 万文件仅占 **70.1 MiB**（macOS 引擎内存态 p50 **0.36 ms**）/ **42.6 MiB**（Windows 引擎内存态 p50 **0.93 ms**），167 万真实磁盘文件仅占 **144.7 MiB**、引擎拼音首字母检索 **0.79 ms**。
 - **亚毫秒结构化过滤与天生懂中文**：零额外 `stat` 采集文件大小，支持 `s:>50mb` / `m:today` / `m:week` 内存态过滤（p50 **0.28–0.42 ms**）及悬浮补全条；开箱支持全拼、首字母与 `vsc` / `wx` / `ps` 缩写，本地不可逆哈希记住你的常用文件。
 - **看啥不用打开就能精读**：双端按 **`⌘Y` / `Ctrl+Y`** 开面板内嵌预览，按 **`空格`** 弹自适应独立浮窗——离线秒开 Markdown（含本地插图与深浅图，外链零转圈）、无锁防抖 Word/RTF（长文档高速连切零空白卡顿）、多工作表 Excel（自动跳到匹配 Sheet）、源码与 PDF（macOS 命中页琥珀色高亮 / Windows **连续滚动可缩放多页渲染**）；Windows 还额外内置**文件资源管理器空格 QuickLook**（支持图片、视频流、网页、Office 与 PDF，设置页可一键开关）。
 - **双端统一原生外壳与 8 语全球化**：macOS 采用 `AppKit / SwiftUI` + `FSEvents`；Windows 11/10 采用 `Win32 + WebView2` + `ReadDirectoryChangesW`（默认自动启用零 UAC 的 NTFS MFT 加速，附便携版 `portable.flag`）。双端完整支持 **English / 简体中文 / 繁體中文 / 日本語 / 한국어 / Français / Deutsch / Español** 8 种母语界面与 8 语自动匹配安装器。
@@ -197,7 +197,7 @@
 
 ## 实测性能表现
 
-> **可复现基准说明**：以下数据均在 Apple Silicon（M5 Max · 128 GiB）与 Windows 11（Ryzen 7 5800X · 64 GiB · RTX 4070 Ti SUPER）实机通过仓库公开基准脚本测量。详见 [v0.9 多档低内存矩阵](benchmarks/v0.9-matrix.md)、[基准协议](docs/BENCHMARK.md)、[Spotlight 对照报告](benchmarks/v0.5.1-spotlight.md) 与 [百万文件基线](benchmarks/v0.4-baseline.md)。
+> **可复现基准说明**：以下数据均在 Apple Silicon（M5 Max · 128 GiB）与 Windows 11（Ryzen 7 5800X · 64 GiB · RTX 4070 Ti SUPER）实机通过仓库公开基准脚本测量。按 [基准协议](docs/BENCHMARK.md) 严格分层计时：① **引擎内存态文件名检索**（查询进入热索引 → 有序 Top-K 就绪，即下表 `0.36–0.93 ms`）；② **热键非阻塞 UI 派发**（回调进入主线程 → `ShowWindow`/`orderFront` 返回，不含同步 UIA/COM）；③ **GUI 首帧唤起**（热键按下 → 冷启/热态/休眠恢复首帧可交互渲染，热态发布门槛 `p95 ≤ 100 ms`）；④ **输入到首批可操作结果**（最后有效输入 → 首帧渲染含正确结果）。详见 [v0.9 多档低内存矩阵](benchmarks/v0.9-matrix.md)、[基准协议](docs/BENCHMARK.md)、[Spotlight 对照报告](benchmarks/v0.5.1-spotlight.md) 与 [百万文件基线](benchmarks/v0.4-baseline.md)。
 >
 > **8GB / 16GB / 24GB 机型内存说明**：v0.9 新增 `Low (<=10 GiB)` / `Balanced` / `High` 三档自适应预算——仅使用核心搜索、Quick Switch、预览与短语时无需加载任何 AI 模型，**8GB 档 50 万文件实测仅占 70.1 MiB（macOS）/ 42.6 MiB（Windows）**，167 万真实文件仅占 **144.7 MiB**；开启可选离线语义与搜图后，向量缓存按物理内存档位自动封顶（8GB 档文本 64 MiB / 图像 32 MiB，16GB 档文本 256 MiB / 图像 128 MiB），闲置自动卸载内存且在电池/低电量模式下自动静音降耗。
 

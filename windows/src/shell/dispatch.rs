@@ -100,7 +100,7 @@ impl HostCore {
                 vec![self.state_update_effect(), HostEffect::ResizePanel]
             }
             UiToHost::SetDefaultFileAction { action } => {
-                self.settings.set_default_file_action(action);
+                self.settings_mut().set_default_file_action(action);
                 let mut effects = self.persist_settings();
                 effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
@@ -110,7 +110,10 @@ impl HostCore {
                 effects
             }
             UiToHost::SetFolderAlias { alias, path } => {
-                if !self.settings.set_folder_alias(&alias, PathBuf::from(&path)) {
+                if !self
+                    .settings_mut()
+                    .set_folder_alias(&alias, PathBuf::from(&path))
+                {
                     return vec![toast_error(self.t(
                         "文件夹别名不能为空或包含空格",
                         "Folder alias cannot be empty or contain spaces",
@@ -130,7 +133,7 @@ impl HostCore {
             }
             UiToHost::RemoveFolderAlias { alias } => {
                 let normalized = alias.trim().trim_start_matches('@').to_ascii_lowercase();
-                self.settings.remove_folder_alias(&alias);
+                self.settings_mut().remove_folder_alias(&alias);
                 let mut effects = self.persist_settings();
                 self.refresh_results();
                 effects.push(self.state_update_effect());
@@ -157,7 +160,7 @@ impl HostCore {
                     return vec![toast_error(msg), self.settings_snapshot_effect()];
                 }
                 self.hotkey_recording = false;
-                self.settings.hotkey = candidate;
+                self.settings_mut().hotkey = candidate;
                 self.hotkey_status = HotKeyStatus {
                     active: false,
                     shortcut: self.settings.hotkey.format_shortcut(),
@@ -231,7 +234,7 @@ impl HostCore {
                 vec![self.state_update_effect(), HostEffect::ResizePanel]
             }
             UiToHost::SetThemeMode { mode } => {
-                self.settings.set_theme_mode(&mode);
+                self.settings_mut().set_theme_mode(&mode);
                 let dark = self.effective_dark_mode();
                 let mut effects = self.persist_settings();
                 effects.push(HostEffect::UpdateTheme(dark));
@@ -241,7 +244,7 @@ impl HostCore {
             }
             UiToHost::SetLocale { locale } => {
                 let clean = crate::i18n::normalize_setting(locale.as_deref());
-                self.settings.locale = clean.clone();
+                self.settings_mut().locale = clean.clone();
                 self.locale = if clean.is_none() && !self.system_locale.trim().is_empty() {
                     self.system_locale.clone()
                 } else {
@@ -260,7 +263,7 @@ impl HostCore {
                 effects
             }
             UiToHost::SetShowRecentFiles { enabled } => {
-                self.settings.show_recent_files = enabled;
+                self.settings_mut().show_recent_files = enabled;
                 let mut effects = self.persist_settings();
                 self.refresh_results();
                 effects.push(self.state_update_effect());
@@ -302,7 +305,7 @@ impl HostCore {
                 }
             },
             UiToHost::SetClipboardConfig { enabled, limit } => {
-                self.settings.set_clipboard_config(enabled, limit);
+                self.settings_mut().set_clipboard_config(enabled, limit);
                 let before_len = self.clipboard.items.len();
                 self.clipboard.set_limit(self.settings.clipboard_limit);
                 if self.clipboard.items.len() != before_len {
@@ -319,13 +322,14 @@ impl HostCore {
                 keep_enabled,
                 clear_history,
             } => {
-                self.settings.resolve_clipboard_migration(keep_enabled);
+                self.settings_mut()
+                    .resolve_clipboard_migration(keep_enabled);
                 let mut effects = Vec::new();
                 if clear_history {
                     let removed = self.clipboard.clear_all();
                     self.mark_clipboard_consumed_or_stripped();
                     if matches!(
-                        self.captured_context,
+                        self.captured_context.as_deref(),
                         Some(CapturedContext::ClipboardText { .. })
                     ) {
                         self.captured_context = None;
@@ -359,10 +363,10 @@ impl HostCore {
             }
             UiToHost::ClipboardAction { action, id } => self.handle_clipboard_action(&action, id),
             UiToHost::SetSelectionEnabled { enabled } => {
-                self.settings.selection_enabled = enabled;
+                self.settings_mut().selection_enabled = enabled;
                 if !enabled
                     && matches!(
-                        self.captured_context,
+                        self.captured_context.as_deref(),
                         Some(
                             CapturedContext::SelectedText { .. }
                                 | CapturedContext::SelectedFiles { .. }
@@ -377,7 +381,7 @@ impl HostCore {
                 effects
             }
             UiToHost::SetBookmarksEnabled { enabled } => {
-                self.settings.bookmarks_enabled = enabled;
+                self.settings_mut().bookmarks_enabled = enabled;
                 self.bookmarks.set_enabled(enabled);
                 let mut effects = self.persist_settings();
                 if enabled {
@@ -389,7 +393,7 @@ impl HostCore {
                 effects
             }
             UiToHost::SetCurrencyAutoRefresh { enabled } => {
-                self.settings.currency_auto_refresh = enabled;
+                self.settings_mut().currency_auto_refresh = enabled;
                 self.currency_store.set_auto_refresh(enabled);
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
@@ -452,7 +456,7 @@ impl HostCore {
             UiToHost::VolumeAction { action, path } => self.handle_volume_action(&action, &path),
             UiToHost::RemoveQuickSwitchPin { path } => {
                 let target_key = quick_switch_dedupe_key(&path);
-                self.settings
+                self.settings_mut()
                     .quick_switch_folders
                     .retain(|item| quick_switch_dedupe_key(&item.path) != target_key);
                 let mut effects = self.persist_settings();
@@ -466,7 +470,7 @@ impl HostCore {
             }
             UiToHost::AddQuickSwitchPin { path, name } => {
                 if !self
-                    .settings
+                    .settings_mut()
                     .add_quick_switch_pin(PathBuf::from(&path), name)
                 {
                     return vec![toast_error(
@@ -502,7 +506,7 @@ impl HostCore {
                 set_active,
             ),
             UiToHost::DeleteAiProvider { id } => {
-                let removed = self.settings.delete_ai_provider(&id);
+                let removed = self.settings_mut().delete_ai_provider(&id);
                 let _ = self.secrets.remove_secret(&ai_provider_secret_key(&id));
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
@@ -514,7 +518,7 @@ impl HostCore {
                 effects
             }
             UiToHost::SetTranslationTargetLang { lang } => {
-                self.settings.set_translation_target_lang(&lang);
+                self.settings_mut().set_translation_target_lang(&lang);
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
                 effects
@@ -550,11 +554,14 @@ impl HostCore {
             }
             UiToHost::ApplyAiResult { action, text } => self.handle_apply_ai_result(&action, text),
             UiToHost::SetScriptsConfig { enabled, folder } => {
-                self.settings.scripts_enabled = enabled;
-                self.settings.scripts_folder = folder
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from);
+                {
+                    let settings = self.settings_mut();
+                    settings.scripts_enabled = enabled;
+                    settings.scripts_folder = folder
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from);
+                }
                 self.rescan_scripts();
                 let mut effects = self.persist_settings();
                 self.refresh_results();
@@ -578,7 +585,7 @@ impl HostCore {
             }
             UiToHost::OpenDataDir => vec![HostEffect::OpenDataDir(self.data_dir.clone())],
             UiToHost::SetMftAcceleration { enabled } => {
-                self.settings.mft_acceleration_enabled = enabled;
+                self.settings_mut().mft_acceleration_enabled = enabled;
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
                 effects.push(HostEffect::RefreshSettingsProbes);
@@ -593,7 +600,7 @@ impl HostCore {
                 effects
             }
             UiToHost::SetGemmaSemanticEnabled { enabled } => {
-                self.settings.gemma_semantic_enabled = enabled;
+                self.settings_mut().gemma_semantic_enabled = enabled;
                 self.sync_engine_embedding_config();
                 let mut effects = self.persist_settings();
                 effects.push(self.settings_snapshot_effect());
@@ -687,7 +694,7 @@ impl HostCore {
             } => {
                 let prev_url = self.settings.local_openai_url.clone();
                 let prev_model = self.settings.local_openai_model.clone();
-                self.settings.set_embedding_config(
+                self.settings_mut().set_embedding_config(
                     &backend,
                     &local_openai_url,
                     &local_openai_model,
@@ -730,13 +737,13 @@ impl HostCore {
                 vec![HostEffect::PickOfflineGemmaFile]
             }
             UiToHost::SetAutoCheckUpdates { enabled } => {
-                self.settings.auto_check_updates = enabled;
+                self.settings_mut().auto_check_updates = enabled;
                 let mut effects = self.persist_settings();
                 self.push_settings_snapshot_into(&mut effects);
                 effects
             }
             UiToHost::SetUpdateChannel { channel } => {
-                self.settings.update_channel = channel;
+                self.settings_mut().update_channel = channel;
                 self.update_status = UpdateStatusView::default();
                 self.update_manifest = None;
                 let mut effects = self.persist_settings();
@@ -818,7 +825,7 @@ impl HostCore {
                 }]
             }
             UiToHost::SetExplorerQuicklookEnabled { enabled } => {
-                self.settings.explorer_quicklook_enabled = enabled;
+                self.settings_mut().explorer_quicklook_enabled = enabled;
                 let mut effects = self.persist_settings();
                 effects.push(HostEffect::SyncQuickLookHook(enabled));
                 effects.push(self.settings_snapshot_effect());
@@ -953,7 +960,7 @@ impl HostCore {
                 content_folders,
                 ai_preset,
             } => {
-                self.settings.onboarding_completed = true;
+                self.settings_mut().onboarding_completed = true;
                 let mut scope = self.engine.cached_scope_view();
                 let mut scope_changed = false;
                 for folder in content_folders {
@@ -1005,8 +1012,9 @@ impl HostCore {
                         _ => None,
                     };
                     if let Some(cfg) = provider {
-                        self.settings.active_ai_provider_id = Some(cfg.id.clone());
-                        self.settings.ai_providers.push(cfg);
+                        let settings = self.settings_mut();
+                        settings.active_ai_provider_id = Some(cfg.id.clone());
+                        settings.ai_providers.push(cfg);
                     }
                 }
                 let mut effects = self.persist_settings();
@@ -1110,12 +1118,12 @@ impl HostCore {
             }
             UiToHost::AgentPickWorkspace => vec![HostEffect::PickAgentWorkspaceFolder],
             UiToHost::AgentSetApprovalPolicy { policy } => {
-                self.settings.agent_approval_policy =
+                self.settings_mut().agent_approval_policy =
                     crate::settings::normalize_agent_approval_policy(&policy).to_string();
                 self.persist_settings()
             }
             UiToHost::AgentSetThinkingLevel { level } => {
-                self.settings.agent_thinking_level =
+                self.settings_mut().agent_thinking_level =
                     crate::settings::normalize_agent_thinking_level(&level).to_string();
                 self.persist_settings()
             }
@@ -1123,12 +1131,15 @@ impl HostCore {
                 provider_id,
                 model_override,
             } => {
-                self.settings.agent_provider_id = provider_id
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                self.settings.agent_model_override = model_override
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
+                {
+                    let settings = self.settings_mut();
+                    settings.agent_provider_id = provider_id
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    settings.agent_model_override = model_override
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
                 self.persist_settings()
             }
             UiToHost::AgentOpenTerminal { command, cwd } => {
@@ -1310,7 +1321,7 @@ impl HostCore {
                 )
         });
         let has_lane2_work =
-            plan_lane2_query(&state, &self.settings, self.captured_context.as_ref()).is_some();
+            plan_lane2_query(&state, &self.settings, self.captured_context.as_deref()).is_some();
         if !has_missing_icons && !has_lane2_work {
             return None;
         }
@@ -1318,10 +1329,10 @@ impl HostCore {
             generation,
             state,
             lane1_rows: self.results.clone(),
-            settings: self.settings.clone(),
-            captured_context: self.captured_context.clone(),
+            settings: Arc::clone(&self.settings),
+            captured_context: self.captured_context.as_ref().map(Arc::clone),
             locale: self.locale.clone(),
-            frecency: self.frecency.clone(),
+            frecency: Arc::clone(&self.frecency),
             now_ms: current_unix_ms(),
         })
     }
@@ -1401,14 +1412,16 @@ impl HostCore {
         if key.trim().is_empty() {
             return;
         }
-        self.frecency.record_activation(key, current_unix_ms());
-        let _ = self.frecency.save();
+        let frecency = self.frecency_mut();
+        frecency.record_activation(key, current_unix_ms());
+        let _ = frecency.save();
     }
 
     pub(super) fn record_frecency_for_row(&mut self, row: &ResultRow) {
         if let Some(key) = frecency_key_for_row(row) {
-            self.frecency.record_activation(key, current_unix_ms());
-            let _ = self.frecency.save();
+            let frecency = self.frecency_mut();
+            frecency.record_activation(key, current_unix_ms());
+            let _ = frecency.save();
         }
     }
 
@@ -1669,7 +1682,7 @@ impl HostCore {
                 .iter()
                 .any(|item| item.pinned && quick_switch_dedupe_key(&item.path) == target_key);
             if was_pinned {
-                self.settings
+                self.settings_mut()
                     .quick_switch_folders
                     .retain(|item| quick_switch_dedupe_key(&item.path) != target_key);
                 effects.extend(self.persist_settings());
@@ -1680,7 +1693,7 @@ impl HostCore {
                     self.t("已取消置顶到快速切换", "Unpinned folder from Quick Switch"),
                 ));
             } else if self
-                .settings
+                .settings_mut()
                 .add_quick_switch_pin(PathBuf::from(&path), None)
             {
                 effects.extend(self.persist_settings());
@@ -1714,7 +1727,10 @@ impl HostCore {
                 .map(|r| r.title.clone())
                 .unwrap_or_else(|| folder_display_name(&app_path));
             if action_id == "pin_app" {
-                if self.settings.pin_app(&app_name, PathBuf::from(&app_path)) {
+                if self
+                    .settings_mut()
+                    .pin_app(&app_name, PathBuf::from(&app_path))
+                {
                     effects.extend(self.persist_settings());
                     self.refresh_results();
                     effects.push(self.state_update_effect());
@@ -1723,7 +1739,7 @@ impl HostCore {
                         crate::i18n::t(self.locale(), "apps.pinned_toast").to_string(),
                     ));
                 }
-            } else if self.settings.unpin_app(Path::new(&app_path)) {
+            } else if self.settings_mut().unpin_app(Path::new(&app_path)) {
                 effects.extend(self.persist_settings());
                 self.refresh_results();
                 effects.push(self.state_update_effect());

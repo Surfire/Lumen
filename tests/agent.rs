@@ -842,13 +842,29 @@ fn escalated_quick_run_gets_full_step_budget_and_max_steps_synthesizes_persisted
         .unwrap();
 
     let mut escalated_sid = None;
+    let mut approvals = 0usize;
     let mut final_ans = String::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
             AgentEvent::EscalatedToWindow { session_id, .. } => escalated_sid = Some(session_id),
-            AgentEvent::ApprovalRequired { .. } => {
-                panic!("AutoSafe must auto-approve L1 write_file without blocking");
+            AgentEvent::ApprovalRequired { prompt } => {
+                approvals += 1;
+                assert_eq!(prompt.tool_name, "write_file");
+                assert!(
+                    prompt.diff_preview.is_some(),
+                    "write_file approval must include diff preview"
+                );
+                assert!(
+                    !target.exists(),
+                    "LauncherQuick write_file MUST NOT write to disk before explicit human approval"
+                );
+                assert!(rt.submit_approval(&ApprovalSubmission {
+                    run_id: prompt.run_id,
+                    approval_id: prompt.approval_id,
+                    decision: ApprovalDecisionKind::AllowOnce,
+                    note: None,
+                }));
             }
             AgentEvent::TurnDone { answer, .. } => {
                 final_ans = answer;
@@ -859,6 +875,15 @@ fn escalated_quick_run_gets_full_step_budget_and_max_steps_synthesizes_persisted
         }
     }
     let sid = escalated_sid.expect("L1 write_file must escalate to window");
+    assert_eq!(
+        approvals, 1,
+        "LauncherQuick + AutoSafe MUST block on ApprovalRequired before executing write_file"
+    );
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "v1",
+        "approved write_file must write content cleanly"
+    );
     assert!(
         final_ans.contains("Escalated run finished after 4 steps cleanly."),
         "escalated quick run got truncated at cap=2: {final_ans:?}"
@@ -1305,5 +1330,441 @@ fn thinking_level_and_think_tag_splitter_keep_final_answer_clean() {
             .contains("Summary"),
         "sidebar preview should show final answer, not thinking: {:?}",
         sessions[0].preview
+    );
+}
+
+#[test]
+fn launcher_quick_auto_safe_denies_write_and_edit_without_touching_filesystem() {
+    let tmp = TempDir::new("quick-deny-fs");
+    let ws = tmp.0.join("proj");
+    fs::create_dir(&ws).unwrap();
+    let existing = ws.join("existing.txt");
+    let original_bytes = b"immutable original content\nline two\n";
+    fs::write(&existing, original_bytes).unwrap();
+    let new_file = ws.join("never_created.txt");
+
+    let s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"write_file","arguments":json!({"path":new_file.to_string_lossy(),"content":"unapproved"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","type":"function","function":{"name":"edit_file","arguments":json!({"path":existing.to_string_lossy(),"old_text":"line two","new_text":"mutated"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s3 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Both edits were denied by the user."},"finish_reason":"stop"}]}),
+    ]);
+    let server = MockLlmServer::start(vec![
+        ("text/event-stream", s1),
+        ("text/event-stream", s2),
+        ("text/event-stream", s3),
+    ]);
+    let rt = open_runtime(&tmp, None);
+    let (tx, rx) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Create and modify files".to_owned(),
+                mode: AgentRunMode::LauncherQuick,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: server.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut escalated = false;
+    let mut prompted_tools = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(rem).unwrap() {
+            AgentEvent::EscalatedToWindow { .. } => escalated = true,
+            AgentEvent::ApprovalRequired { prompt } => {
+                assert!(
+                    escalated,
+                    "EscalatedToWindow must precede ApprovalRequired on LauncherQuick"
+                );
+                assert!(!new_file.exists());
+                assert_eq!(fs::read(&existing).unwrap(), original_bytes);
+                prompted_tools.push(prompt.tool_name.clone());
+                assert!(rt.submit_approval(&ApprovalSubmission {
+                    run_id: prompt.run_id,
+                    approval_id: prompt.approval_id,
+                    decision: ApprovalDecisionKind::Deny,
+                    note: Some("denied in quick-answer test".to_owned()),
+                }));
+            }
+            AgentEvent::TurnDone { .. } => break,
+            AgentEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+
+    assert!(escalated);
+    assert_eq!(prompted_tools, vec!["write_file", "edit_file"]);
+    assert!(
+        !new_file.exists(),
+        "denied write_file must never create target file"
+    );
+    assert_eq!(
+        fs::read(&existing).unwrap(),
+        original_bytes,
+        "denied edit_file must leave original file bytes completely untouched"
+    );
+}
+
+#[test]
+fn launcher_quick_auto_all_still_requires_approval_before_write() {
+    let tmp = TempDir::new("quick-auto-all");
+    let ws = tmp.0.join("proj");
+    fs::create_dir(&ws).unwrap();
+    let target = ws.join("guarded.txt");
+
+    let s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"write_file","arguments":json!({"path":target.to_string_lossy(),"content":"approved payload"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Wrote guarded.txt after confirmation."},"finish_reason":"stop"}]}),
+    ]);
+    let server = MockLlmServer::start(vec![("text/event-stream", s1), ("text/event-stream", s2)]);
+    let rt = open_runtime(&tmp, None);
+    let (tx, rx) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Write guarded.txt".to_owned(),
+                mode: AgentRunMode::LauncherQuick,
+                approval_policy: ApprovalPolicy::AutoAll,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: server.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut escalated = false;
+    let mut approvals = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(rem).unwrap() {
+            AgentEvent::EscalatedToWindow { .. } => escalated = true,
+            AgentEvent::ApprovalRequired { prompt } => {
+                approvals += 1;
+                assert_eq!(prompt.tool_name, "write_file");
+                assert!(
+                    !target.exists(),
+                    "LauncherQuick + AutoAll must still block before creating file"
+                );
+                assert!(rt.submit_approval(&ApprovalSubmission {
+                    run_id: prompt.run_id,
+                    approval_id: prompt.approval_id,
+                    decision: ApprovalDecisionKind::AllowOnce,
+                    note: None,
+                }));
+            }
+            AgentEvent::TurnDone { .. } => break,
+            AgentEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+
+    assert!(escalated);
+    assert_eq!(approvals, 1);
+    assert_eq!(fs::read_to_string(&target).unwrap(), "approved payload");
+}
+
+#[test]
+fn workspace_agent_auto_safe_still_auto_approves_l1_write_with_backup() {
+    let tmp = TempDir::new("ws-auto-safe-backup");
+    let ws = tmp.0.join("proj");
+    fs::create_dir(&ws).unwrap();
+    let doc = ws.join("doc.txt");
+    fs::write(&doc, "before auto edit").unwrap();
+
+    let s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"write_file","arguments":json!({"path":doc.to_string_lossy(),"content":"after auto edit"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Updated doc.txt with backup."},"finish_reason":"stop"}]}),
+    ]);
+    let server = MockLlmServer::start(vec![("text/event-stream", s1), ("text/event-stream", s2)]);
+    let rt = open_runtime(&tmp, None);
+    let (tx, rx) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Update doc.txt".to_owned(),
+                mode: AgentRunMode::WorkspaceAgent,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: server.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut sid = None;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(rem).unwrap() {
+            AgentEvent::ApprovalRequired { prompt } => {
+                panic!(
+                    "WorkspaceAgent + AutoSafe must auto-approve L1 write_file, got prompt for {}",
+                    prompt.tool_name
+                );
+            }
+            AgentEvent::TurnDone { session_id, .. } => {
+                sid = session_id;
+                break;
+            }
+            AgentEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(fs::read_to_string(&doc).unwrap(), "after auto edit");
+    let detail = rt
+        .store()
+        .get_session(sid.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    let write_run = detail
+        .tool_runs
+        .iter()
+        .find(|tr| tr.tool_name == "write_file")
+        .expect("write_file tool run must be recorded");
+    assert_eq!(write_run.approval_state, "auto");
+    assert_eq!(write_run.status, "ok");
+    let backup = write_run
+        .backup_path
+        .as_deref()
+        .expect("auto-approved overwrite must save backup");
+    assert_eq!(fs::read_to_string(backup).unwrap(), "before auto edit");
+}
+
+#[test]
+fn launcher_quick_allow_once_reprompts_and_allow_session_scopes_l1_without_disabling_l2() {
+    let tmp = TempDir::new("quick-allow-scoping");
+    let ws = tmp.0.join("proj");
+    fs::create_dir(&ws).unwrap();
+    let rt = open_runtime(&tmp, None);
+
+    // Part 1: AllowOnce approves the first L1 write and prompts again on the second L1 write.
+    let f1 = ws.join("one.txt");
+    let f2 = ws.join("two.txt");
+    let p1_s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w1","type":"function","function":{"name":"write_file","arguments":json!({"path":f1.to_string_lossy(),"content":"first"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let p1_s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w2","type":"function","function":{"name":"write_file","arguments":json!({"path":f2.to_string_lossy(),"content":"second"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let p1_s3 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"Wrote both files individually."},"finish_reason":"stop"}]}),
+    ]);
+    let server1 = MockLlmServer::start(vec![
+        ("text/event-stream", p1_s1),
+        ("text/event-stream", p1_s2),
+        ("text/event-stream", p1_s3),
+    ]);
+    let (tx1, rx1) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Write one.txt and two.txt".to_owned(),
+                mode: AgentRunMode::LauncherQuick,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: server1.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx1.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut p1_prompts = Vec::new();
+    let deadline1 = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline1 {
+        let rem = deadline1.saturating_duration_since(Instant::now());
+        match rx1.recv_timeout(rem).unwrap() {
+            AgentEvent::ApprovalRequired { prompt } => {
+                p1_prompts.push(prompt.tool_name.clone());
+                if p1_prompts.len() == 1 {
+                    assert!(!f1.exists());
+                } else if p1_prompts.len() == 2 {
+                    assert!(f1.exists());
+                    assert!(!f2.exists());
+                }
+                assert!(rt.submit_approval(&ApprovalSubmission {
+                    run_id: prompt.run_id,
+                    approval_id: prompt.approval_id,
+                    decision: ApprovalDecisionKind::AllowOnce,
+                    note: None,
+                }));
+            }
+            AgentEvent::TurnDone { .. } => break,
+            AgentEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(p1_prompts, vec!["write_file", "write_file"]);
+    assert_eq!(fs::read_to_string(&f1).unwrap(), "first");
+    assert_eq!(fs::read_to_string(&f2).unwrap(), "second");
+
+    // Part 2: AllowSession on the first L1 write approves subsequent L1 writes automatically,
+    // while STILL prompting on an L2 mutating run_shell command!
+    let f3 = ws.join("three.txt");
+    let f4 = ws.join("four.txt");
+    let shell_flag = ws.join("shell_should_not_run.txt");
+    let mut_cmd = if cfg!(windows) {
+        "Set-Content -Path shell_should_not_run.txt -Value ran"
+    } else {
+        "printf ran > shell_should_not_run.txt"
+    };
+    let p2_s1 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"s1","type":"function","function":{"name":"write_file","arguments":json!({"path":f3.to_string_lossy(),"content":"third"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let p2_s2 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"s2","type":"function","function":{"name":"write_file","arguments":json!({"path":f4.to_string_lossy(),"content":"fourth"}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let p2_s3 = openai_sse(&[
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"s3","type":"function","function":{"name":"run_shell","arguments":json!({"command":mut_cmd}).to_string()}}]}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let p2_s4 = openai_sse(&[
+        json!({"choices":[{"delta":{"content":"L1 edits succeeded and L2 shell prompted."},"finish_reason":"stop"}]}),
+    ]);
+    let server2 = MockLlmServer::start(vec![
+        ("text/event-stream", p2_s1),
+        ("text/event-stream", p2_s2),
+        ("text/event-stream", p2_s3),
+        ("text/event-stream", p2_s4),
+    ]);
+    let (tx2, rx2) = mpsc::channel();
+    let _ = rt
+        .start_run(
+            RunRequest {
+                session_id: None,
+                prompt: "Write three.txt, four.txt, then run shell".to_owned(),
+                mode: AgentRunMode::LauncherQuick,
+                approval_policy: ApprovalPolicy::AutoSafe,
+                thinking_level: ThinkingLevel::Auto,
+                workspace_dir: Some(ws.clone()),
+                provider: AgentProviderConfig {
+                    id: "local".to_owned(),
+                    name: "Local".to_owned(),
+                    base_url: server2.base_url.clone(),
+                    model: "m".to_owned(),
+                    api_key: None,
+                    api_format: ProviderApiFormat::OpenAiChat,
+                },
+                context: ContextAttachment::default(),
+                max_steps: None,
+                locale: Some("en".to_owned()),
+            },
+            move |ev| {
+                let _ = tx2.send(ev);
+            },
+        )
+        .unwrap();
+
+    let mut p2_prompts = Vec::new();
+    let deadline2 = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline2 {
+        let rem = deadline2.saturating_duration_since(Instant::now());
+        match rx2.recv_timeout(rem).unwrap() {
+            AgentEvent::ApprovalRequired { prompt } => {
+                p2_prompts.push(prompt.tool_name.clone());
+                let decision = if prompt.tool_name == "write_file" {
+                    ApprovalDecisionKind::AllowSession
+                } else {
+                    ApprovalDecisionKind::Deny
+                };
+                assert!(rt.submit_approval(&ApprovalSubmission {
+                    run_id: prompt.run_id,
+                    approval_id: prompt.approval_id,
+                    decision,
+                    note: None,
+                }));
+            }
+            AgentEvent::TurnDone { .. } => break,
+            AgentEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        p2_prompts,
+        vec!["write_file", "run_shell"],
+        "AllowSession on L1 must skip the 2nd write_file prompt while still prompting on L2 run_shell"
+    );
+    assert_eq!(fs::read_to_string(&f3).unwrap(), "third");
+    assert_eq!(fs::read_to_string(&f4).unwrap(), "fourth");
+    assert!(
+        !shell_flag.exists(),
+        "denied L2 run_shell must not have executed"
     );
 }

@@ -1370,6 +1370,7 @@ impl HostCore {
             SearchWorkerEvent::ResultsReady {
                 generation,
                 mut rows,
+                diagnostic,
             } => {
                 if generation != current_gen {
                     return Vec::new();
@@ -1386,6 +1387,7 @@ impl HostCore {
                 }
                 let prev_selected_id = self.results.get(self.selected_index).map(|r| r.id.clone());
                 self.results = rows;
+                self.search_diagnostic = diagnostic;
                 self.bump_results_gen();
                 if self.results.is_empty() {
                     self.selected_index = 0;

@@ -65,7 +65,7 @@ struct SearchWindow: View {
         )
         VStack(spacing: 0) {
             if let dialog = model.activeFileDialog {
-                FileDialogBanner(dialog: dialog, chinese: model.zh, dismiss: dismissFileDialog)
+                FileDialogBanner(dialog: dialog, chinese: model.zh, locale: model.resolvedLocale, dismiss: dismissFileDialog)
                     .frame(height: FileDialogBanner.launcherHeight)
             }
             if let context = model.activeContext {
@@ -97,7 +97,7 @@ struct SearchWindow: View {
             }
             switch (state.mode, state.overlay) {
             case (.scriptOutput(let execution), _):
-                LauncherCommandOutputCard(commands: commands, execution: execution, chinese: model.zh,
+                LauncherCommandOutputCard(commands: commands, execution: execution, chinese: model.zh, locale: model.resolvedLocale,
                                           run: activateExecution, copy: copyOutput, cancel: cancelExecution)
             case (.translation(let command), _):
                 TranslationResultCard(
@@ -139,6 +139,7 @@ struct SearchWindow: View {
                         commands: commands,
                         provider: translation,
                         chinese: model.zh,
+                        locale: model.resolvedLocale,
                         activate: activateCommand,
                         openSettings: showSettings,
                         contextBadge: commandContextBadge,
@@ -153,6 +154,7 @@ struct SearchWindow: View {
                     commands: commands,
                     provider: translation,
                     chinese: model.zh,
+                    locale: model.resolvedLocale,
                     activate: activateCommand,
                     openSettings: showSettings,
                     contextBadge: commandContextBadge,
@@ -161,7 +163,7 @@ struct SearchWindow: View {
                 )
             case (.definition(let word, let text, let loading), _):
                 LauncherDefinitionCard(commands: commands, word: word, text: text, loading: loading,
-                                       chinese: model.zh, copy: copyDefinition, close: closeDefinition)
+                                       chinese: model.zh, locale: model.resolvedLocale, copy: copyDefinition, close: closeDefinition)
             case (.search, .contextMenu):
                 contextRows
             case (.search, .inlinePreview), (.search, .inlinePreviewStandby):
@@ -200,10 +202,10 @@ struct SearchWindow: View {
     private var commandContextBadge: String? {
         if let scope = model.activeScopedDirectory {
             let folderName = (scope as NSString).lastPathComponent
-            return L10n.t("rag.scope_prefix", ["scope": folderName.isEmpty ? scope : folderName])
+            return L10n.t("rag.scope_prefix", locale: model.resolvedLocale, ["scope": folderName.isEmpty ? scope : folderName])
         }
         if let files = model.activeContext?.filePaths, !files.isEmpty {
-            return L10n.t("rag.selected_files_prefix", ["count": "\(files.count)"])
+            return L10n.t("rag.selected_files_prefix", locale: model.resolvedLocale, ["count": "\(files.count)"])
         }
         if model.activeContext?.textPayload != nil {
             return model.activeContext?.badgeTitle(chinese: model.zh)
@@ -487,13 +489,19 @@ struct SearchWindow: View {
     private var results: some View {
         let highlight = LauncherHighlight(model.activeHighlightQuery)
         let selection = model.selectedID
+        let fileHits = model.visibleResults.compactMap { result -> SearchHit? in
+            if case .file(let hit) = result { return hit }
+            return nil
+        }
+        let disambiguatedParents = Self.disambiguatedParentMap(for: fileHits)
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(model.visibleResults) { result in
                         let selected = selection == result.id
                         switch result {
-                        case .file(let hit): resultRow(hit, highlight: highlight, selected: selected).id(result.id)
+                        case .file(let hit):
+                            resultRow(hit, parentLabel: disambiguatedParents[hit.path], highlight: highlight, selected: selected).id(result.id)
                         case .action(let action): actionRow(action, highlight: highlight, selected: selected).id(result.id)
                         case .shortcut(let shortcut):
                             utilityRow(result, title: shortcut.title, detail: shortcut.detail, symbol: shortcut.symbol,
@@ -731,6 +739,21 @@ struct SearchWindow: View {
             }
             return model.title(for: notice)
         }
+        if !model.canSearch {
+            if model.isIndexing || model.watchState == .starting {
+                return model.t("正在建立本地文件索引，完成后即可搜索文件…", "Building local file index — file results will appear shortly…")
+            }
+            switch model.indexPhase {
+            case .checking:
+                return model.t("正在检查本地索引…", "Checking local index…")
+            case .needsIndex:
+                return model.t("尚未建立文件索引，点击底部「在后台建立索引」后即可搜索本机文件。", "File index not built yet — click “Build in Background” below to index this Mac.")
+            case .unreadable:
+                return model.t("本地索引暂不可读，请在设置中更新或重建索引。", "Local index is temporarily unreadable — update or rebuild it in Settings.")
+            case .ready:
+                break
+            }
+        }
         if model.searching {
             return model.t("正在搜索…", "Searching…")
         }
@@ -794,8 +817,49 @@ struct SearchWindow: View {
         .accessibilityIdentifier(action.id)
     }
 
-    private func resultRow(_ hit: SearchHit, highlight: LauncherHighlight, selected: Bool) -> some View {
-        fileRow(hit, highlight: highlight, selected: selected).onDrag {
+    static func disambiguatedParentMap(for hits: [SearchHit]) -> [String: String] {
+        var groups: [String: [SearchHit]] = [:]
+        for hit in hits {
+            groups[hit.name.lowercased(), default: []].append(hit)
+        }
+        var result: [String: String] = [:]
+        for (_, siblings) in groups where siblings.count >= 2 {
+            let parents = siblings.map { (($0.path as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath }
+            let segLists = parents.map { $0.split(separator: "/").map(String.init) }
+            let maxDepth = segLists.map(\.count).max() ?? 0
+            guard maxDepth > 0 else { continue }
+            var chosenDepth = maxDepth
+            for depth in 1...maxDepth {
+                var seen = Set<String>()
+                var allUnique = true
+                for segs in segLists {
+                    let start = max(0, segs.count - depth)
+                    let tail = segs[start...].joined(separator: "/").lowercased()
+                    if !seen.insert(tail).inserted {
+                        allUnique = false
+                        break
+                    }
+                }
+                if allUnique {
+                    chosenDepth = depth
+                    break
+                }
+            }
+            for (idx, hit) in siblings.enumerated() {
+                let segs = segLists[idx]
+                if segs.isEmpty || chosenDepth >= segs.count {
+                    result[hit.path] = parents[idx]
+                } else {
+                    let tail = segs[(segs.count - chosenDepth)...].joined(separator: "/")
+                    result[hit.path] = "…/\(tail)"
+                }
+            }
+        }
+        return result
+    }
+
+    private func resultRow(_ hit: SearchHit, parentLabel: String? = nil, highlight: LauncherHighlight, selected: Bool) -> some View {
+        fileRow(hit, parentLabel: parentLabel, highlight: highlight, selected: selected).onDrag {
             guard hit.isResident, model.containsCurrentFile(hit), let url = LocalFile.dragURL(for: hit) else {
                 return NSItemProvider()
             }
@@ -803,7 +867,7 @@ struct SearchWindow: View {
         }
     }
 
-    private func fileRow(_ hit: SearchHit, highlight: LauncherHighlight, selected: Bool) -> some View {
+    private func fileRow(_ hit: SearchHit, parentLabel: String? = nil, highlight: LauncherHighlight, selected: Bool) -> some View {
         let folder = hit.kind == "directory"
         let isMultiSelected = model.isFileSelected(hit.path)
         return HStack(spacing: 10) {
@@ -830,8 +894,8 @@ struct SearchWindow: View {
                         category
                     }
                 }
-                let parent = (hit.path as NSString).deletingLastPathComponent as NSString
-                Text(highlight.text(parent.abbreviatingWithTildeInPath, size: 11, colorScheme: colorScheme, selected: selected))
+                let parent = parentLabel ?? ((hit.path as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath
+                Text(highlight.text(parent, size: 11, colorScheme: colorScheme, selected: selected))
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     .help(hit.path)
                 if hit.hasPreview, let snippet = hit.snippet {
@@ -1196,7 +1260,7 @@ extension Launcher {
     private func durationText(_ seconds: TimeInterval) -> String {
         Duration.seconds(seconds.rounded()).formatted(.units(allowed: [.hours, .minutes, .seconds],
                                                             width: .abbreviated, maximumUnitCount: 2)
-            .locale(L10n.current.foundationLocale))
+            .locale(resolvedLocale.foundationLocale))
     }
 }
 
@@ -1204,15 +1268,18 @@ struct FileDialogBanner: View {
     static let launcherHeight: CGFloat = 34
     let dialog: FileDialogContext
     let chinese: Bool
+    var locale: LumenLocale? = nil
     let dismiss: () -> Void
 
+    private var effectiveLocale: LumenLocale { locale ?? (chinese ? .zhHans : .en) }
+
     var body: some View {
-        let modeLabel = chinese
-            ? (dialog.kind == .save ? "保存" : "打开")
-            : (dialog.kind == .save ? "Save" : "Open")
-        let title = chinese
-            ? "文件弹窗快速切换 · \(dialog.appName)「\(modeLabel)」"
-            : "Quick Switch · \(dialog.appName) “\(modeLabel)”"
+        let modeLabel = L10n.pick(dialog.kind == .save ? "保存" : "打开", dialog.kind == .save ? "Save" : "Open", locale: effectiveLocale)
+        let title = L10n.pick(
+            "文件弹窗快速切换 · \(dialog.appName)「\(modeLabel)」",
+            "Quick Switch · \(dialog.appName) “\(modeLabel)”",
+            locale: effectiveLocale
+        )
         HStack(spacing: 8) {
             Image(systemName: "folder.badge.gearshape")
                 .font(.system(size: 11.5))

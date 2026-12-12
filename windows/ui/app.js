@@ -201,6 +201,7 @@
     onboardingAiPreset: "later",
     selectedFilePaths: [],
     multiSelectAnchorIndex: -1,
+    searchDiagnostic: null,
   };
 
   let isComposing = false;
@@ -1623,34 +1624,52 @@
     dom.onboardingBody.textContent = "";
 
     if (step === 0) {
-      dom.onboardingTitle.textContent = t("全局快捷键已就绪", "Global Hotkey Ready");
-      dom.onboardingSubtitle.textContent = t(
-        "在任意窗口按下快捷键，随时搜文件、看预览、划词翻译或直接提问 AI。",
-        "Press your hotkey from any app to search files, preview docs, translate selection, or ask AI."
-      );
+      const hs = state.hotkeyStatus || {};
+      const hasConflict = Boolean(hs.conflict);
+      const isActive = Boolean(hs.active && !hasConflict);
+      if (hasConflict) {
+        dom.onboardingTitle.textContent = t("快捷键冲突，需调整", "Hotkey Conflict Detected");
+        dom.onboardingSubtitle.textContent = t(
+          `当前快捷键与系统或其他应用冲突（${hs.conflict}），请修改为未占用的组合键。`,
+          `Your hotkey conflicts with another app (${hs.conflict}). Choose an available shortcut in Settings.`
+        );
+      } else if (!isActive) {
+        dom.onboardingTitle.textContent = t("全局快捷键未激活", "Global Hotkey Inactive");
+        dom.onboardingSubtitle.textContent = t(
+          "当前未注册全局呼出快捷键，请在设置中录制一个快捷键以便随时唤醒 Lumen。",
+          "No global hotkey is currently registered. Record a shortcut in Settings to summon Lumen anytime."
+        );
+      } else {
+        dom.onboardingTitle.textContent = t("全局快捷键已就绪", "Global Hotkey Ready");
+        dom.onboardingSubtitle.textContent = t(
+          "在任意窗口按下快捷键，随时搜文件、看预览、划词翻译或直接提问 AI。",
+          "Press your hotkey from any app to search files, preview docs, translate selection, or ask AI."
+        );
+      }
 
       const row = document.createElement("div");
       row.className = "onboarding-hotkey-row";
 
       const keyPill = document.createElement("kbd");
       keyPill.className = "onboarding-hotkey-kbd";
-      keyPill.textContent = (state.hotkeyStatus && state.hotkeyStatus.shortcut) || "Alt+Space";
+      keyPill.textContent = hs.shortcut || "Alt+Space";
       row.appendChild(keyPill);
 
       const status = document.createElement("span");
-      const hasConflict = Boolean(state.hotkeyStatus && state.hotkeyStatus.conflict);
-      status.className = "onboarding-status-pill" + (hasConflict ? " is-warn" : " is-ok");
+      status.className = "onboarding-status-pill" + (isActive ? " is-ok" : " is-warn");
       status.textContent = hasConflict
-        ? t("检测到快捷键冲突，建议调整", "Hotkey conflict detected")
-        : t("已激活并可随时呼出", "Active and ready");
+        ? t("已被占用，建议修改", "Conflict — change recommended")
+        : isActive
+          ? t("已激活并可随时呼出", "Active and ready")
+          : t("未激活，点击下方修改", "Inactive — configure shortcut");
       row.appendChild(status);
 
       const editBtn = document.createElement("button");
       editBtn.type = "button";
-      editBtn.className = "panel-btn";
+      editBtn.className = "panel-btn" + (isActive ? "" : " panel-btn-primary");
       editBtn.textContent = t("修改快捷键", "Change Hotkey");
       editBtn.addEventListener("click", () => {
-        postToHost({ type: "open_settings", tab: "general" });
+        postToHost({ type: "open_settings", tab: "general-hotkey" });
       });
       row.appendChild(editBtn);
 
@@ -1867,19 +1886,26 @@
     top.appendChild(titleEl);
     content.appendChild(top);
 
+    const hasBodySnippet = Boolean(row.has_preview && row.snippet);
+    if (hasBodySnippet) {
+      const snipEl = document.createElement("div");
+      snipEl.className = "row-snippet";
+      const pageNum = Number(row.pdf_page);
+      const pagePrefix =
+        Number.isInteger(pageNum) && pageNum > 0
+          ? t(`第 ${pageNum} 页 · `, `Page ${pageNum} · `)
+          : "";
+      snipEl.textContent = pagePrefix + row.snippet;
+      snipEl.title = snipEl.textContent;
+      content.appendChild(snipEl);
+    }
+
     if (row.subtitle) {
       const subEl = document.createElement("div");
       subEl.className = "row-subtitle";
       subEl.textContent = row.subtitle;
       subEl.title = row.path || row.subtitle;
       content.appendChild(subEl);
-    }
-
-    if (row.has_preview && row.snippet) {
-      const snipEl = document.createElement("div");
-      snipEl.className = "row-snippet";
-      snipEl.textContent = row.snippet;
-      content.appendChild(snipEl);
     }
 
     el.appendChild(content);
@@ -2236,13 +2262,34 @@
       dom.resultsPane.classList.add("is-empty");
       if (dom.launcherShell) dom.launcherShell.classList.add("is-empty");
       const hasQuery = dom.searchInput.value.trim().length > 0 || state.scopeStack.length > 0;
+      const existingAction = dom.emptyState.querySelector(".empty-state-action");
+      if (existingAction) existingAction.remove();
       if (hasQuery) {
         dom.emptyState.hidden = false;
-        dom.emptyStateTitle.textContent = t("未找到匹配结果", "No matching results");
-        dom.emptyStateHint.textContent = t(
-          "可尝试 ext:pdf、kind:folder、img <关键词>、@别名，或缩短关键词。",
-          "Try ext:pdf, kind:folder, img <keywords>, @alias, or a shorter query."
-        );
+        const diag = state.searchDiagnostic;
+        if (diag && diag.title) {
+          dom.emptyStateTitle.textContent = diag.title;
+          dom.emptyStateHint.textContent = diag.detail || "";
+          if (diag.action_tab) {
+            const actionBtn = document.createElement("button");
+            actionBtn.type = "button";
+            actionBtn.className = "panel-btn empty-state-action";
+            actionBtn.textContent =
+              diag.kind === "engine_error"
+                ? t("查看索引状态", "Inspect Index Status")
+                : t("前往索引设置", "Open Index Settings");
+            actionBtn.addEventListener("click", () => {
+              postToHost({ type: "open_settings", tab: diag.action_tab });
+            });
+            dom.emptyState.appendChild(actionBtn);
+          }
+        } else {
+          dom.emptyStateTitle.textContent = t("未找到匹配结果", "No matching results");
+          dom.emptyStateHint.textContent = t(
+            "可尝试 ext:pdf、kind:folder、img <关键词>、@别名，或缩短关键词。",
+            "Try ext:pdf, kind:folder, img <keywords>, @alias, or a shorter query."
+          );
+        }
       } else {
         dom.emptyState.hidden = true;
       }
@@ -3465,6 +3512,28 @@
     const idxStatus = state.indexStatus || {};
     dom.statusDot.classList.remove("is-indexing", "is-pending");
     dom.statusText.title = "";
+    dom.statusText.onclick = null;
+    if (dom.statusText.style) {
+      dom.statusText.style.cursor = "";
+    }
+
+    if (state.results.length > 0 && state.searchDiagnostic && state.searchDiagnostic.title) {
+      const diag = state.searchDiagnostic;
+      dom.statusDot.classList.add(diag.kind === "indexing" ? "is-indexing" : "is-pending");
+      const actionSuffix = diag.action_tab ? t(" · 点击设置", " · Settings") : "";
+      const summary = diag.title + actionSuffix;
+      dom.statusText.textContent = summary;
+      dom.statusText.title = diag.detail || diag.title;
+      if (diag.action_tab) {
+        if (dom.statusText.style) {
+          dom.statusText.style.cursor = "pointer";
+        }
+        dom.statusText.onclick = () => {
+          postToHost({ type: "open_settings", tab: diag.action_tab });
+        };
+      }
+      return;
+    }
 
     const scan = idxStatus.scan_progress || null;
     const content = idxStatus.content_coverage || null;
@@ -3800,6 +3869,10 @@
     state.panelMode = msg.panel_mode || "search";
     state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
     state.showOnboarding = Boolean(msg.show_onboarding);
+    state.searchDiagnostic =
+      msg.search_diagnostic && typeof msg.search_diagnostic === "object"
+        ? msg.search_diagnostic
+        : null;
 
     if (forceSync) {
       clientQueryGen = Math.max(clientQueryGen, msgQueryGen);

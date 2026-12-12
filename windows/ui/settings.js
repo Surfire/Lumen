@@ -656,8 +656,36 @@
     }
   }
 
+  function parseSettingsTarget(rawHash) {
+    const cleaned = String(rawHash || "").replace(/^#/, "").trim().toLowerCase();
+    if (cleaned === "general-hotkey" || cleaned === "hotkey") {
+      return { tab: "general", focusHotkey: true };
+    }
+    return { tab: normalizeTab(cleaned), focusHotkey: false };
+  }
+
+  function applySettingsTarget(rawHash, updateHash) {
+    const target = parseSettingsTarget(rawHash);
+    setActiveTab(target.tab, updateHash);
+    if (target.focusHotkey && dom.hotkeyRecordBtn) {
+      const focusBtn = () => {
+        if (typeof dom.hotkeyRecordBtn.scrollIntoView === "function") {
+          dom.hotkeyRecordBtn.scrollIntoView({ block: "center", behavior: "smooth" });
+        }
+        if (typeof dom.hotkeyRecordBtn.focus === "function") {
+          dom.hotkeyRecordBtn.focus();
+        }
+      };
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(focusBtn);
+      } else {
+        focusBtn();
+      }
+    }
+  }
+
   function switchTab(tabName) {
-    setActiveTab(tabName, true);
+    applySettingsTarget(tabName, true);
   }
 
   let lastSettingsLocaleTag = "";
@@ -2714,6 +2742,11 @@
     if (!msg || typeof msg !== "object") return;
 
     switch (msg.type) {
+      case "focus_settings_target": {
+        applySettingsTarget(msg.tab || "general", false);
+        break;
+      }
+
       case "index_status_update": {
         if (msg.index_status && typeof msg.index_status === "object") {
           snapshot.index_status = msg.index_status;
@@ -2908,7 +2941,7 @@
     });
 
     window.addEventListener("hashchange", () => {
-      setActiveTab(window.location.hash, false);
+      applySettingsTarget(window.location.hash, false);
     });
 
     document.addEventListener("compositionstart", () => {
@@ -3693,7 +3726,7 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     wireEvents();
-    setActiveTab(window.location.hash, false);
+    applySettingsTarget(window.location.hash, false);
     renderAll();
     postToHost({ type: "request_settings_snapshot" });
   });

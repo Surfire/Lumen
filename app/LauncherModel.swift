@@ -193,6 +193,7 @@ final class Launcher: ObservableObject {
     @Published private(set) var canSearchFlag = false
     @Published var hotKey: HotKey?
     @Published var hotKeyIssue: HotKeyIssue?
+    let localeState: LumenLocaleState
     @Published var language: String {
         didSet {
             guard language != oldValue else { return }
@@ -201,8 +202,12 @@ final class Launcher: ObservableObject {
                 language = normalized
                 return
             }
-            L10n.setSetting(language)
-            defaults?.set(language, forKey: "language")
+            let nextLocale = LumenLocale.resolve(setting: language)
+            localeState.locale = nextLocale
+            if defaults != nil {
+                L10n.setCurrent(nextLocale)
+                defaults?.set(language, forKey: "language")
+            }
             if hasQuery && !isImageSearch {
                 let evaluated = (activeScopedDirectory == nil && activeAliasFolder == nil)
                     ? CalculationResult.evaluate(query, rates: currencyStore.snapshot, preferChinese: zh)
@@ -622,8 +627,12 @@ final class Launcher: ObservableObject {
                                        contentPaused: defaults?.bool(forKey: "contentIndexingPaused") ?? false,
                                        embeddingPaused: defaults?.bool(forKey: "gemmaIndexingPaused") ?? false)
         let initialLanguage = LumenLocale.normalizeSetting(locale ?? defaults?.string(forKey: "language") ?? "system")
+        let initialResolved = LumenLocale.resolve(setting: initialLanguage)
+        localeState = LumenLocaleState(locale: initialResolved)
         language = initialLanguage
-        L10n.setSetting(initialLanguage)
+        if defaults != nil {
+            L10n.setCurrent(initialResolved)
+        }
         appearanceMode = defaults?.string(forKey: "appearance").flatMap(AppearanceMode.init(rawValue:)) ?? .system
         fileDefaultAction = defaults?.string(forKey: "fileDefaultAction").flatMap(FileDefaultAction.init(rawValue:)) ?? .open
         showRecentFiles = defaults?.bool(forKey: "showRecentFiles") ?? false

@@ -146,7 +146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private lazy var agentWindow = AgentWindowController(
         store: agentStore,
         openSettings: { [weak self] in self?.presentSettings(page: .translation) },
-        chinese: { [weak self] in self?.model.zh ?? true }
+        localeState: model.localeState
     )
     private let fileDialogBridge: FileDialogBridge
     private let selectionContextBridge: SelectionContextBridge

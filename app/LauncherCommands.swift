@@ -553,10 +553,13 @@ struct LauncherCommandOutputCard: View {
     @ObservedObject var commands: LauncherCommands
     let execution: CommandExecution
     let chinese: Bool
+    var locale: LumenLocale? = nil
     let run: () -> Void
     let copy: () -> Void
     let cancel: () -> Void
     @FocusState private var argumentFocused: Bool
+
+    private var effectiveLocale: LumenLocale { locale ?? (chinese ? .zhHans : .en) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -602,7 +605,7 @@ struct LauncherCommandOutputCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, locale: effectiveLocale) }
 }
 
 @MainActor
@@ -612,8 +615,11 @@ struct LauncherDefinitionCard: View {
     let text: String?
     let loading: Bool
     let chinese: Bool
+    var locale: LumenLocale? = nil
     let copy: () -> Void
     let close: () -> Void
+
+    private var effectiveLocale: LumenLocale { locale ?? (chinese ? .zhHans : .en) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -647,7 +653,7 @@ struct LauncherDefinitionCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, locale: effectiveLocale) }
 }
 
 @MainActor
@@ -655,11 +661,17 @@ struct LauncherCommandCard: View {
     @ObservedObject var commands: LauncherCommands
     @ObservedObject var provider: TranslationPanelModel
     let chinese: Bool
+    var locale: LumenLocale? = nil
     let activate: () -> Void
     let openSettings: () -> Void
     var contextBadge: String? = nil
     var onOpenCitation: ((RagCitationPayload) -> Void)? = nil
     var onOpenAgentWindow: (() -> Void)? = nil
+
+    private var effectiveLocale: LumenLocale { locale ?? (chinese ? .zhHans : .en) }
+    private func tr(_ key: String, _ args: [String: String] = [:]) -> String {
+        L10n.t(key, locale: effectiveLocale, args)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -679,7 +691,7 @@ struct LauncherCommandCard: View {
                     }
                     Spacer(minLength: 8)
                     if isQuestionCard, let onOpenAgentWindow {
-                        Button(L10n.t("agent.open_window_short"), action: onOpenAgentWindow)
+                        Button(tr("agent.open_window_short"), action: onOpenAgentWindow)
                             .accessibilityIdentifier("launcher-open-agent-window")
                     }
                     if commands.answer == .loading {
@@ -714,12 +726,12 @@ struct LauncherCommandCard: View {
                     if !commands.ragCitations.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
-                                Text(L10n.t("rag.sources_header", ["count": "\(commands.ragCitations.count)"]))
+                                Text(tr("rag.sources_header", ["count": "\(commands.ragCitations.count)"]))
                                     .font(.system(size: 10.5, weight: .medium))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                 if commands.ragTruncated {
-                                    Text("· " + L10n.t("rag.excerpt_truncated"))
+                                    Text("· " + tr("rag.excerpt_truncated"))
                                         .font(.system(size: 10))
                                         .foregroundStyle(.tertiary)
                                         .lineLimit(1)
@@ -739,7 +751,7 @@ struct LauncherCommandCard: View {
                                                     .lineLimit(1)
                                                     .truncationMode(.middle)
                                                 if let page = citation.pdf_page {
-                                                    Text("· " + L10n.t("rag.page_label", ["page": "\(page)"]))
+                                                    Text("· " + tr("rag.page_label", ["page": "\(page)"]))
                                                         .font(.system(size: 10.5))
                                                         .foregroundStyle(.secondary)
                                                 }
@@ -749,7 +761,7 @@ struct LauncherCommandCard: View {
                                             .background(Color.accentColor.opacity(0.12), in: Capsule())
                                         }
                                         .buttonStyle(.plain)
-                                        .help(L10n.t("rag.citation_open_hint"))
+                                        .help(tr("rag.citation_open_hint"))
                                         .accessibilityIdentifier("rag-citation-\(citation.index)")
                                     }
                                 }
@@ -837,7 +849,7 @@ struct LauncherCommandCard: View {
     private func localizedTitle(_ id: String, fallback: String) -> String {
         switch id {
         case "discover": return t("命令列表", "Browse Commands")
-        case "qa": return L10n.t("agent.command_title")
+        case "qa": return tr("agent.command_title")
         case "translate": return t("翻译", "Translate")
         case "google": return t("搜索 Google", fallback)
         case "github": return t("搜索 GitHub", fallback)
@@ -862,8 +874,8 @@ struct LauncherCommandCard: View {
 
     var title: String {
         switch commands.resolution {
-        case .question: return L10n.t("agent.command_title")
-        case .missingArgument(let id) where id == "qa": return L10n.t("agent.command_title")
+        case .question: return tr("agent.command_title")
+        case .missingArgument(let id) where id == "qa": return tr("agent.command_title")
         case .web(let id, let title, _): return localizedTitle(id, fallback: title)
         default: return t("启动器命令", "Launcher Command")
         }
@@ -885,7 +897,7 @@ struct LauncherCommandCard: View {
 
     private var actionTitle: String {
         if case .missingArgument(let id) = commands.resolution, id == "qa" {
-            return L10n.t("agent.open_window_action")
+            return tr("agent.open_window_action")
         }
         if case .answer = commands.answer { return t("复制", "Copy") }
         if case .web = commands.resolution { return t("在浏览器中打开", "Open in Browser") }
@@ -910,19 +922,19 @@ struct LauncherCommandCard: View {
                 : "\(active.name) · \(host)"
             if commands.answer == .loading { return t("正在等待 \(destination)…", "Waiting for \(destination)…") }
             if let contextBadge, !contextBadge.isEmpty {
-                return L10n.t("rag.scoped_ready_hint", ["destination": destination])
+                return tr("rag.scoped_ready_hint", ["destination": destination])
             }
-            return L10n.t("agent.quick_ready_hint", ["destination": destination])
+            return tr("agent.quick_ready_hint", ["destination": destination])
         case .web(_, _, let url):
             if commands.webFailed { return t("未能打开浏览器。请检查默认浏览器后重试。", "Could not open the browser. Check your default browser and retry.") }
             return t("按回车将搜索词发送至 \(url.host() ?? "")。", "Press Return to send the search terms to \(url.host() ?? "").")
         case .missingArgument(let id):
             if id == "img" { return t("输入「img 红色帆船」按画面搜索。", "Try “img red sailboat” to search by image content.") }
             if id == "qa", let contextBadge, !contextBadge.isEmpty {
-                return L10n.t("rag.scoped_prompt_hint")
+                return tr("rag.scoped_prompt_hint")
             }
             if id == "qa" {
-                return L10n.t("agent.empty_prompt_hint")
+                return tr("agent.empty_prompt_hint")
             }
             return t("在命令后输入内容。", "Enter text after the command.")
         case .argumentTooLong(_, let max):
@@ -931,7 +943,7 @@ struct LauncherCommandCard: View {
         }
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, locale: effectiveLocale) }
 }
 
 // A native non-editable text view preserves wrapping and text selection for plain output & definitions.

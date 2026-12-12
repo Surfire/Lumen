@@ -89,6 +89,7 @@ pub struct HostCore {
     pub(super) dialog_dismissed_in_show: bool,
     pub(super) cold_selection_retried_in_show: bool,
     pub(super) recent_files_pending_in_show: bool,
+    pub(super) search_diagnostic: Option<crate::protocol::SearchDiagnostic>,
 }
 
 impl HostCore {
@@ -289,6 +290,7 @@ impl HostCore {
             dialog_dismissed_in_show: false,
             cold_selection_retried_in_show: false,
             recent_files_pending_in_show: false,
+            search_diagnostic: None,
         };
         if !core.settings.onboarding_completed
             && (core.engine.cached_status().total_items > 0
@@ -1198,6 +1200,7 @@ impl HostCore {
             query_gen: self.client_query_gen,
             results_gen: self.results_gen,
             force_query_sync: false,
+            search_diagnostic: self.search_diagnostic.clone(),
         }
     }
 
@@ -1234,6 +1237,7 @@ impl HostCore {
             query_gen: self.client_query_gen,
             results_gen: self.results_gen,
             force_query_sync,
+            search_diagnostic: self.search_diagnostic.clone(),
         }
     }
 

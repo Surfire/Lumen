@@ -833,3 +833,167 @@ test("contextmenu and file drag include expected_id + results_gen and block whil
   document.dispatchEvent({ type: "pointermove", buttons: 1, clientX: 25, clientY: 10 });
   assert.equal(postedMessages.length, beforeCount);
 });
+
+test("onboarding step 0 reflects hotkey Ready/Conflict/Inactive consistently and targets general-hotkey", () => {
+  const { app, postedMessages, sendHost } = bootApp();
+
+  // 1. Conflict state must NOT claim "全局快捷键已就绪".
+  sendHost({
+    type: "state_update",
+    query: "",
+    scope_stack: [],
+    results: [],
+    selected_index: 0,
+    panel_mode: "search",
+    locale: "zh-CN",
+    show_onboarding: true,
+    hotkey_status: { active: false, shortcut: "Alt+Space", conflict: "PowerToys" },
+    query_gen: 0,
+    results_gen: 1,
+    force_query_sync: true,
+  });
+  assert.equal(app.dom.onboardingTitle.textContent, "快捷键冲突，需调整");
+  assert.ok(app.dom.onboardingSubtitle.textContent.includes("PowerToys"));
+  const editBtn = app.dom.onboardingBody.querySelector("button");
+  assert.ok(editBtn);
+  editBtn.click();
+  assert.deepEqual(postedMessages.at(-1), { type: "open_settings", tab: "general-hotkey" });
+
+  // 2. Inactive without conflict -> "全局快捷键未激活".
+  sendHost({
+    type: "state_update",
+    query: "",
+    scope_stack: [],
+    results: [],
+    selected_index: 0,
+    panel_mode: "search",
+    locale: "zh-CN",
+    show_onboarding: true,
+    hotkey_status: { active: false, shortcut: "Alt+Space", conflict: null },
+    query_gen: 0,
+    results_gen: 2,
+    force_query_sync: true,
+  });
+  assert.equal(app.dom.onboardingTitle.textContent, "全局快捷键未激活");
+
+  // 3. Active without conflict -> "全局快捷键已就绪".
+  sendHost({
+    type: "state_update",
+    query: "",
+    scope_stack: [],
+    results: [],
+    selected_index: 0,
+    panel_mode: "search",
+    locale: "zh-CN",
+    show_onboarding: true,
+    hotkey_status: { active: true, shortcut: "Alt+Space", conflict: null },
+    query_gen: 0,
+    results_gen: 3,
+    force_query_sync: true,
+  });
+  assert.equal(app.dom.onboardingTitle.textContent, "全局快捷键已就绪");
+});
+
+test("PDF body hits prioritize [Page N · snippet] above disambiguated parent subtitle", () => {
+  const { app, typeText, sendHost } = bootApp();
+
+  typeText("预算");
+  sendHost({
+    type: "results_update",
+    query: "预算",
+    scope_stack: [],
+    results: [
+      {
+        id: "C:\\Work\\Alpha\\2026\\report.pdf",
+        title: "report.pdf",
+        subtitle: "…\\Alpha\\2026",
+        path: "C:\\Work\\Alpha\\2026\\report.pdf",
+        kind: "file",
+        availability: "local",
+        category_badge: "PDF",
+        icon_data_uri: null,
+        symbol: "doc",
+        snippet: "第一季度预算复盘摘要",
+        pdf_page: 7,
+        has_preview: true,
+        highlight_ranges: [],
+      },
+    ],
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 10,
+    force_query_sync: false,
+  });
+
+  const rowEl = app.dom.resultsList.querySelectorAll(".result-row")[0];
+  assert.ok(rowEl);
+  const contentEl = rowEl.querySelector(".row-content");
+  const childClasses = contentEl.children.map((c) => c.className);
+  assert.deepEqual(childClasses, ["row-top", "row-snippet", "row-subtitle"]);
+  assert.equal(contentEl.children[1].textContent, "第 7 页 · 第一季度预算复盘摘要");
+  assert.equal(contentEl.children[2].textContent, "…\\Alpha\\2026");
+  assert.equal(contentEl.children[2].title, "C:\\Work\\Alpha\\2026\\report.pdf");
+});
+
+test("search_diagnostic distinguishes empty-state errors and preserves partial results with footer hint", () => {
+  const { app, postedMessages, typeText, sendHost } = bootApp();
+
+  // 1. Zero results + EngineError diagnostic renders diagnostic title/detail + clickable Settings button.
+  typeText("budget");
+  sendHost({
+    type: "results_update",
+    query: "budget",
+    scope_stack: [],
+    results: [],
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 11,
+    force_query_sync: false,
+    search_diagnostic: {
+      kind: "engine_error",
+      title: "本地搜索引擎暂时异常",
+      detail: "文件检索返回错误：database disk image is malformed",
+      action_tab: "about",
+    },
+  });
+  assert.equal(app.dom.emptyState.hidden, false);
+  assert.equal(app.dom.emptyStateTitle.textContent, "本地搜索引擎暂时异常");
+  const actionBtn = app.dom.emptyState.querySelector(".empty-state-action");
+  assert.ok(actionBtn);
+  actionBtn.click();
+  assert.deepEqual(postedMessages.at(-1), { type: "open_settings", tab: "about" });
+
+  // 2. Partial results + ScopeRestricted diagnostic keeps results and shows clickable footer hint.
+  sendHost({
+    type: "results_update",
+    query: "budget",
+    scope_stack: [],
+    results: [makeFileRow("app:calc", "Calculator", null)],
+    selected_index: 0,
+    panel_mode: "search",
+    query_gen: 1,
+    results_gen: 12,
+    force_query_sync: false,
+    search_diagnostic: {
+      kind: "scope_restricted",
+      title: "部分目录因范围或权限受限未完全收录",
+      detail: "有 5 处受限/待核验条目",
+      action_tab: "index",
+    },
+  });
+  assert.equal(app.dom.emptyState.hidden, true);
+  assert.equal(app.dom.resultsList.querySelectorAll(".result-row").length, 1);
+  assert.ok(app.dom.statusText.textContent.includes("部分目录因范围或权限受限未完全收录"));
+  assert.equal(typeof app.dom.statusText.onclick, "function");
+  app.dom.statusText.onclick();
+  assert.deepEqual(postedMessages.at(-1), { type: "open_settings", tab: "index" });
+});
+
+test("settings.js focuses #hotkey-record-btn on #general-hotkey and focus_settings_target reuse", () => {
+  const settingsSrc = fs.readFileSync(path.join(UI_DIR, "settings.js"), "utf8");
+  assert.match(settingsSrc, /cleaned === "general-hotkey"/);
+  assert.match(settingsSrc, /case "focus_settings_target":/);
+  assert.match(settingsSrc, /dom\.hotkeyRecordBtn\.focus\(\)/);
+});

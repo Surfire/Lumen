@@ -62,9 +62,12 @@ use crate::quick_switch::{
     DialogAdapter, DialogContext, DialogKind, SwitchOutcome, open_explorer_folders,
 };
 use crate::scripts::{ScriptCatalog, ScriptEntry, ScriptMode};
+#[cfg(windows)]
+use crate::search::diagnose_search_state;
 use crate::search::{
-    QueryState, SearchEvalOptions, SearchServices, evaluate_search, evaluate_search_with_options,
-    frecency_key_for_row, plan_lane2_query, resolve_translation_target_lang,
+    QueryState, SearchEvalOptions, SearchServices, disambiguate_file_subtitles, evaluate_search,
+    evaluate_search_with_diagnostics, frecency_key_for_row, plan_lane2_query,
+    resolve_translation_target_lang,
 };
 use crate::security::SecretStore;
 use crate::selection::{
@@ -186,6 +189,7 @@ pub enum SearchWorkerEvent {
     ResultsReady {
         generation: u64,
         rows: Vec<ResultRow>,
+        diagnostic: Option<crate::protocol::SearchDiagnostic>,
     },
 }
 

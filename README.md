@@ -5,8 +5,8 @@
 <h1 align="center">Lumen</h1>
 
 <p align="center">
-  <strong>macOS 与 Windows 统一原生极速搜索 + 个人 AI 助手（v0.11.0）—— 毫秒全盘秒搜、本地文件 RAG 与可控 Agent，全免费开源。</strong><br>
-  共享自研 Rust 毫秒级增量与 <code>mmap</code> 零拷贝索引核，把零阻塞热键唤起、满血 <code>CoarseIvf</code> ANN 混合语义检索、内置 <code>ai</code> 个人助手（L0 直调加固/记忆/技能/持久 MCP 池/审批 Diff）、Windows 单键 <code>Win</code> 唤醒与资源管理器空格 QuickLook、以及防回滚验签更新，塞进一个零订阅的原生热键里。
+  <strong>macOS 与 Windows 统一原生极速搜索 + 个人 AI 助手（v0.12.0）—— 毫秒全盘秒搜、本地文件 RAG 与可控 Agent，全免费开源。</strong><br>
+  共享自研 Rust 毫秒级增量、<code>mmap</code> 零拷贝与统一词法/RRF 融合内核，把零阻塞热键唤起、中文 2 字零重建 Bigram 加速与慢查询打断、内置 <code>ai</code> 个人助手（快答首次改文件必先审批/记忆/技能/持久 MCP 池）、Windows 剪贴板默认关闭与单键 <code>Win</code> 唤醒、以及强验签线性更新，塞进一个零订阅的原生热键里。
 </p>
 
 <p align="center">
@@ -107,7 +107,7 @@
 
 ## 六大核心痛点一次搞定
 
-### 01 · 全盘百万文件秒搜、mmap 冷启与非阻塞热键唤起（v0.11.0 双端提速与加固）
+### 01 · 全盘百万文件秒搜、统一融合、中文双字加速与非阻塞唤起（v0.12.0 双端体验与架构对齐）
 - **167 万实盘 ~1 ms、`mmap` 零拷贝冷启与 `0.13–0.29 ms` 增量热更新**：自研 Rust 共享核心（`lumen-domain`/`lumen-net`/`lumen-preview`）新增只读 `mmap` 平面缓存（`<db>-names.soa`，CRC32 + `scope_hash` 校验）、SQLite `item_delta` 增量热补丁（`disk_fallbacks == 0`）、常驻 `SearchPool`、驼峰/下划线缩写与 1 字符拼写容错，并接通双端二进制 FFI（热路径提速 **2.51×**）与零阻塞热键唤起（`ShowWindow` / `orderFront` 前零同步 UIA/COM 探测；冷/热/休眠恢复 GUI 首帧唤起按 [基准协议](docs/BENCHMARK.md) 单独度量，热态目标 `p95 ≤ 100 ms`）。`8gb` 档 50 万文件仅占 **70.1 MiB**（macOS 引擎内存态 p50 **0.36 ms**）/ **42.6 MiB**（Windows 引擎内存态 p50 **0.93 ms**），167 万真实磁盘文件仅占 **144.7 MiB**、引擎拼音首字母检索 **0.79 ms**。
 - **亚毫秒结构化过滤与天生懂中文**：零额外 `stat` 采集文件大小，支持 `s:>50mb` / `m:today` / `m:week` 内存态过滤（p50 **0.28–0.42 ms**）及悬浮补全条；开箱支持全拼、首字母与 `vsc` / `wx` / `ps` 缩写，本地不可逆哈希记住你的常用文件。
 - **看啥不用打开就能精读**：双端按 **`⌘Y` / `Ctrl+Y`** 开面板内嵌预览，按 **`空格`** 弹自适应独立浮窗——离线秒开 Markdown（含本地插图与深浅图，外链零转圈）、无锁防抖 Word/RTF（长文档高速连切零空白卡顿）、多工作表 Excel（自动跳到匹配 Sheet）、源码与 PDF（macOS 命中页琥珀色高亮 / Windows **连续滚动可缩放多页渲染**）；Windows 还额外内置**文件资源管理器空格 QuickLook**（支持图片、视频流、网页、Office 与 PDF，设置页可一键开关）。

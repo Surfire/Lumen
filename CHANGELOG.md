@@ -1,5 +1,21 @@
 # 更新记录
 
+## 0.12.0（build 78 · 正式版）
+
+- **用户信任、隐私边界与安全审批全面对齐（PR #65 / #66 / #67）**：
+  - **Windows 剪贴板历史默认关闭 + 60s 临时取用解耦 + 后台异步落盘**：对齐 macOS 与文档承诺，新装与缺字段配置默认关闭剪贴板历史落盘；60s 内存临时快速取用独立于持久化历史；存量 `v0.11.0` 用户升级后保留已有 `clipboard-history.json` 不删、暂缓新采集并弹出一次性非阻塞迁移横幅；落盘移至后台合并写线程（`ClipboardAsyncWriter`），消除 `WM_CLIPBOARDUPDATE` 主界面线程阻塞。
+  - **Windows 使用频率（Frecency）全量 SHA-256 不可逆哈希**：统一路径与条目键派生，启动自动一次性迁移清理旧明文 `frecency.json`。
+  - **搜索框快答（`LauncherQuick`）首次改文件/跑命令必先审批**：Rust 策略层新增 `SessionApprovalState::for_run(mode, policy)`，凡从搜索框快答发起的写操作/命令一律升窗停在 Diff 审批卡片等待确认；同步修复 Windows 低电量切换丢队列更新与 `LocalOpenAI` 批内中止。
+- **共享纯 Rust 搜索结果融合与 Windows 查询/回车一致性（PR #63 / #64 / #68 / #69）**：
+  - **唯一纯 Rust 词法与 RRF 融合引擎**：在 `crates/lumen-domain` 统一 CLI、macOS（进程内 FFI）与 Windows 排序语义，按「强文件名/拼音 → 正文命中 → 弱路径补位」分层去重并合并摘要/PDF 页码，根治名称结果挤掉唯一正文命中的问题。
+  - **Windows 全链路 `query_gen` / `results_gen` / `expected_id` 校验**：杜绝旧查询回包覆盖新输入或中文 IME 组字、迟到正文合并保持稳定选中项、回车/右键/拖拽防重排误开其他文件；同步修复 Windows 末次保存索引收敛与双盘按卷 USN v2 恢复，收敛 53 个 Swift 源码至 `scripts/swift-sources.txt` 并引入 15 项 `node --test` 前端时序行为测试。
+- **高频中文短词、最近文件与唤醒/渲染提速（PR #71 / #72 / #73）**：
+  - **零重建中文 2 字 Bigram 加速与慢查询即时打断**：增量兼容 `content_cjk_bigram` 辅助倒排索引（已有用户无需删库重建），受控基准下 2 字中文正文检索提速 395×–3,399× 且零漏召回；新增 `sqlite3_progress_handler` + 无锁 `lumen_session_interrupt` FFI 即时打断旧慢查询，Windows 正文阈值对齐至 `>= 2` 字符。
+  - **最近文件 O(1) 缓存与无阻塞唤醒瘦身**：`NameIndex` 增量维护本地可用最近文件缓存（排除云端占位），macOS 接入专用 `nameLane`；Windows `show_panel()` 剥离前景探针至异步 `ShowProbeJob`、移除重复 `ResizePanel` IPC、延后内存目标调整并以 `Arc` 零拷贝共享只读状态；macOS `AgentMarkdownView` 引入 4 条 MRU 流式缓存与 33ms 布局合并节流。
+- **双端交互诊断、PDF 页码摘要优先、实时多语言与发布安全加固（PR #74 / #75 / #76）**：
+  - **清晰诊断、父目录消歧与实时 i18n**：Windows 首次引导单状态展示并直达聚焦热键录制按钮（`#hotkey-record-btn`）；双端以结构化搜索诊断（零额外 SQLite 查询）替代静默吞错；双端重名文件自动展示最短区分父路径（tooltip 保留全路径），Windows 透传并优先渲染 PDF `[第 N 页 · ]` 正文片段；macOS 通用设置权限排障卡片默认折叠降噪，新增独立 `LumenLocaleState` 实现切换语言时含已打开 AI 窗口在内的全局实时刷新。
+  - **发布安全 fail-fast 与工程治理收敛**：`release.yml` 缺省签名密钥强制阻断、`publish` 启用串行锁、`update-feed` 线性提交禁止强推，`check-release-readiness.py` 补齐四端 ECDSA P-256 公钥一致性校验与 `--post-release` 实弹验签；对齐 `AGENTS.md`、架构文档、基准协议与三级验收口径。
+
 ## 0.12.0-rc.2（build 77）
 
 - **高频搜索、最近文件与唤醒渲染性能优化（Phase 3，PR #71 / #72 / #73）**：

@@ -67,25 +67,25 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ---
 
-## 3. macOS vs. Windows Feature Parity (v0.11.0)
+## 3. macOS vs. Windows Feature Parity (v0.12.0)
 
-| Feature | macOS (`v0.11.0`) | Windows (`v0.11.0`) |
+| Feature | macOS (`v0.12.0`) | Windows (`v0.12.0`) |
 | :--- | :--- | :--- |
-| Rust `mmap` cold start, live delta index & `<5ms` wake | ✅ `<db>-names.soa` zero-copy + binary FFI + `<5ms` wake | ✅ `<db>-names.soa` zero-copy + `<5ms` wake + standalone `Win`/`RWin` |
-| Personal Agent 2.0 (`ai` window, Memory, Skills, MCP) | ✅ Native SwiftUI + O(1) streaming Markdown + direct-exec L0 & MCP pool | ✅ Shared WebView2 + O(1) streaming Markdown + auto-surface approvals & MCP pool |
+| Rust `mmap` cold start, O(1) recent files, 2-char CJK bigram & non-blocking wake | ✅ `<db>-names.soa` + binary FFI + unified fusion + interruptible text search | ✅ `<db>-names.soa` + unified fusion + `query_gen`/`expected_id` safety + standalone `Win`/`RWin` |
+| Personal Agent 2.0 (`ai` window, approval-first Quick Ask writes, MCP) | ✅ Native SwiftUI + MRU streaming Markdown + approval-first Quick Ask writes | ✅ Shared WebView2 + O(1) streaming Markdown + auto-surface approvals & MCP pool |
 | Active `CoarseIvf` ANN hybrid RRF RAG & multi-file AI | ✅ `872 B/vec` shortlist + `<5ms` 1..=5 file pre-assembly + `⌘1`–`⌘4` | ✅ `872 B/vec` shortlist + `Ctrl/Shift+Click`/`Ctrl+Shift+A` + `Ctrl+1`–`4` |
 | 3-step first-run onboarding, micro-motion & native surfaces | ✅ `LumenTheme`/`LumenMotion` + `960pt` 40/60 glass preview | ✅ `tokens.css` motion + Win11 Acrylic/Mica + 5s idle suspend |
 | Open in AI Tools (Desktop & CLI) & File Drag-Out | ✅ Lazy submenu + `.onDrag` resident file drag | ✅ Lazy submenu (`-EncodedCommand`) + OLE `DoDragDrop` |
 | Custom Web Quicklinks, Pinned Apps & Migration | ✅ Supported + preview-confirmed import | ✅ **Full parity** + cross-platform `quicklinks` bundle sync |
 | Multi-level `Tab` scope, live `s:`/`m:` autocomplete & aliases | ✅ Supported (`0.28–0.42 ms`) | ✅ Supported (`0.28–0.42 ms`) |
-| 8 Native Languages & ECDSA P-256 Signed Mirror Updates | ✅ `CryptoKit.P256` + `setup-local-signing.sh` trust | ✅ Win32 CNG `BCryptVerifySignature` + 8-lang zero-UAC installer |
+| Live 8-Language UI & ECDSA P-256 Signed Mirror Updates | ✅ Live `LumenLocaleState` hot-switch + `CryptoKit.P256` + `setup-local-signing.sh` | ✅ `windows/ui/i18n.js` + Win32 CNG `BCryptVerifySignature` + 8-lang zero-UAC installer |
 | Battery-Quiet Power Mode (`0%` steady idle CPU) | ✅ Zero-polling `PowerStateMonitor` (~265× lower idle CPU) | ✅ `WM_POWERBROADCAST` + `EcoQoS` (`0%` steady idle) |
 | Inline (`⌘Y`/`Ctrl+Y`) & Floating previews | ✅ `960pt` jitter-free glass split + shared `lumen_preview_*` / PDFKit | ✅ Sandboxed WebView2 + async MTA PDF rasterization + LRU + zero-copy media |
 | File Explorer Spacebar QuickLook | Native macOS feature | ✅ **Windows-exclusive** (incl. Win11 tabs & RDP support) |
 | Open/Save Dialog Quick Switch | ✅ Supported (incl. sandboxed sheets) | ✅ Supported (`IFileDialog` / `#32770` + Win11 tabs) |
 | Selection Pass-Through (incl. Electron/AGY), 60s clipboard & replace | ✅ Dual AX wake + `SystemWide` + deep BFS + `⌘↩` replace | ✅ UIA 64-hop + `FindAll` nested WebView docs + `Ctrl+↩` replace |
 | Dedicated Permanent Snippets (`{{date}}`, `{{clipboard}}`) | ✅ Supported | ✅ Supported |
-| Private Clipboard History (`cb`) | ✅ Supported | ✅ Supported (with image thumbnails & file lists) |
+| Private Clipboard History (`cb`, off by default) | ✅ Opt-in default off | ✅ Opt-in default off + lossless upgrade banner + async writer |
 | Adaptive Window Tiling `win` & custom ratios | ✅ Supported | ✅ Supported (per-monitor DPI + UIPI-safe skip) |
 | `tr` / Built-In Gemma 2 & local `oMLX`/`Ollama` | ✅ Metal GPU + thermal pacing + region-aware mirror | ✅ Vulkan GPU / CPU AVX2 + hardware advice + offline import |
 | Local Offline Image OCR | ✅ Apple Vision OCR (persistent `--batch` pool) | ✅ WinRT `Windows.Media.Ocr` |

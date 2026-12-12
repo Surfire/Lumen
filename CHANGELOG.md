@@ -1,5 +1,18 @@
 # 更新记录
 
+## 0.12.0-rc.1（build 76）
+
+- **用户信任与隐私边界对齐（Phase 1，PR #65 / #66 / #67）**：
+  - **Windows 剪贴板历史默认关闭 + 60s 临时取用解耦 + 后台异步落盘（PR #65）**：对齐 macOS 与文档承诺，新装及缺字段配置默认关闭剪贴板历史落盘；60s 内存临时快速取用解耦至 `selection_enabled`（默认关闭历史时仍可用，绝不落盘）；旧版 `v0.11.0` 自动写入 `"clipboard_enabled": true` 的存量用户升级后保留已有 `clipboard-history.json` 不删、先暂停新采集，并弹出一次性非阻塞横幅让用户自选「保持开启 / 关闭并清空 / 忽略」；历史落盘移至后台合并写线程（`ClipboardAsyncWriter`），消除 `WM_CLIPBOARDUPDATE` 主界面线程 `sync_all()` 阻塞。
+  - **Windows 使用频率（Frecency）全量不可逆哈希（PR #66）**：复用 `lumen-domain` SHA-256，所有路径与条目（含文件、`app:lnk:`、`script:`、书签 URL）统一存为 `file:<64hex>` / `id:<64hex>`；启动加载自动一次性迁移并重写清理旧明文 `frecency.json`，对齐回车与右键菜单的键派生。
+  - **搜索框快答（`LauncherQuick`）首次改文件必先审批（PR #67）**：Rust 策略层新增 `SessionApprovalState::for_run(mode, policy)`，凡从搜索框快答发起的任务，即使全局默认 `AutoSafe` 或 `AutoAll`，首次涉及 L1 改文件或 L2 命令一律升窗并停在 Diff 审批卡片等待人工确认（拒绝后文件零改动）；独立打开的 AI 工作区（`WorkspaceAgent`）继续保留既有 `AutoSafe` 体验；同步补齐英文文案与 `windows/src/engine.rs` 低电量切换不丢排队正文更新及 `LocalOpenAI` 低电量批内中止。
+- **搜索结果融合统一与 Windows 查询/回车一致性（Phase 2，PR #68 / #69）**：
+  - **共享纯 Rust 结果融合（PR #68）**：在 `crates/lumen-domain` 沉淀唯一 `fuse_lexical_lanes` 与 `fuse_rrf_keys`，统一 CLI/`serve`、Windows 后台合并与 macOS（经进程内 FFI 合并主搜索与静默刷新两套重复逻辑）的排序语义——按「强文件名/拼音 → 正文命中 → 弱路径补位」分层去重并合并同文件摘要/PDF 页码，彻底解决“目录名匹配挤掉唯一正文命中”问题；弱路径命中不再虚增计数压制语义召回。
+  - **Windows 全链路查询代次与回车目标校验（PR #69）**：移除脆弱的 `pendingQueries` 字符串猜测，打通 `WebView2 <-> HostCore` 单调 `query_gen` / `results_gen` / `force_query_sync`，杜绝旧回包或后台空态覆盖新输入与中文输入法组字；迟到正文合并按稳定 `row.id` 保持方向键选中项；回车/右键/拖拽携带 `expected_id` 与 `results_gen`，列表重排自动重定位、目标失效安全忽略，杜绝误开其他文件。
+- **Windows 索引可靠性与工程测试门禁加固（PR #63 / #64）**：
+  - **Windows 末次保存必收敛 + 双盘按卷 USN v2 恢复 + WinGet 清理（PR #63）**：内容/向量/图像管道调度与节流 UI 状态刷新解耦，冷却期合并尾随补跑（空闲 0 线程）；NTFS USN 日志按卷持久化（`watch_win_usn_v2`，免全库重建平滑升级），单卷失效不再拖累健康卷全扫；移除被占用的 `Lumen.Lumen` WinGet 清单。
+  - **统一 Swift 源码清单与真实前端行为测试（PR #64）**：53 个共享 `app/*.swift` 模块收敛至 `scripts/swift-sources.txt`，恢复 `scripts/run-swift-properties.sh` 接入 CI 并顺手修复 `MarkdownMediaPrepass` 一处 `O(N²)` 预览卡顿回归；新增零依赖 `node --test` Windows UI 行为测试套件；修复 CI 重命名漏检与多脚本 `sh -n` 漏检。
+
 ## 0.11.0（build 75 · 正式版）
 
 - **Windows 新增单键 `Win` / `RWin` 全局唤醒快捷键（对齐 Raycast 习惯，PR #59）**：

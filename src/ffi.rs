@@ -20,6 +20,7 @@ use std::{
 
 pub struct LumenSessionHandle {
     db_path: PathBuf,
+    interrupt: Arc<rusqlite::InterruptHandle>,
     search: Mutex<SearchSession>,
     aux: Mutex<Option<SearchSession>>,
 }
@@ -268,8 +269,10 @@ pub unsafe extern "C" fn lumen_session_open_lane(
             "empty path"
         );
         let session = SearchSession::open_with_names(Path::new(db), with_name_index)?;
+        let interrupt = session.interrupt_handle();
         Ok(Box::into_raw(Box::new(LumenSessionHandle {
             db_path: PathBuf::from(db),
+            interrupt,
             search: Mutex::new(session),
             aux: Mutex::new(None),
         })))
@@ -975,6 +978,17 @@ pub unsafe extern "C" fn lumen_semantic_trim_idle(
         i32::from(evicted)
     }));
     result.unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_session_interrupt(handle: *mut LumenSessionHandle) {
+    if !handle.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(handle) = unsafe { handle.as_ref() } {
+                handle.interrupt.interrupt();
+            }
+        }));
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2980,5 +2994,41 @@ mod tests {
         // Null pointer returns structured error JSON safely.
         let null_err = unsafe { reply(lumen_fuse_lexical_lanes_json(ptr::null())) };
         assert!(null_err["error"].is_string());
+    }
+
+    #[test]
+    fn lumen_session_interrupt_is_null_safe_and_lock_free() {
+        // NULL handle is a no-op.
+        unsafe { lumen_session_interrupt(ptr::null_mut()) };
+
+        let fixture = Fixture::new("ffi-interrupt");
+        let root = fixture.0.join("files");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("note.txt"), "alpha beta gamma needle").unwrap();
+        let db = fixture.0.join("index.db");
+        crate::scan(
+            &db,
+            &crate::Scope {
+                roots: vec![root.clone()],
+                documents: true,
+                content_roots: Some(vec![root]),
+                ..crate::Scope::default()
+            },
+        )
+        .unwrap();
+        crate::index_content(&db, 16).unwrap();
+
+        let db_c = CString::new(db.to_str().unwrap()).unwrap();
+        let handle = unsafe { lumen_session_open_lane(db_c.as_ptr(), ptr::null(), false) };
+        assert!(!handle.is_null());
+
+        // Calling interrupt outside an active query is a harmless no-op and does not
+        // poison subsequent searches.
+        unsafe { lumen_session_interrupt(handle) };
+        let req = cjson(&json!({"id": 1, "op": "search", "query": "needle", "mode": "text"}));
+        let res = unsafe { reply(lumen_session_search_json(handle, req.as_ptr())) };
+        assert_eq!(res["hits"].as_array().unwrap().len(), 1);
+
+        unsafe { lumen_session_close(handle) };
     }
 }

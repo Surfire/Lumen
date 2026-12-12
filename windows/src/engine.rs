@@ -13,7 +13,7 @@ use lumen::{
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -2256,6 +2256,36 @@ impl EngineHandle {
         session.search(query, mode, limit)
     }
 
+    /// Runs `Mode::Text` / SQLite lexical search on the dedicated slow `SearchSession`
+    /// with a SQLite progress-handler cancellation check tied to `(generation, latest_gen)`
+    /// so superseded scans abort mid-query in <1ms without locking or extra threads.
+    pub fn search_lane_slow_cancellable(
+        &self,
+        query: &str,
+        mode: Mode,
+        limit: usize,
+        generation: u64,
+        latest_gen: &Arc<AtomicU64>,
+    ) -> Result<Vec<Hit>> {
+        if latest_gen.load(Ordering::Relaxed) != generation || !self.db_path.exists() {
+            return Ok(Vec::new());
+        }
+        let mut guard = self
+            .slow_session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("slow search session lock poisoned"))?;
+        if latest_gen.load(Ordering::Relaxed) != generation {
+            return Ok(Vec::new());
+        }
+        if guard.is_none() {
+            *guard = Some(SearchSession::open_with_names(&self.db_path, false)?);
+        }
+        let Some(session) = guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        session.search_cancellable(query, mode, limit, generation, latest_gen)
+    }
+
     /// Queries `pdf_page` + `document.body` to find the first 1-based matching PDF page for
     /// `query`, returning `None` when `query` is empty or no indexed PDF page matches.
     pub fn pdf_matched_page(&self, path: &str, query: Option<&str>) -> Option<usize> {
@@ -3820,6 +3850,17 @@ mod tests {
             .expect("slow lane search succeeds while primary session lock is held");
         assert_eq!(slow_hits.len(), 1);
         assert!(slow_hits[0].name == "readme.txt");
+
+        let latest_gen = Arc::new(AtomicU64::new(7));
+        let stale_slow = engine
+            .search_lane_slow_cancellable("unique-slow-lane-needle", Mode::Text, 10, 6, &latest_gen)
+            .expect("stale cancellable slow search returns Ok(empty)");
+        assert!(stale_slow.is_empty());
+        let fresh_slow = engine
+            .search_lane_slow_cancellable("unique-slow-lane-needle", Mode::Text, 10, 7, &latest_gen)
+            .expect("current-generation cancellable slow search succeeds");
+        assert_eq!(fresh_slow.len(), 1);
+        assert_eq!(fresh_slow[0].name, "readme.txt");
 
         assert_eq!(
             engine.pdf_matched_page(&pdf_path_str, Some("quarterly budget")),

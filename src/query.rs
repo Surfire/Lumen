@@ -972,14 +972,61 @@ fn find_names_with_sep(
 fn find_text(conn: &Connection, terms: &Terms, words: &str, limit: usize) -> Result<Vec<Hit>> {
     let anchor = anchors(terms.words.iter());
     let (stamp, state_join) = document_stamp_sql(conn)?;
-    let (from, order) = if anchor.is_empty() {
-        // Start at documents, even when an index on item.path could satisfy ORDER BY.
-        ("document d CROSS JOIN item i ON i.id=d.id", "i.path")
+    let cjk_bigrams: Vec<&str> = if anchor.is_empty() && crate::cjk_bigram_ready(conn)? {
+        let mut grams: Vec<&str> = terms
+            .words
+            .iter()
+            .map(String::as_str)
+            .filter(|w| crate::index::is_cjk_bigram(w))
+            .collect();
+        grams.sort_unstable();
+        grams.dedup();
+        grams
     } else {
+        Vec::new()
+    };
+    let (from, order, gram_clause, drive_param, extra_grams_json) = if !anchor.is_empty() {
         (
             "content_fts CROSS JOIN document d ON d.id=content_fts.rowid
              CROSS JOIN item i ON i.id=d.id AND content_fts MATCH ?3",
             "rank,i.path",
+            "",
+            anchor.as_str(),
+            None,
+        )
+    } else if let Some(&first_gram) = cjk_bigrams.first() {
+        let extra = if cjk_bigrams.len() > 1 {
+            Some(serde_json::to_string(&cjk_bigrams[1..])?)
+        } else {
+            None
+        };
+        let gram_filter = if extra.is_some() {
+            " AND cb.gram=?3 AND NOT EXISTS (
+                SELECT 1 FROM json_each(?6) g
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM content_cjk_bigram cb2
+                    WHERE cb2.gram=g.value AND cb2.doc_id=d.id
+                )
+            )"
+        } else {
+            " AND cb.gram=?3"
+        };
+        (
+            "content_cjk_bigram cb CROSS JOIN document d ON d.id=cb.doc_id
+             CROSS JOIN item i ON i.id=d.id",
+            "i.path",
+            gram_filter,
+            first_gram,
+            extra,
+        )
+    } else {
+        // Start at documents, even when an index on item.path could satisfy ORDER BY.
+        (
+            "document d CROSS JOIN item i ON i.id=d.id",
+            "i.path",
+            "",
+            anchor.as_str(),
+            None,
         )
     };
     let filters = terms.filters_for_conn(conn, cfg!(windows))?;
@@ -987,34 +1034,60 @@ fn find_text(conn: &Connection, terms: &Terms, words: &str, limit: usize) -> Res
     let sql = format!(
         "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
          FROM {from} {state_join}
-         WHERE ?3 IS NOT NULL AND ?5 IS NOT NULL AND i.availability<>'unverified' AND {SUFFIX_FILTER}
+         WHERE ?3 IS NOT NULL AND ?5 IS NOT NULL{gram_clause} AND i.availability<>'unverified' AND {SUFFIX_FILTER}
            {filters} AND NOT EXISTS (SELECT 1 FROM json_each(?1) t WHERE instr(d.normalized,t.value)=0)
          ORDER BY {order} LIMIT ?4"
     );
     let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt.query_map(
-        params![words, terms.suffix, anchor, limit as i64, paths],
-        |row| {
-            let mut hit = row_hit(row, "text")?;
-            let text: String = row.get(4)?;
-            hit.document_stamp = read_document_stamp(row)?;
-            let page = if hit.document_stamp.is_some()
-                && crate::index::DocumentKind::for_path(std::path::Path::new(&hit.path))
-                    == Some(crate::index::DocumentKind::Pdf)
-            {
-                crate::content::matching_page(conn, row.get(6)?, &text, &terms.words)?
-            } else {
-                None
-            };
-            hit.pdf_page = page.map(|(number, _)| number);
-            hit.snippet = Some(short_snippet(
-                page.map_or(&text, |(_, page)| page),
-                &terms.words[0],
-            ));
-            Ok(hit)
-        },
-    )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Hit> {
+        let mut hit = row_hit(row, "text")?;
+        let text: String = row.get(4)?;
+        hit.document_stamp = read_document_stamp(row)?;
+        let page = if hit.document_stamp.is_some()
+            && crate::index::DocumentKind::for_path(std::path::Path::new(&hit.path))
+                == Some(crate::index::DocumentKind::Pdf)
+        {
+            crate::content::matching_page(conn, row.get(6)?, &text, &terms.words)?
+        } else {
+            None
+        };
+        hit.pdf_page = page.map(|(number, _)| number);
+        hit.snippet = Some(short_snippet(
+            page.map_or(&text, |(_, page)| page),
+            &terms.words[0],
+        ));
+        Ok(hit)
+    };
+    let collected: rusqlite::Result<Vec<Hit>> =
+        if let Some(extra_grams) = extra_grams_json.as_deref() {
+            stmt.query_map(
+                params![
+                    words,
+                    terms.suffix,
+                    drive_param,
+                    limit as i64,
+                    paths,
+                    extra_grams
+                ],
+                map_row,
+            )?
+            .collect()
+        } else {
+            stmt.query_map(
+                params![words, terms.suffix, drive_param, limit as i64, paths],
+                map_row,
+            )?
+            .collect()
+        };
+    match collected {
+        Ok(hits) => Ok(hits),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::OperationInterrupted =>
+        {
+            Ok(Vec::new())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(test)]

@@ -534,7 +534,17 @@ pub(crate) fn plan_lane2_query(
     }
     let mode = parse_mode(state.mode.as_deref());
     let allow_name = matches!(mode, Mode::Name | Mode::All);
-    let allow_text = matches!(mode, Mode::Text | Mode::All);
+    // Align with macOS LauncherModel: require >= 2 non-whitespace searchable chars
+    // for full-text search so 1-char typing stays on the fast name lane without
+    // scanning `document`, while keeping >= 2-char CJK bigrams and English words enabled.
+    let text_word_chars = file_query
+        .words
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '“' | '”'))
+        .count();
+    let allow_text = matches!(mode, Mode::Text | Mode::All)
+        && file_query.single_kind() != Some("folder")
+        && text_word_chars >= 2;
     let allow_semantic = settings.gemma_semantic_enabled
         && !scoped_mode
         && !file_query.is_filtered()
@@ -5247,5 +5257,32 @@ mod tests {
         assert!(!merged_rows.iter().any(|r| r.title == "不会覆盖强命中.md"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_lane2_query_requires_two_chars_for_text_lane_aligned_with_macos() {
+        let settings = WinSettings::default();
+        let plan_for = |query: &str| {
+            let state = QueryState {
+                query: query.to_string(),
+                scope_stack: Vec::new(),
+                mode: None,
+            };
+            plan_lane2_query(&state, &settings, None).expect("expected lane2 plan")
+        };
+
+        // 1-char queries must keep name search enabled but skip document text scan.
+        assert!(!plan_for("a").allow_text);
+        assert!(plan_for("a").allow_name);
+        assert!(!plan_for("决").allow_text);
+        assert!(!plan_for("kind:doc 决").allow_text);
+        assert!(!plan_for("kind:doc").allow_text);
+        assert!(!plan_for("kind:folder 决策").allow_text);
+
+        // >= 2-char CJK bigrams and English words must keep full-text search enabled.
+        assert!(plan_for("决策").allow_text);
+        assert!(plan_for("go").allow_text);
+        assert!(plan_for("kind:doc 决策").allow_text);
+        assert!(plan_for("决策事").allow_text);
     }
 }

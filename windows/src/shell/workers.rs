@@ -91,7 +91,6 @@ impl ShellRuntime {
                             generation,
                             foreground_hwnd,
                             selection_enabled,
-                            clipboard_enabled,
                             tracker,
                         } => {
                             let dialog_adapter = crate::quick_switch::Win32DialogAdapter;
@@ -104,7 +103,7 @@ impl ShellRuntime {
                             };
                             let fresh_clip = tracker.lock().ok().and_then(|t| {
                                 t.fresh_text(
-                                    clipboard_enabled,
+                                    selection_enabled,
                                     Instant::now(),
                                     read_clipboard_text_if_safe,
                                 )

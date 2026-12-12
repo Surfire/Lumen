@@ -136,7 +136,6 @@ pub(super) enum ShowProbeJob {
         generation: u64,
         foreground_hwnd: isize,
         selection_enabled: bool,
-        clipboard_enabled: bool,
         tracker: Arc<Mutex<ClipboardTracker>>,
     },
     ColdRetryForAi {
@@ -1502,13 +1501,12 @@ impl ShellRuntime {
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.set_normal_memory_target();
         }
-        let (show_generation, selection_enabled, clipboard_enabled, tracker_handle, effects) = {
+        let (show_generation, selection_enabled, tracker_handle, effects) = {
             let mut core = self.core.borrow_mut();
             let (show_gen, effects) = core.prepare_for_instant_show(prev_isize, None);
             (
                 show_gen,
                 core.settings().selection_enabled,
-                core.settings().clipboard_enabled,
                 core.clipboard_tracker_handle(),
                 effects,
             )
@@ -1532,7 +1530,6 @@ impl ShellRuntime {
             generation: show_generation,
             foreground_hwnd: prev_isize,
             selection_enabled,
-            clipboard_enabled,
             tracker: tracker_handle,
         });
 
@@ -1595,15 +1592,19 @@ impl ShellRuntime {
             }
             return;
         }
-        let sensitive = is_current_clipboard_sensitive();
-        let Ok(enabled) = self
-            .core
-            .try_borrow()
-            .map(|core| core.settings().clipboard_enabled)
-        else {
+        let Ok((clipboard_enabled, selection_enabled)) = self.core.try_borrow().map(|core| {
+            (
+                core.settings().clipboard_enabled,
+                core.settings().selection_enabled,
+            )
+        }) else {
             return;
         };
-        let payload = if !sensitive && enabled {
+        if !clipboard_enabled && !selection_enabled {
+            return;
+        }
+        let sensitive = is_current_clipboard_sensitive();
+        let payload = if !sensitive && clipboard_enabled {
             capture_clipboard_payload_if_safe()
         } else {
             None
@@ -1640,7 +1641,9 @@ impl ShellRuntime {
             }
         }
         drop(core);
-        self.push_settings_snapshot();
+        if clipboard_enabled {
+            self.push_settings_snapshot();
+        }
     }
 
     fn sync_quicklook_hook(&self, enabled: bool) {
@@ -2992,6 +2995,7 @@ impl ShellRuntime {
             core.next_search_gen();
             core.cancel_ai_prompt();
             core.shutdown_agent_runtime();
+            let _ = core.flush_clipboard_persistence();
             core.gemma_cancel.store(true, Ordering::Release);
             core.update_cancel.store(true, Ordering::Release);
         }

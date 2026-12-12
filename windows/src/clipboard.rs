@@ -9,6 +9,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Duration during which a newly copied non-sensitive clipboard text remains eligible
@@ -428,12 +430,7 @@ impl ClipboardHistoryStore {
 
     /// Atomically persists clipboard history using [`write_private_atomic`].
     pub fn save(&self) -> Result<()> {
-        let envelope = serde_json::json!({
-            "items": &self.items,
-        });
-        let mut payload = serde_json::to_vec_pretty(&envelope)?;
-        payload.push(b'\n');
-        write_private_atomic(&self.path, &payload)
+        save_clipboard_items_atomic(&self.path, &self.items)
     }
 
     /// Updates retention limit (clamped `20..=1000`) and prunes oldest unpinned entries.
@@ -827,6 +824,171 @@ impl ClipboardHistoryStore {
         }
         if !removed.is_empty() {
             self.cleanup_media_for_removed(&removed);
+        }
+    }
+}
+
+/// Atomically writes `items` to `path` as formatted JSON with private permissions.
+pub(crate) fn save_clipboard_items_atomic(
+    path: &Path,
+    items: &[ClipboardHistoryItem],
+) -> Result<()> {
+    let envelope = serde_json::json!({
+        "items": items,
+    });
+    let mut payload = serde_json::to_vec_pretty(&envelope)?;
+    payload.push(b'\n');
+    write_private_atomic(path, &payload)
+}
+
+#[derive(Default)]
+struct ClipboardWriterState {
+    pending: Option<(PathBuf, Vec<ClipboardHistoryItem>)>,
+    submitted_gen: u64,
+    completed_gen: u64,
+    last_error: Option<String>,
+    shutdown: bool,
+}
+
+/// Single coalescing background writer that offloads `clipboard-history.json` serialization
+/// and atomic disk persistence (`sync_all` + ACL + rename) off the Win32 UI thread.
+///
+/// The worker thread is spawned lazily on the first write so fresh installs with clipboard
+/// history disabled incur zero background thread overhead.
+pub struct ClipboardAsyncWriter {
+    shared: Arc<(Mutex<ClipboardWriterState>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Default for ClipboardAsyncWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClipboardAsyncWriter {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new((Mutex::new(ClipboardWriterState::default()), Condvar::new())),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn ensure_worker_started(&self) {
+        let mut handle_guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if handle_guard.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let spawned = std::thread::Builder::new()
+            .name("lumen-win-clipboard-writer".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*shared;
+                loop {
+                    let (job, target_gen) = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(next) = guard.pending.take() {
+                                break (next, guard.submitted_gen);
+                            }
+                            if guard.shutdown {
+                                return;
+                            }
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let (path, items) = job;
+                    let result = save_clipboard_items_atomic(&path, &items);
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.completed_gen = guard.completed_gen.max(target_gen);
+                    guard.last_error = result.err().map(|err| err.to_string());
+                    cvar.notify_all();
+                }
+            });
+        match spawned {
+            Ok(handle) => {
+                *handle_guard = Some(handle);
+            }
+            Err(spawn_err) => {
+                // Fallback only if OS refuses thread creation: drain synchronously so no data is lost.
+                drop(handle_guard);
+                let (lock, cvar) = &*self.shared;
+                let pending = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.pending.take().map(|job| (job, guard.submitted_gen))
+                };
+                if let Some(((path, items), target_gen)) = pending {
+                    let result = save_clipboard_items_atomic(&path, &items);
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.completed_gen = guard.completed_gen.max(target_gen);
+                    guard.last_error = result
+                        .err()
+                        .map(|err| err.to_string())
+                        .or_else(|| Some(format!("clipboard writer spawn fallback: {spawn_err}")));
+                    cvar.notify_all();
+                }
+            }
+        }
+    }
+
+    /// Enqueues the latest clipboard snapshot for coalesced background persistence without
+    /// blocking the caller on JSON formatting or disk I/O.
+    pub fn enqueue(&self, path: PathBuf, items: Vec<ClipboardHistoryItem>) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.submitted_gen = guard.submitted_gen.saturating_add(1);
+            guard.pending = Some((path, items));
+            cvar.notify_all();
+        }
+        self.ensure_worker_started();
+    }
+
+    /// Blocks until all previously enqueued clipboard snapshots have been written to disk.
+    /// Returns immediately without spawning a thread when no writes have been enqueued.
+    pub fn flush(&self) -> Result<()> {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let target = guard.submitted_gen;
+        if target == 0 {
+            return Ok(());
+        }
+        while guard.completed_gen < target {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(err) = &guard.last_error {
+            anyhow::bail!("{err}");
+        }
+        Ok(())
+    }
+
+    /// Enqueues `items` through the single writer and blocks until the write completes,
+    /// guaranteeing strict ordering with any in-flight background `WM_CLIPBOARDUPDATE` write.
+    pub fn save_and_flush(&self, path: PathBuf, items: Vec<ClipboardHistoryItem>) -> Result<()> {
+        self.enqueue(path, items);
+        self.flush()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_spawned_worker(&self) -> bool {
+        self.worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+}
+
+impl Drop for ClipboardAsyncWriter {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            cvar.notify_all();
+        }
+        let handle = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
         }
     }
 }
@@ -2506,5 +2668,53 @@ mod tests {
         assert_eq!(bounded_non_empty_text("\u{200B}", 64), None);
         assert_eq!(bounded_non_empty_text(" \u{FEFF}\n\u{0007}", 64), None);
         assert_eq!(bounded_non_empty_text("好", 64).as_deref(), Some("好"));
+    }
+
+    #[test]
+    fn async_writer_is_lazy_coalesces_rapid_updates_flushes_and_drains_on_drop() {
+        let store_path = unique_temp_path("async-writer");
+        let mut store = ClipboardHistoryStore::load(&store_path, 50).unwrap();
+
+        // Unused writer must NOT spawn a background thread, even after flush().
+        let writer = ClipboardAsyncWriter::new();
+        assert!(!writer.has_spawned_worker());
+        writer.flush().expect("flush on unused writer");
+        assert!(!writer.has_spawned_worker());
+        assert!(!store_path.exists());
+
+        // Rapid burst of 25 enqueued snapshots coalesces cleanly and flushes deterministically.
+        for idx in 1..=25u64 {
+            store.record_text(&format!("burst item {idx}"), idx);
+            writer.enqueue(store_path.clone(), store.items.clone());
+        }
+        assert!(writer.has_spawned_worker());
+        writer.flush().expect("flush burst");
+
+        let reloaded = ClipboardHistoryStore::load(&store_path, 50).expect("reload after flush");
+        assert_eq!(reloaded.items.len(), 25);
+        assert_eq!(reloaded.items[0].text.as_deref(), Some("burst item 25"));
+
+        // save_and_flush serializes clear_all after enqueued writes without stale overwrites.
+        store.clear_all();
+        writer
+            .save_and_flush(store_path.clone(), store.items.clone())
+            .expect("clear flush");
+        let reloaded_empty =
+            ClipboardHistoryStore::load(&store_path, 50).expect("reload after clear");
+        assert!(reloaded_empty.items.is_empty());
+
+        // Drop drains pending enqueue before returning.
+        store.record_text("drained on drop", 99);
+        writer.enqueue(store_path.clone(), store.items.clone());
+        drop(writer);
+        let reloaded_drop =
+            ClipboardHistoryStore::load(&store_path, 50).expect("reload after drop");
+        assert_eq!(reloaded_drop.items.len(), 1);
+        assert_eq!(
+            reloaded_drop.items[0].text.as_deref(),
+            Some("drained on drop")
+        );
+
+        let _ = fs::remove_dir_all(store_path.parent().unwrap());
     }
 }

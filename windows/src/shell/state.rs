@@ -16,6 +16,7 @@ pub struct HostCore {
     pub(super) currency_store: CurrencyRateStore,
     pub(super) snippets: SnippetLibrary,
     pub(super) clipboard: ClipboardHistoryStore,
+    pub(super) clipboard_writer: crate::clipboard::ClipboardAsyncWriter,
     pub(super) clipboard_tracker: Arc<Mutex<ClipboardTracker>>,
     pub(super) bookmarks: BookmarkLibrary,
     pub(super) scripts: ScriptCatalog,
@@ -208,6 +209,7 @@ impl HostCore {
             currency_store,
             snippets,
             clipboard,
+            clipboard_writer: crate::clipboard::ClipboardAsyncWriter::new(),
             clipboard_tracker: Arc::new(Mutex::new(ClipboardTracker::new(initial_clipboard_seq()))),
             bookmarks,
             scripts,
@@ -528,7 +530,26 @@ impl HostCore {
         read_text: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
         let tracker = self.clipboard_tracker.lock().ok()?;
-        tracker.fresh_text(self.settings.clipboard_enabled, Instant::now(), read_text)
+        tracker.fresh_text(self.settings.selection_enabled, Instant::now(), read_text)
+    }
+
+    pub(super) fn schedule_clipboard_save(&self) {
+        self.clipboard_writer.enqueue(
+            self.clipboard.path().to_path_buf(),
+            self.clipboard.items.clone(),
+        );
+    }
+
+    pub(super) fn save_clipboard_and_flush(&self) -> Result<()> {
+        self.clipboard_writer.save_and_flush(
+            self.clipboard.path().to_path_buf(),
+            self.clipboard.items.clone(),
+        )
+    }
+
+    /// Flushes any pending asynchronous clipboard history persistence to disk.
+    pub fn flush_clipboard_persistence(&self) -> Result<()> {
+        self.clipboard_writer.flush()
     }
 
     pub fn record_system_clipboard_change(
@@ -552,7 +573,7 @@ impl HostCore {
                 .record_text_with_source(&raw, now_ms, source_app)
                 .is_some()
             {
-                let _ = self.clipboard.save();
+                self.schedule_clipboard_save();
             }
         }
     }
@@ -575,7 +596,7 @@ impl HostCore {
                 .record_image(&png_bytes, thumbnail_data_uri, source_app, now_ms)
                 .is_some()
             {
-                let _ = self.clipboard.save();
+                self.schedule_clipboard_save();
             }
         }
     }
@@ -597,7 +618,7 @@ impl HostCore {
                 .record_files(paths, source_app, now_ms)
                 .is_some()
             {
-                let _ = self.clipboard.save();
+                self.schedule_clipboard_save();
             }
         }
     }
@@ -896,13 +917,20 @@ impl HostCore {
         let empty_query = self.query.trim().is_empty() && self.scope_stack.is_empty();
         let (mut w, mut h) =
             PanelGeometry::compute_size(&self.results, &self.overlay, has_banner, empty_query);
+        let migration_banner_h = if self.settings.clipboard_migration_pending {
+            40
+        } else {
+            0
+        };
         let shell_chrome = PanelGeometry::HEADER_HEIGHT
             + PanelGeometry::FOOTER_HEIGHT
             + if has_banner {
                 PanelGeometry::BANNER_HEIGHT
             } else {
                 0
-            };
+            }
+            + migration_banner_h;
+        h += migration_banner_h;
         let showing_context_quick_actions = self.captured_context.is_some()
             && empty_query
             && !self.ai_card_open
@@ -961,13 +989,7 @@ impl HostCore {
             );
         }
         if self.ai_card_open || self.script_card_open {
-            let card_min_h = PanelGeometry::HEADER_HEIGHT
-                + PanelGeometry::FOOTER_HEIGHT
-                + if has_banner {
-                    PanelGeometry::BANNER_HEIGHT
-                } else {
-                    0
-                }
+            let card_min_h = shell_chrome
                 + if self.captured_context.is_some() {
                     32
                 } else {
@@ -1143,6 +1165,7 @@ impl HostCore {
             pinned_snippets: self.snippets.pinned_views(),
             theme_mode: self.settings.theme_mode.clone(),
             clipboard_items,
+            clipboard_migration_pending: self.settings.clipboard_migration_pending,
             backdrop_active: self.backdrop_active,
             show_onboarding: self.should_show_onboarding(),
         }
@@ -1253,6 +1276,7 @@ impl HostCore {
                 .collect(),
             quick_switch_folders: self.settings.quick_switch_folders.clone(),
             clipboard_enabled: self.settings.clipboard_enabled,
+            clipboard_migration_pending: self.settings.clipboard_migration_pending,
             clipboard_limit: self.settings.clipboard_limit,
             clipboard_items: self.clipboard.items.iter().map(|i| i.to_view()).collect(),
             selection_enabled: self.settings.selection_enabled,

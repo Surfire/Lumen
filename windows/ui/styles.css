@@ -144,6 +144,38 @@ body {
   min-width: 0;
 }
 
+/* One-time Clipboard Privacy Migration Notice (40px) */
+.clipboard-migration-banner {
+  flex: 0 0 40px;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px 0 14px;
+  background: var(--banner-bg);
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.clipboard-migration-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clipboard-migration-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
 .quick-switch-lead {
   display: flex;
   align-items: center;

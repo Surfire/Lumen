@@ -3583,6 +3583,7 @@ mod tests {
         let apps = sample_apps();
         let file_icons = FileIconCache::new();
         let settings = WinSettings {
+            clipboard_enabled: true,
             scripts_enabled: true,
             bookmarks_enabled: true,
             ..Default::default()

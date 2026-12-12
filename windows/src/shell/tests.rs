@@ -1917,7 +1917,11 @@ fn wave_rc4_shell_handlers_scripts_clipboard_and_gemma_snapshot_order() {
     });
     assert_eq!(core.settings_snapshot().pending_snippet_prefill, None);
 
-    // 6. Clipboard ResultsUpdate includes clipboard_items only in clipboard mode.
+    // 6. Clipboard ResultsUpdate includes clipboard_items only in clipboard mode (requires opt-in).
+    let _ = core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
     core.record_system_clipboard_change(201, false, Some("clipboard-needle".to_string()), None);
     let normal_effs = core.handle_ui_message(UiToHost::QueryChanged {
         query: "hello".to_string(),
@@ -2405,6 +2409,10 @@ fn wave2a_quicklook_wiring_tray_state_and_context_actions() {
     );
 
     // Clipboard context actions: copy_clipboard, clipboard_toggle_pin, clipboard_save_snippet, clipboard_delete, clipboard_clear.
+    let _ = core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
     core.record_system_clipboard_change(
         301,
         false,
@@ -3759,6 +3767,10 @@ fn search_hot_path_emits_lightweight_results_update_and_registers_clipboard_imag
     );
 
     // Clipboard image registration must store only a resident path reference (zero eager bytes in registry).
+    let _ = core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
     let clip_img_path = root.join("lazy-shot.png");
     let clip_png = crate::clipboard::encode_png_rgba(4, 4, &[0x7Fu8; 64]).unwrap();
     fs::write(&clip_img_path, &clip_png).unwrap();
@@ -3794,4 +3806,367 @@ fn search_hot_path_emits_lightweight_results_update_and_registers_clipboard_imag
     assert_eq!(streamed.body, clip_png);
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn clipboard_privacy_default_off_ephemeral_decoupling_migration_and_async_opt_in() {
+    let root_path = std::env::temp_dir().join(format!(
+        "lumen-win-clipboard-privacy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root_path).unwrap();
+    struct CleanDir(PathBuf);
+    impl Drop for CleanDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = CleanDir(root_path);
+    let shared_engine = EngineHandle::open(&root.0.join("shared-test.sqlite")).unwrap();
+    // Helper to build a HostCore backed by `WinSettings::load(&dir/windows-settings.json)`.
+    let build_core_from_dir = |dir: &Path| -> HostCore {
+        fs::create_dir_all(dir).unwrap();
+        let settings_path = dir.join("windows-settings.json");
+        let settings = WinSettings::load(&settings_path).unwrap();
+        HostCore::new(
+            shared_engine.clone(),
+            AppCatalog::default(),
+            settings,
+            settings_path,
+            Box::new(SmokeMockDialog::default()),
+            false,
+            "en-US".to_string(),
+        )
+    };
+    let sample_png = crate::clipboard::encode_png_rgba(4, 4, &[0xAAu8; 64]).unwrap();
+
+    // (a) Fresh install: default off, zero clipboard-history.json / media created on text/image/file copy,
+    //     restart stays empty, while 60s ephemeral quick-paste context (`fresh_text`) still works
+    //     when `selection_enabled` is true and is gated off when `selection_enabled` is false.
+    let fresh_dir = root.0.join("fresh");
+    let fresh_history_path = fresh_dir.join("clipboard-history.json");
+    let fresh_media_dir = fresh_dir.join("clipboard-media");
+    {
+        let mut core = build_core_from_dir(&fresh_dir);
+        assert!(!core.settings().clipboard_enabled);
+        assert!(core.settings().clipboard_default_migrated);
+        assert!(!core.settings().clipboard_migration_pending);
+        assert!(core.settings().selection_enabled);
+        assert!(!fresh_history_path.exists());
+        assert!(!core.clipboard_writer.has_spawned_worker());
+
+        core.record_system_clipboard_change(
+            10,
+            false,
+            Some("ephemeral quick paste".to_string()),
+            Some("Notepad".to_string()),
+        );
+        // 60s ephemeral quick-paste context works even with persistent clipboard_enabled == false.
+        assert_eq!(
+            core.read_fresh_clipboard_text(|| Some("ephemeral quick paste".to_string()))
+                .as_deref(),
+            Some("ephemeral quick paste")
+        );
+
+        // Sensitive copy suppresses ephemeral quick-paste context as well.
+        core.record_system_clipboard_change(
+            11,
+            true,
+            Some("super-secret-password".to_string()),
+            Some("1Password".to_string()),
+        );
+        assert_eq!(
+            core.read_fresh_clipboard_text(|| Some("super-secret-password".to_string())),
+            None
+        );
+
+        // Image and file copies do not record or persist when clipboard_enabled == false.
+        core.record_system_clipboard_image(12, false, sample_png.clone(), None, None);
+        core.record_system_clipboard_files(
+            13,
+            false,
+            vec![r"C:\Users\alice\report.pdf".to_string()],
+            Some("Explorer".to_string()),
+        );
+        core.record_system_clipboard_change(14, false, Some("still ephemeral".to_string()), None);
+        assert_eq!(
+            core.read_fresh_clipboard_text(|| Some("still ephemeral".to_string()))
+                .as_deref(),
+            Some("still ephemeral")
+        );
+
+        // Disabling selection_enabled gates off ephemeral fresh_text cleanly.
+        let _ = core.handle_ui_message(UiToHost::SetSelectionEnabled { enabled: false });
+        assert_eq!(
+            core.read_fresh_clipboard_text(|| Some("still ephemeral".to_string())),
+            None
+        );
+
+        assert!(core.clipboard.items.is_empty());
+        core.flush_clipboard_persistence().unwrap();
+        assert!(!core.clipboard_writer.has_spawned_worker());
+        assert!(!fresh_history_path.exists());
+        assert!(!fresh_media_dir.exists());
+    }
+    // Restart from fresh_dir stays completely empty and still has no clipboard-history.json.
+    {
+        let restarted = build_core_from_dir(&fresh_dir);
+        assert!(!restarted.settings().clipboard_enabled);
+        assert!(!restarted.settings().clipboard_migration_pending);
+        assert!(restarted.clipboard.items.is_empty());
+        assert!(!fresh_history_path.exists());
+    }
+
+    // (b) Legacy settings.json missing clipboard_enabled & clipboard_default_migrated -> default off, no banner.
+    let legacy_missing_dir = root.0.join("legacy-missing");
+    fs::create_dir_all(&legacy_missing_dir).unwrap();
+    fs::write(
+        legacy_missing_dir.join("windows-settings.json"),
+        r#"{"theme_mode":"dark"}"#,
+    )
+    .unwrap();
+    {
+        let core = build_core_from_dir(&legacy_missing_dir);
+        assert!(!core.settings().clipboard_enabled);
+        assert!(core.settings().clipboard_default_migrated);
+        assert!(!core.settings().clipboard_migration_pending);
+        assert!(!core.settings_snapshot().clipboard_migration_pending);
+        assert!(matches!(
+            core.state_update_message(),
+            HostToUi::StateUpdate {
+                clipboard_migration_pending: false,
+                ..
+            }
+        ));
+    }
+
+    // (c) v0.11.0 upgrade ("clipboard_enabled": true, missing clipboard_default_migrated):
+    //     sets clipboard_migration_pending=true, pauses new writes, preserves existing history,
+    //     and tests all resolution paths (keep_enabled, keep_off+clear, dismiss, settings toggle).
+    let seed_v011_upgrade_dir = |name: &str| -> PathBuf {
+        let dir = root.0.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("windows-settings.json"),
+            r#"{"clipboard_enabled":true,"clipboard_limit":150}"#,
+        )
+        .unwrap();
+        let mut seeded = ClipboardHistoryStore::load(dir.join("clipboard-history.json"), 150)
+            .expect("seed history");
+        seeded.record_text_with_source("legacy preserved clip", 1_700_000_000, Some("Code".into()));
+        seeded.save().expect("save seeded history");
+        dir
+    };
+
+    // (c1) Keep Enabled (`keep_enabled: true, clear_history: false`)
+    {
+        let dir = seed_v011_upgrade_dir("upgrade-keep");
+        let history_path = dir.join("clipboard-history.json");
+        let mut core = build_core_from_dir(&dir);
+        assert!(!core.settings().clipboard_enabled);
+        assert!(core.settings().clipboard_migration_pending);
+        assert!(core.settings_snapshot().clipboard_migration_pending);
+        assert!(matches!(
+            core.state_update_message(),
+            HostToUi::StateUpdate {
+                clipboard_migration_pending: true,
+                ..
+            }
+        ));
+        let (_, h_with_banner) = core.current_logical_size();
+        assert_eq!(core.clipboard.items.len(), 1);
+        assert_eq!(
+            core.clipboard.items[0].text.as_deref(),
+            Some("legacy preserved clip")
+        );
+
+        // New copies are blocked while migration is pending.
+        core.record_system_clipboard_change(20, false, Some("blocked while pending".into()), None);
+        assert_eq!(core.clipboard.items.len(), 1);
+
+        let eff = core.handle_ui_message(UiToHost::ResolveClipboardMigration {
+            keep_enabled: true,
+            clear_history: false,
+        });
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.clipboard_enabled && !s.clipboard_migration_pending
+        )));
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::StateUpdate {
+                clipboard_migration_pending: false,
+                ..
+            })
+        )));
+        let (_, h_without_banner) = core.current_logical_size();
+        assert!(h_with_banner > h_without_banner);
+
+        // New copy now persists asynchronously after explicit keep-enabled resolution.
+        core.record_system_clipboard_change(21, false, Some("post opt-in clip".into()), None);
+        core.flush_clipboard_persistence().unwrap();
+        let reloaded_hist = ClipboardHistoryStore::load(&history_path, 150).unwrap();
+        assert_eq!(reloaded_hist.items.len(), 2);
+        assert_eq!(
+            reloaded_hist.items[0].text.as_deref(),
+            Some("post opt-in clip")
+        );
+        assert_eq!(
+            reloaded_hist.items[1].text.as_deref(),
+            Some("legacy preserved clip")
+        );
+
+        // Reloading settings keeps enabled=true without re-triggering banner.
+        let reloaded_settings = WinSettings::load(&dir.join("windows-settings.json")).unwrap();
+        assert!(reloaded_settings.clipboard_enabled);
+        assert!(reloaded_settings.clipboard_default_migrated);
+        assert!(!reloaded_settings.clipboard_migration_pending);
+    }
+
+    // (c2) Keep Off & Clear (`keep_enabled: false, clear_history: true`)
+    {
+        let dir = seed_v011_upgrade_dir("upgrade-clear");
+        let history_path = dir.join("clipboard-history.json");
+        let mut core = build_core_from_dir(&dir);
+        assert!(core.settings().clipboard_migration_pending);
+        assert_eq!(core.clipboard.items.len(), 1);
+
+        let _ = core.handle_ui_message(UiToHost::ResolveClipboardMigration {
+            keep_enabled: false,
+            clear_history: true,
+        });
+        assert!(!core.settings().clipboard_enabled);
+        assert!(!core.settings().clipboard_migration_pending);
+        assert!(core.clipboard.items.is_empty());
+
+        let reloaded_hist = ClipboardHistoryStore::load(&history_path, 150).unwrap();
+        assert!(reloaded_hist.items.is_empty());
+        let raw_hist = fs::read_to_string(&history_path).unwrap();
+        assert!(!raw_hist.contains("legacy preserved clip"));
+    }
+
+    // (c3) Keep Off & Preserve History / Dismiss (`keep_enabled: false, clear_history: false`)
+    {
+        let dir = seed_v011_upgrade_dir("upgrade-dismiss");
+        let history_path = dir.join("clipboard-history.json");
+        let mut core = build_core_from_dir(&dir);
+        assert!(core.settings().clipboard_migration_pending);
+
+        let _ = core.handle_ui_message(UiToHost::ResolveClipboardMigration {
+            keep_enabled: false,
+            clear_history: false,
+        });
+        assert!(!core.settings().clipboard_enabled);
+        assert!(!core.settings().clipboard_migration_pending);
+        assert_eq!(core.clipboard.items.len(), 1);
+        let reloaded_hist = ClipboardHistoryStore::load(&history_path, 150).unwrap();
+        assert_eq!(reloaded_hist.items.len(), 1);
+        assert_eq!(
+            reloaded_hist.items[0].text.as_deref(),
+            Some("legacy preserved clip")
+        );
+    }
+
+    // (c4) Explicitly toggling clipboard_enabled in Settings clears clipboard_migration_pending.
+    {
+        let dir = seed_v011_upgrade_dir("upgrade-settings-toggle");
+        let mut core = build_core_from_dir(&dir);
+        assert!(core.settings().clipboard_migration_pending);
+
+        let _ = core.handle_ui_message(UiToHost::SetClipboardConfig {
+            enabled: true,
+            limit: 150,
+        });
+        assert!(core.settings().clipboard_enabled);
+        assert!(!core.settings().clipboard_migration_pending);
+    }
+
+    // (d) Portable directory mode: `<exe_dir>/portable.flag` resolves `<exe_dir>/data`.
+    {
+        let portable_exe = root.0.join("portable-exe");
+        fs::create_dir_all(&portable_exe).unwrap();
+        fs::write(portable_exe.join("portable.flag"), b"").unwrap();
+        let portable_data = crate::paths::resolve_data_dir_for(Some(&portable_exe));
+        assert_eq!(portable_data, portable_exe.join("data"));
+        let mut core = build_core_from_dir(&portable_data);
+        assert!(!core.settings().clipboard_enabled);
+        assert!(!core.settings().clipboard_migration_pending);
+        core.record_system_clipboard_change(30, false, Some("portable ephemeral".into()), None);
+        assert!(!portable_data.join("clipboard-history.json").exists());
+        assert_eq!(
+            core.read_fresh_clipboard_text(|| Some("portable ephemeral".into()))
+                .as_deref(),
+            Some("portable ephemeral")
+        );
+    }
+
+    // (e) Explicit opt-in persists asynchronously (after flush), skips sensitive markers, and clears cleanly.
+    {
+        let opt_in_dir = root.0.join("opt-in");
+        let history_path = opt_in_dir.join("clipboard-history.json");
+        let mut core = build_core_from_dir(&opt_in_dir);
+        let _ = core.handle_ui_message(UiToHost::SetClipboardConfig {
+            enabled: true,
+            limit: 50,
+        });
+        core.record_system_clipboard_change(
+            40,
+            false,
+            Some("normal text".into()),
+            Some("Code".into()),
+        );
+        core.record_system_clipboard_change(
+            41,
+            true,
+            Some("secret-password".into()),
+            Some("KeePass".into()),
+        );
+        core.record_system_clipboard_image(42, true, sample_png.clone(), None, None);
+        core.record_system_clipboard_files(43, true, vec![r"C:\secret\keys.pem".into()], None);
+        core.record_system_clipboard_image(
+            44,
+            false,
+            sample_png.clone(),
+            None,
+            Some("SnippingTool".into()),
+        );
+        core.record_system_clipboard_files(
+            45,
+            false,
+            vec![r"C:\docs\notes.md".into()],
+            Some("Explorer".into()),
+        );
+
+        core.flush_clipboard_persistence().unwrap();
+        let persisted = ClipboardHistoryStore::load(&history_path, 50).unwrap();
+        assert_eq!(persisted.items.len(), 3);
+        let raw = fs::read_to_string(&history_path).unwrap();
+        assert!(raw.contains("normal text"));
+        assert!(raw.contains("notes.md"));
+        assert!(!raw.contains("secret-password"));
+        assert!(!raw.contains("keys.pem"));
+
+        let media_path = persisted
+            .items
+            .iter()
+            .find(|i| i.kind == "image")
+            .and_then(|i| i.file_path.as_deref())
+            .map(PathBuf::from)
+            .expect("image media path");
+        assert!(media_path.is_file());
+
+        let _ = core.handle_ui_message(UiToHost::ClipboardAction {
+            action: "clear_all".to_string(),
+            id: None,
+        });
+        assert!(core.clipboard.items.is_empty());
+        assert!(!media_path.exists());
+        let cleared = ClipboardHistoryStore::load(&history_path, 50).unwrap();
+        assert!(cleared.items.is_empty());
+    }
 }

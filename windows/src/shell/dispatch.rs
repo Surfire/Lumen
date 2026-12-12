@@ -1902,7 +1902,16 @@ impl HostCore {
             "open" | "reveal" | "launch_app" | "run_as_admin" | "open_url" | "open_location"
         ) || action_id.starts_with("open_in_ai:")
         {
-            self.record_frecency_key(&path);
+            if let Some(row) = self
+                .results
+                .get(self.selected_index)
+                .filter(|r| r.path.as_deref() == Some(path.as_str()) || r.id == path)
+                .cloned()
+            {
+                self.record_frecency_for_row(&row);
+            } else {
+                self.record_frecency_key(&path);
+            }
         }
         if let Some(tool_id) = action_id.strip_prefix("open_in_ai:")
             && let Some(tool_name) = crate::ai_tools::desktop_tool_copies_path(tool_id)

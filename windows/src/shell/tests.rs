@@ -4170,3 +4170,70 @@ fn clipboard_privacy_default_off_ephemeral_decoupling_migration_and_async_opt_in
         assert!(cleared.items.is_empty());
     }
 }
+
+#[test]
+fn app_context_action_and_activate_share_hashed_frecency_key_without_plaintext_leak() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let lnk_file = temp.0.join("PrivateTool.lnk");
+    fs::write(&lnk_file, b"synthetic shortcut").unwrap();
+    let app_path = lnk_file.to_string_lossy().into_owned();
+    let app_id = format!("app:lnk:{app_path}");
+    let app_row = ResultRow {
+        id: app_id.clone(),
+        title: "PrivateTool".to_string(),
+        subtitle: app_path.clone(),
+        path: Some(app_path.clone()),
+        kind: ResultKind::App,
+        availability: Some("local".to_string()),
+        category_badge: Some("App".to_string()),
+        icon_data_uri: None,
+        symbol: Some("app".to_string()),
+        snippet: None,
+        has_preview: false,
+        highlight_ranges: Vec::new(),
+    };
+    core.results = vec![app_row.clone()];
+    core.selected_index = 0;
+
+    // Context-menu launch_app receives row.path, but must record under frecency_key_for_row(&app_row) (row.id).
+    let _ = core.handle_ui_message(UiToHost::RunContextAction {
+        action_id: "launch_app".to_string(),
+        path: app_path.clone(),
+    });
+    assert_eq!(core.frecency.len(), 1);
+    let now = current_unix_ms() + 1_000;
+    let score_after_context = core.frecency.decayed_score(&app_id, now);
+    assert!(
+        score_after_context > 0.0,
+        "launch_app context action must record under app row.id key"
+    );
+    assert_eq!(
+        core.frecency.decayed_score(&app_path, now),
+        0.0,
+        "launch_app must not split frecency into a separate file-path key"
+    );
+
+    // Reopen results and directly activate the same row: must increment the exact same hashed key.
+    core.results = vec![app_row];
+    core.selected_index = 0;
+    let activate_effs = core.handle_ui_message(UiToHost::Activate {
+        index: 0,
+        alternate: false,
+    });
+    assert!(
+        !activate_effs.is_empty(),
+        "direct app activation must succeed"
+    );
+    assert_eq!(core.frecency.len(), 1);
+    let score_after_activate = core.frecency.decayed_score(&app_id, now + 1_000);
+    assert!(score_after_activate > score_after_context);
+
+    // Persisted frecency.json contains zero plaintext paths/app IDs and only hashed id:<64hex>.
+    let raw_json = fs::read_to_string(temp.0.join("frecency.json")).expect("read frecency.json");
+    let lower = raw_json.to_lowercase();
+    assert!(!lower.contains("privatetool"));
+    assert!(!lower.contains("app:lnk:"));
+    assert!(raw_json.contains(&crate::frecency::hash_key(&app_id)));
+}

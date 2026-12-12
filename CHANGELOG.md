@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.12.0-rc.2（build 77）
+
+- **高频搜索、最近文件与唤醒渲染性能优化（Phase 3，PR #71 / #72 / #73）**：
+  - **最近文件 O(1) 缓存与无阻塞唤醒（PR #71）**：在 `NameIndex` 上增量维护最近文件前排缓存并统一过滤不可用云端占位（`PROVIDER`），百万级文件基准测试下最近文件查询显著提速；macOS 名称检索接入专用 `nameLane` 路由；Windows `show_panel()` 彻底剥离前景上下文探针至异步 `ShowProbeJob`，并修复本地回环测试服务器 Winsock2 非阻塞继承问题。
+  - **中文双字零重建 Bigram 加速与慢查询即时打断（PR #72）**：新增可增量兼容的 `content_cjk_bigram` 辅助倒排索引（已有用户无需删库重建），实测 2 字中文正文搜索提速 395×–3,399× 且零漏召回；引入 `sqlite3_progress_handler` 与无锁 `lumen_session_interrupt` FFI，新按键即刻中断上一条未完成正文查询；Windows 正文检索阈值对齐至 `>= 2` 字符。
+  - **Windows 唤醒减负、macOS 流式 Markdown 降噪与基准口径对齐（PR #73）**：移除 Windows 唤醒重复 `ResizePanel` IPC，将 `set_normal_memory_target` 延后至亮窗后并将 `HostCore` 只读状态切换为 `Arc` 零拷贝共享；macOS `AgentMarkdownView` 引入 4 条 MRU 流式缓存与 33ms 布局合并节流；`docs/BENCHMARK.md` 与双语 README 严格区分合成基准、引擎测量与桌面端到端指标。
+- **发布安全加固、双端交互诊断、实时多语言与工程治理收敛（Phase 4，PR #74 / #75 / #76）**：
+  - **更新签名 fail-fast、发布并发锁与密码学验收（PR #74）**：`release.yml` 缺省 `LUMEN_UPDATE_SIGNING_KEY_PEM` 时立即失败阻断（仅 `workflow_dispatch` 显式勾选 `allow_unsigned_update_feed` 例外）；`publish` 作业启用串行并发锁；`update-feed` 改为父提交线性追加并禁止强推；`check-release-readiness.py` 新增四端 ECDSA P-256 公钥一致性校验、`--post-release` 线上 `.sig` 实弹验签与 `--self-test`。
+  - **引导清晰度、结构化诊断、PDF 摘要优先、同名目录消歧与 macOS 实时 i18n（PR #76）**：Windows 首次引导统一单一状态并支持直达聚焦热键录制按钮（`#hotkey-record-btn`）；双端以结构化诊断（复用缓存状态，零额外 SQLite 查询）替代静默吞错；双端同名文件自动展示最短区分父路径（tooltip 保留全路径），Windows 透传并优先渲染 PDF `[第 N 页 · ]` 正文片段；macOS 通用设置权限卡片默认折叠降噪；macOS 新增独立 `LumenLocaleState`，切换语言时包含已打开 AI 助手窗口在内的全部界面实时刷新且零主搜索热路径订阅税。
+  - **治理文档与三级验收口径对齐（PR #75）**：对齐 `AGENTS.md`、`CONTRIBUTING.md`、PR 模板与架构四问，明确区分「CI 通过 / 自动化行为测试 / 目标系统真机实测」三级口径，更新 `docs/ARCHITECTURE.md`、`docs/PRODUCT.md`、`docs/plan/PARITY_MATRIX.md` 与 `wiki/zh-Preview-and-QuickLook.md`。
+
 ## 0.12.0-rc.1（build 76）
 
 - **用户信任与隐私边界对齐（Phase 1，PR #65 / #66 / #67）**：

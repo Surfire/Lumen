@@ -61,10 +61,10 @@ Lumen 的离线渲染内核运行在**零网络沙盒环境**中（禁用页面�
 
 预览是最容易不小心把几十 GB 云盘文件全部拉到本地的场景。Lumen 在双端都设置了硬性保护：
 
-- **浏览列表或自动跟随预览时**：遇到云端“仅在线”占位文件（macOS `SF_DATALESS`，Windows `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `RECALL_ON_OPEN` / `OFFLINE`），Lumen **绝对不会静默触发下载**，而是立即展示云盘占位信息卡片。
-- **只有当你明确主动确认预览时**：
+- **被动路径零隐式下载（索引、搜索、排序、浏览列表与自动跟随预览）**：遇到云端“仅在线”占位文件（macOS `SF_DATALESS` + `IOPOL_VFS_MATERIALIZE_DATALESS_FILES_OFF`，Windows `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `RECALL_ON_OPEN` / `OFFLINE`），Lumen **绝对不会静默触发下载**，而是立即展示云盘占位信息卡片。
+- **仅当用户显式主动确认取回时**：
   - **macOS**：按 `⌘Y` 显式确认后才按需同步，并在面板内显示实时圆形同步进度环，随时按 `Esc` 中止。
-  - **Windows**：占位卡片中点击确认后才按需拉取，杜绝误点耗尽硬盘与流量。
+  - **Windows**：在占位卡片中显式点击确认后才按需拉取，杜绝误点耗尽硬盘与流量。
 
 ---
 

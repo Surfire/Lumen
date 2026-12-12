@@ -595,8 +595,11 @@ mod windows_impl {
         } else if let Some(wv) = inner.webview.borrow().as_ref() {
             wv.set_transparent_background(inner.backdrop_active.get());
             let _ = wv.set_normal_memory_target();
-            if tab.is_some() {
+            if let Some(fragment) = tab.and_then(super::sanitize_tab_fragment) {
                 let _ = wv.navigate(&url);
+                let _ = wv.post_message(&crate::protocol::HostToUi::FocusSettingsTarget {
+                    tab: fragment.to_string(),
+                });
             }
         }
 

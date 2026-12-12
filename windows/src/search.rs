@@ -10,7 +10,8 @@ use crate::engine::EngineHandle;
 use crate::frecency::FrecencyStore;
 use crate::icons::FileIconCache;
 use crate::protocol::{
-    ClipboardItemView, ResultKind, ResultRow, ScopeBreadcrumb, ScriptEntryView, SnippetItemView,
+    ClipboardItemView, IndexStatusView, ResultKind, ResultRow, ScopeBreadcrumb, ScriptEntryView,
+    SearchDiagnostic, SearchDiagnosticKind, SnippetItemView,
 };
 use crate::scripts::ScriptCatalog;
 use crate::selection::CapturedContext;
@@ -95,7 +96,7 @@ pub fn evaluate_search(
         captured_context: None,
         resolved_locale: settings.locale.as_deref(),
     };
-    evaluate_search_core(state, &services, SearchEvalOptions::default())
+    evaluate_search_core(state, &services, SearchEvalOptions::default()).0
 }
 
 /// Evaluates `state` against all Phase 3 launcher services (`file_icons`, FX, snippets,
@@ -113,6 +114,17 @@ pub fn evaluate_search_with_options(
     services: &SearchServices<'_>,
     options: SearchEvalOptions<'_>,
 ) -> Vec<ResultRow> {
+    evaluate_search_with_diagnostics(state, services, options).0
+}
+
+/// Evaluates `state` against all launcher services and returns both ranked rows and any
+/// structured [`SearchDiagnostic`] derived from real engine errors and cached index status
+/// (zero additional hot-path SQLite queries).
+pub fn evaluate_search_with_diagnostics(
+    state: &QueryState,
+    services: &SearchServices<'_>,
+    options: SearchEvalOptions<'_>,
+) -> (Vec<ResultRow>, Option<SearchDiagnostic>) {
     let opt = SearchServicesOpt {
         engine: services.engine,
         apps: services.apps,
@@ -127,6 +139,162 @@ pub fn evaluate_search_with_options(
         resolved_locale: services.resolved_locale,
     };
     evaluate_search_core(state, &opt, options)
+}
+
+/// Pure zero-I/O classifier distinguishing engine failure, active initial indexing, and
+/// scope/permission gaps from ordinary zero-match searches.
+pub fn diagnose_search_state(
+    query: &str,
+    engine_error: Option<&str>,
+    status: &IndexStatusView,
+    has_file_hits: bool,
+    is_zh: bool,
+) -> Option<SearchDiagnostic> {
+    if let Some(err) = engine_error.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(SearchDiagnostic {
+            kind: SearchDiagnosticKind::EngineError,
+            title: if is_zh {
+                "本地搜索引擎暂时异常"
+            } else {
+                "Search engine temporarily unavailable"
+            }
+            .to_string(),
+            detail: if is_zh {
+                format!("文件检索返回错误：{err}（可前往设置检查索引状态）")
+            } else {
+                format!("File search error: {err} (check Index Status in Settings)")
+            },
+            action_tab: Some("about".to_string()),
+        });
+    }
+    if query.trim().is_empty() || has_file_hits {
+        return None;
+    }
+    if status.total_items == 0
+        && (status.indexing
+            || status.scan_progress.is_some()
+            || status.watcher_state.eq_ignore_ascii_case("starting"))
+    {
+        return Some(SearchDiagnostic {
+            kind: SearchDiagnosticKind::Indexing,
+            title: if is_zh {
+                "正在建立本地文件索引…"
+            } else {
+                "Building local file index…"
+            }
+            .to_string(),
+            detail: if is_zh {
+                "索引构建完成后文件结果会自动出现，你仍可先启动应用或运行命令。"
+            } else {
+                "File matches will appear automatically once indexing catches up. Apps and commands remain ready."
+            }
+            .to_string(),
+            action_tab: Some("index".to_string()),
+        });
+    }
+    if status.total_items == 0 || status.entries_unreadable > 0 || status.unverified > 0 {
+        let gap_count = status.entries_unreadable.saturating_add(status.unverified);
+        return Some(SearchDiagnostic {
+            kind: SearchDiagnosticKind::ScopeRestricted,
+            title: if status.total_items == 0 {
+                if is_zh {
+                    "当前索引范围尚未收录文件"
+                } else {
+                    "No files indexed in current scope"
+                }
+            } else if is_zh {
+                "部分目录因范围或权限受限未完全收录"
+            } else {
+                "Some folders were skipped due to scope or permissions"
+            }
+            .to_string(),
+            detail: if status.total_items == 0 {
+                if is_zh {
+                    "请检查索引目录范围设置或触发一次索引刷新。".to_string()
+                } else {
+                    "Check indexed folder scope in Settings or run an index refresh.".to_string()
+                }
+            } else if is_zh {
+                format!("有 {gap_count} 处受限/待核验条目；可在设置中检查目录范围与权限。")
+            } else {
+                format!(
+                    "{gap_count} unreadable or unverified entries; review folder scope and permissions in Settings."
+                )
+            },
+            action_tab: Some("index".to_string()),
+        });
+    }
+    None
+}
+
+/// For duplicate file titles in `rows`, replaces `subtitle` with the shortest parent path
+/// suffix that uniquely disambiguates every sibling (preserving full path in `row.path`).
+pub fn disambiguate_file_subtitles(rows: &mut [ResultRow]) {
+    let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if row.kind == ResultKind::File && row.path.is_some() {
+            by_title
+                .entry(row.title.to_ascii_lowercase())
+                .or_default()
+                .push(idx);
+        }
+    }
+    for indices in by_title.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let parents: Vec<String> = indices
+            .iter()
+            .map(|&idx| parent_display(rows[idx].path.as_deref().unwrap_or("")))
+            .collect();
+        let sep = if parents.iter().any(|p| p.contains('\\')) {
+            '\\'
+        } else {
+            '/'
+        };
+        let split_segs: Vec<Vec<&str>> = parents
+            .iter()
+            .map(|p| {
+                p.split(['\\', '/'])
+                    .filter(|seg| !seg.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let max_depth = split_segs.iter().map(Vec::len).max().unwrap_or(0);
+        if max_depth == 0 {
+            continue;
+        }
+        let mut chosen_depth = max_depth;
+        for depth in 1..=max_depth {
+            let mut seen = HashSet::with_capacity(split_segs.len());
+            let mut all_unique = true;
+            for segs in &split_segs {
+                let start = segs.len().saturating_sub(depth);
+                let tail = segs[start..].join(&sep.to_string()).to_ascii_lowercase();
+                if !seen.insert(tail) {
+                    all_unique = false;
+                    break;
+                }
+            }
+            if all_unique {
+                chosen_depth = depth;
+                break;
+            }
+        }
+        for (pos, &idx) in indices.iter().enumerate() {
+            let segs = &split_segs[pos];
+            if segs.is_empty() {
+                continue;
+            }
+            if chosen_depth >= segs.len() {
+                rows[idx].subtitle = parents[pos].clone();
+            } else {
+                let start = segs.len() - chosen_depth;
+                let tail = segs[start..].join(&sep.to_string());
+                rows[idx].subtitle = format!("…{sep}{tail}");
+            }
+        }
+    }
 }
 
 /// Returns the stable frecency tracking key for an activatable `ResultRow`, if applicable.
@@ -335,6 +503,9 @@ pub(crate) fn fuse_lane2_lexical_rows(
             if existing.snippet.is_none() && text_row.snippet.is_some() {
                 existing.snippet = text_row.snippet;
             }
+            if existing.pdf_page.is_none() && text_row.pdf_page.is_some() {
+                existing.pdf_page = text_row.pdf_page;
+            }
             if !existing.has_preview && text_row.has_preview {
                 existing.has_preview = true;
             }
@@ -358,6 +529,7 @@ pub(crate) fn fuse_lane2_lexical_rows(
     if let Some(nl) = trailing_nl {
         rows.push(nl);
     }
+    disambiguate_file_subtitles(&mut rows);
 
     Lane2LexicalFusion {
         rows,
@@ -480,6 +652,9 @@ pub(crate) fn merge_semantic_hits_into_rows(
     if let Some(nl) = trailing_nl {
         merged_rows.push(nl);
     }
+    if changed {
+        disambiguate_file_subtitles(merged_rows);
+    }
     changed
 }
 
@@ -584,7 +759,7 @@ fn evaluate_search_core(
     state: &QueryState,
     services: &SearchServicesOpt<'_>,
     options: SearchEvalOptions<'_>,
-) -> Vec<ResultRow> {
+) -> (Vec<ResultRow>, Option<SearchDiagnostic>) {
     let raw_trimmed = state.query.trim();
     let is_zh = services
         .resolved_locale
@@ -594,7 +769,10 @@ fn evaluate_search_core(
     let active_scope = state.scope_stack.last().map(|c| c.path.as_str());
 
     if raw_trimmed.is_empty() && active_scope.is_none() {
-        return build_home_pinned_rows(services, options.cached_icons_only, is_zh);
+        return (
+            build_home_pinned_rows(services, options.cached_icons_only, is_zh),
+            None,
+        );
     }
 
     let locale_tag = services
@@ -606,7 +784,7 @@ fn evaluate_search_core(
         && let Some(rows) =
             match_command_discovery_for_locale(raw_trimmed, services.settings, locale_tag)
     {
-        return rows;
+        return (rows, None);
     }
 
     // Folder-scoped & global `qa` / `问` / `? <question>` command works both inside and outside folder scopes.
@@ -617,7 +795,7 @@ fn evaluate_search_core(
         active_scope,
         is_zh,
     ) {
-        return vec![row];
+        return (vec![row], None);
     }
 
     // 1. Explicit unscoped command prefixes (unless starting with `@` folder alias syntax).
@@ -628,7 +806,7 @@ fn evaluate_search_core(
             services.captured_context,
             is_zh,
         ) {
-            return vec![quicklink];
+            return (vec![quicklink], None);
         }
         if let Some(rows) = match_clipboard_command(
             raw_trimmed,
@@ -636,13 +814,13 @@ fn evaluate_search_core(
             services.settings.clipboard_enabled,
             is_zh,
         ) {
-            return rows;
+            return (rows, None);
         }
         if let Some(rows) = match_snippet_command(raw_trimmed, services.snippets, is_zh) {
-            return rows;
+            return (rows, None);
         }
         if let Some(rows) = match_window_command(raw_trimmed, is_zh) {
-            return rows;
+            return (rows, None);
         }
         if let Some(row) = match_translation_command(
             raw_trimmed,
@@ -650,10 +828,10 @@ fn evaluate_search_core(
             services.captured_context,
             is_zh,
         ) {
-            return vec![row];
+            return (vec![row], None);
         }
         if let Some(rows) = match_dictionary_command(raw_trimmed, is_zh) {
-            return rows;
+            return (rows, None);
         }
         if let Some(rows) = match_bookmark_command(
             raw_trimmed,
@@ -661,7 +839,7 @@ fn evaluate_search_core(
             services.settings.bookmarks_enabled,
             is_zh,
         ) {
-            return rows;
+            return (rows, None);
         }
         if let Some(rows) = match_image_command(
             raw_trimmed,
@@ -671,7 +849,7 @@ fn evaluate_search_core(
             options.fast_lane_only,
             options.cached_icons_only,
         ) {
-            return rows;
+            return (rows, None);
         }
     }
 
@@ -712,6 +890,7 @@ fn evaluate_search_core(
             icon_data_uri: None,
             symbol: Some("calculator".to_string()),
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         })
@@ -723,22 +902,35 @@ fn evaluate_search_core(
     let file_query = ParsedFileQuery::parse(&effective_raw, effective_scope.as_deref());
     let engine_query = file_query.engine_query();
     let requested_mode = parse_mode(state.mode.as_deref());
+    let mut engine_error: Option<String> = None;
     let hits = if engine_query.is_empty() {
         Vec::new()
     } else if options.fast_lane_only {
         if requested_mode == Mode::Text {
             Vec::new()
         } else {
-            services
+            match services
                 .engine
                 .search(&engine_query, Mode::Name, MAX_RESULTS)
-                .unwrap_or_default()
+            {
+                Ok(hits) => hits,
+                Err(err) => {
+                    engine_error = Some(err.to_string());
+                    Vec::new()
+                }
+            }
         }
     } else {
-        services
+        match services
             .engine
             .search(&engine_query, requested_mode, MAX_RESULTS)
-            .unwrap_or_default()
+        {
+            Ok(hits) => hits,
+            Err(err) => {
+                engine_error = Some(err.to_string());
+                Vec::new()
+            }
+        }
     };
 
     // Inside a directory scope or alias folder, keep focus on files/folders in that subtree
@@ -758,6 +950,7 @@ fn evaluate_search_core(
             }
         }
         let highlight_terms = file_query.highlight_terms();
+        let has_file_hits = !hits.is_empty();
         let mut scoped_ranked: Vec<(i32, usize, ResultRow)> = hits
             .into_iter()
             .enumerate()
@@ -783,7 +976,15 @@ fn evaluate_search_core(
             }
             rows.push(row);
         }
-        return rows;
+        disambiguate_file_subtitles(&mut rows);
+        let diagnostic = diagnose_search_state(
+            raw_trimmed,
+            engine_error.as_deref(),
+            &services.engine.cached_status(),
+            has_file_hits,
+            is_zh,
+        );
+        return (rows, diagnostic);
     }
 
     // 5. Unscoped unified ranking across System Actions, Snippets, Scripts, Apps, Bookmarks, and Files.
@@ -976,11 +1177,21 @@ fn evaluate_search_core(
             icon_data_uri: None,
             symbol: Some("quick_answer".to_string()),
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         });
     }
-    out
+    disambiguate_file_subtitles(&mut out);
+    let has_file_hits = out.iter().any(|r| r.kind == ResultKind::File);
+    let diagnostic = diagnose_search_state(
+        raw_trimmed,
+        engine_error.as_deref(),
+        &services.engine.cached_status(),
+        has_file_hits,
+        is_zh,
+    );
+    (out, diagnostic)
 }
 
 /// Returns `true` when bare search input looks like a natural-language question that benefits from
@@ -1089,6 +1300,7 @@ fn build_home_pinned_rows(
             icon_data_uri,
             symbol: Some("folder".to_string()),
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         });
@@ -1115,6 +1327,7 @@ fn build_home_pinned_rows(
             icon_data_uri: None,
             symbol: Some("globe".to_string()),
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         });
@@ -1163,6 +1376,7 @@ fn build_home_pinned_rows(
             icon_data_uri,
             symbol: Some("app".to_string()),
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         });
@@ -1312,6 +1526,7 @@ fn build_alias_folder_row(
         icon_data_uri,
         symbol: Some("folder".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
     }
@@ -1400,6 +1615,7 @@ fn match_custom_quicklink_command(
         icon_data_uri: None,
         symbol: Some("globe".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: hl_ranges,
     })
@@ -1441,6 +1657,7 @@ fn blend_custom_quicklinks(
                 icon_data_uri: None,
                 symbol: Some("globe".to_string()),
                 snippet: None,
+                pdf_page: None,
                 has_preview: false,
                 highlight_ranges: Vec::new(),
             },
@@ -1583,6 +1800,7 @@ fn match_web_quicklink(
         icon_data_uri: None,
         symbol: Some("globe".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: vec![(prefix_utf16, prefix_utf16 + payload_utf16)],
     })
@@ -1769,6 +1987,7 @@ fn match_system_actions(query: &str, is_zh: bool) -> Vec<(ResultRow, i32)> {
                     icon_data_uri: None,
                     symbol: Some(spec.symbol.to_string()),
                     snippet: None,
+                    pdf_page: None,
                     has_preview: false,
                     highlight_ranges,
                 },
@@ -1948,6 +2167,7 @@ fn clipboard_item_to_row(item: ClipboardItemView, terms: &[String], is_zh: bool)
         icon_data_uri: item.image_data_uri,
         symbol: Some(symbol.to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges,
     }
@@ -2055,6 +2275,7 @@ fn snippet_to_row(snip: SnippetItemView, terms: &[String], is_zh: bool) -> Resul
         icon_data_uri: None,
         symbol: Some("snippet".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges,
     }
@@ -2080,6 +2301,7 @@ fn match_window_command(raw: &str, is_zh: bool) -> Option<Vec<ResultRow>> {
                 icon_data_uri: None,
                 symbol: Some("window".to_string()),
                 snippet: None,
+                pdf_page: None,
                 has_preview: false,
                 highlight_ranges,
             }
@@ -2173,6 +2395,7 @@ fn image_warming_prompt_row(is_zh: bool, query: &str) -> ResultRow {
         icon_data_uri: None,
         symbol: Some("image".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
     }
@@ -2226,6 +2449,7 @@ fn image_settings_prompt_row(
         icon_data_uri: None,
         symbol: Some("image".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
     }
@@ -2349,6 +2573,7 @@ fn match_translation_command(
         icon_data_uri: None,
         symbol: Some("translation".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
     })
@@ -2519,6 +2744,7 @@ pub(crate) fn match_command_discovery_for_locale(
             icon_data_uri: None,
             symbol: Some("command".to_string()),
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         });
@@ -2564,6 +2790,7 @@ pub(crate) fn match_command_discovery_for_locale(
                     icon_data_uri: None,
                     symbol: Some("command".to_string()),
                     snippet: None,
+                    pdf_page: None,
                     has_preview: false,
                     highlight_ranges: Vec::new(),
                 });
@@ -2592,6 +2819,7 @@ pub(crate) fn match_command_discovery_for_locale(
             icon_data_uri: None,
             symbol: Some("globe".to_string()),
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         });
@@ -2613,6 +2841,7 @@ pub(crate) fn match_command_discovery_for_locale(
             icon_data_uri: None,
             symbol: Some("folder".to_string()),
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         });
@@ -2629,6 +2858,7 @@ pub(crate) fn match_command_discovery_for_locale(
         icon_data_uri: None,
         symbol: Some("command".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
     });
@@ -2766,6 +2996,7 @@ fn match_qa_command(
         icon_data_uri: None,
         symbol: Some("quick_answer".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
     })
@@ -2901,6 +3132,7 @@ fn dictionary_entry_to_row(entry: DictionaryEntry, terms: &[String], is_zh: bool
         icon_data_uri: None,
         symbol: Some("dictionary".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges,
     }
@@ -2977,6 +3209,7 @@ fn bookmark_to_row(b: IndexedBookmark, terms: &[String], is_zh: bool) -> ResultR
         icon_data_uri: None,
         symbol: Some("bookmark".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges,
     }
@@ -3029,6 +3262,7 @@ fn script_to_row(s: ScriptEntryView, terms: &[String], is_zh: bool) -> ResultRow
         icon_data_uri: None,
         symbol: Some("script".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges,
     }
@@ -3371,6 +3605,7 @@ fn app_to_row(
         icon_data_uri,
         symbol: Some("app".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges,
     }
@@ -3419,6 +3654,7 @@ pub(crate) fn hit_to_row_with_options(
         icon_data_uri,
         symbol: Some(symbol),
         snippet: hit.snippet,
+        pdf_page: hit.pdf_page,
         has_preview,
         highlight_ranges,
     }
@@ -5105,6 +5341,7 @@ mod tests {
             icon_data_uri: None,
             symbol: Some("quick_answer".to_string()),
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         });
@@ -5284,5 +5521,112 @@ mod tests {
         assert!(plan_for("go").allow_text);
         assert!(plan_for("kind:doc 决策").allow_text);
         assert!(plan_for("决策事").allow_text);
+    }
+
+    #[test]
+    fn disambiguate_file_subtitles_computes_shortest_unique_parent_and_keeps_full_path() {
+        let icons = FileIconCache::new();
+        let make_hit = |path: &str, name: &str, pdf_page: Option<u32>| Hit {
+            path: path.to_string(),
+            name: name.to_string(),
+            kind: "file".to_string(),
+            availability: "local".to_string(),
+            matched_by: "text".to_string(),
+            snippet: Some("quarterly revenue summary".to_string()),
+            document_stamp: None,
+            pdf_page,
+            score: None,
+        };
+        let mut rows = vec![
+            hit_to_row_with_options(
+                make_hit(
+                    r"C:\Users\alice\Projects\Alpha\2026\report.pdf",
+                    "report.pdf",
+                    Some(4),
+                ),
+                &[],
+                &icons,
+                true,
+                true,
+            ),
+            hit_to_row_with_options(
+                make_hit(
+                    r"C:\Users\alice\Projects\Beta\2026\report.pdf",
+                    "report.pdf",
+                    Some(9),
+                ),
+                &[],
+                &icons,
+                true,
+                true,
+            ),
+            hit_to_row_with_options(
+                make_hit(r"C:\Users\alice\Docs\unique.md", "unique.md", None),
+                &[],
+                &icons,
+                true,
+                true,
+            ),
+        ];
+
+        assert_eq!(rows[0].pdf_page, Some(4));
+        assert_eq!(rows[1].pdf_page, Some(9));
+        assert_eq!(rows[2].pdf_page, None);
+
+        disambiguate_file_subtitles(&mut rows);
+        assert_eq!(rows[0].subtitle, r"…\Alpha\2026");
+        assert_eq!(rows[1].subtitle, r"…\Beta\2026");
+        // Unique filenames keep full parent display untouched and full path stays in `path`.
+        assert_eq!(rows[2].subtitle, r"C:\Users\alice\Docs");
+        assert_eq!(
+            rows[0].path.as_deref(),
+            Some(r"C:\Users\alice\Projects\Alpha\2026\report.pdf")
+        );
+    }
+
+    #[test]
+    fn diagnose_search_state_separates_error_indexing_restricted_and_normal_empty() {
+        let ready = IndexStatusView {
+            ready: true,
+            indexing: false,
+            total_items: 500,
+            ..IndexStatusView::default()
+        };
+        // Normal empty query or normal zero-match on healthy catalog -> None.
+        assert!(diagnose_search_state("", None, &ready, false, true).is_none());
+        assert!(diagnose_search_state("nonexistent", None, &ready, false, true).is_none());
+
+        // Engine error takes precedence even when partial non-file rows exist (`has_file_hits=false` or `true`).
+        let err_diag = diagnose_search_state("report", Some("SQLITE_CORRUPT"), &ready, true, true)
+            .expect("engine error must surface diagnostic");
+        assert_eq!(err_diag.kind, SearchDiagnosticKind::EngineError);
+        assert_eq!(err_diag.action_tab.as_deref(), Some("about"));
+
+        // Initial indexing with 0 items -> Indexing diagnostic.
+        let indexing = IndexStatusView {
+            ready: false,
+            indexing: true,
+            total_items: 0,
+            ..IndexStatusView::default()
+        };
+        let idx_diag = diagnose_search_state("report", None, &indexing, false, false)
+            .expect("indexing empty catalog must surface Indexing diagnostic");
+        assert_eq!(idx_diag.kind, SearchDiagnosticKind::Indexing);
+        assert_eq!(idx_diag.action_tab.as_deref(), Some("index"));
+
+        // Unreadable/permission gaps with no file hits -> ScopeRestricted diagnostic.
+        let restricted = IndexStatusView {
+            ready: true,
+            indexing: false,
+            total_items: 120,
+            entries_unreadable: 14,
+            ..IndexStatusView::default()
+        };
+        let res_diag = diagnose_search_state("secret", None, &restricted, false, true)
+            .expect("unreadable gaps with 0 file hits must surface ScopeRestricted");
+        assert_eq!(res_diag.kind, SearchDiagnosticKind::ScopeRestricted);
+        assert!(res_diag.detail.contains("14"));
+        // When file hits ARE present and no engine error occurred -> no noisy warning.
+        assert!(diagnose_search_state("secret", None, &restricted, true, true).is_none());
     }
 }

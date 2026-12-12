@@ -442,12 +442,6 @@ struct LauncherSettings: View {
     // MARK: - General
 
     @ViewBuilder private var general: some View {
-        SystemPermissionsSettingsCard(
-            model: model,
-            windowManagement: windowManagement,
-            indexStatus: indexStatus
-        )
-
         LumenSettingsCard(title: model.t("启动与快捷键", "Startup & Shortcut"), icon: "command") {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .top, spacing: 12) {
@@ -557,6 +551,12 @@ struct LauncherSettings: View {
             ClipboardSettingsView(clipboard: clipboard, chinese: model.zh)
         }
         .onAppear { clipboard.loadHistory() }
+
+        SystemPermissionsSettingsCard(
+            model: model,
+            windowManagement: windowManagement,
+            indexStatus: indexStatus
+        )
 
         SearchSourcesSettingsCard(
             model: model,
@@ -1944,6 +1944,7 @@ private struct SystemPermissionsSettingsCard: View {
     @ObservedObject var model: Launcher
     @ObservedObject var windowManagement: WindowManagement
     @ObservedObject var indexStatus: IndexStatusState
+    @State private var detailsExpanded = false
 
     private var accessibilityGranted: Bool {
         windowManagement.isTrusted == true
@@ -1956,6 +1957,10 @@ private struct SystemPermissionsSettingsCard: View {
     private var hasUnreadableIndexItems: Bool {
         (indexStatus.indexReport?.entries_unreadable ?? 0) > 0
             || (indexStatus.indexReport?.unverified ?? 0) > 0
+    }
+
+    private var needsPermissionAttention: Bool {
+        !accessibilityGranted || hasUnreadableIndexItems
     }
 
     var body: some View {
@@ -1983,31 +1988,109 @@ private struct SystemPermissionsSettingsCard: View {
                 }
             }
         ) {
-            LumenSettingsWell(padding: 12) {
-                VStack(alignment: .leading, spacing: 12) {
-                    // 1. Accessibility Permission
-                    VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup(isExpanded: $detailsExpanded) {
+                LumenSettingsWell(padding: 12) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        // 1. Accessibility Permission
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .center, spacing: 12) {
+                                Image(systemName: accessibilityGranted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(accessibilityGranted ? SettingsTheme.green : SettingsTheme.amber)
+                                    .accessibilityHidden(true)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(model.t("辅助功能", "Accessibility"))
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(SettingsTheme.textPrimary)
+                                        LumenStatusPill(
+                                            text: accessibilityGranted
+                                                ? model.t("已授权", "Granted")
+                                                : model.t("未授权", "Not Granted"),
+                                            color: accessibilityGranted ? SettingsTheme.green : SettingsTheme.amber
+                                        )
+                                    }
+                                    Text(model.t(
+                                        "用于划词感知（⌘1–⌘4 翻译/问 AI/总结）、选词原地替换、剪贴板自动粘贴、窗口分屏与文件弹窗速切。",
+                                        "Enables selection capture (⌘1–⌘4 Translate/Ask AI/Summarize), in-place replace, clipboard auto-paste, window tiling, and File Dialog Quick Switch."
+                                    ))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(SettingsTheme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                }
+
+                                Spacer(minLength: 8)
+
+                                if accessibilityGranted {
+                                    Button(model.t("系统设置", "System Settings")) {
+                                        windowManagement.openAccessibilitySettings()
+                                    }
+                                    .buttonStyle(LumenSecondaryButtonStyle())
+                                    .fixedSize()
+                                    .accessibilityIdentifier("settings.permissions.accessibility.open")
+                                } else {
+                                    Button(model.t("去授权", "Grant Access")) {
+                                        windowManagement.requestAccessibilityAccess()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(SettingsTheme.amber)
+                                    .fixedSize()
+                                    .background(SettingsControlAnchor(identifier: "window-accessibility-settings"))
+                                    .accessibilityIdentifier("window-accessibility-settings")
+                                }
+                            }
+
+                            if !accessibilityGranted {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "info.circle")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(SettingsTheme.amber)
+                                        .padding(.top, 1)
+                                        .accessibilityHidden(true)
+                                    Text(model.t(
+                                        "更新版本后若系统列表中 Lumen 开关已开但此处仍显示「未授权」，请选中 Lumen 点左下角「-」移除，再点「+」重新添加 /Applications/Lumen.app（授权后切回本窗口自动刷新）。",
+                                        "After updating a community-signed build, toggling the switch off/on is not enough — select Lumen, click '-' to remove it, then click '+' to re-add /Applications/Lumen.app. Status refreshes automatically when you return."
+                                    ))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(SettingsTheme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(SettingsTheme.amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(SettingsTheme.amber.opacity(0.24), lineWidth: 0.75)
+                                )
+                            }
+                        }
+
+                        LumenSettingsHairline()
+
+                        // 2. Full Disk Access Permission (Optional)
                         HStack(alignment: .center, spacing: 12) {
-                            Image(systemName: accessibilityGranted ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                            Image(systemName: fullDiskAccessGranted ? "checkmark.circle.fill" : (hasUnreadableIndexItems ? "exclamationmark.circle.fill" : "lock.shield"))
                                 .font(.system(size: 16))
-                                .foregroundStyle(accessibilityGranted ? SettingsTheme.green : SettingsTheme.amber)
+                                .foregroundStyle(fullDiskAccessGranted ? SettingsTheme.green : (hasUnreadableIndexItems ? SettingsTheme.amber : SettingsTheme.textTertiary))
                                 .accessibilityHidden(true)
 
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
-                                    Text(model.t("辅助功能", "Accessibility"))
+                                    Text(model.t("完全磁盘访问", "Full Disk Access"))
                                         .font(.system(size: 13, weight: .semibold))
                                         .foregroundStyle(SettingsTheme.textPrimary)
                                     LumenStatusPill(
-                                        text: accessibilityGranted
+                                        text: fullDiskAccessGranted
                                             ? model.t("已授权", "Granted")
-                                            : model.t("未授权", "Not Granted"),
-                                        color: accessibilityGranted ? SettingsTheme.green : SettingsTheme.amber
+                                            : model.t("可选 · 未开启", "Optional · Off"),
+                                        color: fullDiskAccessGranted ? SettingsTheme.green : (hasUnreadableIndexItems ? SettingsTheme.amber : SettingsTheme.textSecondary)
                                     )
                                 }
                                 Text(model.t(
-                                    "用于划词感知（⌘1–⌘4 翻译/问 AI/总结）、选词原地替换、剪贴板自动粘贴、窗口分屏与文件弹窗速切。",
-                                    "Enables selection capture (⌘1–⌘4 Translate/Ask AI/Summarize), in-place replace, clipboard auto-paste, window tiling, and File Dialog Quick Switch."
+                                    "可选：用于检索 Safari 书签、微信/QQ 容器等受系统保护目录；日常文件名与普通文档检索无需开启。",
+                                    "Optional: indexes Safari bookmarks and protected app containers; standard filename and document search work without it."
                                 ))
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(SettingsTheme.textSecondary)
@@ -2016,94 +2099,35 @@ private struct SystemPermissionsSettingsCard: View {
 
                             Spacer(minLength: 8)
 
-                            if accessibilityGranted {
-                                Button(model.t("系统设置", "System Settings")) {
-                                    windowManagement.openAccessibilitySettings()
-                                }
-                                .buttonStyle(LumenSecondaryButtonStyle())
-                                .fixedSize()
-                                .accessibilityIdentifier("settings.permissions.accessibility.open")
-                            } else {
-                                Button(model.t("去授权", "Grant Access")) {
-                                    windowManagement.requestAccessibilityAccess()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(SettingsTheme.amber)
-                                .fixedSize()
-                                .background(SettingsControlAnchor(identifier: "window-accessibility-settings"))
-                                .accessibilityIdentifier("window-accessibility-settings")
+                            Button(fullDiskAccessGranted
+                                   ? model.t("系统设置", "System Settings")
+                                   : model.t("前往设置", "Open Settings")) {
+                                windowManagement.openFullDiskAccessSettings()
                             }
+                            .buttonStyle(LumenSecondaryButtonStyle())
+                            .fixedSize()
+                            .accessibilityIdentifier("settings.permissions.full-disk-access.open")
                         }
-
-                        if !accessibilityGranted {
-                            HStack(alignment: .top, spacing: 6) {
-                                Image(systemName: "info.circle")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(SettingsTheme.amber)
-                                    .padding(.top, 1)
-                                    .accessibilityHidden(true)
-                                Text(model.t(
-                                    "更新版本后若系统列表中 Lumen 开关已开但此处仍显示「未授权」，请选中 Lumen 点左下角「-」移除，再点「+」重新添加 /Applications/Lumen.app（授权后切回本窗口自动刷新）。",
-                                    "After updating a community-signed build, toggling the switch off/on is not enough — select Lumen, click '-' to remove it, then click '+' to re-add /Applications/Lumen.app. Status refreshes automatically when you return."
-                                ))
-                                .font(.system(size: 11))
-                                .foregroundStyle(SettingsTheme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(SettingsTheme.amber.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(SettingsTheme.amber.opacity(0.24), lineWidth: 0.75)
-                            )
-                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("settings.permissions.full-disk-access")
                     }
-
-                    LumenSettingsHairline()
-
-                    // 2. Full Disk Access Permission (Optional)
-                    HStack(alignment: .center, spacing: 12) {
-                        Image(systemName: fullDiskAccessGranted ? "checkmark.circle.fill" : (hasUnreadableIndexItems ? "exclamationmark.circle.fill" : "lock.shield"))
-                            .font(.system(size: 16))
-                            .foregroundStyle(fullDiskAccessGranted ? SettingsTheme.green : (hasUnreadableIndexItems ? SettingsTheme.amber : SettingsTheme.textTertiary))
-                            .accessibilityHidden(true)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(model.t("完全磁盘访问", "Full Disk Access"))
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(SettingsTheme.textPrimary)
-                                LumenStatusPill(
-                                    text: fullDiskAccessGranted
-                                        ? model.t("已授权", "Granted")
-                                        : model.t("可选 · 未开启", "Optional · Off"),
-                                    color: fullDiskAccessGranted ? SettingsTheme.green : (hasUnreadableIndexItems ? SettingsTheme.amber : SettingsTheme.textSecondary)
-                                )
-                            }
-                            Text(model.t(
-                                "可选：用于检索 Safari 书签、微信/QQ 容器等受系统保护目录；日常文件名与普通文档检索无需开启。",
-                                "Optional: indexes Safari bookmarks and protected app containers; standard filename and document search work without it."
-                            ))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(SettingsTheme.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        Button(fullDiskAccessGranted
-                               ? model.t("系统设置", "System Settings")
-                               : model.t("前往设置", "Open Settings")) {
-                            windowManagement.openFullDiskAccessSettings()
-                        }
-                        .buttonStyle(LumenSecondaryButtonStyle())
-                        .fixedSize()
-                        .accessibilityIdentifier("settings.permissions.full-disk-access.open")
-                    }
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("settings.permissions.full-disk-access")
+                }
+                .padding(.top, 8)
+            } label: {
+                Text(needsPermissionAttention
+                     ? model.t("存在未授权或受限项，展开查看排障与快捷入口", "Action recommended — expand permission troubleshooting & shortcuts")
+                     : model.t("权限详情与排障入口（辅助功能 / 完全磁盘访问）", "Permission details & troubleshooting (Accessibility / Full Disk Access)"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(needsPermissionAttention ? SettingsTheme.amber : SettingsTheme.textSecondary)
+            }
+            .onAppear {
+                if needsPermissionAttention {
+                    detailsExpanded = true
+                }
+            }
+            .onChange(of: needsPermissionAttention) { _, needs in
+                if needs {
+                    detailsExpanded = true
                 }
             }
         }

@@ -1,4 +1,16 @@
+import Combine
 import Foundation
+
+/// Lightweight observable locale state shared across secondary windows (e.g. AI Workspace)
+/// so language switches update open windows live without subscribing them to launcher keystrokes.
+@MainActor
+final class LumenLocaleState: ObservableObject {
+    @Published var locale: LumenLocale
+
+    init(locale: LumenLocale) {
+        self.locale = locale
+    }
+}
 
 enum LumenLocale: String, CaseIterable, Identifiable, Sendable {
     case en = "en"

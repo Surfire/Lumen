@@ -2886,6 +2886,81 @@ private func testAgentMarkdownStreamingAndTimings() throws {
     try propCheck(inlineCache.entryCount == 2, "Expected 2 cached frozen inline entries, got \(inlineCache.entryCount)")
 }
 
+@MainActor
+func testMacOSDynamicI18nAndParentDisambiguation() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-pr4b-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let dbURL = tmp.appendingPathComponent("index.sqlite")
+    let fakeBin = tmp.appendingPathComponent("noop-bin")
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeBin)
+    try propCheck(chmod(fakeBin.path, 0o755) == 0, "chmod noop-bin failed")
+
+    // 1. Isolated Launcher.init(defaults: nil, locale: "ja") MUST NOT pollute global L10n.current.
+    let savedGlobal = L10n.current
+    defer { L10n.setCurrent(savedGlobal) }
+    L10n.setCurrent(.en)
+    let isolatedEngine = LauncherEngine(executable: fakeBin, database: dbURL)
+    let isolated = Launcher(engine: isolatedEngine, defaults: nil, locale: "ja")
+    defer { isolated.close() }
+    try propCheck(isolated.resolvedLocale == .ja, "Isolated launcher should resolve to .ja, got \(isolated.resolvedLocale)")
+    try propCheck(L10n.current == .en, "Isolated Launcher.init(defaults: nil) polluted global L10n.current: \(L10n.current)")
+    isolated.set(\.language, to: "fr")
+    try propCheck(isolated.localeState.locale == .fr, "Isolated localeState should update to .fr")
+    try propCheck(L10n.current == .en, "Isolated Launcher language change polluted global L10n.current: \(L10n.current)")
+
+    // 2. Primary Launcher (with UserDefaults) dynamically switches zh-Hans -> en -> ja -> zh-Hans,
+    //    updating localeState, LauncherCommandCard title, and L10n.t across non-zh/en locales.
+    let suite = "io.github.surfire.lumen.pr4b.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let primaryEngine = LauncherEngine(executable: fakeBin, database: dbURL)
+    let primary = Launcher(engine: primaryEngine, defaults: defaults, locale: "zh-Hans")
+    defer { primary.close() }
+
+    let cmds = LauncherCommands()
+    cmds.update(.question("test"), raw: "qa test", catalog: LumenCommandCatalog())
+    let trans = TranslationPanelModel(defaults: defaults)
+
+    var observedLocales: [LumenLocale] = []
+    let cancellable = primary.localeState.$locale.sink { observedLocales.append($0) }
+    defer { cancellable.cancel() }
+
+    for (tag, expectedLoc) in [("zh-Hans", LumenLocale.zhHans), ("en", .en), ("ja", .ja), ("zh-Hans", .zhHans)] {
+        primary.set(\.language, to: tag)
+        try propCheck(primary.resolvedLocale == expectedLoc, "Expected resolvedLocale \(expectedLoc), got \(primary.resolvedLocale)")
+        try propCheck(primary.localeState.locale == expectedLoc, "Expected localeState \(expectedLoc), got \(primary.localeState.locale)")
+        let card = LauncherCommandCard(
+            commands: cmds,
+            provider: trans,
+            chinese: primary.zh,
+            locale: primary.resolvedLocale,
+            activate: {},
+            openSettings: {}
+        )
+        try propCheck(
+            card.title == L10n.t("agent.command_title", locale: expectedLoc),
+            "LauncherCommandCard title mismatch for \(expectedLoc.rawValue): got \(card.title)"
+        )
+    }
+    try propCheck(
+        observedLocales == [.zhHans, .en, .ja, .zhHans],
+        "localeState publisher sequence mismatch: \(observedLocales)"
+    )
+
+    // 3. Shortest disambiguating parent directory for duplicate filenames.
+    let hits: [SearchHit] = [
+        SearchHit(path: "/Users/alice/Projects/Alpha/2026/report.pdf", name: "report.pdf", kind: "file", availability: "local", matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: 2),
+        SearchHit(path: "/Users/alice/Projects/Beta/2026/report.pdf", name: "report.pdf", kind: "file", availability: "local", matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: 5),
+        SearchHit(path: "/Users/alice/Notes/unique.md", name: "unique.md", kind: "file", availability: "local", matched_by: "name", snippet: nil, document_stamp: nil, pdf_page: nil),
+    ]
+    let parentMap = SearchWindow.disambiguatedParentMap(for: hits)
+    try propCheck(parentMap[hits[0].path] == "…/Alpha/2026", "Expected …/Alpha/2026, got \(String(describing: parentMap[hits[0].path]))")
+    try propCheck(parentMap[hits[1].path] == "…/Beta/2026", "Expected …/Beta/2026, got \(String(describing: parentMap[hits[1].path]))")
+    try propCheck(parentMap[hits[2].path] == nil, "Unique filename should not be remapped in disambiguatedParentMap")
+}
+
 // MARK: - Entry Point
 
 @main
@@ -2955,6 +3030,9 @@ struct SwiftPropertyRunner {
         }
         try runSuite("AgentMarkdownView Streaming Parity, Cache Hygiene & 4-Workload Timings") {
             try testAgentMarkdownStreamingAndTimings()
+        }
+        try runSuite("PR-4B Dynamic macOS i18n Isolation, Live Locale Switch & Shortest Parent Disambiguation") {
+            try testMacOSDynamicI18nAndParentDisambiguation()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

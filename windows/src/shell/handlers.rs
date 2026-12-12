@@ -810,7 +810,7 @@ impl HostCore {
             captured_context: self.captured_context.as_deref(),
             resolved_locale: Some(self.locale.as_str()),
         };
-        let mut rows = evaluate_search_with_options(
+        let (mut rows, diagnostic) = evaluate_search_with_diagnostics(
             &state,
             &services,
             SearchEvalOptions {
@@ -821,6 +821,7 @@ impl HostCore {
                 now_ms: current_unix_ms(),
             },
         );
+        self.search_diagnostic = diagnostic;
 
         self.recent_files_pending_in_show = false;
         if self.settings.show_recent_files
@@ -876,10 +877,12 @@ impl HostCore {
                     icon_data_uri,
                     symbol: Some("doc".to_string()),
                     snippet: None,
+                    pdf_page: None,
                     has_preview: true,
                     highlight_ranges: Vec::new(),
                 });
             }
+            disambiguate_file_subtitles(&mut rows);
         }
 
         if self.active_dialog.is_some()
@@ -933,6 +936,7 @@ impl HostCore {
                         icon_data_uri,
                         symbol: Some("folder".to_string()),
                         snippet: None,
+                        pdf_page: None,
                         has_preview: false,
                         highlight_ranges: Vec::new(),
                     });

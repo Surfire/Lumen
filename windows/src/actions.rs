@@ -1515,6 +1515,7 @@ mod tests {
             icon_data_uri: None,
             symbol: None,
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         }

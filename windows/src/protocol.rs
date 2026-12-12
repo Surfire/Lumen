@@ -432,6 +432,8 @@ pub enum HostToUi {
         results_gen: u64,
         #[serde(default)]
         force_query_sync: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_diagnostic: Option<SearchDiagnostic>,
     },
     /// Lightweight hot-path search results update avoiding cloning `captured_context`,
     /// `pinned_snippets`, and static shell chrome on every keystroke.
@@ -451,6 +453,8 @@ pub enum HostToUi {
         results_gen: u64,
         #[serde(default)]
         force_query_sync: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_diagnostic: Option<SearchDiagnostic>,
     },
     InlinePreviewUpdate {
         state: PreviewUiState,
@@ -531,6 +535,30 @@ pub enum HostToUi {
     AgentEvent {
         event_json: String,
     },
+    /// Navigates and focuses a specific target inside an already-open Settings window
+    /// (e.g. `"general-hotkey"` to focus `#hotkey-record-btn`).
+    FocusSettingsTarget {
+        tab: String,
+    },
+}
+
+/// Structured search state diagnostic differentiating empty/indexing/restricted/error states
+/// without adding extra hot-path SQLite queries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchDiagnosticKind {
+    Indexing,
+    ScopeRestricted,
+    EngineError,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchDiagnostic {
+    pub kind: SearchDiagnosticKind,
+    pub title: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_tab: Option<String>,
 }
 
 /// Discriminator for a row displayed in the launcher result list.
@@ -568,6 +596,8 @@ pub struct ResultRow {
     pub icon_data_uri: Option<String>,
     pub symbol: Option<String>,
     pub snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_page: Option<u32>,
     pub has_preview: bool,
     #[serde(default)]
     pub highlight_ranges: Vec<(usize, usize)>,
@@ -1272,6 +1302,7 @@ mod tests {
             icon_data_uri: None,
             symbol: Some("table".to_string()),
             snippet: has_preview.then(|| "Quarterly revenue".to_string()),
+            pdf_page: None,
             has_preview,
             highlight_ranges: vec![(0, 6)],
         }
@@ -1637,6 +1668,7 @@ mod tests {
             query_gen: 7,
             results_gen: 11,
             force_query_sync: false,
+            search_diagnostic: None,
         };
 
         let preview_states = vec![
@@ -2410,6 +2442,7 @@ mod tests {
                 HostToUi::AgentInitState { .. } => "agent_init_state",
                 HostToUi::AgentRpcReply { .. } => "agent_rpc_reply",
                 HostToUi::AgentEvent { .. } => "agent_event",
+                HostToUi::FocusSettingsTarget { .. } => "focus_settings_target",
             }
         }
 
@@ -2444,6 +2477,7 @@ mod tests {
                 query_gen: 1,
                 results_gen: 2,
                 force_query_sync: false,
+                search_diagnostic: None,
             },
             HostToUi::SelectionUpdate { selected_index: 0 },
             HostToUi::IconsPatched { icons: vec![] },

@@ -209,6 +209,7 @@ impl ShellRuntime {
             let _ = tx.send(SearchWorkerEvent::ResultsReady {
                 generation,
                 rows: merged_rows.clone(),
+                diagnostic: None,
             });
             post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
         }
@@ -343,40 +344,61 @@ impl ShellRuntime {
                     let is_zh = job.locale.to_ascii_lowercase().starts_with("zh");
 
                     if let Some(ref img_query) = plan.is_image_query {
-                        if let Ok(hits) = engine.search_images(img_query, 24) {
-                            if is_stale(job.generation) {
-                                continue;
+                        match engine.search_images(img_query, 24) {
+                            Ok(hits) => {
+                                if is_stale(job.generation) {
+                                    continue;
+                                }
+                                let mut ranked: Vec<(i32, usize, ResultRow)> = hits
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(idx, hit)| {
+                                        let base = score_for_hit(&hit);
+                                        let row = hit_to_row_with_options(
+                                            hit,
+                                            &plan.highlight_terms,
+                                            &file_icons,
+                                            is_zh,
+                                            false,
+                                        );
+                                        let score = apply_frecency_bonus(
+                                            base,
+                                            &row,
+                                            Some(&job.frecency),
+                                            job.now_ms,
+                                        );
+                                        (score, idx, row)
+                                    })
+                                    .collect();
+                                ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                                let mut rows: Vec<ResultRow> =
+                                    ranked.into_iter().take(24).map(|x| x.2).collect();
+                                disambiguate_file_subtitles(&mut rows);
+                                if !is_stale(job.generation) {
+                                    let _ = tx.send(SearchWorkerEvent::ResultsReady {
+                                        generation: job.generation,
+                                        rows,
+                                        diagnostic: None,
+                                    });
+                                    post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
+                                }
                             }
-                            let mut ranked: Vec<(i32, usize, ResultRow)> = hits
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, hit)| {
-                                    let base = score_for_hit(&hit);
-                                    let row = hit_to_row_with_options(
-                                        hit,
-                                        &plan.highlight_terms,
-                                        &file_icons,
-                                        is_zh,
+                            Err(err) => {
+                                if !is_stale(job.generation) {
+                                    let diagnostic = diagnose_search_state(
+                                        &job.state.query,
+                                        Some(&err.to_string()),
+                                        &engine.cached_status(),
                                         false,
+                                        is_zh,
                                     );
-                                    let score = apply_frecency_bonus(
-                                        base,
-                                        &row,
-                                        Some(&job.frecency),
-                                        job.now_ms,
-                                    );
-                                    (score, idx, row)
-                                })
-                                .collect();
-                            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                            let rows: Vec<ResultRow> =
-                                ranked.into_iter().take(24).map(|x| x.2).collect();
-                            if !is_stale(job.generation) {
-                                let _ = tx.send(SearchWorkerEvent::ResultsReady {
-                                    generation: job.generation,
-                                    rows,
-                                });
-                                post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
+                                    let _ = tx.send(SearchWorkerEvent::ResultsReady {
+                                        generation: job.generation,
+                                        rows: Vec::new(),
+                                        diagnostic,
+                                    });
+                                    post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
+                                }
                             }
                         }
                         continue;
@@ -392,25 +414,36 @@ impl ShellRuntime {
                         .count();
 
                     if plan.allow_text && !plan.engine_query.is_empty() {
+                        let mut lane2_err: Option<String> = None;
                         let name_hits = if plan.allow_name {
-                            engine
-                                .search(&plan.engine_query, Mode::Name, 24)
-                                .unwrap_or_default()
+                            match engine.search(&plan.engine_query, Mode::Name, 24) {
+                                Ok(hits) => hits,
+                                Err(err) => {
+                                    lane2_err = Some(err.to_string());
+                                    Vec::new()
+                                }
+                            }
                         } else {
                             Vec::new()
                         };
                         if is_stale(job.generation) {
                             continue;
                         }
-                        let text_hits = engine
-                            .search_lane_slow_cancellable(
-                                &plan.engine_query,
-                                Mode::Text,
-                                24,
-                                job.generation,
-                                &search_gen,
-                            )
-                            .unwrap_or_default();
+                        let text_hits = match engine.search_lane_slow_cancellable(
+                            &plan.engine_query,
+                            Mode::Text,
+                            24,
+                            job.generation,
+                            &search_gen,
+                        ) {
+                            Ok(hits) => hits,
+                            Err(err) => {
+                                if lane2_err.is_none() {
+                                    lane2_err = Some(err.to_string());
+                                }
+                                Vec::new()
+                            }
+                        };
                         if is_stale(job.generation) {
                             continue;
                         }
@@ -429,10 +462,21 @@ impl ShellRuntime {
                         merged_rows = fused.rows;
                         weak_path_keys = fused.weak_path_keys;
                         lexical_count = fused.strong_lexical_count;
-                        if merged_rows != prev_rows && !is_stale(job.generation) {
+                        let has_file_hits = merged_rows.iter().any(|r| r.kind == ResultKind::File);
+                        let diagnostic = diagnose_search_state(
+                            &job.state.query,
+                            lane2_err.as_deref(),
+                            &engine.cached_status(),
+                            has_file_hits,
+                            is_zh,
+                        );
+                        if (merged_rows != prev_rows || diagnostic.is_some())
+                            && !is_stale(job.generation)
+                        {
                             let _ = tx.send(SearchWorkerEvent::ResultsReady {
                                 generation: job.generation,
                                 rows: merged_rows.clone(),
+                                diagnostic,
                             });
                             post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
                         }

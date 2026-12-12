@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -9,15 +10,21 @@ final class AgentWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private let store: AgentStore
     private let openSettings: () -> Void
-    private let chineseProvider: () -> Bool
+    private let localeState: LumenLocaleState
+    private var localeCancellable: AnyCancellable?
 
-    init(store: AgentStore, openSettings: @escaping () -> Void, chinese: @escaping () -> Bool) {
+    init(store: AgentStore, openSettings: @escaping () -> Void, localeState: LumenLocaleState) {
         self.store = store
         self.openSettings = openSettings
-        self.chineseProvider = chinese
+        self.localeState = localeState
+        super.init()
+        self.localeCancellable = localeState.$locale.sink { [weak self] nextLocale in
+            self?.window?.title = L10n.t("agent.window_title", locale: nextLocale)
+        }
     }
 
     var isVisible: Bool { window?.isVisible == true }
+    var currentWindowTitle: String? { window?.title }
 
     func show(initialPrompt: String? = nil, workspace: String? = nil) {
         store.refreshAll()
@@ -32,7 +39,7 @@ final class AgentWindowController: NSObject, NSWindowDelegate {
                 defer: false
             )
             win.minSize = NSSize(width: 700, height: 500)
-            win.title = L10n.t("agent.window_title")
+            win.title = L10n.t("agent.window_title", locale: localeState.locale)
             win.titlebarAppearsTransparent = true
             win.titleVisibility = .hidden
             win.isReleasedWhenClosed = false
@@ -40,13 +47,13 @@ final class AgentWindowController: NSObject, NSWindowDelegate {
             win.center()
             win.contentView = NSHostingView(rootView: AgentWorkspaceView(
                 store: store,
-                chinese: chineseProvider(),
+                localeState: localeState,
                 openSettings: openSettings
             ))
             window = win
         }
         guard let window else { return }
-        window.title = L10n.t("agent.window_title")
+        window.title = L10n.t("agent.window_title", locale: localeState.locale)
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         if let initialPrompt, !initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -163,8 +170,13 @@ struct AgentWorkspaceView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var store: AgentStore
-    let chinese: Bool
+    @ObservedObject var localeState: LumenLocaleState
     let openSettings: () -> Void
+
+    private var locale: LumenLocale { localeState.locale }
+    private func tr(_ key: String, _ args: [String: String] = [:]) -> String {
+        L10n.t(key, locale: locale, args)
+    }
     @State private var showSidebar = true
     @State private var renamingSessionID: String?
     @State private var renameDraft = ""
@@ -198,7 +210,7 @@ struct AgentWorkspaceView: View {
     private var sidebar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Text(L10n.t("agent.window_title"))
+                Text(tr("agent.window_title"))
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(LumenTheme.textPrimary)
                     .lineLimit(1)
@@ -212,8 +224,8 @@ struct AgentWorkspaceView: View {
                         .foregroundStyle(LumenTheme.textSecondary)
                 }
                 .buttonStyle(.borderless)
-                .help(L10n.t("agent.new_session"))
-                .accessibilityLabel(L10n.t("agent.new_session"))
+                .help(tr("agent.new_session"))
+                .accessibilityLabel(tr("agent.new_session"))
                 .accessibilityIdentifier("agent-new-session")
             }
             .padding(.horizontal, 12)
@@ -221,9 +233,9 @@ struct AgentWorkspaceView: View {
             .padding(.bottom, 8)
 
             Picker("", selection: $store.sidebarTab) {
-                Text(L10n.t("agent.tab_sessions")).tag(AgentStore.SidebarTab.sessions)
-                Text(L10n.t("agent.tab_memory")).tag(AgentStore.SidebarTab.memory)
-                Text(L10n.t("agent.tab_skills")).tag(AgentStore.SidebarTab.skills)
+                Text(tr("agent.tab_sessions")).tag(AgentStore.SidebarTab.sessions)
+                Text(tr("agent.tab_memory")).tag(AgentStore.SidebarTab.memory)
+                Text(tr("agent.tab_skills")).tag(AgentStore.SidebarTab.skills)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -249,7 +261,7 @@ struct AgentWorkspaceView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(LumenTheme.textTertiary)
                     .accessibilityHidden(true)
-                TextField(L10n.t("agent.search_sessions"), text: $store.searchQuery)
+                TextField(tr("agent.search_sessions"), text: $store.searchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundStyle(LumenTheme.textPrimary)
@@ -268,7 +280,7 @@ struct AgentWorkspaceView: View {
             if store.sessions.isEmpty {
                 VStack(spacing: 6) {
                     Spacer()
-                    Text(L10n.t("agent.no_sessions"))
+                    Text(tr("agent.no_sessions"))
                         .font(.system(size: 12))
                         .foregroundStyle(LumenTheme.textSecondary)
                     Spacer()
@@ -291,7 +303,7 @@ struct AgentWorkspaceView: View {
         let isSelected = store.activeSessionID == session.id
         let rowA11yLabel: String = {
             var parts: [String] = [session.title]
-            if session.pinned { parts.append(L10n.t("agent.pin")) }
+            if session.pinned { parts.append(tr("agent.pin")) }
             if let preview = session.preview, !preview.isEmpty { parts.append(preview) }
             return parts.joined(separator: ", ")
         }()
@@ -360,20 +372,20 @@ struct AgentWorkspaceView: View {
                 .accessibilityLabel(rowA11yLabel)
                 .accessibilityAddTraits(isSelected ? .isSelected : [])
                 .contextMenu {
-                    Button(session.pinned ? L10n.t("agent.unpin") : L10n.t("agent.pin")) {
+                    Button(session.pinned ? tr("agent.unpin") : tr("agent.pin")) {
                         store.togglePin(session)
                     }
-                    Button(L10n.t("agent.rename")) {
+                    Button(tr("agent.rename")) {
                         renameDraft = session.title
                         renamingSessionID = session.id
                     }
-                    Button(L10n.t("agent.export_markdown")) {
+                    Button(tr("agent.export_markdown")) {
                         if let md = store.exportSessionMarkdown(session.id) {
                             _ = ClipboardManager.writeInternalString(md, to: .general)
                         }
                     }
                     Divider()
-                    Button(L10n.t("agent.delete"), role: .destructive) {
+                    Button(tr("agent.delete"), role: .destructive) {
                         store.deleteSession(session.id)
                     }
                 }
@@ -383,7 +395,7 @@ struct AgentWorkspaceView: View {
 
     private var memorySidebar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(L10n.t("agent.memory_hint"))
+            Text(tr("agent.memory_hint"))
                 .font(.system(size: 11))
                 .foregroundStyle(LumenTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -400,11 +412,11 @@ struct AgentWorkspaceView: View {
                     .foregroundStyle(LumenTheme.textTertiary)
                 Spacer()
                 if store.memorySavedNotice {
-                    Text(L10n.t("agent.saved"))
+                    Text(tr("agent.saved"))
                         .font(.system(size: 11))
                         .foregroundStyle(LumenTheme.green)
                 }
-                Button(L10n.t("agent.save_memory")) { store.saveMemory() }
+                Button(tr("agent.save_memory")) { store.saveMemory() }
                     .buttonStyle(LumenPrimaryButtonStyle())
             }
         }
@@ -413,7 +425,7 @@ struct AgentWorkspaceView: View {
 
     private var skillsSidebar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(L10n.t("agent.skills_hint"))
+            Text(tr("agent.skills_hint"))
                 .font(.system(size: 11))
                 .foregroundStyle(LumenTheme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -421,7 +433,7 @@ struct AgentWorkspaceView: View {
 
             if store.skills.isEmpty {
                 Spacer()
-                Text(L10n.t("agent.no_skills"))
+                Text(tr("agent.no_skills"))
                     .font(.system(size: 12))
                     .foregroundStyle(LumenTheme.textSecondary)
                     .frame(maxWidth: .infinity)
@@ -458,7 +470,7 @@ struct AgentWorkspaceView: View {
                                         .foregroundStyle(LumenTheme.textSecondary)
                                 }
                                 .buttonStyle(.borderless)
-                                .accessibilityLabel(L10n.t("agent.delete"))
+                                .accessibilityLabel(tr("agent.delete"))
                             }
                             .padding(7)
                             .background(
@@ -534,7 +546,7 @@ struct AgentWorkspaceView: View {
                             store.approvalPolicy = policy
                         } label: {
                             HStack {
-                                Label(L10n.t(policy.labelKey), systemImage: policy.symbol)
+                                Label(tr(policy.labelKey), systemImage: policy.symbol)
                                 if store.approvalPolicy == policy {
                                     Image(systemName: "checkmark")
                                 }
@@ -542,7 +554,7 @@ struct AgentWorkspaceView: View {
                         }
                     }
                 } label: {
-                    Label(L10n.t(store.approvalPolicy.labelKey), systemImage: store.approvalPolicy.symbol)
+                    Label(tr(store.approvalPolicy.labelKey), systemImage: store.approvalPolicy.symbol)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(store.approvalPolicy == .autoAll ? LumenTheme.amber : LumenTheme.textPrimary)
                         .padding(.horizontal, 8)
@@ -556,7 +568,7 @@ struct AgentWorkspaceView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .help(L10n.t("agent.policy_help"))
+                .help(tr("agent.policy_help"))
                 .accessibilityIdentifier("agent-approval-policy")
 
                 Button {
@@ -566,8 +578,8 @@ struct AgentWorkspaceView: View {
                         .foregroundStyle(LumenTheme.textSecondary)
                 }
                 .buttonStyle(.borderless)
-                .help(L10n.t("agent.provider_settings"))
-                .accessibilityLabel(L10n.t("agent.provider_settings"))
+                .help(tr("agent.provider_settings"))
+                .accessibilityLabel(tr("agent.provider_settings"))
             }
             .padding(.leading, showSidebar ? 14 : 78)
             .padding(.trailing, 14)
@@ -677,7 +689,7 @@ struct AgentWorkspaceView: View {
                         .foregroundStyle(LumenTheme.textPrimary)
                         .lineLimit(2)
                     Spacer()
-                    Button(L10n.t("agent.provider_settings"), action: openSettings)
+                    Button(tr("agent.provider_settings"), action: openSettings)
                         .buttonStyle(LumenSecondaryButtonStyle())
                 }
                 .padding(.horizontal, 14)
@@ -829,7 +841,7 @@ struct AgentWorkspaceView: View {
                 }
             }
 
-            TextField(L10n.t("agent.composer_placeholder"), text: $store.composerText, axis: .vertical)
+            TextField(tr("agent.composer_placeholder"), text: $store.composerText, axis: .vertical)
                 .lineLimit(1...6)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5))
@@ -858,7 +870,7 @@ struct AgentWorkspaceView: View {
                     Button {
                         store.cancelActiveRun()
                     } label: {
-                        Label(L10n.t("agent.stop"), systemImage: "stop.fill")
+                        Label(tr("agent.stop"), systemImage: "stop.fill")
                             .font(.system(size: 12, weight: .medium))
                     }
                     .buttonStyle(.borderedProminent)
@@ -871,7 +883,7 @@ struct AgentWorkspaceView: View {
                         isNearBottom = true
                         store.sendMessage()
                     } label: {
-                        Label(L10n.t("agent.send"), systemImage: "arrow.up.circle.fill")
+                        Label(tr("agent.send"), systemImage: "arrow.up.circle.fill")
                             .font(.system(size: 12, weight: .semibold))
                     }
                     .buttonStyle(LumenPrimaryButtonStyle())
@@ -958,7 +970,7 @@ struct AgentWorkspaceView: View {
     private var providerModelMenu: some View {
         Menu {
             if store.availableProviders.isEmpty {
-                Button(L10n.t("agent.configure_provider_hint"), action: openSettings)
+                Button(tr("agent.configure_provider_hint"), action: openSettings)
             } else {
                 ForEach(store.availableProviders, id: \.id) { prov in
                     let isSelectedProv = (store.activeProviderRecord?.id == prov.id)
@@ -969,7 +981,7 @@ struct AgentWorkspaceView: View {
                                 store.selectProvider(prov.id, model: nil)
                             } label: {
                                 HStack {
-                                    Text(verbatim: "\(prov.model) (\(L10n.t("agent.model_default")))")
+                                    Text(verbatim: "\(prov.model) (\(tr("agent.model_default")))")
                                     if isSelectedProv && store.selectedModelOverride == nil {
                                         Image(systemName: "checkmark")
                                     }
@@ -1009,7 +1021,7 @@ struct AgentWorkspaceView: View {
                    let models = store.discoveredModelsByProvider[active.id],
                    models.count > 1 {
                     Divider()
-                    Section(L10n.t("agent.models_section")) {
+                    Section(tr("agent.models_section")) {
                         ForEach(models.prefix(20), id: \.self) { modelID in
                             Button {
                                 store.selectProvider(active.id, model: modelID)
@@ -1029,12 +1041,12 @@ struct AgentWorkspaceView: View {
                 Button {
                     store.refreshModelsForCurrentProvider()
                 } label: {
-                    Label(L10n.t("agent.refresh_models"), systemImage: "arrow.clockwise")
+                    Label(tr("agent.refresh_models"), systemImage: "arrow.clockwise")
                 }
                 Button {
                     openSettings()
                 } label: {
-                    Label(L10n.t("agent.provider_settings"), systemImage: "slider.horizontal.3")
+                    Label(tr("agent.provider_settings"), systemImage: "slider.horizontal.3")
                 }
             }
         } label: {
@@ -1058,7 +1070,7 @@ struct AgentWorkspaceView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(L10n.t("agent.select_model"))
+        .help(tr("agent.select_model"))
         .accessibilityIdentifier("agent-model-picker")
     }
 
@@ -1069,7 +1081,7 @@ struct AgentWorkspaceView: View {
                     store.thinkingLevel = level
                 } label: {
                     HStack {
-                        Text(L10n.t(level.labelKey))
+                        Text(tr(level.labelKey))
                         if store.thinkingLevel == level {
                             Image(systemName: "checkmark")
                         }
@@ -1081,7 +1093,7 @@ struct AgentWorkspaceView: View {
                 Image(systemName: store.thinkingLevel == .off ? "bolt" : "brain")
                     .font(.system(size: 11))
                     .accessibilityHidden(true)
-                Text(L10n.t(store.thinkingLevel.labelKey))
+                Text(tr(store.thinkingLevel.labelKey))
                     .font(.system(size: 11.5, weight: .medium))
                     .lineLimit(1)
             }
@@ -1097,7 +1109,7 @@ struct AgentWorkspaceView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(L10n.t("agent.thinking_help"))
+        .help(tr("agent.thinking_help"))
         .accessibilityIdentifier("agent-thinking-picker")
     }
 
@@ -1105,17 +1117,17 @@ struct AgentWorkspaceView: View {
 
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(L10n.t("agent.welcome_title"))
+            Text(tr("agent.welcome_title"))
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(LumenTheme.textPrimary)
-            Text(L10n.t("agent.welcome_subtitle"))
+            Text(tr("agent.welcome_subtitle"))
                 .font(.system(size: 13.5))
                 .foregroundStyle(LumenTheme.textSecondary)
                 .lineSpacing(4)
             HStack(spacing: 8) {
-                quickSuggestion(L10n.t("agent.suggest_inspect"))
-                quickSuggestion(L10n.t("agent.suggest_search"))
-                quickSuggestion(L10n.t("agent.suggest_install"))
+                quickSuggestion(tr("agent.suggest_inspect"))
+                quickSuggestion(tr("agent.suggest_search"))
+                quickSuggestion(tr("agent.suggest_install"))
             }
             .padding(.top, 6)
         }
@@ -1165,7 +1177,7 @@ struct AgentWorkspaceView: View {
                     storedTools: turn.toolRuns,
                     liveTools: [],
                     isRunning: false,
-                    chinese: chinese,
+                    locale: locale,
                     onRestoreBackup: { store.restoreBackup(toolRunID: $0) }
                 )
             }
@@ -1185,7 +1197,7 @@ struct AgentWorkspaceView: View {
                     storedTools: [],
                     liveTools: store.liveTools,
                     isRunning: store.isRunning,
-                    chinese: chinese,
+                    locale: locale,
                     onRestoreBackup: { store.restoreBackup(toolRunID: $0) }
                 )
             }
@@ -1214,8 +1226,8 @@ struct AgentWorkspaceView: View {
                             .foregroundStyle(LumenTheme.textSecondary)
                     }
                     .buttonStyle(.borderless)
-                    .help(L10n.t("agent.copy_reply"))
-                    .accessibilityLabel(L10n.t("agent.copy_reply"))
+                    .help(tr("agent.copy_reply"))
+                    .accessibilityLabel(tr("agent.copy_reply"))
                 }
             }
             AgentMarkdownView(markdown: text)
@@ -1232,7 +1244,7 @@ struct AgentWorkspaceView: View {
     private func approvalCard(_ prompt: AgentApprovalPrompt) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                AgentRiskBadge(level: prompt.risk_level, chinese: chinese)
+                AgentRiskBadge(level: prompt.risk_level, locale: locale)
                 Text(verbatim: prompt.title)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(LumenTheme.textPrimary)
@@ -1276,33 +1288,33 @@ struct AgentWorkspaceView: View {
 
             HStack(spacing: 8) {
                 if prompt.tool_name == "run_shell" {
-                    Button(L10n.t("agent.open_in_terminal")) {
+                    Button(tr("agent.open_in_terminal")) {
                         store.openApprovalCommandInTerminal()
                     }
                     .buttonStyle(LumenSecondaryButtonStyle())
                     if store.terminalHandoffCopied || prompt.requires_terminal_handoff {
-                        Button(L10n.t("agent.ran_in_terminal_verify")) {
+                        Button(tr("agent.ran_in_terminal_verify")) {
                             store.submitApproval("ran_in_terminal")
                         }
                         .buttonStyle(LumenSecondaryButtonStyle())
                     }
                 }
                 Spacer()
-                Button(L10n.t("agent.deny"), role: .destructive) {
+                Button(tr("agent.deny"), role: .destructive) {
                     store.submitApproval("deny")
                 }
                 .buttonStyle(LumenSecondaryButtonStyle())
                 .accessibilityIdentifier("agent-approve-deny")
 
                 if !prompt.requires_terminal_handoff {
-                    Button(L10n.t("agent.allow_session")) {
+                    Button(tr("agent.allow_session")) {
                         store.submitApproval("allow_session")
                     }
                     .buttonStyle(LumenSecondaryButtonStyle())
                     .accessibilityIdentifier("agent-approve-session")
                 }
 
-                Button(L10n.t("agent.allow_once")) {
+                Button(tr("agent.allow_once")) {
                     store.submitApproval("allow_once")
                 }
                 .buttonStyle(LumenPrimaryButtonStyle())
@@ -1325,7 +1337,7 @@ struct AgentWorkspaceView: View {
         }
     }
 
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
+    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, locale: locale) }
 }
 
 // MARK: - Collapsible Process Card (Thinking + Tool Execution Steps)
@@ -1338,9 +1350,13 @@ private struct AgentProcessDisclosureCard: View {
     let storedTools: [AgentStoredToolRun]
     let liveTools: [LiveToolActivity]
     let isRunning: Bool
-    let chinese: Bool
+    let locale: LumenLocale
     let onRestoreBackup: (String) -> Void
     @State private var expanded = false
+
+    private func tr(_ key: String, _ args: [String: String] = [:]) -> String {
+        L10n.t(key, locale: locale, args)
+    }
 
     private var totalToolCount: Int { storedTools.count + liveTools.count }
     private var totalDurationMs: UInt64 {
@@ -1353,19 +1369,19 @@ private struct AgentProcessDisclosureCard: View {
     private var summaryTitle: String {
         if isRunning {
             if let active = liveTools.last(where: { $0.status == "running" }) {
-                return "\(L10n.t("agent.running_step")) \(active.toolName)…"
+                return "\(tr("agent.running_step")) \(active.toolName)…"
             }
             if !thinkingBlocks.isEmpty {
-                return L10n.t("agent.thinking_live")
+                return tr("agent.thinking_live")
             }
-            return L10n.t("agent.working_live")
+            return tr("agent.working_live")
         }
         if totalToolCount > 0 && !thinkingBlocks.isEmpty {
-            return L10n.t("agent.process_thinking_and_tools", ["count": "\(totalToolCount)"])
+            return tr("agent.process_thinking_and_tools", ["count": "\(totalToolCount)"])
         } else if totalToolCount > 0 {
-            return L10n.t("agent.process_tools_only", ["count": "\(totalToolCount)"])
+            return tr("agent.process_tools_only", ["count": "\(totalToolCount)"])
         } else {
-            return L10n.t("agent.process_thinking_only")
+            return tr("agent.process_thinking_only")
         }
     }
 
@@ -1395,7 +1411,7 @@ private struct AgentProcessDisclosureCard: View {
                             .foregroundStyle(LumenTheme.textTertiary)
                     }
                     if hasBackup {
-                        Text(L10n.t("agent.backup_available"))
+                        Text(tr("agent.backup_available"))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(LumenTheme.amber)
                             .padding(.horizontal, 6)
@@ -1419,7 +1435,7 @@ private struct AgentProcessDisclosureCard: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if !thinkingBlocks.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
-                            Label(L10n.t("agent.thinking_label"), systemImage: "brain")
+                            Label(tr("agent.thinking_label"), systemImage: "brain")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(LumenTheme.textSecondary)
                             Text(verbatim: thinkingBlocks.joined(separator: "\n\n"))
@@ -1476,7 +1492,7 @@ private struct AgentProcessDisclosureCard: View {
                     .background(LumenTheme.inputBackground.opacity(0.85), in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous))
                 }
                 if tr.backup_path != nil {
-                    Button(L10n.t("agent.restore_backup")) {
+                    Button(self.tr("agent.restore_backup")) {
                         onRestoreBackup(tr.id)
                     }
                     .buttonStyle(LumenSecondaryButtonStyle())
@@ -1485,7 +1501,7 @@ private struct AgentProcessDisclosureCard: View {
             .padding(.top, 4)
         } label: {
             HStack(spacing: 6) {
-                AgentRiskBadge(level: tr.risk_level, chinese: chinese)
+                AgentRiskBadge(level: tr.risk_level, locale: locale)
                 Text(verbatim: tr.tool_name)
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(LumenTheme.textPrimary)
@@ -1513,7 +1529,7 @@ private struct AgentProcessDisclosureCard: View {
     private func liveToolRow(_ tool: LiveToolActivity) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                AgentRiskBadge(level: tool.riskLevel, chinese: chinese)
+                AgentRiskBadge(level: tool.riskLevel, locale: locale)
                 Text(verbatim: tool.toolName)
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(LumenTheme.textPrimary)
@@ -1573,16 +1589,16 @@ private struct AgentProcessDisclosureCard: View {
 
 private struct AgentRiskBadge: View {
     let level: String
-    let chinese: Bool
+    let locale: LumenLocale
 
     private var accessibilityDescription: String {
         switch level {
         case "L2":
-            return L10n.pick("高风险系统操作（L2）", "High risk system action (L2)", chinese: chinese)
+            return L10n.pick("高风险系统操作（L2）", "High risk system action (L2)", locale: locale)
         case "L1":
-            return L10n.pick("中风险写入操作（L1）", "Moderate risk write action (L1)", chinese: chinese)
+            return L10n.pick("中风险写入操作（L1）", "Moderate risk write action (L1)", locale: locale)
         default:
-            return L10n.pick("低风险只读操作（L0）", "Low risk read-only action (L0)", chinese: chinese)
+            return L10n.pick("低风险只读操作（L0）", "Low risk read-only action (L0)", locale: locale)
         }
     }
 

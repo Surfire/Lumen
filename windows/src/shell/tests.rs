@@ -964,6 +964,7 @@ fn windows_uat_regressions_cover_hotkey_quick_switch_shell_filter_and_context_l1
         icon_data_uri: None,
         symbol: None,
         snippet: None,
+        pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
     }];
@@ -1046,6 +1047,7 @@ fn wave_a_regressions_zero_hydration_selection_ai_updates_and_layout() {
             icon_data_uri: None,
             symbol: None,
             snippet: None,
+            pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
         },
@@ -1066,6 +1068,7 @@ fn wave_a_regressions_zero_hydration_selection_ai_updates_and_layout() {
             icon_data_uri: None,
             symbol: None,
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         },
@@ -1243,6 +1246,7 @@ fn wave_b_async_two_lane_search_icons_patched_and_stale_gen_drops() {
     let stale_results = core.handle_search_worker_event(SearchWorkerEvent::ResultsReady {
         generation: sched_gen.saturating_sub(1),
         rows: Vec::new(),
+        diagnostic: None,
     });
     assert!(stale_results.is_empty());
     assert!(!core.results.is_empty());
@@ -1287,6 +1291,7 @@ fn wave_b_async_preview_dispatch_pdf_page_and_floating_placeholder_guard() {
         icon_data_uri: None,
         symbol: None,
         snippet: None,
+        pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
     }];
@@ -1607,6 +1612,7 @@ fn rc3_regressions_preview_toggle_deferred_shell_clear_query_discovery_quick_cop
         icon_data_uri: None,
         symbol: None,
         snippet: None,
+        pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
     };
@@ -2194,6 +2200,7 @@ fn wave2a_quicklook_wiring_tray_state_and_context_actions() {
             icon_data_uri: None,
             symbol: None,
             snippet: None,
+            pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
         }];
@@ -2232,6 +2239,7 @@ fn wave2a_quicklook_wiring_tray_state_and_context_actions() {
         icon_data_uri: None,
         symbol: Some("folder".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
     }];
@@ -2564,6 +2572,7 @@ fn inline_preview_selection_move_debounces_and_syncs_state_on_non_file_row() {
             icon_data_uri: None,
             symbol: None,
             snippet: None,
+            pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
         },
@@ -2578,6 +2587,7 @@ fn inline_preview_selection_move_debounces_and_syncs_state_on_non_file_row() {
             icon_data_uri: None,
             symbol: None,
             snippet: None,
+            pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
         },
@@ -2592,6 +2602,7 @@ fn inline_preview_selection_move_debounces_and_syncs_state_on_non_file_row() {
             icon_data_uri: None,
             symbol: None,
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         },
@@ -2941,6 +2952,7 @@ fn issue_31_run_as_admin_context_menu_dispatch_and_placeholder_guard() {
         icon_data_uri: None,
         symbol: None,
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
     }];
@@ -2990,6 +3002,7 @@ fn issue_31_run_as_admin_context_menu_dispatch_and_placeholder_guard() {
         icon_data_uri: None,
         symbol: None,
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
     }];
@@ -3037,6 +3050,7 @@ fn pr42_open_in_ai_lazy_submenu_back_and_copy_path_dispatch() {
         icon_data_uri: None,
         symbol: None,
         snippet: None,
+        pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
     }];
@@ -3192,6 +3206,7 @@ fn start_file_drag_blocks_cloud_placeholder_and_allows_resident_file() {
             icon_data_uri: None,
             symbol: Some("doc".to_string()),
             snippet: None,
+            pdf_page: None,
             has_preview: true,
             highlight_ranges: Vec::new(),
         },
@@ -3206,6 +3221,7 @@ fn start_file_drag_blocks_cloud_placeholder_and_allows_resident_file() {
             icon_data_uri: None,
             symbol: Some("doc".to_string()),
             snippet: None,
+            pdf_page: None,
             has_preview: false,
             highlight_ranges: Vec::new(),
         },
@@ -3503,6 +3519,7 @@ fn state_update_rewrites_png_data_uris_to_virtual_icon_urls() {
         icon_data_uri: Some(data_uri),
         symbol: None,
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
     });
@@ -3801,6 +3818,7 @@ fn search_hot_path_emits_lightweight_results_update_and_registers_clipboard_imag
     let lane2_effs = core.handle_search_worker_event(SearchWorkerEvent::ResultsReady {
         generation: cur_gen,
         rows: Vec::new(),
+        diagnostic: None,
     });
     assert!(
         !lane2_effs
@@ -4239,6 +4257,7 @@ fn app_context_action_and_activate_share_hashed_frecency_key_without_plaintext_l
         icon_data_uri: None,
         symbol: Some("app".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: false,
         highlight_ranges: Vec::new(),
     };
@@ -4392,6 +4411,7 @@ fn activate_relocates_by_expected_id_and_noops_when_missing_or_stale_results_gen
         icon_data_uri: None,
         symbol: Some("file".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
     };
@@ -4486,6 +4506,7 @@ fn context_menu_and_file_drag_enforce_expected_id_and_results_gen() {
         icon_data_uri: None,
         symbol: Some("file".to_string()),
         snippet: None,
+        pdf_page: None,
         has_preview: true,
         highlight_ranges: Vec::new(),
     };

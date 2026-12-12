@@ -133,6 +133,8 @@ mod engine {
     use super::{Path, Result, ScanProgressReporter, Scope, WatchEvent, WatchStop};
     #[cfg(target_os = "macos")]
     use super::{fsevents, resume as backend};
+    #[cfg(windows)]
+    use crate::index::reconcile_roots_tracked;
     use crate::index::{
         Coverage, apply_changes_tracked, reconcile_tracked, restrict_scope, startup_scope,
     };
@@ -343,6 +345,7 @@ mod engine {
             self.global_burst = None;
         }
 
+        #[cfg_attr(windows, allow(dead_code))]
         pub(super) fn has_pending(&self) -> bool {
             self.global_burst
                 .as_ref()
@@ -556,7 +559,12 @@ mod engine {
         path.parent().unwrap_or(path)
     }
 
-    fn merge_target(targets: &mut BTreeMap<PathBuf, bool>, path: PathBuf, subtree: bool) {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn merge_target(
+        targets: &mut BTreeMap<PathBuf, bool>,
+        path: PathBuf,
+        subtree: bool,
+    ) {
         targets
             .entry(path)
             .and_modify(|existing| *existing |= subtree)
@@ -569,13 +577,30 @@ mod engine {
     ) -> Result<impl FnOnce(&Connection) -> Result<()> + use<'a>> {
         backend::install_invalidation(conn)?;
         let roots = configured_watches(coverage);
+        #[cfg(target_os = "macos")]
         let fence = backend::Journal::open(coverage, &roots)
             .and_then(|journal| Some((journal.current_id()?, journal)));
+        #[cfg(windows)]
+        let fence = backend::Journal::open(coverage, &roots).map(|journal| {
+            let checkpoints = journal.current_checkpoints();
+            (checkpoints, journal)
+        });
         Ok(move |conn: &Connection| {
+            #[cfg(target_os = "macos")]
             if let Some((cursor, journal)) = fence
                 && journal.unchanged(coverage, &roots)
             {
                 journal.save(conn, &coverage.scope, cursor)?;
+            }
+            #[cfg(windows)]
+            if let Some((checkpoints, journal)) = fence {
+                let valid: BTreeMap<u8, backend::VolumeCheckpoint> = checkpoints
+                    .into_iter()
+                    .filter(|(drive, _)| journal.unchanged_volume(*drive, coverage))
+                    .collect();
+                if !valid.is_empty() {
+                    backend::Journal::save_checkpoints(conn, &coverage.scope, &valid)?;
+                }
             }
             Ok(())
         })
@@ -690,15 +715,20 @@ mod engine {
         receiver: Receiver<Event>,
         _stream: S,
         pub(super) journal: Option<backend::Journal>,
+        #[cfg(target_os = "macos")]
         pub(super) cursor: u64,
+        #[cfg(windows)]
+        pub(super) checkpoints: BTreeMap<u8, backend::VolumeCheckpoint>,
     }
 
+    #[cfg(target_os = "macos")]
     struct History {
         targets: BTreeMap<PathBuf, bool>,
         cursor: u64,
         overlap: Option<String>,
     }
 
+    #[cfg(target_os = "macos")]
     impl<S> Subscription<S> {
         pub(super) fn start(
             conn: &mut Connection,
@@ -719,10 +749,7 @@ mod engine {
                 };
                 if let Some(cursor) = previous.or_else(|| journal.current_id()) {
                     let (sink, receiver) = Sink::new(coverage, roots.clone(), true);
-                    #[cfg(target_os = "macos")]
                     let start_replay = Some((&journal, cursor));
-                    #[cfg(windows)]
-                    let start_replay = previous.map(|saved| (&journal, saved));
                     match start(&sink, start_replay) {
                         Ok(stream) => {
                             return Ok((
@@ -808,6 +835,277 @@ mod engine {
         }
     }
 
+    #[cfg(windows)]
+    impl<S> Subscription<S> {
+        pub(super) fn start(
+            conn: &mut Connection,
+            coverage: &Arc<Coverage>,
+            persistent: bool,
+            allow_resume: bool,
+            start: &impl Fn(&Arc<Sink>, Option<(&backend::Journal, u64)>) -> Result<S>,
+        ) -> Result<(Self, bool)> {
+            let roots = configured_watches(coverage);
+            let journal = persistent
+                .then(|| backend::Journal::open(coverage, &roots))
+                .flatten();
+            let (sink, receiver) = Sink::new(coverage, roots, journal.is_some());
+            // Start live ReadDirectoryChangesW watchers FIRST so every mutation
+            // after the USN fence is buffered in `receiver`.
+            let stream = match start(&sink, None) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    if persistent {
+                        backend::invalidate(conn)?;
+                        backend::verify_access(conn, Some(&sink.roots))?;
+                    }
+                    return Err(error);
+                }
+            };
+            let checkpoints = journal
+                .as_ref()
+                .map(backend::Journal::current_checkpoints)
+                .unwrap_or_default();
+            let attempt_resume = allow_resume && journal.is_some();
+            Ok((
+                Self {
+                    sink,
+                    receiver,
+                    _stream: stream,
+                    journal,
+                    checkpoints,
+                },
+                attempt_resume,
+            ))
+        }
+
+        fn save_checkpoints(
+            &mut self,
+            conn: &Connection,
+            checkpoints: BTreeMap<u8, backend::VolumeCheckpoint>,
+        ) -> Result<()> {
+            backend::Journal::save_checkpoints(conn, &self.sink.coverage.scope, &checkpoints)?;
+            self.checkpoints = checkpoints;
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn recover_windows_startup<S>(
+        conn: &mut Connection,
+        coverage: &Arc<Coverage>,
+        sub: &mut Subscription<S>,
+        guarded_cache: bool,
+        progress: Option<&ScanProgressReporter>,
+        stop: Option<StopSignal<'_>>,
+    ) -> Result<(bool, Vec<PathBuf>, bool)> {
+        let stopped = || stop.is_some_and(|signal| signal.is_stopped());
+        let has_previous_scan: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM info WHERE key='scan')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_previous_scan {
+            return Ok((false, Vec::new(), false));
+        }
+        let saved = backend::Journal::load_checkpoints(conn, &coverage.scope)?;
+        if saved.is_empty() {
+            return Ok((false, Vec::new(), false));
+        }
+        let Some(journal) = sub.journal.as_ref() else {
+            return Ok((false, Vec::new(), false));
+        };
+
+        let mut live_info = Vec::with_capacity(journal.volumes.len());
+        for vol in journal.volumes.values() {
+            live_info.push((vol.identity.clone(), vol.query_live_bounds()));
+        }
+        let plan = backend::plan_volume_recoveries(&live_info, &saved);
+        let has_replayable = plan
+            .iter()
+            .any(|action| matches!(action, backend::VolumeRecoveryPlan::Replay { .. }));
+        if !has_replayable {
+            return Ok((false, Vec::new(), false));
+        }
+
+        let replay_stop = Arc::new(AtomicBool::new(false));
+        let mut replay_results: BTreeMap<u8, backend::VolumeReplayOutcome> = BTreeMap::new();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for action in &plan {
+                if let backend::VolumeRecoveryPlan::Replay { drive, saved_usn } = *action
+                    && let Some(vol) = journal.volumes.get(&drive)
+                {
+                    let stop_flag = replay_stop.clone();
+                    let cov = coverage.clone();
+                    handles.push((
+                        drive,
+                        scope.spawn(move || vol.replay_into_targets(saved_usn, &cov, &stop_flag)),
+                    ));
+                }
+            }
+            for (drive, handle) in handles {
+                if stopped() {
+                    replay_stop.store(true, Ordering::Release);
+                }
+                let outcome = handle
+                    .join()
+                    .unwrap_or(backend::VolumeReplayOutcome::Failed);
+                replay_results.insert(drive, outcome);
+            }
+        });
+        if stopped() {
+            return Ok((false, Vec::new(), false));
+        }
+
+        let mut final_checkpoints: BTreeMap<u8, backend::VolumeCheckpoint> = BTreeMap::new();
+        let mut reconcile_volumes: Vec<(u8, Vec<PathBuf>, Option<backend::VolumeCheckpoint>)> =
+            Vec::new();
+        let mut replayed_volumes = 0usize;
+        let mut replayed_targets = 0usize;
+        let mut replayed_visited = 0u64;
+
+        for action in plan {
+            if stopped() {
+                return Ok((false, Vec::new(), false));
+            }
+            match action {
+                backend::VolumeRecoveryPlan::Replay { drive, .. } => {
+                    let Some(vol) = journal.volumes.get(&drive) else {
+                        continue;
+                    };
+                    match replay_results.remove(&drive) {
+                        Some(backend::VolumeReplayOutcome::Replayed { targets, end_usn }) => {
+                            let target_count = targets.len();
+                            let mut visited = 0u64;
+                            let mut had_access_errors = false;
+                            if !targets.is_empty() {
+                                let outcome = apply_changes_tracked(conn, coverage, targets)
+                                    .context("commit historical filesystem changes")?;
+                                report_unreadable(&outcome.stats);
+                                had_access_errors = outcome.stats.entries_unreadable != 0;
+                                visited = outcome.stats.entries_visited;
+                            }
+                            let access_ok = backend::verify_access_for_roots(conn, &vol.roots)?;
+                            if access_ok
+                                && !had_access_errors
+                                && vol.unchanged(coverage)
+                                && !sub.sink.is_lost()
+                            {
+                                final_checkpoints.insert(
+                                    drive,
+                                    backend::VolumeCheckpoint {
+                                        identity: vol.identity.clone(),
+                                        next_usn: end_usn,
+                                    },
+                                );
+                                replayed_volumes += 1;
+                                replayed_targets += target_count;
+                                replayed_visited += visited;
+                            } else {
+                                reconcile_volumes.push((
+                                    drive,
+                                    vol.roots.clone(),
+                                    vol.current_checkpoint(),
+                                ));
+                            }
+                        }
+                        Some(backend::VolumeReplayOutcome::Stopped) => {
+                            return Ok((false, Vec::new(), false));
+                        }
+                        Some(backend::VolumeReplayOutcome::Failed) | None => {
+                            reconcile_volumes.push((
+                                drive,
+                                vol.roots.clone(),
+                                vol.current_checkpoint(),
+                            ));
+                        }
+                    }
+                }
+                backend::VolumeRecoveryPlan::Reconcile { drive, fence_usn } => {
+                    let Some(vol) = journal.volumes.get(&drive) else {
+                        continue;
+                    };
+                    let fence = fence_usn
+                        .map(|next_usn| backend::VolumeCheckpoint {
+                            identity: vol.identity.clone(),
+                            next_usn,
+                        })
+                        .or_else(|| sub.checkpoints.get(&drive).cloned())
+                        .or_else(|| vol.current_checkpoint());
+                    reconcile_volumes.push((drive, vol.roots.clone(), fence));
+                }
+            }
+        }
+
+        if replayed_volumes == 0 || sub.sink.is_lost() {
+            return Ok((false, Vec::new(), false));
+        }
+
+        // At least one volume replayed cleanly from USN. Reconcile ONLY the
+        // failed/uncheckpointed volumes and untracked roots without rescanning
+        // healthy volumes.
+        let mut reconciled_volumes = 0usize;
+        let mut reconciled_visited = 0u64;
+        let mut startup_unreadable = Vec::new();
+        let mut startup_overflow = false;
+        let untracked_roots = journal.untracked_roots.clone();
+
+        for (drive, vol_roots, fence) in reconcile_volumes {
+            if stopped() {
+                return Ok((false, Vec::new(), false));
+            }
+            let outcome = reconcile_roots_tracked(conn, coverage, &vol_roots, progress)
+                .context("reconcile isolated Windows volume roots")?;
+            report_unreadable(&outcome.stats);
+            reconciled_volumes += 1;
+            reconciled_visited += outcome.stats.entries_visited;
+            startup_overflow |= outcome.unreadable_overflow;
+            startup_unreadable.extend(outcome.unreadable_paths);
+            if outcome.stats.entries_unreadable == 0
+                && !sub.sink.is_lost()
+                && let Some(cp) = fence
+                && sub
+                    .journal
+                    .as_ref()
+                    .is_some_and(|j| j.unchanged_volume(drive, coverage))
+            {
+                final_checkpoints.insert(drive, cp);
+            }
+        }
+
+        if !untracked_roots.is_empty() {
+            if stopped() {
+                return Ok((false, Vec::new(), false));
+            }
+            let outcome = reconcile_roots_tracked(conn, coverage, &untracked_roots, progress)
+                .context("reconcile untracked Windows watch roots")?;
+            report_unreadable(&outcome.stats);
+            reconciled_visited += outcome.stats.entries_visited;
+            startup_overflow |= outcome.unreadable_overflow;
+            startup_unreadable.extend(outcome.unreadable_paths);
+        }
+
+        sub.save_checkpoints(conn, final_checkpoints)?;
+        let total_visited = replayed_visited + reconciled_visited;
+        if guarded_cache {
+            if reconciled_volumes == 0 && untracked_roots.is_empty() {
+                eprintln!(
+                    "lumen watch: recovered {replayed_targets} history targets across {replayed_volumes} volume(s), visited {replayed_visited} entries"
+                );
+            } else {
+                eprintln!(
+                    "lumen watch: recovered {replayed_volumes} volume(s) via USN ({replayed_visited} entries); reconciled {reconciled_volumes} volume(s) + {} untracked root(s) ({reconciled_visited} entries)",
+                    untracked_roots.len()
+                );
+            }
+        }
+        if let Some(progress) = progress {
+            progress.phase(ScanPhase::Done, total_visited, None);
+        }
+        Ok((true, startup_unreadable, startup_overflow))
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn maintain<S>(
         conn: &mut Connection,
@@ -858,6 +1156,7 @@ mod engine {
         let mut unreadable_backoff_step: u32 = 0;
         let mut next_unreadable_retry: Option<Instant> = None;
         let mut startup_unreadable_overflow = false;
+        #[cfg(target_os = "macos")]
         if attempt_resume
             && let Some(History {
                 targets,
@@ -902,6 +1201,32 @@ mod engine {
                     progress.phase(ScanPhase::Done, visited, None);
                 }
                 resumed = true;
+            }
+        }
+        #[cfg(windows)]
+        if attempt_resume {
+            let (win_resumed, win_unreadable, win_overflow) =
+                recover_windows_startup(conn, &coverage, &mut sub, guarded_cache, progress, stop)?;
+            if stopped() {
+                return Ok(());
+            }
+            if win_resumed {
+                resumed = true;
+                startup_unreadable_overflow = win_overflow;
+                if !win_overflow && !win_unreadable.is_empty() {
+                    let (_, merge_overflow) =
+                        merge_unreadable_paths(&mut unreadable_targets, win_unreadable);
+                    if merge_overflow {
+                        unreadable_targets.clear();
+                        startup_unreadable_overflow = true;
+                    } else {
+                        let cap = unreadable_backoff_cap(periodic);
+                        next_unreadable_retry = Some(
+                            Instant::now()
+                                + backoff_duration(recovery_cooldown, unreadable_backoff_step, cap),
+                        );
+                    }
+                }
             }
         }
         if !resumed {
@@ -979,6 +1304,7 @@ mod engine {
         #[cfg(not(test))]
         let mut coalescer = BurstCoalescer::new();
         let mut batch = Vec::new();
+        #[cfg(target_os = "macos")]
         let mut pending_cursor = sub.cursor;
         loop {
             if stopped() {
@@ -1034,6 +1360,7 @@ mod engine {
                             batch.push(change);
                         }
                     }
+                    #[cfg(target_os = "macos")]
                     Event::Checkpoint { id, .. } => pending_cursor = pending_cursor.max(id),
                     Event::Lost => {}
                     Event::Stop => {
@@ -1098,7 +1425,10 @@ mod engine {
                 }
                 let (reconcile_unreadable, overflow) =
                     reconcile_startup(conn, &coverage, &mut sub, None)?;
-                pending_cursor = sub.cursor;
+                #[cfg(target_os = "macos")]
+                {
+                    pending_cursor = sub.cursor;
+                }
                 last_reconciled = Instant::now();
                 next_periodic = last_reconciled + periodic;
                 pending_recovery = overflow;
@@ -1259,6 +1589,7 @@ mod engine {
                         }
                     }
                 }
+                #[cfg(target_os = "macos")]
                 if !coalescer.has_pending()
                     && pending_cursor > sub.cursor
                     && !pending_recovery
@@ -1292,6 +1623,7 @@ mod engine {
             reconcile_tracked(conn, coverage, false, progress)
                 .context("reconcile configured watch roots")?;
         report_unreadable(&stats);
+        #[cfg(target_os = "macos")]
         if !sub.sink.lost.load(Ordering::Acquire)
             && stats.entries_unreadable == 0
             && sub
@@ -1300,6 +1632,33 @@ mod engine {
                 .is_some_and(|journal| journal.unchanged(coverage, &sub.sink.roots))
         {
             sub.save(conn, sub.cursor)?;
+        } else {
+            sub.journal = None;
+        }
+        #[cfg(windows)]
+        if !sub.sink.lost.load(Ordering::Acquire)
+            && !unreadable_overflow
+            && let Some(journal) = sub.journal.as_ref()
+        {
+            let mut valid = BTreeMap::new();
+            for (&drive, cp) in &sub.checkpoints {
+                let Some(vol) = journal.volumes.get(&drive) else {
+                    continue;
+                };
+                let volume_had_unreadable = unreadable_paths.iter().any(|bad| {
+                    vol.roots
+                        .iter()
+                        .any(|root| path_starts_with(bad, root) || path_starts_with(root, bad))
+                });
+                if !volume_had_unreadable && journal.unchanged_volume(drive, coverage) {
+                    valid.insert(drive, cp.clone());
+                }
+            }
+            if !valid.is_empty() {
+                sub.save_checkpoints(conn, valid)?;
+            } else {
+                sub.journal = None;
+            }
         } else {
             sub.journal = None;
         }
@@ -1344,14 +1703,8 @@ mod engine {
     #[cfg(windows)]
     fn start_stream(
         sink: &Arc<Sink>,
-        replay: Option<(&backend::Journal, u64)>,
+        _replay: Option<(&backend::Journal, u64)>,
     ) -> Result<StreamHandle> {
-        if let Some((journal, cursor)) = replay {
-            let mut stream = super::windows::Stream::start(&journal.paths(), sink)?;
-            let stop = stream.stop_flag();
-            stream.attach_replay(journal.spawn_replay(cursor, sink, stop));
-            return Ok(Some(stream));
-        }
         let roots = sink
             .roots
             .iter()
@@ -1498,7 +1851,7 @@ mod engine {
     }
 
     #[cfg(windows)]
-    fn rebase_path(path: &Path, root: &Path) -> PathBuf {
+    pub(super) fn rebase_path(path: &Path, root: &Path) -> PathBuf {
         let mut rebased = root.to_path_buf();
         for comp in path.components().skip(root.components().count()) {
             rebased.push(comp.as_os_str());
@@ -1507,16 +1860,22 @@ mod engine {
     }
 
     pub(super) struct Change {
+        #[cfg_attr(windows, allow(dead_code))]
         pub(super) id: u64,
         pub(super) path: PathBuf,
         pub(super) subtree: bool,
         pub(super) rearm: bool,
+        #[cfg_attr(windows, allow(dead_code))]
         pub(super) uncertain: bool,
     }
 
     pub(super) enum Event {
         Change(Change),
-        Checkpoint { id: u64, history_done: bool },
+        #[cfg(target_os = "macos")]
+        Checkpoint {
+            id: u64,
+            history_done: bool,
+        },
         Lost,
         Stop,
     }
@@ -1526,6 +1885,7 @@ mod engine {
         lost: AtomicBool,
         coverage: Arc<Coverage>,
         pub(super) roots: Vec<PathBuf>,
+        #[cfg_attr(windows, allow(dead_code))]
         checkpointing: bool,
     }
 
@@ -1560,6 +1920,7 @@ mod engine {
             self.lost.load(Ordering::Acquire)
         }
 
+        #[cfg(target_os = "macos")]
         pub(super) fn checkpoint(&self, id: u64, history_done: bool) {
             if self.checkpointing {
                 self.send(Event::Checkpoint { id, history_done });

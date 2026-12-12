@@ -1,3 +1,8 @@
+use crate::{Result, Scope};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::PathBuf};
+
 pub(super) const FILE_ACTION_ADDED: u32 = 1;
 pub(super) const FILE_ACTION_REMOVED: u32 = 2;
 pub(super) const FILE_ACTION_MODIFIED: u32 = 3;
@@ -224,28 +229,269 @@ pub(super) fn to_extended_windows_str(raw: &str) -> String {
     }
 }
 
+pub(super) const KEY: &str = "watch_win_usn_v2";
+pub(super) const LEGACY_KEY: &str = "watch_win_usn_v1";
+
+pub(super) const WIN_ERR_FILE_NOT_FOUND: u32 = 2;
+pub(super) const WIN_ERR_PATH_NOT_FOUND: u32 = 3;
+pub(super) const WIN_ERR_ACCESS_DENIED: u32 = 5;
+pub(super) const WIN_ERR_SHARING_VIOLATION: u32 = 32;
+pub(super) const WIN_ERR_INVALID_PARAMETER: u32 = 87;
+pub(super) const WIN_ERR_DELETE_PENDING: u32 = 303;
+
+/// Errors from `OpenFileById` that must skip an individual USN record instead of
+/// aborting the whole volume replay (e.g., short-lived files or protected OS dirs
+/// outside user permissions on `C:\`).
+pub(super) fn is_nonfatal_open_file_by_id_error(err: u32) -> bool {
+    matches!(
+        err,
+        WIN_ERR_FILE_NOT_FOUND
+            | WIN_ERR_PATH_NOT_FOUND
+            | WIN_ERR_ACCESS_DENIED
+            | WIN_ERR_SHARING_VIOLATION
+            | WIN_ERR_INVALID_PARAMETER
+            | WIN_ERR_DELETE_PENDING
+    )
+}
+
+pub(super) fn drive_letter_from_str(raw: &str) -> Option<u8> {
+    let trimmed = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix(r"\\.\"))
+        .unwrap_or(raw);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(bytes[0].to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+pub(super) fn partition_roots_by_drive(
+    roots: &[PathBuf],
+) -> (BTreeMap<u8, Vec<PathBuf>>, Vec<PathBuf>) {
+    let mut by_drive: BTreeMap<u8, Vec<PathBuf>> = BTreeMap::new();
+    let mut untracked = Vec::new();
+    for root in roots {
+        if let Some(drive) = drive_letter_from_str(&root.to_string_lossy()) {
+            by_drive.entry(drive).or_default().push(root.clone());
+        } else {
+            untracked.push(root.clone());
+        }
+    }
+    (by_drive, untracked)
+}
+
+pub(super) type PdfHelperIdentity = (u64, [u8; 16], u64, u64);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct VolumeIdentity {
+    pub(super) drive: u8,
+    pub(super) volume_serial: u32,
+    pub(super) journal_id: u64,
+    pub(super) roots: Vec<(PathBuf, u64, [u8; 16])>,
+    pub(super) pdf_helper: Option<PdfHelperIdentity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct VolumeCheckpoint {
+    pub(super) identity: VolumeIdentity,
+    pub(super) next_usn: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct MultiVolumeCheckpoint {
+    pub(super) scope: Scope,
+    pub(super) volumes: BTreeMap<u8, VolumeCheckpoint>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LiveJournalBounds {
+    pub(super) journal_id: u64,
+    pub(super) lowest_valid_usn: i64,
+    pub(super) next_usn: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum VolumeRecoveryPlan {
+    Replay { drive: u8, saved_usn: u64 },
+    Reconcile { drive: u8, fence_usn: Option<u64> },
+}
+
+pub(super) fn validate_volume_cursor(
+    current: &VolumeIdentity,
+    saved: Option<&VolumeCheckpoint>,
+    live: Option<LiveJournalBounds>,
+) -> Option<u64> {
+    let saved = saved?;
+    let live = live?;
+    if saved.identity != *current || saved.next_usn == 0 {
+        return None;
+    }
+    let valid = live.journal_id == current.journal_id
+        && live.lowest_valid_usn >= 0
+        && live.next_usn > 0
+        && saved.next_usn >= live.lowest_valid_usn as u64
+        && saved.next_usn <= live.next_usn as u64;
+    valid.then_some(saved.next_usn)
+}
+
+pub(super) fn plan_volume_recoveries(
+    live_volumes: &[(VolumeIdentity, Option<LiveJournalBounds>)],
+    saved: &BTreeMap<u8, VolumeCheckpoint>,
+) -> Vec<VolumeRecoveryPlan> {
+    live_volumes
+        .iter()
+        .map(|(identity, live)| {
+            if let Some(saved_usn) =
+                validate_volume_cursor(identity, saved.get(&identity.drive), *live)
+            {
+                VolumeRecoveryPlan::Replay {
+                    drive: identity.drive,
+                    saved_usn,
+                }
+            } else {
+                let fence_usn = live
+                    .filter(|info| info.journal_id == identity.journal_id && info.next_usn > 0)
+                    .map(|info| info.next_usn as u64);
+                VolumeRecoveryPlan::Reconcile {
+                    drive: identity.drive,
+                    fence_usn,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Loads persisted per-volume checkpoints from `watch_win_usn_v2`, falling back to
+/// legacy single-volume `watch_win_usn_v1` so upgrades from v0.11.0 do not force a
+/// full rescan.
+pub(super) fn load_saved_checkpoints(
+    conn: &Connection,
+    scope: &Scope,
+) -> Result<BTreeMap<u8, VolumeCheckpoint>> {
+    let raw_v2: Option<String> = conn
+        .query_row("SELECT value FROM info WHERE key=?1", [KEY], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if let Some(raw) = raw_v2 {
+        if let Some(saved) = serde_json::from_str::<MultiVolumeCheckpoint>(&raw).ok()
+            && &saved.scope == scope
+        {
+            return Ok(saved.volumes);
+        }
+        return Ok(BTreeMap::new());
+    }
+    let raw_v1: Option<String> = conn
+        .query_row("SELECT value FROM info WHERE key=?1", [LEGACY_KEY], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    if let Some((identity, saved_scope, usn)) = raw_v1
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<(VolumeIdentity, Scope, u64)>(raw).ok())
+        && &saved_scope == scope
+        && usn > 0
+    {
+        let mut volumes = BTreeMap::new();
+        volumes.insert(
+            identity.drive,
+            VolumeCheckpoint {
+                identity,
+                next_usn: usn,
+            },
+        );
+        return Ok(volumes);
+    }
+    Ok(BTreeMap::new())
+}
+
+pub(super) fn save_volume_checkpoints(
+    conn: &Connection,
+    scope: &Scope,
+    volumes: &BTreeMap<u8, VolumeCheckpoint>,
+) -> Result<()> {
+    if volumes.is_empty() {
+        return invalidate_checkpoints(conn);
+    }
+    let payload = serde_json::to_string(&MultiVolumeCheckpoint {
+        scope: scope.clone(),
+        volumes: volumes.clone(),
+    })?;
+    conn.execute(
+        "INSERT INTO info(key,value) VALUES(?1,?2)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
+        params![KEY, payload],
+    )?;
+    conn.execute("DELETE FROM info WHERE key=?1", [LEGACY_KEY])?;
+    Ok(())
+}
+
+pub(super) fn invalidate_checkpoints(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM info WHERE key IN (?1, ?2)",
+        params![KEY, LEGACY_KEY],
+    )?;
+    Ok(())
+}
+
+pub(super) fn install_checkpoint_invalidation(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS watch_win_usn_insert AFTER INSERT ON info
+         WHEN NEW.key IN('scan','scope') BEGIN
+           DELETE FROM info WHERE key='watch_win_usn_v1';
+         END;
+         CREATE TRIGGER IF NOT EXISTS watch_win_usn_update AFTER UPDATE ON info
+         WHEN OLD.key IN('scan','scope') OR NEW.key IN('scan','scope') BEGIN
+           DELETE FROM info WHERE key='watch_win_usn_v1';
+         END;
+         CREATE TRIGGER IF NOT EXISTS watch_win_usn_delete AFTER DELETE ON info
+         WHEN OLD.key IN('scan','scope') BEGIN
+           DELETE FROM info WHERE key='watch_win_usn_v1';
+         END;
+         CREATE TRIGGER IF NOT EXISTS watch_win_usn_v2_insert AFTER INSERT ON info
+         WHEN NEW.key IN('scan','scope') BEGIN
+           DELETE FROM info WHERE key IN('watch_win_usn_v1','watch_win_usn_v2');
+         END;
+         CREATE TRIGGER IF NOT EXISTS watch_win_usn_v2_update AFTER UPDATE ON info
+         WHEN OLD.key IN('scan','scope') OR NEW.key IN('scan','scope') BEGIN
+           DELETE FROM info WHERE key IN('watch_win_usn_v1','watch_win_usn_v2');
+         END;
+         CREATE TRIGGER IF NOT EXISTS watch_win_usn_v2_delete AFTER DELETE ON info
+         WHEN OLD.key IN('scan','scope') BEGIN
+           DELETE FROM info WHERE key IN('watch_win_usn_v1','watch_win_usn_v2');
+         END;",
+    )?;
+    Ok(())
+}
+
 #[cfg(windows)]
 mod native {
     use super::{
-        ParsedUsnRecord, UsnFileId, notify_action_subtree, parse_notify_buffer, parse_usn_buffer,
+        LiveJournalBounds, ParsedUsnRecord, PdfHelperIdentity, UsnFileId, VolumeCheckpoint,
+        VolumeIdentity, install_checkpoint_invalidation, invalidate_checkpoints,
+        is_nonfatal_open_file_by_id_error, load_saved_checkpoints, notify_action_subtree,
+        parse_notify_buffer, parse_usn_buffer, partition_roots_by_drive, save_volume_checkpoints,
         strip_windows_verbatim_prefix, to_extended_windows_str,
     };
-    use crate::watch::engine::{QUEUE_CAPACITY, REPLAY_LIMIT, Sink, path_starts_with};
+    use crate::watch::engine::{
+        QUEUE_CAPACITY, REPLAY_LIMIT, Sink, merge_target, path_starts_with, rebase_path,
+    };
     use crate::{
         Result, Scope,
         index::{Coverage, resident_content_availability},
         platform,
     };
     use anyhow::Context;
-    use rusqlite::{Connection, OptionalExtension, params};
-    use serde::{Deserialize, Serialize};
+    use rusqlite::{Connection, params};
     use std::{
-        collections::HashMap,
+        collections::{BTreeMap, HashMap},
         ffi::{OsString, c_void},
         fs, io,
         mem::{size_of, zeroed},
         os::windows::{ffi::OsStringExt, fs::MetadataExt},
-        path::{Component, Path, PathBuf, Prefix},
+        path::{Path, PathBuf},
         ptr::{null, null_mut},
         sync::{
             Arc,
@@ -297,7 +543,6 @@ mod native {
     const ERROR_INVALID_HANDLE: u32 = 6;
     const ERROR_NOT_SUPPORTED: u32 = 50;
     const ERROR_NETWORK_ACCESS_DENIED: u32 = 65;
-    const ERROR_INVALID_PARAMETER: u32 = 87;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const ERROR_INVALID_NAME: u32 = 123;
     const ERROR_DIRECTORY: u32 = 267;
@@ -307,10 +552,9 @@ mod native {
     const ERROR_NOTIFY_ENUM_DIR: u32 = 1022;
     const ERROR_INVALID_FUNCTION: u32 = 1;
 
-    const KEY: &str = "watch_win_usn_v1";
     const WATCH_BUFFER_BYTES: usize = 64 * 1024;
     const USN_BUFFER_BYTES: usize = 64 * 1024;
-    const MAX_ID_CACHE_ENTRIES: usize = 4096;
+    const MAX_ID_CACHE_ENTRIES: usize = 16_384;
 
     #[repr(C)]
     #[allow(dead_code)] // Fields beyond `h_event` are required by the Win32 OVERLAPPED ABI layout.
@@ -487,7 +731,6 @@ mod native {
         stop: Arc<AtomicBool>,
         stop_event: Arc<OwnedHandle>,
         threads: Vec<JoinHandle<()>>,
-        replay: Option<JoinHandle<()>>,
     }
 
     impl Stream {
@@ -535,16 +778,7 @@ mod native {
                 stop,
                 stop_event,
                 threads,
-                replay: None,
             })
-        }
-
-        pub(in crate::watch) fn stop_flag(&self) -> Arc<AtomicBool> {
-            self.stop.clone()
-        }
-
-        pub(in crate::watch) fn attach_replay(&mut self, handle: Option<JoinHandle<()>>) {
-            self.replay = handle;
         }
     }
 
@@ -555,9 +789,6 @@ mod native {
                 let _ = SetEvent(self.stop_event.raw());
             }
             for handle in self.threads.drain(..) {
-                let _ = handle.join();
-            }
-            if let Some(handle) = self.replay.take() {
                 let _ = handle.join();
             }
         }
@@ -748,19 +979,32 @@ mod native {
         })
     }
 
-    fn drive_letter(path: &Path) -> Option<u8> {
-        match path.components().next()? {
-            Component::Prefix(prefix) => match prefix.kind() {
-                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
-                    Some(letter.to_ascii_uppercase())
-                }
-                _ => None,
-            },
-            _ => None,
+    /// Opens a volume handle that supports `FSCTL_QUERY_USN_JOURNAL` and
+    /// `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL` for standard non-admin users.
+    ///
+    /// On Windows 10/11, opening the mounted root directory (`C:\`) with
+    /// `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL` succeeds without
+    /// elevation, whereas `\\.\C:` opens the raw device object and rejects
+    /// `FSCTL_QUERY_USN_JOURNAL` with `ERROR_INVALID_FUNCTION` for non-admin users.
+    fn open_volume_handle(drive: u8) -> Option<(OwnedHandle, UsnJournalDataV0)> {
+        let root_dir = format!(r"{}:\", drive as char);
+        let root_wide = wide_null(&root_dir);
+        for access in [FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_READ_ATTRIBUTES, 0] {
+            if let Ok(handle) = OwnedHandle::wrap(unsafe {
+                CreateFileW(
+                    root_wide.as_ptr(),
+                    access,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+                    null_mut(),
+                )
+            }) && let Some(data) = query_usn_journal(handle.raw())
+            {
+                return Some((handle, data));
+            }
         }
-    }
-
-    fn open_volume_handle(drive: u8) -> Option<OwnedHandle> {
         let volume = format!(r"\\.\{}:", drive as char);
         let wide = wide_null(&volume);
         for access in [FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0] {
@@ -774,8 +1018,9 @@ mod native {
                     0,
                     null_mut(),
                 )
-            }) {
-                return Some(handle);
+            }) && let Some(data) = query_usn_journal(handle.raw())
+            {
+                return Some((handle, data));
             }
         }
         None
@@ -830,18 +1075,235 @@ mod native {
         name.eq_ignore_ascii_case("NTFS").then_some(serial)
     }
 
-    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct Identity {
-        drive: u8,
-        volume_serial: u32,
-        journal_id: u64,
-        roots: Vec<(PathBuf, u64, [u8; 16])>,
-        pdf_helper: Option<(u64, [u8; 16], u64, u64)>,
+    #[cfg(test)]
+    pub(super) fn supports_usn_volume(drive: u8) -> bool {
+        verify_ntfs_fixed_drive(drive).is_some() && open_volume_handle(drive).is_some()
+    }
+
+    fn pdf_helper_identity(coverage: &Coverage) -> Option<Option<PdfHelperIdentity>> {
+        match &coverage.scope.pdf_helper {
+            Some(path) => {
+                let meta = fs::metadata(path).ok()?;
+                let handle = open_metadata_handle(path).ok()?;
+                if is_disallowed_reparse_handle(handle.raw()) {
+                    return None;
+                }
+                let (vol, fid) = query_file_id_by_handle(handle.raw())?;
+                Some(Some((vol, fid, meta.file_size(), meta.last_write_time())))
+            }
+            None => Some(None),
+        }
+    }
+
+    #[derive(Clone)]
+    pub(in crate::watch) struct VolumeJournal {
+        pub(in crate::watch) identity: VolumeIdentity,
+        pub(in crate::watch) roots: Vec<PathBuf>,
+    }
+
+    impl VolumeJournal {
+        fn open_drive(
+            drive: u8,
+            drive_roots: &[PathBuf],
+            pdf_helper: Option<PdfHelperIdentity>,
+        ) -> (Option<Self>, Vec<PathBuf>) {
+            let Some(volume_serial) = verify_ntfs_fixed_drive(drive) else {
+                return (None, drive_roots.to_vec());
+            };
+            let Some((volume, usn_data)) = open_volume_handle(drive) else {
+                return (None, drive_roots.to_vec());
+            };
+            let expected_vol = query_file_id_by_handle(volume.raw()).map(|(v, _)| v);
+            let mut root_ids = Vec::with_capacity(drive_roots.len());
+            let mut valid_roots = Vec::with_capacity(drive_roots.len());
+            let mut untracked = Vec::new();
+            let mut observed_vol = expected_vol;
+            for root in drive_roots {
+                let valid = (|| -> Option<(u64, [u8; 16])> {
+                    let meta = fs::symlink_metadata(root).ok()?;
+                    if !meta.is_dir()
+                        || meta.file_type().is_symlink()
+                        || platform::availability(root, &meta) == "placeholder"
+                    {
+                        return None;
+                    }
+                    let handle = open_metadata_handle(root).ok()?;
+                    if is_disallowed_reparse_handle(handle.raw()) {
+                        return None;
+                    }
+                    let (vol, fid) = query_file_id_by_handle(handle.raw())?;
+                    if observed_vol.is_some_and(|expected| expected != vol) {
+                        return None;
+                    }
+                    observed_vol.get_or_insert(vol);
+                    Some((vol, fid))
+                })();
+                if let Some((vol, fid)) = valid {
+                    root_ids.push((root.clone(), vol, fid));
+                    valid_roots.push(root.clone());
+                } else {
+                    untracked.push(root.clone());
+                }
+            }
+            if valid_roots.is_empty() {
+                return (None, untracked);
+            }
+            let journal = Self {
+                identity: VolumeIdentity {
+                    drive,
+                    volume_serial,
+                    journal_id: usn_data.usn_journal_id,
+                    roots: root_ids,
+                    pdf_helper,
+                },
+                roots: valid_roots,
+            };
+            (Some(journal), untracked)
+        }
+
+        pub(in crate::watch) fn query_live_bounds(&self) -> Option<LiveJournalBounds> {
+            let (_, info) = open_volume_handle(self.identity.drive)?;
+            Some(LiveJournalBounds {
+                journal_id: info.usn_journal_id,
+                lowest_valid_usn: info.lowest_valid_usn,
+                next_usn: info.next_usn,
+            })
+        }
+
+        pub(in crate::watch) fn current_checkpoint(&self) -> Option<VolumeCheckpoint> {
+            let info = self.query_live_bounds()?;
+            (info.journal_id == self.identity.journal_id && info.next_usn > 0).then(|| {
+                VolumeCheckpoint {
+                    identity: self.identity.clone(),
+                    next_usn: info.next_usn as u64,
+                }
+            })
+        }
+
+        pub(in crate::watch) fn unchanged(&self, coverage: &Coverage) -> bool {
+            let Some(pdf_helper) = pdf_helper_identity(coverage) else {
+                return false;
+            };
+            let (current, untracked) =
+                Self::open_drive(self.identity.drive, &self.roots, pdf_helper);
+            untracked.is_empty() && current.is_some_and(|journal| journal.identity == self.identity)
+        }
+
+        pub(in crate::watch) fn replay_into_targets(
+            &self,
+            saved_usn: u64,
+            coverage: &Coverage,
+            stop: &AtomicBool,
+        ) -> VolumeReplayOutcome {
+            let Some((volume, info)) = open_volume_handle(self.identity.drive) else {
+                return VolumeReplayOutcome::Failed;
+            };
+            let Some(hint_root) = self.roots.first() else {
+                return VolumeReplayOutcome::Failed;
+            };
+            let Ok(hint_handle) = open_metadata_handle(hint_root) else {
+                return VolumeReplayOutcome::Failed;
+            };
+            if info.usn_journal_id != self.identity.journal_id
+                || info.lowest_valid_usn < 0
+                || info.next_usn <= 0
+                || saved_usn < info.lowest_valid_usn as u64
+                || saved_usn > info.next_usn as u64
+            {
+                return VolumeReplayOutcome::Failed;
+            }
+            let target_end_usn = info.next_usn;
+            let mut start_usn = saved_usn as i64;
+            let mut targets = BTreeMap::new();
+            if start_usn == target_end_usn {
+                return VolumeReplayOutcome::Replayed {
+                    targets,
+                    end_usn: saved_usn,
+                };
+            }
+
+            let deadline = Instant::now() + REPLAY_LIMIT;
+            let mut buf = vec![0_u64; USN_BUFFER_BYTES / 8];
+            let mut file_cache: HashMap<UsnFileId, CachedUsnPath> = HashMap::new();
+            let mut parent_cache: HashMap<UsnFileId, CachedUsnPath> = HashMap::new();
+
+            while start_usn < target_end_usn && !stop.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    return VolumeReplayOutcome::Failed;
+                }
+                let input = ReadUsnJournalDataV0 {
+                    start_usn,
+                    reason_mask: 0xFFFF_FFFF,
+                    return_only_on_close: 0,
+                    timeout: 0,
+                    bytes_to_wait_for: 0,
+                    usn_journal_id: self.identity.journal_id,
+                };
+                let Some(bytes) = read_usn_chunk(volume.raw(), &input, &mut buf) else {
+                    return VolumeReplayOutcome::Failed;
+                };
+                if bytes <= 8 {
+                    if bytes == 8 {
+                        let next = i64::from_le_bytes(buf[0].to_le_bytes());
+                        if next > start_usn {
+                            start_usn = next.min(target_end_usn);
+                        }
+                    }
+                    break;
+                }
+                let slice = unsafe {
+                    std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes as usize)
+                };
+                let mut records = Vec::new();
+                let Some(next_usn) = parse_usn_buffer(slice, |rec| records.push(rec)) else {
+                    return VolumeReplayOutcome::Failed;
+                };
+                for rec in records {
+                    if stop.load(Ordering::Acquire) {
+                        return VolumeReplayOutcome::Stopped;
+                    }
+                    if !process_usn_record(
+                        hint_handle.raw(),
+                        &self.roots,
+                        coverage,
+                        &rec,
+                        &mut file_cache,
+                        &mut parent_cache,
+                        &mut targets,
+                    ) {
+                        return VolumeReplayOutcome::Failed;
+                    }
+                    if targets.len() >= QUEUE_CAPACITY {
+                        return VolumeReplayOutcome::Failed;
+                    }
+                }
+                if next_usn <= start_usn {
+                    break;
+                }
+                start_usn = next_usn;
+            }
+            if stop.load(Ordering::Acquire) {
+                return VolumeReplayOutcome::Stopped;
+            }
+            VolumeReplayOutcome::Replayed {
+                targets,
+                end_usn: start_usn.max(0) as u64,
+            }
+        }
+    }
+
+    pub(in crate::watch) enum VolumeReplayOutcome {
+        Replayed {
+            targets: BTreeMap<PathBuf, bool>,
+            end_usn: u64,
+        },
+        Failed,
+        Stopped,
     }
 
     pub(in crate::watch) struct Journal {
-        identity: Identity,
-        roots: Vec<PathBuf>,
+        pub(in crate::watch) volumes: BTreeMap<u8, VolumeJournal>,
+        pub(in crate::watch) untracked_roots: Vec<PathBuf>,
     }
 
     impl Journal {
@@ -849,237 +1311,98 @@ mod native {
             if roots.is_empty() {
                 return None;
             }
-            let drive = drive_letter(&roots[0])?;
-            let volume_serial = verify_ntfs_fixed_drive(drive)?;
-            let mut root_ids = Vec::with_capacity(roots.len());
-            for root in roots {
-                if drive_letter(root) != Some(drive) {
-                    return None;
+            let pdf_helper = pdf_helper_identity(coverage)?;
+            let (by_drive, mut untracked_roots) = partition_roots_by_drive(roots);
+            let mut volumes = BTreeMap::new();
+            for (drive, drive_roots) in by_drive {
+                let (vol, failed_roots) =
+                    VolumeJournal::open_drive(drive, &drive_roots, pdf_helper);
+                if let Some(vol) = vol {
+                    volumes.insert(drive, vol);
                 }
-                let meta = fs::symlink_metadata(root).ok()?;
-                if !meta.is_dir()
-                    || meta.file_type().is_symlink()
-                    || platform::availability(root, &meta) == "placeholder"
-                {
-                    return None;
-                }
-                let handle = open_metadata_handle(root).ok()?;
-                if is_disallowed_reparse_handle(handle.raw()) {
-                    return None;
-                }
-                let (vol, fid) = query_file_id_by_handle(handle.raw())?;
-                if !root_ids.is_empty() && root_ids.first().is_some_and(|(_, v, _)| *v != vol) {
-                    return None;
-                }
-                root_ids.push((root.clone(), vol, fid));
+                untracked_roots.extend(failed_roots);
             }
-            let volume = open_volume_handle(drive)?;
-            let usn_data = query_usn_journal(volume.raw())?;
-            let pdf_helper = match &coverage.scope.pdf_helper {
-                Some(path) => {
-                    let meta = fs::metadata(path).ok()?;
-                    let handle = open_metadata_handle(path).ok()?;
-                    if is_disallowed_reparse_handle(handle.raw()) {
-                        return None;
-                    }
-                    let (vol, fid) = query_file_id_by_handle(handle.raw())?;
-                    Some((vol, fid, meta.file_size(), meta.last_write_time()))
-                }
-                None => None,
-            };
-            Some(Self {
-                identity: Identity {
-                    drive,
-                    volume_serial,
-                    journal_id: usn_data.usn_journal_id,
-                    roots: root_ids,
-                    pdf_helper,
-                },
-                roots: roots.to_vec(),
+            (!volumes.is_empty()).then_some(Self {
+                volumes,
+                untracked_roots,
             })
         }
 
-        pub(in crate::watch) fn paths(&self) -> Vec<PathBuf> {
-            self.roots.clone()
-        }
-
-        pub(in crate::watch) fn unchanged(&self, coverage: &Coverage, roots: &[PathBuf]) -> bool {
-            Self::open(coverage, roots).is_some_and(|current| current.identity == self.identity)
-        }
-
-        pub(in crate::watch) fn current_id(&self) -> Option<u64> {
-            let volume = open_volume_handle(self.identity.drive)?;
-            let info = query_usn_journal(volume.raw())?;
-            (info.usn_journal_id == self.identity.journal_id && info.next_usn > 0)
-                .then_some(info.next_usn as u64)
-        }
-
-        pub(in crate::watch) fn load(
-            &self,
-            conn: &Connection,
-            scope: &Scope,
-        ) -> Result<Option<u64>> {
-            let raw: Option<String> = conn
-                .query_row("SELECT value FROM info WHERE key=?1", [KEY], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            let Some((identity, saved_scope, id)) = raw
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<(Identity, Scope, u64)>(raw).ok())
-            else {
-                return Ok(None);
-            };
-            if identity != self.identity || &saved_scope != scope || id == 0 {
-                return Ok(None);
+        pub(in crate::watch) fn current_checkpoints(&self) -> BTreeMap<u8, VolumeCheckpoint> {
+            let mut checkpoints = BTreeMap::new();
+            for (&drive, vol) in &self.volumes {
+                if let Some(cp) = vol.current_checkpoint() {
+                    checkpoints.insert(drive, cp);
+                }
             }
-            let Some(volume) = open_volume_handle(self.identity.drive) else {
-                return Ok(None);
-            };
-            let Some(info) = query_usn_journal(volume.raw()) else {
-                return Ok(None);
-            };
-            let valid = info.usn_journal_id == self.identity.journal_id
-                && info.lowest_valid_usn >= 0
-                && info.next_usn > 0
-                && id >= info.lowest_valid_usn as u64
-                && id <= info.next_usn as u64;
-            Ok(valid.then_some(id))
+            checkpoints
         }
 
-        pub(in crate::watch) fn save(
-            &self,
+        pub(in crate::watch) fn unchanged_volume(&self, drive: u8, coverage: &Coverage) -> bool {
+            self.volumes
+                .get(&drive)
+                .is_some_and(|vol| vol.unchanged(coverage))
+        }
+
+        pub(in crate::watch) fn load_checkpoints(
             conn: &Connection,
             scope: &Scope,
-            id: u64,
-        ) -> Result<()> {
-            conn.execute(
-                "INSERT INTO info(key,value) VALUES(?1,?2)
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
-                params![KEY, serde_json::to_string(&(&self.identity, scope, id))?],
-            )?;
-            Ok(())
+        ) -> Result<BTreeMap<u8, VolumeCheckpoint>> {
+            load_saved_checkpoints(conn, scope)
         }
 
-        pub(in crate::watch) fn spawn_replay(
-            &self,
-            saved_usn: u64,
-            sink: &Arc<Sink>,
-            stop: Arc<AtomicBool>,
-        ) -> Option<JoinHandle<()>> {
-            let drive = self.identity.drive;
-            let journal_id = self.identity.journal_id;
-            let hint_root = self.roots.first()?.clone();
-            let sink = sink.clone();
-            thread::Builder::new()
-                .name("lumen-win-usn-replay".into())
-                .spawn(move || replay_usn(drive, journal_id, saved_usn, &hint_root, &sink, &stop))
-                .ok()
+        pub(in crate::watch) fn save_checkpoints(
+            conn: &Connection,
+            scope: &Scope,
+            checkpoints: &BTreeMap<u8, VolumeCheckpoint>,
+        ) -> Result<()> {
+            save_volume_checkpoints(conn, scope, checkpoints)
         }
     }
 
-    fn replay_usn(
-        drive: u8,
-        journal_id: u64,
-        saved_usn: u64,
-        hint_root: &Path,
-        sink: &Sink,
-        stop: &AtomicBool,
+    #[derive(Clone)]
+    enum CachedUsnPath {
+        Missing,
+        Outside,
+        Ancestor(PathBuf),
+        Inside(PathBuf),
+    }
+
+    fn classify_usn_path(path: PathBuf, vol_roots: &[PathBuf]) -> CachedUsnPath {
+        if vol_roots.iter().any(|root| path_starts_with(&path, root)) {
+            CachedUsnPath::Inside(path)
+        } else if vol_roots.iter().any(|root| path_starts_with(root, &path)) {
+            CachedUsnPath::Ancestor(path)
+        } else {
+            CachedUsnPath::Outside
+        }
+    }
+
+    fn record_inside_target(
+        vol_roots: &[PathBuf],
+        coverage: &Coverage,
+        path: &Path,
+        subtree: bool,
+        targets: &mut BTreeMap<PathBuf, bool>,
     ) {
-        let Some(volume) = open_volume_handle(drive) else {
-            sink.lost();
-            return;
-        };
-        let Ok(hint_handle) = open_metadata_handle(hint_root) else {
-            sink.lost();
-            return;
-        };
-        let Some(info) = query_usn_journal(volume.raw()) else {
-            sink.lost();
-            return;
-        };
-        if info.usn_journal_id != journal_id
-            || info.lowest_valid_usn < 0
-            || info.next_usn <= 0
-            || saved_usn < info.lowest_valid_usn as u64
-            || saved_usn > info.next_usn as u64
-        {
-            sink.lost();
+        if !vol_roots.iter().any(|root| path_starts_with(path, root)) {
             return;
         }
-        let target_end_usn = info.next_usn;
-        let mut start_usn = saved_usn as i64;
-        if start_usn == target_end_usn {
-            sink.checkpoint(saved_usn, true);
+        let matched_scan_root = coverage
+            .scope
+            .roots
+            .iter()
+            .find(|root| path_starts_with(path, root));
+        let Some(root) = matched_scan_root else {
             return;
-        }
-
-        let deadline = Instant::now() + REPLAY_LIMIT;
-        let mut buf = vec![0_u64; USN_BUFFER_BYTES / 8];
-        let mut emitted = 0usize;
-        let mut file_cache: HashMap<UsnFileId, Option<PathBuf>> = HashMap::new();
-        let mut parent_cache: HashMap<UsnFileId, Option<PathBuf>> = HashMap::new();
-
-        while start_usn < target_end_usn && !stop.load(Ordering::Acquire) && !sink.is_lost() {
-            if Instant::now() >= deadline {
-                sink.lost();
-                return;
-            }
-            let input = ReadUsnJournalDataV0 {
-                start_usn,
-                reason_mask: 0xFFFF_FFFF,
-                return_only_on_close: 0,
-                timeout: 0,
-                bytes_to_wait_for: 0,
-                usn_journal_id: journal_id,
-            };
-            let Some(bytes) = read_usn_chunk(volume.raw(), &input, &mut buf) else {
-                sink.lost();
-                return;
-            };
-            if bytes <= 8 {
-                if bytes == 8 {
-                    let next = i64::from_le_bytes(buf[0].to_le_bytes());
-                    if next > start_usn {
-                        start_usn = next.min(target_end_usn);
-                    }
-                }
-                break;
-            }
-            let slice =
-                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes as usize) };
-            let mut records = Vec::new();
-            let Some(next_usn) = parse_usn_buffer(slice, |rec| records.push(rec)) else {
-                sink.lost();
-                return;
-            };
-            for rec in records {
-                if stop.load(Ordering::Acquire) || sink.is_lost() {
-                    return;
-                }
-                if !process_usn_record(
-                    hint_handle.raw(),
-                    &rec,
-                    sink,
-                    &mut file_cache,
-                    &mut parent_cache,
-                    &mut emitted,
-                ) {
-                    sink.lost();
-                    return;
-                }
-                if emitted >= QUEUE_CAPACITY {
-                    sink.lost();
-                    return;
-                }
-            }
-            if next_usn <= start_usn {
-                break;
-            }
-            start_usn = next_usn;
-        }
-        if !stop.load(Ordering::Acquire) && !sink.is_lost() {
-            sink.checkpoint(start_usn.max(0) as u64, true);
+        };
+        let effective = if path.starts_with(root) {
+            path.to_path_buf()
+        } else {
+            rebase_path(path, root)
+        };
+        if coverage.allows(&effective) {
+            merge_target(targets, effective, subtree);
         }
     }
 
@@ -1121,52 +1444,73 @@ mod native {
 
     fn emit_from_parent(
         hint: Handle,
+        vol_roots: &[PathBuf],
+        coverage: &Coverage,
         rec: &ParsedUsnRecord,
-        sink: &Sink,
-        parent_cache: &mut HashMap<UsnFileId, Option<PathBuf>>,
-        emitted: &mut usize,
+        parent_cache: &mut HashMap<UsnFileId, CachedUsnPath>,
+        targets: &mut BTreeMap<PathBuf, bool>,
     ) -> bool {
-        let usn = rec.usn.max(0) as u64;
-        match resolve_id_cached(hint, rec.parent_id, parent_cache) {
-            Ok(Some(parent)) => {
-                let (target, subtree) = if rec.name_utf16.is_empty() {
-                    (parent, true)
+        match resolve_id_cached(hint, rec.parent_id, vol_roots, parent_cache) {
+            Ok(CachedUsnPath::Inside(parent)) => {
+                if rec.name_utf16.is_empty() {
+                    record_inside_target(vol_roots, coverage, &parent, true, targets);
                 } else {
-                    (
-                        parent.join(OsString::from_wide(&rec.name_utf16)),
-                        rec.is_subtree(),
-                    )
-                };
-                if sink.native_change(&target, usn, subtree, false, false) {
-                    *emitted += 1;
+                    let target = parent.join(OsString::from_wide(&rec.name_utf16));
+                    record_inside_target(vol_roots, coverage, &target, rec.is_subtree(), targets);
                 }
                 true
             }
-            Ok(None) => true,
+            Ok(CachedUsnPath::Ancestor(parent)) => {
+                if rec.name_utf16.is_empty() {
+                    // Unprivileged USN records omit filenames; a sibling deletion in a
+                    // parent directory (e.g. %TEMP% or C:\Users) must not force a scan
+                    // of our watched subtree. If a watched root itself was deleted or
+                    // swapped, `vol.unchanged(coverage)` catches the identity change.
+                    true
+                } else {
+                    let target = parent.join(OsString::from_wide(&rec.name_utf16));
+                    if vol_roots.iter().any(|root| path_starts_with(&target, root)) {
+                        record_inside_target(
+                            vol_roots,
+                            coverage,
+                            &target,
+                            rec.is_subtree(),
+                            targets,
+                        );
+                        true
+                    } else {
+                        !(rec.is_subtree()
+                            && vol_roots.iter().any(|root| path_starts_with(root, &target)))
+                    }
+                }
+            }
+            Ok(CachedUsnPath::Outside | CachedUsnPath::Missing) => true,
             Err(()) => false,
         }
     }
 
     fn process_usn_record(
         hint: Handle,
+        vol_roots: &[PathBuf],
+        coverage: &Coverage,
         rec: &ParsedUsnRecord,
-        sink: &Sink,
-        file_cache: &mut HashMap<UsnFileId, Option<PathBuf>>,
-        parent_cache: &mut HashMap<UsnFileId, Option<PathBuf>>,
-        emitted: &mut usize,
+        file_cache: &mut HashMap<UsnFileId, CachedUsnPath>,
+        parent_cache: &mut HashMap<UsnFileId, CachedUsnPath>,
+        targets: &mut BTreeMap<PathBuf, bool>,
     ) -> bool {
-        let usn = rec.usn.max(0) as u64;
         if rec.is_removal_or_old_name() {
-            return emit_from_parent(hint, rec, sink, parent_cache, emitted);
+            return emit_from_parent(hint, vol_roots, coverage, rec, parent_cache, targets);
         }
-        match resolve_id_cached(hint, rec.file_id, file_cache) {
-            Ok(Some(path)) => {
-                if sink.native_change(&path, usn, rec.is_subtree(), false, false) {
-                    *emitted += 1;
-                }
+        match resolve_id_cached(hint, rec.file_id, vol_roots, file_cache) {
+            Ok(CachedUsnPath::Inside(path)) => {
+                record_inside_target(vol_roots, coverage, &path, rec.is_subtree(), targets);
                 true
             }
-            Ok(None) => emit_from_parent(hint, rec, sink, parent_cache, emitted),
+            Ok(CachedUsnPath::Ancestor(_)) => !rec.is_subtree(),
+            Ok(CachedUsnPath::Outside) => true,
+            Ok(CachedUsnPath::Missing) => {
+                emit_from_parent(hint, vol_roots, coverage, rec, parent_cache, targets)
+            }
             Err(()) => false,
         }
     }
@@ -1174,12 +1518,16 @@ mod native {
     fn resolve_id_cached(
         hint: Handle,
         id: UsnFileId,
-        cache: &mut HashMap<UsnFileId, Option<PathBuf>>,
-    ) -> std::result::Result<Option<PathBuf>, ()> {
+        vol_roots: &[PathBuf],
+        cache: &mut HashMap<UsnFileId, CachedUsnPath>,
+    ) -> std::result::Result<CachedUsnPath, ()> {
         if let Some(cached) = cache.get(&id) {
             return Ok(cached.clone());
         }
-        let resolved = resolve_id_via_handle(hint, id)?;
+        let resolved = match resolve_id_via_handle(hint, id)? {
+            Some(path) => classify_usn_path(path, vol_roots),
+            None => CachedUsnPath::Missing,
+        };
         if cache.len() >= MAX_ID_CACHE_ENTRIES {
             cache.clear();
         }
@@ -1219,20 +1567,26 @@ mod native {
         };
         if raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
             let err = unsafe { GetLastError() };
-            return if matches!(
-                err,
-                ERROR_FILE_NOT_FOUND
-                    | ERROR_PATH_NOT_FOUND
-                    | ERROR_INVALID_PARAMETER
-                    | ERROR_DELETE_PENDING
-            ) {
+            return if is_nonfatal_open_file_by_id_error(err) {
                 Ok(None)
             } else {
                 Err(())
             };
         }
         let handle = OwnedHandle(raw_handle);
-        final_path(handle.raw()).map(Some).map_err(|_| ())
+        match final_path(handle.raw()) {
+            Ok(path) => Ok(Some(path)),
+            Err(err) => {
+                if err
+                    .raw_os_error()
+                    .is_some_and(|code| is_nonfatal_open_file_by_id_error(code as u32))
+                {
+                    Ok(None)
+                } else {
+                    Err(())
+                }
+            }
+        }
     }
 
     fn final_path(handle: Handle) -> io::Result<PathBuf> {
@@ -1258,45 +1612,12 @@ mod native {
         }
     }
 
-    pub(in crate::watch) fn replay_overlap(
-        _cursor: u64,
-        _events: &std::collections::BTreeSet<(u64, PathBuf, bool)>,
-    ) -> Option<String> {
-        None
-    }
-
-    pub(in crate::watch) fn already_replayed(_conn: &Connection, _overlap: &str) -> Result<bool> {
-        Ok(false)
-    }
-
-    pub(in crate::watch) fn remember_replay(
-        _conn: &Connection,
-        _overlap: Option<String>,
-    ) -> Result<()> {
-        Ok(())
-    }
-
     pub(in crate::watch) fn invalidate(conn: &Connection) -> Result<()> {
-        conn.execute("DELETE FROM info WHERE key=?1", [KEY])?;
-        Ok(())
+        invalidate_checkpoints(conn)
     }
 
     pub(in crate::watch) fn install_invalidation(conn: &Connection) -> Result<()> {
-        conn.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS watch_win_usn_insert AFTER INSERT ON info
-             WHEN NEW.key IN('scan','scope') BEGIN
-               DELETE FROM info WHERE key='watch_win_usn_v1';
-             END;
-             CREATE TRIGGER IF NOT EXISTS watch_win_usn_update AFTER UPDATE ON info
-             WHEN OLD.key IN('scan','scope') OR NEW.key IN('scan','scope') BEGIN
-               DELETE FROM info WHERE key='watch_win_usn_v1';
-             END;
-             CREATE TRIGGER IF NOT EXISTS watch_win_usn_delete AFTER DELETE ON info
-             WHEN OLD.key IN('scan','scope') BEGIN
-               DELETE FROM info WHERE key='watch_win_usn_v1';
-             END;",
-        )?;
-        Ok(())
+        install_checkpoint_invalidation(conn)
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1387,9 +1708,10 @@ mod native {
         }
     }
 
-    pub(in crate::watch) fn verify_access(
+    fn verify_access_scoped(
         conn: &mut Connection,
         roots: Option<&[PathBuf]>,
+        invalidate_all_on_block: bool,
     ) -> Result<bool> {
         let mut blocked = Vec::new();
         let mut opened_previously_blocked = false;
@@ -1406,19 +1728,44 @@ mod native {
             }
         }
         {
-            let mut statement = conn.prepare(
-                "SELECT path, 1, availability='unverified' FROM item
-                   WHERE ?1 AND kind='directory' AND availability<>'placeholder'
-                 UNION ALL
-                 SELECT item.path, 0, item.availability='unverified' FROM document JOIN item USING(id)
-                   WHERE ?1 OR item.availability<>'unverified'",
-            )?;
-            let mut rows = statement.query([roots.is_some()])?;
-            while let Some(row) = rows.next()? {
-                let name: String = row.get(0)?;
+            let mut candidates: Vec<(String, bool, bool)> = Vec::new();
+            if let Some(vol_roots) = roots {
+                let mut dir_stmt = conn.prepare_cached(
+                    "SELECT path, availability='unverified' FROM item
+                     WHERE kind='directory' AND availability<>'placeholder'
+                       AND (path=?1 OR (path>=?2 AND path<?3))",
+                )?;
+                let mut doc_stmt = conn.prepare_cached(
+                    "SELECT item.path, item.availability='unverified' FROM document JOIN item USING(id)
+                     WHERE item.path=?1 OR (item.path>=?2 AND item.path<?3)",
+                )?;
+                for root in vol_roots {
+                    let Some(root_str) = root.to_str() else {
+                        continue;
+                    };
+                    for (lo, hi) in crate::child_prefix_bounds(root_str) {
+                        let mut rows = dir_stmt.query(params![root_str, &lo, &hi])?;
+                        while let Some(row) = rows.next()? {
+                            candidates.push((row.get(0)?, true, row.get(1)?));
+                        }
+                        let mut doc_rows = doc_stmt.query(params![root_str, &lo, &hi])?;
+                        while let Some(row) = doc_rows.next()? {
+                            candidates.push((row.get(0)?, false, row.get(1)?));
+                        }
+                    }
+                }
+            } else {
+                let mut statement = conn.prepare(
+                    "SELECT item.path, 0, item.availability='unverified' FROM document JOIN item USING(id)
+                     WHERE item.availability<>'unverified'",
+                )?;
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    candidates.push((row.get(0)?, row.get(1)?, row.get(2)?));
+                }
+            }
+            for (name, directory, previously_blocked) in candidates {
                 let path = Path::new(&name);
-                let directory: bool = row.get(1)?;
-                let previously_blocked: bool = row.get(2)?;
                 let status = if directory {
                     check_directory(path, true)
                 } else {
@@ -1468,9 +1815,28 @@ mod native {
             }
             covered = Some(PathBuf::from(path));
         }
-        invalidate(&tx)?;
+        if invalidate_all_on_block {
+            invalidate(&tx)?;
+        }
         tx.commit()?;
         Ok(false)
+    }
+
+    pub(in crate::watch) fn verify_access(
+        conn: &mut Connection,
+        roots: Option<&[PathBuf]>,
+    ) -> Result<bool> {
+        verify_access_scoped(conn, roots, true)
+    }
+
+    /// Per-volume access check used during isolated USN replay: verifies only
+    /// indexed directories and documents under `vol_roots` and does not wipe
+    /// checkpoints for other healthy volumes when a path is blocked.
+    pub(in crate::watch) fn verify_access_for_roots(
+        conn: &mut Connection,
+        vol_roots: &[PathBuf],
+    ) -> Result<bool> {
+        verify_access_scoped(conn, Some(vol_roots), false)
     }
 }
 
@@ -1630,6 +1996,276 @@ mod tests {
         assert_eq!(
             to_extended_windows_str(r"\\fileserver\share\dir"),
             r"\\?\UNC\fileserver\share\dir"
+        );
+    }
+
+    #[test]
+    fn partition_roots_by_drive_groups_multiple_drives_and_isolates_unc_or_relative() {
+        let roots = vec![
+            PathBuf::from(r"C:\Users\Alice\Docs"),
+            PathBuf::from(r"c:\Users\Alice\Desktop"),
+            PathBuf::from(r"\\?\D:\Projects"),
+            PathBuf::from(r"\\nas\shared\archive"),
+            PathBuf::from("relative/path"),
+        ];
+        let (by_drive, untracked) = partition_roots_by_drive(&roots);
+        assert_eq!(by_drive.len(), 2);
+        assert_eq!(
+            by_drive.get(&b'C').unwrap(),
+            &vec![
+                PathBuf::from(r"C:\Users\Alice\Docs"),
+                PathBuf::from(r"c:\Users\Alice\Desktop"),
+            ]
+        );
+        assert_eq!(
+            by_drive.get(&b'D').unwrap(),
+            &vec![PathBuf::from(r"\\?\D:\Projects")]
+        );
+        assert_eq!(
+            untracked,
+            vec![
+                PathBuf::from(r"\\nas\shared\archive"),
+                PathBuf::from("relative/path"),
+            ]
+        );
+    }
+
+    #[test]
+    fn open_file_by_id_error_classification_skips_access_denied_and_sharing_violation() {
+        assert!(is_nonfatal_open_file_by_id_error(WIN_ERR_FILE_NOT_FOUND));
+        assert!(is_nonfatal_open_file_by_id_error(WIN_ERR_PATH_NOT_FOUND));
+        assert!(is_nonfatal_open_file_by_id_error(WIN_ERR_ACCESS_DENIED));
+        assert!(is_nonfatal_open_file_by_id_error(WIN_ERR_SHARING_VIOLATION));
+        assert!(is_nonfatal_open_file_by_id_error(WIN_ERR_INVALID_PARAMETER));
+        assert!(is_nonfatal_open_file_by_id_error(WIN_ERR_DELETE_PENDING));
+        // Disk corruption or unexpected hardware errors must still fail the volume replay.
+        assert!(!is_nonfatal_open_file_by_id_error(1392));
+    }
+
+    #[test]
+    fn multi_volume_checkpoint_roundtrip_legacy_v1_migration_and_trigger_invalidation() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE info(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            [],
+        )
+        .unwrap();
+        install_checkpoint_invalidation(&conn).unwrap();
+
+        let scope = Scope {
+            roots: vec![PathBuf::from(r"C:\Work"), PathBuf::from(r"D:\Data")],
+            ..Scope::default()
+        };
+        let id_c = VolumeIdentity {
+            drive: b'C',
+            volume_serial: 0x1111_2222,
+            journal_id: 100,
+            roots: vec![(PathBuf::from(r"C:\Work"), 1, [1; 16])],
+            pdf_helper: None,
+        };
+        let id_d = VolumeIdentity {
+            drive: b'D',
+            volume_serial: 0x3333_4444,
+            journal_id: 200,
+            roots: vec![(PathBuf::from(r"D:\Data"), 2, [2; 16])],
+            pdf_helper: None,
+        };
+
+        // 1. Legacy v0.11.0 `watch_win_usn_v1` loads cleanly without forcing a rescan.
+        let v1_payload = serde_json::to_string(&(&id_c, &scope, 50_000_u64)).unwrap();
+        conn.execute(
+            "INSERT INTO info(key,value) VALUES(?1,?2)",
+            params![LEGACY_KEY, v1_payload],
+        )
+        .unwrap();
+        let migrated = load_saved_checkpoints(&conn, &scope).unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated.get(&b'C').unwrap().next_usn, 50_000);
+
+        // 2. Saving v2 checkpoints persists both drives and removes legacy v1.
+        let mut both = BTreeMap::new();
+        both.insert(
+            b'C',
+            VolumeCheckpoint {
+                identity: id_c.clone(),
+                next_usn: 51_000,
+            },
+        );
+        both.insert(
+            b'D',
+            VolumeCheckpoint {
+                identity: id_d.clone(),
+                next_usn: 82_000,
+            },
+        );
+        save_volume_checkpoints(&conn, &scope, &both).unwrap();
+        let loaded = load_saved_checkpoints(&conn, &scope).unwrap();
+        assert_eq!(loaded, both);
+        let v1_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM info WHERE key=?1)",
+                [LEGACY_KEY],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !v1_exists,
+            "legacy v1 key should be cleaned up after v2 write"
+        );
+
+        // 3. Updating `info.scan` invalidates `watch_win_usn_v2` via trigger.
+        conn.execute("INSERT INTO info(key,value) VALUES('scan','1')", [])
+            .unwrap();
+        assert!(load_saved_checkpoints(&conn, &scope).unwrap().is_empty());
+
+        // 4. Updating `info.scope` also invalidates `watch_win_usn_v2` via trigger.
+        save_volume_checkpoints(&conn, &scope, &both).unwrap();
+        assert_eq!(load_saved_checkpoints(&conn, &scope).unwrap().len(), 2);
+        conn.execute("INSERT INTO info(key,value) VALUES('scope','{}')", [])
+            .unwrap();
+        assert!(load_saved_checkpoints(&conn, &scope).unwrap().is_empty());
+    }
+
+    #[test]
+    fn plan_volume_recoveries_isolates_single_volume_wrap_or_journal_id_change() {
+        let id_c = VolumeIdentity {
+            drive: b'C',
+            volume_serial: 0xAAAA,
+            journal_id: 1000,
+            roots: vec![(PathBuf::from(r"C:\Work"), 1, [1; 16])],
+            pdf_helper: None,
+        };
+        let id_d = VolumeIdentity {
+            drive: b'D',
+            volume_serial: 0xBBBB,
+            journal_id: 2000,
+            roots: vec![(PathBuf::from(r"D:\Media"), 2, [2; 16])],
+            pdf_helper: None,
+        };
+        let mut saved = BTreeMap::new();
+        saved.insert(
+            b'C',
+            VolumeCheckpoint {
+                identity: id_c.clone(),
+                next_usn: 500,
+            },
+        );
+        saved.insert(
+            b'D',
+            VolumeCheckpoint {
+                identity: id_d.clone(),
+                next_usn: 800,
+            },
+        );
+
+        // Both volumes healthy -> both replay from USN.
+        let plan_both = plan_volume_recoveries(
+            &[
+                (
+                    id_c.clone(),
+                    Some(LiveJournalBounds {
+                        journal_id: 1000,
+                        lowest_valid_usn: 100,
+                        next_usn: 600,
+                    }),
+                ),
+                (
+                    id_d.clone(),
+                    Some(LiveJournalBounds {
+                        journal_id: 2000,
+                        lowest_valid_usn: 200,
+                        next_usn: 900,
+                    }),
+                ),
+            ],
+            &saved,
+        );
+        assert_eq!(
+            plan_both,
+            vec![
+                VolumeRecoveryPlan::Replay {
+                    drive: b'C',
+                    saved_usn: 500,
+                },
+                VolumeRecoveryPlan::Replay {
+                    drive: b'D',
+                    saved_usn: 800,
+                },
+            ]
+        );
+
+        // D: journal wrapped (`lowest_valid_usn = 850 > saved 800`) -> C: STILL replays, ONLY D: reconciles.
+        let plan_d_wrapped = plan_volume_recoveries(
+            &[
+                (
+                    id_c.clone(),
+                    Some(LiveJournalBounds {
+                        journal_id: 1000,
+                        lowest_valid_usn: 100,
+                        next_usn: 650,
+                    }),
+                ),
+                (
+                    id_d.clone(),
+                    Some(LiveJournalBounds {
+                        journal_id: 2000,
+                        lowest_valid_usn: 850,
+                        next_usn: 1200,
+                    }),
+                ),
+            ],
+            &saved,
+        );
+        assert_eq!(
+            plan_d_wrapped,
+            vec![
+                VolumeRecoveryPlan::Replay {
+                    drive: b'C',
+                    saved_usn: 500,
+                },
+                VolumeRecoveryPlan::Reconcile {
+                    drive: b'D',
+                    fence_usn: Some(1200),
+                },
+            ]
+        );
+
+        // D: journal_id recreated (`2001 != 2000`) -> C: STILL replays, ONLY D: reconciles.
+        let mut id_d_recreated = id_d.clone();
+        id_d_recreated.journal_id = 2001;
+        let plan_d_recreated = plan_volume_recoveries(
+            &[
+                (
+                    id_c.clone(),
+                    Some(LiveJournalBounds {
+                        journal_id: 1000,
+                        lowest_valid_usn: 100,
+                        next_usn: 700,
+                    }),
+                ),
+                (
+                    id_d_recreated,
+                    Some(LiveJournalBounds {
+                        journal_id: 2001,
+                        lowest_valid_usn: 0,
+                        next_usn: 128,
+                    }),
+                ),
+            ],
+            &saved,
+        );
+        assert_eq!(
+            plan_d_recreated,
+            vec![
+                VolumeRecoveryPlan::Replay {
+                    drive: b'C',
+                    saved_usn: 500,
+                },
+                VolumeRecoveryPlan::Reconcile {
+                    drive: b'D',
+                    fence_usn: Some(128),
+                },
+            ]
         );
     }
 
@@ -1867,5 +2503,363 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_usn_checkpoint_replays_offline_changes_without_full_rescan() {
+        use crate::{ScanPhase, ScanProgressReporter, Scope, WatchEvent, WatchStop};
+        use std::{
+            fs,
+            path::PathBuf,
+            sync::{
+                Arc,
+                atomic::{AtomicU64, Ordering},
+                mpsc,
+            },
+            time::Duration,
+        };
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "lumen-win-usn-replay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        for d in 0..10 {
+            let sub = root.join(format!("dir_{d:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..20 {
+                fs::write(sub.join(format!("seed_{d:02}_{f:02}.txt")), "seed").unwrap();
+            }
+        }
+        fs::write(root.join("dir_00").join("rename_old.txt"), "r").unwrap();
+        fs::write(root.join("dir_00").join("move_me.txt"), "m").unwrap();
+        fs::write(root.join("dir_00").join("delete_me.txt"), "x").unwrap();
+        let _cleanup = Cleanup(base.clone());
+        let db = base.join("watch.sqlite");
+        let scope = Scope {
+            roots: vec![root.clone()],
+            ..Scope::default()
+        };
+
+        // 1. Initial watch establishes index and persists per-volume USN checkpoint.
+        let stop1 = Arc::new(WatchStop::new());
+        let (tx1, rx1) = mpsc::channel();
+        let db1 = db.clone();
+        let stop1_bg = Arc::clone(&stop1);
+        let h1 = std::thread::spawn(move || {
+            crate::watch_with_control(&db1, &scope, None, false, Some(stop1_bg), move |ev| {
+                let _ = tx1.send(ev);
+                Ok(())
+            })
+        });
+        assert_eq!(
+            rx1.recv_timeout(Duration::from_secs(15)).unwrap(),
+            WatchEvent::Ready
+        );
+        stop1.stop();
+        h1.join().unwrap().unwrap();
+
+        let drive = drive_letter_from_str(&root.to_string_lossy()).unwrap();
+        let saved_before = {
+            let conn = crate::open_read(&db).unwrap();
+            let saved_scope = crate::saved_index_scope(&conn).unwrap().unwrap();
+            load_saved_checkpoints(&conn, &saved_scope).unwrap()
+        };
+        let usn_before = saved_before
+            .get(&drive)
+            .expect("initial Windows watch must persist watch_win_usn_v2 checkpoint")
+            .next_usn;
+        assert!(usn_before > 0);
+
+        // 2. Mutate offline: add, rename, move, delete.
+        fs::write(root.join("dir_01").join("added_offline.txt"), "new").unwrap();
+        fs::rename(
+            root.join("dir_00").join("rename_old.txt"),
+            root.join("dir_00").join("rename_new.txt"),
+        )
+        .unwrap();
+        fs::rename(
+            root.join("dir_00").join("move_me.txt"),
+            root.join("dir_02").join("move_me.txt"),
+        )
+        .unwrap();
+        fs::remove_file(root.join("dir_00").join("delete_me.txt")).unwrap();
+
+        // 3. Restart watch with progress reporter and verify USN replay avoids full 210+ scan.
+        let visited_on_done = Arc::new(AtomicU64::new(u64::MAX));
+        let visited_cb = Arc::clone(&visited_on_done);
+        let reporter = ScanProgressReporter::start(move |p| {
+            if p.phase == ScanPhase::Done {
+                visited_cb.store(p.entries, Ordering::Release);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let stop2 = Arc::new(WatchStop::new());
+        let (tx2, rx2) = mpsc::channel();
+        let db2 = db.clone();
+        let stop2_bg = Arc::clone(&stop2);
+        let h2 = std::thread::spawn(move || {
+            crate::watch_with_control(
+                &db2,
+                &Scope::default(),
+                Some(&reporter),
+                true,
+                Some(stop2_bg),
+                move |ev| {
+                    let _ = tx2.send(ev);
+                    Ok(())
+                },
+            )
+        });
+        loop {
+            let ev = rx2.recv_timeout(Duration::from_secs(15)).unwrap();
+            if ev == WatchEvent::Ready {
+                break;
+            }
+            assert_eq!(ev, WatchEvent::Cached);
+        }
+        stop2.stop();
+        h2.join().unwrap().unwrap();
+
+        let reader = crate::open_read(&db).unwrap();
+        assert_eq!(
+            crate::search(&reader, "added_offline.txt", crate::Mode::Name, 10, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            crate::search(&reader, "rename_old.txt", crate::Mode::Name, 10, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            crate::search(&reader, "rename_new.txt", crate::Mode::Name, 10, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        let moved = crate::search(&reader, "move_me.txt", crate::Mode::Name, 10, None).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert!(moved[0].path.contains("dir_02"));
+        assert!(
+            crate::search(&reader, "delete_me.txt", crate::Mode::Name, 10, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let visited = visited_on_done.load(Ordering::Acquire);
+        assert!(
+            visited < 120,
+            "USN replay should scan only touched directories/files, not all 210+ entries (visited={visited})"
+        );
+        let saved_scope = crate::saved_index_scope(&reader).unwrap().unwrap();
+        let saved_after = load_saved_checkpoints(&reader, &saved_scope).unwrap();
+        assert!(
+            saved_after.get(&drive).unwrap().next_usn > usn_before,
+            "USN checkpoint should advance after replay"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_dual_drive_single_volume_failure_isolates_healthy_drive() {
+        use crate::{ScanPhase, ScanProgressReporter, Scope, WatchEvent, WatchStop};
+        use std::{
+            fs,
+            path::PathBuf,
+            sync::{
+                Arc,
+                atomic::{AtomicU64, Ordering},
+                mpsc,
+            },
+            time::Duration,
+        };
+
+        // Find a second writable fixed NTFS drive distinct from the temp drive (e.g. D:\).
+        let temp_base = std::env::temp_dir();
+        let primary_drive = drive_letter_from_str(&temp_base.to_string_lossy()).unwrap();
+        let mut second_drive = None;
+        for letter in b'C'..=b'Z' {
+            if letter == primary_drive {
+                continue;
+            }
+            if supports_usn_volume(letter) {
+                let probe = PathBuf::from(format!(
+                    r"{}:\lumen-dual-test-probe-{}",
+                    letter as char,
+                    std::process::id()
+                ));
+                if fs::create_dir(&probe).is_ok() {
+                    let _ = fs::remove_dir(&probe);
+                    second_drive = Some(letter);
+                    break;
+                }
+            }
+        }
+        let Some(other_drive) = second_drive else {
+            // Single-volume Windows environment (e.g., GitHub-hosted runner without writable D:\);
+            // pure multi-volume isolation logic is still covered by `plan_volume_recoveries_*`.
+            return;
+        };
+
+        struct Cleanup(Vec<PathBuf>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base_a = temp_base.join(format!("lumen-dual-a-{}-{stamp}", std::process::id()));
+        let root_a = base_a.join("root_a");
+        let root_b = PathBuf::from(format!(
+            r"{}:\lumen-dual-b-{}-{stamp}",
+            other_drive as char,
+            std::process::id()
+        ));
+        let _cleanup = Cleanup(vec![base_a.clone(), root_b.clone()]);
+
+        for (root, prefix) in [(&root_a, "a"), (&root_b, "b")] {
+            for d in 0..10 {
+                let sub = root.join(format!("dir_{d:02}"));
+                fs::create_dir_all(&sub).unwrap();
+                for f in 0..25 {
+                    fs::write(sub.join(format!("{prefix}_{d:02}_{f:02}.txt")), "seed").unwrap();
+                }
+            }
+        }
+        let db = base_a.join("dual.sqlite");
+        let scope = Scope {
+            roots: vec![root_a.clone(), root_b.clone()],
+            ..Scope::default()
+        };
+
+        // 1. Initial dual-drive watch saves BOTH drives' USN checkpoints.
+        let stop1 = Arc::new(WatchStop::new());
+        let (tx1, rx1) = mpsc::channel();
+        let db1 = db.clone();
+        let stop1_bg = Arc::clone(&stop1);
+        let h1 = std::thread::spawn(move || {
+            crate::watch_with_control(&db1, &scope, None, false, Some(stop1_bg), move |ev| {
+                let _ = tx1.send(ev);
+                Ok(())
+            })
+        });
+        assert_eq!(
+            rx1.recv_timeout(Duration::from_secs(20)).unwrap(),
+            WatchEvent::Ready
+        );
+        stop1.stop();
+        h1.join().unwrap().unwrap();
+
+        // 2. Corrupt ONLY `other_drive`'s saved `journal_id` to simulate a single-volume reset,
+        //    leaving `primary_drive`'s USN checkpoint intact.
+        {
+            let (conn, _lease) = crate::open_write(&db, true).unwrap();
+            let saved_scope = crate::saved_index_scope(&conn).unwrap().unwrap();
+            let mut cps = load_saved_checkpoints(&conn, &saved_scope).unwrap();
+            assert!(cps.contains_key(&primary_drive));
+            assert!(cps.contains_key(&other_drive));
+            cps.get_mut(&other_drive).unwrap().identity.journal_id ^= 0xDEAD_BEEF;
+            save_volume_checkpoints(&conn, &saved_scope, &cps).unwrap();
+        }
+
+        // 3. Offline mutations on BOTH drives.
+        fs::write(root_a.join("dir_01").join("a_offline_new.txt"), "new a").unwrap();
+        fs::remove_file(root_a.join("dir_00").join("a_00_00.txt")).unwrap();
+        fs::write(root_b.join("dir_01").join("b_offline_new.txt"), "new b").unwrap();
+        fs::remove_file(root_b.join("dir_00").join("b_00_00.txt")).unwrap();
+
+        // 4. Restart watch: primary_drive replays via USN (~27 entries), ONLY other_drive reconciles (~260 entries).
+        let visited_on_done = Arc::new(AtomicU64::new(u64::MAX));
+        let visited_cb = Arc::clone(&visited_on_done);
+        let reporter = ScanProgressReporter::start(move |p| {
+            if p.phase == ScanPhase::Done {
+                visited_cb.store(p.entries, Ordering::Release);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let stop2 = Arc::new(WatchStop::new());
+        let (tx2, rx2) = mpsc::channel();
+        let db2 = db.clone();
+        let stop2_bg = Arc::clone(&stop2);
+        let h2 = std::thread::spawn(move || {
+            crate::watch_with_control(
+                &db2,
+                &Scope::default(),
+                Some(&reporter),
+                true,
+                Some(stop2_bg),
+                move |ev| {
+                    let _ = tx2.send(ev);
+                    Ok(())
+                },
+            )
+        });
+        loop {
+            let ev = rx2.recv_timeout(Duration::from_secs(20)).unwrap();
+            if ev == WatchEvent::Ready {
+                break;
+            }
+            assert_eq!(ev, WatchEvent::Cached);
+        }
+        stop2.stop();
+        h2.join().unwrap().unwrap();
+
+        let reader = crate::open_read(&db).unwrap();
+        assert_eq!(
+            crate::search(&reader, "a_offline_new.txt", crate::Mode::Name, 10, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            crate::search(&reader, "a_00_00.txt", crate::Mode::Name, 10, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            crate::search(&reader, "b_offline_new.txt", crate::Mode::Name, 10, None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            crate::search(&reader, "b_00_00.txt", crate::Mode::Name, 10, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let visited = visited_on_done.load(Ordering::Acquire);
+        assert!(
+            visited < 420,
+            "corrupted second volume must not drag healthy first volume into full 520+ entry scan (visited={visited})"
+        );
+        let saved_scope = crate::saved_index_scope(&reader).unwrap().unwrap();
+        let cps_after = load_saved_checkpoints(&reader, &saved_scope).unwrap();
+        assert!(cps_after.contains_key(&primary_drive));
+        assert!(cps_after.contains_key(&other_drive));
     }
 }

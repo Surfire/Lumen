@@ -19,6 +19,11 @@ on:
         required: false
         default: false
         type: boolean
+      allow_unsigned_update_feed:
+        description: 'Dry-run only: allow skipping ECDSA P-256 update manifest signing when LUMEN_UPDATE_SIGNING_KEY_PEM is unset'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -378,6 +383,9 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     needs: [build-macos, build-windows]
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     steps:
       - name: Checkout publisher scripts
         uses: actions/checkout@v4
@@ -418,10 +426,16 @@ jobs:
       - name: Sign update manifests (ECDSA P-256)
         env:
           LUMEN_UPDATE_SIGNING_KEY_PEM: ${{ secrets.LUMEN_UPDATE_SIGNING_KEY_PEM }}
+          EVENT_NAME: ${{ github.event_name }}
+          ALLOW_UNSIGNED_UPDATE_FEED: ${{ inputs.allow_unsigned_update_feed || false }}
         run: |
           if [ -z "${LUMEN_UPDATE_SIGNING_KEY_PEM:-}" ]; then
-            echo "::notice::LUMEN_UPDATE_SIGNING_KEY_PEM is not set; skipping ECDSA P-256 update manifest signing."
-            exit 0
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$ALLOW_UNSIGNED_UPDATE_FEED" = "true" ]; then
+              echo "::warning::LUMEN_UPDATE_SIGNING_KEY_PEM is unset; skipping ECDSA P-256 update manifest signing due to explicit workflow_dispatch allow_unsigned_update_feed=true dry-run."
+              exit 0
+            fi
+            echo "::error::LUMEN_UPDATE_SIGNING_KEY_PEM secret is missing. Refusing to publish unsigned update manifests (pass workflow_dispatch allow_unsigned_update_feed=true only for explicit dry-runs)."
+            exit 1
           fi
           WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/lumen-update-sign.XXXXXXXX")"
           trap 'rm -rf "$WORK_DIR"' EXIT
@@ -499,12 +513,18 @@ jobs:
       - name: Publish signed update-feed branch and purge jsDelivr CDN
         env:
           LUMEN_UPDATE_SIGNING_KEY_PEM: ${{ secrets.LUMEN_UPDATE_SIGNING_KEY_PEM }}
+          EVENT_NAME: ${{ github.event_name }}
+          ALLOW_UNSIGNED_UPDATE_FEED: ${{ inputs.allow_unsigned_update_feed || false }}
           TAG: ${{ needs.build-macos.outputs.tag }}
           VERSION: ${{ needs.build-macos.outputs.version }}
         run: |
           if [ -z "${LUMEN_UPDATE_SIGNING_KEY_PEM:-}" ]; then
-            echo "::notice::LUMEN_UPDATE_SIGNING_KEY_PEM is not set; skipping update-feed branch publish."
-            exit 0
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$ALLOW_UNSIGNED_UPDATE_FEED" = "true" ]; then
+              echo "::warning::LUMEN_UPDATE_SIGNING_KEY_PEM is unset; skipping update-feed branch publish due to explicit workflow_dispatch allow_unsigned_update_feed=true dry-run."
+              exit 0
+            fi
+            echo "::error::LUMEN_UPDATE_SIGNING_KEY_PEM secret is missing. Refusing to skip signed update-feed publish."
+            exit 1
           fi
           WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/lumen-update-sign.XXXXXXXX")"
           trap 'rm -rf "$WORK_DIR"' EXIT
@@ -513,8 +533,10 @@ jobs:
           printf '%s\n' "$LUMEN_UPDATE_SIGNING_KEY_PEM" | tr -d '\r' > "$KEY_FILE"
 
           EXISTING_ARGS=()
+          PARENT_SHA=""
           if git -C repo ls-remote --exit-code --heads origin update-feed >/dev/null 2>&1; then
             git -C repo fetch --depth=1 origin +refs/heads/update-feed:refs/remotes/origin/update-feed
+            PARENT_SHA="$(git -C repo rev-parse refs/remotes/origin/update-feed)"
             mkdir -p "$WORK_DIR/existing-feed"
             git -C repo archive origin/update-feed | tar -x -C "$WORK_DIR/existing-feed"
             EXISTING_ARGS=(--existing-feed-dir "$WORK_DIR/existing-feed")
@@ -539,9 +561,13 @@ jobs:
             export GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
             git add -A
             TREE_SHA="$(git write-tree)"
-            printf 'chore(update-feed): publish %s signed manifests\n' "$TAG" | git commit-tree "$TREE_SHA"
+            if [ -n "$PARENT_SHA" ]; then
+              printf 'chore(update-feed): publish %s signed manifests\n' "$TAG" | git commit-tree "$TREE_SHA" -p "$PARENT_SHA"
+            else
+              printf 'chore(update-feed): publish %s signed manifests\n' "$TAG" | git commit-tree "$TREE_SHA"
+            fi
           )"
-          git -C repo push --force origin "${COMMIT_SHA}:refs/heads/update-feed"
+          git -C repo push origin "${COMMIT_SHA}:refs/heads/update-feed"
 
           mapfile -t FEED_FILES < <(cd "$WORK_DIR/new-feed" && ls -1)
           if [ "${#FEED_FILES[@]}" -gt 0 ]; then

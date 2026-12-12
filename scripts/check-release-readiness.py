@@ -11,16 +11,163 @@ from __future__ import annotations
 
 import argparse
 import base64
+import importlib.util
 import json
 import os
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$")
+_FEED_MOD = None
+
+
+def load_publish_feed_module():
+    global _FEED_MOD
+    if _FEED_MOD is not None:
+        return _FEED_MOD
+    script_path = ROOT / "scripts/publish-update-feed.py"
+    spec = importlib.util.spec_from_file_location("lumen_publish_update_feed", script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load {script_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    _FEED_MOD = mod
+    return mod
+
+
+def parse_windows_pubkey_b64(updater_rs_text: str) -> str:
+    m = re.search(
+        r"(?ms)pub\s+const\s+EMBEDDED_UPDATE_PUBKEY_X963\s*:\s*\[u8;\s*65\]\s*=\s*\[(.*?)\];",
+        updater_rs_text,
+    )
+    if not m:
+        raise RuntimeError("Could not locate EMBEDDED_UPDATE_PUBKEY_X963 in windows/src/updater.rs")
+    hex_bytes = re.findall(r"0x([0-9a-fA-F]{2})", m.group(1))
+    if len(hex_bytes) != 65:
+        raise RuntimeError(f"Expected 65 bytes in EMBEDDED_UPDATE_PUBKEY_X963, found {len(hex_bytes)}")
+    raw = bytes(int(h, 16) for h in hex_bytes)
+    return base64.b64encode(raw).decode("ascii")
+
+
+def parse_macos_pubkey_b64(updater_swift_text: str) -> str:
+    m = re.search(r'updateSigningPublicKeyBase64\s*=\s*"([^"]+)"', updater_swift_text)
+    if not m:
+        raise RuntimeError("Could not locate updateSigningPublicKeyBase64 in app/LauncherUpdater.swift")
+    return m.group(1).strip()
+
+
+def parse_workflow_pubkeys_b64(workflow_text: str) -> list[str]:
+    return [m.group(1).strip() for m in re.finditer(r'--expected-pubkey-b64\s+"([^"]+)"', workflow_text)]
+
+
+def check_update_signing_contract(
+    *,
+    root: pathlib.Path = ROOT,
+    workflow_text: str | None = None,
+    mac_text: str | None = None,
+    win_text: str | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    feed_mod = load_publish_feed_module()
+    expected_b64 = feed_mod.DEFAULT_EXPECTED_PUBKEY_B64.strip()
+    try:
+        x963 = feed_mod.decode_expected_pubkey_b64(expected_b64)
+        if feed_mod.x963_to_spki_pem(x963) != feed_mod.CONTRACT_SPKI_PEM:
+            errors.append("scripts/publish-update-feed.py DEFAULT_EXPECTED_PUBKEY_B64 disagrees with CONTRACT_SPKI_PEM")
+    except Exception as exc:
+        errors.append(f"scripts/publish-update-feed.py contract public key invalid: {exc}")
+
+    mac_src = mac_text if mac_text is not None else (root / "app/LauncherUpdater.swift").read_text(encoding="utf-8")
+    win_src = win_text if win_text is not None else (root / "windows/src/updater.rs").read_text(encoding="utf-8")
+    wf_src = (
+        workflow_text
+        if workflow_text is not None
+        else (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    )
+
+    try:
+        mac_b64 = parse_macos_pubkey_b64(mac_src)
+        if mac_b64 != expected_b64:
+            errors.append(f"app/LauncherUpdater.swift pubkey mismatch: {mac_b64} != {expected_b64}")
+    except Exception as exc:
+        errors.append(str(exc))
+
+    try:
+        win_b64 = parse_windows_pubkey_b64(win_src)
+        if win_b64 != expected_b64:
+            errors.append(f"windows/src/updater.rs pubkey mismatch: {win_b64} != {expected_b64}")
+    except Exception as exc:
+        errors.append(str(exc))
+
+    wf_pubkeys = parse_workflow_pubkeys_b64(wf_src)
+    if len(wf_pubkeys) < 2:
+        errors.append(
+            f".github/workflows/release.yml expected at least 2 --expected-pubkey-b64 flags, found {len(wf_pubkeys)}"
+        )
+    for idx, key_b64 in enumerate(wf_pubkeys, 1):
+        if key_b64 != expected_b64:
+            errors.append(f".github/workflows/release.yml pubkey #{idx} mismatch: {key_b64} != {expected_b64}")
+
+    if "group: release-publish" not in wf_src or "cancel-in-progress: false" not in wf_src:
+        errors.append(".github/workflows/release.yml publish job must set concurrency group 'release-publish' with cancel-in-progress: false")
+    if re.search(r"push\s+--force\s+origin\s+.*refs/heads/update-feed", wf_src):
+        errors.append(".github/workflows/release.yml must not force-push update-feed (use parented commit-tree -p without --force)")
+    if "Refusing to publish unsigned update manifests" not in wf_src:
+        errors.append(".github/workflows/release.yml must fail fast when LUMEN_UPDATE_SIGNING_KEY_PEM is unset on release publishes")
+
+    return errors
+
+
+def verify_signed_manifest_pair(
+    label: str,
+    manifest_bytes: bytes | None,
+    sig_text: str | None,
+    pubkey_pem: str,
+    *,
+    expected_version: str | None = None,
+    min_version: str | None = None,
+    require_mirrors: bool = False,
+) -> list[str]:
+    errors: list[str] = []
+    feed_mod = load_publish_feed_module()
+    if manifest_bytes is None:
+        errors.append(f"{label}: manifest file missing")
+        return errors
+    if sig_text is None or not sig_text.strip():
+        errors.append(f"{label}: detached .sig signature missing")
+        return errors
+    try:
+        feed_mod.verify_bytes(manifest_bytes, sig_text, pubkey_pem)
+    except Exception as exc:
+        errors.append(f"{label}: cryptographic ECDSA P-256 signature verification failed: {exc}")
+        return errors
+
+    try:
+        if require_mirrors:
+            feed_mod.validate_mirrors_bytes(manifest_bytes, label)
+        elif expected_version is not None or min_version is not None:
+            actual_ver = feed_mod.read_manifest_version(manifest_bytes, label)
+            if expected_version is not None:
+                want_ver = feed_mod.parse_semver(expected_version)
+                if actual_ver.normalized != want_ver.normalized:
+                    errors.append(
+                        f"{label}: manifest version '{actual_ver.normalized}' != expected '{want_ver.normalized}'"
+                    )
+            if min_version is not None:
+                floor_ver = feed_mod.parse_semver(min_version)
+                if actual_ver < floor_ver:
+                    errors.append(
+                        f"{label}: manifest version '{actual_ver.normalized}' < expected minimum '{floor_ver.normalized}'"
+                    )
+    except Exception as exc:
+        errors.append(f"{label}: manifest content check failed: {exc}")
+    return errors
 
 
 def read_text(rel: str) -> str:
@@ -177,6 +324,9 @@ def check_preflight(version: str, expected_build: str | None) -> list[str]:
         f"scripts/swift-sources.txt must not include standalone entry/helper files: {overlap_standalone}",
     )
 
+    # 4c. ECDSA P-256 update signing public key parity & release workflow fail-fast/lock checks
+    errors.extend(check_update_signing_contract())
+
     # 5. GA-only public surface synchronization (README, Website, Wiki)
     if not is_prerelease:
         vtag = f"v{version}"
@@ -235,11 +385,87 @@ def check_post_release(version: str) -> list[str]:
         f"Lumen-{version}-win64-setup.exe",
         f"Lumen-{version}-win64-portable.zip",
         "lumen-update.json",
+        "lumen-update.json.sig",
         "lumen-update-windows.json",
+        "lumen-update-windows.json.sig",
         "SHA256SUMS.txt",
     }
     missing_assets = sorted(required_assets - asset_names)
     expect(not missing_assets, f"Release {tag} missing required assets: {missing_assets}")
+
+    # 1b. Cryptographically verify detached .sig signatures on GitHub Release manifests
+    feed_mod = load_publish_feed_module()
+    with tempfile.TemporaryDirectory(prefix="lumen-post-release-verify-") as tmp:
+        tdp = pathlib.Path(tmp)
+        for manifest_name in ("lumen-update.json", "lumen-update-windows.json"):
+            sig_name = f"{manifest_name}.sig"
+            if manifest_name not in asset_names or sig_name not in asset_names:
+                continue
+            rc_m, out_m = run_cmd(
+                ["gh", "release", "download", tag, "-p", manifest_name, "-D", str(tdp), "--clobber"]
+            )
+            rc_s, out_s = run_cmd(
+                ["gh", "release", "download", tag, "-p", sig_name, "-D", str(tdp), "--clobber"]
+            )
+            m_bytes = (tdp / manifest_name).read_bytes() if rc_m == 0 and (tdp / manifest_name).is_file() else None
+            s_text = (
+                (tdp / sig_name).read_text(encoding="utf-8")
+                if rc_s == 0 and (tdp / sig_name).is_file()
+                else None
+            )
+            if rc_m != 0:
+                errors.append(f"Failed to download {manifest_name} from {tag}: {out_m}")
+            if rc_s != 0:
+                errors.append(f"Failed to download {sig_name} from {tag}: {out_s}")
+            if rc_m == 0 and rc_s == 0:
+                errors.extend(
+                    verify_signed_manifest_pair(
+                        f"release:{tag}/{manifest_name}",
+                        m_bytes,
+                        s_text,
+                        feed_mod.CONTRACT_SPKI_PEM,
+                        expected_version=version,
+                    )
+                )
+
+    # 1c. Cryptographically verify live update-feed branch manifests & .sig signatures
+    def fetch_update_feed_bytes(filename: str) -> bytes | None:
+        rc_f, out_f = run_cmd(
+            ["gh", "api", f"repos/Surfire/Lumen/contents/{filename}?ref=update-feed", "--jq", ".content"]
+        )
+        if rc_f != 0 or not out_f.strip():
+            return None
+        try:
+            return base64.b64decode(out_f)
+        except Exception:
+            return None
+
+    feed_checks: list[tuple[str, bool, str | None]] = [
+        ("macos-prerelease.json", False, version),
+        ("windows-prerelease.json", False, version),
+        ("mirrors.json", True, None),
+    ]
+    if not is_prerelease:
+        feed_checks.extend(
+            [
+                ("macos-stable.json", False, version),
+                ("windows-stable.json", False, version),
+            ]
+        )
+    for fname, is_mirrors, floor_ver in feed_checks:
+        f_bytes = fetch_update_feed_bytes(fname)
+        sig_bytes = fetch_update_feed_bytes(f"{fname}.sig")
+        sig_text = sig_bytes.decode("utf-8", errors="replace") if sig_bytes is not None else None
+        errors.extend(
+            verify_signed_manifest_pair(
+                f"update-feed/{fname}",
+                f_bytes,
+                sig_text,
+                feed_mod.CONTRACT_SPKI_PEM,
+                min_version=floor_ver,
+                require_mirrors=is_mirrors,
+            )
+        )
 
     # 2. Download SHA256SUMS.txt and verify Homebrew + Winget SHA-256 (GA only)
     rc, sums_text = run_cmd(["gh", "release", "download", tag, "-p", "SHA256SUMS.txt", "-O", "-"])
@@ -310,6 +536,61 @@ def check_post_release(version: str) -> list[str]:
     return errors
 
 
+def run_self_test() -> int:
+    feed_mod = load_publish_feed_module()
+
+    # 1. Repository contract parity must pass cleanly.
+    repo_errs = check_update_signing_contract()
+    assert not repo_errs, f"Repository update signing contract check failed: {repo_errs}"
+
+    # 2. Contract mismatch / force-push / missing fail-fast must be caught.
+    bad_wf = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8").replace(
+        "Refusing to publish unsigned update manifests", "skipping silently"
+    )
+    bad_errs = check_update_signing_contract(workflow_text=bad_wf)
+    assert any("fail fast" in e for e in bad_errs), f"Expected fail-fast error, got {bad_errs}"
+
+    bad_mac = (ROOT / "app/LauncherUpdater.swift").read_text(encoding="utf-8").replace(
+        feed_mod.DEFAULT_EXPECTED_PUBKEY_B64, "A" * 88
+    )
+    mac_errs = check_update_signing_contract(mac_text=bad_mac)
+    assert any("LauncherUpdater.swift pubkey mismatch" in e for e in mac_errs), f"Expected mac pubkey mismatch, got {mac_errs}"
+
+    # 3. Ephemeral ECDSA P-256 signature verification matrix: missing sig, tampered/bad sig, valid sig.
+    with tempfile.TemporaryDirectory(prefix="lumen-readiness-selftest-") as tmp:
+        tdp = pathlib.Path(tmp)
+        key_good = tdp / "good.pem"
+        key_other = tdp / "other.pem"
+        feed_mod._run_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key_good)])
+        feed_mod._run_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(key_other)])
+        _, pub_good = feed_mod.derive_p256_pubkey(key_good)
+        _, pub_other = feed_mod.derive_p256_pubkey(key_other)
+
+        manifest = json.dumps({"version": "0.12.0", "build": "77"}).encode("utf-8") + b"\n"
+        good_sig = feed_mod.sign_bytes(manifest, key_good, pub_good)
+        other_sig = feed_mod.sign_bytes(manifest, key_other, pub_other)
+
+        # 3a. Missing signature -> fails
+        missing_errs = verify_signed_manifest_pair("missing-sig", manifest, None, pub_good, expected_version="0.12.0")
+        assert any("signature missing" in e for e in missing_errs), f"Expected missing-sig failure, got {missing_errs}"
+
+        # 3b. Tampered payload / wrong-key signature -> fails
+        tampered = manifest.replace(b"0.12.0", b"0.12.1")
+        tampered_errs = verify_signed_manifest_pair("tampered", tampered, good_sig, pub_good, expected_version="0.12.1")
+        assert any("cryptographic ECDSA P-256" in e for e in tampered_errs), f"Expected tampered failure, got {tampered_errs}"
+        wrong_key_errs = verify_signed_manifest_pair("wrong-key", manifest, other_sig, pub_good, expected_version="0.12.0")
+        assert any("cryptographic ECDSA P-256" in e for e in wrong_key_errs), f"Expected wrong-key failure, got {wrong_key_errs}"
+
+        # 3c. Good signature + matching version -> passes; version mismatch -> fails
+        ok_errs = verify_signed_manifest_pair("good", manifest, good_sig, pub_good, expected_version="0.12.0")
+        assert not ok_errs, f"Expected good signature to pass, got {ok_errs}"
+        ver_errs = verify_signed_manifest_pair("bad-ver", manifest, good_sig, pub_good, expected_version="0.13.0")
+        assert any("manifest version" in e for e in ver_errs), f"Expected version mismatch, got {ver_errs}"
+
+    print("OK: check-release-readiness.py self-test passed (contract parity + missing/bad/good ECDSA P-256 cases).")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify Lumen release readiness and post-release sync.")
     parser.add_argument("--version", help="Expected semantic version (defaults to Cargo.toml package version)")
@@ -317,9 +598,17 @@ def main() -> int:
     parser.add_argument(
         "--post-release",
         action="store_true",
-        help="Also verify live GitHub Release assets, Homebrew tap, Winget SHA-256, GitHub Pages, and GitHub Wiki sync",
+        help="Also verify live GitHub Release assets, cryptographic .sig signatures, update-feed branch, Homebrew tap, Winget SHA-256, GitHub Pages, and GitHub Wiki sync",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run local unit self-tests for update signing contract parity and missing/bad/good ECDSA P-256 verification",
     )
     args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
 
     version = args.version or parse_cargo_pkg_version("Cargo.toml")
     if not SEMVER_RE.match(version):

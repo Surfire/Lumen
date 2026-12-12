@@ -1543,6 +1543,11 @@ final class CoreSearchLane {
             if case .rpc(let request, _) = job { return request.mode }
             return nil
         }
+
+        var op: String? {
+            if case .rpc(let request, _) = job { return request.op }
+            return nil
+        }
     }
 
     let worker: CoreSearchWorker
@@ -1561,7 +1566,11 @@ final class CoreSearchLane {
         let pending = Pending(job: .rpc(request, complete), explicit: explicit, discardable: !explicit)
         if explicit { queued.insert(pending, at: 0) }
         else {
-            if let mode = request.mode { queued.removeAll { $0.mode == mode } }
+            if let mode = request.mode {
+                queued.removeAll { $0.mode == mode || (mode == "name" && $0.op == "recent") }
+            } else if request.op == "recent" {
+                queued.removeAll { $0.op == "recent" }
+            }
             queued.append(pending)
         }
         sendNext()
@@ -1687,7 +1696,7 @@ final class CoreSearchConnection {
     func warm() { nameLane.warm() }
 
     func enqueue(_ request: SearchRequest, explicit: Bool = false, complete: @escaping ServeCompletion) {
-        let target = request.mode == "name" ? nameLane : textLane
+        let target = (request.op == "recent" || request.mode == "name") ? nameLane : textLane
         target.enqueue(request, explicit: explicit, complete: complete)
     }
 

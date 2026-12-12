@@ -2230,6 +2230,12 @@ impl EngineHandle {
         session.recent_files(limit).unwrap_or_default()
     }
 
+    pub fn recent_files_if_ready(&self, limit: usize) -> Option<Vec<Hit>> {
+        let mut guard = self.session.try_lock().ok()?;
+        let session = guard.as_mut()?;
+        session.recent_files_if_ready(limit).ok().flatten()
+    }
+
     /// Runs `Mode::Text` / SQLite lexical search on a dedicated read-only `SearchSession`
     /// opened without `NameFast` (`open_with_names(..., false)`), so background Lane 2 queries
     /// never contend on `self.session` locked by Lane 1 keystrokes.

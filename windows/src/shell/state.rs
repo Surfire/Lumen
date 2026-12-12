@@ -88,6 +88,7 @@ pub struct HostCore {
     pub(super) context_stripped_in_show: bool,
     pub(super) dialog_dismissed_in_show: bool,
     pub(super) cold_selection_retried_in_show: bool,
+    pub(super) recent_files_pending_in_show: bool,
 }
 
 impl HostCore {
@@ -287,6 +288,7 @@ impl HostCore {
             context_stripped_in_show: false,
             dialog_dismissed_in_show: false,
             cold_selection_retried_in_show: false,
+            recent_files_pending_in_show: false,
         };
         if !core.settings.onboarding_completed
             && (core.engine.cached_status().total_items > 0
@@ -817,18 +819,23 @@ impl HostCore {
         self.context_stripped_in_show = false;
         self.dialog_dismissed_in_show = false;
         self.cold_selection_retried_in_show = false;
+        self.recent_files_pending_in_show = false;
         self.last_foreground_hwnd = foreground_hwnd;
         self.captured_context = immediate_context;
         self.ai_card_open = false;
         self.script_card_open = false;
         self.active_dialog = None;
         self.quick_switch_folders.clear();
-        self.refresh_results();
+        self.refresh_results_with_options(false, true);
         self.pending_force_query_sync.store(true, Ordering::Release);
         (
             self.show_generation,
             vec![self.state_update_effect(), HostEffect::ResizePanel],
         )
+    }
+
+    pub fn recent_files_pending_in_show(&self) -> bool {
+        self.recent_files_pending_in_show
     }
 
     /// Merges asynchronous foreground selection / Explorer / Quick Switch probe results for
@@ -839,6 +846,7 @@ impl HostCore {
         captured_context: Option<CapturedContext>,
         active_dialog: Option<DialogContext>,
         explorer_folders: Vec<QuickSwitchFolder>,
+        recent_files: Option<Vec<lumen::Hit>>,
     ) -> Vec<HostEffect> {
         if generation != self.show_generation {
             return Vec::new();
@@ -860,10 +868,20 @@ impl HostCore {
                 changed = true;
             }
         }
+        let apply_recent = recent_files.as_deref().filter(|hits| {
+            !hits.is_empty()
+                && self.settings.show_recent_files
+                && self.active_dialog.is_none()
+                && self.query.trim().is_empty()
+                && self.scope_stack.is_empty()
+        });
+        if apply_recent.is_some() {
+            changed = true;
+        }
         if !changed {
             return Vec::new();
         }
-        self.refresh_results();
+        self.refresh_results_with_recent(false, true, apply_recent);
         vec![self.state_update_effect(), HostEffect::ResizePanel]
     }
 

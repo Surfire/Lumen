@@ -137,6 +137,7 @@ pub(super) enum ShowProbeJob {
         foreground_hwnd: isize,
         selection_enabled: bool,
         tracker: Arc<Mutex<ClipboardTracker>>,
+        recent_files_engine: Option<EngineHandle>,
     },
     ColdRetryForAi {
         generation: u64,
@@ -155,6 +156,7 @@ pub(super) enum ShowProbeResult {
         captured_context: Option<CapturedContext>,
         active_dialog: Option<DialogContext>,
         explorer_folders: Vec<QuickSwitchFolder>,
+        recent_files: Option<Vec<lumen::Hit>>,
     },
     ColdRetryForAi {
         generation: u64,
@@ -1501,13 +1503,17 @@ impl ShellRuntime {
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.set_normal_memory_target();
         }
-        let (show_generation, selection_enabled, tracker_handle, effects) = {
+        let (show_generation, selection_enabled, tracker_handle, recent_files_engine, effects) = {
             let mut core = self.core.borrow_mut();
             let (show_gen, effects) = core.prepare_for_instant_show(prev_isize, None);
+            let recent_files_engine = core
+                .recent_files_pending_in_show()
+                .then(|| core.engine().clone());
             (
                 show_gen,
                 core.settings().selection_enabled,
                 core.clipboard_tracker_handle(),
+                recent_files_engine,
                 effects,
             )
         };
@@ -1531,6 +1537,7 @@ impl ShellRuntime {
             foreground_hwnd: prev_isize,
             selection_enabled,
             tracker: tracker_handle,
+            recent_files_engine,
         });
 
         if self.core.borrow().settings().bookmarks_enabled
@@ -2181,11 +2188,13 @@ impl ShellRuntime {
                     captured_context,
                     active_dialog,
                     explorer_folders,
+                    recent_files,
                 } => self.core.borrow_mut().apply_async_show_probe(
                     generation,
                     captured_context,
                     active_dialog,
                     explorer_folders,
+                    recent_files,
                 ),
                 ShowProbeResult::ColdRetryForAi {
                     generation,

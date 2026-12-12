@@ -783,6 +783,15 @@ impl HostCore {
         cached_icons_only: bool,
         fast_lane_only: bool,
     ) {
+        self.refresh_results_with_recent(cached_icons_only, fast_lane_only, None);
+    }
+
+    pub(super) fn refresh_results_with_recent(
+        &mut self,
+        cached_icons_only: bool,
+        fast_lane_only: bool,
+        preloaded_recent: Option<&[lumen::Hit]>,
+    ) {
         let state = QueryState {
             query: self.query.clone(),
             scope_stack: self.scope_stack.clone(),
@@ -813,12 +822,26 @@ impl HostCore {
             },
         );
 
+        self.recent_files_pending_in_show = false;
         if self.settings.show_recent_files
             && self.active_dialog.is_none()
             && self.query.trim().is_empty()
             && self.scope_stack.is_empty()
         {
-            for hit in self.engine.recent_files(5) {
+            let recent_hits = if let Some(hits) = preloaded_recent {
+                hits.to_vec()
+            } else if fast_lane_only {
+                match self.engine.recent_files_if_ready(5) {
+                    Some(hits) => hits,
+                    None => {
+                        self.recent_files_pending_in_show = true;
+                        Vec::new()
+                    }
+                }
+            } else {
+                self.engine.recent_files(5)
+            };
+            for hit in recent_hits {
                 if rows
                     .iter()
                     .any(|r| r.path.as_deref() == Some(hit.path.as_str()))

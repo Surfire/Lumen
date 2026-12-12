@@ -176,9 +176,9 @@ export interface SettingsSnapshot {
 /** Messages sent from WebView2 UI -> Native Rust host (`UiToHost`). */
 export type UiToHost =
   | { type: "ready" }
-  | { type: "query_changed"; query: string; scope_stack?: ScopeBreadcrumb[]; mode?: string | null }
+  | { type: "query_changed"; query: string; scope_stack?: ScopeBreadcrumb[]; mode?: string | null; query_gen?: number }
   | { type: "move_selection"; delta: number }
-  | { type: "activate"; index: number; alternate?: boolean }
+  | { type: "activate"; index: number; alternate?: boolean; expected_id?: string | null; results_gen?: number | null }
   | { type: "toggle_context_menu" }
   | { type: "run_context_action"; action_id: string; path: string }
   | { type: "run_quick_action"; action_id: string }
@@ -278,11 +278,11 @@ export type UiToHost =
   | { type: "request_content_scope_preview"; scope: IndexScopeView }
   | { type: "submit_script_argument"; script_id: string; argument: string }
   | { type: "open_snippets_with_prefill"; content: string }
-  | { type: "open_context_menu_at"; index: number }
+  | { type: "open_context_menu_at"; index: number; expected_id?: string | null; results_gen?: number | null }
   | { type: "floating_preview_ready" }
   | { type: "start_panel_drag" }
   | { type: "reset_panel_position" }
-  | { type: "start_file_drag"; index: number }
+  | { type: "start_file_drag"; index: number; expected_id?: string | null; results_gen?: number | null }
   | {
       type: "save_custom_quicklink";
       id?: string | null;
@@ -339,6 +339,9 @@ export type HostToUi =
       clipboard_migration_pending?: boolean;
       backdrop_active?: boolean;
       show_onboarding?: boolean;
+      query_gen?: number;
+      results_gen?: number;
+      force_query_sync?: boolean;
     }
   | {
       type: "results_update";
@@ -349,6 +352,9 @@ export type HostToUi =
       panel_mode: string;
       show_onboarding?: boolean;
       clipboard_items?: ClipboardItemView[];
+      query_gen?: number;
+      results_gen?: number;
+      force_query_sync?: boolean;
     }
   | { type: "inline_preview_update"; state: PreviewUiState }
   | {

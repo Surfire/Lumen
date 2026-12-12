@@ -52,6 +52,9 @@ pub struct HostCore {
     pub(super) active_dialog: Option<DialogContext>,
     pub(super) quick_switch_folders: Vec<QuickSwitchFolder>,
     pub(super) search_gen: Arc<AtomicU64>,
+    pub(super) client_query_gen: u64,
+    pub(super) results_gen: u64,
+    pub(super) pending_force_query_sync: AtomicBool,
     pub(super) preview_render_gen: Arc<AtomicU64>,
     pub(super) preview_hydration_gen: u64,
     pub(super) preview_hydration_cancel: Arc<AtomicBool>,
@@ -245,6 +248,9 @@ impl HostCore {
             active_dialog: None,
             quick_switch_folders: Vec::new(),
             search_gen: Arc::new(AtomicU64::new(0)),
+            client_query_gen: 0,
+            results_gen: 0,
+            pending_force_query_sync: AtomicBool::new(false),
             preview_render_gen: Arc::new(AtomicU64::new(0)),
             preview_hydration_gen: 0,
             preview_hydration_cancel: Arc::new(AtomicBool::new(false)),
@@ -515,6 +521,32 @@ impl HostCore {
 
     pub(super) fn next_search_gen(&self) -> u64 {
         self.search_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub(super) fn bump_results_gen(&mut self) -> u64 {
+        self.results_gen = self.results_gen.wrapping_add(1).max(1);
+        self.results_gen
+    }
+
+    pub(super) fn resolve_target_row_index(
+        &self,
+        index: usize,
+        expected_id: Option<&str>,
+        results_gen: Option<u64>,
+    ) -> Option<usize> {
+        if let Some(id) = expected_id {
+            if self.results.get(index).is_some_and(|row| row.id == id) {
+                return Some(index);
+            }
+            return self.results.iter().position(|row| row.id == id);
+        }
+        if let Some(expected_gen) = results_gen
+            && expected_gen > 0
+            && expected_gen != self.results_gen
+        {
+            return None;
+        }
+        (index < self.results.len()).then_some(index)
     }
 
     pub(super) fn next_preview_render_gen(&self) -> u64 {
@@ -792,6 +824,7 @@ impl HostCore {
         self.active_dialog = None;
         self.quick_switch_folders.clear();
         self.refresh_results();
+        self.pending_force_query_sync.store(true, Ordering::Release);
         (
             self.show_generation,
             vec![self.state_update_effect(), HostEffect::ResizePanel],
@@ -889,6 +922,7 @@ impl HostCore {
             Vec::new()
         };
         self.refresh_results();
+        self.pending_force_query_sync.store(true, Ordering::Release);
         vec![self.state_update_effect(), HostEffect::ResizePanel]
     }
 
@@ -1136,6 +1170,9 @@ impl HostCore {
             panel_mode: panel_mode.to_string(),
             show_onboarding: self.should_show_onboarding(),
             clipboard_items,
+            query_gen: self.client_query_gen,
+            results_gen: self.results_gen,
+            force_query_sync: false,
         }
     }
 
@@ -1144,6 +1181,7 @@ impl HostCore {
     }
 
     pub fn state_update_message(&self) -> HostToUi {
+        let force_query_sync = self.pending_force_query_sync.swap(false, Ordering::AcqRel);
         let (panel_mode, clipboard_items) = self.resolve_panel_mode_and_clipboard_items();
         let is_zh = self.is_zh();
         let results = self.clone_results_with_virtual_icons();
@@ -1168,6 +1206,9 @@ impl HostCore {
             clipboard_migration_pending: self.settings.clipboard_migration_pending,
             backdrop_active: self.backdrop_active,
             show_onboarding: self.should_show_onboarding(),
+            query_gen: self.client_query_gen,
+            results_gen: self.results_gen,
+            force_query_sync,
         }
     }
 

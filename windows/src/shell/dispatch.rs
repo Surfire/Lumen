@@ -6,6 +6,9 @@ impl HostCore {
     pub fn handle_ui_message(&mut self, msg: UiToHost) -> Vec<HostEffect> {
         match msg {
             UiToHost::Ready => {
+                self.client_query_gen = 0;
+                self.pending_force_query_sync
+                    .store(false, Ordering::Release);
                 self.refresh_results();
                 vec![self.state_update_effect(), HostEffect::ResizePanel]
             }
@@ -13,11 +16,21 @@ impl HostCore {
                 query,
                 scope_stack,
                 mode,
-            } => self.handle_query_changed(query, scope_stack, mode),
+                query_gen,
+            } => self.handle_query_changed(query, scope_stack, mode, query_gen),
             UiToHost::MoveSelection { delta } => self.handle_move_selection(delta),
-            UiToHost::Activate { index, alternate } => self.handle_activate(index, alternate),
+            UiToHost::Activate {
+                index,
+                alternate,
+                expected_id,
+                results_gen,
+            } => self.handle_activate(index, alternate, expected_id, results_gen),
             UiToHost::ToggleContextMenu => self.handle_toggle_context_menu(),
-            UiToHost::OpenContextMenuAt { index } => self.handle_open_context_menu_at(index),
+            UiToHost::OpenContextMenuAt {
+                index,
+                expected_id,
+                results_gen,
+            } => self.handle_open_context_menu_at(index, expected_id, results_gen),
             UiToHost::RunContextAction { action_id, path } => {
                 self.handle_run_context_action(action_id, path)
             }
@@ -856,7 +869,11 @@ impl HostCore {
             } => self.handle_submit_script_argument(&script_id, argument),
             UiToHost::StartPanelDrag => vec![HostEffect::StartPanelDrag],
             UiToHost::ResetPanelPosition => vec![HostEffect::ResetPanelPosition],
-            UiToHost::StartFileDrag { index } => self.handle_start_file_drag(index),
+            UiToHost::StartFileDrag {
+                index,
+                expected_id,
+                results_gen,
+            } => self.handle_start_file_drag(index, expected_id, results_gen),
             UiToHost::SaveCustomQuicklink {
                 id,
                 name,
@@ -1238,7 +1255,16 @@ impl HostCore {
         query: String,
         scope_stack: Vec<ScopeBreadcrumb>,
         mode: Option<String>,
+        query_gen: u64,
     ) -> Vec<HostEffect> {
+        if query_gen > 0 && query_gen < self.client_query_gen {
+            return Vec::new();
+        }
+        if query_gen > 0 {
+            self.client_query_gen = query_gen;
+        }
+        self.pending_force_query_sync
+            .store(false, Ordering::Release);
         self.query = query;
         self.scope_stack = scope_stack;
         self.mode = mode;
@@ -1347,9 +1373,16 @@ impl HostCore {
                         row.icon_data_uri = existing.icon_data_uri.clone();
                     }
                 }
+                let prev_selected_id = self.results.get(self.selected_index).map(|r| r.id.clone());
                 self.results = rows;
+                self.bump_results_gen();
                 if self.results.is_empty() {
                     self.selected_index = 0;
+                } else if self.selected_index > 0
+                    && let Some(prev_id) = prev_selected_id
+                    && let Some(relocated) = self.results.iter().position(|r| r.id == prev_id)
+                {
+                    self.selected_index = relocated;
                 } else if self.selected_index >= self.results.len() {
                     self.selected_index = self.results.len() - 1;
                 }
@@ -1431,8 +1464,20 @@ impl HostCore {
         effects
     }
 
-    pub(super) fn handle_activate(&mut self, index: usize, alternate: bool) -> Vec<HostEffect> {
-        let Some(row) = self.results.get(index).cloned() else {
+    pub(super) fn handle_activate(
+        &mut self,
+        index: usize,
+        alternate: bool,
+        expected_id: Option<String>,
+        results_gen: Option<u64>,
+    ) -> Vec<HostEffect> {
+        let Some(resolved_index) =
+            self.resolve_target_row_index(index, expected_id.as_deref(), results_gen)
+        else {
+            return Vec::new();
+        };
+        self.selected_index = resolved_index;
+        let Some(row) = self.results.get(resolved_index).cloned() else {
             return Vec::new();
         };
 
@@ -1513,8 +1558,18 @@ impl HostCore {
         self.open_context_menu_for_index(self.selected_index)
     }
 
-    pub(super) fn handle_open_context_menu_at(&mut self, index: usize) -> Vec<HostEffect> {
-        self.open_context_menu_for_index(index)
+    pub(super) fn handle_open_context_menu_at(
+        &mut self,
+        index: usize,
+        expected_id: Option<String>,
+        results_gen: Option<u64>,
+    ) -> Vec<HostEffect> {
+        let Some(resolved_index) =
+            self.resolve_target_row_index(index, expected_id.as_deref(), results_gen)
+        else {
+            return Vec::new();
+        };
+        self.open_context_menu_for_index(resolved_index)
     }
 
     pub(super) fn open_context_menu_for_index(&mut self, index: usize) -> Vec<HostEffect> {
@@ -1980,6 +2035,7 @@ impl HostCore {
         if let Some(async_effect) = self.build_schedule_async_search_effect(search_gen) {
             effects.push(async_effect);
         }
+        self.pending_force_query_sync.store(true, Ordering::Release);
         effects.push(self.state_update_effect());
         effects.push(HostEffect::ResizePanel);
         effects
@@ -1997,6 +2053,7 @@ impl HostCore {
         if let Some(async_effect) = self.build_schedule_async_search_effect(search_gen) {
             effects.push(async_effect);
         }
+        self.pending_force_query_sync.store(true, Ordering::Release);
         effects.push(self.state_update_effect());
         effects.push(HostEffect::ResizePanel);
         effects

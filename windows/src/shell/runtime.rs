@@ -3629,15 +3629,10 @@ fn handle_main_message(
                 CMD_TRAY_SHOW => runtime.show_panel(),
                 CMD_TRAY_TRANSLATE => {
                     runtime.show_panel();
-                    let effects =
-                        runtime
-                            .core
-                            .borrow_mut()
-                            .handle_ui_message(UiToHost::QueryChanged {
-                                query: "tr ".to_string(),
-                                scope_stack: Vec::new(),
-                                mode: None,
-                            });
+                    let effects = runtime
+                        .core
+                        .borrow_mut()
+                        .fill_query_from_host("tr ".to_string());
                     runtime.execute_effects(effects);
                 }
                 CMD_TRAY_SETTINGS => runtime.open_settings_window(None),

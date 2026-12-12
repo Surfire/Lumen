@@ -393,6 +393,12 @@ impl HostCore {
         self.apply_action_outcome(execute_action_localized(action_id, path, self.is_zh()))
     }
 
+    pub fn fill_query_from_host(&mut self, query: String) -> Vec<HostEffect> {
+        self.scope_stack.clear();
+        self.mode = None;
+        self.apply_action_outcome(Ok(ActionOutcome::FillQuery(query)))
+    }
+
     pub(super) fn apply_action_outcome(
         &mut self,
         outcome: Result<ActionOutcome>,
@@ -418,6 +424,7 @@ impl HostCore {
                 if let Some(async_effect) = self.build_schedule_async_search_effect(search_gen) {
                     effects.push(async_effect);
                 }
+                self.pending_force_query_sync.store(true, Ordering::Release);
                 effects.push(self.state_update_effect());
                 effects.push(HostEffect::ResizePanel);
                 effects
@@ -913,6 +920,7 @@ impl HostCore {
         }
 
         self.results = rows;
+        self.bump_results_gen();
         if self.results.is_empty() {
             self.selected_index = 0;
         } else if self.selected_index >= self.results.len() {
@@ -1124,8 +1132,18 @@ impl HostCore {
         }
     }
 
-    pub(super) fn handle_start_file_drag(&self, index: usize) -> Vec<HostEffect> {
-        let Some(row) = self.results.get(index) else {
+    pub(super) fn handle_start_file_drag(
+        &self,
+        index: usize,
+        expected_id: Option<String>,
+        results_gen: Option<u64>,
+    ) -> Vec<HostEffect> {
+        let Some(resolved_index) =
+            self.resolve_target_row_index(index, expected_id.as_deref(), results_gen)
+        else {
+            return Vec::new();
+        };
+        let Some(row) = self.results.get(resolved_index) else {
             return Vec::new();
         };
         if row.kind != ResultKind::File {
@@ -1242,6 +1260,8 @@ impl HostCore {
         self.mode = None;
         self.selected_index = 0;
         self.results.clear();
+        self.bump_results_gen();
+        self.pending_force_query_sync.store(true, Ordering::Release);
         self.captured_context = None;
         self.overlay = OverlayState::None;
         self.context_items.clear();

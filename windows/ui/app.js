@@ -192,6 +192,8 @@
     contextSelectedIndex: 0,
     localQuickSwitchIndex: 0,
     navigatedSelection: false,
+    resultsGen: 0,
+    selectedRowId: null,
     showOnboarding: false,
     onboardingStep: 0,
     onboardingDocs: true,
@@ -203,7 +205,8 @@
 
   let isComposing = false;
   let lastSentQuery = "";
-  const pendingQueries = [];
+  let clientQueryGen = 0;
+  let lastAckedQueryGen = 0;
   let toastTimer = null;
   let currentIframeUrl = "";
   let iframePendingRevealUrl = "";
@@ -1433,12 +1436,8 @@
           postToHost({ type: "pop_folder_scope" });
         } else {
           const nextStack = state.scopeStack.slice(0, idx + 1);
-          postToHost({
-            type: "query_changed",
-            query: dom.searchInput.value,
-            scope_stack: nextStack,
-            mode: null,
-          });
+          state.scopeStack = nextStack;
+          emitQueryChanged({ force: true });
         }
         dom.searchInput.focus();
       });
@@ -1947,6 +1946,7 @@
         const delta = index - state.selectedIndex;
         if (delta !== 0) {
           state.selectedIndex = index;
+          syncSelectedRowId();
           updateSelectedRowHighlight();
           renderHeaderControls();
           postToHost({ type: "move_selection", delta });
@@ -1977,6 +1977,8 @@
       }
       pendingRowDrag = {
         index,
+        expectedId: row && row.id != null ? String(row.id) : null,
+        resultsGen: state.resultsGen,
         startX: ev.clientX,
         startY: ev.clientY,
       };
@@ -2010,6 +2012,7 @@
       const delta = index - state.selectedIndex;
       if (delta !== 0) {
         state.selectedIndex = index;
+        syncSelectedRowId();
         updateSelectedRowHighlight();
         renderHeaderControls();
         renderClipboardDetailPane();
@@ -2019,13 +2022,19 @@
 
     el.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
-      if (isQuickSwitchSynth) return;
+      if (isQuickSwitchSynth || hasPendingQueryAck()) return;
       state.navigatedSelection = true;
       state.selectedIndex = index;
+      syncSelectedRowId();
       updateSelectedRowHighlight();
       renderHeaderControls();
       renderClipboardDetailPane();
-      postToHost({ type: "open_context_menu_at", index });
+      postToHost({
+        type: "open_context_menu_at",
+        index,
+        expected_id: row && row.id != null ? String(row.id) : null,
+        results_gen: state.resultsGen,
+      });
     });
 
     el.addEventListener("dblclick", (ev) => {
@@ -2042,7 +2051,7 @@
         postToHost({ type: "quick_switch_select", path: row.path, is_dir: true });
         return;
       }
-      postToHost({ type: "activate", index, alternate: false });
+      postActivateRow(index, false);
     });
 
     return el;
@@ -3691,36 +3700,159 @@
     }, 2600);
   }
 
-  function syncQueryFromHost(hostQuery) {
+  function syncSelectedRowId() {
+    const row = state.results[state.selectedIndex];
+    state.selectedRowId = row && row.id != null ? String(row.id) : null;
+  }
+
+  function hasPendingQueryAck() {
+    return clientQueryGen > lastAckedQueryGen;
+  }
+
+  function postActivateRow(index, alternate) {
+    if (hasPendingQueryAck()) {
+      return false;
+    }
+    const row = state.results[index];
+    if (!row) {
+      return false;
+    }
+    postToHost({
+      type: "activate",
+      index,
+      alternate: Boolean(alternate),
+      expected_id: row.id != null ? String(row.id) : null,
+      results_gen: state.resultsGen,
+    });
+    return true;
+  }
+
+  function scopeStackMatches(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if ((a[i] && a[i].path) !== (b[i] && b[i].path)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function applyAmbientStateFields(msg) {
+    state.overlay = msg.overlay || { type: "none" };
+    state.fileDialogBanner = msg.file_dialog_banner || null;
+    state.quickSwitchFolders = Array.isArray(msg.quick_switch_folders) ? msg.quick_switch_folders : [];
+    state.hotkeyStatus = msg.hotkey_status || state.hotkeyStatus;
+    state.defaultFileAction = msg.default_file_action || "open";
+    state.darkMode = typeof msg.dark_mode === "boolean" ? msg.dark_mode : null;
+    state.themeMode = msg.theme_mode || state.themeMode || "system";
+    state.backdropActive = Boolean(msg.backdrop_active);
+    state.locale = msg.locale || state.locale;
+    state.indexStatus = msg.index_status || state.indexStatus;
+    state.capturedContext = msg.captured_context || null;
+    state.pinnedSnippets = Array.isArray(msg.pinned_snippets) ? msg.pinned_snippets : [];
+    state.clipboardMigrationPending = Boolean(msg.clipboard_migration_pending);
+    if (typeof msg.show_onboarding === "boolean") {
+      state.showOnboarding =
+        Boolean(msg.show_onboarding) &&
+        !dom.searchInput.value.trim() &&
+        state.scopeStack.length === 0;
+    }
+    if (state.overlay.type !== "context_menu") {
+      state.contextMenuOpen = false;
+    }
+    if (state.overlay.type !== "inline_preview") {
+      state.inlinePreview = { type: "hidden" };
+    }
+  }
+
+  function syncQueryFromHost(hostQuery, forceSync = false) {
     const q = String(hostQuery || "");
-    if (q === "" && dom.searchInput.value !== "") {
-      pendingQueries.length = 0;
-      dom.searchInput.value = "";
-      lastSentQuery = "";
-      state.navigatedSelection = false;
+    if (!forceSync) {
       return;
     }
-
-    const echoIdx = pendingQueries.indexOf(q);
-    if (echoIdx !== -1) {
-      pendingQueries.splice(0, echoIdx + 1);
-      if (pendingQueries.length > 0) {
-        return;
+    dom.searchInput.value = q;
+    lastSentQuery = q;
+    state.navigatedSelection = false;
+    if (q.length > 0) {
+      dom.searchInput.focus();
+      if (typeof dom.searchInput.setSelectionRange === "function") {
+        dom.searchInput.setSelectionRange(q.length, q.length);
       }
-    } else {
-      pendingQueries.length = 0;
+    }
+  }
+
+  function applyAcceptedQueryPayload(msg, forceSync) {
+    const prevQuery = state.query;
+    const prevScopeStack = state.scopeStack;
+    const q = String(msg.query || "");
+    const nextScopeStack = Array.isArray(msg.scope_stack) ? msg.scope_stack : [];
+    const nextResults = Array.isArray(msg.results) ? msg.results : [];
+    const msgQueryGen = typeof msg.query_gen === "number" ? msg.query_gen : 0;
+    const msgResultsGen = typeof msg.results_gen === "number" ? msg.results_gen : 0;
+    const sameActiveQuery =
+      !forceSync && q === prevQuery && scopeStackMatches(prevScopeStack, nextScopeStack);
+
+    state.query = q;
+    state.scopeStack = nextScopeStack;
+    state.results = nextResults;
+    state.panelMode = msg.panel_mode || "search";
+    state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
+    state.showOnboarding = Boolean(msg.show_onboarding);
+
+    if (forceSync) {
+      clientQueryGen = Math.max(clientQueryGen, msgQueryGen);
+      lastAckedQueryGen = Math.max(lastAckedQueryGen, msgQueryGen, clientQueryGen);
+    } else if (msgQueryGen > 0) {
+      lastAckedQueryGen = Math.max(lastAckedQueryGen, msgQueryGen);
+    }
+    if (msgResultsGen > 0) {
+      state.resultsGen = msgResultsGen;
     }
 
-    if (!isComposing && dom.searchInput.value !== q) {
-      dom.searchInput.value = q;
-      lastSentQuery = q;
+    if (forceSync || state.query !== prevQuery) {
+      dom.resultsPane.scrollTop = 0;
+    }
+    if (forceSync || !sameActiveQuery || state.results.length === 0) {
       state.navigatedSelection = false;
-      if (q.length > 0) {
-        dom.searchInput.focus();
-        if (typeof dom.searchInput.setSelectionRange === "function") {
-          dom.searchInput.setSelectionRange(q.length, q.length);
-        }
+      state.multiSelectAnchorIndex = -1;
+    }
+
+    const hostSelectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
+    if (
+      sameActiveQuery &&
+      state.navigatedSelection &&
+      state.selectedRowId &&
+      state.results.length > 0
+    ) {
+      const relocatedIdx = state.results.findIndex(
+        (r) => r && String(r.id) === state.selectedRowId
+      );
+      if (relocatedIdx >= 0) {
+        state.selectedIndex = relocatedIdx;
+      } else {
+        state.selectedIndex = Math.max(0, Math.min(state.results.length - 1, hostSelectedIndex));
       }
+    } else {
+      state.selectedIndex =
+        state.results.length > 0
+          ? Math.max(0, Math.min(state.results.length - 1, hostSelectedIndex))
+          : 0;
+    }
+    syncSelectedRowId();
+
+    if (
+      state.query === "" &&
+      state.scopeStack.length === 0 &&
+      state.results.length === 0 &&
+      !state.capturedContext
+    ) {
+      state.selectedFilePaths = [];
+    }
+
+    if (forceSync) {
+      syncQueryFromHost(q, true);
     }
   }
 
@@ -3777,94 +3909,58 @@
 
     switch (msg.type) {
       case "state_update": {
-        const prevQuery = state.query;
-        const prevScopeLen = state.scopeStack.length;
-        state.query = String(msg.query || "");
-        state.scopeStack = Array.isArray(msg.scope_stack) ? msg.scope_stack : [];
-        state.results = Array.isArray(msg.results) ? msg.results : [];
-        if (state.query !== prevQuery) {
-          dom.resultsPane.scrollTop = 0;
+        const forceSync = msg.force_query_sync === true;
+        const msgQueryGen = typeof msg.query_gen === "number" ? msg.query_gen : 0;
+        const msgResultsGen = typeof msg.results_gen === "number" ? msg.results_gen : 0;
+        const q = String(msg.query || "");
+
+        applyAmbientStateFields(msg);
+        if (forceSync) {
+          applyAcceptedQueryPayload(msg, true);
+          renderAll();
+          break;
         }
-        if (
-          state.query !== prevQuery ||
-          state.scopeStack.length !== prevScopeLen ||
-          state.results.length === 0
-        ) {
-          state.navigatedSelection = false;
-          state.multiSelectAnchorIndex = -1;
+
+        const isStaleQueryGen = msgQueryGen > 0 && msgQueryGen < clientQueryGen;
+        const isAmbientMismatch =
+          msgQueryGen === 0 &&
+          (clientQueryGen > lastAckedQueryGen || isComposing || dom.searchInput.value !== q);
+        const isStaleResultsGen = msgResultsGen > 0 && msgResultsGen < state.resultsGen;
+        if (isStaleQueryGen || isAmbientMismatch || isStaleResultsGen) {
+          renderAll();
+          break;
         }
-        state.selectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
-        state.panelMode = msg.panel_mode || "search";
-        state.overlay = msg.overlay || { type: "none" };
-        state.fileDialogBanner = msg.file_dialog_banner || null;
-        state.quickSwitchFolders = Array.isArray(msg.quick_switch_folders) ? msg.quick_switch_folders : [];
-        state.hotkeyStatus = msg.hotkey_status || state.hotkeyStatus;
-        state.defaultFileAction = msg.default_file_action || "open";
-        state.darkMode = typeof msg.dark_mode === "boolean" ? msg.dark_mode : null;
-        state.themeMode = msg.theme_mode || state.themeMode || "system";
-        state.backdropActive = Boolean(msg.backdrop_active);
-        state.locale = msg.locale || state.locale;
-        state.indexStatus = msg.index_status || state.indexStatus;
-        state.capturedContext = msg.captured_context || null;
-        state.pinnedSnippets = Array.isArray(msg.pinned_snippets) ? msg.pinned_snippets : [];
-        state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
-        state.clipboardMigrationPending = Boolean(msg.clipboard_migration_pending);
-        state.showOnboarding = Boolean(msg.show_onboarding);
-        if (
-          state.query === "" &&
-          state.scopeStack.length === 0 &&
-          state.results.length === 0 &&
-          !state.capturedContext
-        ) {
-          state.selectedFilePaths = [];
-        }
-        if (state.overlay.type !== "context_menu") {
-          state.contextMenuOpen = false;
-        }
-        if (state.overlay.type !== "inline_preview") {
-          state.inlinePreview = { type: "hidden" };
-        }
-        syncQueryFromHost(state.query);
+
+        applyAcceptedQueryPayload(msg, false);
         renderAll();
         break;
       }
 
       case "results_update": {
-        const prevQuery = state.query;
-        const prevScopeLen = state.scopeStack.length;
-        state.query = String(msg.query || "");
-        state.scopeStack = Array.isArray(msg.scope_stack) ? msg.scope_stack : [];
-        state.results = Array.isArray(msg.results) ? msg.results : [];
-        if (state.query !== prevQuery) {
-          dom.resultsPane.scrollTop = 0;
+        const forceSync = msg.force_query_sync === true;
+        const msgQueryGen = typeof msg.query_gen === "number" ? msg.query_gen : 0;
+        const msgResultsGen = typeof msg.results_gen === "number" ? msg.results_gen : 0;
+        const q = String(msg.query || "");
+
+        if (!forceSync) {
+          const isStaleQueryGen = msgQueryGen > 0 && msgQueryGen < clientQueryGen;
+          const isAmbientMismatch =
+            msgQueryGen === 0 &&
+            (clientQueryGen > lastAckedQueryGen || isComposing || dom.searchInput.value !== q);
+          const isStaleResultsGen = msgResultsGen > 0 && msgResultsGen < state.resultsGen;
+          if (isStaleQueryGen || isAmbientMismatch || isStaleResultsGen) {
+            break;
+          }
         }
-        if (
-          state.query !== prevQuery ||
-          state.scopeStack.length !== prevScopeLen ||
-          state.results.length === 0
-        ) {
-          state.navigatedSelection = false;
-          state.multiSelectAnchorIndex = -1;
-        }
-        state.selectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
-        state.panelMode = msg.panel_mode || "search";
-        state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
-        state.showOnboarding = Boolean(msg.show_onboarding);
-        if (
-          state.query === "" &&
-          state.scopeStack.length === 0 &&
-          state.results.length === 0 &&
-          !state.capturedContext
-        ) {
-          state.selectedFilePaths = [];
-        }
-        syncQueryFromHost(state.query);
+
+        applyAcceptedQueryPayload(msg, forceSync);
         renderResultsHotPath();
         break;
       }
 
       case "selection_update": {
         state.selectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
+        syncSelectedRowId();
         updateSelectedRowHighlight();
         renderHeaderControls();
         renderClipboardDetailPane();
@@ -3956,20 +4052,19 @@
     }
   }
 
-  function emitQueryChanged() {
+  function emitQueryChanged(options) {
+    const force = Boolean(options && options.force);
     const query = dom.searchInput.value;
     state.navigatedSelection = false;
-    if (query === lastSentQuery) {
+    state.selectedRowId = null;
+    if (!force && query === lastSentQuery) {
       renderHeaderControls();
       renderPinnedSnippets();
       renderFilterHints();
       return;
     }
     lastSentQuery = query;
-    pendingQueries.push(query);
-    if (pendingQueries.length > 32) {
-      pendingQueries.shift();
-    }
+    clientQueryGen += 1;
     renderHeaderControls();
     renderPinnedSnippets();
     renderFilterHints();
@@ -3978,6 +4073,7 @@
       query,
       scope_stack: state.scopeStack,
       mode: null,
+      query_gen: clientQueryGen,
     });
   }
 
@@ -4348,9 +4444,17 @@
     );
     if (dist >= 6) {
       const dragIndex = pendingRowDrag.index;
+      const dragExpectedId = pendingRowDrag.expectedId;
+      const dragResultsGen = pendingRowDrag.resultsGen;
       pendingRowDrag = null;
+      if (hasPendingQueryAck()) return;
       suppressRowClickUntil = Date.now() + 450;
-      postToHost({ type: "start_file_drag", index: dragIndex });
+      postToHost({
+        type: "start_file_drag",
+        index: dragIndex,
+        expected_id: dragExpectedId,
+        results_gen: dragResultsGen,
+      });
     }
   });
 
@@ -5146,6 +5250,7 @@
           addSelectedFilePath(nextRow.path);
         }
         state.selectedIndex = nextIdx;
+        syncSelectedRowId();
         updateSelectedRowHighlight();
         renderHeaderControls();
         renderClipboardDetailPane();
@@ -5158,12 +5263,26 @@
     if (key === "ArrowDown") {
       e.preventDefault();
       state.navigatedSelection = true;
+      if (state.results.length > 0) {
+        state.selectedIndex = Math.min(state.results.length - 1, state.selectedIndex + 1);
+        syncSelectedRowId();
+        updateSelectedRowHighlight();
+        renderHeaderControls();
+        renderClipboardDetailPane();
+      }
       postToHost({ type: "move_selection", delta: 1 });
       return;
     }
     if (key === "ArrowUp") {
       e.preventDefault();
       state.navigatedSelection = true;
+      if (state.results.length > 0) {
+        state.selectedIndex = Math.max(0, state.selectedIndex - 1);
+        syncSelectedRowId();
+        updateSelectedRowHighlight();
+        renderHeaderControls();
+        renderClipboardDetailPane();
+      }
       postToHost({ type: "move_selection", delta: -1 });
       return;
     }
@@ -5180,7 +5299,13 @@
     ) {
       e.preventDefault();
       state.navigatedSelection = true;
-      postToHost({ type: "move_selection", delta: key === "PageDown" ? 8 : -8 });
+      const delta = key === "PageDown" ? 8 : -8;
+      state.selectedIndex = Math.max(0, Math.min(state.results.length - 1, state.selectedIndex + delta));
+      syncSelectedRowId();
+      updateSelectedRowHighlight();
+      renderHeaderControls();
+      renderClipboardDetailPane();
+      postToHost({ type: "move_selection", delta });
       return;
     }
     if (
@@ -5196,6 +5321,11 @@
     ) {
       e.preventDefault();
       state.navigatedSelection = true;
+      state.selectedIndex = key === "End" ? state.results.length - 1 : 0;
+      syncSelectedRowId();
+      updateSelectedRowHighlight();
+      renderHeaderControls();
+      renderClipboardDetailPane();
       postToHost({ type: "move_selection", delta: key === "End" ? 1000000 : -1000000 });
       return;
     }
@@ -5274,11 +5404,7 @@
     ) {
       e.preventDefault();
       if (state.results.length > 0) {
-        postToHost({
-          type: "activate",
-          index: state.selectedIndex,
-          alternate: Boolean(e.ctrlKey),
-        });
+        postActivateRow(state.selectedIndex, Boolean(e.ctrlKey));
       }
       return;
     }
@@ -5288,11 +5414,7 @@
       const selected = state.results[state.selectedIndex];
       if (selected && selected.kind === "command_hint") {
         e.preventDefault();
-        postToHost({
-          type: "activate",
-          index: state.selectedIndex,
-          alternate: false,
-        });
+        postActivateRow(state.selectedIndex, false);
         return;
       }
       const filterSuggestions = !state.navigatedSelection
@@ -5405,6 +5527,12 @@
       emitQueryChanged,
       handleHostMessage,
       syncQueryFromHost,
+      getQueryGenState: () => ({
+        clientQueryGen,
+        lastAckedQueryGen,
+        lastSentQuery,
+        isComposing,
+      }),
       state,
       dom,
     };

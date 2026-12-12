@@ -32,6 +32,8 @@ pub enum UiToHost {
         scope_stack: Vec<ScopeBreadcrumb>,
         #[serde(default)]
         mode: Option<String>,
+        #[serde(default)]
+        query_gen: u64,
     },
     MoveSelection {
         delta: i32,
@@ -40,6 +42,10 @@ pub enum UiToHost {
         index: usize,
         #[serde(default)]
         alternate: bool,
+        #[serde(default)]
+        expected_id: Option<String>,
+        #[serde(default)]
+        results_gen: Option<u64>,
     },
     ToggleContextMenu,
     RunContextAction {
@@ -294,12 +300,20 @@ pub enum UiToHost {
     },
     OpenContextMenuAt {
         index: usize,
+        #[serde(default)]
+        expected_id: Option<String>,
+        #[serde(default)]
+        results_gen: Option<u64>,
     },
     FloatingPreviewReady,
     StartPanelDrag,
     ResetPanelPosition,
     StartFileDrag {
         index: usize,
+        #[serde(default)]
+        expected_id: Option<String>,
+        #[serde(default)]
+        results_gen: Option<u64>,
     },
     SaveCustomQuicklink {
         #[serde(default)]
@@ -412,6 +426,12 @@ pub enum HostToUi {
         backdrop_active: bool,
         #[serde(default)]
         show_onboarding: bool,
+        #[serde(default)]
+        query_gen: u64,
+        #[serde(default)]
+        results_gen: u64,
+        #[serde(default)]
+        force_query_sync: bool,
     },
     /// Lightweight hot-path search results update avoiding cloning `captured_context`,
     /// `pinned_snippets`, and static shell chrome on every keystroke.
@@ -425,6 +445,12 @@ pub enum HostToUi {
         show_onboarding: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         clipboard_items: Vec<ClipboardItemView>,
+        #[serde(default)]
+        query_gen: u64,
+        #[serde(default)]
+        results_gen: u64,
+        #[serde(default)]
+        force_query_sync: bool,
     },
     InlinePreviewUpdate {
         state: PreviewUiState,
@@ -1262,11 +1288,14 @@ mod tests {
                     name: "Documents".to_string(),
                 }],
                 mode: Some("text".to_string()),
+                query_gen: 7,
             },
             UiToHost::MoveSelection { delta: -1 },
             UiToHost::Activate {
                 index: 2,
                 alternate: true,
+                expected_id: Some("file:budget".to_string()),
+                results_gen: Some(11),
             },
             UiToHost::ToggleContextMenu,
             UiToHost::RunContextAction {
@@ -1469,6 +1498,7 @@ mod tests {
                 query: "abc".to_string(),
                 scope_stack: Vec::new(),
                 mode: None,
+                query_gen: 0,
             }
         );
 
@@ -1604,6 +1634,9 @@ mod tests {
             clipboard_migration_pending: false,
             backdrop_active: false,
             show_onboarding: false,
+            query_gen: 7,
+            results_gen: 11,
+            force_query_sync: false,
         };
 
         let preview_states = vec![
@@ -2137,7 +2170,11 @@ mod tests {
             UiToHost::OpenSnippetsWithPrefill {
                 content: "SELECT * FROM users".to_string(),
             },
-            UiToHost::OpenContextMenuAt { index: 2 },
+            UiToHost::OpenContextMenuAt {
+                index: 2,
+                expected_id: Some("file:a".to_string()),
+                results_gen: Some(4),
+            },
             UiToHost::FloatingPreviewReady,
         ];
         for msg in ui_msgs {
@@ -2149,7 +2186,11 @@ mod tests {
         let new_msgs = vec![
             UiToHost::StartPanelDrag,
             UiToHost::ResetPanelPosition,
-            UiToHost::StartFileDrag { index: 3 },
+            UiToHost::StartFileDrag {
+                index: 3,
+                expected_id: Some("file:b".to_string()),
+                results_gen: Some(5),
+            },
             UiToHost::SaveCustomQuicklink {
                 id: Some("rs".to_string()),
                 name: "Rust Docs".to_string(),
@@ -2400,6 +2441,9 @@ mod tests {
                 panel_mode: "search".to_string(),
                 show_onboarding: false,
                 clipboard_items: vec![],
+                query_gen: 1,
+                results_gen: 2,
+                force_query_sync: false,
             },
             HostToUi::SelectionUpdate { selected_index: 0 },
             HostToUi::IconsPatched { icons: vec![] },

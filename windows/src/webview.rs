@@ -1745,6 +1745,7 @@ mod tests {
                 query: "budget".to_string(),
                 scope_stack: Vec::new(),
                 mode: None,
+                query_gen: 0,
             }
         );
 
@@ -1755,6 +1756,7 @@ mod tests {
                 query: "budget".to_string(),
                 scope_stack: Vec::new(),
                 mode: None,
+                query_gen: 0,
             }
         );
     }

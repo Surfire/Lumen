@@ -100,6 +100,7 @@ fn host_core_handles_all_ui_to_host_transitions() {
         query: "budget".to_string(),
         scope_stack: Vec::new(),
         mode: Some("name".to_string()),
+        query_gen: 0,
     });
     assert!(query.iter().any(|e| matches!(
         e,
@@ -171,10 +172,13 @@ fn host_core_handles_all_ui_to_host_transitions() {
         query: String::new(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     let activate_qs = core.handle_ui_message(UiToHost::Activate {
         index: 0,
         alternate: false,
+        expected_id: None,
+        results_gen: None,
     });
     assert!(
         activate_qs
@@ -520,6 +524,7 @@ fn phase3_host_core_hydration_ai_scripts_and_window_commands() {
         query: "win ".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     let move_eff = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
     assert!(
@@ -1207,6 +1212,7 @@ fn wave_b_async_two_lane_search_icons_patched_and_stale_gen_drops() {
         query: "quarterly".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     let sched_gen = eff
         .iter()
@@ -1707,6 +1713,8 @@ fn rc3_regressions_preview_toggle_deferred_shell_clear_query_discovery_quick_cop
     let reveal_effs = core.handle_ui_message(UiToHost::Activate {
         index: 0,
         alternate: true,
+        expected_id: None,
+        results_gen: None,
     });
     assert!(reveal_effs.iter().any(|e| matches!(
         e,
@@ -1744,6 +1752,7 @@ fn rc3_regressions_preview_toggle_deferred_shell_clear_query_discovery_quick_cop
         query: "？".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     assert!(
         !q_effs
@@ -1759,6 +1768,8 @@ fn rc3_regressions_preview_toggle_deferred_shell_clear_query_discovery_quick_cop
     let fill_effs = core.handle_ui_message(UiToHost::Activate {
         index: tr_idx,
         alternate: false,
+        expected_id: None,
+        results_gen: None,
     });
     assert_eq!(core.query, "tr ");
     assert_eq!(core.selected_index, 0);
@@ -1927,6 +1938,7 @@ fn wave_rc4_shell_handlers_scripts_clipboard_and_gemma_snapshot_order() {
         query: "hello".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     assert!(normal_effs.iter().any(|e| matches!(
         e,
@@ -1937,6 +1949,7 @@ fn wave_rc4_shell_handlers_scripts_clipboard_and_gemma_snapshot_order() {
         query: String::new(),
         scope_stack: Vec::new(),
         mode: Some("clipboard".to_string()),
+        query_gen: 0,
     });
     assert!(cb_effs.iter().any(|e| matches!(
             e,
@@ -1959,6 +1972,7 @@ fn wave_rc4_shell_handlers_scripts_clipboard_and_gemma_snapshot_order() {
         query: "cb".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     assert!(cb_media_effs.iter().any(|e| matches!(
             e,
@@ -2121,9 +2135,14 @@ fn wave_rc4_shell_handlers_scripts_clipboard_and_gemma_snapshot_order() {
         query: "hello".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     if !core.results.is_empty() {
-        let ctx_effs = core.handle_ui_message(UiToHost::OpenContextMenuAt { index: 0 });
+        let ctx_effs = core.handle_ui_message(UiToHost::OpenContextMenuAt {
+            index: 0,
+            expected_id: None,
+            results_gen: None,
+        });
         assert!(ctx_effs.iter().any(|e| matches!(
             e,
             HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, .. })
@@ -2424,6 +2443,7 @@ fn wave2a_quicklook_wiring_tray_state_and_context_actions() {
         query: "cb ".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     assert!(core.results.len() >= 2);
     core.selected_index = 0;
@@ -2462,6 +2482,7 @@ fn wave2a_quicklook_wiring_tray_state_and_context_actions() {
         query: "cb ".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     let unpinned_idx = core
         .results
@@ -2762,6 +2783,7 @@ fn m5_rag_scoped_qa_emits_citations_and_citation_preview_jumps_to_pdf_page() {
         query: "qa ".to_string(),
         scope_stack: scope_stack.clone(),
         mode: None,
+        query_gen: 0,
     });
     assert_eq!(core.results.len(), 1);
     assert_eq!(core.results[0].id, "ai:qa");
@@ -2775,6 +2797,7 @@ fn m5_rag_scoped_qa_emits_citations_and_citation_preview_jumps_to_pdf_page() {
         query: "qa 总结一下这个目录的核心内容".to_string(),
         scope_stack: scope_stack.clone(),
         mode: None,
+        query_gen: 0,
     });
     assert_eq!(core.results.len(), 1);
     assert_eq!(core.results[0].id, "ai:qa");
@@ -2795,6 +2818,8 @@ fn m5_rag_scoped_qa_emits_citations_and_citation_preview_jumps_to_pdf_page() {
     let activate_effs = core.handle_ui_message(UiToHost::Activate {
         index: 0,
         alternate: false,
+        expected_id: None,
+        results_gen: None,
     });
     let (unidx_grounded, unidx_cites) = activate_effs
         .iter()
@@ -2921,7 +2946,11 @@ fn issue_31_run_as_admin_context_menu_dispatch_and_placeholder_guard() {
     }];
     core.selected_index = 0;
 
-    let menu = core.handle_ui_message(UiToHost::OpenContextMenuAt { index: 0 });
+    let menu = core.handle_ui_message(UiToHost::OpenContextMenuAt {
+        index: 0,
+        expected_id: None,
+        results_gen: None,
+    });
     assert!(
             menu.iter().any(|e| matches!(
                 e,
@@ -3014,7 +3043,11 @@ fn pr42_open_in_ai_lazy_submenu_back_and_copy_path_dispatch() {
     core.selected_index = 0;
 
     // 1. Main Ctrl+K menu shows a single lazy `open_in_ai_menu` entry instead of bloating top-level rows.
-    let main_menu = core.handle_ui_message(UiToHost::OpenContextMenuAt { index: 0 });
+    let main_menu = core.handle_ui_message(UiToHost::OpenContextMenuAt {
+        index: 0,
+        expected_id: None,
+        results_gen: None,
+    });
     assert!(
         main_menu.iter().any(|e| matches!(
             e,
@@ -3178,7 +3211,11 @@ fn start_file_drag_blocks_cloud_placeholder_and_allows_resident_file() {
         },
     ];
 
-    let ok_effs = core.handle_ui_message(UiToHost::StartFileDrag { index: 0 });
+    let ok_effs = core.handle_ui_message(UiToHost::StartFileDrag {
+        index: 0,
+        expected_id: None,
+        results_gen: None,
+    });
     assert!(
         ok_effs
             .iter()
@@ -3186,7 +3223,11 @@ fn start_file_drag_blocks_cloud_placeholder_and_allows_resident_file() {
         "resident file must emit HostEffect::StartFileDrag"
     );
 
-    let cloud_effs = core.handle_ui_message(UiToHost::StartFileDrag { index: 1 });
+    let cloud_effs = core.handle_ui_message(UiToHost::StartFileDrag {
+        index: 1,
+        expected_id: None,
+        results_gen: None,
+    });
     assert!(
         !cloud_effs
             .iter()
@@ -3264,6 +3305,7 @@ fn pi_agent_host_core_sessions_memory_skills_promote_and_ai_command() {
         query: "ai inspect current workspace".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     assert!(
         core.results.iter().any(|r| r.id == "ai:qa"),
@@ -3543,6 +3585,7 @@ fn windows_parity_natural_question_multi_file_agent_and_onboarding_lifecycle() {
         query: "帮我总结这份报告".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     assert!(
         core.results
@@ -3729,6 +3772,7 @@ fn search_hot_path_emits_lightweight_results_update_and_registers_clipboard_imag
         query: "budget".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     assert!(
         !q_effs
@@ -3779,6 +3823,7 @@ fn search_hot_path_emits_lightweight_results_update_and_registers_clipboard_imag
         query: "cb".to_string(),
         scope_stack: Vec::new(),
         mode: None,
+        query_gen: 0,
     });
     let cb_url = cb_effs
         .iter()
@@ -4221,6 +4266,8 @@ fn app_context_action_and_activate_share_hashed_frecency_key_without_plaintext_l
     let activate_effs = core.handle_ui_message(UiToHost::Activate {
         index: 0,
         alternate: false,
+        expected_id: None,
+        results_gen: None,
     });
     assert!(
         !activate_effs.is_empty(),
@@ -4236,4 +4283,421 @@ fn app_context_action_and_activate_share_hashed_frecency_key_without_plaintext_l
     assert!(!lower.contains("privatetool"));
     assert!(!lower.contains("app:lnk:"));
     assert!(raw_json.contains(&crate::frecency::hash_key(&app_id)));
+}
+
+#[test]
+fn stale_query_changed_with_older_query_gen_is_ignored_and_newer_bumps_results_gen() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let eff5 = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "qingsong".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 5,
+    });
+    let (gen5, res_gen5, force5) = eff5
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                query,
+                query_gen,
+                results_gen,
+                force_query_sync,
+                ..
+            }) if query == "qingsong" => Some((*query_gen, *results_gen, *force_query_sync)),
+            _ => None,
+        })
+        .expect("ResultsUpdate emitted for query_gen 5");
+    assert_eq!(gen5, 5);
+    assert!(res_gen5 >= 1);
+    assert!(!force5);
+
+    // Out-of-order older query_gen must be ignored completely.
+    let stale_eff = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "qing".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 4,
+    });
+    assert!(
+        stale_eff.is_empty(),
+        "stale QueryChanged with older query_gen must return empty effects"
+    );
+    assert_eq!(core.query, "qingsong");
+    assert_eq!(core.client_query_gen, 5);
+    assert_eq!(core.results_gen, res_gen5);
+
+    // Newer query_gen advances both client_query_gen and results_gen.
+    let eff6 = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "qingsong2".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 6,
+    });
+    let (gen6, res_gen6, force6) = eff6
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::SendToUi(HostToUi::ResultsUpdate {
+                query,
+                query_gen,
+                results_gen,
+                force_query_sync,
+                ..
+            }) if query == "qingsong2" => Some((*query_gen, *results_gen, *force_query_sync)),
+            _ => None,
+        })
+        .expect("ResultsUpdate emitted for query_gen 6");
+    assert_eq!(gen6, 6);
+    assert!(res_gen6 > res_gen5);
+    assert!(!force6);
+
+    // UiToHost::Ready resets client_query_gen so a fresh WebView starting at query_gen 1 works.
+    let _ = core.handle_ui_message(UiToHost::Ready);
+    assert_eq!(core.client_query_gen, 0);
+    let eff_reloaded = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "after-reload".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 1,
+    });
+    assert!(!eff_reloaded.is_empty());
+    assert_eq!(core.query, "after-reload");
+    assert_eq!(core.client_query_gen, 1);
+}
+
+#[test]
+fn activate_relocates_by_expected_id_and_noops_when_missing_or_stale_results_gen() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let file_a = temp.0.join("alpha.txt");
+    let file_b = temp.0.join("beta.txt");
+    let file_c = temp.0.join("gamma.txt");
+    fs::write(&file_a, b"alpha").unwrap();
+    fs::write(&file_b, b"beta").unwrap();
+    fs::write(&file_c, b"gamma").unwrap();
+
+    let make_row = |id: &str, p: &Path| ResultRow {
+        id: id.to_string(),
+        title: p.file_name().unwrap().to_string_lossy().into_owned(),
+        subtitle: p.display().to_string(),
+        path: Some(p.display().to_string()),
+        kind: ResultKind::File,
+        availability: Some("local".to_string()),
+        category_badge: Some("File".to_string()),
+        icon_data_uri: None,
+        symbol: Some("file".to_string()),
+        snippet: None,
+        has_preview: true,
+        highlight_ranges: Vec::new(),
+    };
+    let row_a = make_row("file:a", &file_a);
+    let row_b = make_row("file:b", &file_b);
+    let row_c = make_row("file:c", &file_c);
+
+    // Initial order: [a, b] -> UI saw row_b at index 1 under gen1.
+    core.results = vec![row_a.clone(), row_b.clone()];
+    let gen1 = core.bump_results_gen();
+
+    // Lane 2 inserts row_c at top, shifting row_b from index 1 -> index 2!
+    core.results = vec![row_c.clone(), row_a.clone(), row_b.clone()];
+    let gen2 = core.bump_results_gen();
+
+    let eff = core.handle_ui_message(UiToHost::Activate {
+        index: 1,
+        alternate: false,
+        expected_id: Some("file:b".to_string()),
+        results_gen: Some(gen1),
+    });
+    let activated_path = eff
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::PerformShellAction { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .expect("Activate must relocate and launch row_b");
+    assert_eq!(
+        activated_path,
+        file_b.display().to_string(),
+        "must activate relocated row_b, NOT row_a that shifted into index 1"
+    );
+
+    // When expected_id is no longer in self.results, Activate safely no-ops instead of launching row_c.
+    core.results = vec![row_c.clone()];
+    let gen3 = core.bump_results_gen();
+    let missing_eff = core.handle_ui_message(UiToHost::Activate {
+        index: 0,
+        alternate: false,
+        expected_id: Some("file:b".to_string()),
+        results_gen: Some(gen2),
+    });
+    assert!(
+        missing_eff.is_empty(),
+        "Activate with missing expected_id must no-op to prevent wrong-file launch"
+    );
+
+    // When expected_id is None and results_gen is stale, Activate safely no-ops.
+    let stale_gen_eff = core.handle_ui_message(UiToHost::Activate {
+        index: 0,
+        alternate: false,
+        expected_id: None,
+        results_gen: Some(gen2),
+    });
+    assert!(
+        stale_gen_eff.is_empty(),
+        "Activate with mismatched results_gen must no-op"
+    );
+
+    // Matching results_gen without expected_id still succeeds.
+    let matching_gen_eff = core.handle_ui_message(UiToHost::Activate {
+        index: 0,
+        alternate: false,
+        expected_id: None,
+        results_gen: Some(gen3),
+    });
+    assert!(matching_gen_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::PerformShellAction { path, .. } if path == &file_c.display().to_string()
+    )));
+}
+
+#[test]
+fn context_menu_and_file_drag_enforce_expected_id_and_results_gen() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let file1 = temp.0.join("first.txt");
+    let file2 = temp.0.join("second.txt");
+    fs::write(&file1, b"first").unwrap();
+    fs::write(&file2, b"second").unwrap();
+
+    let make_row = |id: &str, p: &Path| ResultRow {
+        id: id.to_string(),
+        title: p.file_name().unwrap().to_string_lossy().into_owned(),
+        subtitle: p.display().to_string(),
+        path: Some(p.display().to_string()),
+        kind: ResultKind::File,
+        availability: Some("local".to_string()),
+        category_badge: Some("File".to_string()),
+        icon_data_uri: None,
+        symbol: Some("file".to_string()),
+        snippet: None,
+        has_preview: true,
+        highlight_ranges: Vec::new(),
+    };
+    let row1 = make_row("file:first", &file1);
+    let row2 = make_row("file:second", &file2);
+
+    core.results = vec![row1.clone(), row2.clone()];
+    let gen1 = core.bump_results_gen();
+
+    // Swap order: row1 moves from index 0 -> index 1.
+    core.results = vec![row2.clone(), row1.clone()];
+    let gen2 = core.bump_results_gen();
+
+    // OpenContextMenuAt relocates row1 to index 1 and updates selected_index.
+    let ctx_eff = core.handle_ui_message(UiToHost::OpenContextMenuAt {
+        index: 0,
+        expected_id: Some("file:first".to_string()),
+        results_gen: Some(gen1),
+    });
+    assert_eq!(core.selected_index, 1);
+    assert!(ctx_eff.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, .. })
+    )));
+
+    // Missing expected_id or stale results_gen no-ops for OpenContextMenuAt.
+    assert!(
+        core.handle_ui_message(UiToHost::OpenContextMenuAt {
+            index: 0,
+            expected_id: Some("file:gone".to_string()),
+            results_gen: Some(gen2),
+        })
+        .is_empty()
+    );
+    assert!(
+        core.handle_ui_message(UiToHost::OpenContextMenuAt {
+            index: 0,
+            expected_id: None,
+            results_gen: Some(gen1),
+        })
+        .is_empty()
+    );
+
+    // StartFileDrag relocates row1 to index 1 and drags file1 (NOT file2 at index 0).
+    let drag_eff = core.handle_ui_message(UiToHost::StartFileDrag {
+        index: 0,
+        expected_id: Some("file:first".to_string()),
+        results_gen: Some(gen1),
+    });
+    let dragged_path = drag_eff
+        .iter()
+        .find_map(|e| match e {
+            HostEffect::StartFileDrag { path } => Some(path.clone()),
+            _ => None,
+        })
+        .expect("StartFileDrag must relocate and drag file1");
+    assert_eq!(
+        dragged_path.file_name().and_then(|s| s.to_str()),
+        Some("first.txt")
+    );
+
+    // Missing expected_id or stale results_gen no-ops for StartFileDrag.
+    assert!(
+        core.handle_ui_message(UiToHost::StartFileDrag {
+            index: 0,
+            expected_id: Some("file:gone".to_string()),
+            results_gen: Some(gen2),
+        })
+        .is_empty()
+    );
+    assert!(
+        core.handle_ui_message(UiToHost::StartFileDrag {
+            index: 0,
+            expected_id: None,
+            results_gen: Some(gen1),
+        })
+        .is_empty()
+    );
+}
+
+#[test]
+fn force_query_sync_true_only_on_host_driven_resets_and_never_on_ambient_updates() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // 1. Ambient state_update_message emits force_query_sync: false.
+    let HostToUi::StateUpdate {
+        force_query_sync, ..
+    } = core.state_update_message()
+    else {
+        panic!("expected StateUpdate");
+    };
+    assert!(!force_query_sync);
+
+    // 2. prepare_for_instant_show emits force_query_sync: true once, then resets to false.
+    let (show_gen, show_effs) = core.prepare_for_instant_show(42, None);
+    assert!(show_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate {
+            force_query_sync: true,
+            ..
+        })
+    )));
+    assert!(matches!(
+        core.state_update_message(),
+        HostToUi::StateUpdate {
+            force_query_sync: false,
+            ..
+        }
+    ));
+
+    // 3. apply_async_show_probe is ambient and must emit force_query_sync: false.
+    let probe_effs = core.apply_async_show_probe(
+        show_gen,
+        Some(CapturedContext::SelectedText {
+            text: "hello".to_string(),
+            app_name: Some("Notepad".to_string()),
+            can_replace: false,
+        }),
+        None,
+        Vec::new(),
+    );
+    assert!(probe_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate {
+            force_query_sync: false,
+            ..
+        })
+    )));
+
+    // 4. PushFolderScope & PopFolderScope emit force_query_sync: true and do not stick.
+    let push_effs = core.handle_ui_message(UiToHost::PushFolderScope {
+        path: temp.0.display().to_string(),
+        name: "Temp".to_string(),
+    });
+    assert!(push_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate {
+            force_query_sync: true,
+            ..
+        })
+    )));
+    assert!(matches!(
+        core.state_update_message(),
+        HostToUi::StateUpdate {
+            force_query_sync: false,
+            ..
+        }
+    ));
+
+    let pop_effs = core.handle_ui_message(UiToHost::PopFolderScope);
+    assert!(pop_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate {
+            force_query_sync: true,
+            ..
+        })
+    )));
+    assert!(matches!(
+        core.state_update_message(),
+        HostToUi::StateUpdate {
+            force_query_sync: false,
+            ..
+        }
+    ));
+
+    // 5. ClosePanel emits force_query_sync: true and does not stick.
+    let close_effs = core.handle_ui_message(UiToHost::ClosePanel);
+    assert!(close_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate {
+            force_query_sync: true,
+            ..
+        })
+    )));
+    assert!(matches!(
+        core.state_update_message(),
+        HostToUi::StateUpdate {
+            force_query_sync: false,
+            ..
+        }
+    ));
+
+    // 6. Direct dismiss_transient_state followed by state_update_message consumes one-shot true.
+    core.dismiss_transient_state();
+    assert!(matches!(
+        core.state_update_message(),
+        HostToUi::StateUpdate {
+            force_query_sync: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        core.state_update_message(),
+        HostToUi::StateUpdate {
+            force_query_sync: false,
+            ..
+        }
+    ));
+
+    // 7. fill_query_from_host emits StateUpdate with force_query_sync: true.
+    let fill_effs = core.fill_query_from_host("tr ".to_string());
+    assert!(fill_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate {
+            query,
+            force_query_sync: true,
+            ..
+        }) if query == "tr "
+    )));
+    assert!(matches!(
+        core.state_update_message(),
+        HostToUi::StateUpdate {
+            force_query_sync: false,
+            ..
+        }
+    ));
 }

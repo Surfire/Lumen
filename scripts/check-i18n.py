@@ -59,17 +59,30 @@ def check_inno_installer(errors: list[str]) -> None:
 
 
 def check_winget_manifests(errors: list[str]) -> None:
-    base = REPO_ROOT / "windows" / "installer" / "winget" / "manifests" / "l" / "Lumen" / "Lumen"
-    versions = sorted(p for p in base.iterdir() if p.is_dir())
-    if not versions:
-        errors.append("winget: no manifest version directory found")
+    occupied = REPO_ROOT / "windows" / "installer" / "winget" / "manifests" / "l" / "Lumen" / "Lumen"
+    if occupied.exists():
+        errors.append(
+            "winget: occupied PackageIdentifier 'Lumen.Lumen' must not be present "
+            "(taken in microsoft/winget-pkgs); remove until a verified unique ID is adopted"
+        )
         return
-    latest = versions[-1]
-    installer_yaml = (latest / "Lumen.Lumen.installer.yaml").read_text(encoding="utf-8")
+    manifests_root = REPO_ROOT / "windows" / "installer" / "winget" / "manifests"
+    if not manifests_root.is_dir():
+        return
+    installer_files = sorted(manifests_root.rglob("*.installer.yaml"))
+    if not installer_files:
+        return
+    latest_installer = installer_files[-1]
+    latest = latest_installer.parent
+    pkg_id = latest_installer.name.removesuffix(".installer.yaml")
+    if pkg_id.lower() == "lumen.lumen":
+        errors.append("winget: occupied PackageIdentifier 'Lumen.Lumen' must not be used")
+        return
+    installer_yaml = latest_installer.read_text(encoding="utf-8")
     if re.search(r"InstallerSha256:\s*0{64}", installer_yaml):
-        errors.append(f"winget: {latest.name}/Lumen.Lumen.installer.yaml has placeholder all-zero SHA-256")
+        errors.append(f"winget: {latest.name}/{latest_installer.name} has placeholder all-zero SHA-256")
     for locale in WINGET_LOCALES:
-        path = latest / f"Lumen.Lumen.locale.{locale}.yaml"
+        path = latest / f"{pkg_id}.locale.{locale}.yaml"
         if not path.is_file():
             errors.append(f"winget: missing locale manifest {path.relative_to(REPO_ROOT)}")
             continue

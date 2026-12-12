@@ -888,7 +888,12 @@ pub(super) fn reconcile_tracked(
     walk.need_retire = coverage.scope.documents || has_docs_or_jobs;
     walk.existing = existing;
     walk.progress = progress;
-    walk_reconcile_parallel(&mut walk, legacy_doc_stamps.as_ref(), !manual)?;
+    walk_reconcile_parallel(
+        &mut walk,
+        &coverage.scope.roots,
+        legacy_doc_stamps.as_ref(),
+        !manual,
+    )?;
     walk.flush()?;
     let entries = walk.entries;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -1031,6 +1036,111 @@ pub(super) fn apply_changes(
 ) -> Result<(ScanStats, bool)> {
     let outcome = apply_changes_tracked(conn, coverage, targets)?;
     Ok((outcome.stats, outcome.changed))
+}
+
+#[cfg(windows)]
+/// Reconciles ONLY the specified `target_roots` using the parallel walker and an
+/// in-memory `existing` map scoped strictly to those roots, leaving items and
+/// journal checkpoints on other volumes completely untouched.
+pub(super) fn reconcile_roots_tracked(
+    conn: &mut Connection,
+    coverage: &Coverage,
+    target_roots: &[PathBuf],
+    progress: Option<&ScanProgressReporter>,
+) -> Result<ApplyChangesOutcome> {
+    let tx = begin(conn)?;
+    let has_docs_or_jobs: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM document) OR EXISTS(SELECT 1 FROM content_job)",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut existing = HashMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id,path,kind,availability,mtime FROM item
+             WHERE path=?1 OR (path>=?2 AND path<?3)",
+        )?;
+        for root in target_roots {
+            let Some(root_str) = root.to_str() else {
+                continue;
+            };
+            for (lo, hi) in crate::child_prefix_bounds(root_str) {
+                let mut rows = stmt.query(params![root_str, &lo, &hi])?;
+                while let Some(row) = rows.next()? {
+                    let id: i64 = row.get(0)?;
+                    let path: String = row.get(1)?;
+                    let kind_raw = row.get_ref(2)?.as_str()?;
+                    let avail_raw = row.get_ref(3)?.as_str()?;
+                    let mtime: i64 = row.get(4)?;
+                    existing.insert(
+                        path,
+                        ExistingEntry {
+                            id,
+                            kind: ItemKind::from_str(kind_raw),
+                            availability: Avail::from_str(avail_raw),
+                            mtime,
+                            seen: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let legacy_doc_stamps = if coverage.scope.documents && coverage.scope.content_roots.is_none() {
+        let mut stmt = tx.prepare(
+            "SELECT i.path, ds.stamp FROM item i JOIN document_state ds ON i.id=ds.id
+             WHERE i.path=?1 OR (i.path>=?2 AND i.path<?3)",
+        )?;
+        let mut map = HashMap::new();
+        for root in target_roots {
+            let Some(root_str) = root.to_str() else {
+                continue;
+            };
+            for (lo, hi) in crate::child_prefix_bounds(root_str) {
+                let mut rows = stmt.query(params![root_str, &lo, &hi])?;
+                while let Some(row) = rows.next()? {
+                    map.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+                }
+            }
+        }
+        Some(map)
+    } else {
+        None
+    };
+    tx.commit()?;
+
+    let mut walk = Walk::new(conn, coverage);
+    walk.cold = false;
+    walk.need_retire = coverage.scope.documents || has_docs_or_jobs;
+    walk.existing = Some(existing);
+    walk.progress = progress;
+    walk_reconcile_parallel(&mut walk, target_roots, legacy_doc_stamps.as_ref(), true)?;
+    walk.flush()?;
+
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let mut stale_added = 0usize;
+    if let Some(existing) = &walk.existing {
+        let mut add_stale = tx.prepare_cached(
+            "INSERT OR IGNORE INTO stale SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM unverified WHERE id=?1)",
+        )?;
+        for entry in existing.values() {
+            if !entry.seen {
+                stale_added += add_stale.execute([entry.id])?;
+            }
+        }
+    }
+    let removed = if stale_added > 0 { purge(&tx)? } else { 0 };
+    let hidden = hide_unverified(&tx)?;
+    walk.stats.entries_visited = walk.entries;
+    let changed = walk.changed || removed != 0 || hidden != 0;
+    crate::name_fast::prune_item_delta(&tx)?;
+    tx.commit()?;
+    Ok(ApplyChangesOutcome {
+        stats: walk.stats,
+        changed,
+        unreadable_paths: walk.unreadable_paths,
+        unreadable_overflow: walk.unreadable_overflow,
+    })
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -2005,11 +2115,12 @@ enum WorkerMsg {
 
 fn walk_reconcile_parallel(
     walk: &mut Walk<'_>,
+    roots: &[PathBuf],
     doc_stamps: Option<&HashMap<String, String>>,
     background: bool,
 ) -> Result<()> {
     let workers = walk_workers(background);
-    let queue = WorkQueue::new(&walk.coverage.scope.roots);
+    let queue = WorkQueue::new(roots);
     #[cfg(any(unix, windows))]
     let seen_directories = Mutex::new(std::mem::take(&mut walk.seen_directories));
     let shared_entries = AtomicU64::new(walk.entries);

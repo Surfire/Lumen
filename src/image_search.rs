@@ -344,7 +344,7 @@ fn count_images(conn: &Connection, rules: &Rules) -> Result<i64> {
 }
 
 #[derive(Serialize)]
-pub(crate) struct ImageCoverage {
+pub struct ImageCoverage {
     pub enabled: bool,
     pub vectors: i64,
     pub pending: bool,
@@ -439,7 +439,7 @@ fn has_pending_images(conn: &Connection, rules: &Rules, has_embeddings: bool) ->
     Ok(false)
 }
 
-pub(crate) fn coverage(conn: &Connection) -> Result<ImageCoverage> {
+pub fn coverage(conn: &Connection) -> Result<ImageCoverage> {
     coverage_with_limit(conn, image_limit())
 }
 

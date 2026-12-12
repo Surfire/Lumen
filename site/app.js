@@ -18,13 +18,13 @@
       ctaDownloadWin: "下载 Windows 版 (安装版 / 便携版)",
       ctaRepo: "查看 GitHub 源码",
       copyBtn: "复制命令",
-      copyUrlBtn: "复制命令",
+      copyUrlBtn: "复制链接",
       copiedBtn: "已复制",
       winDirectExe: "直下 .exe",
       installCmdMac: "brew install --cask --no-quarantine surfire/tap/lumen",
-      installCmdWin: "winget install Lumen.Lumen",
+      installCmdWin: "https://github.com/Surfire/Lumen/releases/latest",
       brewNoteMac: "适用于 Apple Silicon（M1 及以上）与 macOS 14 Sonoma+，支持 App 内原位自动更新（正式版 / 测试版通道）。",
-      brewNoteWin: "适用于 Windows 11 / 10（x64，内置 Edge WebView2 Runtime），支持 WinGet 一键安装、免 UAC 每用户安装版（setup.exe）与零残留便携版（portable.zip）。",
+      brewNoteWin: "适用于 Windows 11 / 10（x64，内置 Edge WebView2 Runtime），请从 GitHub Releases 下载免 UAC 每用户安装版（setup.exe）或零残留便携版（portable.zip）。",
       devSigningSummary: "开发者提示：更新后保留辅助功能与目录权限",
       devSigningBody: "从源码本地构建或希望跨版本永久保留 macOS 辅助功能 / 目录授权时，可在源码目录执行一次 scripts/setup-local-signing.sh 配置本地自签名证书。",
       simTryLabel: "试试输入或点击体验：",
@@ -126,13 +126,13 @@
       ctaDownloadWin: "Download for Windows (Setup / Portable)",
       ctaRepo: "View Source on GitHub",
       copyBtn: "Copy",
-      copyUrlBtn: "Copy",
+      copyUrlBtn: "Copy URL",
       copiedBtn: "Copied",
       winDirectExe: "Direct .exe",
       installCmdMac: "brew install --cask --no-quarantine surfire/tap/lumen",
-      installCmdWin: "winget install Lumen.Lumen",
+      installCmdWin: "https://github.com/Surfire/Lumen/releases/latest",
       brewNoteMac: "Requires Apple Silicon (M1+) and macOS 14 Sonoma+. Supports verified in-place auto-updates on Stable and Prerelease channels.",
-      brewNoteWin: "Requires Windows 11 / 10 (x64, built-in Edge WebView2 Runtime). Install via WinGet, zero-UAC per-user setup.exe, or portable ZIP.",
+      brewNoteWin: "Requires Windows 11 / 10 (x64, built-in Edge WebView2 Runtime). Download the zero-UAC per-user setup.exe or portable ZIP from GitHub Releases.",
       devSigningSummary: "Developer note: preserve Accessibility & folder permissions across updates",
       devSigningBody: "When building from source or keeping macOS Accessibility / folder grants across updates, run scripts/setup-local-signing.sh once from the repo.",
       simTryLabel: "Try live or click a preset:",
@@ -243,7 +243,7 @@
       tab.classList.toggle("is-active", selected);
       tab.setAttribute("aria-selected", selected ? "true" : "false");
     });
-    if (installPrompt) installPrompt.textContent = isWin ? ">" : "$";
+    if (installPrompt) installPrompt.textContent = isWin ? "↗" : "$";
     if (brewCmd) brewCmd.textContent = isWin ? dict.installCmdWin : dict.installCmdMac;
     if (installNote) installNote.textContent = isWin ? dict.brewNoteWin : dict.brewNoteMac;
     if (winExeCta) winExeCta.hidden = !isWin;

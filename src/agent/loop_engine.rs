@@ -133,7 +133,7 @@ fn execute_run_inner(
 
     let mut active_mode = req.mode;
     let mut escalated_from_quick = false;
-    let mut approval_state = SessionApprovalState::new(req.approval_policy);
+    let mut approval_state = SessionApprovalState::for_run(req.mode, req.approval_policy);
     let mut session_id: Option<String> = match active_mode {
         AgentRunMode::WorkspaceAgent => {
             if let Some(existing) = req

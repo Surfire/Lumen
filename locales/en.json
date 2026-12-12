@@ -1111,7 +1111,7 @@
   "agent.command_title": "AI Assistant",
   "agent.open_window_short": "AI Window",
   "agent.open_window_action": "Open AI Window",
-  "agent.quick_ready_hint": "Press Return to run with {destination} (read-only stays inline; edits or commands auto-open AI Window).",
+  "agent.quick_ready_hint": "Press Return to run with {destination} (read-only stays inline; edits or commands auto-open AI Window for approval).",
   "agent.empty_prompt_hint": "Enter a question or task, or press Return to open the persistent AI Assistant window.",
   "agent.configure_provider_hint": "Configure an AI provider and model in Settings first.",
   "agent.new_session": "New Session",

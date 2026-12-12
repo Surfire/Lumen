@@ -141,6 +141,7 @@ struct ContentDrainState {
     pending: bool,
     immediate: bool,
     stop: Option<Arc<AtomicBool>>,
+    heavy_stop: Option<Arc<AtomicBool>>,
     last_started: Option<Instant>,
     notifier: Option<Arc<dyn Fn(EngineEvent) + Send + Sync>>,
 }
@@ -179,6 +180,8 @@ pub struct EngineHandle {
     session_open_count: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     drain_cooldown_override: Arc<Mutex<Option<Duration>>>,
+    #[cfg(test)]
+    low_power_override: Arc<Mutex<Option<bool>>>,
 }
 
 impl EngineHandle {
@@ -236,6 +239,8 @@ impl EngineHandle {
             session_open_count: Arc::new(std::sync::atomic::AtomicUsize::new(initial_opens)),
             #[cfg(test)]
             drain_cooldown_override: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            low_power_override: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -332,17 +337,32 @@ impl EngineHandle {
         self.settings_visible.store(visible, Ordering::Release);
     }
 
+    fn is_low_power_mode(&self) -> bool {
+        #[cfg(test)]
+        {
+            if let Some(custom) = self.low_power_override.lock().ok().and_then(|g| *g) {
+                return custom;
+            }
+        }
+        lumen::low_power_mode()
+    }
+
     /// Responds to OS power/Battery Saver transitions (`WM_POWERBROADCAST`).
     pub fn handle_power_status_changed(&self) {
-        let _ = self.evict_idle_gemma_session_after(adaptive_gemma_idle_timeout());
-        if lumen::low_power_mode() {
-            let heavy_active = self
-                .state
-                .lock()
-                .map(|st| st.semantic_running || st.image_running)
-                .unwrap_or(false);
-            if heavy_active {
-                self.stop_content_drain();
+        let low_power = self.is_low_power_mode();
+        let _ = self.evict_idle_gemma_session_after(adaptive_gemma_idle_timeout_for(
+            lumen::memory_tier(),
+            lumen::on_battery_power(),
+            low_power,
+        ));
+        if low_power {
+            // Preempt only heavy semantic/image stages without clearing `st.pending`
+            // or blocking the caller thread, so any trailing `content_job` save stays
+            // queued and converges into FTS in low-power content-only mode.
+            if let Ok(st) = self.content_drain.state.lock()
+                && let Some(heavy_stop) = st.heavy_stop.as_ref()
+            {
+                heavy_stop.store(true, Ordering::Release);
             }
             return;
         }
@@ -840,6 +860,9 @@ impl EngineHandle {
                 if let Some(stop) = st.stop.as_ref() {
                     stop.store(true, Ordering::Release);
                 }
+                if let Some(heavy_stop) = st.heavy_stop.as_ref() {
+                    heavy_stop.store(true, Ordering::Release);
+                }
                 self.content_drain.condvar.notify_all();
             }
             thread_guard.take()
@@ -915,7 +938,7 @@ impl EngineHandle {
             let Some(min_gap) = background_status_refresh_interval(
                 visible,
                 lumen::on_battery_power(),
-                lumen::low_power_mode(),
+                self.is_low_power_mode(),
             ) else {
                 return false;
             };
@@ -1004,6 +1027,7 @@ impl EngineHandle {
                 }
                 if self.reindexing.load(Ordering::Acquire)
                     || self.indexing_paused.load(Ordering::Acquire)
+                    || self.is_low_power_mode()
                 {
                     stop.store(true, Ordering::Release);
                 }
@@ -1051,7 +1075,7 @@ impl EngineHandle {
                 }
                 if self.reindexing.load(Ordering::Acquire)
                     || self.indexing_paused.load(Ordering::Acquire)
-                    || lumen::low_power_mode()
+                    || self.is_low_power_mode()
                 {
                     stop.store(true, Ordering::Release);
                 }
@@ -1096,7 +1120,7 @@ impl EngineHandle {
                 }
                 if self.reindexing.load(Ordering::Acquire)
                     || self.indexing_paused.load(Ordering::Acquire)
-                    || lumen::low_power_mode()
+                    || self.is_low_power_mode()
                 {
                     stop.store(true, Ordering::Release);
                 }
@@ -1112,7 +1136,7 @@ impl EngineHandle {
     }
 
     fn content_drain_cooldown(&self) -> Duration {
-        let low_power = lumen::low_power_mode();
+        let low_power = self.is_low_power_mode();
         let on_battery = lumen::on_battery_power();
         #[cfg(test)]
         {
@@ -1206,7 +1230,40 @@ impl EngineHandle {
         }
 
         let embed_cfg = self.current_embedding_config();
-        if embed_cfg.enabled && has_docs && !should_abort() && !lumen::low_power_mode() {
+        let wants_semantic =
+            embed_cfg.enabled && has_docs && !should_abort() && !self.is_low_power_mode();
+        let wants_image = has_image_scope && !should_abort() && !self.is_low_power_mode();
+        if !wants_semantic && !wants_image {
+            return;
+        }
+
+        // Dedicated per-pass stop flag for heavy (semantic/image) stages so Battery Saver
+        // preemption (`handle_power_status_changed` or mid-batch `is_low_power_mode()`)
+        // aborts heavy embedding immediately without setting `stop_worker` or discarding
+        // a trailing `content_job` save queued in `st.pending`.
+        let heavy_stop = Arc::new(AtomicBool::new(false));
+        {
+            let mut st = self
+                .content_drain
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if should_abort() || self.is_low_power_mode() {
+                return;
+            }
+            st.heavy_stop = Some(Arc::clone(&heavy_stop));
+        }
+        struct ClearHeavyStop<'a>(&'a EngineHandle);
+        impl Drop for ClearHeavyStop<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut st) = self.0.content_drain.state.lock() {
+                    st.heavy_stop = None;
+                }
+            }
+        }
+        let _clear_heavy = ClearHeavyStop(self);
+
+        if wants_semantic {
             if crate::settings::normalize_embedding_backend(&embed_cfg.backend) == "local_openai" {
                 let trimmed_model = embed_cfg.local_openai_model.trim();
                 if !trimmed_model.is_empty()
@@ -1216,7 +1273,7 @@ impl EngineHandle {
                         url: embed_cfg.local_openai_url.trim().to_string(),
                         model: trimmed_model.to_string(),
                     };
-                    let _ = self.run_local_openai_embed_stage(&cfg, stop_worker, notifier);
+                    let _ = self.run_local_openai_embed_stage(&cfg, &heavy_stop, notifier);
                 }
             } else if let Ok(model) =
                 lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
@@ -1225,7 +1282,7 @@ impl EngineHandle {
                 if st.has_model && st.has_runtime {
                     match model.inspect(false) {
                         Ok(()) => {
-                            let _ = self.run_gemma_embed_stage(&model, stop_worker, notifier);
+                            let _ = self.run_gemma_embed_stage(&model, &heavy_stop, notifier);
                         }
                         Err(err) => {
                             if let Ok(mut state) = self.state.lock() {
@@ -1238,15 +1295,16 @@ impl EngineHandle {
             }
         }
 
-        if has_image_scope
+        if wants_image
             && !should_abort()
-            && !lumen::low_power_mode()
+            && !heavy_stop.load(Ordering::Acquire)
+            && !self.is_low_power_mode()
             && let Ok(model) = lumen::GemmaModel::installed(Some(&crate::paths::gemma_home()))
         {
             let st = model.install_status();
             if st.has_model && st.has_projector && st.has_runtime && model.inspect(false).is_ok() {
                 let projector = model.home().join("mmproj-embeddinggemma-2-Q8_0.gguf");
-                let _ = self.run_image_embed_stage(&model, &projector, stop_worker, notifier);
+                let _ = self.run_image_embed_stage(&model, &projector, &heavy_stop, notifier);
             }
         }
     }
@@ -1284,7 +1342,7 @@ impl EngineHandle {
         }
 
         if throttle
-            && !self.has_pending_pipeline_work(has_docs, has_image_scope, lumen::low_power_mode())
+            && !self.has_pending_pipeline_work(has_docs, has_image_scope, self.is_low_power_mode())
         {
             return;
         }
@@ -1395,6 +1453,7 @@ impl EngineHandle {
                             st.pending = false;
                             st.immediate = false;
                             st.stop = None;
+                            st.heavy_stop = None;
                         }
                     }
                 }
@@ -1416,11 +1475,13 @@ impl EngineHandle {
                                 st.immediate = false;
                                 st.active = false;
                                 st.stop = None;
+                                st.heavy_stop = None;
                                 return;
                             }
                             if !st.pending {
                                 st.active = false;
                                 st.stop = None;
+                                st.heavy_stop = None;
                                 return;
                             }
                             if !st.immediate {
@@ -1460,7 +1521,7 @@ impl EngineHandle {
                         if !handle.has_pending_pipeline_work(
                             has_docs,
                             has_image_scope,
-                            lumen::low_power_mode(),
+                            handle.is_low_power_mode(),
                         ) {
                             continue;
                         }
@@ -1479,6 +1540,7 @@ impl EngineHandle {
                 st.pending = false;
                 st.immediate = false;
                 st.stop = None;
+                st.heavy_stop = None;
             }
         }
     }
@@ -4570,6 +4632,404 @@ mod tests {
         assert!(
             engine.content_drain.thread.lock().unwrap().is_none(),
             "no drain thread handle should be created when nothing is pending"
+        );
+    }
+
+    struct GatedLocalOpenAiServer {
+        url: String,
+        entered_rx: std::sync::mpsc::Receiver<()>,
+        release_tx: std::sync::mpsc::Sender<()>,
+        saw_v2_embed: Arc<AtomicBool>,
+        stop_server: Arc<AtomicBool>,
+        handle: JoinHandle<()>,
+    }
+
+    /// Spawns a deterministic loopback Local OpenAI embeddings server that responds immediately
+    /// to `probe()` (`["lumen"]`), blocks on the first real passage batch until `release_tx`
+    /// fires, and records whether any trailing v2 text was sent for embedding.
+    fn spawn_gated_local_openai_server() -> GatedLocalOpenAiServer {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let saw_v2_embed = Arc::new(AtomicBool::new(false));
+        let saw_v2_embed_bg = Arc::clone(&saw_v2_embed);
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_server);
+
+        let server = std::thread::spawn(move || {
+            let mut gated_once = false;
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = vec![0u8; 256 * 1024];
+                        let mut n = 0usize;
+                        loop {
+                            match stream.read(&mut buf[n..]) {
+                                Ok(0) => break,
+                                Ok(read) => {
+                                    n += read;
+                                    if let Some(hdr_end) =
+                                        buf[..n].windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let headers = String::from_utf8_lossy(&buf[..hdr_end]);
+                                        let content_len = headers
+                                            .lines()
+                                            .find_map(|line| {
+                                                let (k, v) = line.split_once(':')?;
+                                                k.trim()
+                                                    .eq_ignore_ascii_case("content-length")
+                                                    .then(|| v.trim().parse::<usize>().ok())
+                                                    .flatten()
+                                            })
+                                            .unwrap_or(0);
+                                        if n >= hdr_end + 4 + content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(err)
+                                    if err.kind() == std::io::ErrorKind::WouldBlock
+                                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                                {
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let Some((_, body)) = req.split_once("\r\n\r\n") else {
+                            continue;
+                        };
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(body).unwrap_or_default();
+                        let inputs: Vec<String> = parsed["input"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let is_passage_batch = inputs.iter().any(|s| s != "lumen");
+                        if inputs.iter().any(|s| {
+                            s.contains("fts convergence beacon")
+                                || s.contains("low power fts beacon")
+                        }) {
+                            saw_v2_embed_bg.store(true, Ordering::Release);
+                        }
+                        if is_passage_batch && !gated_once {
+                            // Gate the first real passage batch (never `probe()` with ["lumen"]).
+                            gated_once = true;
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                        }
+                        let data: Vec<serde_json::Value> = inputs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, _)| {
+                                serde_json::json!({
+                                    "index": i,
+                                    "embedding": [1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                                })
+                            })
+                            .collect();
+                        let payload =
+                            serde_json::to_string(&serde_json::json!({ "data": data })).unwrap();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        GatedLocalOpenAiServer {
+            url: format!("http://127.0.0.1:{port}/v1"),
+            entered_rx,
+            release_tx,
+            saw_v2_embed,
+            stop_server,
+            handle: server,
+        }
+    }
+
+    #[test]
+    fn low_power_transition_during_semantic_stage_preempts_embed_and_converges_pending_content() {
+        use std::io::Write as _;
+
+        let GatedLocalOpenAiServer {
+            url,
+            entered_rx,
+            release_tx,
+            saw_v2_embed,
+            stop_server,
+            handle: server,
+        } = spawn_gated_local_openai_server();
+        let model = "nomic-embed-text";
+
+        let temp = make_temp_dir("low-power-preserve-content");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let briefing = docs.join("briefing.txt");
+        let write_version = |path: &Path, body: &str, secs: u64| {
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        write_version(
+            &briefing,
+            "v1 initial baseline draft before battery saver\n",
+            1_700_000_000,
+        );
+        // Seed 70 extra documents so semantic embedding spans multiple batches (> 64 chunks).
+        for i in 0..70 {
+            write_version(
+                &docs.join(format!("doc_{i:02}.txt")),
+                &format!("background corpus paragraph number {i} for batching\n"),
+                1_700_000_000,
+            );
+        }
+
+        let db_path = temp.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        lumen::scan(&db_path, &scope).unwrap();
+        // Pre-extract the 71 seed docs so Pass 1 enters `run_local_openai_embed_stage` immediately.
+        lumen::ContentBatch::stream(&db_path, 128, &AtomicBool::new(false), |_| Ok(())).unwrap();
+
+        let engine = EngineHandle::open(&db_path).unwrap();
+        *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_millis(50));
+        *engine.low_power_override.lock().unwrap() = Some(false);
+        engine.set_settings_visible(false);
+        let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(|_| {});
+        engine.record_notifier(&notifier);
+        engine.set_embedding_config(EmbeddingRuntimeConfig {
+            enabled: true,
+            backend: "local_openai".to_string(),
+            local_openai_url: url.clone(),
+            local_openai_model: model.to_string(),
+        });
+
+        // Wait deterministically until the drain worker is inside `run_local_openai_embed_stage`.
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker must enter Local OpenAI embedding batch");
+        assert!(
+            engine.state.lock().unwrap().semantic_running,
+            "semantic_running must be true while embedding batch is in flight"
+        );
+
+        // While semantic embedding is active, save v2 of briefing.txt so `content_job` has
+        // a pending row and `handle_watch_updated` coalesces `st.pending = true`.
+        write_version(
+            &briefing,
+            "v2 battery saver fts convergence beacon\n",
+            1_700_000_200,
+        );
+        lumen::scan(&db_path, &scope).unwrap();
+        engine.handle_watch_updated(&notifier);
+        assert!(
+            engine.content_drain.state.lock().unwrap().pending,
+            "trailing watch update must mark st.pending = true on active drain worker"
+        );
+
+        // Transition into Battery Saver / Low Power Mode while semantic_running is active!
+        // `handle_power_status_changed` must preempt only heavy embedding (returning immediately
+        // without blocking or clearing `st.pending`).
+        *engine.low_power_override.lock().unwrap() = Some(true);
+        let power_started = Instant::now();
+        engine.handle_power_status_changed();
+        assert!(
+            power_started.elapsed() < Duration::from_secs(1),
+            "handle_power_status_changed must not block waiting on in-flight embed batch"
+        );
+        assert!(
+            engine.content_drain.state.lock().unwrap().pending,
+            "entering low_power_mode must preserve pending content drain instead of dropping it"
+        );
+
+        // Release the in-flight embedding HTTP request and verify convergence.
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut content_converged = false;
+        let mut returned_idle = false;
+        while Instant::now() < deadline {
+            let v2_hits = engine
+                .search("battery saver fts convergence beacon", Mode::Text, 5)
+                .unwrap();
+            let v1_hits = engine
+                .search("initial baseline draft before battery saver", Mode::Text, 5)
+                .unwrap();
+            content_converged =
+                v2_hits.iter().any(|h| h.name == "briefing.txt") && v1_hits.is_empty();
+            returned_idle = !engine.content_drain.state.lock().unwrap().active;
+            if content_converged && returned_idle {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let embedded_chunks = engine.local_openai_coverage_count(&url, model);
+        let embedded_v2 = saw_v2_embed.load(Ordering::Acquire);
+        stop_server.store(true, Ordering::Release);
+        let _ = server.join();
+        engine.stop_content_drain();
+
+        assert!(
+            content_converged,
+            "trailing content_job save MUST converge into FTS after low_power_mode transition"
+        );
+        assert!(
+            returned_idle,
+            "drain worker must return cleanly to idle after content-only catch-up pass"
+        );
+        assert!(
+            !embedded_v2,
+            "trailing v2 document must NOT be sent to semantic embedding while low_power_mode is active"
+        );
+        assert!(
+            embedded_chunks < 71,
+            "semantic stage must abort remaining documents under low_power_mode, got {embedded_chunks}"
+        );
+    }
+
+    #[test]
+    fn local_openai_embed_stage_aborts_mid_batch_on_low_power_mode_without_dropping_content() {
+        use std::io::Write as _;
+
+        let GatedLocalOpenAiServer {
+            url,
+            entered_rx,
+            release_tx,
+            saw_v2_embed,
+            stop_server,
+            handle: server,
+        } = spawn_gated_local_openai_server();
+        let model = "nomic-embed-text";
+
+        let temp = make_temp_dir("low-power-local-openai-midbatch");
+        let docs = temp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let briefing = docs.join("briefing.txt");
+        let write_version = |path: &Path, body: &str, secs: u64| {
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+                .unwrap();
+        };
+        write_version(&briefing, "v1 baseline before midbatch\n", 1_700_000_000);
+        for i in 0..70 {
+            write_version(
+                &docs.join(format!("doc_{i:02}.txt")),
+                &format!("local openai midbatch corpus entry {i}\n"),
+                1_700_000_000,
+            );
+        }
+
+        let db_path = temp.0.join("index.sqlite");
+        let scope = Scope {
+            roots: vec![docs.clone()],
+            documents: true,
+            content_roots: Some(vec![docs.clone()]),
+            ..Scope::default()
+        };
+        lumen::scan(&db_path, &scope).unwrap();
+        // Pre-extract the 71 seed docs so Pass 1 enters `run_local_openai_embed_stage` immediately.
+        lumen::ContentBatch::stream(&db_path, 128, &AtomicBool::new(false), |_| Ok(())).unwrap();
+
+        let engine = EngineHandle::open(&db_path).unwrap();
+        *engine.drain_cooldown_override.lock().unwrap() = Some(Duration::from_millis(50));
+        *engine.low_power_override.lock().unwrap() = Some(false);
+        let notifier: Arc<dyn Fn(EngineEvent) + Send + Sync> = Arc::new(|_| {});
+        engine.record_notifier(&notifier);
+        engine.set_embedding_config(EmbeddingRuntimeConfig {
+            enabled: true,
+            backend: "local_openai".to_string(),
+            local_openai_url: url.clone(),
+            local_openai_model: model.to_string(),
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker must enter Local OpenAI embedding batch");
+
+        // Save v2 while embedding is active, then flip low_power_mode WITHOUT calling
+        // `handle_power_status_changed` to verify `run_local_openai_embed_stage`'s own
+        // mid-batch abort check stops before batch 2 AND preserves the trailing content drain.
+        write_version(
+            &briefing,
+            "v2 midbatch low power fts beacon\n",
+            1_700_000_300,
+        );
+        lumen::scan(&db_path, &scope).unwrap();
+        engine.handle_watch_updated(&notifier);
+        *engine.low_power_override.lock().unwrap() = Some(true);
+        let _ = release_tx.send(());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut content_converged = false;
+        let mut returned_idle = false;
+        while Instant::now() < deadline {
+            let v2_hits = engine
+                .search("midbatch low power fts beacon", Mode::Text, 5)
+                .unwrap();
+            content_converged = v2_hits.iter().any(|h| h.name == "briefing.txt");
+            returned_idle = !engine.content_drain.state.lock().unwrap().active;
+            if content_converged && returned_idle {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let embedded_chunks = engine.local_openai_coverage_count(&url, model);
+        let embedded_v2 = saw_v2_embed.load(Ordering::Acquire);
+        stop_server.store(true, Ordering::Release);
+        let _ = server.join();
+        engine.stop_content_drain();
+
+        assert!(
+            content_converged,
+            "mid-batch low_power_mode abort must not drop pending content_job FTS convergence"
+        );
+        assert!(returned_idle);
+        assert!(
+            !embedded_v2,
+            "trailing v2 document must NOT be embedded during low_power_mode"
+        );
+        assert!(
+            embedded_chunks < 71,
+            "run_local_openai_embed_stage must abort before processing remaining batches in low_power_mode, got {embedded_chunks}"
         );
     }
 

@@ -5,7 +5,7 @@
 //! until the UI submits a matching `(run_id, approval_id)` decision or cancellation fires.
 //! Untrusted model text or file contents can never bypass this barrier.
 
-use crate::agent::types::{ApprovalDecisionKind, ApprovalPolicy, RiskLevel};
+use crate::agent::types::{AgentRunMode, ApprovalDecisionKind, ApprovalPolicy, RiskLevel};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
@@ -54,6 +54,19 @@ pub fn requires_human_approval(policy: ApprovalPolicy, risk: RiskLevel, handoff:
     }
 }
 
+/// Computes the effective approval policy for a run based on its entry mode.
+///
+/// Hard invariant: runs started from `LauncherQuick` always begin under `ApprovalPolicy::Ask`
+/// regardless of the workspace policy (`AutoSafe` or `AutoAll`), so escalating from quick-answer
+/// to any L1/L2 mutation always opens the AI Window and pauses for explicit human approval first.
+/// Runs initiated directly inside `WorkspaceAgent` preserve the requested policy verbatim.
+pub fn effective_policy_for_run(mode: AgentRunMode, policy: ApprovalPolicy) -> ApprovalPolicy {
+    match mode {
+        AgentRunMode::LauncherQuick => ApprovalPolicy::Ask,
+        AgentRunMode::WorkspaceAgent => policy,
+    }
+}
+
 /// Per-run session approval tracker that scopes `AllowSession` strictly to the
 /// approved risk level (so approving an L1 file edit NEVER disables L2 shell confirmation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +83,10 @@ impl SessionApprovalState {
             allow_l1_session: false,
             allow_l2_session: false,
         }
+    }
+
+    pub fn for_run(mode: AgentRunMode, policy: ApprovalPolicy) -> Self {
+        Self::new(effective_policy_for_run(mode, policy))
     }
 
     pub fn requires_approval(&self, risk: RiskLevel, handoff: bool) -> bool {
@@ -1749,6 +1766,57 @@ impl ApprovalBroker {
 #[cfg(test)]
 mod approval_broker_tests {
     use super::*;
+
+    #[test]
+    fn session_approval_state_for_run_enforces_ask_for_launcher_quick() {
+        for requested in [
+            ApprovalPolicy::Ask,
+            ApprovalPolicy::AutoSafe,
+            ApprovalPolicy::AutoAll,
+        ] {
+            assert_eq!(
+                effective_policy_for_run(AgentRunMode::LauncherQuick, requested),
+                ApprovalPolicy::Ask
+            );
+            let mut quick = SessionApprovalState::for_run(AgentRunMode::LauncherQuick, requested);
+            assert_eq!(quick.policy, ApprovalPolicy::Ask);
+            assert!(!quick.requires_approval(RiskLevel::L0, false));
+            assert!(quick.requires_approval(RiskLevel::L1, false));
+            assert!(quick.requires_approval(RiskLevel::L2, false));
+            assert!(quick.requires_approval(RiskLevel::L2, true));
+
+            // Granting AllowSession on L1 unlocks subsequent L1 writes without disabling L2 or handoff.
+            quick.grant_session(RiskLevel::L1);
+            assert!(!quick.requires_approval(RiskLevel::L1, false));
+            assert!(quick.requires_approval(RiskLevel::L2, false));
+            assert!(quick.requires_approval(RiskLevel::L2, true));
+        }
+
+        // WorkspaceAgent preserves the configured policy verbatim.
+        assert_eq!(
+            effective_policy_for_run(AgentRunMode::WorkspaceAgent, ApprovalPolicy::Ask),
+            ApprovalPolicy::Ask
+        );
+        assert_eq!(
+            effective_policy_for_run(AgentRunMode::WorkspaceAgent, ApprovalPolicy::AutoSafe),
+            ApprovalPolicy::AutoSafe
+        );
+        assert_eq!(
+            effective_policy_for_run(AgentRunMode::WorkspaceAgent, ApprovalPolicy::AutoAll),
+            ApprovalPolicy::AutoAll
+        );
+
+        let ws_auto_safe =
+            SessionApprovalState::for_run(AgentRunMode::WorkspaceAgent, ApprovalPolicy::AutoSafe);
+        assert!(!ws_auto_safe.requires_approval(RiskLevel::L1, false));
+        assert!(ws_auto_safe.requires_approval(RiskLevel::L2, false));
+
+        let ws_auto_all =
+            SessionApprovalState::for_run(AgentRunMode::WorkspaceAgent, ApprovalPolicy::AutoAll);
+        assert!(!ws_auto_all.requires_approval(RiskLevel::L1, false));
+        assert!(!ws_auto_all.requires_approval(RiskLevel::L2, false));
+        assert!(ws_auto_all.requires_approval(RiskLevel::L2, true));
+    }
 
     #[test]
     fn approval_broker_register_and_wait_handles_immediate_submit_before_wait() {

@@ -1323,6 +1323,7 @@ final class CoreSearchWorker: @unchecked Sendable {
     private let database: URL
     private let root: URL?
     private let withNameIndex: Bool
+    private let handleLock = NSLock()
     private var handle: OpaquePointer?
     private var binBuffer: [UInt8] = [UInt8](repeating: 0, count: CoreSearchWorker.initialBinBufferCapacity)
 
@@ -1339,17 +1340,36 @@ final class CoreSearchWorker: @unchecked Sendable {
     }
 
     func open() -> OpaquePointer? {
-        if let handle { return handle }
-        handle = database.path.withCString { db in
+        handleLock.lock()
+        if let existing = handle {
+            handleLock.unlock()
+            return existing
+        }
+        handleLock.unlock()
+        let opened = database.path.withCString { db in
             if let root { return root.path.withCString { lumen_session_open_lane(db, $0, withNameIndex) } }
             return lumen_session_open_lane(db, nil, withNameIndex)
         }
-        return handle
+        handleLock.lock()
+        handle = opened
+        handleLock.unlock()
+        return opened
+    }
+
+    func interrupt() {
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        if let handle {
+            lumen_session_interrupt(handle)
+        }
     }
 
     func close() {
-        lumen_session_close(handle)
+        handleLock.lock()
+        let old = handle
         handle = nil
+        handleLock.unlock()
+        lumen_session_close(old)
     }
 
     func request(_ request: SearchRequest) throws -> SearchReply {
@@ -1571,6 +1591,9 @@ final class CoreSearchLane {
             } else if request.op == "recent" {
                 queued.removeAll { $0.op == "recent" }
             }
+            if request.mode == "text", active?.discardable == true, active?.mode == "text" {
+                worker.interrupt()
+            }
             queued.append(pending)
         }
         sendNext()
@@ -1606,9 +1629,17 @@ final class CoreSearchLane {
         sendNext()
     }
 
-    func discardQueued() { queued.removeAll { $0.discardable } }
+    func discardQueued() {
+        queued.removeAll { $0.discardable }
+        if active?.discardable == true, active?.mode == "text" {
+            worker.interrupt()
+        }
+    }
 
     func close() {
+        if active?.mode == "text" {
+            worker.interrupt()
+        }
         var settledStatusCallbacks: [@MainActor (EngineResponse) -> Void] = []
         var settledExcerptCallbacks: [@MainActor (String?) -> Void] = []
         if case .status(_, let callbacks) = active?.job {

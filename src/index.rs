@@ -677,7 +677,7 @@ pub(super) fn restrict_scope(conn: &mut Connection, coverage: &Coverage) -> Resu
     }
     let purged = purge(&tx)?;
     if !coverage.scope.documents {
-        tx.execute_batch("DELETE FROM content_fts; DELETE FROM document; DELETE FROM document_state; DELETE FROM embedding; DELETE FROM content_job;")?;
+        tx.execute_batch("DELETE FROM content_fts; DELETE FROM content_cjk_bigram; DELETE FROM document; DELETE FROM document_state; DELETE FROM embedding; DELETE FROM content_job;")?;
     } else if coverage.scope.content_roots.is_some()
         || prior.is_some_and(|scope| scope.content_roots.is_some() || scope.image_ocr)
     {
@@ -1260,6 +1260,7 @@ fn purge(tx: &Transaction<'_>) -> Result<usize> {
          INSERT INTO name_fts(name_fts, rowid, name, full, initials, searchable_path)
            SELECT 'delete', id, name, full, initials, searchable_path FROM item WHERE id IN (SELECT id FROM stale);
          DELETE FROM content_fts WHERE rowid IN (SELECT id FROM stale);
+         DELETE FROM content_cjk_bigram WHERE doc_id IN (SELECT id FROM stale);
          DELETE FROM document WHERE id IN (SELECT id FROM stale);
          DELETE FROM document_state WHERE id IN (SELECT id FROM stale);
          DELETE FROM embedding WHERE id IN (SELECT id FROM stale);",
@@ -2958,6 +2959,138 @@ pub(super) fn extract_document(
     result
 }
 
+pub(crate) fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x309F // Hiragana
+        | 0x30A0..=0x30FF // Katakana
+        | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+        | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xAC00..=0xD7AF // Hangul Syllables
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0x20000..=0x2A6DF // CJK Unified Ideographs Extension B
+        | 0x2A700..=0x2B73F // CJK Unified Ideographs Extension C
+        | 0x2B740..=0x2B81F // CJK Unified Ideographs Extension D
+        | 0x2B820..=0x2CEAF // CJK Unified Ideographs Extension E
+        | 0x2CEB0..=0x2EBEF // CJK Unified Ideographs Extension F
+        | 0x2F800..=0x2FA1F // CJK Compatibility Ideographs Supplement
+        | 0x30000..=0x3134F // CJK Unified Ideographs Extension G
+    )
+}
+
+pub(crate) fn is_cjk_bigram(term: &str) -> bool {
+    let mut chars = term.chars();
+    match (chars.next(), chars.next(), chars.next()) {
+        (Some(a), Some(b), None) => is_cjk_char(a) && is_cjk_char(b),
+        _ => false,
+    }
+}
+
+pub(crate) fn extract_cjk_bigram_slices(normalized: &str) -> Vec<&str> {
+    let mut grams = Vec::new();
+    let mut prev: Option<(usize, char)> = None;
+    for (idx, ch) in normalized.char_indices() {
+        if is_cjk_char(ch) {
+            if let Some((prev_idx, _)) = prev {
+                grams.push(&normalized[prev_idx..idx + ch.len_utf8()]);
+            }
+            prev = Some((idx, ch));
+        } else {
+            prev = None;
+        }
+    }
+    grams.sort_unstable();
+    grams.dedup();
+    grams
+}
+
+#[allow(dead_code)]
+pub(crate) fn extract_cjk_bigrams(normalized: &str) -> Vec<String> {
+    extract_cjk_bigram_slices(normalized)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn write_cjk_bigrams(tx: &Connection, id: i64, normalized: &str) -> Result<()> {
+    let grams = extract_cjk_bigram_slices(normalized);
+    if grams.is_empty() {
+        return Ok(());
+    }
+    let mut stmt =
+        tx.prepare_cached("INSERT OR IGNORE INTO content_cjk_bigram(gram, doc_id) VALUES(?1, ?2)")?;
+    for gram in grams {
+        stmt.execute(params![gram, id])?;
+    }
+    Ok(())
+}
+
+/// Incrementally backfill `content_cjk_bigram` for legacy databases in bounded
+/// batches ordered by `document.id > cursor`. Returns `Ok(true)` once backfill
+/// is complete (`info.cjk_bigram_ready = '1'`), or `Ok(false)` when more batches
+/// remain.
+pub fn backfill_cjk_bigrams_batch(conn: &Connection, batch_size: usize) -> Result<bool> {
+    if crate::cjk_bigram_ready(conn)? {
+        return Ok(true);
+    }
+    crate::ensure_cjk_bigram_schema(conn)?;
+    if crate::cjk_bigram_ready(conn)? {
+        return Ok(true);
+    }
+    let batch_size = batch_size.max(1);
+    let cursor: i64 = conn
+        .query_row(
+            "SELECT value FROM info WHERE key='cjk_bigram_backfill_cursor'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, normalized FROM document WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+    )?;
+    let rows: Vec<(i64, String)> = stmt
+        .query_map(params![cursor, (batch_size + 1) as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let has_more = rows.len() > batch_size;
+    let take_len = rows.len().min(batch_size);
+    let tx = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let db = tx.as_deref().unwrap_or(conn);
+    let mut last_id = cursor;
+    for (doc_id, normalized) in &rows[..take_len] {
+        write_cjk_bigrams(db, *doc_id, normalized)?;
+        last_id = *doc_id;
+    }
+    if has_more {
+        db.execute(
+            "INSERT INTO info(key,value) VALUES('cjk_bigram_backfill_cursor',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [last_id.to_string()],
+        )?;
+    } else {
+        db.execute(
+            "DELETE FROM info WHERE key='cjk_bigram_backfill_cursor'",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO info(key,value) VALUES('cjk_bigram_ready','1')
+             ON CONFLICT(key) DO UPDATE SET value='1'",
+            [],
+        )?;
+    }
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    Ok(!has_more)
+}
+
 pub(super) fn remove_document(conn: &Connection, id: i64) -> Result<bool> {
     let changed = conn
         .prepare_cached("DELETE FROM document WHERE id=?")?
@@ -2965,6 +3098,8 @@ pub(super) fn remove_document(conn: &Connection, id: i64) -> Result<bool> {
         != 0;
     if changed {
         conn.prepare_cached("DELETE FROM content_fts WHERE rowid=?")?
+            .execute([id])?;
+        conn.prepare_cached("DELETE FROM content_cjk_bigram WHERE doc_id=?")?
             .execute([id])?;
         conn.prepare_cached("DELETE FROM document_state WHERE id=?")?
             .execute([id])?;
@@ -2986,6 +3121,7 @@ pub(super) fn save_document_with_normalized(
         .execute(params![id, text.body, normalized])?;
     tx.prepare_cached("INSERT INTO content_fts(rowid,body) VALUES(?,?)")?
         .execute(params![id, normalized])?;
+    write_cjk_bigrams(tx, id, normalized)?;
     store_document_state(tx, id, stamp, &text.pages)?;
     Ok(true)
 }

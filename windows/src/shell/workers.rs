@@ -401,7 +401,13 @@ impl ShellRuntime {
                             continue;
                         }
                         let text_hits = engine
-                            .search_lane_slow(&plan.engine_query, Mode::Text, 24)
+                            .search_lane_slow_cancellable(
+                                &plan.engine_query,
+                                Mode::Text,
+                                24,
+                                job.generation,
+                                &search_gen,
+                            )
                             .unwrap_or_default();
                         if is_stale(job.generation) {
                             continue;

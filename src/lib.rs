@@ -48,7 +48,7 @@ pub use image_search::{
     ImageCoverage, ImageSearchSession, MODEL_ID as IMAGE_MODEL_ID, coverage as image_coverage,
     image_batch, image_scope, image_status,
 };
-pub use index::{scan, scan_with_progress};
+pub use index::{backfill_cjk_bigrams_batch, scan, scan_with_progress};
 pub use local_openai::{
     LocalOpenAiConfig, LocalOpenAiWorker, ValidatedEndpoint, validate_loopback_url,
 };
@@ -80,6 +80,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use unicode_normalization::UnicodeNormalization;
@@ -850,12 +854,68 @@ pub(crate) fn open_private_file(path: &Path) -> Result<fs::File> {
 const CREATE_ITEM_UNVERIFIED: &str =
     "CREATE INDEX IF NOT EXISTS item_unverified ON item(id) WHERE availability='unverified';";
 
+const CREATE_CJK_BIGRAM_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS content_cjk_bigram(
+        gram TEXT NOT NULL,
+        doc_id INTEGER NOT NULL,
+        PRIMARY KEY(gram, doc_id)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_content_cjk_bigram_doc ON content_cjk_bigram(doc_id);
+";
+
 fn has_item_unverified_index(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='item_unverified')",
         [],
         |r| r.get(0),
     )
+}
+
+pub(crate) fn ensure_cjk_bigram_schema(conn: &Connection) -> Result<()> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='content_cjk_bigram')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        conn.execute_batch(CREATE_CJK_BIGRAM_SCHEMA)?;
+    }
+    let has_ready_key: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM info WHERE key='cjk_bigram_ready')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_ready_key {
+        let has_docs: bool =
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM document)", [], |r| r.get(0))?;
+        if !has_docs {
+            conn.execute(
+                "INSERT OR IGNORE INTO info(key,value) VALUES('cjk_bigram_ready','1')",
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn cjk_bigram_ready(conn: &Connection) -> rusqlite::Result<bool> {
+    let ready: Option<String> = conn
+        .prepare_cached("SELECT value FROM info WHERE key='cjk_bigram_ready'")?
+        .query_row([], |r| r.get(0))
+        .optional()?;
+    Ok(ready.as_deref() == Some("1"))
+}
+
+/// Returns `true` when `err` (or any cause in its chain) is SQLite's
+/// `SQLITE_INTERRUPT` (`OperationInterrupted`) error.
+pub fn is_sqlite_interrupted(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::OperationInterrupted
+        )
+    })
 }
 
 fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Option<fs::File>)> {
@@ -946,6 +1006,7 @@ fn open_write(path: &Path, exclusive_indexer: bool) -> Result<(Connection, Optio
     if !has_item_unverified_index(&conn)? {
         let _ = conn.execute_batch(CREATE_ITEM_UNVERIFIED);
     }
+    ensure_cjk_bigram_schema(&conn)?;
     Ok((conn, lease))
 }
 
@@ -1010,6 +1071,7 @@ fn migrate_catalog(conn: &mut Connection) -> Result<()> {
     name_fast::ensure_item_size_schema(&tx)?;
     name_fast::install_generation(&tx)?;
     tx.execute_batch(CREATE_ITEM_UNVERIFIED)?;
+    ensure_cjk_bigram_schema(&tx)?;
     if !uninitialized {
         // Retain the user's scope settings, but require a policy pass and a
         // fresh journal seed even if the serialized scope is unchanged.
@@ -1469,9 +1531,58 @@ fn attach_scope(
     Ok(report)
 }
 
+struct ProgressCancelState {
+    generation: u64,
+    latest_gen: Arc<AtomicU64>,
+}
+
+unsafe extern "C" fn progress_cancel_callback(ctx: *mut std::ffi::c_void) -> std::ffi::c_int {
+    // SAFETY: `ctx` is owned by `ProgressHandlerGuard`, which unregisters the SQLite
+    // progress handler in `Drop` before deallocating `ctx`.
+    let state = unsafe { &*(ctx as *const ProgressCancelState) };
+    std::ffi::c_int::from(state.latest_gen.load(Ordering::Relaxed) != state.generation)
+}
+
+struct ProgressHandlerGuard {
+    db: *mut rusqlite::ffi::sqlite3,
+    ctx: *mut ProgressCancelState,
+}
+
+impl ProgressHandlerGuard {
+    fn install(conn: &Connection, generation: u64, latest_gen: &Arc<AtomicU64>) -> Self {
+        let ctx = Box::into_raw(Box::new(ProgressCancelState {
+            generation,
+            latest_gen: Arc::clone(latest_gen),
+        }));
+        // SAFETY: `conn` remains exclusively borrowed for the guard's entire lifetime,
+        // and `Drop` clears the SQLite progress handler before freeing `ctx`.
+        let db = unsafe { conn.handle() };
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(
+                db,
+                2000,
+                Some(progress_cancel_callback),
+                ctx.cast(),
+            );
+        }
+        Self { db, ctx }
+    }
+}
+
+impl Drop for ProgressHandlerGuard {
+    fn drop(&mut self) {
+        // SAFETY: Clear SQLite's callback pointer before freeing `self.ctx`.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(self.db, 0, None, std::ptr::null_mut());
+            drop(Box::from_raw(self.ctx));
+        }
+    }
+}
+
 /// A persistent reader for the native launcher's request stream.
 pub struct SearchSession {
     conn: Connection,
+    interrupt: Arc<rusqlite::InterruptHandle>,
     names: Option<name_fast::NameFast>,
     status_cache: std::sync::Mutex<Option<CachedStatus>>,
 }
@@ -1484,12 +1595,20 @@ impl SearchSession {
     pub fn open_with_names(path: &Path, enable_name_index: bool) -> Result<Self> {
         let path = absolute(path)?;
         let conn = open_read(&path)?;
+        let interrupt = Arc::new(conn.get_interrupt_handle());
         let names = enable_name_index.then(|| name_fast::NameFast::new(&path, &conn));
         Ok(Self {
             conn,
+            interrupt,
             names,
             status_cache: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Return a lock-free SQLite interrupt handle for cancelling in-flight queries
+    /// on this session from another thread.
+    pub fn interrupt_handle(&self) -> Arc<rusqlite::InterruptHandle> {
+        Arc::clone(&self.interrupt)
     }
 
     /// Check previously presented hits in order without reopening the main catalog.
@@ -1593,7 +1712,57 @@ impl SearchSession {
 
     pub fn search(&mut self, query: &str, mode: Mode, limit: usize) -> Result<Vec<Hit>> {
         let mut hits =
-            search_with_names(&self.conn, query, mode, limit, None, self.names.as_mut())?;
+            match search_with_names(&self.conn, query, mode, limit, None, self.names.as_mut()) {
+                Ok(hits) => hits,
+                Err(err) if is_sqlite_interrupted(&err) => {
+                    if !self.conn.is_autocommit() {
+                        let _ = self.conn.execute_batch("ROLLBACK");
+                    }
+                    return Ok(Vec::new());
+                }
+                Err(err) => return Err(err),
+            };
+        if let Some(database) = self.conn.path().filter(|path| !path.is_empty()) {
+            external::append_hits(
+                Path::new(database),
+                query,
+                mode,
+                limit.clamp(1, 100),
+                &mut hits,
+            );
+        }
+        Ok(hits)
+    }
+
+    /// Execute a search with a SQLite progress-handler cancellation check tied to
+    /// `(generation, latest_gen)`. If `latest_gen` advances past `generation` mid-scan,
+    /// SQLite aborts within ~0.5 ms and this method returns `Ok(Vec::new())` cleanly.
+    pub fn search_cancellable(
+        &mut self,
+        query: &str,
+        mode: Mode,
+        limit: usize,
+        generation: u64,
+        latest_gen: &Arc<AtomicU64>,
+    ) -> Result<Vec<Hit>> {
+        if latest_gen.load(Ordering::Relaxed) != generation {
+            return Ok(Vec::new());
+        }
+        let result = {
+            let _guard = ProgressHandlerGuard::install(&self.conn, generation, latest_gen);
+            search_with_names(&self.conn, query, mode, limit, None, self.names.as_mut())
+        };
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        let mut hits = match result {
+            Ok(hits) => hits,
+            Err(err) if is_sqlite_interrupted(&err) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        if latest_gen.load(Ordering::Relaxed) != generation {
+            return Ok(Vec::new());
+        }
         if let Some(database) = self.conn.path().filter(|path| !path.is_empty()) {
             external::append_hits(
                 Path::new(database),
@@ -1701,48 +1870,65 @@ fn search_with_names(
             name_hits = name_fast::search_disk(snapshot, &q, lex_limit)?;
         }
         let mut text_hits = Vec::new();
-        if matches!(mode, Mode::Text | Mode::All)
+        if matches!(mode, Mode::Text | Mode::All) {
+            let char_count = q.chars().count();
+            let use_cjk_bigram =
+                char_count == 2 && index::is_cjk_bigram(&q) && cjk_bigram_ready(snapshot)?;
             // The short-text query can drive the join in item path order. An
             // empty document table should not lead to a catalog-wide pass.
-            && (q.chars().count() >= 3 || snapshot.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM document)"
-            )?.query_row([], |row| row.get::<_, bool>(0))?)
-        {
-            let (stamp, state_join) = document_stamp_sql(snapshot)?;
-            let sql = if q.chars().count() >= 3 {
-                format!("SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
-                         FROM content_fts JOIN item i ON i.id=content_fts.rowid JOIN document d ON d.id=i.id
-                         {state_join} WHERE content_fts MATCH ?1 AND ?2 IS NOT NULL
-                         AND i.availability<>'unverified' ORDER BY rank,i.path LIMIT ?3")
-            } else {
-                format!(
-                    // Start at documents instead of scanning all items for ORDER BY i.path.
-                    "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
-                         FROM document d CROSS JOIN item i ON i.id=d.id
-                         {state_join} WHERE ?1 IS NOT NULL AND instr(d.normalized,?2)>0
-                         AND i.availability<>'unverified' ORDER BY i.path LIMIT ?3"
-                )
-            };
-            let mut stmt = snapshot.prepare_cached(&sql)?;
-            let rows = stmt.query_map(params![fts_phrase(&q), q, lex_limit as i64], |r| {
-                let mut h = row_hit(r, "text")?;
-                let text: String = r.get(4)?;
-                h.document_stamp = read_document_stamp(r)?;
-                // Attach the page only for a stamped PDF and a same-page match.
-                let page = if h.document_stamp.is_some()
-                    && index::DocumentKind::for_path(Path::new(&h.path))
-                        == Some(index::DocumentKind::Pdf)
-                {
-                    content::matching_page(snapshot, r.get(6)?, &text, &[&q])?
+            let should_query = char_count >= 3
+                || use_cjk_bigram
+                || snapshot
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM document)")?
+                    .query_row([], |row| row.get::<_, bool>(0))?;
+            if should_query {
+                let (stamp, state_join) = document_stamp_sql(snapshot)?;
+                let sql = if char_count >= 3 {
+                    format!("SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
+                             FROM content_fts JOIN item i ON i.id=content_fts.rowid JOIN document d ON d.id=i.id
+                             {state_join} WHERE content_fts MATCH ?1 AND ?2 IS NOT NULL
+                             AND i.availability<>'unverified' ORDER BY rank,i.path LIMIT ?3")
+                } else if use_cjk_bigram {
+                    format!(
+                        // Drive from content_cjk_bigram PK(gram, doc_id) so 2-char CJK
+                        // lookups never scan document or item tables.
+                        "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
+                             FROM content_cjk_bigram cb
+                             CROSS JOIN document d ON d.id=cb.doc_id
+                             CROSS JOIN item i ON i.id=d.id
+                             {state_join} WHERE ?1 IS NOT NULL AND cb.gram=?2 AND instr(d.normalized,?2)>0
+                             AND i.availability<>'unverified' ORDER BY i.path LIMIT ?3"
+                    )
                 } else {
-                    None
+                    format!(
+                        // Start at documents instead of scanning all items for ORDER BY i.path.
+                        "SELECT i.path,i.display,i.kind,i.availability,d.body,{stamp} AS document_stamp,d.id
+                             FROM document d CROSS JOIN item i ON i.id=d.id
+                             {state_join} WHERE ?1 IS NOT NULL AND instr(d.normalized,?2)>0
+                             AND i.availability<>'unverified' ORDER BY i.path LIMIT ?3"
+                    )
                 };
-                h.pdf_page = page.map(|(number, _)| number);
-                h.snippet = Some(short_snippet(page.map_or(&text, |(_, page)| page), &q));
-                Ok(h)
-            })?;
-            for hit in rows {
-                text_hits.push(hit?);
+                let mut stmt = snapshot.prepare_cached(&sql)?;
+                let rows = stmt.query_map(params![fts_phrase(&q), q, lex_limit as i64], |r| {
+                    let mut h = row_hit(r, "text")?;
+                    let text: String = r.get(4)?;
+                    h.document_stamp = read_document_stamp(r)?;
+                    // Attach the page only for a stamped PDF and a same-page match.
+                    let page = if h.document_stamp.is_some()
+                        && index::DocumentKind::for_path(Path::new(&h.path))
+                            == Some(index::DocumentKind::Pdf)
+                    {
+                        content::matching_page(snapshot, r.get(6)?, &text, &[&q])?
+                    } else {
+                        None
+                    };
+                    h.pdf_page = page.map(|(number, _)| number);
+                    h.snippet = Some(short_snippet(page.map_or(&text, |(_, page)| page), &q));
+                    Ok(h)
+                })?;
+                for hit in rows {
+                    text_hits.push(hit?);
+                }
             }
         }
         let mut hits = match mode {

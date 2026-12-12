@@ -469,6 +469,16 @@ pub fn stream_content(
         max,
         |conn, configured, ocr, pool, scope_identity, limit| {
             if coverage(conn)?.pending == 0 {
+                while !stop.load(Ordering::Acquire)
+                    && saved_scope(conn)?.0 == scope_identity
+                    && !crate::cjk_bigram_ready(conn)?
+                {
+                    let started = std::time::Instant::now();
+                    if crate::index::backfill_cjk_bigrams_batch(conn, 64)? {
+                        break;
+                    }
+                    crate::platform::pace_stream_batch(started.elapsed(), stop);
+                }
                 emit(&ContentBatch::default())?;
                 return Ok(());
             }
@@ -683,6 +693,9 @@ fn run_content_batch(
             }
             after = (last_mtime, last_id);
         }
+    }
+    if !stopped && !scope_changed && !crate::cjk_bigram_ready(conn).unwrap_or(true) {
+        let _ = crate::index::backfill_cjk_bigrams_batch(conn, 64);
     }
     batch.pending = coverage(conn)?.pending;
     Ok(BatchOutcome {

@@ -2,7 +2,7 @@
 
 # 快速安装与 1 分钟上手
 
-本指南涵盖 **macOS** 与 **Windows** 双平台的安装方式、8 语界面、3 步首次启动轻引导、系统权限中心、Windows 单键 `Win`/`RWin` 唤醒、一键迁移以及防回滚 ECDSA P-256 签名自动更新说明，适用于 **Lumen v0.11.0**。
+本指南涵盖 **macOS** 与 **Windows** 双平台的安装方式、8 语实时动态切换界面、3 步首次启动轻引导、系统权限中心、Windows 单键 `Win`/`RWin` 唤醒、一键迁移以及防回滚 ECDSA P-256 签名自动更新说明，适用于 **Lumen v0.12.0**。
 
 > **更喜欢看视频上手？** 推荐先看 3 分钟作者原声导览：[**▶ Lumen v0.9.1 官方新手导览视频（B 站）**](https://www.bilibili.com/video/BV1r3koznEvo/)（或在 [官网主页](https://surfire.github.io/Lumen/#demos) 免登录直接播放）——23 秒全景速览 + 8 章手把手拆解全部高频快捷键，看完只记 3 个键（热键 · `?` · `Tab`）。
 

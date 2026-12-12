@@ -5,8 +5,8 @@
 <h1 align="center">Lumen</h1>
 
 <p align="center">
-  <strong>Everything-speed whole-disk search + Personal AI Agent (v0.11.0) — 100% open source on macOS &amp; Windows.</strong><br>
-  One shared Rust incremental &amp; <code>mmap</code> core wrapped in true native OS shells (AppKit/SwiftUI on macOS, Win32/WebView2 on Windows)—unifying non-blocking hotkey panel wake, ~1 ms in-memory typo-tolerant search across 1.6M+ files, active <code>CoarseIvf</code> ANN hybrid RAG, hardened <code>ai</code> Personal Agent (direct-exec L0, persistent MCP pool, Memory &amp; Skills), Windows standalone <code>Win</code> key wake &amp; Explorer Space QuickLook, and rollback-proof signed auto-updates with zero subscriptions.
+  <strong>Everything-speed whole-disk search + Personal AI Agent (v0.12.0) — 100% open source on macOS &amp; Windows.</strong><br>
+  One shared Rust incremental, <code>mmap</code> &amp; unified lexical/RRF fusion core wrapped in true native OS shells (AppKit/SwiftUI on macOS, Win32/WebView2 on Windows)—unifying non-blocking hotkey panel wake, zero-rebuild 2-char CJK bigram acceleration &amp; interruptible search, O(1) recent files, hardened <code>ai</code> Personal Agent (approval-first Quick Ask writes, direct-exec L0, persistent MCP pool), Windows opt-in clipboard &amp; standalone <code>Win</code> key wake, and rollback-proof signed auto-updates with zero subscriptions.
 </p>
 
 <p align="center">
@@ -104,7 +104,7 @@
 
 ## Six Everyday Workflows Solved in One Bar
 
-### 01 · Whole-Disk ~1 ms Engine Lookup, `mmap` Cold Start &amp; Non-Blocking Wake (v0.11.0 Core Hardening)
+### 01 · Whole-Disk ~1 ms Engine Lookup, Unified Fusion, CJK Bigram Speedup &amp; Non-Blocking Wake (v0.12.0)
 - **~1 ms Engine Lookup Across 1.67M Files, `mmap` Cold Start &amp; 0.13–0.29 ms Live Patching**: Shared Rust core crates (`lumen-domain`/`lumen-net`/`lumen-preview`) add a read-only `mmap` flat cache (`<db>-names.soa` with CRC32 + `scope_hash`), SQLite `item_delta` live patching (`disk_fallbacks == 0`), a persistent `SearchPool`, camelCase/underscore acronym hits, 1-char Myers typo tolerance, **2.51× faster** binary FFI, and non-blocking hotkey panel wake on both OSes (zero synchronous UIA/COM probes before `ShowWindow`/`orderFront`; cold/warm/idle-suspend GUI first-frame wake is measured end-to-end against the `p95 ≤ 100 ms` gate in [Benchmark Protocol](docs/BENCHMARK.md)). **500K files fit inside 70.1 MiB (0.36 ms in-memory engine p50)** on macOS and **42.6 MiB (0.93 ms in-memory engine p50)** on Windows 11, while 1,667,692 real disk items fit in **144.7 MiB** (engine pinyin initials **0.79 ms**).
 - **Sub-Millisecond Structured Filters &amp; Built-In Pinyin**: Zero extra `stat()` calls power **0.28–0.42 ms** `s:` / `m:` filtering with autocomplete hints, paired with full pinyin/initials, shorthand aliases (`vsc`, `ps`, `wx`), and hashed local usage affinity.
 - **Inspect Any Format Before Opening It**: Press **`⌘Y` / `Ctrl+Y`** for inline preview or **`Space`** for an adaptive floating window—rendering offline Markdown (local images &amp; light/dark media, never hanging on external badges), lock-free cancellable Word/RTF (zero blank stalls on rapid switching), multi-sheet Excel tabs, code, and PDFs (amber-highlighted match pages on macOS, **continuous scrollable &amp; zoomable viewer** on Windows). Windows also brings **Explorer Space QuickLook** (images, streaming video, code, Office, PDF—toggleable in Settings).

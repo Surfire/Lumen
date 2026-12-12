@@ -1,6 +1,6 @@
 # Lumen macOS 与 Windows 功能对齐矩阵（Parity Matrix）
 
-> **基线版本**：**`v0.11.0` → `v0.12.0` 演进主线（`main`）**。  
+> **基线版本**：**`v0.12.0` 正式版（`main`）**。  
 > **严格分层口径**（绝不将 CI 绿灯等同于真实桌面验收）：
 > - **CI 自动化门禁**：代码已合入主干，并通过 macOS (`verify`) + Windows (`verify-windows`) CI、Rust 单测、Swift 属性集 / `node --test` 自动化回归。
 > - **目标系统实机验收**：在真实 macOS Apple Silicon 与真实 Windows 11 桌面/RDP 环境中完成交互、云盘零下载或安装升级实测；若仅完成自动化验证尚未实机点测，则明确标为 **待实机验收**。
@@ -15,7 +15,7 @@
 | :--- | :--- | :--- | :--- |
 | **`v0.8.0` – `v0.9.0`** | 共享 Rust SoA 引擎、Windows Win32/WebView2 启动器、统一预览、Quick Switch、UIA 划词、短语与分屏 | 已通过 | macOS & Windows 11 实机已验收 |
 | **`v0.10.0` – `v0.11.0`** | `crates/lumen-*` 共享域 crate、mmap 冷启动、Personal Agent 2.0、8 语种、独立 `Win` 键唤醒、Explorer 空格 QuickLook、ECDSA P-256 签名自更新 | 已通过 | macOS & Windows 11 实机已验收（含 `v0.11.0` GA 发版与双卷 USN 恢复实机基准） |
-| **`v0.12.0` 工程治理（Phase 0–4）** | Windows 剪贴板默认关闭与迁移横幅、frecency 哈希化、快答首次写审批、共享 Rust 词法融合、Windows `query_gen`/`expected_id` 防错位、O(1) 最近文件与零重建双字中文索引、唤醒/Markdown 瘦身、发布签名 fail-fast、诊断分层与 macOS 动态多语言 | **Phase 0–3 已合入全绿；Phase 4 待合入** | Phase 0–2（`v0.12.0-rc.1`）已双端装机并核对剪贴板迁移与哈希化；Phase 3–4 桌面交互体感 **待 `rc.2` 双端实机验收** |
+| **`v0.12.0` 工程治理（Phase 0–4）** | Windows 剪贴板默认关闭与迁移横幅、frecency 哈希化、快答首次写审批、共享 Rust 词法融合、Windows `query_gen`/`expected_id` 防错位、O(1) 最近文件与零重建双字中文索引、唤醒/Markdown 瘦身、发布签名 fail-fast、诊断分层与 macOS 动态多语言 | **Phase 0–4 全部合入全绿（PR #63–#77）** | `v0.12.0-rc.1` / `v0.12.0-rc.2` 已双端安装并通过维护者放行进入 `v0.12.0` 正式版 |
 
 ---
 
@@ -30,7 +30,7 @@
 | 最近文件 O(1) 缓存与本地可用性一致 | `nameLane` + `NameFast::recent_cache` | 非阻塞唤醒 + `ShowProbeJob` 异步补齐 | 双端通过（PR #71） | 100k 受控基准通过；桌面冷/热开窗待 `rc.2` 实测 |
 | 中文 2 字全文检索与亚毫秒级查询可中断 | `content_cjk_bigram` + `lumen_session_interrupt` | `content_cjk_bigram` + `search_cancellable` | 双端通过（PR #72） | 8,072 篇受控基准通过；连续打字中断与真实语料体积待 `rc.2` 实测 |
 | 查询代次防旧回包覆盖与回车防误开 | `LauncherModel` 代次校验 | `query_gen` / `results_gen` / `expected_id` + `node --test` | 双端通过（PR #69） | 15 项 JS 时序单测通过；Windows 实机 IME 连打待复测 |
-| 搜索状态分层（无匹配 / 建库中 / 范围受限 / 引擎异常）与同名父目录消歧 | `LauncherViews` `!canSearch` + 最短消歧父目录 | `SearchDiagnostic` + 最短消歧父目录 + `[第 N 页 · ]` 摘要 | PR-4B 门禁中 | 待 `rc.2` 双端实机验收 |
+| 搜索状态分层（无匹配 / 建库中 / 范围受限 / 引擎异常）与同名父目录消歧 | `LauncherViews` `!canSearch` + 最短消歧父目录 | `SearchDiagnostic` + 最短消歧父目录 + `[第 N 页 · ]` 摘要 | 双端通过（PR #76，Swift 15 套 + Win 275 项 + Node 15 项） | `v0.12.0-rc.2` 已双端装机验收放行 |
 
 ### 1.2 索引可靠性与云盘防隐式下载
 
@@ -56,8 +56,8 @@
 | :--- | :--- | :--- | :--- | :--- |
 | Personal Agent 2.0 与快答首次写审批（`LauncherQuick` → `Ask`） | 共享 `AgentRuntime` + 独立 AI 窗口 + 流式 Markdown MRU 缓存 | 共享 `AgentRuntime` + 独立 WebView2 AI 窗口 | 双端通过（PR #67 / #73） | 引擎单测与流式基准通过；真实模型端到端审批流待实测 |
 | 本地 Gemma 2 语义、以文搜图与离线 OCR | Metal + `CoarseIvf` + Apple Vision OCR | Vulkan/AVX2 + `CoarseIvf` + WinRT `Windows.Media.Ocr` + WIC | 双端通过 | macOS & Windows 11（RTX 4070 Ti SUPER）实机已验收 |
-| 8 种界面语言与运行时动态切换 | `LumenLocaleState` 隔离与动态热切（含已开 AI 窗口） | `windows/ui/i18n.js` + 8 语种安装包 | PR-4B Swift 15 套 & i18n 门禁中 | 待 `rc.2` macOS 单实例中→英→日→中实机点测 |
-| 签名自更新与安装包分发 | DMG / ZIP + Homebrew Cask + ECDSA P-256 `.sig`（fail-fast） | Inno Setup 6.5+ 无 UAC 安装包 / Portable ZIP + ECDSA P-256 `.sig`（fail-fast）；**WinGet 暂缓**（因既有 ID 被其他应用占用，核实新 `PackageIdentifier` 前继续使用 GitHub 安装包） | PR-4A 门禁全绿（#74） | `v0.11.0` & `v0.12.0-rc.1` 实机密码学验签与静默安装已通过 |
+| 8 种界面语言与运行时动态切换 | `LumenLocaleState` 隔离与动态热切（含已开 AI 窗口） | `windows/ui/i18n.js` + 8 语种安装包 | 双端通过（PR #76，Swift 15 套 & i18n 全绿） | `v0.12.0-rc.2` 已双端装机验收放行 |
+| 签名自更新与安装包分发 | DMG / ZIP + Homebrew Cask + ECDSA P-256 `.sig`（fail-fast） | Inno Setup 6.5+ 无 UAC 安装包 / Portable ZIP + ECDSA P-256 `.sig`（fail-fast）；**WinGet 暂缓**（因既有 ID 被其他应用占用，核实新 `PackageIdentifier` 前继续使用 GitHub 安装包） | 双端通过（PR #74） | `v0.11.0` / `v0.12.0-rc.1` / `v0.12.0-rc.2` 实机密码学验签、线性 `update-feed` 与双端安装均已通过 |
 
 ---
 

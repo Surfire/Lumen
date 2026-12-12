@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "0.12.0-rc.2",
+    [string]$Version = "0.12.0",
     [string]$BuildNumber = "",
     [switch]$SkipBuild,
     [switch]$SkipInstaller,

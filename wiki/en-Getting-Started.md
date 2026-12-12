@@ -2,7 +2,7 @@
 
 # Installation & 1-Minute Setup
 
-This guide covers installing **Lumen v0.11.0** on **macOS** and **Windows**, 8 native UI languages, the 3-step first-run onboarding card, macOS System Permissions center, Windows standalone `Win`/`RWin` wake hotkey, 1-click migration, rollback-proof signed auto-updates, and preserving macOS permissions across upgrades.
+This guide covers installing **Lumen v0.12.0** on **macOS** and **Windows**, live 8-language UI switching, the 3-step first-run onboarding card, macOS System Permissions center, Windows standalone `Win`/`RWin` wake hotkey, 1-click migration, rollback-proof signed auto-updates, and preserving macOS permissions across upgrades.
 
 ---
 

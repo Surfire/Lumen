@@ -105,9 +105,24 @@ def check_preflight(version: str, expected_build: str | None) -> list[str]:
         f"CHANGELOG.md top section must start with '## {version}', found '## {first_h2}'",
     )
 
-    # 3. i18n + Winget manifest syntax & placeholder gate
+    # 3. i18n + Winget manifest hygiene gate (blocks occupied Lumen.Lumen ID)
     rc, out = run_cmd([sys.executable, "-B", "scripts/check-i18n.py"])
     expect(rc == 0, f"scripts/check-i18n.py failed:\n{out}")
+
+    # 3b. Ensure occupied WinGet ID `Lumen.Lumen` is never recommended in public docs/site
+    public_docs = [
+        "README.md",
+        "README.en.md",
+        "site/index.html",
+        "site/app.js",
+        *[str(p.relative_to(ROOT)) for p in sorted((ROOT / "wiki").glob("*.md"))],
+    ]
+    for rel in public_docs:
+        txt = read_text(rel)
+        expect(
+            "lumen.lumen" not in txt.lower(),
+            f"{rel} must not reference occupied WinGet PackageIdentifier 'Lumen.Lumen'",
+        )
 
     # 4. Website asset link integrity & JS syntax
     site_html = read_text("site/index.html")
@@ -223,17 +238,24 @@ def check_post_release(version: str) -> list[str]:
         if mac_zip_sha:
             expect(f'sha256 "{mac_zip_sha}"' in repo_cask, "packaging/homebrew/Casks/lumen.rb sha256 mismatch")
 
-        # 2c. Winget manifest directory & real SHA-256
-        winget_inst = ROOT / f"windows/installer/winget/manifests/l/Lumen/Lumen/{version}/Lumen.Lumen.installer.yaml"
-        if winget_inst.exists():
+        # 2c. Optional Winget manifest SHA-256 check (only when a verified non-Lumen.Lumen ID is present)
+        winget_root = ROOT / "windows/installer/winget/manifests"
+        winget_matches = (
+            sorted(winget_root.rglob(f"{version}/*.installer.yaml"))
+            if winget_root.is_dir()
+            else []
+        )
+        for winget_inst in winget_matches:
+            expect(
+                "lumen.lumen" not in winget_inst.name.lower(),
+                f"Occupied WinGet manifest must not be present: {winget_inst}",
+            )
             wt = winget_inst.read_text(encoding="utf-8")
             if win_setup_sha:
                 expect(
                     win_setup_sha.upper() in wt.upper(),
                     f"Winget {version} InstallerSha256 does not match Release SHA256SUMS.txt ({win_setup_sha.upper()})",
                 )
-        else:
-            errors.append(f"Missing Winget manifest directory for {version}: {winget_inst}")
 
         # 2d. Live GitHub Wiki sync check (dry-run must report already up to date)
         rc, wiki_out = run_cmd(["sh", "scripts/sync-wiki.sh"])

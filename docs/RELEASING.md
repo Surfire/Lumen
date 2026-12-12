@@ -61,10 +61,10 @@ Lumen 支持 **macOS（Path B 社区签名 / Path A Developer ID 公证）** 与
   ```sh
   sh scripts/sync-wiki.sh --push -m "docs(wiki): publish bilingual Lumen v<X.Y.Z> Wiki"
   ```
-- [ ] **按真实 `SHA256SUMS.txt` 补齐包管理器清单**：
-  - 按 `Lumen-<X.Y.Z>-win64-setup.exe` 真实 SHA-256 新增 `windows/installer/winget/manifests/l/Lumen/Lumen/<X.Y.Z>/` 全 10 个清单（切勿在发版前填全零占位符，否则会被 `scripts/check-i18n.py` 拦截）；
-  - 同步仓内模板 [`packaging/homebrew/Casks/lumen.rb`](../packaging/homebrew/Casks/lumen.rb) 的 `version` 与 `sha256`（与线上 `Surfire/homebrew-tap` 一致），提 PR 合并进 `main`。
-- [ ] 运行发版后全链路线上复核，确认 **Release 资产、Homebrew Tap、Winget SHA-256、GitHub Pages 与线上 Wiki 全部绿灯**：
+- [ ] **按真实 `SHA256SUMS.txt` 同步包管理器清单**：
+  - 同步仓内模板 [`packaging/homebrew/Casks/lumen.rb`](../packaging/homebrew/Casks/lumen.rb) 的 `version` 与 `sha256`（与线上 `Surfire/homebrew-tap` 一致），提 PR 合并进 `main`；
+  - **WinGet 暂缓**：`Lumen.Lumen` 已被 `microsoft/winget-pkgs` 其他应用占用，核实新唯一 `PackageIdentifier` 前勿提交 WinGet 清单或推荐 `winget install Lumen.Lumen`，Windows 端统一通过 GitHub Releases 安装包分发。
+- [ ] 运行发版后全链路线上复核，确认 **Release 资产、Homebrew Tap、GitHub Pages 与线上 Wiki 全部绿灯**：
   ```sh
   python3 -B scripts/check-release-readiness.py --version <X.Y.Z> --post-release
   ```

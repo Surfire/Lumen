@@ -4,6 +4,7 @@ param(
     [string]$BuildNumber = "",
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
+    [string]$WingetInstallerManifest = "",
     [switch]$UpdateWingetSha
 )
 
@@ -21,7 +22,6 @@ $SourceExe = Join-Path $WindowsDir "target\release\lumen-win.exe"
 $GemmaAssetsManifest = Join-Path $RepoRoot "scripts\gemma-assets.json"
 $InstallerScript = Join-Path $WindowsDir "installer\lumen.iss"
 $DistDir = Join-Path $WindowsDir "dist"
-$WingetInstallerManifest = Join-Path $WindowsDir "installer\winget\manifests\l\Lumen\Lumen\$Version\Lumen.Lumen.installer.yaml"
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 function Write-Utf8NoBom {
@@ -241,6 +241,12 @@ Write-Utf8NoBom -Path $ShaSumsPath -Content (($SumLines -join "`n") + "`n")
 Write-Host "Wrote checksums file '$ShaSumsPath'."
 
 if ($UpdateWingetSha) {
+    if ([string]::IsNullOrWhiteSpace($WingetInstallerManifest)) {
+        throw "WinGet manifest updates require an explicit -WingetInstallerManifest path for a verified unique PackageIdentifier (Lumen.Lumen is already occupied in microsoft/winget-pkgs)."
+    }
+    if ($WingetInstallerManifest -match '(?i)Lumen\.Lumen') {
+        throw "Refusing to update occupied WinGet PackageIdentifier 'Lumen.Lumen': '$WingetInstallerManifest'."
+    }
     if (-not $InstallerBuilt) {
         Write-Warning "Skipping Winget InstallerSha256 update because installer .exe was not built (-SkipInstaller)."
     }

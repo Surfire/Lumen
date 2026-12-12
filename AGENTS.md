@@ -82,4 +82,4 @@ python3 -B scripts/check-release-readiness.py --version <X.Y.Z>
 ```
 
 - Follow every step in `docs/RELEASING.md` (8-manifest version/build parity, `CHANGELOG.md`, dual-platform gates, and for GA: `README.md`/`README.en.md`, `site/`, `wiki/*.md`, and user sign-off).
-- After a GA tag publishes, sync the live GitHub Wiki (`sh scripts/sync-wiki.sh --push`), add the Winget `<X.Y.Z>` manifests + sync `packaging/homebrew/Casks/lumen.rb` with the real `SHA256SUMS.txt` hashes, and confirm green with `python3 -B scripts/check-release-readiness.py --version <X.Y.Z> --post-release`.
+- After a GA tag publishes, sync the live GitHub Wiki (`sh scripts/sync-wiki.sh --push`), sync `packaging/homebrew/Casks/lumen.rb` with the real `SHA256SUMS.txt` hashes (WinGet stays paused until a verified non-`Lumen.Lumen` PackageIdentifier is adopted), and confirm green with `python3 -B scripts/check-release-readiness.py --version <X.Y.Z> --post-release`.

@@ -36,13 +36,15 @@ NON_CODE_EXACT = {
     ".github/workflows/pages.yml",
     ".github/workflows/release.yml",
     "scripts/sync-wiki.sh",
-    "scripts/check-verified-ci.py",
     "scripts/check-release-readiness.py",
     "scripts/check-i18n.py",
     "scripts/publish-update-feed.py",
 }
 MACOS_APP_EXACT = {
+    "scripts/swift-sources.txt",
     "scripts/build-app.sh",
+    "scripts/run-swift-properties.sh",
+    "scripts/test-swift-properties.swift",
     "scripts/package-release.sh",
     "scripts/install-app.py",
     "scripts/smoke-app.py",
@@ -142,9 +144,12 @@ def cmd_ci_scope(args: argparse.Namespace) -> int:
             if not isinstance(batch, list):
                 raise RuntimeError("unexpected pulls/files response")
             for item in batch:
-                name = item.get("filename") if isinstance(item, dict) else None
-                if name:
-                    files.append(name)
+                if not isinstance(item, dict):
+                    continue
+                for key in ("filename", "previous_filename"):
+                    name = item.get(key)
+                    if name:
+                        files.append(name)
             if len(batch) < 100:
                 break
         else:

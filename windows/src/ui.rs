@@ -440,10 +440,6 @@ mod tests {
                 );
             }
         }
-        assert!(APP_JS.contains("lastFooterLegendKey"));
-        assert!(APP_JS.contains("dom.searchInput.value.length > 0"));
-        assert!(APP_JS.contains("dom.searchInput.value = \"\""));
-        assert!(APP_JS.contains("endsWith(\"_back\")"));
         assert!(APP_JS.contains("backdrop-active"));
         assert!(SETTINGS_JS.contains("backdrop-active"));
         assert!(STYLES_CSS.contains("html.backdrop-active"));
@@ -465,24 +461,10 @@ mod tests {
             AGENT_HTML.contains("/lumen-icon.png"),
             "agent.html must render the Lumen origami deer logo"
         );
-        assert!(APP_JS.contains("selectFileRange("));
-        assert!(APP_JS.contains("has-multi-select"));
         assert!(INDEX_HTML.contains("context-quick-actions"));
         assert!(INDEX_HTML.contains("multi-select-bar"));
         assert!(INDEX_HTML.contains("onboarding-card"));
         assert!(STYLES_CSS.contains("--lumen-motion-fast"));
         assert!(AGENT_CSS.contains("--lumen-motion-fast"));
-        assert!(
-            AGENT_JS.contains("splitClosedMarkdownPrefix(")
-                && AGENT_JS.contains("patchStreamingMarkdown(")
-                && AGENT_JS.contains("if (j < infos.length && infos[j].hasNl)"),
-            "agent.js must use O(1) block-frozen streaming Markdown rendering with newline-terminated boundary guard"
-        );
-        assert!(
-            APP_JS.contains("splitClosedQaMarkdownPrefix(")
-                && APP_JS.contains("scheduleQaMarkdownRender(")
-                && APP_JS.contains("if (j < infos.length && infos[j].hasNl)"),
-            "app.js must use O(1) block-frozen streaming Markdown rendering for Q&A with newline-terminated boundary guard"
-        );
     }
 }

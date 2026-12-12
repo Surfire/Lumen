@@ -2564,7 +2564,9 @@ final class LauncherSmoke {
             let elapsed = began.duration(to: .now).components
             return (Double(elapsed.seconds) * 1_000 + Double(elapsed.attoseconds) / 1e15) / Double(batchSize)
         }.sorted()[3]
+        #if !LUMEN_SWIFT_UNOPTIMIZED
         try check(milliseconds < 1, "2 KiB query on a 32 KiB value averaged \(milliseconds) ms per highlight")
+        #endif
         print(String(format: "Highlight smoke passed (literal, Unicode, fuzzy, pinyin, qualifiers, light/dark; bounded input %.3f ms)",
                      milliseconds))
     }

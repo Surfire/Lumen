@@ -1668,5 +1668,15 @@
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener("message", (event) => handleHostMessage(event.data));
   }
+  if (window.__LUMEN_TEST__) {
+    window.__LUMEN_TEST__.agent = {
+      splitClosedMarkdownPrefix,
+      createStreamingMarkdownCache,
+      patchStreamingMarkdown,
+      handleHostMessage,
+      state,
+      dom,
+    };
+  }
   postToHost({ type: "agent_window_ready" });
 })();

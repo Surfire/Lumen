@@ -1741,15 +1741,17 @@ private func testCloudBoundaryAndPreviewRenderer() async throws {
                           "WKWebView DOM check failed for \(name): headCSP=\(counts.headCSP) totalCSP=\(counts.totalCSP) refresh=\(counts.refresh) scriptRan=\(counts.scriptRan) html=\(vOut.prefix(240))")
         }
 
-        // Direct injectHeadSnippet CSP enforcement proof (without <script> stripping)
-        let directSnippet = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none';\">"
-        let directInjected = DocumentPreviewRenderer.injectHeadSnippet(
-            directSnippet,
-            into: "<div>x</div><head></head><script>window.__ran=42;</script>"
-        )
+        // Direct shared Rust `sanitizeStandaloneHTML` CSP enforcement proof in live WKWebView
+        let directCSP = "default-src 'none'; script-src 'none';"
+        guard let directInjected = DocumentPreviewRenderer.sanitizeStandaloneHTML(
+            "<div>x</div><head></head><script>window.__ran=42;</script>",
+            csp: directCSP
+        ) else {
+            throw TestFailure(message: "sanitizeStandaloneHTML returned nil")
+        }
         let directCounts = try await evaluateWebKitMetaCounts(html: directInjected)
         try propCheck(directCounts.headCSP == 1 && directCounts.totalCSP == 1 && directCounts.scriptRan == 0,
-                      "WKWebView live CSP enforcement failed on injectHeadSnippet: \(directCounts) html=\(directInjected.prefix(240))")
+                      "WKWebView live CSP enforcement failed on sanitizeStandaloneHTML: \(directCounts) html=\(directInjected.prefix(240))")
 
         // INV-80: Paragraph trailing backslash hard line break parity (odd -> <br>, even -> literal backslash + \n)
         let inv80URL = tmp.appendingPathComponent("inv80-breaks.md")

@@ -6,13 +6,13 @@ use super::*;
 pub struct HostCore {
     pub(super) engine: EngineHandle,
     pub(super) apps: Arc<AppCatalog>,
-    pub(super) settings: WinSettings,
+    pub(super) settings: Arc<WinSettings>,
     pub(super) settings_path: PathBuf,
     pub(super) data_dir: PathBuf,
     pub(super) dialog_adapter: Box<dyn DialogAdapter>,
     pub(super) preview_registry: Arc<Mutex<PreviewResourceRegistry>>,
     pub(super) file_icons: Arc<FileIconCache>,
-    pub(super) frecency: FrecencyStore,
+    pub(super) frecency: Arc<FrecencyStore>,
     pub(super) currency_store: CurrencyRateStore,
     pub(super) snippets: SnippetLibrary,
     pub(super) clipboard: ClipboardHistoryStore,
@@ -21,7 +21,7 @@ pub struct HostCore {
     pub(super) bookmarks: BookmarkLibrary,
     pub(super) scripts: ScriptCatalog,
     pub(super) secrets: SecretStore,
-    pub(super) captured_context: Option<CapturedContext>,
+    pub(super) captured_context: Option<Arc<CapturedContext>>,
     pub(super) last_foreground_hwnd: isize,
     pub(super) file_diagnosis: Option<FileDiagnosisView>,
     pub(super) content_scope_preview: Option<ContentScopePreviewView>,
@@ -203,13 +203,13 @@ impl HostCore {
         let mut core = Self {
             engine,
             apps: Arc::new(apps),
-            settings: normalized_settings,
+            settings: Arc::new(normalized_settings),
             settings_path,
             data_dir,
             dialog_adapter,
             preview_registry: Arc::new(Mutex::new(PreviewResourceRegistry::new())),
             file_icons: Arc::new(FileIconCache::new()),
-            frecency,
+            frecency: Arc::new(frecency),
             currency_store,
             snippets,
             clipboard,
@@ -295,7 +295,7 @@ impl HostCore {
                 || !core.engine.cached_scope_view().content_roots.is_empty()
                 || !core.settings.ai_providers.is_empty())
         {
-            core.settings.onboarding_completed = true;
+            core.settings_mut().onboarding_completed = true;
         }
         core.sync_engine_embedding_config();
         core.refresh_results();
@@ -328,6 +328,14 @@ impl HostCore {
 
     pub fn settings(&self) -> &WinSettings {
         &self.settings
+    }
+
+    pub(super) fn settings_mut(&mut self) -> &mut WinSettings {
+        Arc::make_mut(&mut self.settings)
+    }
+
+    pub(super) fn frecency_mut(&mut self) -> &mut FrecencyStore {
+        Arc::make_mut(&mut self.frecency)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -374,7 +382,7 @@ impl HostCore {
         if monitor_key.trim().is_empty() {
             return Vec::new();
         }
-        self.settings
+        self.settings_mut()
             .saved_panel_positions
             .insert(monitor_key.to_string(), SavedPanelPosition { x, y });
         self.persist_settings()
@@ -382,7 +390,7 @@ impl HostCore {
 
     pub fn clear_panel_position(&mut self, monitor_key: &str) -> Vec<HostEffect> {
         if self
-            .settings
+            .settings_mut()
             .saved_panel_positions
             .remove(monitor_key)
             .is_some()
@@ -399,7 +407,7 @@ impl HostCore {
         status: HotKeyStatus,
         conflict_toast: String,
     ) -> Vec<HostEffect> {
-        self.settings.hotkey = previous;
+        self.settings_mut().hotkey = previous;
         self.hotkey_status = status;
         let mut effects = self.persist_settings();
         effects.push(toast_error(conflict_toast));
@@ -821,17 +829,16 @@ impl HostCore {
         self.cold_selection_retried_in_show = false;
         self.recent_files_pending_in_show = false;
         self.last_foreground_hwnd = foreground_hwnd;
-        self.captured_context = immediate_context;
+        self.captured_context = immediate_context.map(Arc::new);
         self.ai_card_open = false;
         self.script_card_open = false;
         self.active_dialog = None;
         self.quick_switch_folders.clear();
         self.refresh_results_with_options(false, true);
         self.pending_force_query_sync.store(true, Ordering::Release);
-        (
-            self.show_generation,
-            vec![self.state_update_effect(), HostEffect::ResizePanel],
-        )
+        // `show_panel()` calls `reposition_and_resize_main()` before `execute_effects()`,
+        // so emitting `ResizePanel` here would trigger a duplicate synchronous `SetWindowPos`.
+        (self.show_generation, vec![self.state_update_effect()])
     }
 
     pub fn recent_files_pending_in_show(&self) -> bool {
@@ -853,10 +860,10 @@ impl HostCore {
         }
         let mut changed = false;
         if !self.context_stripped_in_show
-            && captured_context.is_some()
-            && self.captured_context != captured_context
+            && let Some(ctx) = captured_context
+            && self.captured_context.as_deref() != Some(&ctx)
         {
-            self.captured_context = captured_context;
+            self.captured_context = Some(Arc::new(ctx));
             changed = true;
         }
         if !self.dialog_dismissed_in_show && active_dialog.is_some() {
@@ -900,7 +907,7 @@ impl HostCore {
         }
         self.cold_selection_retried_in_show = true;
         if !self.context_stripped_in_show && captured_context.is_some() {
-            self.captured_context = captured_context;
+            self.captured_context = captured_context.map(Arc::new);
             self.refresh_results();
         }
         let mut effects = self.handle_run_ai_prompt(mode, text, target_lang);
@@ -921,7 +928,7 @@ impl HostCore {
         self.dialog_dismissed_in_show = false;
         self.cold_selection_retried_in_show = false;
         self.last_foreground_hwnd = foreground_hwnd;
-        self.captured_context = captured_context;
+        self.captured_context = captured_context.map(Arc::new);
         self.ai_card_open = false;
         self.script_card_open = false;
 

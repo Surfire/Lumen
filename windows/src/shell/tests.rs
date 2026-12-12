@@ -1706,9 +1706,9 @@ fn rc3_regressions_preview_toggle_deferred_shell_clear_query_discovery_quick_cop
         path: temp.0.display().to_string(),
         name: "temp".to_string(),
     }];
-    core.captured_context = Some(CapturedContext::ClipboardText {
+    core.captured_context = Some(Arc::new(CapturedContext::ClipboardText {
         text: "clip".to_string(),
-    });
+    }));
     let prev_gen = core.search_gen_handle().load(Ordering::Acquire);
     let reveal_effs = core.handle_ui_message(UiToHost::Activate {
         index: 0,
@@ -2697,7 +2697,7 @@ fn m5_rag_scoped_qa_emits_citations_and_citation_preview_jumps_to_pdf_page() {
         .unwrap();
     drop(writer);
 
-    core.settings
+    core.settings_mut()
         .ai_providers
         .push(crate::settings::AiProviderConfig {
             id: "local-test".to_string(),
@@ -2706,7 +2706,7 @@ fn m5_rag_scoped_qa_emits_citations_and_citation_preview_jumps_to_pdf_page() {
             model: "qwen3".to_string(),
             api_format: "openai_chat".to_string(),
         });
-    core.settings.active_ai_provider_id = Some("local-test".to_string());
+    core.settings_mut().active_ai_provider_id = Some("local-test".to_string());
     core.scope_stack.push(ScopeBreadcrumb {
         path: project.to_string_lossy().into_owned(),
         name: "project".to_string(),
@@ -3023,7 +3023,7 @@ fn pr42_open_in_ai_lazy_submenu_back_and_copy_path_dispatch() {
     std::fs::write(&readme, b"# demo\n").unwrap();
 
     let mut core = make_host_core(&root);
-    core.settings.locale = Some("zh-Hans".to_string());
+    core.settings_mut().locale = Some("zh-Hans".to_string());
     core.locale = "zh-Hans".to_string();
     let readme_str = readme.to_string_lossy().into_owned();
     core.results = vec![ResultRow {
@@ -3668,7 +3668,7 @@ fn instant_show_skips_sync_probes_enforces_generation_and_retries_cold_selection
             .iter()
             .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
     );
-    assert_eq!(core.captured_context, Some(ctx));
+    assert_eq!(core.captured_context.as_deref(), Some(&ctx));
     assert_eq!(core.active_dialog, Some(dialog));
     assert_eq!(core.quick_switch_folders.len(), 1);
 
@@ -4716,7 +4716,7 @@ fn instant_show_defers_cold_recent_files_and_gates_async_hydration() {
     std::fs::create_dir_all(&root).unwrap();
 
     let mut core = make_host_core(&root);
-    core.settings.show_recent_files = true;
+    core.settings_mut().show_recent_files = true;
 
     // Cold engine: prepare_for_instant_show must not block on SQLite and must flag hydration.
     let (gen1, _) = core.prepare_for_instant_show(0x1111, None);
@@ -4779,6 +4779,91 @@ fn instant_show_defers_cold_recent_files_and_gates_async_hydration() {
         "late recent_files must be ignored once the user starts typing"
     );
     assert!(!core.results.iter().any(|r| r.id.starts_with("recent:")));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn instant_show_skips_duplicate_resize_and_async_search_shares_cow_arcs() {
+    let root = std::env::temp_dir().join(format!("lumen-win-cow-wake-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let doc = root.join("report-alpha.txt");
+    std::fs::write(&doc, b"alpha body").unwrap();
+
+    let mut core = make_host_core(&root);
+
+    // 1. prepare_for_instant_show must NOT emit HostEffect::ResizePanel (show_panel already calls
+    //    reposition_and_resize_main() right before execute_effects()).
+    let ctx = CapturedContext::SelectedText {
+        text: "selected snippet".to_string(),
+        app_name: Some("Notepad".to_string()),
+        can_replace: false,
+    };
+    let (_gen, show_effs) = core.prepare_for_instant_show(0x4242, Some(ctx));
+    assert!(
+        !show_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::ResizePanel)),
+        "prepare_for_instant_show must not emit duplicate ResizePanel"
+    );
+
+    // 2. Consecutive keystrokes share settings, frecency, and captured_context via O(1) Arc::clone.
+    let effs1 = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "rep".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 1,
+    });
+    let effs2 = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "repo".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 2,
+    });
+    let extract = |effs: &[HostEffect]| {
+        effs.iter()
+            .find_map(|e| match e {
+                HostEffect::ScheduleAsyncSearch {
+                    settings,
+                    frecency,
+                    captured_context,
+                    ..
+                } => Some((
+                    Arc::clone(settings),
+                    Arc::clone(frecency),
+                    captured_context.as_ref().map(Arc::clone),
+                )),
+                _ => None,
+            })
+            .expect("expected ScheduleAsyncSearch")
+    };
+    let (s1, f1, c1) = extract(&effs1);
+    let (s2, f2, c2) = extract(&effs2);
+    assert!(Arc::ptr_eq(&s1, &s2));
+    assert!(Arc::ptr_eq(&s1, &core.settings));
+    assert!(Arc::ptr_eq(&f1, &f2));
+    assert!(Arc::ptr_eq(&f1, &core.frecency));
+    assert!(Arc::ptr_eq(c1.as_ref().unwrap(), c2.as_ref().unwrap()));
+
+    // 3. Copy-on-write detaches settings and frecency only on mutation.
+    let _ = core.handle_ui_message(UiToHost::SetShowRecentFiles {
+        enabled: !core.settings().show_recent_files,
+    });
+    core.record_frecency_key(&doc.display().to_string());
+    let effs3 = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "repor".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 3,
+    });
+    let (s3, f3, c3) = extract(&effs3);
+    assert!(!Arc::ptr_eq(&s1, &s3));
+    assert!(Arc::ptr_eq(&s3, &core.settings));
+    assert!(!Arc::ptr_eq(&f1, &f3));
+    assert!(Arc::ptr_eq(&f3, &core.frecency));
+    // Unmutated captured_context stays shared.
+    assert!(Arc::ptr_eq(c1.as_ref().unwrap(), c3.as_ref().unwrap()));
 
     let _ = std::fs::remove_dir_all(&root);
 }

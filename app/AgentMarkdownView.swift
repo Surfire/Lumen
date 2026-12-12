@@ -75,10 +75,63 @@ final class AgentMarkdownBlockCache {
     }
 
     private let maxEntries = 48
+    private let maxStreamingEntries = 4
     private var entriesByHash: [Int: Entry] = [:]
     private var lruOrder: [Int] = []
-    private var lastStreamingEntry: Entry?
+    /// Small bounded MRU list of active streaming entries so alternating/multi-pane views don't thrash.
+    private var streamingEntries: [Entry] = []
     private var nextVersionCounter: UInt64 = 1
+
+    func resetForTesting() {
+        entriesByHash.removeAll()
+        lruOrder.removeAll()
+        streamingEntries.removeAll()
+    }
+
+    private func recordStreamingEntry(_ entry: Entry, replacingIndex: Int? = nil) {
+        if let idx = replacingIndex, idx < streamingEntries.count {
+            streamingEntries.remove(at: idx)
+        }
+        streamingEntries.append(entry)
+        if streamingEntries.count > maxStreamingEntries {
+            streamingEntries.removeFirst(streamingEntries.count - maxStreamingEntries)
+        }
+    }
+
+    /// Exact byte-level UTF-8 prefix comparison via SIMD `memcmp` (avoids O(N) Unicode grapheme normalization).
+    private static func utf8PrefixEquals(_ lhs: String, _ rhs: String, byteCount: Int) -> Bool {
+        if byteCount == 0 { return true }
+        guard lhs.utf8.count >= byteCount, rhs.utf8.count >= byteCount else { return false }
+        if let equal = lhs.utf8.withContiguousStorageIfAvailable({ aBuf in
+            rhs.utf8.withContiguousStorageIfAvailable { bBuf -> Bool in
+                guard aBuf.count >= byteCount, bBuf.count >= byteCount,
+                      let aPtr = aBuf.baseAddress, let bPtr = bBuf.baseAddress else {
+                    return false
+                }
+                if aPtr == bPtr { return true }
+                return memcmp(aPtr, bPtr, byteCount) == 0
+            }
+        }), let result = equal {
+            return result
+        }
+        let aEnd = lhs.utf8.index(lhs.utf8.startIndex, offsetBy: byteCount)
+        let bEnd = rhs.utf8.index(rhs.utf8.startIndex, offsetBy: byteCount)
+        return lhs.utf8[..<aEnd].elementsEqual(rhs.utf8[..<bEnd])
+    }
+
+    /// Scans only `[offset ..< s.utf8.count]` for `\r` (0x0D) using `memchr`.
+    private static func utf8ContainsCR(_ s: String, fromUTF8Offset offset: Int = 0) -> Bool {
+        let total = s.utf8.count
+        guard offset < total else { return false }
+        if let found = s.utf8.withContiguousStorageIfAvailable({ buf -> Bool in
+            guard let base = buf.baseAddress, offset < buf.count else { return false }
+            return memchr(base.advanced(by: offset), 0x0D, buf.count - offset) != nil
+        }) {
+            return found
+        }
+        let start = s.utf8.index(s.utf8.startIndex, offsetBy: offset)
+        return s.utf8[start...].contains(0x0D)
+    }
 
     private func allocateFrozenVersion() -> UInt64 {
         defer { nextVersionCounter &+= 1 }
@@ -144,29 +197,53 @@ final class AgentMarkdownBlockCache {
     }
 
     func snapshot(for raw: String) -> AgentMarkdownSnapshot {
-        // Fast path 1: exact same snapshot re-evaluated by SwiftUI layout pass.
-        if let prev = lastStreamingEntry, !raw.utf8.contains(0x0D), prev.normalized == raw {
-            return prev.snapshot
-        }
+        let rawUTF8Count = raw.utf8.count
 
-        // Fast path 2: incremental streaming append with O(1) UTF-8 byte-offset prefix slicing.
-        // Avoids full-document `\r` normalization, full-document hashing, and O(N) Character walks.
-        if let prev = lastStreamingEntry,
-           prev.frozenUTF8Count > 0,
-           !raw.utf8.contains(0x0D),
-           raw.utf8.count >= prev.frozenUTF8Count {
-            let prevEnd = prev.normalized.utf8.index(prev.normalized.utf8.startIndex, offsetBy: prev.frozenUTF8Count)
-            let rawEnd = raw.utf8.index(raw.utf8.startIndex, offsetBy: prev.frozenUTF8Count)
-            if raw[..<rawEnd] == prev.normalized[..<prevEnd] {
+        // Fast path 1 & 2: check bounded MRU streaming entries (most recent first).
+        // Avoids full-string `\r` scan when `raw` monotonically appends to `prev.normalized`
+        // (which is already CR-free) and uses SIMD `memcmp` instead of Unicode grapheme `Substring.==`.
+        for idx in streamingEntries.indices.reversed() {
+            let prev = streamingEntries[idx]
+            let prevUTF8Count = prev.normalized.utf8.count
+
+            // Exact match (layout re-evaluation with unchanged text).
+            if rawUTF8Count == prevUTF8Count,
+               Self.utf8PrefixEquals(raw, prev.normalized, byteCount: rawUTF8Count) {
+                if idx != streamingEntries.count - 1 {
+                    recordStreamingEntry(prev, replacingIndex: idx)
+                }
+                return prev.snapshot
+            }
+
+            // Monotonic streaming append with frozen prefix: only scan the newly appended suffix
+            // `[prevUTF8Count ..< rawUTF8Count]` for `\r` when the entire `prev.normalized` prefix matches.
+            if prev.frozenUTF8Count > 0,
+               rawUTF8Count >= prevUTF8Count,
+               !Self.utf8ContainsCR(raw, fromUTF8Offset: prevUTF8Count),
+               Self.utf8PrefixEquals(raw, prev.normalized, byteCount: prevUTF8Count) {
+                let rawEnd = raw.utf8.index(raw.utf8.startIndex, offsetBy: prev.frozenUTF8Count)
                 let tail = String(raw[rawEnd...])
                 let parsedTail = AgentMarkdownParser.parse(tail, startID: prev.nextStableID)
                 let entry = buildIncrementalEntry(normalized: raw, prev: prev, tail: tail, parsedTail: parsedTail)
-                lastStreamingEntry = entry
+                recordStreamingEntry(entry, replacingIndex: idx)
+                return entry.snapshot
+            }
+
+            // Active-tail edit preserving the frozen prefix without CR in the active tail.
+            if prev.frozenUTF8Count > 0,
+               rawUTF8Count >= prev.frozenUTF8Count,
+               Self.utf8PrefixEquals(raw, prev.normalized, byteCount: prev.frozenUTF8Count),
+               !Self.utf8ContainsCR(raw, fromUTF8Offset: prev.frozenUTF8Count) {
+                let rawEnd = raw.utf8.index(raw.utf8.startIndex, offsetBy: prev.frozenUTF8Count)
+                let tail = String(raw[rawEnd...])
+                let parsedTail = AgentMarkdownParser.parse(tail, startID: prev.nextStableID)
+                let entry = buildIncrementalEntry(normalized: raw, prev: prev, tail: tail, parsedTail: parsedTail)
+                recordStreamingEntry(entry, replacingIndex: idx)
                 return entry.snapshot
             }
         }
 
-        let normalized = raw.utf8.contains(0x0D)
+        let normalized = Self.utf8ContainsCR(raw)
             ? raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
             : raw
 
@@ -176,16 +253,17 @@ final class AgentMarkdownBlockCache {
         }
 
         // Fallback incremental path for CR-normalized streaming inputs.
-        if let prev = lastStreamingEntry,
-           prev.frozenUTF8Count > 0,
-           normalized.utf8.count >= prev.frozenUTF8Count {
-            let prevEnd = prev.normalized.utf8.index(prev.normalized.utf8.startIndex, offsetBy: prev.frozenUTF8Count)
-            let normEnd = normalized.utf8.index(normalized.utf8.startIndex, offsetBy: prev.frozenUTF8Count)
-            if normalized[..<normEnd] == prev.normalized[..<prevEnd] {
+        let normUTF8Count = normalized.utf8.count
+        for idx in streamingEntries.indices.reversed() {
+            let prev = streamingEntries[idx]
+            if prev.frozenUTF8Count > 0,
+               normUTF8Count >= prev.frozenUTF8Count,
+               Self.utf8PrefixEquals(normalized, prev.normalized, byteCount: prev.frozenUTF8Count) {
+                let normEnd = normalized.utf8.index(normalized.utf8.startIndex, offsetBy: prev.frozenUTF8Count)
                 let tail = String(normalized[normEnd...])
                 let parsedTail = AgentMarkdownParser.parse(tail, startID: prev.nextStableID)
                 let entry = buildIncrementalEntry(normalized: normalized, prev: prev, tail: tail, parsedTail: parsedTail)
-                lastStreamingEntry = entry
+                recordStreamingEntry(entry, replacingIndex: idx)
                 store(entry, key: key)
                 return entry.snapshot
             }
@@ -213,7 +291,7 @@ final class AgentMarkdownBlockCache {
             frozenUTF8Count: frozenUTF8Count,
             nextStableID: nextStableID
         )
-        lastStreamingEntry = entry
+        recordStreamingEntry(entry)
         store(entry, key: key)
         return entry.snapshot
     }
@@ -232,14 +310,21 @@ final class AgentMarkdownBlockCache {
 /// Bounded `@MainActor` cache for parsed inline Markdown `AttributedString`s so frozen paragraphs,
 /// list items, headings, and table cells never re-parse inline Markdown during streaming updates.
 @MainActor
-private final class AgentInlineMarkdownCache {
+final class AgentInlineMarkdownCache {
     static let shared = AgentInlineMarkdownCache()
 
     private let maxEntries = 512
     private var cache: [String: AttributedString] = [:]
     private var insertionOrder: [String] = []
 
-    func attributed(for raw: String) -> AttributedString {
+    var entryCount: Int { cache.count }
+
+    func resetForTesting() {
+        cache.removeAll()
+        insertionOrder.removeAll()
+    }
+
+    func attributed(for raw: String, cacheResult: Bool = true) -> AttributedString {
         if let hit = cache[raw] {
             return hit
         }
@@ -252,6 +337,7 @@ private final class AgentInlineMarkdownCache {
         } else {
             parsed = AttributedString(raw)
         }
+        guard cacheResult else { return parsed }
         cache[raw] = parsed
         insertionOrder.append(raw)
         if insertionOrder.count > maxEntries {
@@ -286,11 +372,46 @@ private final class AgentCodeHighlightCache {
     }
 
     private let maxEntries = 96
+    private let maxStreamingPrefixes = 4
     private var cache: [CacheKey: AttributedString] = [:]
     private var insertionOrder: [CacheKey] = []
-    private var lastStreamingPrefix: StreamingPrefix?
+    private var streamingPrefixes: [StreamingPrefix] = []
 
-    func highlighted(_ code: String, language: String?, colorScheme: ColorScheme) -> AttributedString {
+    private func recordStreamingPrefix(_ prefix: StreamingPrefix, replacingIndex: Int? = nil) {
+        if let idx = replacingIndex, idx < streamingPrefixes.count {
+            streamingPrefixes.remove(at: idx)
+        }
+        streamingPrefixes.append(prefix)
+        if streamingPrefixes.count > maxStreamingPrefixes {
+            streamingPrefixes.removeFirst(streamingPrefixes.count - maxStreamingPrefixes)
+        }
+    }
+
+    private static func utf8PrefixEquals(_ code: String, prefix: String, byteCount: Int) -> Bool {
+        if byteCount == 0 { return true }
+        guard code.utf8.count >= byteCount, prefix.utf8.count >= byteCount else { return false }
+        if let equal = code.utf8.withContiguousStorageIfAvailable({ aBuf in
+            prefix.utf8.withContiguousStorageIfAvailable { bBuf -> Bool in
+                guard aBuf.count >= byteCount, bBuf.count >= byteCount,
+                      let aPtr = aBuf.baseAddress, let bPtr = bBuf.baseAddress else {
+                    return false
+                }
+                if aPtr == bPtr { return true }
+                return memcmp(aPtr, bPtr, byteCount) == 0
+            }
+        }), let result = equal {
+            return result
+        }
+        let cut = code.utf8.index(code.utf8.startIndex, offsetBy: byteCount)
+        return code.utf8[..<cut].elementsEqual(prefix.utf8)
+    }
+
+    func highlighted(
+        _ code: String,
+        language: String?,
+        colorScheme: ColorScheme,
+        cacheResult: Bool = true
+    ) -> AttributedString {
         let normalizedLang = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let isDark = colorScheme == .dark
         let key = CacheKey(code: code, language: normalizedLang, isDark: isDark)
@@ -299,18 +420,26 @@ private final class AgentCodeHighlightCache {
         }
 
         // Streaming active code-block fast path: reuse already-highlighted completed lines
-        // when the prefix contains no unclosed block comment or multiline template literal.
-        if let prev = lastStreamingPrefix,
-           prev.language == normalizedLang,
-           prev.isDark == isDark,
-           code.utf8.count >= prev.prefixUTF8Count {
-            let cut = code.utf8.index(code.utf8.startIndex, offsetBy: prev.prefixUTF8Count)
-            if code[..<cut] == prev.prefixCode {
+        // across up to 4 concurrent streaming panes when no multiline comment/template is open.
+        for idx in streamingPrefixes.indices.reversed() {
+            let prev = streamingPrefixes[idx]
+            if prev.language == normalizedLang,
+               prev.isDark == isDark,
+               code.utf8.count >= prev.prefixUTF8Count,
+               Self.utf8PrefixEquals(code, prefix: prev.prefixCode, byteCount: prev.prefixUTF8Count) {
+                let cut = code.utf8.index(code.utf8.startIndex, offsetBy: prev.prefixUTF8Count)
                 let tail = String(code[cut...])
                 let tailAttr = AgentCodeSyntaxHighlighter.highlight(tail, language: normalizedLang, colorScheme: colorScheme)
                 var combined = prev.prefixAttributed
                 combined.append(tailAttr)
-                advanceStreamingPrefixIfSafe(code: code, language: normalizedLang, isDark: isDark, colorScheme: colorScheme, base: prev)
+                advanceStreamingPrefixIfSafe(
+                    code: code,
+                    language: normalizedLang,
+                    isDark: isDark,
+                    colorScheme: colorScheme,
+                    base: prev,
+                    replacingIndex: idx
+                )
                 return combined
             }
         }
@@ -322,23 +451,25 @@ private final class AgentCodeHighlightCache {
                 let prefixStr = String(code[..<prefixEnd])
                 if Self.isSafeLineSplitPrefix(prefixStr) {
                     let prefixAttr = AgentCodeSyntaxHighlighter.highlight(prefixStr, language: normalizedLang, colorScheme: colorScheme)
-                    lastStreamingPrefix = StreamingPrefix(
+                    recordStreamingPrefix(StreamingPrefix(
                         language: normalizedLang,
                         isDark: isDark,
                         prefixCode: prefixStr,
                         prefixUTF8Count: prefixStr.utf8.count,
                         prefixAttributed: prefixAttr
-                    )
+                    ))
                 }
             }
-            cache[key] = full
-            insertionOrder.append(key)
-            if insertionOrder.count > maxEntries {
-                let evictCount = maxEntries / 4
-                for old in insertionOrder.prefix(evictCount) {
-                    cache.removeValue(forKey: old)
+            if cacheResult {
+                cache[key] = full
+                insertionOrder.append(key)
+                if insertionOrder.count > maxEntries {
+                    let evictCount = maxEntries / 4
+                    for old in insertionOrder.prefix(evictCount) {
+                        cache.removeValue(forKey: old)
+                    }
+                    insertionOrder.removeFirst(evictCount)
                 }
-                insertionOrder.removeFirst(evictCount)
             }
         }
         return full
@@ -349,7 +480,8 @@ private final class AgentCodeHighlightCache {
         language: String,
         isDark: Bool,
         colorScheme: ColorScheme,
-        base: StreamingPrefix
+        base: StreamingPrefix,
+        replacingIndex: Int
     ) {
         guard code.count <= 24_000 else { return }
         let start = code.utf8.index(code.utf8.startIndex, offsetBy: base.prefixUTF8Count)
@@ -360,12 +492,15 @@ private final class AgentCodeHighlightCache {
         var nextAttr = base.prefixAttributed
         nextAttr.append(AgentCodeSyntaxHighlighter.highlight(delta, language: language, colorScheme: colorScheme))
         let nextPrefixStr = String(code[..<newPrefixEnd])
-        lastStreamingPrefix = StreamingPrefix(
-            language: language,
-            isDark: isDark,
-            prefixCode: nextPrefixStr,
-            prefixUTF8Count: nextPrefixStr.utf8.count,
-            prefixAttributed: nextAttr
+        recordStreamingPrefix(
+            StreamingPrefix(
+                language: language,
+                isDark: isDark,
+                prefixCode: nextPrefixStr,
+                prefixUTF8Count: nextPrefixStr.utf8.count,
+                prefixAttributed: nextAttr
+            ),
+            replacingIndex: replacingIndex
         )
     }
 
@@ -938,6 +1073,7 @@ enum AgentCodeSyntaxHighlighter {
 struct AgentMarkdownView: View {
     let markdown: String
     var compact: Bool = false
+    var isStreaming: Bool = false
 
     private var blockSpacing: CGFloat { compact ? 7 : 10 }
 
@@ -954,15 +1090,15 @@ struct AgentMarkdownView: View {
                 .equatable()
             }
             ForEach(snapshot.activeBlocks) { active in
-                AgentMarkdownBlockRow(block: active, compact: compact)
+                AgentMarkdownBlockRow(block: active, compact: compact, cacheInlineResults: !isStreaming)
                     .equatable()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    fileprivate static func inlineTextView(_ raw: String) -> Text {
-        Text(AgentInlineMarkdownCache.shared.attributed(for: raw))
+    fileprivate static func inlineTextView(_ raw: String, cacheResult: Bool = true) -> Text {
+        Text(AgentInlineMarkdownCache.shared.attributed(for: raw, cacheResult: cacheResult))
     }
 }
 
@@ -994,9 +1130,12 @@ private struct FrozenMarkdownBlocksView: View, Equatable {
 private struct AgentMarkdownBlockRow: View, Equatable {
     let block: AgentMarkdownBlock
     let compact: Bool
+    var cacheInlineResults: Bool = true
 
     nonisolated static func == (lhs: AgentMarkdownBlockRow, rhs: AgentMarkdownBlockRow) -> Bool {
-        lhs.compact == rhs.compact && lhs.block == rhs.block
+        lhs.compact == rhs.compact
+            && lhs.cacheInlineResults == rhs.cacheInlineResults
+            && lhs.block == rhs.block
     }
 
     private var bodyFontSize: CGFloat { compact ? 13 : 13.5 }
@@ -1066,12 +1205,22 @@ private struct AgentMarkdownBlockRow: View, Equatable {
             }
 
         case .table(_, let headers, let rows):
-            AgentMarkdownTableView(headers: headers, rows: rows, compact: compact)
-                .equatable()
+            AgentMarkdownTableView(
+                headers: headers,
+                rows: rows,
+                compact: compact,
+                cacheInlineResults: cacheInlineResults
+            )
+            .equatable()
 
         case .codeBlock(_, let language, let code):
-            AgentMarkdownCodeBlockView(language: language, code: code, compact: compact)
-                .equatable()
+            AgentMarkdownCodeBlockView(
+                language: language,
+                code: code,
+                compact: compact,
+                cacheHighlightResult: cacheInlineResults
+            )
+            .equatable()
 
         case .blockquote(_, let text):
             HStack(alignment: .top, spacing: 10) {
@@ -1115,7 +1264,7 @@ private struct AgentMarkdownBlockRow: View, Equatable {
     }
 
     private func inlineText(_ raw: String) -> Text {
-        AgentMarkdownView.inlineTextView(raw)
+        AgentMarkdownView.inlineTextView(raw, cacheResult: cacheInlineResults)
     }
 }
 
@@ -1134,11 +1283,15 @@ private struct AgentMarkdownTableView: View, Equatable {
     let headers: [String]
     let rows: [[String]]
     var compact: Bool = false
+    var cacheInlineResults: Bool = true
     @State private var containerWidth: CGFloat = 0
     @State private var contentWidth: CGFloat = 0
 
     nonisolated static func == (lhs: AgentMarkdownTableView, rhs: AgentMarkdownTableView) -> Bool {
-        lhs.compact == rhs.compact && lhs.headers == rhs.headers && lhs.rows == rhs.rows
+        lhs.compact == rhs.compact
+            && lhs.cacheInlineResults == rhs.cacheInlineResults
+            && lhs.headers == rhs.headers
+            && lhs.rows == rhs.rows
     }
 
     private var overflowsHorizontally: Bool {
@@ -1154,7 +1307,7 @@ private struct AgentMarkdownTableView: View, Equatable {
                 Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
                     GridRow {
                         ForEach(Array(headers.enumerated()), id: \.offset) { col, header in
-                            AgentMarkdownView.inlineTextView(header)
+                            AgentMarkdownView.inlineTextView(header, cacheResult: cacheInlineResults)
                                 .font(.system(size: cellSize, weight: .semibold))
                                 .foregroundStyle(LumenTheme.textPrimary)
                                 .padding(.horizontal, hPad)
@@ -1172,7 +1325,7 @@ private struct AgentMarkdownTableView: View, Equatable {
                     ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
                         GridRow {
                             ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
-                                AgentMarkdownView.inlineTextView(cell)
+                                AgentMarkdownView.inlineTextView(cell, cacheResult: cacheInlineResults)
                                     .font(.system(size: cellSize))
                                     .foregroundStyle(LumenTheme.textPrimary.opacity(0.92))
                                     .lineSpacing(3.5)
@@ -1236,10 +1389,14 @@ private struct AgentMarkdownCodeBlockView: View, Equatable {
     let language: String?
     let code: String
     var compact: Bool = false
+    var cacheHighlightResult: Bool = true
     @State private var copied = false
 
     nonisolated static func == (lhs: AgentMarkdownCodeBlockView, rhs: AgentMarkdownCodeBlockView) -> Bool {
-        lhs.compact == rhs.compact && lhs.language == rhs.language && lhs.code == rhs.code
+        lhs.compact == rhs.compact
+            && lhs.cacheHighlightResult == rhs.cacheHighlightResult
+            && lhs.language == rhs.language
+            && lhs.code == rhs.code
     }
 
     var body: some View {
@@ -1277,7 +1434,12 @@ private struct AgentMarkdownCodeBlockView: View, Equatable {
             Divider().opacity(0.4)
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(AgentCodeHighlightCache.shared.highlighted(code, language: language, colorScheme: colorScheme))
+                Text(AgentCodeHighlightCache.shared.highlighted(
+                    code,
+                    language: language,
+                    colorScheme: colorScheme,
+                    cacheResult: cacheHighlightResult
+                ))
                     .font(.system(size: compact ? 11.5 : 12, design: .monospaced))
                     .lineSpacing(3.5)
                     .textSelection(.enabled)
@@ -1298,9 +1460,10 @@ private struct AgentMarkdownCodeBlockView: View, Equatable {
 struct FixedWidthAgentMarkdown: View {
     let markdown: String
     let width: CGFloat
+    var isStreaming: Bool = false
 
     var body: some View {
-        AgentMarkdownView(markdown: markdown, compact: true)
+        AgentMarkdownView(markdown: markdown, compact: true, isStreaming: isStreaming)
             .frame(width: max(120, width), alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -1311,13 +1474,19 @@ final class LauncherMarkdownDocumentView: NSView {
     let host: NSHostingView<FixedWidthAgentMarkdown>
     var renderedMarkdown: String = ""
     private var renderedWidth: CGFloat = 560
+    private var renderedStreaming: Bool = false
 
     override var isFlipped: Bool { true }
 
-    init(markdown: String, width: CGFloat = 560) {
+    init(markdown: String, width: CGFloat = 560, isStreaming: Bool = false) {
         self.renderedMarkdown = markdown
         self.renderedWidth = max(120, width)
-        self.host = NSHostingView(rootView: FixedWidthAgentMarkdown(markdown: markdown, width: max(120, width)))
+        self.renderedStreaming = isStreaming
+        self.host = NSHostingView(rootView: FixedWidthAgentMarkdown(
+            markdown: markdown,
+            width: max(120, width),
+            isStreaming: isStreaming
+        ))
         super.init(frame: .zero)
         host.sizingOptions = [.intrinsicContentSize]
         addSubview(host)
@@ -1325,18 +1494,23 @@ final class LauncherMarkdownDocumentView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func update(markdown: String, width: CGFloat) {
+    func update(markdown: String, width: CGFloat, isStreaming: Bool = false) {
         let clamped = max(120, width)
         renderedMarkdown = markdown
         renderedWidth = clamped
-        host.rootView = FixedWidthAgentMarkdown(markdown: markdown, width: clamped)
+        renderedStreaming = isStreaming
+        host.rootView = FixedWidthAgentMarkdown(markdown: markdown, width: clamped, isStreaming: isStreaming)
     }
 
     func preferredHeight(forWidth width: CGFloat) -> CGFloat {
         let clamped = max(120, width)
         if abs(clamped - renderedWidth) > 1 {
             renderedWidth = clamped
-            host.rootView = FixedWidthAgentMarkdown(markdown: renderedMarkdown, width: clamped)
+            host.rootView = FixedWidthAgentMarkdown(
+                markdown: renderedMarkdown,
+                width: clamped,
+                isStreaming: renderedStreaming
+            )
         }
         host.frame = NSRect(x: 0, y: 0, width: clamped, height: max(1, host.frame.height))
         host.layoutSubtreeIfNeeded()
@@ -1355,11 +1529,76 @@ struct LauncherMarkdownScrollView: NSViewRepresentable {
     let label: String
     let identifier: String
     var page: Int = 0
+    var isStreaming: Bool = false
 
     final class Coordinator {
         var page = 0
         var lastMarkdown: String?
         var lastWidth: CGFloat = 0
+        var lastIsStreaming = false
+        private var pendingLayoutWork: DispatchWorkItem?
+        private var lastLayoutTime: CFAbsoluteTime = 0
+        static let streamingCoalesceInterval: TimeInterval = 0.033
+
+        deinit {
+            pendingLayoutWork?.cancel()
+        }
+
+        @MainActor
+        func applyLayout(
+            scroll: NSScrollView,
+            doc: LauncherMarkdownDocumentView,
+            markdown: String,
+            width: CGFloat,
+            isStreaming: Bool
+        ) {
+            lastLayoutTime = CFAbsoluteTimeGetCurrent()
+            let savedOrigin = scroll.contentView.bounds.origin
+            doc.update(markdown: markdown, width: width, isStreaming: isStreaming)
+            let targetHeight = max(scroll.contentView.bounds.height, doc.preferredHeight(forWidth: width))
+            doc.frame = NSRect(x: 0, y: 0, width: width, height: targetHeight)
+            doc.layoutSubtreeIfNeeded()
+            if savedOrigin.y > 0 {
+                let maxY = max(0, doc.frame.height - scroll.contentView.bounds.height)
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: min(savedOrigin.y, maxY)))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        }
+
+        @MainActor
+        func scheduleOrRunLayout(
+            scroll: NSScrollView,
+            doc: LauncherMarkdownDocumentView,
+            markdown: String,
+            width: CGFloat,
+            isStreaming: Bool
+        ) {
+            if !isStreaming {
+                pendingLayoutWork?.cancel()
+                pendingLayoutWork = nil
+                applyLayout(scroll: scroll, doc: doc, markdown: markdown, width: width, isStreaming: false)
+                return
+            }
+
+            let now = CFAbsoluteTimeGetCurrent()
+            let elapsed = now - lastLayoutTime
+            if elapsed >= Self.streamingCoalesceInterval && pendingLayoutWork == nil {
+                applyLayout(scroll: scroll, doc: doc, markdown: markdown, width: width, isStreaming: true)
+                return
+            }
+
+            pendingLayoutWork?.cancel()
+            let delay = max(0.004, Self.streamingCoalesceInterval - elapsed)
+            let work = DispatchWorkItem { [weak self, weak scroll, weak doc] in
+                MainActor.assumeIsolated {
+                    guard let self, let scroll, let doc else { return }
+                    self.pendingLayoutWork = nil
+                    self.applyLayout(scroll: scroll, doc: doc, markdown: markdown, width: width, isStreaming: true)
+                }
+            }
+            pendingLayoutWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -1370,7 +1609,7 @@ struct LauncherMarkdownScrollView: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.setAccessibilityLabel(label)
-        let doc = LauncherMarkdownDocumentView(markdown: markdown)
+        let doc = LauncherMarkdownDocumentView(markdown: markdown, isStreaming: isStreaming)
         scroll.documentView = doc
         return scroll
     }
@@ -1381,19 +1620,18 @@ struct LauncherMarkdownScrollView: NSViewRepresentable {
         let viewportWidth = max(120, scroll.contentSize.width)
         let markdownChanged = context.coordinator.lastMarkdown != markdown
         let widthChanged = abs(viewportWidth - context.coordinator.lastWidth) > 1
-        if markdownChanged || widthChanged {
-            let savedOrigin = scroll.contentView.bounds.origin
+        let streamingChanged = context.coordinator.lastIsStreaming != isStreaming
+        if markdownChanged || widthChanged || streamingChanged {
             context.coordinator.lastMarkdown = markdown
             context.coordinator.lastWidth = viewportWidth
-            doc.update(markdown: markdown, width: viewportWidth)
-            let targetHeight = max(scroll.contentView.bounds.height, doc.preferredHeight(forWidth: viewportWidth))
-            doc.frame = NSRect(x: 0, y: 0, width: viewportWidth, height: targetHeight)
-            doc.layoutSubtreeIfNeeded()
-            if savedOrigin.y > 0 {
-                let maxY = max(0, doc.frame.height - scroll.contentView.bounds.height)
-                scroll.contentView.scroll(to: NSPoint(x: 0, y: min(savedOrigin.y, maxY)))
-                scroll.reflectScrolledClipView(scroll.contentView)
-            }
+            context.coordinator.lastIsStreaming = isStreaming
+            context.coordinator.scheduleOrRunLayout(
+                scroll: scroll,
+                doc: doc,
+                markdown: markdown,
+                width: viewportWidth,
+                isStreaming: isStreaming
+            )
         }
         let delta = page - context.coordinator.page
         context.coordinator.page = page

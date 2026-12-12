@@ -176,10 +176,10 @@ pub(super) struct AsyncSearchJob {
     pub(super) generation: u64,
     pub(super) state: QueryState,
     pub(super) lane1_rows: Vec<ResultRow>,
-    pub(super) settings: WinSettings,
-    pub(super) captured_context: Option<CapturedContext>,
+    pub(super) settings: Arc<WinSettings>,
+    pub(super) captured_context: Option<Arc<CapturedContext>>,
     pub(super) locale: String,
-    pub(super) frecency: FrecencyStore,
+    pub(super) frecency: Arc<FrecencyStore>,
     pub(super) now_ms: u64,
 }
 
@@ -1500,9 +1500,6 @@ impl ShellRuntime {
             show_fatal_error_dialog(Some(hwnd), is_zh, &err);
             return;
         }
-        if let Some(wv) = self.main_webview.borrow().as_ref() {
-            let _ = wv.set_normal_memory_target();
-        }
         let (show_generation, selection_enabled, tracker_handle, recent_files_engine, effects) = {
             let mut core = self.core.borrow_mut();
             let (show_gen, effects) = core.prepare_for_instant_show(prev_isize, None);
@@ -1517,7 +1514,13 @@ impl ShellRuntime {
                 effects,
             )
         };
+        // `reposition_and_resize_main()` already sizes the window + WebView2 to the updated
+        // `current_logical_size()`, so skip any redundant `ResizePanel` before `ShowWindow`.
         self.reposition_and_resize_main();
+        let effects: Vec<HostEffect> = effects
+            .into_iter()
+            .filter(|e| !matches!(e, HostEffect::ResizePanel))
+            .collect();
         self.execute_effects(effects);
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.set_visible(true);
@@ -1528,6 +1531,8 @@ impl ShellRuntime {
         }
         if let Some(wv) = self.main_webview.borrow().as_ref() {
             let _ = wv.focus();
+            // Restore normal WebView2 memory target after ShowWindow so the visible frame paints first.
+            let _ = wv.set_normal_memory_target();
         }
 
         // Offload foreground selection, Explorer selected files, and Quick Switch file-dialog probing

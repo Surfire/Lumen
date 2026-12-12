@@ -333,9 +333,11 @@ impl ShellRuntime {
                         post_wakeup(hwnd_raw, WM_APP_SEARCH_EVENT);
                     }
 
-                    let Some(plan) =
-                        plan_lane2_query(&job.state, &job.settings, job.captured_context.as_ref())
-                    else {
+                    let Some(plan) = plan_lane2_query(
+                        &job.state,
+                        &job.settings,
+                        job.captured_context.as_deref(),
+                    ) else {
                         continue;
                     };
                     let is_zh = job.locale.to_ascii_lowercase().starts_with("zh");

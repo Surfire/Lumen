@@ -1103,7 +1103,7 @@ pub enum Mode {
     All,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hit {
     pub path: String,
     pub name: String,
@@ -1576,6 +1576,14 @@ impl SearchSession {
             names.recent_files(&self.conn, limit)
         } else {
             name_fast::recent_files_sql(&self.conn, limit)
+        }
+    }
+
+    pub fn recent_files_if_ready(&mut self, limit: usize) -> Result<Option<Vec<Hit>>> {
+        if let Some(names) = self.names.as_mut() {
+            names.recent_files_if_ready(&self.conn, limit)
+        } else {
+            Ok(None)
         }
     }
 

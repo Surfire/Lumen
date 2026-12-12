@@ -564,11 +564,14 @@ pub struct NameIndexStats {
     pub compacting: bool,
 }
 
+type RecentCacheKey = (i64, Option<i64>, u64);
+
 pub(super) struct NameFast {
     db: PathBuf,
     loaded_generation: Option<i64>,
     building_generation: Option<i64>,
     index: Option<NameIndex>,
+    recent_cache: Option<(RecentCacheKey, Vec<Hit>)>,
     build: Option<Build>,
     next_build: Instant,
     build_delay: Duration,
@@ -603,6 +606,7 @@ impl NameFast {
             loaded_generation: None,
             building_generation: None,
             index: None,
+            recent_cache: None,
             build: None,
             next_build: Instant::now(),
             build_delay: OVER_BUDGET_DELAY,
@@ -641,6 +645,7 @@ impl NameFast {
                     let previous = self.index.replace(index);
                     drop_off_hot_path(previous);
                     self.loaded_generation = Some(built_gen);
+                    self.recent_cache = None;
                     self.full_reloads += 1;
                     if current_gen.is_some_and(|current| current != built_gen) {
                         self.next_build = Instant::now() + REBUILD_DELAY;
@@ -693,7 +698,11 @@ impl NameFast {
         Ok(false)
     }
 
-    pub(super) fn recent_files(&mut self, conn: &Connection, limit: usize) -> Result<Vec<Hit>> {
+    pub(super) fn recent_files_if_ready(
+        &mut self,
+        conn: &Connection,
+        limit: usize,
+    ) -> Result<Option<Vec<Hit>>> {
         let limit = limit.clamp(1, 50);
         let generation = name_generation(conn)?;
         self.poll_finished_build(generation);
@@ -701,7 +710,23 @@ impl NameFast {
             && self.sync_index(conn, current_gen)?
             && let Some(index) = self.index.as_ref()
         {
-            return Ok(index.recent_files(limit));
+            let key = (current_gen, index.delta_seq(), index.scope_hash());
+            if let Some((cached_key, cached_hits)) = self.recent_cache.as_ref()
+                && *cached_key == key
+            {
+                return Ok(Some(cached_hits[..limit.min(cached_hits.len())].to_vec()));
+            }
+            let top = index.recent_files(50);
+            let out = top[..limit.min(top.len())].to_vec();
+            self.recent_cache = Some((key, top));
+            return Ok(Some(out));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn recent_files(&mut self, conn: &Connection, limit: usize) -> Result<Vec<Hit>> {
+        if let Some(hits) = self.recent_files_if_ready(conn, limit)? {
+            return Ok(hits);
         }
         recent_files_sql(conn, limit)
     }

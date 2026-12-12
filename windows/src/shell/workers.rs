@@ -94,6 +94,7 @@ impl ShellRuntime {
                             foreground_hwnd,
                             selection_enabled,
                             tracker,
+                            recent_files_engine,
                         } => {
                             let dialog_adapter = crate::quick_switch::Win32DialogAdapter;
                             let active_dialog =
@@ -122,12 +123,15 @@ impl ShellRuntime {
                                     selection_enabled,
                                     crate::selection::SelectionProbeMode::Fast,
                                 );
+                            let recent_files =
+                                recent_files_engine.map(|engine| engine.recent_files(5));
                             if !shutdown_flag.load(Ordering::Acquire) {
                                 let _ = tx.send(ShowProbeResult::PassiveShow {
                                     generation,
                                     captured_context,
                                     active_dialog,
                                     explorer_folders,
+                                    recent_files,
                                 });
                                 post_wakeup(hwnd_raw, WM_APP_SHOW_PROBE_EVENT);
                             }

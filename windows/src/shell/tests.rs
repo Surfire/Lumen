@@ -3661,6 +3661,7 @@ fn instant_show_skips_sync_probes_enforces_generation_and_retries_cold_selection
         Some(ctx.clone()),
         Some(dialog.clone()),
         explorer.clone(),
+        None,
     );
     assert!(
         merged_effs
@@ -3683,6 +3684,7 @@ fn instant_show_skips_sync_probes_enforces_generation_and_retries_cold_selection
         }),
         None,
         Vec::new(),
+        None,
     );
     assert!(stale_effs.is_empty());
     assert!(core.captured_context.is_none());
@@ -3698,6 +3700,7 @@ fn instant_show_skips_sync_probes_enforces_generation_and_retries_cold_selection
         }),
         None,
         Vec::new(),
+        None,
     );
     assert!(late_after_strip.is_empty());
     assert!(core.captured_context.is_none());
@@ -4604,6 +4607,7 @@ fn force_query_sync_true_only_on_host_driven_resets_and_never_on_ambient_updates
         }),
         None,
         Vec::new(),
+        None,
     );
     assert!(probe_effs.iter().any(|e| matches!(
         e,
@@ -4700,4 +4704,81 @@ fn force_query_sync_true_only_on_host_driven_resets_and_never_on_ambient_updates
             ..
         }
     ));
+}
+
+#[test]
+fn instant_show_defers_cold_recent_files_and_gates_async_hydration() {
+    let root = std::env::temp_dir().join(format!(
+        "lumen-win-instant-show-recent-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut core = make_host_core(&root);
+    core.settings.show_recent_files = true;
+
+    // Cold engine: prepare_for_instant_show must not block on SQLite and must flag hydration.
+    let (gen1, _) = core.prepare_for_instant_show(0x1111, None);
+    assert!(
+        core.recent_files_pending_in_show(),
+        "cold prepare_for_instant_show should defer recent files to PassiveShow"
+    );
+    assert!(
+        !core.results.iter().any(|r| r.id.starts_with("recent:")),
+        "cold prepare_for_instant_show should not synchronously populate recent rows"
+    );
+
+    let sample_hit = lumen::Hit {
+        path: root.join("alpha.txt").to_string_lossy().into_owned(),
+        name: "alpha.txt".to_string(),
+        kind: "file".to_string(),
+        availability: "local".to_string(),
+        matched_by: "recent".to_string(),
+        snippet: None,
+        document_stamp: None,
+        pdf_page: None,
+        score: None,
+    };
+
+    // Matching generation with empty query hydrates recent rows and clears the pending flag.
+    let effs =
+        core.apply_async_show_probe(gen1, None, None, Vec::new(), Some(vec![sample_hit.clone()]));
+    assert!(
+        effs.iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+    );
+    assert!(!core.recent_files_pending_in_show());
+    assert!(
+        core.results
+            .iter()
+            .any(|r| r.id == format!("recent:{}", sample_hit.path)),
+        "matching async show probe should hydrate recent files when query is empty"
+    );
+
+    // Next show: stale generation must be dropped.
+    let (gen2, _) = core.prepare_for_instant_show(0x2222, None);
+    let stale =
+        core.apply_async_show_probe(gen1, None, None, Vec::new(), Some(vec![sample_hit.clone()]));
+    assert!(
+        stale.is_empty(),
+        "stale generation recent_files must be dropped"
+    );
+
+    // If the user has already started typing, late async recent_files must not disturb results.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "hello".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 1,
+    });
+    let late_while_typing =
+        core.apply_async_show_probe(gen2, None, None, Vec::new(), Some(vec![sample_hit]));
+    assert!(
+        late_while_typing.is_empty(),
+        "late recent_files must be ignored once the user starts typing"
+    );
+    assert!(!core.results.iter().any(|r| r.id.starts_with("recent:")));
+
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -1848,6 +1848,14 @@ impl NameIndex {
         self.flags.len()
     }
 
+    pub(crate) fn delta_seq(&self) -> Option<i64> {
+        self.loaded_delta_seq
+    }
+
+    pub(crate) fn scope_hash(&self) -> u64 {
+        self.scope_hash
+    }
+
     pub(crate) fn needs_compaction(&self) -> bool {
         let total = self.flags.len();
         if total == 0 {
@@ -2965,7 +2973,7 @@ impl NameIndex {
                 continue;
             }
             let flags = self.flags[id];
-            if flags & (DIRECTORY | NOISE | PLACEHOLDER) != 0 {
+            if flags & (DIRECTORY | NOISE | PLACEHOLDER | PROVIDER) != 0 {
                 continue;
             }
             let mtime = self.mtime[id];

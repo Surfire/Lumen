@@ -5328,5 +5328,19 @@
   if (dom.searchInput) {
     dom.searchInput.focus();
   }
+  if (window.__LUMEN_TEST__) {
+    window.__LUMEN_TEST__.app = {
+      splitClosedQaMarkdownPrefix,
+      renderQaMarkdown,
+      scheduleQaMarkdownRender,
+      selectFileRange,
+      clearSelectedFilePaths,
+      emitQueryChanged,
+      handleHostMessage,
+      syncQueryFromHost,
+      state,
+      dom,
+    };
+  }
   postToHost({ type: "ready" });
 })();

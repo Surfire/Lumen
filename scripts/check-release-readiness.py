@@ -143,6 +143,40 @@ def check_preflight(version: str, expected_build: str | None) -> list[str]:
         rc, out = run_cmd(["node", "--check", js_file])
         expect(rc == 0, f"JS syntax check failed for {js_file}: {out}")
 
+    # 4b. Canonical macOS Swift source manifest parity
+    manifest_lines = [
+        line.strip()
+        for line in read_text("scripts/swift-sources.txt").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    manifest_set = set(manifest_lines)
+    expect(
+        len(manifest_lines) == len(manifest_set),
+        "scripts/swift-sources.txt contains duplicate Swift source entries",
+    )
+    standalone_swift = {
+        "app/LumenApp.swift",
+        "app/LauncherSmoke.swift",
+        "app/ExtractPdf.swift",
+        "app/ExtractImageOcr.swift",
+    }
+    actual_swift = {str(p.relative_to(ROOT)).replace("\\", "/") for p in sorted((ROOT / "app").glob("*.swift"))}
+    missing_from_manifest = sorted(actual_swift - manifest_set - standalone_swift)
+    stale_in_manifest = sorted(manifest_set - actual_swift)
+    overlap_standalone = sorted(manifest_set & standalone_swift)
+    expect(
+        not missing_from_manifest,
+        f"app/*.swift files missing from scripts/swift-sources.txt: {missing_from_manifest}",
+    )
+    expect(
+        not stale_in_manifest,
+        f"scripts/swift-sources.txt lists nonexistent Swift files: {stale_in_manifest}",
+    )
+    expect(
+        not overlap_standalone,
+        f"scripts/swift-sources.txt must not include standalone entry/helper files: {overlap_standalone}",
+    )
+
     # 5. GA-only public surface synchronization (README, Website, Wiki)
     if not is_prerelease:
         vtag = f"v{version}"

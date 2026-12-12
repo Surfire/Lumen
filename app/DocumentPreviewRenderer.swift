@@ -44,6 +44,10 @@ enum DocumentPreviewRenderer {
         }
     }
 
+    static func sanitizeStandaloneHTML(_ html: String, csp: String) -> String? {
+        CorePreviewFFI.sanitizeStandaloneHTML(html, csp: csp)
+    }
+
     static func renderPlainText(
         text: String,
         isCode: Bool,
@@ -1882,6 +1886,25 @@ private struct MarkdownMediaPrepass {
     private mutating func scanLine(_ line: String) -> String {
         guard line.contains("![") || line.contains("<") else { return line }
         let chars = Array(line)
+        // O(N) precomputed bracket matching so adversarial repeated `![![...` never goes O(N^2).
+        var closeBracket = [Int](repeating: -1, count: chars.count)
+        var bracketStack: [Int] = []
+        var k = 0
+        while k < chars.count {
+            let c = chars[k]
+            if c == "\\" && k + 1 < chars.count {
+                k += 2
+                continue
+            }
+            if c == "[" {
+                bracketStack.append(k)
+            } else if c == "]", let openIdx = bracketStack.popLast() {
+                closeBracket[openIdx] = k
+            }
+            k += 1
+        }
+        var unclosedTickLengths = Set<Int>()
+        var noGtFrom = chars.count
         var out = String()
         out.reserveCapacity(line.count)
         var i = 0
@@ -1898,18 +1921,23 @@ private struct MarkdownMediaPrepass {
                 var ticks = 0
                 while i < chars.count && chars[i] == "`" { ticks += 1; i += 1 }
                 var closeIdx: Int?
-                var j = i
-                while j < chars.count {
-                    if chars[j] == "`" {
-                        let runStart = j
-                        var run = 0
-                        while j < chars.count && chars[j] == "`" { run += 1; j += 1 }
-                        if run == ticks {
-                            closeIdx = runStart + run
-                            break
+                if !unclosedTickLengths.contains(ticks) {
+                    var j = i
+                    while j < chars.count {
+                        if chars[j] == "`" {
+                            let runStart = j
+                            var run = 0
+                            while j < chars.count && chars[j] == "`" { run += 1; j += 1 }
+                            if run == ticks {
+                                closeIdx = runStart + run
+                                break
+                            }
+                        } else {
+                            j += 1
                         }
-                    } else {
-                        j += 1
+                    }
+                    if closeIdx == nil {
+                        unclosedTickLengths.insert(ticks)
                     }
                 }
                 if let end = closeIdx {
@@ -1922,7 +1950,7 @@ private struct MarkdownMediaPrepass {
             }
 
             if ch == "!" && i + 1 < chars.count && chars[i + 1] == "[" {
-                if let dest = extractMarkdownImageDestination(chars: chars, from: i) {
+                if let dest = extractMarkdownImageDestination(chars: chars, from: i, closeBracket: closeBracket) {
                     registerMarkdownImageDestination(dest.rawTarget)
                 }
                 out.append(ch)
@@ -1930,7 +1958,8 @@ private struct MarkdownMediaPrepass {
                 continue
             }
 
-            if ch == "<", let (tagEnd, replacement) = consumeMediaHTMLTag(chars: chars, from: i) {
+            if ch == "<" && i < noGtFrom,
+               let (tagEnd, replacement) = consumeMediaHTMLTag(chars: chars, from: i, noGtFrom: &noGtFrom) {
                 let marker = "LUMENMDMEDIA\(salt)X\(htmlReplacements.count)END"
                 htmlReplacements.append(HTMLReplacement(marker: marker, html: replacement))
                 out += marker
@@ -1944,16 +1973,15 @@ private struct MarkdownMediaPrepass {
         return out
     }
 
-    private func extractMarkdownImageDestination(chars: [Character], from start: Int) -> (rawTarget: String, end: Int)? {
-        var j = start + 2
-        var depth = 1
-        while j < chars.count && depth > 0 {
-            if chars[j] == "\\" { j += 2; continue }
-            if chars[j] == "[" { depth += 1 }
-            else if chars[j] == "]" { depth -= 1 }
-            j += 1
-        }
-        guard depth == 0, j < chars.count, chars[j] == "(" else { return nil }
+    private func extractMarkdownImageDestination(
+        chars: [Character],
+        from start: Int,
+        closeBracket: [Int]
+    ) -> (rawTarget: String, end: Int)? {
+        let closeIdx = closeBracket[start + 1]
+        guard closeIdx >= 0 else { return nil }
+        var j = closeIdx + 1
+        guard j < chars.count, chars[j] == "(" else { return nil }
         j += 1
         while j < chars.count && chars[j].isWhitespace { j += 1 }
         guard j < chars.count else { return nil }
@@ -2009,7 +2037,11 @@ private struct MarkdownMediaPrepass {
         }
     }
 
-    private mutating func consumeMediaHTMLTag(chars: [Character], from start: Int) -> (Int, String)? {
+    private mutating func consumeMediaHTMLTag(
+        chars: [Character],
+        from start: Int,
+        noGtFrom: inout Int
+    ) -> (Int, String)? {
         let next = start + 1
         guard next < chars.count else { return nil }
         var nameEnd = next
@@ -2034,7 +2066,12 @@ private struct MarkdownMediaPrepass {
             }
             gt += 1
         }
-        guard gt < chars.count, chars[gt] == ">" else { return nil }
+        guard gt < chars.count, chars[gt] == ">" else {
+            if quote == nil {
+                noGtFrom = min(noGtFrom, nameEnd)
+            }
+            return nil
+        }
         let attrSlice = String(chars[nameEnd..<gt])
         let attrs = parseAttributes(attrSlice)
 

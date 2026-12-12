@@ -13,29 +13,18 @@ fi
 
 mkdir -p target
 BIN="target/lumen-swift-properties"
+SWIFT_OPT="${LUMEN_SWIFT_OPT:--O}"
+SHARED_SWIFT_SOURCES="$(grep -Ev '^[[:space:]]*(#|$)' scripts/swift-sources.txt)"
 
-# Link directly against the unmodified app/*.swift modules (excluding LumenApp.swift @main
+# Link directly against the canonical shared app/*.swift manifest (excluding LumenApp.swift @main
 # and LauncherSmoke.swift) and target/release/liblumen.a using the same flags as build-app.sh.
-xcrun swiftc -O -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGET" \
+# shellcheck disable=SC2086
+xcrun swiftc "$SWIFT_OPT" -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGET" \
     -module-cache-path "$PWD/target/SwiftModuleCache" -parse-as-library \
     -import-objc-header include/lumen_core.h target/release/liblumen.a -larchive \
     -Xlinker -dead_strip -Xlinker -dead_strip_dylibs \
     -framework DiskArbitration -framework IOKit -framework WebKit -framework Contacts -framework EventKit \
-    app/LauncherEngine.swift app/LauncherHotKey.swift app/LauncherModel.swift \
-    app/WindowAccess.swift app/WindowManagement.swift \
-    app/FileDialogBridge.swift app/SelectionContextBridge.swift \
-    app/LauncherViews.swift app/SettingsDesignSystem.swift app/LocalEmbeddingSettings.swift \
-    app/LauncherHighlight.swift app/LauncherActions.swift app/LauncherSystemActions.swift \
-    app/LauncherFileQuery.swift app/LauncherPreview.swift app/LauncherShortcuts.swift \
-    app/SnippetLibrary.swift app/LauncherCalculation.swift app/LauncherCurrencyRates.swift \
-    app/LauncherBookmarks.swift app/LauncherPersonalData.swift \
-    app/LumenCommandCatalog.swift app/LumenQuickAnswer.swift app/LauncherCommands.swift \
-    app/LauncherScripts.swift app/LauncherImageSearch.swift \
-    app/ClipboardStore.swift app/ClipboardManager.swift app/ClipboardViews.swift \
-    app/InlinePreview.swift app/MacPreview.swift app/DocumentPreviewRenderer.swift \
-    app/DocumentWebPreviewView.swift app/MacInlinePreviewView.swift app/LauncherInlinePreview.swift \
-    app/TranslationClient.swift app/TranslationModel.swift app/TranslationPanel.swift \
-    app/GemmaAssetManager.swift app/LauncherUpdater.swift \
+    $SHARED_SWIFT_SOURCES \
     scripts/test-swift-properties.swift \
     -o "$BIN"
 

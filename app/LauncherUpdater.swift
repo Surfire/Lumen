@@ -221,6 +221,8 @@ final class LauncherUpdater: Sendable {
         "https://gcore.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
         "https://cdn.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
     ]
+    static let prereleaseFeedRawURL =
+        "https://raw.githubusercontent.com/Surfire/Lumen/update-feed/macos-prerelease.json"
     private static let manifestByteLimit = 256 * 1024
     private static let signatureByteLimit = 4 * 1024
     private static let mirrorsByteLimit = 64 * 1024
@@ -851,6 +853,27 @@ final class LauncherUpdater: Sendable {
                 )
                 // Release-signed builds still enforce designated bundle signature verification
                 // (`Self.verify(staged, requirement, release)`) before atomic swap in `installRelease`.
+                return UpdateCheckResult(release: found, installableInPlace: true)
+            } catch let error as SignatureError {
+                signatureFailure = error
+                lastError = error
+            } catch {
+                lastError = error
+            }
+        }
+
+        let resolvedPrefixes = await resolveMirrorPrefixes()
+        for prefix in resolvedPrefixes {
+            guard let manifestURL = URL(string: prefix + Self.prereleaseFeedRawURL),
+                  let signatureURL = URL(string: prefix + Self.prereleaseFeedRawURL + ".sig") else {
+                continue
+            }
+            do {
+                let found = try await fetchVerifiedManifest(
+                    manifestURL: manifestURL,
+                    signatureURL: signatureURL,
+                    channel: .prerelease
+                )
                 return UpdateCheckResult(release: found, installableInPlace: true)
             } catch let error as SignatureError {
                 signatureFailure = error

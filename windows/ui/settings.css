@@ -744,6 +744,15 @@ kbd {
   padding: 8px 10px;
   border-radius: 8px;
   font-size: 12px;
+  user-select: text;
+  cursor: text;
+  word-break: break-word;
+}
+
+.alert-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
 }
 
 .alert-warn {

@@ -333,6 +333,8 @@
     updateShaWrap: document.getElementById("update-sha-wrap"),
     updateShaText: document.getElementById("update-sha-text"),
     updateErrorBanner: document.getElementById("update-error-banner"),
+    updateErrorActions: document.getElementById("update-error-actions"),
+    updateCopyErrorBtn: document.getElementById("update-copy-error-btn"),
     updateCheckBtn: document.getElementById("update-check-btn"),
     updateDownloadBtn: document.getElementById("update-download-btn"),
     updateInstallBtn: document.getElementById("update-install-btn"),
@@ -2954,9 +2956,11 @@
     if (upd.error) {
       dom.updateErrorBanner.hidden = false;
       dom.updateErrorBanner.textContent = upd.error;
+      if (dom.updateErrorActions) dom.updateErrorActions.hidden = false;
     } else {
       dom.updateErrorBanner.hidden = true;
       dom.updateErrorBanner.textContent = "";
+      if (dom.updateErrorActions) dom.updateErrorActions.hidden = true;
     }
 
     dom.updateCheckBtn.disabled = st === "checking" || st === "downloading";
@@ -4105,6 +4109,25 @@
       postToHost({ type: "open_releases_page" });
     });
 
+    if (dom.updateCopyErrorBtn) {
+      dom.updateCopyErrorBtn.addEventListener("click", () => {
+        const errText = String(
+          (snapshot.update_status && snapshot.update_status.error) ||
+            (dom.updateErrorBanner && dom.updateErrorBanner.textContent) ||
+            ""
+        ).trim();
+        if (!errText) return;
+        if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === "function") {
+          postToHost({ type: "copy_text", text: errText });
+        } else if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard
+            .writeText(errText)
+            .then(() => showToast(t("已复制到剪贴板", "Copied to clipboard"), false))
+            .catch(() => showToast(t("复制失败", "Copy failed"), true));
+        }
+      });
+    }
+
     dom.aboutReindexBtn.addEventListener("click", () => {
       postToHost({ type: "trigger_reindex" });
     });
@@ -4132,6 +4155,18 @@
     window.addEventListener("message", (event) => {
       handleHostMessage(event.data);
     });
+  }
+
+  if (window.__LUMEN_TEST__) {
+    window.__LUMEN_TEST__.settings = {
+      dom,
+      getSnapshot: () => snapshot,
+      getActiveTab: () => activeTab,
+      handleHostMessage,
+      setActiveTab,
+      applySettingsTarget,
+      renderAll,
+    };
   }
 
   document.addEventListener("DOMContentLoaded", () => {

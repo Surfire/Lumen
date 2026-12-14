@@ -252,6 +252,7 @@ export type UiToHost =
   | { type: "run_ai_prompt"; mode: string; text: string; target_lang?: string | null }
   | { type: "cancel_ai_prompt" }
   | { type: "apply_ai_result"; action: string; text: string }
+  | { type: "copy_text"; text: string }
   | { type: "set_scripts_config"; enabled: boolean; folder?: string | null }
   | { type: "refresh_scripts" }
   | { type: "open_data_dir" }

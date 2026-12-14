@@ -663,7 +663,17 @@ where
             &mut on_chunk,
         ) {
             Ok(meta) => return Ok(meta),
-            Err(ProxyAttemptError::Fatal(err)) => return Err(err),
+            Err(ProxyAttemptError::Fatal(err)) => {
+                if attempt_errors.is_empty() || on_meta_opt.is_none() {
+                    return Err(err);
+                }
+                attempt_errors.push(format!("{}: {err:#}", strategy.label()));
+                return Err(anyhow::anyhow!(
+                    "WinHttpSendRequest failed across {} proxy attempts ({})",
+                    attempt_errors.len(),
+                    attempt_errors.join("; ")
+                ));
+            }
             Err(ProxyAttemptError::Retryable { label, err }) => {
                 if !has_more || cancel.load(Ordering::Acquire) {
                     if attempt_errors.is_empty() {

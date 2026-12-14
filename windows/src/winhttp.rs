@@ -1439,22 +1439,24 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        let live_listener = TcpListener::bind("127.0.0.1:0").expect("bind live loopback server");
-        let live_port = live_listener.local_addr().unwrap().port();
-        let server_thread = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = live_listener.accept() {
-                let mut req_buf = [0u8; 2048];
-                let _ = stream.read(&mut req_buf);
-                let body = br#"{"ok":true,"fallback":"direct"}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.write_all(body);
-                let _ = stream.flush();
-            }
-        });
+        fn spawn_one_shot_http_server(body: &'static [u8]) -> (u16, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback HTTP server");
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+            });
+            (port, handle)
+        }
 
         // Allocate and immediately drop a loopback port to simulate a dead local proxy (0x80072EFD).
         let dead_port = {
@@ -1462,10 +1464,12 @@ mod tests {
             l.local_addr().unwrap().port()
         };
 
-        let req = WinHttpRequest {
+        // Use a non-loopback RFC 2606 `.invalid` host so Windows WinHTTP genuinely routes through
+        // `WINHTTP_ACCESS_TYPE_NAMED_PROXY` (WinHTTP implicitly bypasses literal `127.0.0.1`).
+        let proxied_req = WinHttpRequest {
             method: "GET",
-            host: "127.0.0.1",
-            port: live_port,
+            host: "dead-proxy-probe.invalid",
+            port: 80,
             path: "/windows-prerelease.json",
             is_https: false,
             user_agent: "LumenTest/1.0",
@@ -1478,40 +1482,44 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
 
-        // 1. Dead proxy alone fails with WinHttpSendRequest error (`<-loopback>` disables Windows
-        //    WinHTTP's implicit loopback bypass so `127.0.0.1` genuinely routes through `dead_port`,
-        //    reproducing the exact `0x80072EFD` failure remote hosts hit behind a dead proxy).
+        // 1. Dead proxy alone fails with WinHTTP 0x80072EFD (ERROR_WINHTTP_CANNOT_CONNECT).
         let dead_only = [ProxyStrategy::NamedProxy {
             proxy: format!("127.0.0.1:{dead_port}"),
-            bypass: Some("<-loopback>".to_string()),
+            bypass: None,
         }];
         let dead_err = send_request_stream_with_proxy_attempts(
-            &req,
+            &proxied_req,
             &cancel,
             &dead_only,
             |_| Ok(()),
             |_| Ok(true),
         )
-        .expect_err("dead proxy without direct fallback must fail");
+        .expect_err("dead proxy without fallback must fail");
         let dead_err_str = format!("{dead_err:#}");
         assert!(
-            dead_err_str.contains("WinHttpSendRequest failed"),
-            "expected WinHttpSendRequest failure, got {dead_err_str}"
+            dead_err_str.contains("WinHttpSendRequest failed")
+                && dead_err_str.to_ascii_uppercase().contains("0X80072EFD"),
+            "expected WinHttpSendRequest 0x80072EFD failure, got: {dead_err_str}"
         );
 
-        // 2. Dead proxy followed by DirectNoProxy automatically recovers and receives HTTP 200 body.
-        let with_fallback = [
+        // 2. Dead proxy -> live loopback HTTP proxy recovers seamlessly from 0x80072EFD to HTTP 200.
+        let (live_proxy_port, proxy_thread) =
+            spawn_one_shot_http_server(br#"{"ok":true,"fallback":"recovered"}"#);
+        let fallback_to_live = [
             ProxyStrategy::NamedProxy {
                 proxy: format!("127.0.0.1:{dead_port}"),
-                bypass: Some("<-loopback>".to_string()),
+                bypass: None,
             },
-            ProxyStrategy::DirectNoProxy,
+            ProxyStrategy::NamedProxy {
+                proxy: format!("127.0.0.1:{live_proxy_port}"),
+                bypass: None,
+            },
         ];
         let mut received = Vec::new();
         let meta = send_request_stream_with_proxy_attempts(
-            &req,
+            &proxied_req,
             &cancel,
-            &with_fallback,
+            &fallback_to_live,
             |m| {
                 assert_eq!(m.status, 200);
                 Ok(())
@@ -1521,10 +1529,59 @@ mod tests {
                 Ok(true)
             },
         )
-        .expect("dead proxy should fall back cleanly to DirectNoProxy");
+        .expect("dead proxy should fall back cleanly to next strategy and return HTTP 200");
         assert_eq!(meta.status, 200);
-        assert_eq!(received, br#"{"ok":true,"fallback":"direct"}"#);
+        assert_eq!(received, br#"{"ok":true,"fallback":"recovered"}"#);
+        let _ = proxy_thread.join();
 
-        let _ = server_thread.join();
+        // 3. Dead proxy -> DirectNoProxy proves retry transitions out of 0x80072EFD to direct DNS (0x80072EE7).
+        let fallback_to_direct = [
+            ProxyStrategy::NamedProxy {
+                proxy: format!("127.0.0.1:{dead_port}"),
+                bypass: None,
+            },
+            ProxyStrategy::DirectNoProxy,
+        ];
+        let direct_err = send_request_stream_with_proxy_attempts(
+            &proxied_req,
+            &cancel,
+            &fallback_to_direct,
+            |_| Ok(()),
+            |_| Ok(true),
+        )
+        .expect_err("direct attempt to .invalid must fail with DNS resolution error");
+        let direct_err_str = format!("{direct_err:#}");
+        assert!(
+            direct_err_str.contains("across 2 proxy attempts")
+                && direct_err_str.contains("direct:")
+                && direct_err_str.to_ascii_uppercase().contains("0X80072EFD"),
+            "expected multi-attempt diagnostic showing dead proxy (0x80072EFD) -> direct retry, got: {direct_err_str}"
+        );
+
+        // 4. Default send_request_stream on loopback 127.0.0.1 goes direct and returns HTTP 200.
+        let (direct_port, direct_thread) =
+            spawn_one_shot_http_server(br#"{"ok":true,"fallback":"direct"}"#);
+        let loopback_req = WinHttpRequest {
+            host: "127.0.0.1",
+            port: direct_port,
+            ..proxied_req
+        };
+        let mut direct_body = Vec::new();
+        let direct_meta = send_request_stream(
+            &loopback_req,
+            &cancel,
+            |m| {
+                assert_eq!(m.status, 200);
+                Ok(())
+            },
+            |chunk| {
+                direct_body.extend_from_slice(chunk);
+                Ok(true)
+            },
+        )
+        .expect("loopback send_request_stream must succeed directly");
+        assert_eq!(direct_meta.status, 200);
+        assert_eq!(direct_body, br#"{"ok":true,"fallback":"direct"}"#);
+        let _ = direct_thread.join();
     }
 }

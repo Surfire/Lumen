@@ -89,17 +89,20 @@ struct LumenSettingsCard<Trailing: View, Content: View>: View {
     @Environment(\.colorSchemeContrast) private var contrast
     let title: String
     let icon: String?
+    let helpID: String?
     let trailing: Trailing
     let content: Content
 
     init(
         title: String,
         icon: String? = nil,
+        helpID: String? = nil,
         @ViewBuilder trailing: () -> Trailing,
         @ViewBuilder content: () -> Content
     ) {
         self.title = title
         self.icon = icon
+        self.helpID = helpID
         self.trailing = trailing()
         self.content = content()
     }
@@ -117,6 +120,9 @@ struct LumenSettingsCard<Trailing: View, Content: View>: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(LumenTheme.textPrimary)
                     .accessibilityAddTraits(.isHeader)
+                if let helpID {
+                    SettingsHelpButton(helpID: helpID)
+                }
                 Spacer(minLength: 8)
                 trailing
             }
@@ -140,9 +146,10 @@ extension LumenSettingsCard where Trailing == EmptyView {
     init(
         title: String,
         icon: String? = nil,
+        helpID: String? = nil,
         @ViewBuilder content: () -> Content
     ) {
-        self.init(title: title, icon: icon, trailing: { EmptyView() }, content: content)
+        self.init(title: title, icon: icon, helpID: helpID, trailing: { EmptyView() }, content: content)
     }
 }
 

@@ -6,6 +6,11 @@ struct HotKey: Codable, Equatable {
     static let standard = HotKey(code: UInt32(kVK_Space), modifiers: UInt32(optionKey), key: "␣")
     private static let digits = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
                                  kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+    private static let functionKeys: [Int: String] = [
+        kVK_F1: "F1", kVK_F2: "F2", kVK_F3: "F3", kVK_F4: "F4",
+        kVK_F5: "F5", kVK_F6: "F6", kVK_F7: "F7", kVK_F8: "F8",
+        kVK_F9: "F9", kVK_F10: "F10", kVK_F11: "F11", kVK_F12: "F12",
+    ]
 
     let code: UInt32
     let modifiers: UInt32
@@ -19,15 +24,17 @@ struct HotKey: Codable, Equatable {
 
     init(event: NSEvent) throws {
         let flags = event.modifierFlags
-        if flags.contains(.function) { throw HotKeyIssue.invalid }
+        let code = UInt32(event.keyCode)
+        let functionKeyName = Self.functionKeys[Int(code)]
+        if flags.contains(.function) && functionKeyName == nil { throw HotKeyIssue.invalid }
         var modifiers = 0
         if flags.contains(.command) { modifiers |= cmdKey }
         if flags.contains(.option) { modifiers |= optionKey }
         if flags.contains(.control) { modifiers |= controlKey }
         if flags.contains(.shift) { modifiers |= shiftKey }
-        let code = UInt32(event.keyCode)
         let key: String
-        if code == kVK_Space { key = "␣" }
+        if let functionKeyName { key = functionKeyName }
+        else if code == kVK_Space { key = "␣" }
         else if let digit = Self.digits.firstIndex(of: Int(code)) { key = String(digit) }
         else { key = (event.charactersIgnoringModifiers ?? "").uppercased() }
         self.init(code: code, modifiers: UInt32(modifiers), key: key)
@@ -45,11 +52,24 @@ struct HotKey: Codable, Equatable {
     var cyclesMacWindows: Bool { modifiers == UInt32(cmdKey) && (code == kVK_ANSI_Grave || key == "`") }
 
     func checkSystemShortcut() throws {
-        if modifiers == UInt32(cmdKey), code == kVK_ANSI_Comma || key == "," { throw HotKeyIssue.app }
+        try checkSystemShortcut(panelConflictAction: nil, panelConflictTitle: nil, enforceDefaultCommaGuard: true)
+    }
+
+    func checkSystemShortcut(
+        panelConflictAction: PanelShortcutAction?,
+        panelConflictTitle: String?,
+        enforceDefaultCommaGuard: Bool = false
+    ) throws {
+        if panelConflictAction == .openSettings { throw HotKeyIssue.app }
+        if let panelConflictTitle { throw HotKeyIssue.panelConflict(panelConflictTitle) }
+        if enforceDefaultCommaGuard, modifiers == UInt32(cmdKey), code == kVK_ANSI_Comma || key == "," {
+            throw HotKeyIssue.app
+        }
         let permittedKeys = CharacterSet.alphanumerics.union(.punctuationCharacters).union(.symbols)
+        let isFunctionKey = Self.functionKeys[Int(code)] != nil
         guard modifiers & ~Self.mask == 0,
-              modifiers & UInt32(cmdKey | controlKey | optionKey) != 0,
-              key == "␣" || (key.count == 1 && key.unicodeScalars.allSatisfy(permittedKeys.contains))
+              (modifiers & UInt32(cmdKey | controlKey | optionKey) != 0) || isFunctionKey,
+              isFunctionKey || key == "␣" || (key.count == 1 && key.unicodeScalars.allSatisfy(permittedKeys.contains))
         else { throw HotKeyIssue.invalid }
         // This is an explicit choice, never a default. Let Carbon return the real registration result.
         if cyclesMacWindows { return }
@@ -111,10 +131,79 @@ struct HotKey: Codable, Equatable {
         }
         return entries
     }
+
+    /// Config-time OS conflict probe for Settings keybinding rows (never called on hot paths).
+    /// Checks enabled macOS System Symbolic HotKeys (`CopySymbolicHotKeys`) plus transient
+    /// Carbon exclusive registration (`RegisterEventHotKey` + immediate `UnregisterEventHotKey`)
+    /// to surface global shortcuts occupied by macOS or other running apps.
+    @MainActor
+    static func probeExternalConflicts(
+        candidates: [(id: String, code: UInt32, modifiers: UInt32)],
+        excludingGlobalHotKey: HotKey?
+    ) -> [String: ExternalHotKeyConflict] {
+        guard !candidates.isEmpty else { return [:] }
+        var keysRef: Unmanaged<CFArray>?
+        let symbolicEntries: [[String: Any]]
+        if CopySymbolicHotKeys(&keysRef) == noErr,
+           let entries = keysRef?.takeRetainedValue() as? [[String: Any]] {
+            symbolicEntries = entries
+        } else {
+            symbolicEntries = []
+        }
+
+        var conflicts: [String: ExternalHotKeyConflict] = [:]
+        var probeSerial: UInt32 = 1
+        let probeSignature: OSType = 0x4C505242 // LPRB
+
+        for item in candidates {
+            if let global = excludingGlobalHotKey,
+               global.code == item.code,
+               global.modifiers == item.modifiers {
+                continue
+            }
+            let probeKey = HotKey(code: item.code, modifiers: item.modifiers, key: "")
+            let matchesEnabledSymbolic = symbolicEntries.contains { entry in
+                guard (entry["kHISymbolicHotKeyEnabled"] as? NSNumber)?.boolValue == true else { return false }
+                return probeKey.matchesSymbolicEntry(entry)
+            }
+            if matchesEnabledSymbolic {
+                conflicts[item.id] = .systemSymbolic
+                continue
+            }
+
+            let isFunctionKey = Self.functionKeys[Int(item.code)] != nil
+            let hasGlobalModifier = (item.modifiers & UInt32(cmdKey | controlKey | optionKey)) != 0
+            guard hasGlobalModifier || isFunctionKey else { continue }
+
+            var ref: EventHotKeyRef?
+            let probeID = EventHotKeyID(signature: probeSignature, id: probeSerial)
+            probeSerial &+= 1
+            let status = RegisterEventHotKey(
+                item.code,
+                item.modifiers,
+                probeID,
+                GetApplicationEventTarget(),
+                UInt32(kEventHotKeyExclusive),
+                &ref
+            )
+            if let ref {
+                UnregisterEventHotKey(ref)
+            }
+            if status == eventHotKeyExistsErr, !probeKey.hasDisabledSystemSymbolicEntry(in: symbolicEntries) {
+                conflicts[item.id] = .occupiedGlobally
+            }
+        }
+        return conflicts
+    }
 }
 
-enum HotKeyIssue: Error {
-    case invalid, system, app, occupied, registration(OSStatus)
+enum ExternalHotKeyConflict: String, Equatable, Sendable {
+    case systemSymbolic = "system"
+    case occupiedGlobally = "occupied"
+}
+
+enum HotKeyIssue: Error, Equatable {
+    case invalid, system, app, panelConflict(String), occupied, registration(OSStatus)
 }
 
 @MainActor
@@ -123,6 +212,7 @@ final class GlobalHotKey {
     private var handler: EventHandlerRef?
     private var registration: EventHotKeyRef?
     private var serial: UInt32 = 0
+    private var suspended = false
     private(set) var shortcut: HotKey?
     private static let signature: OSType = 0x4c756d6e // Lumn
     var identifier: EventHotKeyID? {
@@ -131,9 +221,17 @@ final class GlobalHotKey {
 
     init(action: @escaping () -> Void) { self.action = action }
 
-    func set(_ shortcut: HotKey) throws {
-        try shortcut.checkSystemShortcut()
-        if self.shortcut?.code == shortcut.code, self.shortcut?.modifiers == shortcut.modifiers {
+    func set(
+        _ shortcut: HotKey,
+        panelConflictAction: PanelShortcutAction? = nil,
+        panelConflictTitle: String? = nil,
+        enforceDefaultCommaGuard: Bool = true
+    ) throws {
+        try shortcut.checkSystemShortcut(panelConflictAction: panelConflictAction,
+                                         panelConflictTitle: panelConflictTitle,
+                                         enforceDefaultCommaGuard: enforceDefaultCommaGuard)
+        if !suspended, registration != nil,
+           self.shortcut?.code == shortcut.code, self.shortcut?.modifiers == shortcut.modifiers {
             self.shortcut = shortcut
             return
         }
@@ -153,14 +251,33 @@ final class GlobalHotKey {
         if status == eventHotKeyExistsErr { throw HotKeyIssue.occupied }
         guard status == noErr, let candidate else { throw HotKeyIssue.registration(status) }
         disable()
+        suspended = false
         registration = candidate
         serial = next
         self.shortcut = shortcut
     }
 
+    /// Temporarily unregisters the active OS hotkey while a Settings shortcut recorder has focus
+    /// so pressing the current global shortcut reaches the recorder instead of summoning SearchPanel.
+    func suspend() {
+        guard !suspended else { return }
+        suspended = true
+        if let registration { UnregisterEventHotKey(registration) }
+        registration = nil
+    }
+
+    /// Restores the suspended global hotkey registration immediately after recording finishes.
+    func resume() {
+        guard suspended else { return }
+        suspended = false
+        guard let saved = shortcut else { return }
+        try? set(saved, panelConflictTitle: nil, enforceDefaultCommaGuard: false)
+    }
+
     func disable() {
         if let registration { UnregisterEventHotKey(registration) }
         registration = nil
+        suspended = false
         shortcut = nil
     }
 

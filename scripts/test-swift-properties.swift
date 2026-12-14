@@ -2961,6 +2961,224 @@ func testMacOSDynamicI18nAndParentDisambiguation() throws {
     try propCheck(parentMap[hits[2].path] == nil, "Unique filename should not be remapped in disambiguatedParentMap")
 }
 
+@MainActor
+private func testCustomKeybindingsStoreAndCodec() throws {
+    let suiteName = "io.github.surfire.lumen.test.keybindings.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    // 1. Codec covers F-keys, Return/KeypadEnter, Backspace, Delete, Comma, and letters.
+    try propCheck(KeybindingEventCodec.matchKey(keyCode: UInt16(kVK_F4), modifierFlags: [.function], charactersIgnoringModifiers: nil) == "0:F4",
+                  "F4 must ignore .function modifier flag")
+    try propCheck(KeybindingEventCodec.matchKey(keyCode: UInt16(kVK_ANSI_KeypadEnter), modifierFlags: [.command], charactersIgnoringModifiers: "\r") == "8:Enter",
+                  "KeypadEnter must normalize to Enter")
+    try propCheck(KeybindingEventCodec.matchKey(keyCode: UInt16(kVK_Delete), modifierFlags: [.command, .shift], charactersIgnoringModifiers: "\u{7f}") == "12:Backspace",
+                  "Cmd+Shift+Backspace must normalize cleanly")
+    try propCheck(KeybindingEventCodec.canonicalSpec(keyCode: UInt16(kVK_ANSI_Comma), modifierFlags: [.command], charactersIgnoringModifiers: ",") == "Cmd+,",
+                  "Cmd+, canonical spec mismatch")
+
+    // 2. Store resolves macOS defaults via lumen-domain FFI and caches O(1) lookup table.
+    let store = KeybindingStore(defaults: defaults, globalHotKeyLabel: "⌥␣")
+    try propCheck(store.resolved.count == PanelShortcutAction.allCases.count,
+                  "Expected all macOS PanelShortcutAction entries resolved")
+    try propCheck(store.label(for: .toggleInlinePreview) == "⌘Y", "Default inline preview should be ⌘Y")
+    try propCheck(store.label(for: .focusSearch) == "⌘L", "Default focus search should be ⌘L")
+    try propCheck(store.label(for: .toggleFloatingPreview) == nil, "Default macOS floating preview should be unbound")
+    try propCheck(store.match(keyCode: UInt16(kVK_ANSI_Y), modifierFlags: [.command], charactersIgnoringModifiers: "y") == .toggleInlinePreview,
+                  "O(1) match lookup failed for default Cmd+Y")
+    try propCheck(store.match(keyCode: UInt16(kVK_ForwardDelete), modifierFlags: [.command, .shift, .function], charactersIgnoringModifiers: nil) == .stripContext,
+                  "Cmd+Shift+ForwardDelete must remain compatible with stripContext")
+
+    // 3. Rebind inline preview to Cmd+P and verify persistence across reload.
+    let setRes = store.set(action: .toggleInlinePreview, chordSpec: "Cmd+P", globalHotKeyLabel: "⌥␣")
+    if case .failure(let issue) = setRes {
+        try propCheck(false, "Unexpected failure rebinding inline preview: \(issue)")
+    }
+    try propCheck(store.label(for: .toggleInlinePreview) == "⌘P", "Inline preview label should update to ⌘P")
+    try propCheck(store.match(keyCode: UInt16(kVK_ANSI_P), modifierFlags: [.command], charactersIgnoringModifiers: "p") == .toggleInlinePreview,
+                  "O(1) lookup should match rebound Cmd+P")
+    try propCheck(store.match(keyCode: UInt16(kVK_ANSI_Y), modifierFlags: [.command], charactersIgnoringModifiers: "y") == nil,
+                  "Old default Cmd+Y should no longer match after rebind")
+
+    let reloaded = KeybindingStore(defaults: defaults, globalHotKeyLabel: "⌥␣")
+    try propCheck(reloaded.label(for: .toggleInlinePreview) == "⌘P", "Rebound shortcut failed to persist across reload")
+
+    // 4. Reject reserved text-editing key (Cmd+C), system key (Cmd+Q), and global hotkey (⌥␣).
+    if case .success = reloaded.set(action: .copyName, chordSpec: "Cmd+C", globalHotKeyLabel: "⌥␣") {
+        try propCheck(false, "Cmd+C text-editing shortcut must be rejected")
+    }
+    if case .success = reloaded.set(action: .copyName, chordSpec: "Cmd+Q", globalHotKeyLabel: "⌥␣") {
+        try propCheck(false, "Cmd+Q system shortcut must be rejected")
+    }
+    if case .success = reloaded.set(action: .copyName, chordSpec: "Alt+Space", globalHotKeyLabel: "⌥␣") {
+        try propCheck(false, "Shortcut matching global hotkey ⌥␣ must be rejected")
+    }
+
+    // 5. Conflict detection + one-click swap between copyPath and copyName.
+    if case .failure(let issue) = reloaded.set(action: .copyPath, chordSpec: "Cmd+Shift+C", globalHotKeyLabel: "⌥␣", conflictMode: "reject") {
+        try propCheck(issue.code == "conflicts_with_action" && issue.existing_action_id == PanelShortcutAction.copyName.rawValue,
+                      "Expected conflict with copy_name, got \(issue)")
+        try propCheck(reloaded.pendingConflict?.canSwap == true, "Swap should be offered when target has existing chord")
+    } else {
+        try propCheck(false, "Duplicate chord must reject under conflictMode=reject")
+    }
+    let swapRes = reloaded.set(action: .copyPath, chordSpec: "Cmd+Shift+C", globalHotKeyLabel: "⌥␣", conflictMode: "swap")
+    if case .failure(let issue) = swapRes {
+        try propCheck(false, "Swap failed unexpectedly: \(issue)")
+    }
+    try propCheck(reloaded.label(for: .copyPath) == "⇧⌘C" && reloaded.label(for: .copyName) == "⌥⌘C",
+                  "Swap should exchange copyPath and copyName chords")
+
+    // 6. Moving openSettings frees Cmd+, for global hotkey conflict checks and updates NSMenu keyEquivalent.
+    try propCheck(reloaded.checkGlobalHotKeyConflict("⌘,") == .openSettings, "Cmd+, should conflict with openSettings by default")
+    let moveSettings = reloaded.set(action: .openSettings, chordSpec: "Cmd+;", globalHotKeyLabel: "⌥␣")
+    if case .failure(let issue) = moveSettings { try propCheck(false, "Failed moving openSettings: \(issue)") }
+    try propCheck(reloaded.checkGlobalHotKeyConflict("⌘,") == nil, "Moving openSettings should free Cmd+,")
+    let menuEq = KeybindingEventCodec.menuKeyEquivalent(for: reloaded.canonical(for: .openSettings))
+    try propCheck(menuEq.key == ";" && menuEq.modifiers == [.command], "Menu keyEquivalent should track Cmd+;")
+
+    // 7. Reset all clears overrides cleanly back to empty.
+    reloaded.resetAll(globalHotKeyLabel: "⌥␣")
+    try propCheck(reloaded.customizedCount == 0 && reloaded.overrides.isEmpty, "resetAll should restore all defaults")
+
+    // 8. Carbon codec roundtrip & external conflict probe skips active global hotkey safely.
+    let carbonCmdComma = KeybindingEventCodec.carbonCodeAndModifiers(forCanonical: "Cmd+,")
+    try propCheck(carbonCmdComma?.code == UInt32(kVK_ANSI_Comma) && carbonCmdComma?.modifiers == UInt32(cmdKey),
+                  "carbonCodeAndModifiers should map Cmd+, accurately")
+    let carbonF4 = KeybindingEventCodec.carbonCodeAndModifiers(forCanonical: "F4")
+    try propCheck(carbonF4?.code == UInt32(kVK_F4) && carbonF4?.modifiers == 0,
+                  "carbonCodeAndModifiers should map F4 accurately")
+    let probeExcluded = HotKey.probeExternalConflicts(
+        candidates: [(id: "panel.test_global", code: UInt32(kVK_Space), modifiers: UInt32(optionKey))],
+        excludingGlobalHotKey: HotKey.standard
+    )
+    try propCheck(probeExcluded.isEmpty, "probeExternalConflicts must exclude Lumen's own global hotkey")
+
+    // 9. Arrow selection wrap-around & non-drifting query reset invariants on LauncherCommands / ContextActions.
+    let ctx = ContextActions()
+    ctx.show([
+        ContextActions.Item(id: "a", title: "A", symbol: "doc", perform: {}),
+        ContextActions.Item(id: "b", title: "B", symbol: "doc", perform: {}),
+        ContextActions.Item(id: "c", title: "C", symbol: "doc", perform: {}),
+    ])
+    try propCheck(ctx.selected == 0, "ContextActions should start at 0")
+    ctx.move(-1)
+    try propCheck(ctx.selected == 2, "Up from top should wrap to bottom item")
+    ctx.move(1)
+    try propCheck(ctx.selected == 0, "Down from bottom should wrap to top item")
+    ctx.move(100)
+    try propCheck(ctx.selected == 2, "Page/End jumps should stay clamped at bottom")
+    ctx.move(-100)
+    try propCheck(ctx.selected == 0, "Page/Home jumps should stay clamped at top")
+
+    let cmds = LauncherCommands()
+    cmds.update(.discovery, raw: "?", catalog: LumenCommandCatalog(chinese: true))
+    let totalEntries = cmds.entries.count
+    try propCheck(totalEntries >= 3 && cmds.selection == 0, "Discovery should start at 0")
+    cmds.move(-1)
+    try propCheck(cmds.selection == totalEntries - 1, "Discovery Up from top should wrap to bottom")
+    cmds.move(1)
+    try propCheck(cmds.selection == 0, "Discovery Down from bottom should wrap to top")
+
+    // 10. Launcher selection pinning (never drifts down on async re-ranking) & circular wrap-around.
+    let selDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("lumen-sel-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: selDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: selDir) }
+    let selEngine = LauncherEngine(executable: selDir.appendingPathComponent("lumen"),
+                                   database: selDir.appendingPathComponent("index.sqlite"))
+    let selModel = Launcher(engine: selEngine, defaults: nil, locale: "zh-Hans")
+    defer { selModel.close() }
+    let makeAct: (String, Int) -> ActionMatch = { id, score in
+        ActionMatch(
+            action: LaunchAction(id: id, english: id, chinese: id, symbol: "terminal",
+                                 destination: .system(.darkMode), aliases: []),
+            score: score
+        )
+    }
+    selModel.setQuery("zzuniquetoken99")
+    selModel.setExecutableMatches([makeAct("act:1", 90), makeAct("act:2", 80), makeAct("act:3", 70)])
+    try propCheck(selModel.selectedID == "act:1", "Initial query should select row 0 (act:1)")
+    // Async re-rank pushes act:1 to the bottom; because user has NOT pressed arrows yet, selection MUST stay at row 0!
+    selModel.setExecutableMatches([makeAct("act:top", 95), makeAct("act:2", 85), makeAct("act:1", 70)])
+    try propCheck(selModel.selectedID == "act:top",
+                  "Unpinned selection must stay anchored at row 0 on async re-rank, got \(String(describing: selModel.selectedID))")
+    let bottomID = selModel.visibleResults.last?.id
+    let secondFromBottomID = selModel.visibleResults.count >= 2 ? selModel.visibleResults[selModel.visibleResults.count - 2].id : nil
+    try propCheck(bottomID == "act:1" && secondFromBottomID == "act:2",
+                  "Expected act:1 at bottom and act:2 above it, got \(selModel.visibleResults.map(\.id))")
+    // Up arrow at row 0 wraps directly to the bottom row (act:1), then moves upward.
+    selModel.moveSelection(-1)
+    try propCheck(selModel.selectedID == bottomID, "Up from row 0 should wrap to bottom row")
+    selModel.moveSelection(-1)
+    try propCheck(selModel.selectedID == secondFromBottomID, "Second Up should move upward from bottom")
+    // Now user HAS navigated (pinned on act:2): async re-rank keeps act:2 selected!
+    selModel.setExecutableMatches([makeAct("act:new", 99), makeAct("act:top", 95), makeAct("act:2", 85), makeAct("act:1", 70)])
+    try propCheck(selModel.selectedID == "act:2", "User-pinned selection should survive async re-rank")
+    // Down from bottom wraps back to row 0.
+    selModel.moveSelection(1)
+    try propCheck(selModel.selectedID == "act:1", "Down should move to bottom row (act:1)")
+    selModel.moveSelection(1)
+    try propCheck(selModel.selectedID == "act:new", "Down from bottom should wrap back to row 0 (act:new)")
+    // Editing query resets pinning back to row 0 cleanly.
+    selModel.moveSelection(-1)
+    try propCheck(selModel.selectedID == "act:1", "Should wrap to bottom before query edit")
+    selModel.setQuery("zzuniquetoken99x")
+    try propCheck(selModel.selectedID == "act:new", "Editing query must reset selection back to row 0")
+}
+
+@MainActor
+private func testSettingsCatalogSearchAndHelpCoverage() throws {
+    let store = SettingsCatalogStore(platform: "macos")
+    try propCheck(store.items.count >= 18, "Expected >=18 macOS settings entries, got \(store.items.count)")
+    try propCheck(store.helpTopics.count >= 14, "Expected >=14 macOS help topics, got \(store.helpTopics.count)")
+
+    // Platform isolation: macOS includes permissions, excludes Windows-only MFT/OCR/Explorer QuickLook.
+    try propCheck(store.items.contains(where: { $0.id == "general.permissions" }), "macOS catalog should include general.permissions")
+    try propCheck(!store.items.contains(where: { $0.id == "index.mft_acceleration" }), "macOS catalog must exclude Windows-only index.mft_acceleration")
+    try propCheck(store.search("mft").isEmpty, "macOS search for 'mft' must return empty")
+
+    // Pinyin initials, Chinese, English, and multi-token search parity between Swift in-memory & Rust FFI.
+    let queries = ["kjj", "gemma 镜像", "1password", "快捷键", "alfred", "诊断"]
+    for q in queries {
+        let localHits = store.search(q).map(\.id)
+        let ffiHits = SettingsCatalogStore.ffiSearch(q, platform: "macos").map(\.id)
+        try propCheck(!localHits.isEmpty, "Expected matches for '\(q)'")
+        try propCheck(localHits == ffiHits, "Swift search parity mismatch vs Rust FFI for '\(q)': \(localHits) vs \(ffiHits)")
+    }
+    try propCheck(store.search("kjj").contains(where: { $0.id == "general.panel_keybindings" && $0.expand_target == .panelKeybindings }),
+                  "'kjj' should resolve general.panel_keybindings with panelKeybindings auto-expand")
+    try propCheck(store.search("gemma 镜像").first?.id == "ai.local_embeddings",
+                  "'gemma 镜像' should rank ai.local_embeddings first")
+    try propCheck(store.search("1password").first?.id == "general.clipboard_selection",
+                  "'1password' should rank general.clipboard_selection first")
+
+    // Every macOS help ID referenced in UI cards must resolve with non-empty bilingual content.
+    let requiredMacHelpIDs = [
+        "help.shortcuts",
+        "help.file_default_action",
+        "help.clipboard_privacy",
+        "help.permissions",
+        "help.content_index",
+        "help.external_volumes",
+        "help.local_embeddings",
+        "help.ai_providers",
+        "help.quicklinks",
+        "help.snippets",
+        "help.scripts",
+        "help.migration",
+        "help.updates",
+        "help.diagnostics",
+    ]
+    for hid in requiredMacHelpIDs {
+        guard let topic = store.help(for: hid) else {
+            try propCheck(false, "Missing macOS help topic: \(hid)")
+            continue
+        }
+        try propCheck(!topic.title(zh: true).isEmpty && !topic.title(zh: false).isEmpty, "Empty help title for \(hid)")
+        try propCheck(!topic.body(zh: true).isEmpty && !topic.body(zh: false).isEmpty, "Empty help body for \(hid)")
+    }
+}
+
 // MARK: - Entry Point
 
 @main
@@ -3033,6 +3251,12 @@ struct SwiftPropertyRunner {
         }
         try runSuite("PR-4B Dynamic macOS i18n Isolation, Live Locale Switch & Shortest Parent Disambiguation") {
             try testMacOSDynamicI18nAndParentDisambiguation()
+        }
+        try runSuite("Custom Keybindings Store, Codec, Swap & Global Conflict Isolation") {
+            try testCustomKeybindingsStoreAndCodec()
+        }
+        try runSuite("Settings Catalog Search Parity & Contextual Help Coverage") {
+            try testSettingsCatalogSearchAndHelpCoverage()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

@@ -373,6 +373,9 @@ struct OnboardingView: View {
         case .app:
             return t("该快捷键为应用保留键（⌘,），请选择其他组合。",
                      "This shortcut is reserved by the app (⌘,). Choose another combination.")
+        case .panelConflict(let actionName):
+            return t("此快捷键已用于面板内「\(actionName)」。请选择其他组合或先修改该快捷键。",
+                     "This shortcut is already assigned to “\(actionName)”. Choose another combination.")
         case .invalid:
             return t("需要至少一个修饰键（⌘ / ⌥ / ⌃）。", "Include at least one modifier key (⌘ / ⌥ / ⌃).")
         case .registration:

@@ -219,13 +219,29 @@ struct LauncherSettings: View {
     let chooseQuicklinkFolder: (@escaping (URL) -> Void) -> Void
     let recordShortcut: (NSEvent) -> Void
     let disableShortcut: () -> Void
+    var onShortcutRecordingChanged: (Bool) -> Void = { _ in }
     let chooseDirectories: (ScopeFolders) -> Void
     let chooseDiagnosticFile: () -> Void
     @State private var confirmRebuild = false
     @State private var advancedMaintenanceExpanded = false
+    @State private var panelKeybindingsExpanded = false
+    @State private var permissionsExpanded = false
+    @State private var localEmbeddingAdvancedExpanded = false
+    @State private var searchQuery = ""
+    @State private var selectedSearchIndex = 0
+    @State private var pendingScrollAnchorID: String?
+    @State private var scrollRequestToken = 0
+    @State private var highlightedAnchorID: String?
+    @State private var highlightClearWorkItem: DispatchWorkItem?
     @FocusState private var sidebarFocus: SettingsPage?
+    @FocusState private var searchFieldFocused: Bool
 
     private var page: SettingsPage { session.page ?? .general }
+    private var trimmedSearchQuery: String { searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var searchResults: [SettingsCatalogEntry] {
+        guard !trimmedSearchQuery.isEmpty else { return [] }
+        return SettingsCatalogStore.shared.search(trimmedSearchQuery)
+    }
 
     static func aboutDisplayTitle() -> String { "Lumen" }
 
@@ -236,29 +252,40 @@ struct LauncherSettings: View {
                 .frame(width: 1)
                 .frame(maxHeight: .infinity)
             VStack(spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: SettingsTheme.spacingLG) {
-                        pageHeader
-                        switch page {
-                        case .general: general
-                        case .index: indexAndPrivacy
-                        case .quicklinks: QuicklinksView(model: model, library: model.shortcuts, chooseFolder: chooseQuicklinkFolder)
-                        case .snippets:
-                            SnippetSettingsView(
-                                model: model,
-                                library: model.snippets,
-                                clipboardPreviewText: { clipboard.currentPasteboardPreviewText() },
-                                prefillContent: $session.pendingSnippetContent
-                            )
-                        case .translation: aiAndModels
-                        case .scripts: scriptsAndShortcuts
-                        case .advanced: statusAndAbout
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: SettingsTheme.spacingLG) {
+                            pageHeader
+                            switch page {
+                            case .general: general
+                            case .index: indexAndPrivacy
+                            case .quicklinks:
+                                QuicklinksView(model: model, library: model.shortcuts, chooseFolder: chooseQuicklinkFolder)
+                                    .settingsSearchAnchor("settings-sec-quicklinks", highlighted: highlightedAnchorID)
+                            case .snippets:
+                                SnippetSettingsView(
+                                    model: model,
+                                    library: model.snippets,
+                                    clipboardPreviewText: { clipboard.currentPasteboardPreviewText() },
+                                    prefillContent: $session.pendingSnippetContent
+                                )
+                                .settingsSearchAnchor("settings-sec-snippets", highlighted: highlightedAnchorID)
+                            case .translation: aiAndModels
+                            case .scripts: scriptsAndShortcuts
+                            case .advanced: statusAndAbout
+                            }
                         }
+                        .frame(maxWidth: 640, alignment: .leading)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 24)
+                        .frame(maxWidth: .infinity)
                     }
-                    .frame(maxWidth: 640, alignment: .leading)
-                    .padding(.horizontal, 28)
-                    .padding(.vertical, 24)
-                    .frame(maxWidth: .infinity)
+                    .onAppear {
+                        executePendingScroll(proxy: proxy)
+                    }
+                    .onChange(of: scrollRequestToken) { _, _ in
+                        executePendingScroll(proxy: proxy)
+                    }
                 }
                 .id(page)
                 if page == .index { applyBar }
@@ -266,6 +293,14 @@ struct LauncherSettings: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(SettingsTheme.canvasBackground)
         }
+        .background {
+            Button("") { searchFieldFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .frame(width: 0, height: 0)
+                .opacity(0.001)
+                .accessibilityHidden(true)
+        }
+        .environment(\.lumenSettingsZh, model.zh)
         .frame(minWidth: 740, minHeight: 560)
         .toggleStyle(.switch)
         .labeledContentStyle(SettingsValueStyle())
@@ -285,17 +320,27 @@ struct LauncherSettings: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 34)
-            .padding(.bottom, 14)
+            .padding(.bottom, 10)
+
+            sidebarSearchField
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
 
             ScrollView {
-                VStack(spacing: 3) {
-                    ForEach(SettingsPage.allCases) { item in
-                        navPill(item)
+                if trimmedSearchQuery.isEmpty {
+                    VStack(spacing: 3) {
+                        ForEach(SettingsPage.allCases) { item in
+                            navPill(item)
+                        }
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 12)
+                    .onMoveCommand(perform: navigateSidebar)
+                } else {
+                    sidebarSearchResultsView
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 12)
                 }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 12)
-                .onMoveCommand(perform: navigateSidebar)
             }
 
             Spacer(minLength: 0)
@@ -390,6 +435,209 @@ struct LauncherSettings: View {
         session.page = destination
     }
 
+    private var sidebarSearchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(searchFieldFocused ? LumenTheme.amber : LumenTheme.textTertiary)
+                .accessibilityHidden(true)
+            TextField(
+                "",
+                text: $searchQuery,
+                prompt: Text(model.t("搜索设置…", "Search settings…"))
+                    .foregroundStyle(LumenTheme.textTertiary)
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 12))
+            .foregroundStyle(LumenTheme.textPrimary)
+            .focused($searchFieldFocused)
+            .accessibilityIdentifier("settings.search.input")
+            .onChange(of: searchQuery) { _, _ in
+                selectedSearchIndex = 0
+            }
+            .onKeyPress(.downArrow) {
+                let count = searchResults.count
+                guard count > 0 else { return .ignored }
+                selectedSearchIndex = (selectedSearchIndex + 1) % count
+                return .handled
+            }
+            .onKeyPress(.upArrow) {
+                let count = searchResults.count
+                guard count > 0 else { return .ignored }
+                selectedSearchIndex = (selectedSearchIndex - 1 + count) % count
+                return .handled
+            }
+            .onKeyPress(.return) {
+                let matches = searchResults
+                guard !matches.isEmpty else { return .ignored }
+                let idx = min(max(0, selectedSearchIndex), matches.count - 1)
+                jumpToSetting(matches[idx])
+                return .handled
+            }
+            .onKeyPress(.escape) {
+                guard !searchQuery.isEmpty else { return .ignored }
+                searchQuery = ""
+                selectedSearchIndex = 0
+                searchFieldFocused = false
+                return .handled
+            }
+
+            if !searchQuery.isEmpty {
+                Button {
+                    searchQuery = ""
+                    selectedSearchIndex = 0
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(LumenTheme.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.t("清除搜索", "Clear search"))
+                .accessibilityIdentifier("settings.search.clear")
+            } else {
+                Text("⌘F")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(LumenTheme.textTertiary.opacity(0.75))
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5.5)
+        .background(
+            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                .fill(LumenTheme.inputBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                .strokeBorder(LumenTheme.inputBorder(contrast: .standard), lineWidth: 0.75)
+                .allowsHitTesting(false)
+        )
+        .lumenFocusRing(isFocused: searchFieldFocused, cornerRadius: LumenTheme.cornerMD)
+    }
+
+    @ViewBuilder
+    private var sidebarSearchResultsView: some View {
+        let matches = searchResults
+        if matches.isEmpty {
+            VStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 18))
+                    .foregroundStyle(LumenTheme.textTertiary)
+                    .padding(.top, 16)
+                Text(model.t("未找到匹配设置", "No matching settings"))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(LumenTheme.textSecondary)
+                Text(model.t("试试中文、英文或拼音简称（如 kjj / cb / gemma）",
+                             "Try English, Chinese, or keywords (e.g. shortcut / cb / gemma)"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(LumenTheme.textTertiary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 6)
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(model.t("找到 \(matches.count) 项设置", "\(matches.count) matching settings"))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(LumenTheme.textTertiary)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 2)
+
+                ForEach(Array(matches.enumerated()), id: \.element.id) { idx, entry in
+                    let isSelected = idx == min(max(0, selectedSearchIndex), matches.count - 1)
+                    Button {
+                        selectedSearchIndex = idx
+                        jumpToSetting(entry)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 5) {
+                                Text(entry.title(zh: model.zh))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(isSelected ? LumenTheme.navActiveTitle : LumenTheme.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 2)
+                                Text(entry.tab.badgeTitle(zh: model.zh))
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(LumenTheme.amber)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(LumenTheme.amber.opacity(0.12)))
+                                    .fixedSize()
+                            }
+                            Text(entry.summary(zh: model.zh))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(LumenTheme.textSecondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 10)
+                        .padding(.trailing, 8)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: LumenTheme.cornerMD, style: .continuous)
+                                .fill(isSelected ? LumenTheme.navActiveBackground : Color.clear)
+                        )
+                        .overlay(alignment: .leading) {
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                    .fill(LumenTheme.navActiveIndicator)
+                                    .frame(width: 3, height: 22)
+                                    .padding(.leading, 3)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings.search.result.\(entry.id)")
+                }
+            }
+        }
+    }
+
+    private func jumpToSetting(_ entry: SettingsCatalogEntry) {
+        if let expand = entry.expand_target {
+            switch expand {
+            case .panelKeybindings: panelKeybindingsExpanded = true
+            case .systemPermissions: permissionsExpanded = true
+            case .advancedMaintenance: advancedMaintenanceExpanded = true
+            case .localEmbeddingEngine: localEmbeddingAdvancedExpanded = true
+            }
+        }
+        pendingScrollAnchorID = entry.anchor_id
+        session.page = entry.tab.page
+        scrollRequestToken &+= 1
+        triggerHighlightFlash(anchorID: entry.anchor_id)
+    }
+
+    private func executePendingScroll(proxy: ScrollViewProxy) {
+        guard let anchorID = pendingScrollAnchorID else { return }
+        pendingScrollAnchorID = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            if LumenMotion.prefersReducedMotion {
+                proxy.scrollTo(anchorID, anchor: .center)
+            } else {
+                withAnimation(.easeOut(duration: 0.24)) {
+                    proxy.scrollTo(anchorID, anchor: .center)
+                }
+            }
+        }
+    }
+
+    private func triggerHighlightFlash(anchorID: String) {
+        highlightClearWorkItem?.cancel()
+        highlightedAnchorID = anchorID
+        let clear = DispatchWorkItem {
+            highlightedAnchorID = nil
+        }
+        highlightClearWorkItem = clear
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: clear)
+    }
+
     @ViewBuilder private var pageHeader: some View {
         switch page {
         case .general:
@@ -442,7 +690,18 @@ struct LauncherSettings: View {
     // MARK: - General
 
     @ViewBuilder private var general: some View {
-        LumenSettingsCard(title: model.t("启动与快捷键", "Startup & Shortcut"), icon: "command") {
+        let prioritizePermissions = windowManagement.issue == .permissionRequired
+        if prioritizePermissions {
+            SystemPermissionsSettingsCard(
+                model: model,
+                windowManagement: windowManagement,
+                indexStatus: indexStatus,
+                detailsExpanded: $permissionsExpanded
+            )
+            .settingsSearchAnchor("settings-sec-permissions", highlighted: highlightedAnchorID)
+        }
+
+        LumenSettingsCard(title: model.t("启动与快捷键", "Startup & Shortcut"), icon: "command", helpID: "help.shortcuts") {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .top, spacing: 12) {
                     startupWell
@@ -467,7 +726,16 @@ struct LauncherSettings: View {
                 note(model.t("macOS 也使用 ⌘` 切换窗口。", "macOS also uses ⌘` to cycle windows."))
             }
             note(model.t("菜单栏中的「打开搜索」始终可用。", "Open Search is always available in the menu bar."))
+            LumenSettingsHairline()
+            PanelKeybindingsSettingsSection(
+                model: model,
+                store: model.keybindings,
+                expanded: $panelKeybindingsExpanded,
+                onRecordingChanged: onShortcutRecordingChanged
+            )
+            .settingsSearchAnchor("settings-sec-keybindings", highlighted: highlightedAnchorID, cornerRadius: LumenTheme.cornerMD)
         }
+        .settingsSearchAnchor("settings-sec-startup", highlighted: highlightedAnchorID)
 
         LumenSettingsCard(title: model.t("外观与行为", "Appearance & Behavior"), icon: "slider.horizontal.3") {
             HStack(alignment: .top, spacing: 12) {
@@ -507,10 +775,14 @@ struct LauncherSettings: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
+            .settingsSearchAnchor("settings-sec-appearance", highlighted: highlightedAnchorID, cornerRadius: LumenTheme.cornerMD)
 
             LumenSettingsWell(padding: 12) {
                 VStack(alignment: .leading, spacing: 8) {
-                    wellKicker(model.t("文件默认动作", "Default File Action"))
+                    HStack(spacing: 5) {
+                        wellKicker(model.t("文件默认动作", "Default File Action"))
+                        SettingsHelpButton(helpID: "help.file_default_action")
+                    }
                     Picker(model.t("文件默认动作", "Default File Action"),
                            selection: Binding(get: { model.fileDefaultAction }, set: { model.setFileDefaultAction($0) })) {
                         Text(model.t("直接打开", "Open File")).tag(FileDefaultAction.open)
@@ -519,8 +791,9 @@ struct LauncherSettings: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .accessibilityIdentifier("settings.file-default-action")
-                    Text(model.t("双击或按回车执行默认动作，⌘↵ 自动互换另一项；文件夹与应用始终直接打开。",
-                                 "Return or double-click runs the default action, and ⌘↵ swaps to the other. Folders and apps always open directly."))
+                    let altKey = model.keybindings.label(for: .alternateAction) ?? model.t("备选快捷键", "the alternate shortcut")
+                    Text(model.t("双击或按回车执行默认动作，\(altKey) 自动互换另一项；文件夹与应用始终直接打开。",
+                                 "Return or double-click runs the default action, and \(altKey) swaps to the other. Folders and apps always open directly."))
                         .font(.system(size: 11.5))
                         .foregroundStyle(SettingsTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -545,18 +818,24 @@ struct LauncherSettings: View {
                     }
                 }
             }
+            .settingsSearchAnchor("settings-sec-file-action", highlighted: highlightedAnchorID, cornerRadius: LumenTheme.cornerMD)
         }
 
-        LumenSettingsCard(title: model.t("剪贴板历史", "Clipboard History"), icon: "clipboard") {
+        LumenSettingsCard(title: model.t("剪贴板历史", "Clipboard History"), icon: "clipboard", helpID: "help.clipboard_privacy") {
             ClipboardSettingsView(clipboard: clipboard, chinese: model.zh)
         }
+        .settingsSearchAnchor("settings-sec-clipboard", highlighted: highlightedAnchorID)
         .onAppear { clipboard.loadHistory() }
 
-        SystemPermissionsSettingsCard(
-            model: model,
-            windowManagement: windowManagement,
-            indexStatus: indexStatus
-        )
+        if !prioritizePermissions {
+            SystemPermissionsSettingsCard(
+                model: model,
+                windowManagement: windowManagement,
+                indexStatus: indexStatus,
+                detailsExpanded: $permissionsExpanded
+            )
+            .settingsSearchAnchor("settings-sec-permissions", highlighted: highlightedAnchorID)
+        }
 
         SearchSourcesSettingsCard(
             model: model,
@@ -564,8 +843,10 @@ struct LauncherSettings: View {
             currencyStore: model.currencyStore,
             personalDataStore: model.personalDataStore
         )
+        .settingsSearchAnchor("settings-sec-sources", highlighted: highlightedAnchorID)
 
         MigrationSettingsCard(model: model)
+            .settingsSearchAnchor("settings-sec-migration", highlighted: highlightedAnchorID)
     }
 
     private var startupWell: some View {
@@ -616,7 +897,7 @@ struct LauncherSettings: View {
                             .accessibilityIdentifier("settings.shortcut.value")
                     }
                     Spacer(minLength: 4)
-                    ShortcutControl(model: model, record: recordShortcut).fixedSize()
+                    ShortcutControl(model: model, record: recordShortcut, onRecordingChanged: onShortcutRecordingChanged).fixedSize()
                     Button(model.t("停用", "Disable"), action: disableShortcut)
                         .buttonStyle(LumenSecondaryButtonStyle())
                         .fixedSize()
@@ -647,6 +928,7 @@ struct LauncherSettings: View {
         LumenSettingsCard(
             title: model.t("内容与语义目录", "Content & Semantic Folders"),
             icon: "doc.text.magnifyingglass",
+            helpID: "help.content_index",
             trailing: { activeEngineBadgeLink }
         ) {
             VStack(alignment: .leading, spacing: 12) {
@@ -674,6 +956,7 @@ struct LauncherSettings: View {
             LumenSettingsHairline()
             contentProgress
         }
+        .settingsSearchAnchor("settings-sec-content-index", highlighted: highlightedAnchorID)
         .onAppear { session.refreshContentPreview() }
 
         LumenSettingsCard(title: model.t("文件名搜索范围", "Filename Search Scope"), icon: "folder.badge.gearshape") {
@@ -695,12 +978,14 @@ struct LauncherSettings: View {
             LumenSettingsHairline()
             folderRows(.exclude, empty: model.t("没有手动排除的目录。", "No folders excluded manually."))
         }
+        .settingsSearchAnchor("settings-sec-filename-scope", highlighted: highlightedAnchorID)
         .disabled(!session.canEditScope)
 
-        LumenSettingsCard(title: model.t("外置卷与网络共享", "External & Network Volumes"), icon: "externaldrive.connected.to.line.below") {
+        LumenSettingsCard(title: model.t("外置卷与网络共享", "External & Network Volumes"), icon: "externaldrive.connected.to.line.below", helpID: "help.external_volumes") {
             LauncherExternalVolumes(launcher: model, catalog: volumes, changed: model.externalVolumesChanged)
                 .accessibilityIdentifier("settings.external-volumes")
         }
+        .settingsSearchAnchor("settings-sec-volumes", highlighted: highlightedAnchorID)
 
         if let notice = indexStatus.indexNotice {
             NoticeView(model: model, notice: notice)
@@ -1032,17 +1317,23 @@ struct LauncherSettings: View {
     // MARK: - AI & Models (.translation)
 
     @ViewBuilder private var aiAndModels: some View {
-        TextEmbeddingEngineCard(model: model, assets: GemmaAssetManager.shared) { _ in
+        TextEmbeddingEngineCard(
+            model: model,
+            assets: GemmaAssetManager.shared,
+            showAdvanced: $localEmbeddingAdvancedExpanded
+        ) { _ in
             model.verifyLocalModel()
             images.adoptInstalledProjector()
             model.refreshCoverageAfterImageBuild()
         }
+        .settingsSearchAnchor("settings-sec-local-ai", highlighted: highlightedAnchorID)
 
         imageModelCard
 
-        LumenSettingsCard(title: model.t("翻译与问答提供商", "Translation & Q&A Providers"), icon: "character.bubble") {
+        LumenSettingsCard(title: model.t("翻译与问答提供商", "Translation & Q&A Providers"), icon: "character.bubble", helpID: "help.ai_providers") {
             TranslationSettingsView(model: translation, chinese: model.zh)
         }
+        .settingsSearchAnchor("settings-sec-ai-providers", highlighted: highlightedAnchorID)
     }
 
     private var imageModelCard: some View {
@@ -1141,7 +1432,7 @@ struct LauncherSettings: View {
     // MARK: - Scripts & Shortcuts
 
     @ViewBuilder private var scriptsAndShortcuts: some View {
-        LumenSettingsCard(title: model.t("本地脚本", "Local Scripts"), icon: "terminal") {
+        LumenSettingsCard(title: model.t("本地脚本", "Local Scripts"), icon: "terminal", helpID: "help.scripts") {
             LumenSettingsWell(padding: 12) {
                 Toggle(model.t("启用本地脚本", "Enable Local Scripts"), isOn: Binding(
                     get: { scriptCatalog.scriptsEnabled }, set: { scriptCatalog.setScriptsEnabled($0) }
@@ -1184,6 +1475,7 @@ struct LauncherSettings: View {
             note(model.t("仅搜索该文件夹内的可执行文件。脚本拥有您的权限；请仅启用您信任的脚本。将直接在所选文件夹内运行，工作目录为该文件夹。",
                          "Only executables directly inside the folder are listed. Scripts run with your permissions; enable only scripts you trust. Scripts run directly with the selected folder as their working directory."))
         }
+        .settingsSearchAnchor("settings-sec-scripts", highlighted: highlightedAnchorID)
 
         LumenSettingsCard(title: model.t("Apple 快捷指令", "Apple Shortcuts"), icon: "square.stack.3d.up") {
             LumenSettingsWell(padding: 12) {
@@ -1412,11 +1704,16 @@ struct LauncherSettings: View {
             if let updates {
                 LumenSettingsHairline()
                 LauncherUpdateControls(updates: updates, model: model)
+                    .settingsSearchAnchor("settings-sec-updates", highlighted: highlightedAnchorID, cornerRadius: LumenTheme.cornerMD)
+            } else {
+                Color.clear
+                    .frame(height: 0)
+                    .settingsSearchAnchor("settings-sec-updates", highlighted: highlightedAnchorID, cornerRadius: LumenTheme.cornerMD)
             }
 
             LumenSettingsHairline()
 
-            DisclosureGroup(model.t("高级维护", "Advanced Maintenance"), isExpanded: $advancedMaintenanceExpanded) {
+            DisclosureGroup(isExpanded: $advancedMaintenanceExpanded) {
                 VStack(alignment: .leading, spacing: 12) {
                     diagnosticsContent
                     LumenSettingsHairline()
@@ -1435,9 +1732,15 @@ struct LauncherSettings: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 8)
+            } label: {
+                HStack(spacing: 6) {
+                    Text(model.t("高级维护", "Advanced Maintenance"))
+                    SettingsHelpButton(helpID: "help.diagnostics")
+                }
             }
             .font(.system(size: 12.5, weight: .medium))
             .foregroundStyle(SettingsTheme.textSecondary)
+            .settingsSearchAnchor("settings-sec-diagnostics", highlighted: highlightedAnchorID, cornerRadius: LumenTheme.cornerMD)
             .onChange(of: indexStatus.fileDiagnosis) { _, next in
                 if case .idle = next { return }
                 advancedMaintenanceExpanded = true
@@ -1714,13 +2017,22 @@ private struct LauncherUpdateControls: View {
                 .toggleStyle(.switch)
                 .accessibilityIdentifier("settings.updates.autoCheck")
             VStack(alignment: .leading, spacing: 4) {
-                Picker(model.t("更新通道", "Update Channel"), selection: $updates.updateChannel) {
-                    Text(model.t("仅正式版", "Stable Only")).tag(UpdateChannel.stable)
-                    Text(model.t("包含测试版 (RC / Beta)", "Include Pre-releases (RC / Beta)")).tag(UpdateChannel.prerelease)
+                HStack(spacing: 6) {
+                    Text(model.t("更新通道", "Update Channel"))
+                        .font(.system(size: 13))
+                        .foregroundStyle(SettingsTheme.textPrimary)
+                    SettingsHelpButton(helpID: "help.updates")
+                    Spacer(minLength: 8)
+                    Picker(model.t("更新通道", "Update Channel"), selection: $updates.updateChannel) {
+                        Text(model.t("仅正式版", "Stable Only")).tag(UpdateChannel.stable)
+                        Text(model.t("包含测试版 (RC / Beta)", "Include Pre-releases (RC / Beta)")).tag(UpdateChannel.prerelease)
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
+                    .accessibilityIdentifier("settings.updates.channel")
+                    .disabled(updates.busy)
                 }
-                .pickerStyle(.menu)
-                .accessibilityIdentifier("settings.updates.channel")
-                .disabled(updates.busy)
                 Text(model.t("正式版仅接收稳定发布；测试版通道包含 RC / Beta 等测试构建。",
                              "Stable follows GA releases; Pre-release includes RC and Beta test builds."))
                     .font(.system(size: 11.5))
@@ -1796,10 +2108,12 @@ private struct LauncherUpdateControls: View {
     }
 }
 
-private struct ShortcutKeycaps: View {
-    let label: String
+struct ShortcutKeycaps: View {
+    private let tokens: [String]
+    private let accessibilityLabelText: String
 
-    private var tokens: [String] {
+    init(label: String) {
+        self.accessibilityLabelText = label
         let modifiers: Set<Character> = ["⌃", "⌥", "⇧", "⌘"]
         var parts: [String] = []
         var remainder = Substring(label)
@@ -1811,7 +2125,12 @@ private struct ShortcutKeycaps: View {
             let key = String(remainder)
             parts.append(key == "␣" ? "Space" : key)
         }
-        return parts.isEmpty ? [label] : parts
+        self.tokens = parts.isEmpty ? [label] : parts
+    }
+
+    init(tokens: [String], accessibilityLabel: String) {
+        self.tokens = tokens
+        self.accessibilityLabelText = accessibilityLabel
     }
 
     var body: some View {
@@ -1831,7 +2150,7 @@ private struct ShortcutKeycaps: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
+        .accessibilityLabel(accessibilityLabelText)
     }
 }
 
@@ -1872,6 +2191,7 @@ private struct NoticeView: View {
 struct ShortcutControl: NSViewRepresentable {
     @ObservedObject var model: Launcher
     let record: (NSEvent) -> Void
+    var onRecordingChanged: ((Bool) -> Void)? = nil
 
     func makeNSView(context: Context) -> HotKeyRecorder {
         let button = HotKeyRecorder(title: "", target: context.coordinator, action: #selector(Coordinator.begin(_:)))
@@ -1883,28 +2203,33 @@ struct ShortcutControl: NSViewRepresentable {
         let title = model.t("录制…", "Record…")
         let prompt = model.t("按下组合键（Esc 取消）", "Press Shortcut (Esc Cancels)")
         if !button.recording { button.title = title }
-        button.toolTip = model.t("按一个含 ⌘、⌃ 或 ⌥ 的组合键。",
-                                 "Press a shortcut that includes Command, Control, or Option.")
+        button.toolTip = model.t("按一个含 ⌘、⌃ 或 ⌥ 的组合键，或使用 F1–F12。",
+                                 "Press a shortcut that includes Command, Control, or Option, or F1–F12.")
         button.stopRecording = { [weak button] in
+            let wasRecording = button?.recording == true
             button?.recording = false
             button?.title = title
+            if wasRecording { onRecordingChanged?(false) }
         }
         button.record = { [weak button] event in
             button?.stopRecording?()
             record(event)
         }
         context.coordinator.prompt = prompt
+        context.coordinator.onRecordingChanged = onRecordingChanged
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     @MainActor final class Coordinator: NSObject {
         var prompt = ""
+        var onRecordingChanged: ((Bool) -> Void)?
         @objc func begin(_ button: HotKeyRecorder) {
             if button.recording { button.stopRecording?(); return }
             guard button.window?.makeFirstResponder(button) == true else { return }
             button.recording = true
             button.title = prompt
+            onRecordingChanged?(true)
         }
     }
 }
@@ -1930,6 +2255,9 @@ private extension HotKeyIssue {
                                      "macOS reserves this shortcut. Choose another combination.")
         case .app: return model.t("⌘, 用于打开 Lumen 设置。请选择其他快捷键。",
                                   "⌘, opens Lumen Settings. Choose a different shortcut.")
+        case .panelConflict(let actionName):
+            return model.t("此快捷键已用于面板内「\(actionName)」。请选择其他快捷键或先修改该面板快捷键。",
+                           "This shortcut is already used by “\(actionName)”. Choose another or rebind that action first.")
         case .occupied: return model.t("此快捷键已被注册。请录制其他组合。",
                                        "This shortcut is already registered. Choose another combination.")
         case .registration(let status):
@@ -1944,7 +2272,7 @@ private struct SystemPermissionsSettingsCard: View {
     @ObservedObject var model: Launcher
     @ObservedObject var windowManagement: WindowManagement
     @ObservedObject var indexStatus: IndexStatusState
-    @State private var detailsExpanded = false
+    @Binding var detailsExpanded: Bool
 
     private var accessibilityGranted: Bool {
         windowManagement.isTrusted == true
@@ -1967,6 +2295,7 @@ private struct SystemPermissionsSettingsCard: View {
         LumenSettingsCard(
             title: model.t("系统权限", "System Permissions"),
             icon: "checkmark.shield",
+            helpID: "help.permissions",
             trailing: {
                 HStack(spacing: 8) {
                     LumenStatusPill(

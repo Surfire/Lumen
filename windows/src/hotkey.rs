@@ -136,6 +136,18 @@ impl HotKeyConfig {
             0x09 => "Tab".to_string(),
             0x1B => "Esc".to_string(),
             0x08 => "Backspace".to_string(),
+            0x2E => "Delete".to_string(),
+            0xBC => ",".to_string(),
+            0xBE => ".".to_string(),
+            0xBF => "/".to_string(),
+            0xBD => "-".to_string(),
+            0xBB => "=".to_string(),
+            0xC0 => "`".to_string(),
+            0xDB => "[".to_string(),
+            0xDD => "]".to_string(),
+            0xBA => ";".to_string(),
+            0xDE => "'".to_string(),
+            0xDC => "\\".to_string(),
             VK_LWIN => "Win".to_string(),
             VK_RWIN => "RWin".to_string(),
             0x70..=0x87 => format!("F{}", self.vk - 0x70 + 1),
@@ -154,6 +166,18 @@ fn parse_vk_token(lower: &str) -> Option<u32> {
         "tab" => Some(0x09),
         "esc" | "escape" => Some(0x1B),
         "backspace" => Some(0x08),
+        "delete" | "del" => Some(0x2E),
+        "," | "comma" => Some(0xBC),
+        "." | "period" => Some(0xBE),
+        "/" | "slash" => Some(0xBF),
+        "-" | "minus" => Some(0xBD),
+        "=" | "equal" => Some(0xBB),
+        "`" | "backquote" | "grave" => Some(0xC0),
+        "[" | "bracketleft" => Some(0xDB),
+        "]" | "bracketright" => Some(0xDD),
+        ";" | "semicolon" => Some(0xBA),
+        "'" | "quote" => Some(0xDE),
+        "\\" | "backslash" => Some(0xDC),
         _ => {
             if let Some(num) = lower.strip_prefix('f')
                 && let Ok(idx) = num.parse::<u32>()
@@ -739,6 +763,60 @@ impl WinTapRecorderGuard {
 impl Drop for WinTapRecorderGuard {
     fn drop(&mut self) {
         self.uninstall();
+    }
+}
+
+/// Config-time transient Win32 `RegisterHotKey` conflict probe for panel shortcuts
+/// (called only when rendering Settings snapshots; zero hot-path overhead).
+/// Returns a map of `action_id -> "occupied"` for shortcuts currently registered globally
+/// by Windows or another running app (skipping Lumen's own active global hotkey).
+pub fn probe_external_keybinding_conflicts(
+    resolved: &[lumen_domain::keybindings::ResolvedKeybinding],
+    active_global: HotKeyConfig,
+) -> std::collections::BTreeMap<String, String> {
+    #[cfg(windows)]
+    {
+        let mut conflicts = std::collections::BTreeMap::new();
+        use windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+        };
+        let conflict_code = windows::core::HRESULT::from_win32(ERROR_HOTKEY_ALREADY_REGISTERED.0);
+        let mut probe_id: i32 = 0x5B00;
+        for entry in resolved {
+            let Some(canonical) = entry.current_canonical.as_deref() else {
+                continue;
+            };
+            let Some(cfg) = HotKeyConfig::parse(canonical) else {
+                continue;
+            };
+            if cfg == active_global {
+                continue;
+            }
+            let is_function_key = (0x70..=0x87).contains(&cfg.vk);
+            let has_global_mod = (cfg.modifiers & (MOD_CONTROL | MOD_ALT | MOD_WIN)) != 0;
+            if !has_global_mod && !is_function_key {
+                continue;
+            }
+            let id = probe_id;
+            probe_id = probe_id.wrapping_add(1);
+            let mods = HOT_KEY_MODIFIERS(cfg.modifiers) | MOD_NOREPEAT;
+            match unsafe { RegisterHotKey(None, id, mods, cfg.vk) } {
+                Ok(()) => unsafe {
+                    let _ = UnregisterHotKey(None, id);
+                },
+                Err(err) if err.code() == conflict_code => {
+                    conflicts.insert(entry.action_id.as_str().to_string(), "occupied".to_string());
+                }
+                Err(_) => {}
+            }
+        }
+        conflicts
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (resolved, active_global);
+        std::collections::BTreeMap::new()
     }
 }
 

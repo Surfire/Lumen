@@ -14,6 +14,7 @@ app/LauncherMigration.swift
 app/LauncherUpdater.swift
 app/LauncherEngine.swift
 app/LauncherHotKey.swift
+app/LauncherKeybindings.swift
 app/LauncherModel.swift
 app/WindowAccess.swift
 app/WindowManagement.swift
@@ -21,6 +22,7 @@ app/FileDialogBridge.swift
 app/SelectionContextBridge.swift
 app/LauncherViews.swift
 app/SettingsDesignSystem.swift
+app/LauncherSettingsSearch.swift
 app/LocalEmbeddingSettings.swift
 app/LauncherSettingsViews.swift
 app/LauncherHighlight.swift

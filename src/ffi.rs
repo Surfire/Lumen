@@ -1217,6 +1217,133 @@ pub unsafe extern "C" fn lumen_domain_window_layout_json(
     })
 }
 
+#[derive(Deserialize)]
+struct DomainKeybindingsRequest {
+    op: String,
+    platform: lumen_domain::keybindings::Platform,
+    #[serde(default)]
+    overrides: lumen_domain::keybindings::KeybindingOverrides,
+    global_hotkey: Option<String>,
+    action_id: Option<String>,
+    chord: Option<String>,
+    #[serde(default)]
+    conflict_mode: lumen_domain::keybindings::ConflictMode,
+    candidate_global: Option<String>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_domain_keybindings_json(request_json: *const c_char) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: DomainKeybindingsRequest = serde_json::from_str(unsafe { input(request_json)? })?;
+        let global_chord = lumen_domain::keybindings::parse_global_hotkey_for_conflict(
+            req.global_hotkey.as_deref(),
+        );
+        match req.op.as_str() {
+            "resolve" => {
+                let cleaned = lumen_domain::keybindings::normalize_overrides(
+                    req.platform,
+                    &req.overrides,
+                    global_chord,
+                );
+                let resolved =
+                    lumen_domain::keybindings::resolve_all(req.platform, &cleaned, global_chord);
+                Ok(serde_json::json!({
+                    "overrides": cleaned,
+                    "resolved": resolved,
+                }))
+            }
+            "set" => {
+                let action_id = req.action_id.as_deref().context("set requires action_id")?;
+                match lumen_domain::keybindings::apply_keybinding_change(
+                    req.platform,
+                    &req.overrides,
+                    action_id,
+                    req.chord.as_deref(),
+                    global_chord,
+                    req.conflict_mode,
+                ) {
+                    Ok(applied) => Ok(serde_json::json!({
+                        "ok": true,
+                        "overrides": applied.overrides,
+                        "resolved": applied.resolved,
+                    })),
+                    Err(issue) => Ok(serde_json::json!({
+                        "ok": false,
+                        "issue": issue,
+                    })),
+                }
+            }
+            "reset_one" => {
+                let action_id = req
+                    .action_id
+                    .as_deref()
+                    .context("reset_one requires action_id")?;
+                match lumen_domain::keybindings::reset_single_keybinding(
+                    req.platform,
+                    &req.overrides,
+                    action_id,
+                    global_chord,
+                    req.conflict_mode,
+                ) {
+                    Ok(applied) => Ok(serde_json::json!({
+                        "ok": true,
+                        "overrides": applied.overrides,
+                        "resolved": applied.resolved,
+                    })),
+                    Err(issue) => Ok(serde_json::json!({
+                        "ok": false,
+                        "issue": issue,
+                    })),
+                }
+            }
+            "check_global_conflict" => {
+                let candidate = req
+                    .candidate_global
+                    .as_deref()
+                    .and_then(lumen_domain::keybindings::KeyChord::parse);
+                let conflict_action = candidate.and_then(|chord| {
+                    lumen_domain::keybindings::find_panel_conflict_for_global(
+                        req.platform,
+                        &req.overrides,
+                        chord,
+                    )
+                });
+                Ok(serde_json::json!({
+                    "conflict_action_id": conflict_action.map(|a| a.as_str()),
+                }))
+            }
+            other => bail!("unsupported keybindings op: {other}"),
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct DomainSettingsCatalogRequest {
+    op: String,
+    platform: lumen_domain::keybindings::Platform,
+    #[serde(default)]
+    query: String,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_domain_settings_catalog_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    stateless_json_response(|| {
+        let req: DomainSettingsCatalogRequest =
+            serde_json::from_str(unsafe { input(request_json)? })?;
+        match req.op.as_str() {
+            "snapshot" => Ok(serde_json::to_value(
+                lumen_domain::settings_catalog::snapshot_for_platform(req.platform),
+            )?),
+            "search" => Ok(serde_json::json!({
+                "items": lumen_domain::settings_catalog::search_entries(req.platform, &req.query),
+            })),
+            other => bail!("unsupported settings catalog op: {other}"),
+        }
+    })
+}
+
 pub type LumenP256VerifyCallback =
     unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut c_void) -> bool;
 
@@ -3030,5 +3157,114 @@ mod tests {
         assert_eq!(res["hits"].as_array().unwrap().len(), 1);
 
         unsafe { lumen_session_close(handle) };
+    }
+
+    #[test]
+    fn lumen_domain_keybindings_json_resolves_swaps_and_checks_global_conflicts() {
+        let req_resolve = cjson(&json!({
+            "op": "resolve",
+            "platform": "macos",
+            "overrides": {}
+        }));
+        let res = unsafe { reply(lumen_domain_keybindings_json(req_resolve.as_ptr())) };
+        let resolved = res["result"]["resolved"].as_array().unwrap();
+        assert!(
+            resolved
+                .iter()
+                .any(|r| r["action_id"] == "panel.toggle_inline_preview"
+                    && r["current_label"] == "⌘Y")
+        );
+        assert!(
+            !resolved
+                .iter()
+                .any(|r| r["action_id"] == "panel.run_as_admin")
+        );
+
+        // Conflict rejects first, then swap exchanges copy_path and copy_name.
+        let req_conflict = cjson(&json!({
+            "op": "set",
+            "platform": "macos",
+            "overrides": {},
+            "action_id": "panel.copy_path",
+            "chord": "Cmd+Shift+C",
+            "conflict_mode": "reject"
+        }));
+        let conflict_res = unsafe { reply(lumen_domain_keybindings_json(req_conflict.as_ptr())) };
+        assert_eq!(conflict_res["result"]["ok"], json!(false));
+        assert_eq!(
+            conflict_res["result"]["issue"]["code"],
+            json!("conflicts_with_action")
+        );
+        assert_eq!(
+            conflict_res["result"]["issue"]["existing_action_id"],
+            json!("panel.copy_name")
+        );
+
+        let req_swap = cjson(&json!({
+            "op": "set",
+            "platform": "macos",
+            "overrides": {},
+            "action_id": "panel.copy_path",
+            "chord": "Cmd+Shift+C",
+            "conflict_mode": "swap"
+        }));
+        let swap_res = unsafe { reply(lumen_domain_keybindings_json(req_swap.as_ptr())) };
+        assert_eq!(swap_res["result"]["ok"], json!(true));
+        assert_eq!(
+            swap_res["result"]["overrides"]["panel.copy_path"],
+            json!("Shift+Cmd+C")
+        );
+        assert_eq!(
+            swap_res["result"]["overrides"]["panel.copy_name"],
+            json!("Alt+Cmd+C")
+        );
+
+        // Global conflict check catches Cmd+, by default.
+        let req_global = cjson(&json!({
+            "op": "check_global_conflict",
+            "platform": "macos",
+            "overrides": {},
+            "candidate_global": "⌘,"
+        }));
+        let global_res = unsafe { reply(lumen_domain_keybindings_json(req_global.as_ptr())) };
+        assert_eq!(
+            global_res["result"]["conflict_action_id"],
+            json!("panel.open_settings")
+        );
+    }
+
+    #[test]
+    fn lumen_domain_settings_catalog_json_returns_snapshot_and_searches() {
+        let req_snap = cjson(&json!({
+            "op": "snapshot",
+            "platform": "macos"
+        }));
+        let snap_res = unsafe { reply(lumen_domain_settings_catalog_json(req_snap.as_ptr())) };
+        let items = snap_res["result"]["items"].as_array().unwrap();
+        let help = snap_res["result"]["help"].as_array().unwrap();
+        assert!(items.len() >= 15);
+        assert!(help.len() >= 12);
+        assert!(
+            items
+                .iter()
+                .any(|i| i["id"] == json!("general.permissions"))
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|i| i["id"] == json!("index.mft_acceleration"))
+        );
+
+        let req_search = cjson(&json!({
+            "op": "search",
+            "platform": "windows",
+            "query": "mft"
+        }));
+        let search_res = unsafe { reply(lumen_domain_settings_catalog_json(req_search.as_ptr())) };
+        let hits = search_res["result"]["items"].as_array().unwrap();
+        assert_eq!(
+            hits.first().and_then(|v| v["id"].as_str()),
+            Some("index.mft_acceleration")
+        );
     }
 }

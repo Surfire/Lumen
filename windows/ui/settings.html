@@ -9,6 +9,8 @@
   <link rel="stylesheet" href="settings.css" />
   <script defer src="locales/en.js"></script>
   <script defer src="i18n.js"></script>
+  <script defer src="keybindings.js"></script>
+  <script defer src="settings-assist.js"></script>
   <script defer src="settings.js"></script>
 </head>
 <body>
@@ -22,6 +24,13 @@
           <div id="sidebar-heading" class="sidebar-heading">偏好设置</div>
         </div>
       </div>
+
+      <div class="sidebar-search">
+        <span class="sidebar-search-icon" aria-hidden="true">⌕</span>
+        <input id="settings-search-input" class="sidebar-search-input" type="search" autocomplete="off" spellcheck="false" placeholder="搜索设置… (Ctrl+F)" aria-label="搜索设置项" />
+        <button id="settings-search-clear" class="sidebar-search-clear" type="button" hidden aria-label="清除搜索">×</button>
+      </div>
+      <div id="settings-search-results" class="sidebar-search-results" hidden></div>
 
       <nav id="sidebar-nav" class="sidebar-nav" role="tablist" aria-orientation="vertical">
         <button class="nav-pill is-active" type="button" role="tab" data-tab="general" aria-selected="true">
@@ -73,9 +82,12 @@
               <p class="page-desc" data-i18n-zh="全局快捷键、启动行为、外观语言、剪贴板与搜索来源。" data-i18n-en="Global shortcut, startup, appearance, clipboard history, and search sources.">全局快捷键、启动行为、外观语言、剪贴板与搜索来源。</p>
             </header>
 
-            <article class="card">
+            <article id="settings-sec-startup" class="card">
               <div class="card-header">
-                <h2 class="card-title" data-i18n-zh="启动与快捷键" data-i18n-en="Startup &amp; Shortcut">启动与快捷键</h2>
+                <div class="card-title-group">
+                  <h2 class="card-title" data-i18n-zh="启动与快捷键" data-i18n-en="Startup &amp; Shortcut">启动与快捷键</h2>
+                  <button type="button" class="help-btn" data-help-id="help.shortcuts" aria-label="说明">?</button>
+                </div>
               </div>
               <div class="split-grid">
                 <div class="well">
@@ -101,13 +113,39 @@
               </div>
               <div id="hotkey-conflict-banner" class="alert-banner alert-warn" hidden></div>
               <p id="hotkey-help-note" class="note" data-i18n-zh="点击「录制…」后可单按左/右 Win 键（不影响 Win+E / Win+D / Win+Shift+S 等系统组合键），或按下带 Ctrl / Alt / Shift / Win 的组合键，按 Esc 取消录制。" data-i18n-en="Click Record…, then tap Left/Right Win alone (preserves Win+E, Win+D, Win+Shift+S, etc.) or press a combo with Ctrl / Alt / Shift / Win (Esc cancels).">点击「录制…」后可单按左/右 Win 键（不影响 Win+E / Win+D / Win+Shift+S 等系统组合键），或按下带 Ctrl / Alt / Shift / Win 的组合键，按 Esc 取消录制。</p>
+              <div class="hairline"></div>
+              <div id="settings-sec-keybindings" class="settings-anchor-wrap">
+              <details id="panel-keybindings-details" class="keybindings-details">
+                <summary class="keybindings-summary">
+                  <span class="keybindings-summary-title" data-i18n-zh="自定义面板快捷键" data-i18n-en="Customize Panel Shortcuts">自定义面板快捷键</span>
+                  <span id="panel-keybindings-summary-meta" class="keybindings-summary-meta"></span>
+                </summary>
+                <div class="keybindings-body">
+                  <div class="kb-toolbar">
+                    <p class="note" data-i18n-zh="点击「录制」自定义任意面板快捷键，或清空禁用。修改后底栏、右键菜单与提示将实时同步。" data-i18n-en="Click Record to customize any in-panel shortcut or clear to disable it. Footer, menu, and hints update live.">点击「录制」自定义任意面板快捷键，或清空禁用。修改后底栏、右键菜单与提示将实时同步。</p>
+                    <button id="keybindings-reset-all-btn" class="btn btn-secondary btn-sm" type="button" data-i18n-zh="全部恢复默认" data-i18n-en="Reset All">全部恢复默认</button>
+                  </div>
+                  <div id="keybinding-conflict-banner" class="kb-conflict-box" hidden></div>
+                  <div id="keybindings-external-status" class="kb-external-status"></div>
+                  <div id="panel-keybindings-list" class="kb-groups"></div>
+                  <details id="panel-quick-keybindings-details" class="kb-sub-details">
+                    <summary class="kb-sub-summary">
+                      <span data-i18n-zh="上下文快捷动作" data-i18n-en="Context Quick Actions">上下文快捷动作</span>
+                      <span id="panel-quick-keybindings-meta" class="kb-sub-meta"></span>
+                    </summary>
+                    <div id="panel-quick-keybindings-list" class="well kb-well"></div>
+                  </details>
+                  <p class="note kb-locked-note" data-i18n-zh="导航与文本编辑保护键（Esc、Enter、Tab、↑↓、PgUp/PgDn、浏览态空格、Ctrl+C/V/X/A/Z、Alt+F4）固定保留，防止误操作导致无法输入或退出。" data-i18n-en="Core navigation and text-editing shortcuts (Esc, Enter, Tab, arrows, Page Up/Down, browse Space, Ctrl+C/V/X/A/Z, Alt+F4) remain locked for safety.">导航与文本编辑保护键（Esc、Enter、Tab、↑↓、PgUp/PgDn、浏览态空格、Ctrl+C/V/X/A/Z、Alt+F4）固定保留，防止误操作导致无法输入或退出。</p>
+                </div>
+              </details>
+              </div>
             </article>
 
             <article class="card">
               <div class="card-header">
                 <h2 class="card-title" data-i18n-zh="外观与行为" data-i18n-en="Appearance &amp; Behavior">外观与行为</h2>
               </div>
-              <div class="split-grid">
+              <div id="settings-sec-appearance" class="split-grid">
                 <div class="well">
                   <div class="well-kicker" data-i18n-zh="外观主题" data-i18n-en="APPEARANCE">外观主题</div>
                   <div id="theme-segmented" class="segmented" role="group" aria-label="外观主题" data-aria-zh="外观主题" data-aria-en="Appearance theme">
@@ -131,19 +169,25 @@
                   </select>
                 </div>
               </div>
-              <div class="well">
-                <div class="well-kicker" data-i18n-zh="文件默认动作" data-i18n-en="DEFAULT FILE ACTION">文件默认动作</div>
+              <div id="settings-sec-file-action" class="well">
+                <div class="title-with-help">
+                  <div class="well-kicker" data-i18n-zh="文件默认动作" data-i18n-en="DEFAULT FILE ACTION">文件默认动作</div>
+                  <button type="button" class="help-btn" data-help-id="help.file_default_action" aria-label="说明">?</button>
+                </div>
                 <div class="row-between">
                   <div id="file-action-segmented" class="segmented" role="group" aria-label="文件默认动作" data-aria-zh="文件默认动作" data-aria-en="Default file action">
                     <button type="button" class="seg-btn" data-file-action="open" data-i18n-zh="直接打开" data-i18n-en="Open File">直接打开</button>
                     <button type="button" class="seg-btn" data-file-action="reveal" data-i18n-zh="在资源管理器中显示" data-i18n-en="Reveal in Explorer">在资源管理器中显示</button>
                   </div>
                 </div>
-                <p class="note" data-i18n-zh="按 Enter 执行默认动作，Ctrl+Enter 互换另一项；文件夹与应用始终直接打开。" data-i18n-en="Enter runs the default action and Ctrl+Enter swaps to the other. Folders and apps always open directly.">按 Enter 执行默认动作，Ctrl+Enter 互换另一项；文件夹与应用始终直接打开。</p>
+                <p id="file-action-help-note" class="note" data-i18n-zh="按 Enter 执行默认动作，Ctrl+Enter 互换另一项；文件夹与应用始终直接打开。" data-i18n-en="Enter runs the default action and Ctrl+Enter swaps to the other. Folders and apps always open directly.">按 Enter 执行默认动作，Ctrl+Enter 互换另一项；文件夹与应用始终直接打开。</p>
                 <div class="hairline"></div>
                 <div class="row-between">
                   <div>
-                    <label for="explorer-quicklook-toggle" class="row-label" data-i18n-zh="资源管理器与桌面空格快速预览" data-i18n-en="Explorer &amp; Desktop Spacebar QuickLook">资源管理器与桌面空格快速预览</label>
+                    <div class="title-with-help">
+                      <label for="explorer-quicklook-toggle" class="row-label" data-i18n-zh="资源管理器与桌面空格快速预览" data-i18n-en="Explorer &amp; Desktop Spacebar QuickLook">资源管理器与桌面空格快速预览</label>
+                      <button type="button" class="help-btn" data-help-id="help.explorer_quicklook" aria-label="说明">?</button>
+                    </div>
                     <div class="row-sub" data-i18n-zh="仅在资源管理器或桌面选中文件列表时按空格触发，绝不在输入、重命名或搜索时误触。" data-i18n-en="Only triggers on Explorer or Desktop file lists; never interferes while typing, renaming, or searching.">仅在资源管理器或桌面选中文件列表时按空格触发，绝不在输入、重命名或搜索时误触。</div>
                   </div>
                   <label class="switch">
@@ -165,9 +209,12 @@
               </div>
             </article>
 
-            <article class="card">
+            <article id="settings-sec-clipboard" class="card">
               <div class="card-header">
-                <h2 class="card-title" data-i18n-zh="选中上下文与剪贴板" data-i18n-en="Selection Context &amp; Clipboard">选中上下文与剪贴板</h2>
+                <div class="card-title-group">
+                  <h2 class="card-title" data-i18n-zh="选中上下文与剪贴板" data-i18n-en="Selection Context &amp; Clipboard">选中上下文与剪贴板</h2>
+                  <button type="button" class="help-btn" data-help-id="help.clipboard_privacy" aria-label="说明">?</button>
+                </div>
               </div>
               <div id="clipboard-migration-banner" class="advice-banner advice-banner--warn" role="status" hidden>
                 <div id="clipboard-migration-text"></div>
@@ -226,7 +273,7 @@
               </details>
             </article>
 
-            <article class="card">
+            <article id="settings-sec-sources" class="card">
               <div class="card-header">
                 <h2 class="card-title" data-i18n-zh="搜索来源与汇率" data-i18n-en="Search Sources &amp; Currency">搜索来源与汇率</h2>
               </div>
@@ -258,9 +305,12 @@
               </div>
             </article>
 
-            <article class="card">
+            <article id="settings-sec-migration" class="card">
               <div class="card-header">
-                <h2 class="card-title" data-i18n="migration.section_title">迁移与配置同步</h2>
+                <div class="card-title-group">
+                  <h2 class="card-title" data-i18n="migration.section_title">迁移与配置同步</h2>
+                  <button type="button" class="help-btn" data-help-id="help.migration" aria-label="说明">?</button>
+                </div>
               </div>
               <p class="note" data-i18n="migration.section_desc">自动迁移短语、快捷链接、目录别名与脚本（不含密钥与索引）。</p>
               <div class="well">
@@ -336,9 +386,12 @@
               </div>
             </article>
 
-            <article class="card">
+            <article id="settings-sec-content-index" class="card">
               <div class="card-header">
-                <h2 class="card-title" data-i18n-zh="目录范围与正文提取" data-i18n-en="Folders &amp; Document Content">目录范围与正文提取</h2>
+                <div class="card-title-group">
+                  <h2 class="card-title" data-i18n-zh="目录范围与正文提取" data-i18n-en="Folders &amp; Document Content">目录范围与正文提取</h2>
+                  <button type="button" class="help-btn" data-help-id="help.content_index" aria-label="说明">?</button>
+                </div>
               </div>
 
               <div class="well">
@@ -367,7 +420,10 @@
                 <div class="ocr-block">
                   <div class="row-between">
                     <div>
-                      <div class="row-label" data-i18n-zh="离线图像文字识别 (Windows.Media.Ocr)" data-i18n-en="Offline Image OCR (Windows.Media.Ocr)">离线图像文字识别 (Windows.Media.Ocr)</div>
+                      <div class="title-with-help">
+                        <div class="row-label" data-i18n-zh="离线图像文字识别 (Windows.Media.Ocr)" data-i18n-en="Offline Image OCR (Windows.Media.Ocr)">离线图像文字识别 (Windows.Media.Ocr)</div>
+                        <button type="button" class="help-btn" data-help-id="help.image_ocr" aria-label="说明">?</button>
+                      </div>
                       <div class="row-sub" data-i18n-zh="仅读取本地图片，绝不触发云端占位下载；提取的文字将进入正文全文索引。" data-i18n-en="Local resident images only; never hydrates cloud placeholders. Extracted text enters full-text search.">仅读取本地图片，绝不触发云端占位下载；提取的文字将进入正文全文索引。</div>
                     </div>
                     <label class="switch">
@@ -393,6 +449,7 @@
                 </div>
               </div>
 
+              <div id="settings-sec-filename-scope" class="settings-anchor-wrap">
               <div id="scope-roots-wrap" class="folder-group">
                 <div class="folder-group-header">
                   <span class="folder-group-title" data-i18n-zh="索引目录（文件名扫描根目录）" data-i18n-en="Scan Roots (Filename Index)">索引目录（文件名扫描根目录）</span>
@@ -403,6 +460,7 @@
                   <div class="row-sub" data-i18n-zh="一键添加本机磁盘分区或目录：" data-i18n-en="Quick-add detected local fixed drives:">一键添加本机磁盘分区或目录：</div>
                   <div id="scope-local-drives-list" class="pill-row"></div>
                 </div>
+              </div>
               </div>
 
               <div class="folder-group">
@@ -491,16 +549,22 @@
               </div>
             </article>
 
-            <article class="card">
+            <article id="settings-sec-volumes" class="card">
               <div class="card-header">
-                <h2 class="card-title" data-i18n-zh="外置卷" data-i18n-en="External Volumes">外置卷</h2>
+                <div class="card-title-group">
+                  <h2 class="card-title" data-i18n-zh="外置卷" data-i18n-en="External Volumes">外置卷</h2>
+                  <button type="button" class="help-btn" data-help-id="help.external_volumes" aria-label="说明">?</button>
+                </div>
               </div>
               <div id="external-volumes-list" class="well list-stack"></div>
             </article>
 
-            <article class="card">
+            <article id="settings-sec-index-status" class="card">
               <details id="mft-disclosure" class="disclosure">
-                <summary data-i18n-zh="诊断：NTFS 变更日志与卷访问状态" data-i18n-en="Diagnostics: NTFS Journal &amp; Volume Access">诊断：NTFS 变更日志与卷访问状态</summary>
+                <summary class="summary-with-help">
+                  <span data-i18n-zh="诊断：NTFS 变更日志与卷访问状态" data-i18n-en="Diagnostics: NTFS Journal &amp; Volume Access">诊断：NTFS 变更日志与卷访问状态</span>
+                  <button type="button" class="help-btn" data-help-id="help.mft_acceleration" aria-label="说明">?</button>
+                </summary>
                 <div class="disclosure-body">
                   <p class="note" data-i18n-zh="只读显示各固定 NTFS 驱动器的变更日志（USN Journal）与卷句柄访问能力；Lumen 默认以普通用户权限运行，绝不弹出 UAC 提权。" data-i18n-en="Read-only diagnostics for fixed NTFS drive USN journal and volume handle access. Lumen runs in standard user mode with zero UAC prompts.">只读显示各固定 NTFS 驱动器的变更日志（USN Journal）与卷句柄访问能力；Lumen 默认以普通用户权限运行，绝不弹出 UAC 提权。</p>
                   <div id="mft-volumes-list" class="well list-stack"></div>
@@ -517,9 +581,13 @@
               <p class="page-desc" data-i18n-zh="配置本地 EmbeddingGemma 2 多模态引擎、OpenAI 兼容服务商与默认翻译语言；密钥使用 Windows DPAPI 加密存储。" data-i18n-en="Configure the local EmbeddingGemma 2 multimodal engine, OpenAI-compatible providers, and default translation language. API keys are encrypted with Windows DPAPI.">配置本地 EmbeddingGemma 2 多模态引擎、OpenAI 兼容服务商与默认翻译语言；密钥使用 Windows DPAPI 加密存储。</p>
             </header>
 
+            <div id="settings-sec-local-ai" class="settings-anchor-wrap">
             <article id="gemma-card" class="card">
               <div class="card-header card-header--wrap">
-                <h2 class="card-title" data-i18n-zh="本地多模态引擎 (EmbeddingGemma 2)" data-i18n-en="Local Multimodal Engine (EmbeddingGemma 2)">本地多模态引擎 (EmbeddingGemma 2)</h2>
+                <div class="card-title-group">
+                  <h2 class="card-title" data-i18n-zh="本地多模态引擎 (EmbeddingGemma 2)" data-i18n-en="Local Multimodal Engine (EmbeddingGemma 2)">本地多模态引擎 (EmbeddingGemma 2)</h2>
+                  <button type="button" class="help-btn" data-help-id="help.local_embeddings" aria-label="说明">?</button>
+                </div>
                 <div class="pill-row">
                   <span id="gemma-backend-badge" class="badge">CPU AVX2</span>
                   <span id="gemma-vram-badge" class="badge" hidden></span>
@@ -629,6 +697,7 @@
                 </div>
               </details>
             </article>
+            </div>
 
             <article class="card">
               <div class="card-header">
@@ -666,9 +735,12 @@
               <div id="ai-providers-list" class="well list-stack"></div>
             </article>
 
-            <article class="card">
+            <article id="settings-sec-ai-providers" class="card">
               <div class="card-header">
-                <h2 id="ai-form-heading" class="card-title" data-i18n-zh="添加 / 编辑提供商" data-i18n-en="Add / Edit Provider">添加 / 编辑提供商</h2>
+                <div class="card-title-group">
+                  <h2 id="ai-form-heading" class="card-title" data-i18n-zh="添加 / 编辑提供商" data-i18n-en="Add / Edit Provider">添加 / 编辑提供商</h2>
+                  <button type="button" class="help-btn" data-help-id="help.ai_providers" aria-label="说明">?</button>
+                </div>
               </div>
               <form id="ai-provider-form" class="form-stack">
                 <div class="split-grid">
@@ -741,9 +813,12 @@
               <p class="page-desc" data-i18n-zh="管理目录别名（@alias）、快速切换置顶目录以及内置网页搜索命令。" data-i18n-en="Manage folder aliases (@alias), Quick Switch pinned folders, and built-in web shortcuts.">管理目录别名（@alias）、快速切换置顶目录以及内置网页搜索命令。</p>
             </header>
 
-            <article class="card">
+            <article id="settings-sec-quicklinks" class="card">
               <div class="card-header">
-                <h2 class="card-title" data-i18n-zh="目录别名 (@alias)" data-i18n-en="Folder Aliases (@alias)">目录别名 (@alias)</h2>
+                <div class="card-title-group">
+                  <h2 class="card-title" data-i18n-zh="目录别名 (@alias)" data-i18n-en="Folder Aliases (@alias)">目录别名 (@alias)</h2>
+                  <button type="button" class="help-btn" data-help-id="help.quicklinks" aria-label="说明">?</button>
+                </div>
               </div>
               <form id="alias-form" class="form-stack">
                 <div class="alias-form-row">
@@ -827,9 +902,12 @@
               <p class="page-desc" data-i18n-zh="常用短语永久保存在独立短语库中，不会被剪贴板上限或清空影响；支持动态日期与剪贴板变量。" data-i18n-en="Snippets are permanently stored separately from clipboard history and support dynamic date and clipboard placeholders.">常用短语永久保存在独立短语库中，不会被剪贴板上限或清空影响；支持动态日期与剪贴板变量。</p>
             </header>
 
-            <article class="card">
+            <article id="settings-sec-snippets" class="card">
               <div class="card-header">
-                <h2 id="snippet-form-heading" class="card-title" data-i18n-zh="新建常用短语" data-i18n-en="New Snippet">新建常用短语</h2>
+                <div class="card-title-group">
+                  <h2 id="snippet-form-heading" class="card-title" data-i18n-zh="新建常用短语" data-i18n-en="New Snippet">新建常用短语</h2>
+                  <button type="button" class="help-btn" data-help-id="help.snippets" aria-label="说明">?</button>
+                </div>
               </div>
               <form id="snippet-form" class="form-stack">
                 <div class="split-grid">
@@ -888,9 +966,12 @@
               <p class="page-desc" data-i18n-zh="启用并扫描本地 PowerShell / Batch 脚本目录，通过 @lumen.title 与 @lumen.alias 快速触发。" data-i18n-en="Enable and scan a local folder of PowerShell / Batch scripts using @lumen.title and @lumen.alias metadata.">启用并扫描本地 PowerShell / Batch 脚本目录，通过 @lumen.title 与 @lumen.alias 快速触发。</p>
             </header>
 
-            <article class="card">
+            <article id="settings-sec-scripts" class="card">
               <div class="card-header">
-                <h2 class="card-title" data-i18n-zh="脚本配置" data-i18n-en="Script Configuration">脚本配置</h2>
+                <div class="card-title-group">
+                  <h2 class="card-title" data-i18n-zh="脚本配置" data-i18n-en="Script Configuration">脚本配置</h2>
+                  <button type="button" class="help-btn" data-help-id="help.scripts" aria-label="说明">?</button>
+                </div>
               </div>
               <div class="well">
                 <div class="row-between">
@@ -1000,9 +1081,13 @@
               </div>
             </article>
 
+            <div id="settings-sec-updates" class="settings-anchor-wrap">
             <article id="updates-card" class="card">
               <div class="card-header card-header--wrap">
-                <h2 class="card-title" data-i18n-zh="软件更新" data-i18n-en="Software Updates">软件更新</h2>
+                <div class="card-title-group">
+                  <h2 class="card-title" data-i18n-zh="软件更新" data-i18n-en="Software Updates">软件更新</h2>
+                  <button type="button" class="help-btn" data-help-id="help.updates" aria-label="说明">?</button>
+                </div>
                 <span id="update-status-badge" class="badge"></span>
               </div>
               <div class="well">
@@ -1057,6 +1142,7 @@
                 <button id="update-releases-btn" class="btn btn-secondary" type="button" data-i18n-zh="打开发布页" data-i18n-en="Open Releases">打开发布页</button>
               </div>
             </article>
+            </div>
 
             <article class="card">
               <div class="card-header">
@@ -1074,8 +1160,12 @@
                   </div>
                 </div>
               </div>
+              <div id="settings-sec-diagnostics" class="settings-anchor-wrap">
               <details id="about-advanced-maintenance" class="disclosure">
-                <summary data-i18n-zh="高级维护" data-i18n-en="Advanced Maintenance">高级维护</summary>
+                <summary class="summary-with-help">
+                  <span data-i18n-zh="高级维护" data-i18n-en="Advanced Maintenance">高级维护</span>
+                  <button type="button" class="help-btn" data-help-id="help.diagnostics" aria-label="说明">?</button>
+                </summary>
                 <div class="disclosure-body">
                   <div class="row-between">
                     <div>
@@ -1105,21 +1195,24 @@
                   </div>
                 </div>
               </details>
+              </div>
             </article>
 
             <article class="card">
               <div class="card-header">
-                <h2 class="card-title" data-i18n-zh="快捷键速查" data-i18n-en="Keyboard Shortcuts">快捷键速查</h2>
+                <h2 class="card-title" data-i18n-zh="快捷键" data-i18n-en="Keyboard Shortcuts">快捷键</h2>
               </div>
-              <div class="well ref-grid">
-                <div class="ref-row"><kbd id="cheat-global-hotkey">Alt+Space</kbd><span data-i18n-zh="全局呼出 / 隐藏 Lumen" data-i18n-en="Toggle Lumen Panel">全局呼出 / 隐藏 Lumen</span></div>
-                <div class="ref-row"><kbd>Ctrl+,</kbd><span data-i18n-zh="打开偏好设置" data-i18n-en="Open Settings">打开偏好设置</span></div>
-                <div class="ref-row"><kbd>Tab</kbd><span data-i18n-zh="进入选中文件夹范围搜索" data-i18n-en="Scope search into folder">进入选中文件夹范围搜索</span></div>
-                <div class="ref-row"><kbd>Ctrl+Y</kbd><span data-i18n-zh="开关右侧内嵌预览" data-i18n-en="Toggle inline preview">开关右侧内嵌预览</span></div>
-                <div class="ref-row"><kbd>Space / F4</kbd><span data-i18n-zh="打开独立预览窗口" data-i18n-en="Open floating preview">打开独立预览窗口</span></div>
-                <div class="ref-row"><kbd>Ctrl+K / Alt+↵</kbd><span data-i18n-zh="打开上下文动作菜单" data-i18n-en="Open context action menu">打开上下文动作菜单</span></div>
-                <div class="ref-row"><kbd>Ctrl+Enter</kbd><span data-i18n-zh="执行文件备选动作（打开 / 定位）" data-i18n-en="Run alternate file action">执行文件备选动作（打开 / 定位）</span></div>
-                <div class="ref-row"><kbd>Ctrl+Shift+⌫</kbd><span data-i18n-zh="清除当前捕获上下文" data-i18n-en="Strip captured context">清除当前捕获上下文</span></div>
+              <div class="well kb-about-jump">
+                <div class="row-between">
+                  <div>
+                    <div class="kb-about-row">
+                      <span class="row-label" data-i18n-zh="全局呼出快捷键：" data-i18n-en="Global Hotkey: ">全局呼出快捷键：</span>
+                      <kbd id="cheat-global-hotkey">Alt+Space</kbd>
+                    </div>
+                    <div id="about-keybindings-summary" class="row-sub" data-i18n-zh="所有面板内操作快捷键（预览、动作菜单、复制路径、管理员运行等）均可在「通用 → 启动与快捷键」中自由录制与互换。" data-i18n-en="All in-panel shortcuts (preview, action menu, copy path, run as admin, etc.) can be customized or swapped in General → Startup &amp; Shortcut.">所有面板内操作快捷键（预览、动作菜单、复制路径、管理员运行等）均可在「通用 → 启动与快捷键」中自由录制与互换。</div>
+                  </div>
+                  <button id="about-open-keybindings-btn" class="btn btn-secondary" type="button" data-i18n-zh="自定义快捷键…" data-i18n-en="Customize…">自定义快捷键…</button>
+                </div>
               </div>
             </article>
 
@@ -1144,6 +1237,9 @@
       </div>
     </main>
   </div>
+
+  <!-- Contextual Help Popover -->
+  <div id="settings-help-popover" class="help-popover" role="dialog" aria-modal="false" hidden></div>
 
   <!-- Ephemeral Toast -->
   <div id="settings-toast" class="settings-toast" role="status" aria-live="polite" hidden></div>

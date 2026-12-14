@@ -319,7 +319,16 @@ final class ContextActions: ObservableObject {
     }
 
     func close() { items = [] }
-    func move(_ delta: Int) { selected = min(max(selected + delta, 0), max(items.count - 1, 0)) }
+    func move(_ delta: Int) {
+        guard !items.isEmpty, delta != 0 else { return }
+        if delta == 1 {
+            selected = (selected + 1) % items.count
+        } else if delta == -1 {
+            selected = (selected - 1 + items.count) % items.count
+        } else {
+            selected = min(max(selected + delta, 0), items.count - 1)
+        }
+    }
 
     func run(_ index: Int? = nil) {
         let index = index ?? selected
@@ -403,7 +412,8 @@ struct QuicklinksView: View {
             }
 
             LumenSettingsCard(title: editing == nil ? model.t("添加快捷链接", "Add Quicklink") : model.t("编辑快捷链接", "Edit Quicklink"),
-                              icon: editing == nil ? "plus.circle" : "pencil.circle") {
+                              icon: editing == nil ? "plus.circle" : "pencil.circle",
+                              helpID: "help.quicklinks") {
                 LabeledContent(model.t("目标类型", "Destination")) {
                     Picker(model.t("目标类型", "Destination"), selection: $kind) {
                         Text(model.t("应用程序", "Application")).tag(Kind.application)

@@ -40,6 +40,8 @@ struct LumenConfigBundlePayload: Codable, Equatable {
     var quicklinks: [MigratedQuicklinkPayload]
     var folder_aliases: [MigratedFolderAliasPayload]
     var scripts: [MigratedScriptPayload]
+    var keybindings_macos: [String: String?]?
+    var keybindings_windows: [String: String?]?
     var warnings: [String]?
 }
 
@@ -93,6 +95,8 @@ enum LauncherMigration {
             quicklinks: quicklinks,
             folder_aliases: aliases,
             scripts: [],
+            keybindings_macos: model.keybindings.overrides.isEmpty ? nil : model.keybindings.overrides,
+            keybindings_windows: nil,
             warnings: nil
         )
     }
@@ -187,6 +191,10 @@ enum LauncherMigration {
             report.skipped += bundle.scripts.count
         }
 
+        if let importedKeybindings = bundle.keybindings_macos, !importedKeybindings.isEmpty {
+            _ = model.keybindings.importOverrides(importedKeybindings, globalHotKeyLabel: model.hotKey?.label)
+        }
+
         return report
     }
 }
@@ -198,7 +206,7 @@ struct MigrationSettingsCard: View {
     @State private var busy = false
 
     var body: some View {
-        LumenSettingsCard(title: model.tr("migration.section_title"), icon: "arrow.triangle.2.circlepath") {
+        LumenSettingsCard(title: model.tr("migration.section_title"), icon: "arrow.triangle.2.circlepath", helpID: "help.migration") {
             VStack(alignment: .leading, spacing: 10) {
                 Text(model.tr("migration.section_desc"))
                     .font(.system(size: 11.5))
@@ -247,7 +255,11 @@ struct MigrationSettingsCard: View {
             busy = false
             switch result {
             case .success(let bundle):
-                let total = bundle.snippets.count + bundle.quicklinks.count + bundle.folder_aliases.count + bundle.scripts.count
+                let total = bundle.snippets.count
+                    + bundle.quicklinks.count
+                    + bundle.folder_aliases.count
+                    + bundle.scripts.count
+                    + (bundle.keybindings_macos?.count ?? 0)
                 guard total > 0 else {
                     isError = false
                     statusText = model.tr("migration.confirm_empty")

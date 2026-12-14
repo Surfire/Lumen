@@ -75,6 +75,12 @@ struct SearchWindow: View {
                     ContextQuickActionsBar(
                         context: context,
                         chinese: model.zh,
+                        shortcutLabels: [
+                            model.keybindings.label(for: .quickAction1),
+                            model.keybindings.label(for: .quickAction2),
+                            model.keybindings.label(for: .quickAction3),
+                            model.keybindings.label(for: .quickAction4),
+                        ],
                         onAction: runContextQuickAction
                     )
                     .frame(height: ContextQuickActionsBar.launcherHeight)
@@ -84,6 +90,7 @@ struct SearchWindow: View {
                 MultiSelectActionBar(
                     count: model.selectedFilePaths.count,
                     chinese: model.zh,
+                    askAIShortcutLabel: model.keybindings.label(for: .askAiSelected),
                     onAskAI: askAIWithSelectedFiles,
                     onClear: clearSelectedFiles
                 )
@@ -227,7 +234,7 @@ struct SearchWindow: View {
                 Text(previewTitle).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 2)
                 Button(action: closeInlinePreview) {
-                    keyHint("⌘Y", model.t("收起", "Hide"))
+                    keyHint(model.keybindings.label(for: .toggleInlinePreview) ?? "", model.t("收起", "Hide"))
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
@@ -273,8 +280,9 @@ struct SearchWindow: View {
                     keyHint("esc", model.t("取消", "Cancel"))
                 } else if !translation.output.isEmpty {
                     keyHint("↵", model.t("复制", "Copy"))
-                    if model.activeContext?.canReplaceInPlace == true {
-                        keyHint("⌘↵", model.t("替换原文本", "Replace Selection"))
+                    if model.activeContext?.canReplaceInPlace == true,
+                       let altLabel = model.keybindings.label(for: .alternateAction) {
+                        keyHint(altLabel, model.t("替换原文本", "Replace Selection"))
                     }
                     if translation.copied { Text(model.t("已复制", "Copied")).accessibilityIdentifier("translation-copied") }
                 } else if translation.canTranslate {
@@ -325,7 +333,9 @@ struct SearchWindow: View {
                 if item.text == nil {
                     keyHint(model.t("空格", "Space"), model.t("预览", "Preview"))
                 }
-                Button(action: toggleContextActions) { keyHint("⌘K", model.t("操作", "Actions")) }
+                Button(action: toggleContextActions) {
+                    keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.t("操作", "Actions"))
+                }
                     .buttonStyle(.borderless)
             }
         case .window:
@@ -398,7 +408,9 @@ struct SearchWindow: View {
                     if file.kind == "directory", !file.name.lowercased().hasSuffix(".app") {
                         keyHint("⇥", model.t("目录内搜索", "Search Inside"))
                     } else if file.kind == "file" {
-                        keyHint("⌘Y", model.t("预览", "Preview"))
+                        if let previewLabel = model.keybindings.label(for: .toggleInlinePreview) {
+                            keyHint(previewLabel, model.t("预览", "Preview"))
+                        }
                         keyHint("⇧↓", model.t("多选", "Multi-Select"))
                     }
                 case .finderFolder:
@@ -455,7 +467,7 @@ struct SearchWindow: View {
         }
         if model.selectedResult != nil {
             Button(action: toggleContextActions) {
-                keyHint("⌘K", model.t("操作", "Actions"))
+                keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.t("操作", "Actions"))
             }
             .buttonStyle(.borderless)
         }
@@ -473,13 +485,15 @@ struct SearchWindow: View {
 
     private func keyHint(_ key: String, _ action: String) -> some View {
         HStack(spacing: 4) {
-            Text(key).font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .padding(.horizontal, 4.5).padding(.vertical, 1.5)
-                .background(.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(.primary.opacity(0.11), lineWidth: 0.75)
-                }
+            if !key.isEmpty {
+                Text(key).font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .padding(.horizontal, 4.5).padding(.vertical, 1.5)
+                    .background(.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(.primary.opacity(0.11), lineWidth: 0.75)
+                    }
+            }
             Text(action)
         }
         .fixedSize()
@@ -560,7 +574,19 @@ struct SearchWindow: View {
                 .animation(LumenMotion.selectionSpring(reduceMotion: reduceMotion), value: selection)
             }
             .onChange(of: selection) { _, value in
-                if let value { proxy.scrollTo(value) }
+                guard let value else { return }
+                if value == model.visibleResults.first?.id {
+                    proxy.scrollTo(value, anchor: .top)
+                } else if value == model.visibleResults.last?.id {
+                    proxy.scrollTo(value, anchor: .bottom)
+                } else {
+                    proxy.scrollTo(value)
+                }
+            }
+            .onChange(of: model.scrollResetToken) { _, _ in
+                if let first = model.visibleResults.first?.id {
+                    proxy.scrollTo(first, anchor: .top)
+                }
             }
             .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
             .onKeyPress(.downArrow) { moveSelection(1); return .handled }
@@ -1687,20 +1713,25 @@ struct ContextQuickActionsBar: View {
     @Environment(\.colorSchemeContrast) private var contrast
     let context: CapturedContext
     let chinese: Bool
+    var shortcutLabels: [String?] = ["⌘1", "⌘2", "⌘3", "⌘4"]
     let onAction: (ContextQuickAction) -> Void
 
-    private var pills: [(action: ContextQuickAction, title: String, symbol: String, shortcut: String)] {
+    private func slotLabel(_ idx: Int) -> String? {
+        shortcutLabels.indices.contains(idx) ? shortcutLabels[idx] : nil
+    }
+
+    private var pills: [(action: ContextQuickAction, title: String, symbol: String, shortcut: String?)] {
         if context.textPayload != nil {
             return [
-                (.translate, t("翻译", "Translate"), "translate", "⌘1"),
-                (.askAI, t("问 AI", "Ask AI"), "sparkles", "⌘2"),
-                (.summarize, t("总结要点", "Summarize"), "text.alignleft", "⌘3"),
-                (.saveAsSnippet, t("存为短语", "Save as Snippet"), "text.badge.plus", "⌘4"),
+                (.translate, t("翻译", "Translate"), "translate", slotLabel(0)),
+                (.askAI, t("问 AI", "Ask AI"), "sparkles", slotLabel(1)),
+                (.summarize, t("总结要点", "Summarize"), "text.alignleft", slotLabel(2)),
+                (.saveAsSnippet, t("存为短语", "Save as Snippet"), "text.badge.plus", slotLabel(3)),
             ]
         }
         return [
-            (.askAI, t("用这些文件问 AI", "Ask AI"), "sparkles", "⌘1"),
-            (.summarize, t("总结这些文件", "Summarize"), "doc.text.magnifyingglass", "⌘2"),
+            (.askAI, t("用这些文件问 AI", "Ask AI"), "sparkles", slotLabel(0)),
+            (.summarize, t("总结这些文件", "Summarize"), "doc.text.magnifyingglass", slotLabel(1)),
         ]
     }
 
@@ -1719,12 +1750,14 @@ struct ContextQuickActionsBar: View {
                             Text(verbatim: pill.title)
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(LumenTheme.textPrimary)
-                            Text(verbatim: pill.shortcut)
-                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(LumenTheme.textTertiary)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(LumenTheme.wellBackground, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            if let shortcut = pill.shortcut, !shortcut.isEmpty {
+                                Text(verbatim: shortcut)
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(LumenTheme.textTertiary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(LumenTheme.wellBackground, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
@@ -1732,7 +1765,7 @@ struct ContextQuickActionsBar: View {
                         .overlay(Capsule().strokeBorder(LumenTheme.cardBorder(contrast: contrast), lineWidth: 0.75))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("\(pill.title) (\(pill.shortcut))")
+                    .accessibilityLabel(pill.shortcut.map { "\(pill.title) (\($0))" } ?? pill.title)
                 }
             }
             .padding(.horizontal, 14)
@@ -1752,6 +1785,7 @@ struct MultiSelectActionBar: View {
     static let launcherHeight: CGFloat = 34
     let count: Int
     let chinese: Bool
+    var askAIShortcutLabel: String? = "⇧⌘A"
     let onAskAI: () -> Void
     let onClear: () -> Void
 
@@ -1772,9 +1806,11 @@ struct MultiSelectActionBar: View {
                         .accessibilityHidden(true)
                     Text(t("用已选 \(count) 个文件问 AI", "Ask AI with \(count) selected \(count == 1 ? "file" : "files")"))
                         .font(.system(size: 11.5, weight: .semibold))
-                    Text(verbatim: "⌘⇧A")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                        .opacity(0.85)
+                    if let askAIShortcutLabel, !askAIShortcutLabel.isEmpty {
+                        Text(verbatim: askAIShortcutLabel)
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .opacity(0.85)
+                    }
                 }
                 .foregroundStyle(Color.white)
                 .padding(.horizontal, 10)

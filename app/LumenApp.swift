@@ -190,6 +190,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
     private var configuredKey: HotKey?
+    private var settingsMenuItem: NSMenuItem?
+    private var activeShortcutRecorders = 0
     private var actionInFlight = false
     private enum BackgroundIndexTurn { case text, images }
     private var backgroundIndexTurn: BackgroundIndexTurn = .images
@@ -269,6 +271,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         panel.onAskAIWithSelectedFiles = { [weak self] in
             self?.askAIWithSelectedFiles() ?? false
+        }
+        panel.onFocusSearch = { [weak self] in
+            guard let self else { return }
+            self.panel.browsing = false
+            self.focusSearch()
+            self.searchField.selectText(nil)
+        }
+        panel.onFloatingPreview = { [weak self] in
+            self?.toggleFloatingPreviewAction() ?? false
+        }
+        panel.resolveKeybinding = { [weak self] event in
+            self?.model.keybindings.match(event)
         }
         panel.isSearchFieldClick = { [weak self] point in
             guard let field = self?.searchField else { return false }
@@ -527,6 +541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        model.keybindings.onResolvedChanged = { [weak self] in self?.syncSettingsMenuKeyEquivalent() }
         inlinePreview.onQuickLookReady = { [weak self] in self?.updatePresentation() }
         commands.onCancelQuickAgent = { [weak self] in self?.agentStore.cancelLauncherQuickRun() }
         inlinePreview.excerptProvider = { [weak self] path, query, snippet in
@@ -814,7 +829,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard let configuredKey else { return }
         #endif
         do {
-            try globalHotKey.set(configuredKey)
+            let conflictAction = model.keybindings.checkGlobalHotKeyConflict(configuredKey.label)
+            try globalHotKey.set(configuredKey,
+                                 panelConflictAction: conflictAction,
+                                 panelConflictTitle: conflictAction?.title(model),
+                                 enforceDefaultCommaGuard: false)
             model.set(\.hotKey, to: globalHotKey.shortcut)
             model.set(\.hotKeyIssue, to: nil)
         } catch {
@@ -891,6 +910,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         searchPresented = true
         model.setSearchPresented(true)
         if firstShow {
+            model.resetSelectionToFirst()
             geometryController.positionOnShow(panel)
         }
         updatePresentation()
@@ -1565,7 +1585,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return
         }
         panel.browsing = true
-        model.set(\.selectedID, to: result.id)
+        model.selectRowByUser(result.id)
         updatePresentation()
         if doubleClick { open(result) }
     }
@@ -2997,7 +3017,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if !forceWindow {
             guard let kind = LauncherInlinePreview.kind(hit) else { return }
             guard hit.isResident || hit.isPlaceholder else { return }
-            model.set(\.selectedID, to: hit.id)
+            model.selectRowByUser(hit.id)
             inlinePreviewFollowTask?.cancel()
             inlinePreviewFollowTask = nil
             if inlinePreview.hit == hit {
@@ -3010,7 +3030,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return
         }
         guard hit.kind == "file", !hit.name.lowercased().hasSuffix(".app") else { return }
-        model.set(\.selectedID, to: hit.id)
+        model.selectRowByUser(hit.id)
         model.resolve(hit, action: .preview) { [weak self] url in
             guard let self, self.searchPresented, !self.model.scopePending, self.model.containsCurrentFile(hit),
                   self.model.selectedResult?.id == hit.id else { return }
@@ -3273,6 +3293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 chooseQuicklinkFolder: { [weak self] in self?.chooseQuicklinkFolder($0) },
                 recordShortcut: { [weak self] in self?.recordShortcut($0) },
                 disableShortcut: { [weak self] in self?.disableShortcut() },
+                onShortcutRecordingChanged: { [weak self] active in self?.setShortcutRecording(active) },
                 chooseDirectories: { [weak self] in self?.chooseSettingsDirectories($0) },
                 chooseDiagnosticFile: { [weak self] in self?.chooseDiagnosticFile() }
             ))
@@ -3379,6 +3400,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if let settings, (notification.object as? NSWindow) === settings {
             model.setSettingsPresented(false)
             settings.makeFirstResponder(nil)
+            activeShortcutRecorders = 0
+            globalHotKey.resume()
             settingsSession.pendingSnippetContent = nil
             translation.endSettingsSession()
             model.clearFileDiagnosis()
@@ -3423,13 +3446,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return true
     }
 
+    func setShortcutRecording(_ active: Bool) {
+        if active {
+            activeShortcutRecorders += 1
+            globalHotKey.suspend()
+        } else {
+            activeShortcutRecorders = max(0, activeShortcutRecorders - 1)
+            if activeShortcutRecorders == 0 {
+                globalHotKey.resume()
+            }
+        }
+    }
+
+    private func toggleFloatingPreviewAction() -> Bool {
+        let state = panelState
+        if case .contextMenu = state.overlay { return false }
+        if localPreview != nil {
+            closeLocalPreview()
+            return true
+        }
+        if state.mode == .clipboard, let clip = commands.selectedClipboardItem, clip.text == nil {
+            previewClipboardItem(clip)
+            return true
+        }
+        guard state.mode == .search, case .file(let hit) = model.selectedResult else { return false }
+        togglePreview(hit, native: true, allowCloudDownload: true)
+        return true
+    }
+
     func recordShortcut(_ event: NSEvent) {
         do {
             let key = try HotKey(event: event)
-            try globalHotKey.set(key)
+            let conflictAction = model.keybindings.checkGlobalHotKeyConflict(key.label)
+            try globalHotKey.set(key,
+                                 panelConflictAction: conflictAction,
+                                 panelConflictTitle: conflictAction?.title(model),
+                                 enforceDefaultCommaGuard: false)
             configuredKey = key
             model.set(\.hotKey, to: globalHotKey.shortcut)
             model.set(\.hotKeyIssue, to: nil)
+            model.keybindings.refresh(globalHotKeyLabel: globalHotKey.shortcut?.label)
             defaults?.set(try JSONEncoder().encode(key), forKey: "launcher.shortcut")
             defaults?.set(false, forKey: "launcher.shortcutDisabled")
         } catch {
@@ -3442,21 +3498,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         configuredKey = nil
         model.set(\.hotKey, to: nil)
         model.set(\.hotKeyIssue, to: nil)
+        model.keybindings.refresh(globalHotKeyLabel: nil)
         defaults?.set(true, forKey: "launcher.shortcutDisabled")
     }
 
     private func loadShortcut() {
-        guard defaults?.bool(forKey: "launcher.shortcutDisabled") != true else { return }
+        guard defaults?.bool(forKey: "launcher.shortcutDisabled") != true else {
+            model.keybindings.refresh(globalHotKeyLabel: nil)
+            return
+        }
         let saved = defaults?.data(forKey: "launcher.shortcut").flatMap {
             try? JSONDecoder().decode(HotKey.self, from: $0)
         }
         let shortcut = saved ?? .standard
         configuredKey = shortcut
         do {
-            try globalHotKey.set(shortcut)
+            let conflictAction = model.keybindings.checkGlobalHotKeyConflict(shortcut.label)
+            try globalHotKey.set(shortcut,
+                                 panelConflictAction: conflictAction,
+                                 panelConflictTitle: conflictAction?.title(model),
+                                 enforceDefaultCommaGuard: false)
             model.set(\.hotKey, to: globalHotKey.shortcut)
+            model.keybindings.refresh(globalHotKeyLabel: globalHotKey.shortcut?.label)
         } catch {
             model.set(\.hotKeyIssue, to: error as? HotKeyIssue)
+            model.keybindings.refresh(globalHotKeyLabel: nil)
         }
     }
 
@@ -3687,8 +3753,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let main = NSMenu()
         let application = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: model.t("设置…", "Settings…"), action: #selector(showSettings),
-                        keyEquivalent: ",").target = self
+        let settingsItem = appMenu.addItem(withTitle: model.t("设置…", "Settings…"), action: #selector(showSettings),
+                                           keyEquivalent: ",")
+        settingsItem.target = self
+        settingsMenuItem = settingsItem
+        syncSettingsMenuKeyEquivalent()
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: model.t("退出 Lumen", "Quit Lumen"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         application.submenu = appMenu
@@ -3707,6 +3776,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         edit.submenu = commands
         main.addItem(edit)
         NSApp.mainMenu = main
+    }
+
+    private func syncSettingsMenuKeyEquivalent() {
+        guard let item = settingsMenuItem else { return }
+        let spec = model.keybindings.canonical(for: .openSettings)
+        let mapped = KeybindingEventCodec.menuKeyEquivalent(for: spec)
+        item.keyEquivalent = mapped.key
+        item.keyEquivalentModifierMask = mapped.modifiers
     }
 }
 
@@ -3862,44 +3939,56 @@ final class SearchPanel: NSPanel {
     var onContextQuickAction: ((Int) -> Bool)?
     var onShiftNavigate: ((Int) -> Bool)?
     var onAskAIWithSelectedFiles: (() -> Bool)?
+    var onFocusSearch: (() -> Void)?
+    var onFloatingPreview: (() -> Bool)?
+    var resolveKeybinding: ((NSEvent) -> PanelShortcutAction?)?
     override var canBecomeKey: Bool { true }
 
     private func handleCommand(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         guard event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
-        let key = event.charactersIgnoringModifiers?.lowercased()
-        if modifiers == [.command], key == "," { onSettings?(); return true }
-        if modifiers == [.command], let key, let slot = Int(key), (1...4).contains(slot) {
-            if onContextQuickAction?(slot) == true { return true }
-        }
-        if modifiers == [.command, .shift], key == "a" {
-            if onAskAIWithSelectedFiles?() == true { return true }
-        }
-        if modifiers == [.command, .shift],
-           event.keyCode == kVK_Delete || event.keyCode == kVK_ForwardDelete {
-            return onDismissContext?() ?? false
-        }
-        if modifiers == [.shift], event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter,
-           onClipboardActions?() == true { return true }
         if modifiers == [.shift] {
             if event.keyCode == kVK_DownArrow, onShiftNavigate?(1) == true { return true }
             if event.keyCode == kVK_UpArrow, onShiftNavigate?(-1) == true { return true }
         }
-        if modifiers == [.command] {
-            if key == "y" { if !event.isARepeat { onFileAction?(.preview) } }
-            else if key == "k" { onContextActions?() }
-            else if event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter {
-                if onCommandReturn?() != true { onFileAction?(.reveal) }
-            }
-            else { return false }
-        } else if key == "c", modifiers == [.command, .shift] {
+        guard let action = resolveKeybinding?(event) else { return false }
+        switch action {
+        case .openSettings:
+            onSettings?()
+            return true
+        case .focusSearch:
+            onFocusSearch?()
+            return true
+        case .toggleInlinePreview:
+            if !event.isARepeat { onFileAction?(.preview) }
+            return true
+        case .toggleFloatingPreview:
+            if !event.isARepeat { return onFloatingPreview?() ?? false }
+            return true
+        case .toggleContextMenu:
+            onContextActions?()
+            return true
+        case .alternateAction:
+            if onCommandReturn?() != true { onFileAction?(.reveal) }
+            return true
+        case .copyName:
             onFileAction?(.copyName)
-        } else if key == "c", modifiers == [.command, .option] {
+            return true
+        case .copyPath:
             onFileAction?(.copyPath)
-        } else {
+            return true
+        case .clipboardQuickAction:
+            return onClipboardActions?() ?? false
+        case .askAiSelected:
+            return onAskAIWithSelectedFiles?() ?? false
+        case .stripContext:
+            return onDismissContext?() ?? false
+        case .quickAction1, .quickAction2, .quickAction3, .quickAction4:
+            if let slot = action.quickActionSlot {
+                return onContextQuickAction?(slot) ?? false
+            }
             return false
         }
-        return true
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

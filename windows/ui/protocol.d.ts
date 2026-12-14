@@ -197,6 +197,11 @@ export type UiToHost =
   | { type: "remove_folder_alias"; alias: string }
   | { type: "set_hotkey"; modifiers: number; vk: number }
   | { type: "set_hotkey_recording"; active: boolean }
+  | { type: "set_panel_keybinding_recording"; active: boolean }
+  | { type: "set_keybinding"; action_id: string; chord?: string | null; conflict_mode?: "reject" | "replace" | "swap" | null }
+  | { type: "reset_keybinding"; action_id: string }
+  | { type: "reset_all_keybindings" }
+  | { type: "dismiss_keybinding_conflict" }
   | { type: "ime_composition"; active: boolean }
   | { type: "preview_sheet_select"; index: number }
   | { type: "preview_pdf_page"; page: number }

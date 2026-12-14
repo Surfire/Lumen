@@ -285,7 +285,7 @@ final class LauncherCommands: ObservableObject {
     func results(in model: Launcher) -> [LauncherResult] { model.visibleResults }
     func selection(in model: Launcher) -> String? { model.selectedID }
     func selectedResult(in model: Launcher) -> LauncherResult? { model.selectedResult }
-    func choose(_ row: LauncherResult, in model: Launcher) { model.selectedID = row.id }
+    func choose(_ row: LauncherResult, in model: Launcher) { model.selectRowByUser(row.id) }
     func moveResults(_ delta: Int, in model: Launcher) { model.moveSelection(delta) }
 
     func lookupDefinition(_ word: String,
@@ -387,8 +387,20 @@ final class LauncherCommands: ObservableObject {
     }
 
     func moveClipboard(_ delta: Int) {
-        guard let index = clipboardRows.firstIndex(where: { $0.id == clipboardSelection }) else { return }
-        chooseClipboard(clipboardRows[min(max(0, index + delta), clipboardRows.count - 1)].id)
+        guard !clipboardRows.isEmpty, delta != 0 else { return }
+        guard let index = clipboardRows.firstIndex(where: { $0.id == clipboardSelection }) else {
+            chooseClipboard((delta > 0 ? clipboardRows.first : clipboardRows.last)!.id)
+            return
+        }
+        let nextIndex: Int
+        if delta == 1 {
+            nextIndex = (index + 1) % clipboardRows.count
+        } else if delta == -1 {
+            nextIndex = (index - 1 + clipboardRows.count) % clipboardRows.count
+        } else {
+            nextIndex = min(max(0, index + delta), clipboardRows.count - 1)
+        }
+        chooseClipboard(clipboardRows[nextIndex].id)
     }
 
     /// `filter` defaults to the text after `win`; pass it only to override the parsed resolution.
@@ -404,15 +416,30 @@ final class LauncherCommands: ObservableObject {
     }
 
     func moveWindowSelection(_ delta: Int) {
-        guard !windowRows.isEmpty else { return }
-        windowSelection = min(max(0, windowSelection + delta), windowRows.count - 1)
+        guard !windowRows.isEmpty, delta != 0 else { return }
+        if delta == 1 {
+            windowSelection = (windowSelection + 1) % windowRows.count
+        } else if delta == -1 {
+            windowSelection = (windowSelection - 1 + windowRows.count) % windowRows.count
+        } else {
+            windowSelection = min(max(0, windowSelection + delta), windowRows.count - 1)
+        }
     }
 
     func chooseWindowAction(_ id: String) {
         if let index = windowRows.firstIndex(where: { $0.id == id }) { windowSelection = index }
     }
 
-    func move(_ delta: Int) { selection = min(max(0, selection + delta), max(0, entries.count - 1)) }
+    func move(_ delta: Int) {
+        guard !entries.isEmpty, delta != 0 else { return }
+        if delta == 1 {
+            selection = (selection + 1) % entries.count
+        } else if delta == -1 {
+            selection = (selection - 1 + entries.count) % entries.count
+        } else {
+            selection = min(max(0, selection + delta), entries.count - 1)
+        }
+    }
     func choose(_ index: Int) { if entries.indices.contains(index) { selection = index } }
     func submit(_ question: String, using ask: @escaping TranslationPanelModel.StreamingAnswer) {
         request.submit(question: question) { [weak self] input in

@@ -932,6 +932,21 @@ impl ShellRuntime {
         }
     }
 
+    fn set_panel_keybinding_recording(self: &Rc<Self>, active: bool) {
+        if active {
+            // Pause active wake hotkey while recording an in-panel shortcut (no Win-tap hook needed).
+            *self.hotkey.borrow_mut() = None;
+            return;
+        }
+        if !self.shutting_down.get()
+            && self.hotkey.borrow().is_none()
+            && !self.core.borrow().hotkey_recording
+        {
+            let cfg = self.core.borrow().hotkey_config();
+            self.register_hotkey(cfg);
+        }
+    }
+
     fn register_hotkey(self: &Rc<Self>, config: HotKeyConfig) {
         let Some(hwnd) = self.main_hwnd() else {
             return;
@@ -2470,6 +2485,9 @@ impl ShellRuntime {
                 HostEffect::HideFloatingPreview => self.hide_floating_preview(!hiding_panel),
                 HostEffect::RebindHotKey(cfg) => self.register_hotkey(cfg),
                 HostEffect::SetHotKeyRecording(active) => self.set_hotkey_recording(active),
+                HostEffect::SetPanelKeybindingRecording(active) => {
+                    self.set_panel_keybinding_recording(active);
+                }
                 HostEffect::SyncQuickLookHook(enabled) => self.sync_quicklook_hook(enabled),
                 HostEffect::PerformShellAction { action_id, path } => {
                     self.spawn_deferred_shell_action(action_id, path);

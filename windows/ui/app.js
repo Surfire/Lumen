@@ -161,6 +161,19 @@
     openSettingsBtn: document.getElementById("open-settings-btn"),
   };
 
+  const keybindings = window.LumenKeybindings
+    ? window.LumenKeybindings.createRegistry()
+    : null;
+
+  function kbLabel(actionId, fallback) {
+    if (!keybindings) return fallback;
+    return keybindings.label(actionId);
+  }
+
+  function kbMatch(e) {
+    return keybindings ? keybindings.matchEvent(e) : null;
+  }
+
   const state = {
     query: "",
     scopeStack: [],
@@ -495,7 +508,7 @@
       return [
         {
           id: "files_ask",
-          shortcut: "Ctrl+1",
+          shortcut: kbLabel("panel.quick_action_1", "Ctrl+1"),
           label: t("用这些文件问 AI", "Ask AI with files"),
           primary: true,
           run: () => {
@@ -508,7 +521,7 @@
         },
         {
           id: "files_summarize",
-          shortcut: "Ctrl+2",
+          shortcut: kbLabel("panel.quick_action_2", "Ctrl+2"),
           label: t("总结这些文件", "Summarize files"),
           primary: false,
           run: () => {
@@ -529,7 +542,7 @@
     return [
       {
         id: "text_translate",
-        shortcut: "Ctrl+1",
+        shortcut: kbLabel("panel.quick_action_1", "Ctrl+1"),
         label: t("翻译", "Translate"),
         primary: true,
         run: () => {
@@ -543,7 +556,7 @@
       },
       {
         id: "text_ask_ai",
-        shortcut: "Ctrl+2",
+        shortcut: kbLabel("panel.quick_action_2", "Ctrl+2"),
         label: t("问 AI", "Ask AI"),
         primary: false,
         run: () => {
@@ -559,7 +572,7 @@
       },
       {
         id: "text_summarize",
-        shortcut: "Ctrl+3",
+        shortcut: kbLabel("panel.quick_action_3", "Ctrl+3"),
         label: t("总结要点", "Summarize"),
         primary: false,
         run: () => {
@@ -576,7 +589,7 @@
       },
       {
         id: "text_snippet",
-        shortcut: "Ctrl+4",
+        shortcut: kbLabel("panel.quick_action_4", "Ctrl+4"),
         label: t("存为短语", "Save Snippet"),
         primary: false,
         run: () => {
@@ -1525,7 +1538,10 @@
     dom.contextTrBtn.textContent = t("翻译 tr", "Translate tr");
     dom.contextQaBtn.textContent = t("问答 qa", "Ask qa");
 
-    const clearTitle = t("移除上下文 (Ctrl+Shift+Backspace)", "Strip Context (Ctrl+Shift+Backspace)");
+    const stripKey = kbLabel("panel.strip_context", "Ctrl+Shift+⌫");
+    const clearTitle = stripKey
+      ? t(`移除上下文 (${stripKey})`, `Strip Context (${stripKey})`)
+      : t("移除上下文", "Strip Context");
     dom.contextClearBtn.title = clearTitle;
     dom.contextClearBtn.setAttribute("aria-label", clearTitle);
   }
@@ -1544,16 +1560,18 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "context-quick-pill" + (act.primary ? " is-primary" : "");
-      btn.title = `${act.label} (${act.shortcut})`;
+      btn.title = act.shortcut ? `${act.label} (${act.shortcut})` : act.label;
 
       const labelEl = document.createElement("span");
       labelEl.className = "context-quick-pill-label";
       labelEl.textContent = act.label;
       btn.appendChild(labelEl);
 
-      const kbd = document.createElement("kbd");
-      kbd.textContent = act.shortcut;
-      btn.appendChild(kbd);
+      if (act.shortcut) {
+        const kbd = document.createElement("kbd");
+        kbd.textContent = act.shortcut;
+        btn.appendChild(kbd);
+      }
 
       btn.addEventListener("mousedown", (ev) => ev.preventDefault());
       btn.addEventListener("click", () => act.run());
@@ -1580,11 +1598,16 @@
       `已选 ${count} 项`,
       `${count} ${count === 1 ? "item" : "items"} selected`
     );
-    dom.multiSelectHint.textContent = t(
-      "Ctrl/Shift+点击 或 Shift+↑↓ 多选 · Ctrl+Shift+A 问 AI",
-      "Ctrl/Shift+Click or Shift+↑↓ · Ctrl+Shift+A ask AI"
-    );
-    dom.multiSelectAskBtn.textContent = t("问 AI (Ctrl+Shift+A)", "Ask AI (Ctrl+Shift+A)");
+    const askAiKey = kbLabel("panel.ask_ai_selected", "Ctrl+Shift+A");
+    dom.multiSelectHint.textContent = askAiKey
+      ? t(
+          `Ctrl/Shift+点击 或 Shift+↑↓ 多选 · ${askAiKey} 问 AI`,
+          `Ctrl/Shift+Click or Shift+↑↓ · ${askAiKey} ask AI`
+        )
+      : t("Ctrl/Shift+点击 或 Shift+↑↓ 多选", "Ctrl/Shift+Click or Shift+↑↓");
+    dom.multiSelectAskBtn.textContent = askAiKey
+      ? t(`问 AI (${askAiKey})`, `Ask AI (${askAiKey})`)
+      : t("问 AI", "Ask AI");
     dom.multiSelectClearBtn.textContent = t("清空", "Clear");
   }
 
@@ -1963,7 +1986,10 @@
       const popBtn = document.createElement("button");
       popBtn.type = "button";
       popBtn.className = "row-popout-btn";
-      popBtn.title = t("独立预览 (Space / F4)", "Floating Preview (Space / F4)");
+      const floatKey = kbLabel("panel.toggle_floating_preview", "F4");
+      popBtn.title = floatKey
+        ? t(`独立预览 (Space / ${floatKey})`, `Floating Preview (Space / ${floatKey})`)
+        : t("独立预览 (Space)", "Floating Preview (Space)");
       popBtn.setAttribute("aria-label", popBtn.title);
       popBtn.appendChild(createPopoutSvg());
       popBtn.addEventListener("click", (ev) => {
@@ -2386,7 +2412,10 @@
 
     const pState = state.inlinePreview || { type: "hidden" };
     dom.previewPopoutLabel.textContent = t("独立预览", "Pop Out");
-    dom.previewPopoutBtn.title = t("独立窗口预览 (Space / F4)", "Open Floating Preview (Space / F4)");
+    const floatPreviewKey = kbLabel("panel.toggle_floating_preview", "F4");
+    dom.previewPopoutBtn.title = floatPreviewKey
+      ? t(`独立窗口预览 (Space / ${floatPreviewKey})`, `Open Floating Preview (Space / ${floatPreviewKey})`)
+      : t("独立窗口预览 (Space)", "Open Floating Preview (Space)");
     dom.previewCloseBtn.title = t("关闭内嵌预览 (Esc)", "Close Inline Preview (Esc)");
 
     dom.previewLoading.hidden = true;
@@ -2511,10 +2540,10 @@
         "This file is stored online-only. Lumen will not hydrate or download it automatically."
       );
       dom.previewHydrateBtn.textContent = t("同步并预览", "Download & Preview");
-      dom.previewPlaceholderHint.textContent = t(
-        "Ctrl+Y / 空格 将同步云端副本",
-        "Ctrl+Y / Space will sync a cloud copy"
-      );
+      const inlineKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
+      dom.previewPlaceholderHint.textContent = inlineKey
+        ? t(`${inlineKey} / 空格 将同步云端副本`, `${inlineKey} / Space will sync a cloud copy`)
+        : t("空格 将同步云端副本", "Space will sync a cloud copy");
       return;
     }
 
@@ -3401,8 +3430,11 @@
       }
     } else if (!imgUri) {
       dom.clipboardDetailText.hidden = false;
+      const inlineClipKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
       dom.clipboardDetailText.textContent = isImageKind
-        ? t("剪贴板图片已保存，按 Ctrl+Y 或点击下方「放大预览」查看完整图像。", "Clipboard image captured. Press Ctrl+Y or click Preview below for full view.")
+        ? (inlineClipKey
+            ? t(`剪贴板图片已保存，按 ${inlineClipKey} 或点击下方「放大预览」查看完整图像。`, `Clipboard image captured. Press ${inlineClipKey} or click Preview below for full view.`)
+            : t("剪贴板图片已保存，点击下方「放大预览」查看完整图像。", "Clipboard image captured. Click Preview below for full view."))
         : (item.text || item.preview || "");
     }
 
@@ -3411,10 +3443,16 @@
       (paths.length > 0 ? paths.join("\n") : "") ||
       item.preview ||
       "";
-    dom.clipboardCopyBtn.textContent = t("复制 (Shift+Enter)", "Copy (Shift+Enter)");
+    const clipCopyKey = kbLabel("panel.clipboard_quick_action", "Shift+↵");
+    const clipPreviewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
+    dom.clipboardCopyBtn.textContent = clipCopyKey
+      ? t(`复制 (${clipCopyKey})`, `Copy (${clipCopyKey})`)
+      : t("复制", "Copy");
     if (dom.clipboardPreviewBtn) {
       dom.clipboardPreviewBtn.hidden = !(Boolean(imgUri) || isImageKind || isFilesKind);
-      dom.clipboardPreviewBtn.textContent = t("放大预览 (Ctrl+Y)", "Preview (Ctrl+Y)");
+      dom.clipboardPreviewBtn.textContent = clipPreviewKey
+        ? t(`放大预览 (${clipPreviewKey})`, `Preview (${clipPreviewKey})`)
+        : t("放大预览", "Preview");
     }
     dom.clipboardSaveSnippetBtn.textContent = t("存为短语…", "Save as Snippet…");
     dom.clipboardSaveSnippetBtn.disabled = !snippetContent.trim();
@@ -3673,9 +3711,10 @@
     const scopeLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.scope") : t("进目录", "Scope");
     const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : t("弹窗", "Float");
     const escActionLabel = emptyPanel ? t("关闭", "Close") : t("清空", "Clear");
+    const kbSig = keybindings ? keybindings.signature() : "";
     const footerKey = noResultsPanel
-      ? `nores|${emptyPanel ? "empty" : "zero"}|${discoverLabel}|${escActionLabel}`
-      : `active|${state.locale || ""}|${scopeLabel}|${floatLabel}`;
+      ? `nores|${emptyPanel ? "empty" : "zero"}|${discoverLabel}|${escActionLabel}|${kbSig}`
+      : `active|${state.locale || ""}|${scopeLabel}|${floatLabel}|${kbSig}`;
 
     if (footerKey !== lastFooterLegendKey) {
       lastFooterLegendKey = footerKey;
@@ -3721,14 +3760,20 @@
         escItem.appendChild(escSpan);
         dom.footerLegend.appendChild(escItem);
       } else {
+        const previewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
+        const menuKey = kbLabel("panel.toggle_context_menu", "Ctrl+K");
         const pairs = [
           ["↑↓", t("选择", "Select")],
           ["↵", isZh() ? "打开/定位" : t("打开", "Open")],
           ["Tab", scopeLabel],
-          ["Ctrl+Y", t("预览", "Preview")],
-          [t("空格", "Space"), floatLabel],
-          ["Ctrl+K", t("动作", "Actions")],
         ];
+        if (previewKey) {
+          pairs.push([previewKey, t("预览", "Preview")]);
+        }
+        pairs.push([t("空格", "Space"), floatLabel]);
+        if (menuKey) {
+          pairs.push([menuKey, t("动作", "Actions")]);
+        }
 
         pairs.forEach(([key, desc], idx) => {
           if (idx > 0) {
@@ -3750,7 +3795,10 @@
       }
     }
 
-    const settingsLabel = t("设置 (Ctrl+,)", "Settings (Ctrl+,)");
+    const settingsKey = kbLabel("panel.open_settings", "Ctrl+,");
+    const settingsLabel = settingsKey
+      ? t(`设置 (${settingsKey})`, `Settings (${settingsKey})`)
+      : t("设置", "Settings");
     dom.openSettingsBtn.title = settingsLabel;
     dom.openSettingsBtn.setAttribute("aria-label", settingsLabel);
   }
@@ -3813,6 +3861,9 @@
     state.fileDialogBanner = msg.file_dialog_banner || null;
     state.quickSwitchFolders = Array.isArray(msg.quick_switch_folders) ? msg.quick_switch_folders : [];
     state.hotkeyStatus = msg.hotkey_status || state.hotkeyStatus;
+    if (keybindings && Array.isArray(msg.keybindings) && msg.keybindings.length > 0) {
+      keybindings.update(msg.keybindings);
+    }
     state.defaultFileAction = msg.default_file_action || "open";
     state.darkMode = typeof msg.dark_mode === "boolean" ? msg.dark_mode : null;
     state.themeMode = msg.theme_mode || state.themeMode || "system";
@@ -4929,19 +4980,24 @@
     }
 
     const key = e.key;
-    const lower = key.toLowerCase();
+    const matchedAction = kbMatch(e);
 
-    // Open Settings (Ctrl+,)
-    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && (key === "," || e.code === "Comma")) {
+    // Open Settings (customizable, default Ctrl+,)
+    if (matchedAction === "panel.open_settings") {
       e.preventDefault();
       postToHost({ type: "open_settings", tab: null });
       return;
     }
 
-    // Context Quick Actions shortcuts (Ctrl+1..4 when query empty and context captured)
-    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && /^[1-4]$/.test(key)) {
+    // Context Quick Actions shortcuts (customizable, default Ctrl+1..4 when query empty & context captured)
+    if (
+      matchedAction === "panel.quick_action_1" ||
+      matchedAction === "panel.quick_action_2" ||
+      matchedAction === "panel.quick_action_3" ||
+      matchedAction === "panel.quick_action_4"
+    ) {
       const quickActions = getContextQuickActions();
-      const actionIdx = Number(key) - 1;
+      const actionIdx = Number(matchedAction.slice(-1)) - 1;
       if (quickActions[actionIdx]) {
         e.preventDefault();
         quickActions[actionIdx].run();
@@ -4949,13 +5005,9 @@
       }
     }
 
-    // Multi-file handoff to AI Agent (Ctrl+Shift+A)
+    // Multi-file handoff to AI Agent (customizable, default Ctrl+Shift+A)
     if (
-      e.ctrlKey &&
-      e.shiftKey &&
-      !e.altKey &&
-      !e.metaKey &&
-      lower === "a" &&
+      matchedAction === "panel.ask_ai_selected" &&
       !isAiStreamOpen() &&
       !isScriptOutputOpen() &&
       !isScriptArgPromptOpen()
@@ -4977,8 +5029,8 @@
       }
     }
 
-    // Strip captured context (Ctrl+Shift+Backspace)
-    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && key === "Backspace") {
+    // Strip captured context (customizable, default Ctrl+Shift+Backspace)
+    if (matchedAction === "panel.strip_context") {
       if (state.capturedContext) {
         e.preventDefault();
         postToHost({ type: "strip_captured_context" });
@@ -5045,7 +5097,10 @@
         }
         return;
       }
-      if ((e.ctrlKey && lower === "k") || (e.altKey && key === "Enter")) {
+      if (
+        matchedAction === "panel.toggle_context_menu" ||
+        (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && key === "Enter" && !matchedAction)
+      ) {
         e.preventDefault();
         postToHost({ type: "toggle_context_menu" });
         return;
@@ -5083,11 +5138,7 @@
       const isStreaming = statusLower === "streaming" || statusLower === "loading";
       const hasOutput = Boolean(ai && ai.output && ai.output.length > 0);
       if (
-        key === "Enter" &&
-        e.ctrlKey &&
-        !e.altKey &&
-        !e.metaKey &&
-        !e.shiftKey &&
+        matchedAction === "panel.alternate_action" &&
         ai &&
         ai.can_replace &&
         hasOutput &&
@@ -5127,44 +5178,47 @@
       }
     }
 
-    // Quick copy name (Ctrl+Shift+C) / copy path (Ctrl+Alt+C)
+    // Quick copy name (default Ctrl+Shift+C) / copy path (default Ctrl+Alt+C)
     if (!isAiStreamOpen() && !isScriptOutputOpen()) {
-      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && lower === "c") {
+      if (matchedAction === "panel.copy_name") {
         e.preventDefault();
         postToHost({ type: "run_quick_action", action_id: "copy_name" });
         return;
       }
-      if (e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && lower === "c") {
+      if (matchedAction === "panel.copy_path") {
         e.preventDefault();
         postToHost({ type: "run_quick_action", action_id: "copy_path" });
         return;
       }
     }
 
-    // Focus search input cleanly on Ctrl+L
-    if (e.ctrlKey && !e.altKey && !e.metaKey && lower === "l") {
+    // Focus search input cleanly (default Ctrl+L)
+    if (matchedAction === "panel.focus_search") {
       e.preventDefault();
       dom.searchInput.focus();
       dom.searchInput.select();
       return;
     }
 
-    // Toggle inline preview (Ctrl+Y)
-    if (e.ctrlKey && !e.altKey && !e.metaKey && lower === "y") {
+    // Toggle inline preview (default Ctrl+Y)
+    if (matchedAction === "panel.toggle_inline_preview") {
       e.preventDefault();
       postToHost({ type: "toggle_inline_preview" });
       return;
     }
 
-    // Toggle context menu (Ctrl+K or Alt+Enter)
-    if ((e.ctrlKey && !e.altKey && !e.metaKey && lower === "k") || (e.altKey && key === "Enter")) {
+    // Toggle context menu (default Ctrl+K, plus implicit Alt+Enter when unbound elsewhere)
+    if (
+      matchedAction === "panel.toggle_context_menu" ||
+      (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && key === "Enter" && !matchedAction)
+    ) {
       e.preventDefault();
       postToHost({ type: "toggle_context_menu" });
       return;
     }
 
     // Open floating preview: Space when navigated onto a previewable row (or outside inputs),
-    // or F4 / Ctrl+Shift+Space anytime.
+    // customizable shortcut (default F4), or implicit Ctrl+Shift+Space fallback when unbound elsewhere.
     const isSpaceKey = e.code === "Space" || key === " ";
     const inputFocused = document.activeElement === dom.searchInput;
     const noModifiers = !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
@@ -5174,8 +5228,8 @@
       hasSelectedPreviewableRow() &&
       ((inputFocused && state.navigatedSelection) || !isInteractiveFormControlFocused());
     if (
-      key === "F4" ||
-      (e.ctrlKey && e.shiftKey && isSpaceKey) ||
+      matchedAction === "panel.toggle_floating_preview" ||
+      (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && isSpaceKey && !matchedAction) ||
       canSpacePreview
     ) {
       e.preventDefault();
@@ -5337,7 +5391,7 @@
       e.preventDefault();
       state.navigatedSelection = true;
       if (state.results.length > 0) {
-        state.selectedIndex = Math.min(state.results.length - 1, state.selectedIndex + 1);
+        state.selectedIndex = (state.selectedIndex + 1) % state.results.length;
         syncSelectedRowId();
         updateSelectedRowHighlight();
         renderHeaderControls();
@@ -5350,7 +5404,7 @@
       e.preventDefault();
       state.navigatedSelection = true;
       if (state.results.length > 0) {
-        state.selectedIndex = Math.max(0, state.selectedIndex - 1);
+        state.selectedIndex = (state.selectedIndex - 1 + state.results.length) % state.results.length;
         syncSelectedRowId();
         updateSelectedRowHighlight();
         renderHeaderControls();
@@ -5403,13 +5457,9 @@
       return;
     }
 
-    // Ctrl+Shift+Enter: Run selected app or local executable as Administrator
+    // Run selected app or local executable as Administrator (customizable, default Ctrl+Shift+Enter)
     if (
-      key === "Enter" &&
-      e.ctrlKey &&
-      e.shiftKey &&
-      !e.altKey &&
-      !e.metaKey &&
+      matchedAction === "panel.run_as_admin" &&
       !isAiStreamOpen() &&
       !isScriptOutputOpen() &&
       !isScriptArgPromptOpen() &&
@@ -5441,13 +5491,9 @@
       }
     }
 
-    // Shift+Enter quick-copy for clipboard items and snippets
+    // Quick-copy for clipboard items and snippets (customizable, default Shift+Enter)
     if (
-      key === "Enter" &&
-      e.shiftKey &&
-      !e.ctrlKey &&
-      !e.altKey &&
-      !e.metaKey &&
+      matchedAction === "panel.clipboard_quick_action" &&
       !isAiStreamOpen() &&
       !isScriptOutputOpen() &&
       !isScriptArgPromptOpen() &&
@@ -5465,11 +5511,9 @@
       }
     }
 
-    // Activate selected row (Enter / Ctrl+Enter)
+    // Alternate action on selected row (customizable, default Ctrl+Enter)
     if (
-      key === "Enter" &&
-      !e.altKey &&
-      !e.metaKey &&
+      matchedAction === "panel.alternate_action" &&
       !isAiStreamOpen() &&
       !isScriptOutputOpen() &&
       !isScriptArgPromptOpen() &&
@@ -5477,7 +5521,26 @@
     ) {
       e.preventDefault();
       if (state.results.length > 0) {
-        postActivateRow(state.selectedIndex, Boolean(e.ctrlKey));
+        postActivateRow(state.selectedIndex, true);
+      }
+      return;
+    }
+
+    // Activate selected row (locked bare Enter)
+    if (
+      key === "Enter" &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      !isAiStreamOpen() &&
+      !isScriptOutputOpen() &&
+      !isScriptArgPromptOpen() &&
+      (!isInteractiveFormControlFocused() || inputFocused)
+    ) {
+      e.preventDefault();
+      if (state.results.length > 0) {
+        postActivateRow(state.selectedIndex, false);
       }
       return;
     }
@@ -5608,6 +5671,7 @@
       }),
       state,
       dom,
+      keybindings,
     };
   }
   postToHost({ type: "ready" });

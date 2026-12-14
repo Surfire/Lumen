@@ -4888,3 +4888,165 @@ fn instant_show_skips_duplicate_resize_and_async_search_shares_cow_arcs() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn custom_panel_keybindings_rebind_swap_global_conflict_and_dynamic_menus() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let root = temp.0.as_path();
+    let doc = root.join("plan.txt");
+    std::fs::write(&doc, "keybindings").unwrap();
+    let mut core = make_host_core(root);
+
+    // 1. Panel keybinding recording pauses global hotkey via dedicated effect (never WinTap hook).
+    let rec = core.handle_ui_message(UiToHost::SetPanelKeybindingRecording { active: true });
+    assert!(
+        rec.iter()
+            .any(|e| matches!(e, HostEffect::SetPanelKeybindingRecording(true)))
+    );
+    assert!(
+        !rec.iter()
+            .any(|e| matches!(e, HostEffect::SetHotKeyRecording(_)))
+    );
+
+    // 2. Rebinding toggle_inline_preview to Ctrl+P persists and updates SettingsSnapshot & StateUpdate.
+    let effs = core.handle_ui_message(UiToHost::SetKeybinding {
+        action_id: "panel.toggle_inline_preview".to_string(),
+        chord: Some("Ctrl+P".to_string()),
+        conflict_mode: None,
+    });
+    assert!(effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate { keybindings, .. })
+            if keybindings.iter().any(|k| k.action_id == "panel.toggle_inline_preview" && k.current_label.as_deref() == Some("Ctrl+P") && k.is_customized)
+    )));
+    let persisted = WinSettings::load(&root.join("settings.json")).unwrap();
+    assert_eq!(
+        persisted.keybindings.get("panel.toggle_inline_preview"),
+        Some(&Some("Ctrl+P".to_string()))
+    );
+
+    // 3. Duplicate chord surfaces pending conflict, then swap exchanges copy_path and copy_name.
+    let conflict_effs = core.handle_ui_message(UiToHost::SetKeybinding {
+        action_id: "panel.copy_path".to_string(),
+        chord: Some("Ctrl+Shift+C".to_string()),
+        conflict_mode: Some("reject".to_string()),
+    });
+    assert!(conflict_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToSettings(HostToUi::SettingsSnapshot(snap))
+            if snap.keybinding_conflict.as_ref().is_some_and(|c| c.existing_action_id == "panel.copy_name" && c.can_swap)
+    )));
+    let _ = core.handle_ui_message(UiToHost::SetKeybinding {
+        action_id: "panel.copy_path".to_string(),
+        chord: Some("Ctrl+Shift+C".to_string()),
+        conflict_mode: Some("swap".to_string()),
+    });
+
+    // Context menu dynamically reflects swapped copy_name / copy_path shortcuts.
+    core.results = vec![ResultRow {
+        id: doc.display().to_string(),
+        title: "plan.txt".to_string(),
+        subtitle: root.display().to_string(),
+        path: Some(doc.display().to_string()),
+        kind: ResultKind::File,
+        category_badge: Some("File".to_string()),
+        availability: Some("local".to_string()),
+        icon_data_uri: None,
+        symbol: Some("file".to_string()),
+        snippet: None,
+        pdf_page: None,
+        has_preview: true,
+        highlight_ranges: Vec::new(),
+    }];
+    let menu = core.handle_ui_message(UiToHost::OpenContextMenuAt {
+        index: 0,
+        expected_id: None,
+        results_gen: None,
+    });
+    assert!(menu.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ContextMenuUpdate { open: true, items })
+            if items.iter().any(|i| i.id == "copy_path" && i.shortcut.as_deref() == Some("Ctrl+Shift+C"))
+            && items.iter().any(|i| i.id == "copy_name" && i.shortcut.as_deref() == Some("Ctrl+Alt+C"))
+    )));
+
+    // 4. Rejects binding global hotkey to an active panel shortcut (Ctrl+P).
+    let global_conflict = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: crate::hotkey::MOD_CONTROL,
+        vk: b'P' as u32,
+    });
+    assert!(global_conflict.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert!(
+        !global_conflict
+            .iter()
+            .any(|e| matches!(e, HostEffect::RebindHotKey(_)))
+    );
+
+    // 5. `?` discovery shortcut legend reflects customized Ctrl+P and activating hint:shortcuts opens general-keybindings.
+    let disc = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "?".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 1,
+    });
+    assert!(disc.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::ResultsUpdate { results, .. })
+            if results.iter().any(|r| r.id == "hint:shortcuts" && r.subtitle.contains("Space / Ctrl+P"))
+    )));
+    let hint_idx = core
+        .results
+        .iter()
+        .position(|r| r.id == "hint:shortcuts")
+        .expect("hint:shortcuts row");
+    let jump = core.handle_ui_message(UiToHost::Activate {
+        index: hint_idx,
+        alternate: false,
+        expected_id: Some("hint:shortcuts".to_string()),
+        results_gen: None,
+    });
+    assert!(jump.iter().any(|e| matches!(
+        e,
+        HostEffect::OpenSettingsWindow(Some(tab)) if tab == "general-keybindings"
+    )));
+
+    // 6. Reset all restores defaults cleanly.
+    let _ = core.handle_ui_message(UiToHost::ResetAllKeybindings);
+    assert!(core.settings().keybindings.is_empty());
+}
+
+#[test]
+fn move_selection_wraps_single_steps_and_clamps_page_steps() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "?".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 1,
+    });
+    let total = core.results.len();
+    assert!(total >= 3, "expected at least 3 discovery rows");
+    assert_eq!(core.selected_index, 0);
+
+    // Up from top wraps directly to the bottom row, then moves upward cleanly.
+    let _ = core.handle_ui_message(UiToHost::MoveSelection { delta: -1 });
+    assert_eq!(core.selected_index, total - 1);
+    let _ = core.handle_ui_message(UiToHost::MoveSelection { delta: -1 });
+    assert_eq!(core.selected_index, total - 2);
+
+    // Down past the bottom row wraps cleanly back to row 0.
+    let _ = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+    assert_eq!(core.selected_index, total - 1);
+    let _ = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+    assert_eq!(core.selected_index, 0);
+
+    // Page/Home/End jumps stay clamped at list boundaries rather than wrapping.
+    let _ = core.handle_ui_message(UiToHost::MoveSelection { delta: 1_000_000 });
+    assert_eq!(core.selected_index, total - 1);
+    let _ = core.handle_ui_message(UiToHost::MoveSelection { delta: -1_000_000 });
+    assert_eq!(core.selected_index, 0);
+}

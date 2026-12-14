@@ -304,6 +304,8 @@ pub struct WinSettings {
     pub pinned_apps: Vec<PinnedApp>,
     #[serde(default = "default_true")]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub keybindings: lumen_domain::keybindings::KeybindingOverrides,
 }
 
 impl Default for WinSettings {
@@ -345,6 +347,7 @@ impl Default for WinSettings {
             custom_quicklinks: Vec::new(),
             pinned_apps: Vec::new(),
             onboarding_completed: true,
+            keybindings: BTreeMap::new(),
         }
     }
 }
@@ -471,6 +474,91 @@ impl WinSettings {
             cleaned_apps.push(app);
         }
         self.pinned_apps = cleaned_apps;
+
+        let global_chord = lumen_domain::keybindings::parse_global_hotkey_for_conflict(Some(
+            &self.hotkey.format_shortcut(),
+        ));
+        self.keybindings = lumen_domain::keybindings::normalize_overrides(
+            lumen_domain::keybindings::Platform::Windows,
+            &self.keybindings,
+            global_chord,
+        );
+    }
+
+    /// Resolves all customizable Windows panel keybindings against `lumen-domain::keybindings`.
+    pub fn resolved_keybindings(&self) -> Vec<lumen_domain::keybindings::ResolvedKeybinding> {
+        let global_chord = lumen_domain::keybindings::parse_global_hotkey_for_conflict(Some(
+            &self.hotkey.format_shortcut(),
+        ));
+        lumen_domain::keybindings::resolve_all(
+            lumen_domain::keybindings::Platform::Windows,
+            &self.keybindings,
+            global_chord,
+        )
+    }
+
+    /// Looks up the current formatted shortcut label for a single Windows panel action.
+    pub fn keybinding_label(
+        &self,
+        action: lumen_domain::keybindings::ShortcutActionId,
+    ) -> Option<String> {
+        let target_id = action.as_str();
+        self.resolved_keybindings()
+            .into_iter()
+            .find(|r| r.action_id == target_id)
+            .and_then(|r| r.current_label)
+    }
+
+    /// Formats the `?` discovery shortcut legend dynamically from resolved keybindings.
+    pub fn format_shortcuts_legend(&self, is_zh: bool) -> String {
+        use lumen_domain::keybindings::ShortcutActionId as A;
+        let resolved = self.resolved_keybindings();
+        let label = |id: A| -> Option<String> {
+            resolved
+                .iter()
+                .find(|r| r.action_id == id.as_str())
+                .and_then(|r| r.current_label.clone())
+        };
+        let mut parts: Vec<String> = Vec::new();
+        let preview_key = match label(A::ToggleInlinePreview) {
+            Some(k) => format!("Space / {k}"),
+            None => "Space".to_string(),
+        };
+        parts.push(if is_zh {
+            format!("{preview_key} 预览")
+        } else {
+            format!("{preview_key} Preview")
+        });
+        if let Some(k) = label(A::ToggleContextMenu) {
+            parts.push(if is_zh {
+                format!("{k} 菜单")
+            } else {
+                format!("{k} Actions")
+            });
+        }
+        if let Some(k) = label(A::RunAsAdmin) {
+            let clean = k.replace('↵', "Enter");
+            parts.push(if is_zh {
+                format!("{clean} 管理员运行")
+            } else {
+                format!("{clean} Run as Admin")
+            });
+        }
+        if let Some(k) = label(A::CopyName) {
+            parts.push(if is_zh {
+                format!("{k} 复制名称")
+            } else {
+                format!("{k} Copy Name")
+            });
+        }
+        if let Some(k) = label(A::CopyPath) {
+            parts.push(if is_zh {
+                format!("{k} 复制路径")
+            } else {
+                format!("{k} Copy Path")
+            });
+        }
+        parts.join(" · ")
     }
 
     /// Normalizes an embedding backend identifier (`"local_openai"` or `"gemma"`).

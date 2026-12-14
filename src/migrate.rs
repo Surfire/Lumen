@@ -69,6 +69,10 @@ pub struct LumenConfigBundle {
     pub quicklinks: Vec<MigratedQuicklink>,
     pub folder_aliases: Vec<MigratedFolderAlias>,
     pub scripts: Vec<MigratedScript>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub keybindings_macos: std::collections::BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub keybindings_windows: std::collections::BTreeMap<String, Option<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -82,6 +86,8 @@ impl Default for LumenConfigBundle {
             quicklinks: Vec::new(),
             folder_aliases: Vec::new(),
             scripts: Vec::new(),
+            keybindings_macos: std::collections::BTreeMap::new(),
+            keybindings_windows: std::collections::BTreeMap::new(),
             warnings: Vec::new(),
         }
     }

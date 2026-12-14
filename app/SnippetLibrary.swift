@@ -482,7 +482,8 @@ struct SnippetSettingsView: View {
     private var editorCard: some View {
         LumenSettingsCard(
             title: editingID == nil ? model.t("新建常用短语", "New Snippet") : model.t("编辑常用短语", "Edit Snippet"),
-            icon: editingID == nil ? "plus.circle" : "pencil.circle"
+            icon: editingID == nil ? "plus.circle" : "pencil.circle",
+            helpID: "help.snippets"
         ) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {

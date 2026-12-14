@@ -121,6 +121,7 @@ struct TextEmbeddingBackendConfig: Codable, Equatable, Sendable {
 struct TextEmbeddingEngineCard: View {
     @ObservedObject var model: Launcher
     @ObservedObject var assets: GemmaAssetManager
+    @Binding var showAdvanced: Bool
     let onGemmaInstalled: (GemmaComponent) -> Void
 
     @State private var draft = TextEmbeddingBackendConfig()
@@ -129,7 +130,6 @@ struct TextEmbeddingEngineCard: View {
     @State private var testingConnection = false
     @State private var fetchError: String?
     @State private var verificationResult: VerificationResult?
-    @State private var showAdvanced = false
 
     private struct VerificationResult: Equatable {
         let baseURL: String
@@ -172,6 +172,7 @@ struct TextEmbeddingEngineCard: View {
         LumenSettingsCard(
             title: model.t("文本语义引擎", "Text Embedding Engine"),
             icon: "cpu",
+            helpID: "help.local_embeddings",
             trailing: { headerStatusPill }
         ) {
             GemmaAssetSettings(

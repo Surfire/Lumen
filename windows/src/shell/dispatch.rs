@@ -159,7 +159,30 @@ impl HostCore {
                     };
                     return vec![toast_error(msg), self.settings_snapshot_effect()];
                 }
+                if let Some(chord) = lumen_domain::keybindings::parse_global_hotkey_for_conflict(
+                    Some(&candidate.format_shortcut()),
+                ) && let Some(conflict_action) =
+                    lumen_domain::keybindings::find_panel_conflict_for_global(
+                        lumen_domain::keybindings::Platform::Windows,
+                        &self.settings.keybindings,
+                        chord,
+                    )
+                {
+                    let action_name =
+                        Self::localized_keybinding_action_name(conflict_action, self.is_zh());
+                    let msg = if self.is_zh() {
+                        format!(
+                            "此快捷键已用于面板内「{action_name}」，请更换组合键或先修改该面板快捷键"
+                        )
+                    } else {
+                        format!(
+                            "This shortcut is already assigned to “{action_name}”. Choose another or rebind that action first."
+                        )
+                    };
+                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                }
                 self.hotkey_recording = false;
+                self.pending_keybinding_conflict = None;
                 self.settings_mut().hotkey = candidate;
                 self.hotkey_status = HotKeyStatus {
                     active: false,
@@ -167,16 +190,53 @@ impl HostCore {
                     conflict: None,
                 };
                 let mut effects = self.persist_settings();
+                effects.push(self.state_update_effect());
                 effects.push(self.settings_snapshot_effect());
                 effects.push(HostEffect::RebindHotKey(self.settings.hotkey));
                 effects
             }
             UiToHost::SetHotKeyRecording { active } => {
+                if !active && self.panel_keybinding_recording {
+                    self.panel_keybinding_recording = false;
+                    if !self.hotkey_recording {
+                        return vec![HostEffect::SetPanelKeybindingRecording(false)];
+                    }
+                }
                 if self.hotkey_recording == active {
                     return Vec::new();
                 }
                 self.hotkey_recording = active;
                 vec![HostEffect::SetHotKeyRecording(active)]
+            }
+            UiToHost::SetPanelKeybindingRecording { active } => {
+                if self.panel_keybinding_recording == active {
+                    return Vec::new();
+                }
+                self.panel_keybinding_recording = active;
+                vec![HostEffect::SetPanelKeybindingRecording(active)]
+            }
+            UiToHost::SetKeybinding {
+                action_id,
+                chord,
+                conflict_mode,
+            } => self.handle_set_keybinding(&action_id, chord.as_deref(), conflict_mode.as_deref()),
+            UiToHost::ResetKeybinding { action_id } => self.handle_reset_keybinding(&action_id),
+            UiToHost::ResetAllKeybindings => {
+                self.pending_keybinding_conflict = None;
+                self.settings_mut().keybindings.clear();
+                let mut effects = self.persist_settings();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects.push(toast_info(if self.is_zh() {
+                    "已将全部面板快捷键恢复默认"
+                } else {
+                    "Reset all panel shortcuts to defaults"
+                }));
+                effects
+            }
+            UiToHost::DismissKeybindingConflict => {
+                self.pending_keybinding_conflict = None;
+                vec![self.settings_snapshot_effect()]
             }
             UiToHost::ImeComposition { active } => {
                 self.ime_composing = active;
@@ -1428,9 +1488,16 @@ impl HostCore {
     }
 
     pub(super) fn handle_move_selection(&mut self, delta: i32) -> Vec<HostEffect> {
-        if !self.results.is_empty() {
-            let max_idx = self.results.len() as isize - 1;
-            let next = (self.selected_index as isize + delta as isize).clamp(0, max_idx) as usize;
+        if !self.results.is_empty() && delta != 0 {
+            let len = self.results.len();
+            let next = if delta == 1 {
+                (self.selected_index + 1) % len
+            } else if delta == -1 {
+                (self.selected_index + len - 1) % len
+            } else {
+                let max_idx = len as isize - 1;
+                (self.selected_index as isize + delta as isize).clamp(0, max_idx) as usize
+            };
             self.selected_index = next;
         }
         let mut effects = Vec::new();
@@ -1512,6 +1579,16 @@ impl HostCore {
         {
             self.record_frecency_key(path_str);
             return self.handle_push_folder_scope(path_str.to_string(), row.title);
+        }
+
+        if row.id == "hint:shortcuts" {
+            self.dismiss_transient_state();
+            return vec![
+                HostEffect::HideFloatingPreview,
+                HostEffect::HidePanel,
+                HostEffect::OpenSettingsWindow(Some("general-keybindings".to_string())),
+                HostEffect::RefreshSettingsProbes,
+            ];
         }
 
         let outcome = activate_result_localized(
@@ -1597,12 +1674,13 @@ impl HostCore {
                 .path
                 .as_deref()
                 .is_some_and(|p| self.settings.is_app_pinned(Path::new(p)));
-        let items = build_context_actions_for_locale_with_pin(
+        let mut items = build_context_actions_for_locale_with_pin(
             &row,
             self.settings.default_file_action,
             self.locale(),
             app_pinned,
         );
+        self.apply_dynamic_context_action_shortcuts(&mut items);
         if items.is_empty() {
             return Vec::new();
         }
@@ -2258,5 +2336,262 @@ impl HostCore {
             ];
         }
         Vec::new()
+    }
+
+    fn localized_keybinding_action_name(
+        action: lumen_domain::keybindings::ShortcutActionId,
+        is_zh: bool,
+    ) -> &'static str {
+        use lumen_domain::keybindings::ShortcutActionId as A;
+        if is_zh {
+            match action {
+                A::OpenSettings => "打开偏好设置",
+                A::FocusSearch => "聚焦并全选搜索框",
+                A::ToggleInlinePreview => "开关右侧内嵌预览",
+                A::ToggleFloatingPreview => "开关独立悬浮预览",
+                A::ToggleContextMenu => "展开上下文动作菜单",
+                A::AlternateAction => "备选动作 / 翻译原位替换",
+                A::RunAsAdmin => "以管理员身份运行",
+                A::CopyName => "复制文件名",
+                A::CopyPath => "复制完整路径",
+                A::ClipboardQuickAction => "剪贴板 / 短语仅复制",
+                A::AskAiSelected => "已选文件送入 AI 助手",
+                A::StripContext => "清除划词 / 剪贴板横幅",
+                A::QuickAction1 => "上下文快捷动作 1",
+                A::QuickAction2 => "上下文快捷动作 2",
+                A::QuickAction3 => "上下文快捷动作 3",
+                A::QuickAction4 => "上下文快捷动作 4",
+            }
+        } else {
+            match action {
+                A::OpenSettings => "Open Settings",
+                A::FocusSearch => "Focus & Select Search",
+                A::ToggleInlinePreview => "Toggle Inline Preview",
+                A::ToggleFloatingPreview => "Toggle Floating Preview",
+                A::ToggleContextMenu => "Toggle Action Menu",
+                A::AlternateAction => "Alternate Action / Replace Selection",
+                A::RunAsAdmin => "Run as Administrator",
+                A::CopyName => "Copy File Name",
+                A::CopyPath => "Copy Full Path",
+                A::ClipboardQuickAction => "Copy Clipboard / Snippet Only",
+                A::AskAiSelected => "Ask AI with Selected Files",
+                A::StripContext => "Strip Captured Context",
+                A::QuickAction1 => "Context Quick Action 1",
+                A::QuickAction2 => "Context Quick Action 2",
+                A::QuickAction3 => "Context Quick Action 3",
+                A::QuickAction4 => "Context Quick Action 4",
+            }
+        }
+    }
+
+    fn localized_keybinding_error(
+        err: &lumen_domain::keybindings::KeybindingError,
+        is_zh: bool,
+    ) -> String {
+        use lumen_domain::keybindings::{KeybindingError as E, ShortcutActionId};
+        match err {
+            E::MissingModifier => if is_zh {
+                "请搭配 Ctrl / Alt 修饰键，或使用 F1–F12 功能键。"
+            } else {
+                "Combine with Ctrl or Alt, or use an F1–F12 function key."
+            }
+            .to_string(),
+            E::ShiftOnlyPrintableDisallowed => if is_zh {
+                "不可仅用 Shift 搭配字符键（会影响搜索框输入大写字母与符号）。"
+            } else {
+                "Shift alone with a character key cannot be bound (breaks typing uppercase & symbols)."
+            }
+            .to_string(),
+            E::WinModifierDisallowedInPanel => if is_zh {
+                "面板内快捷键不支持 Win 修饰键（Windows 系统会全局截获 Win 组合键）。"
+            } else {
+                "Win modifier is reserved by Windows shell and cannot be used for in-panel shortcuts."
+            }
+            .to_string(),
+            E::ReservedTextEditing { label } => {
+                if is_zh {
+                    format!("{label} 用于搜索框文本编辑，不可重绑。")
+                } else {
+                    format!("{label} is reserved for search input text editing.")
+                }
+            }
+            E::ReservedSystem { label } => {
+                if is_zh {
+                    format!("{label} 为系统保留快捷键，不可重绑。")
+                } else {
+                    format!("{label} is reserved by Windows.")
+                }
+            }
+            E::ConflictsWithGlobalHotKey { global_label } => {
+                if is_zh {
+                    format!("与全局呼出快捷键（{global_label}）冲突，请先修改全局快捷键或选择其他组合。")
+                } else {
+                    format!("Conflicts with global hotkey ({global_label}). Choose another combination.")
+                }
+            }
+            E::ConflictsWithAction {
+                existing_action_id,
+                existing_label,
+            } => {
+                let name = ShortcutActionId::parse_id(existing_action_id)
+                    .map(|a| Self::localized_keybinding_action_name(a, is_zh))
+                    .unwrap_or(existing_action_id.as_str());
+                if is_zh {
+                    format!("{existing_label} 已被「{name}」占用。")
+                } else {
+                    format!("{existing_label} is already assigned to “{name}”.")
+                }
+            }
+            _ => if is_zh {
+                "不支持此按键组合，请使用修饰键搭配字母、数字、常用符号、空格、回车、退格或 F1–F12。"
+            } else {
+                "Unsupported shortcut. Use modifiers with letters, digits, punctuation, Space, Enter, Backspace, or F1–F12."
+            }
+            .to_string(),
+        }
+    }
+
+    fn handle_set_keybinding(
+        &mut self,
+        action_id: &str,
+        chord: Option<&str>,
+        conflict_mode: Option<&str>,
+    ) -> Vec<HostEffect> {
+        use lumen_domain::keybindings::{
+            ConflictMode, KeybindingError, Platform, apply_keybinding_change,
+            parse_global_hotkey_for_conflict,
+        };
+        let mode = match conflict_mode.map(str::trim) {
+            Some("swap") => ConflictMode::Swap,
+            Some("replace") => ConflictMode::Replace,
+            _ => ConflictMode::Reject,
+        };
+        let global_chord =
+            parse_global_hotkey_for_conflict(Some(&self.settings.hotkey.format_shortcut()));
+        let current_resolved = self.settings.resolved_keybindings();
+        let target_has_binding = current_resolved
+            .iter()
+            .find(|r| r.action_id == action_id)
+            .is_some_and(|r| r.current_canonical.is_some());
+
+        match apply_keybinding_change(
+            Platform::Windows,
+            &self.settings.keybindings,
+            action_id,
+            chord,
+            global_chord,
+            mode,
+        ) {
+            Ok(applied) => {
+                self.pending_keybinding_conflict = None;
+                self.settings_mut().keybindings = applied.overrides;
+                let mut effects = self.persist_settings();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            Err(KeybindingError::ConflictsWithAction {
+                existing_action_id,
+                existing_label,
+            }) => {
+                self.pending_keybinding_conflict = Some(crate::protocol::KeybindingConflictView {
+                    target_action_id: action_id.to_string(),
+                    candidate_canonical: chord.unwrap_or("").to_string(),
+                    candidate_label: existing_label,
+                    existing_action_id,
+                    can_swap: target_has_binding,
+                });
+                vec![self.settings_snapshot_effect()]
+            }
+            Err(other) => {
+                self.pending_keybinding_conflict = None;
+                let msg = Self::localized_keybinding_error(&other, self.is_zh());
+                vec![toast_error(msg), self.settings_snapshot_effect()]
+            }
+        }
+    }
+
+    fn handle_reset_keybinding(&mut self, action_id: &str) -> Vec<HostEffect> {
+        use lumen_domain::keybindings::{
+            ConflictMode, Platform, parse_global_hotkey_for_conflict, reset_single_keybinding,
+        };
+        let global_chord =
+            parse_global_hotkey_for_conflict(Some(&self.settings.hotkey.format_shortcut()));
+        match reset_single_keybinding(
+            Platform::Windows,
+            &self.settings.keybindings,
+            action_id,
+            global_chord,
+            ConflictMode::Swap,
+        ) {
+            Ok(applied) => {
+                self.pending_keybinding_conflict = None;
+                self.settings_mut().keybindings = applied.overrides;
+                let mut effects = self.persist_settings();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            Err(err) => {
+                let msg = Self::localized_keybinding_error(&err, self.is_zh());
+                vec![toast_error(msg), self.settings_snapshot_effect()]
+            }
+        }
+    }
+
+    fn apply_dynamic_context_action_shortcuts(&self, items: &mut [ContextActionItem]) {
+        use lumen_domain::keybindings::ShortcutActionId as A;
+        let resolved = self.settings.resolved_keybindings();
+        let label = |id: A| -> Option<String> {
+            resolved
+                .iter()
+                .find(|r| r.action_id == id.as_str())
+                .and_then(|r| r.current_label.clone())
+        };
+        let alt_label = label(A::AlternateAction);
+        let admin_label = label(A::RunAsAdmin);
+        let copy_name_label = label(A::CopyName);
+        let copy_path_label = label(A::CopyPath);
+        let inline_preview_label = label(A::ToggleInlinePreview);
+        let clip_copy_label = label(A::ClipboardQuickAction);
+
+        for item in items.iter_mut() {
+            match item.id.as_str() {
+                "open"
+                    if self.settings.default_file_action
+                        != crate::protocol::DefaultFileAction::Open =>
+                {
+                    item.shortcut = alt_label.clone();
+                }
+                "reveal"
+                    if self.settings.default_file_action
+                        != crate::protocol::DefaultFileAction::Reveal =>
+                {
+                    item.shortcut = alt_label.clone();
+                }
+                "open_location" => {
+                    item.shortcut = alt_label.clone();
+                }
+                "run_as_admin" => {
+                    item.shortcut = admin_label.clone();
+                }
+                "copy_name" => {
+                    item.shortcut = copy_name_label.clone();
+                }
+                "copy_path" => {
+                    item.shortcut = copy_path_label.clone();
+                }
+                "preview" => {
+                    item.shortcut = match &inline_preview_label {
+                        Some(k) => Some(format!("Space / {k}")),
+                        None => Some("Space".to_string()),
+                    };
+                }
+                "copy_clipboard" | "copy_snippet" => {
+                    item.shortcut = clip_copy_label.clone();
+                }
+                _ => {}
+            }
+        }
     }
 }

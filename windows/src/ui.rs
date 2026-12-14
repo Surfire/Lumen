@@ -4,9 +4,11 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 const TOKENS_CSS: &str = include_str!("../ui/tokens.css");
 const STYLES_CSS: &str = include_str!("../ui/styles.css");
 const I18N_JS: &str = include_str!("../ui/i18n.js");
+const KEYBINDINGS_JS: &str = include_str!("../ui/keybindings.js");
 const APP_JS: &str = include_str!("../ui/app.js");
 const SETTINGS_HTML: &str = include_str!("../ui/settings.html");
 const SETTINGS_CSS: &str = include_str!("../ui/settings.css");
+const SETTINGS_ASSIST_JS: &str = include_str!("../ui/settings-assist.js");
 const SETTINGS_JS: &str = include_str!("../ui/settings.js");
 const PREVIEW_HTML: &str = include_str!("../ui/preview.html");
 const PREVIEW_CSS: &str = include_str!("../ui/preview.css");
@@ -32,9 +34,14 @@ pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "tokens.css" => Some(("text/css; charset=utf-8", TOKENS_CSS.as_bytes())),
         "styles.css" => Some(("text/css; charset=utf-8", STYLES_CSS.as_bytes())),
         "i18n.js" => Some(("text/javascript; charset=utf-8", I18N_JS.as_bytes())),
+        "keybindings.js" => Some(("text/javascript; charset=utf-8", KEYBINDINGS_JS.as_bytes())),
         "app.js" => Some(("text/javascript; charset=utf-8", APP_JS.as_bytes())),
         "settings.html" => Some(("text/html; charset=utf-8", SETTINGS_HTML.as_bytes())),
         "settings.css" => Some(("text/css; charset=utf-8", SETTINGS_CSS.as_bytes())),
+        "settings-assist.js" => Some((
+            "text/javascript; charset=utf-8",
+            SETTINGS_ASSIST_JS.as_bytes(),
+        )),
         "settings.js" => Some(("text/javascript; charset=utf-8", SETTINGS_JS.as_bytes())),
         "preview" | "preview.html" => Some(("text/html; charset=utf-8", PREVIEW_HTML.as_bytes())),
         "preview.css" => Some(("text/css; charset=utf-8", PREVIEW_CSS.as_bytes())),
@@ -131,6 +138,11 @@ mod tests {
             serve_ui_asset("/settings.js").expect("settings.js resolves");
         assert_eq!(settings_js_mime, "text/javascript; charset=utf-8");
         assert!(!settings_js_bytes.is_empty());
+
+        let (settings_assist_mime, settings_assist_bytes) =
+            serve_ui_asset("/settings-assist.js").expect("settings-assist.js resolves");
+        assert_eq!(settings_assist_mime, "text/javascript; charset=utf-8");
+        assert!(!settings_assist_bytes.is_empty());
 
         let (preview_html_mime, preview_html_bytes) =
             serve_ui_asset("/preview.html").expect("preview.html resolves");
@@ -236,6 +248,8 @@ mod tests {
         assert!(lower_settings_css.contains("#faf8f5"));
         assert!(lower_settings_css.contains("#1c1c1f"));
 
+        assert_no_external_http_urls("keybindings.js", KEYBINDINGS_JS);
+        assert_no_external_http_urls("settings-assist.js", SETTINGS_ASSIST_JS);
         assert_no_external_http_urls("app.js", APP_JS);
         assert_no_external_http_urls("settings.js", SETTINGS_JS);
         assert_no_external_http_urls("preview.js", PREVIEW_JS);
@@ -327,6 +341,11 @@ mod tests {
         for msg_type in [
             "\"request_settings_snapshot\"",
             "\"set_hotkey\"",
+            "\"set_panel_keybinding_recording\"",
+            "\"set_keybinding\"",
+            "\"reset_keybinding\"",
+            "\"reset_all_keybindings\"",
+            "\"dismiss_keybinding_conflict\"",
             "\"set_launch_at_login\"",
             "\"set_theme_mode\"",
             "\"set_locale\"",
@@ -381,6 +400,18 @@ mod tests {
             );
         }
 
+        assert!(
+            !KEYBINDINGS_JS.contains("innerHTML"),
+            "keybindings.js must never use innerHTML"
+        );
+        assert!(
+            !SETTINGS_ASSIST_JS.contains("innerHTML"),
+            "settings-assist.js must never use innerHTML"
+        );
+        assert!(
+            !SETTINGS_JS.contains("innerHTML"),
+            "settings.js must construct DOM safely without innerHTML"
+        );
         assert!(SETTINGS_HTML.contains("update-channel-select"));
         assert!(SETTINGS_HTML.contains("用爱和"));
         assert!(SETTINGS_HTML.contains("Built with love and"));
@@ -466,5 +497,63 @@ mod tests {
         assert!(INDEX_HTML.contains("onboarding-card"));
         assert!(STYLES_CSS.contains("--lumen-motion-fast"));
         assert!(AGENT_CSS.contains("--lumen-motion-fast"));
+    }
+
+    #[test]
+    fn settings_catalog_anchors_and_help_ids_match_settings_html() {
+        use lumen_domain::keybindings::Platform;
+        use lumen_domain::settings_catalog::{entries_for_platform, help_for_platform};
+        use std::collections::HashSet;
+
+        assert!(
+            SETTINGS_HTML.contains("<script defer src=\"settings-assist.js\"></script>"),
+            "settings.html must load settings-assist.js"
+        );
+        assert!(SETTINGS_HTML.contains("id=\"settings-search-input\""));
+        assert!(SETTINGS_HTML.contains("id=\"settings-help-popover\""));
+
+        // 1. Every Windows search catalog anchor_id must exist in settings.html.
+        for entry in entries_for_platform(Platform::Windows) {
+            let needle = format!("id=\"{}\"", entry.anchor_id);
+            assert!(
+                SETTINGS_HTML.contains(&needle),
+                "settings.html missing anchor `{needle}` required by catalog entry `{}`",
+                entry.id
+            );
+        }
+
+        // 2. Every data-help-id in settings.html must resolve in Windows help catalog,
+        //    and every Windows help topic must be wired into settings.html.
+        let valid_help: HashSet<String> = help_for_platform(Platform::Windows)
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        let mut html_help = HashSet::new();
+        let marker = "data-help-id=\"";
+        let mut offset = 0;
+        while let Some(pos) = SETTINGS_HTML[offset..].find(marker) {
+            let start = offset + pos + marker.len();
+            let end = SETTINGS_HTML[start..]
+                .find('"')
+                .expect("closing quote for data-help-id");
+            let hid = &SETTINGS_HTML[start..start + end];
+            assert!(
+                valid_help.contains(hid),
+                "settings.html references unknown Windows help_id `{hid}`"
+            );
+            html_help.insert(hid.to_string());
+            offset = start + end + 1;
+        }
+        assert!(
+            html_help.len() >= 15,
+            "expected >=15 contextual help buttons in settings.html, found {}",
+            html_help.len()
+        );
+        for required in &valid_help {
+            assert!(
+                html_help.contains(required),
+                "Windows help topic `{required}` is not mounted in settings.html"
+            );
+        }
     }
 }

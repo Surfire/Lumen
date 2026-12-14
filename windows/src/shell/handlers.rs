@@ -1062,6 +1062,16 @@ impl HostCore {
             }
         }
 
+        if !bundle.keybindings_windows.is_empty() {
+            let settings = self.settings_mut();
+            for (action_id, override_val) in &bundle.keybindings_windows {
+                settings
+                    .keybindings
+                    .insert(action_id.clone(), override_val.clone());
+            }
+            settings.normalize();
+        }
+
         let mut effects = self.persist_settings();
         self.refresh_results();
         effects.push(self.state_update_effect());
@@ -1121,6 +1131,8 @@ impl HostCore {
                 })
                 .collect(),
             scripts: Vec::new(),
+            keybindings_macos: std::collections::BTreeMap::new(),
+            keybindings_windows: self.settings.keybindings.clone(),
             warnings: Vec::new(),
         };
         match bundle

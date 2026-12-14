@@ -110,6 +110,18 @@
     hotkeyRecordBtn: document.getElementById("hotkey-record-btn"),
     hotkeyResetBtn: document.getElementById("hotkey-reset-btn"),
     hotkeyConflictBanner: document.getElementById("hotkey-conflict-banner"),
+    panelKeybindingsDetails: document.getElementById("panel-keybindings-details"),
+    panelKeybindingsSummaryMeta: document.getElementById("panel-keybindings-summary-meta"),
+    keybindingsResetAllBtn: document.getElementById("keybindings-reset-all-btn"),
+    keybindingConflictBanner: document.getElementById("keybinding-conflict-banner"),
+    keybindingsExternalStatus: document.getElementById("keybindings-external-status"),
+    panelKeybindingsList: document.getElementById("panel-keybindings-list"),
+    panelQuickKeybindingsDetails: document.getElementById("panel-quick-keybindings-details"),
+    panelQuickKeybindingsMeta: document.getElementById("panel-quick-keybindings-meta"),
+    panelQuickKeybindingsList: document.getElementById("panel-quick-keybindings-list"),
+    fileActionHelpNote: document.getElementById("file-action-help-note"),
+    aboutKeybindingsSummary: document.getElementById("about-keybindings-summary"),
+    aboutOpenKeybindingsBtn: document.getElementById("about-open-keybindings-btn"),
     themeSegmented: document.getElementById("theme-segmented"),
     localeSelect: document.getElementById("locale-select"),
     fileActionSegmented: document.getElementById("file-action-segmented"),
@@ -429,7 +441,14 @@
     local_openai_model: "",
     gemma_mirror: "huggingface",
     local_openai_test_result: null,
+    keybindings: [],
+    keybinding_conflict: null,
   };
+
+  const kbRegistry = window.LumenKeybindings
+    ? window.LumenKeybindings.createRegistry()
+    : null;
+  let recordingPanelActionId = null;
 
   let scopeDraft = cloneScope(snapshot.index_scope);
   let scopeDirty = false;
@@ -609,6 +628,9 @@
 
   function setHotkeyRecording(active, notifyHost = true) {
     const next = Boolean(active);
+    if (next && recordingPanelActionId) {
+      stopPanelKeybindingRecording(true);
+    }
     const changed = recordingHotkey !== next;
     recordingHotkey = next;
     pendingStandaloneWinVk = null;
@@ -623,8 +645,31 @@
     setHotkeyRecording(false, notifyHost);
   }
 
+  function setPanelKeybindingRecording(actionId, notifyHost = true) {
+    const next = actionId || null;
+    if (next && recordingHotkey) {
+      stopHotkeyRecording(true);
+    }
+    const wasActive = Boolean(recordingPanelActionId);
+    const isActive = Boolean(next);
+    recordingPanelActionId = next;
+    renderPanelKeybindingsSection();
+    if (notifyHost && wasActive !== isActive) {
+      postToHost({ type: "set_panel_keybinding_recording", active: isActive });
+    }
+  }
+
+  function stopPanelKeybindingRecording(notifyHost = true) {
+    if (!recordingPanelActionId) return;
+    setPanelKeybindingRecording(null, notifyHost);
+  }
+
   function setActiveTab(tabName, updateHash) {
     stopHotkeyRecording();
+    stopPanelKeybindingRecording();
+    if (window.LumenSettingsAssist && typeof window.LumenSettingsAssist.closeHelpPopover === "function") {
+      window.LumenSettingsAssist.closeHelpPopover();
+    }
     const tab = normalizeTab(tabName);
     activeTab = tab;
 
@@ -659,9 +704,12 @@
   function parseSettingsTarget(rawHash) {
     const cleaned = String(rawHash || "").replace(/^#/, "").trim().toLowerCase();
     if (cleaned === "general-hotkey" || cleaned === "hotkey") {
-      return { tab: "general", focusHotkey: true };
+      return { tab: "general", focusHotkey: true, expandKeybindings: false };
     }
-    return { tab: normalizeTab(cleaned), focusHotkey: false };
+    if (cleaned === "general-keybindings" || cleaned === "keybindings" || cleaned === "shortcuts") {
+      return { tab: "general", focusHotkey: false, expandKeybindings: true };
+    }
+    return { tab: normalizeTab(cleaned), focusHotkey: false, expandKeybindings: false };
   }
 
   function applySettingsTarget(rawHash, updateHash) {
@@ -680,6 +728,18 @@
         window.requestAnimationFrame(focusBtn);
       } else {
         focusBtn();
+      }
+    } else if (target.expandKeybindings && dom.panelKeybindingsDetails) {
+      dom.panelKeybindingsDetails.open = true;
+      const revealSection = () => {
+        if (typeof dom.panelKeybindingsDetails.scrollIntoView === "function") {
+          dom.panelKeybindingsDetails.scrollIntoView({ block: "start", behavior: "smooth" });
+        }
+      };
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(revealSection);
+      } else {
+        revealSection();
       }
     }
   }
@@ -723,6 +783,9 @@
     }
     document.title = t("Lumen 偏好设置", "Lumen Settings");
     dom.sidebarHeading.textContent = t("偏好设置", "Preferences");
+    if (window.LumenSettingsAssist && typeof window.LumenSettingsAssist.updateLocale === "function") {
+      window.LumenSettingsAssist.updateLocale();
+    }
 
     const verWithBuild = formattedAppVersionWithBuild();
     const verPlain = verWithBuild.replace(/^v/i, "");
@@ -885,6 +948,268 @@
     }
   }
 
+  function buildPanelKeybindingRow(item) {
+    const KB = window.LumenKeybindings;
+    const isRecordingThis = recordingPanelActionId === item.action_id;
+    const row = document.createElement("div");
+    row.className = "kb-row";
+    row.dataset.actionId = item.action_id;
+
+    const labelWrap = document.createElement("div");
+    labelWrap.className = "kb-row-label";
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = KB ? KB.actionLabel(item.action_id, t) : item.action_id;
+    labelWrap.appendChild(nameSpan);
+    if (item.is_customized) {
+      const dot = document.createElement("span");
+      dot.className = "kb-dot";
+      dot.title = t("已自定义", "Customized");
+      labelWrap.appendChild(dot);
+    }
+    const extConflicts = snapshot.keybinding_external_conflicts || {};
+    if (extConflicts[item.action_id]) {
+      const extBadge = document.createElement("span");
+      extBadge.className = "kb-ext-badge";
+      extBadge.textContent = t("外部占用", "In Use");
+      extBadge.title = t(
+        "已被 Windows 系统或其他运行中的软件注册为全局热键，在 Lumen 内按下可能被拦截，建议改键。",
+        "Registered globally by Windows or another running app and may be intercepted before reaching Lumen."
+      );
+      labelWrap.appendChild(extBadge);
+    }
+    row.appendChild(labelWrap);
+
+    const controls = document.createElement("div");
+    controls.className = "kb-row-controls";
+
+    const caps = document.createElement("div");
+    caps.className = "keycaps" + (isRecordingThis ? " is-recording" : "");
+    if (isRecordingThis) {
+      caps.textContent = t("请按键… (Esc 取消)", "Press key… (Esc)");
+    } else if (Array.isArray(item.current_keycaps) && item.current_keycaps.length > 0) {
+      for (const tok of item.current_keycaps) {
+        const kbd = document.createElement("kbd");
+        kbd.textContent = tok;
+        caps.appendChild(kbd);
+      }
+      if (item.action_id === "panel.toggle_floating_preview") {
+        const hint = document.createElement("span");
+        hint.className = "kb-space-hint";
+        hint.textContent = t("+ 浏览态 Space", "+ Space");
+        hint.title = t("在结果列表浏览态按空格同样可开关独立悬浮预览。", "Pressing Space while browsing results also toggles Floating Preview.");
+        caps.appendChild(hint);
+      }
+    } else if (item.action_id === "panel.toggle_floating_preview") {
+      const kbd = document.createElement("kbd");
+      kbd.textContent = "Space";
+      const browsePill = document.createElement("span");
+      browsePill.className = "kb-browse-pill";
+      browsePill.textContent = t("浏览态", "Browse");
+      caps.appendChild(kbd);
+      caps.appendChild(browsePill);
+      caps.title = t("选中结果条目后按空格即可开关独立悬浮预览；点「录制」可额外绑定输入态直接快捷键。", "Select a result row and press Space to toggle Floating Preview. Click Record to add a direct shortcut.");
+    } else {
+      const unbound = document.createElement("span");
+      unbound.className = "kb-unbound";
+      unbound.textContent = t("未设置", "Unbound");
+      caps.appendChild(unbound);
+    }
+    controls.appendChild(caps);
+
+    const recBtn = document.createElement("button");
+    recBtn.type = "button";
+    recBtn.className = "btn btn-secondary btn-sm";
+    recBtn.textContent = isRecordingThis ? t("取消", "Cancel") : t("录制", "Record");
+    recBtn.addEventListener("click", () => {
+      if (recordingPanelActionId === item.action_id) {
+        stopPanelKeybindingRecording(true);
+      } else {
+        setPanelKeybindingRecording(item.action_id, true);
+      }
+    });
+    controls.appendChild(recBtn);
+
+    if (item.current_canonical) {
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "btn btn-secondary btn-sm";
+      clearBtn.textContent = t("清除", "Clear");
+      clearBtn.addEventListener("click", () => {
+        stopPanelKeybindingRecording(true);
+        postToHost({ type: "set_keybinding", action_id: item.action_id, chord: null, conflict_mode: "reject" });
+      });
+      controls.appendChild(clearBtn);
+    }
+
+    if (item.is_customized) {
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "btn btn-secondary btn-sm";
+      resetBtn.textContent = t("复位", "Reset");
+      resetBtn.addEventListener("click", () => {
+        stopPanelKeybindingRecording(true);
+        postToHost({ type: "reset_keybinding", action_id: item.action_id });
+      });
+      controls.appendChild(resetBtn);
+    }
+
+    row.appendChild(controls);
+    return row;
+  }
+
+  function renderPanelKeybindingsSection() {
+    if (!kbRegistry || !dom.panelKeybindingsList) return;
+    const KB = window.LumenKeybindings;
+    const list = Array.isArray(snapshot.keybindings) && snapshot.keybindings.length > 0
+      ? snapshot.keybindings
+      : KB.DEFAULT_WINDOWS_ENTRIES;
+    kbRegistry.update(list);
+
+    const entries = kbRegistry.all();
+    const customCount = kbRegistry.customizedCount();
+    const extConflictCount = Object.keys(snapshot.keybinding_external_conflicts || {}).length;
+
+    if (dom.panelKeybindingsSummaryMeta) {
+      dom.panelKeybindingsSummaryMeta.classList.toggle("is-customized", customCount > 0 || extConflictCount > 0);
+      const conflictPrefix = extConflictCount > 0
+        ? t(`${extConflictCount} 项外部冲突 · `, `${extConflictCount} OS conflict · `)
+        : "";
+      dom.panelKeybindingsSummaryMeta.textContent = customCount > 0
+        ? conflictPrefix + t(`已自定义 ${customCount} 项`, `${customCount} customized`)
+        : conflictPrefix + t(`预览、菜单、复制路径等 ${entries.length} 项`, `${entries.length} actions (preview, menu, copy…)`);
+    }
+    if (dom.keybindingsExternalStatus) {
+      dom.keybindingsExternalStatus.classList.toggle("is-warn", extConflictCount > 0);
+      dom.keybindingsExternalStatus.textContent = extConflictCount > 0
+        ? t(
+            `检测到 ${extConflictCount} 项快捷键已被系统或其他软件注册为全局热键（已标注），建议改键。`,
+            `Detected ${extConflictCount} shortcut(s) currently registered globally by Windows or another app (marked below).`
+          )
+        : t(
+            "已检测：当前面板快捷键与系统及标准全局热键 0 冲突（面板快捷键仅在 Lumen 聚焦时生效，不干扰其他软件）。",
+            "Checked: 0 conflicts with Windows or standard global hotkeys (panel shortcuts apply only while Lumen is focused)."
+          );
+    }
+    if (dom.keybindingsResetAllBtn) {
+      dom.keybindingsResetAllBtn.disabled = customCount === 0;
+    }
+
+    if (dom.keybindingConflictBanner) {
+      const conflict = snapshot.keybinding_conflict;
+      if (conflict && conflict.target_action_id && conflict.existing_action_id) {
+        dom.keybindingConflictBanner.hidden = false;
+        dom.keybindingConflictBanner.textContent = "";
+        const existingName = KB.actionLabel(conflict.existing_action_id, t);
+        const msg = document.createElement("div");
+        msg.className = "kb-conflict-text";
+        msg.textContent = t(
+          `${conflict.candidate_label} 已被「${existingName}」占用。`,
+          `${conflict.candidate_label} is already assigned to “${existingName}”.`
+        );
+        dom.keybindingConflictBanner.appendChild(msg);
+
+        const actions = document.createElement("div");
+        actions.className = "kb-conflict-actions";
+        if (conflict.can_swap) {
+          const swapBtn = document.createElement("button");
+          swapBtn.type = "button";
+          swapBtn.className = "btn btn-primary btn-sm";
+          swapBtn.textContent = t("一键互换", "Swap");
+          swapBtn.addEventListener("click", () => {
+            postToHost({
+              type: "set_keybinding",
+              action_id: conflict.target_action_id,
+              chord: conflict.candidate_canonical,
+              conflict_mode: "swap",
+            });
+          });
+          actions.appendChild(swapBtn);
+        }
+        const replaceBtn = document.createElement("button");
+        replaceBtn.type = "button";
+        replaceBtn.className = "btn btn-secondary btn-sm";
+        replaceBtn.textContent = t("覆盖（对方置空）", "Replace (Unbind Other)");
+        replaceBtn.addEventListener("click", () => {
+          postToHost({
+            type: "set_keybinding",
+            action_id: conflict.target_action_id,
+            chord: conflict.candidate_canonical,
+            conflict_mode: "replace",
+          });
+        });
+        actions.appendChild(replaceBtn);
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn btn-secondary btn-sm";
+        cancelBtn.textContent = t("取消", "Cancel");
+        cancelBtn.addEventListener("click", () => {
+          postToHost({ type: "dismiss_keybinding_conflict" });
+        });
+        actions.appendChild(cancelBtn);
+
+        dom.keybindingConflictBanner.appendChild(actions);
+      } else {
+        dom.keybindingConflictBanner.hidden = true;
+        dom.keybindingConflictBanner.textContent = "";
+      }
+    }
+
+    dom.panelKeybindingsList.textContent = "";
+    for (const cat of KB.PRIMARY_CATEGORIES) {
+      const groupItems = entries.filter((item) => item.category === cat);
+      if (groupItems.length === 0) continue;
+      const groupEl = document.createElement("div");
+      groupEl.className = "kb-group";
+      const titleEl = document.createElement("div");
+      titleEl.className = "kb-group-title";
+      titleEl.textContent = KB.categoryLabel(cat, t);
+      groupEl.appendChild(titleEl);
+
+      const well = document.createElement("div");
+      well.className = "well kb-well";
+      for (const item of groupItems) {
+        well.appendChild(buildPanelKeybindingRow(item));
+      }
+      groupEl.appendChild(well);
+      dom.panelKeybindingsList.appendChild(groupEl);
+    }
+
+    if (dom.panelQuickKeybindingsList) {
+      const quickItems = entries.filter((item) => item.category === KB.QUICK_ACTIONS_CATEGORY);
+      const quickCustom = quickItems.filter((item) => item.is_customized).length;
+      if (dom.panelQuickKeybindingsMeta) {
+        dom.panelQuickKeybindingsMeta.textContent = quickCustom > 0
+          ? t(`已自定义 ${quickCustom}`, `${quickCustom} customized`)
+          : "";
+      }
+      dom.panelQuickKeybindingsList.textContent = "";
+      for (const item of quickItems) {
+        dom.panelQuickKeybindingsList.appendChild(buildPanelKeybindingRow(item));
+      }
+    }
+
+    if (dom.fileActionHelpNote) {
+      const altKey = kbRegistry.label("panel.alternate_action") || t("备选快捷键", "the alternate shortcut");
+      dom.fileActionHelpNote.textContent = t(
+        `按 Enter 执行默认动作，${altKey} 互换另一项；文件夹与应用始终直接打开。`,
+        `Enter runs the default action and ${altKey} swaps to the other. Folders and apps always open directly.`
+      );
+    }
+
+    if (dom.aboutKeybindingsSummary) {
+      dom.aboutKeybindingsSummary.textContent = customCount > 0
+        ? t(
+            `已自定义 ${customCount} 项面板快捷键，所有面板内操作快捷键均可在「通用 → 启动与快捷键」中录制与互换。`,
+            `${customCount} panel shortcut(s) customized. Manage or swap all shortcuts in General → Startup & Shortcut.`
+          )
+        : t(
+            "所有面板内操作快捷键（预览、动作菜单、复制路径、管理员运行等）均可在「通用 → 启动与快捷键」中自由录制与互换。",
+            "All in-panel shortcuts (preview, action menu, copy path, run as admin, etc.) can be customized or swapped in General → Startup & Shortcut."
+          );
+    }
+  }
+
   function formatTimestamp(rawTs) {
     if (!rawTs) return t("内置基准汇率", "Built-in baseline rates");
     const ms = rawTs > 1e12 ? rawTs : rawTs * 1000;
@@ -904,6 +1229,7 @@
   function renderGeneralTab() {
     dom.launchAtLoginToggle.checked = Boolean(snapshot.launch_at_login);
     renderHotkeySection();
+    renderPanelKeybindingsSection();
 
     const activeTheme = String(snapshot.theme_mode || "system").toLowerCase();
     dom.themeSegmented.querySelectorAll(".seg-btn").forEach((btn) => {
@@ -2780,6 +3106,13 @@
 
       case "settings_snapshot": {
         snapshot = Object.assign({}, snapshot, msg);
+        if (
+          snapshot.settings_catalog &&
+          window.LumenSettingsAssist &&
+          typeof window.LumenSettingsAssist.updateCatalog === "function"
+        ) {
+          window.LumenSettingsAssist.updateCatalog(snapshot.settings_catalog);
+        }
         if (recordingHotkey && snapshot.hotkey_recording === false) {
           recordingHotkey = false;
           pendingStandaloneWinVk = null;
@@ -2975,14 +3308,91 @@
       postToHost({ type: "set_hotkey", modifiers: MOD_ALT, vk: 0x20 });
     });
 
-    window.addEventListener("blur", () => stopHotkeyRecording(true));
+    if (dom.keybindingsResetAllBtn) {
+      dom.keybindingsResetAllBtn.addEventListener("click", () => {
+        stopPanelKeybindingRecording(true);
+        postToHost({ type: "reset_all_keybindings" });
+      });
+    }
+
+    if (dom.aboutOpenKeybindingsBtn) {
+      dom.aboutOpenKeybindingsBtn.addEventListener("click", () => {
+        applySettingsTarget("general-keybindings", true);
+      });
+    }
+
+    window.addEventListener("blur", () => {
+      stopHotkeyRecording(true);
+      stopPanelKeybindingRecording(true);
+    });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         stopHotkeyRecording(true);
+        stopPanelKeybindingRecording(true);
       }
     });
 
     document.addEventListener("keydown", (e) => {
+      if (recordingPanelActionId) {
+        if (e.repeat) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        const key = String(e.key || "");
+        const code = String(e.code || "");
+        if (
+          MODIFIER_CODES.has(code) ||
+          key === "Control" ||
+          key === "Shift" ||
+          key === "Alt" ||
+          key === "AltGraph" ||
+          key === "Meta" ||
+          key === "OS"
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (code === "Escape" || key === "Escape") {
+          stopPanelKeybindingRecording(true);
+          return;
+        }
+        const targetAction = recordingPanelActionId;
+        if (
+          targetAction === "panel.toggle_floating_preview" &&
+          (code === "Space" || key === " ") &&
+          !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey
+        ) {
+          stopPanelKeybindingRecording(true);
+          postToHost({
+            type: "set_keybinding",
+            action_id: targetAction,
+            chord: null,
+            conflict_mode: "reject",
+          });
+          return;
+        }
+        const spec = window.LumenKeybindings ? window.LumenKeybindings.eventToCanonicalSpec(e) : null;
+        stopPanelKeybindingRecording(true);
+        if (!spec) {
+          showToast(
+            t(
+              "不支持此按键组合，请使用修饰键搭配字母、数字、常用符号、空格、回车、退格或 F1–F12。",
+              "Unsupported shortcut. Use modifiers with letters, digits, punctuation, Space, Enter, Backspace, or F1–F12."
+            ),
+            true
+          );
+          return;
+        }
+        postToHost({
+          type: "set_keybinding",
+          action_id: targetAction,
+          chord: spec,
+          conflict_mode: "reject",
+        });
+        return;
+      }
       if (!recordingHotkey) return;
       if (e.repeat) {
         e.preventDefault();
@@ -3726,6 +4136,13 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     wireEvents();
+    if (window.LumenSettingsAssist && typeof window.LumenSettingsAssist.init === "function") {
+      window.LumenSettingsAssist.init({
+        getLocaleIsZh: () => isZh(),
+        onNavigate: (tab) => setActiveTab(tab, true),
+        isRecordingShortcut: () => Boolean(recordingHotkey || recordingPanelActionId),
+      });
+    }
     applySettingsTarget(window.location.hash, false);
     renderAll();
     postToHost({ type: "request_settings_snapshot" });

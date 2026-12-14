@@ -8,12 +8,14 @@ Bookmark this page as a compact daily cheat sheet for both **macOS** and **Windo
 
 ## 1. macOS ↔ Windows Keyboard Shortcuts
 
+> **Customizable Recording**: Aside from locked core navigation and text-editing keys (`Esc`, `Enter`, `Tab`, `↑`/`↓`, `PgUp`/`PgDn`, copy/paste/undo, and OS-reserved lifecycle chords), all in-panel command shortcuts below (inline/floating preview, context menu, alternate action, copy name/path, send to AI, strip context, settings, focus search, Windows Run as Admin, and quick actions `1`–`4`) can be recorded, unbound, one-click swapped on conflict, or reset in **Settings → General → Startup & Shortcut → Customize Panel Shortcuts** on both macOS and Windows. Footer, context menu, and menu bar keycaps update live.
+
 ### Summon, Navigation & Window Control
 | Action | macOS | Windows | Notes |
 | :--- | :--- | :--- | :--- |
 | **Summon / Hide Lumen** | `⌥Space` (default; customizable e.g. `⌘Space`) | `Alt+Space` (default; supports standalone `Win` / `RWin`, `Ctrl+Space`, etc.) | Record any custom shortcut in Settings → General; standalone `Win` preserves all `Win+*` combos |
-| **Open Settings** | `⌘,` | `Ctrl+,` | Opens contextually to the relevant tab |
-| **Focus & Select Search Input** | — | `Ctrl+L` | Quickly start a new query |
+| **Open Settings** | `⌘,` (customizable) | `Ctrl+,` (customizable) | Opens contextually to the relevant tab; macOS syncs menu bar key equivalent |
+| **Focus & Select Search Input** | `⌘L` (customizable) | `Ctrl+L` (customizable) | Quickly start a new query |
 | **Move Selection** | `↑` / `↓` | `↑` / `↓` | Fully IME-safe during CJK composition |
 | **Page Up / Page Down (8 rows)** | `PgUp` / `PgDn` | `PgUp` / `PgDn` | Also scrolls Q&A / script output / PDF previews |
 | **Jump to First / Last Row** | `Home` / `End` | `Home` / `End` | Windows also supports `Ctrl+Home` / `Ctrl+End` while typing |

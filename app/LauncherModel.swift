@@ -78,16 +78,6 @@ struct LauncherNotice: Equatable {
     }
 }
 
-extension HotKeyIssue: Equatable {
-    static func == (lhs: HotKeyIssue, rhs: HotKeyIssue) -> Bool {
-        switch (lhs, rhs) {
-        case (.invalid, .invalid), (.system, .system), (.app, .app), (.occupied, .occupied): return true
-        case (.registration(let a), .registration(let b)): return a == b
-        default: return false
-        }
-    }
-}
-
 @MainActor
 final class IndexStatusState: ObservableObject {
     @Published var indexPhase = IndexPhase.checking
@@ -180,9 +170,13 @@ final class Launcher: ObservableObject {
     let definitionLookup: @Sendable (String) -> String?
     let shortcuts: ShortcutLibrary
     let snippets: SnippetLibrary
+    let keybindings: KeybindingStore
     private var shortcutChanges: AnyCancellable?
+    private var keybindingChanges: AnyCancellable?
     private var storeChanges: Set<AnyCancellable> = []
     @Published var selectedID: String?
+    @Published private(set) var scrollResetToken: UInt64 = 0
+    private var selectionPinnedByUser = false
     var selection: String? {
         get { selectedID }
         set { set(\.selectedID, to: newValue) }
@@ -610,6 +604,7 @@ final class Launcher: ObservableObject {
         let frecency = LauncherFrecency(defaults: defaults)
         self.frecency = frecency
         shortcuts = ShortcutLibrary(defaults: defaults)
+        keybindings = KeybindingStore(defaults: defaults)
         let resolvedSnippetsDirectory = snippetsDirectory ?? (
             defaults == nil
                 ? FileManager.default.temporaryDirectory.appendingPathComponent("lumen-ephemeral-snippets-\(UUID().uuidString)", isDirectory: true)
@@ -652,6 +647,12 @@ final class Launcher: ObservableObject {
                 self.refreshFolderAliasStateIfNeeded()
                 self.rebuildVisibleResults()
                 self.reconcileSelection()
+            }
+        }
+        keybindingChanges = keybindings.objectWillChange.sink { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.closed else { return }
+                self.objectWillChange.send()
             }
         }
         self.currencyStore.$snapshot.dropFirst().sink { [weak self] snapshot in
@@ -976,6 +977,8 @@ final class Launcher: ObservableObject {
     }
 
     private func refreshAfterScopeChange() {
+        selectionPinnedByUser = false
+        scrollResetToken &+= 1
         syncScopedAliasAndAuxiliaryResults(for: query)
         scheduleSearch(clearRows: true)
         rebuildVisibleResults()
@@ -1001,17 +1004,11 @@ final class Launcher: ObservableObject {
         let aliasChanged = nextAlias != activeAliasFolder
         guard text != query || leavingImages || aliasChanged else { return }
         set(\.query, to: text)
+        selectionPinnedByUser = false
+        scrollResetToken &+= 1
         syncScopedAliasAndAuxiliaryResults(for: text)
         scheduleSearch(clearRows: leavingImages || aliasChanged)
         rebuildVisibleResults()
-        if let first = visibleResults.first {
-            switch first {
-            case .file, .dictionary, .bookmark, .contact, .calendarEvent, .reminder, .finderFolder, .askAI: break
-            case .action(let action):
-                if isPrimaryAction(action) { set(\.selectedID, to: first.id) }
-            case .shortcut, .calculation, .snippet: set(\.selectedID, to: first.id)
-            }
-        }
         reconcileSelection()
     }
 
@@ -1020,9 +1017,8 @@ final class Launcher: ObservableObject {
             executableMatches = matches
             rebuildVisibleResults()
         }
-        if resetSelection, let first = visibleResults.first,
-           case .action(let action) = first, isPrimaryAction(action) {
-            set(\.selectedID, to: first.id)
+        if resetSelection {
+            selectionPinnedByUser = false
         }
         reconcileSelection()
     }
@@ -1043,6 +1039,8 @@ final class Launcher: ObservableObject {
         set(\.activeAliasFolder, to: nil)
         set(\.isImageSearch, to: true)
         set(\.query, to: text)
+        selectionPinnedByUser = false
+        scrollResetToken &+= 1
         set(\.launchMatches, to: [])
         executableMatches = []
         set(\.calculation, to: nil)
@@ -1095,6 +1093,8 @@ final class Launcher: ObservableObject {
         clearFileSelection()
         set(\.activeAliasFolder, to: nil)
         set(\.query, to: "")
+        selectionPinnedByUser = false
+        scrollResetToken &+= 1
         set(\.calculation, to: nil)
         set(\.launchMatches, to: [])
         executableMatches = []
@@ -1388,21 +1388,50 @@ final class Launcher: ObservableObject {
         reconcileSelection()
     }
 
+    func selectRowByUser(_ id: String?) {
+        selectionPinnedByUser = id != nil
+        set(\.selectedID, to: id)
+    }
+
+    func resetSelectionToFirst() {
+        selectionPinnedByUser = false
+        scrollResetToken &+= 1
+        reconcileSelection()
+    }
+
     private func reconcileSelection() {
         let rows = visibleResults
-        if !rows.contains(where: { $0.id == selectedID }) {
-            set(\.selectedID, to: rows.first?.id)
+        guard !rows.isEmpty else {
+            selectionPinnedByUser = false
+            set(\.selectedID, to: nil)
+            return
         }
+        if selectionPinnedByUser,
+           let current = selectedID,
+           rows.contains(where: { $0.id == current }) {
+            return
+        }
+        selectionPinnedByUser = false
+        set(\.selectedID, to: rows.first?.id)
     }
 
     func moveSelection(_ step: Int) {
         let rows = visibleResults
-        guard !rows.isEmpty else { return }
+        guard !rows.isEmpty, step != 0 else { return }
+        selectionPinnedByUser = true
         guard let index = rows.firstIndex(where: { $0.id == selectedID }) else {
             set(\.selectedID, to: (step > 0 ? rows.first : rows.last)?.id)
             return
         }
-        set(\.selectedID, to: rows[min(max(index + step, 0), rows.count - 1)].id)
+        let nextIndex: Int
+        if step == 1 {
+            nextIndex = (index + 1) % rows.count
+        } else if step == -1 {
+            nextIndex = (index - 1 + rows.count) % rows.count
+        } else {
+            nextIndex = min(max(index + step, 0), rows.count - 1)
+        }
+        set(\.selectedID, to: rows[nextIndex].id)
     }
 
     var selectedResult: LauncherResult? {

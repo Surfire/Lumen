@@ -391,7 +391,7 @@ function bootApp() {
   sandbox.globalThis = sandbox;
 
   const ctx = vm.createContext(sandbox);
-  for (const relPath of ["i18n.js", "app.js"]) {
+  for (const relPath of ["i18n.js", "keybindings.js", "app.js"]) {
     const full = path.join(UI_DIR, relPath);
     vm.runInContext(fs.readFileSync(full, "utf8"), ctx, { filename: full });
   }
@@ -994,6 +994,287 @@ test("search_diagnostic distinguishes empty-state errors and preserves partial r
 test("settings.js focuses #hotkey-record-btn on #general-hotkey and focus_settings_target reuse", () => {
   const settingsSrc = fs.readFileSync(path.join(UI_DIR, "settings.js"), "utf8");
   assert.match(settingsSrc, /cleaned === "general-hotkey"/);
+  assert.match(settingsSrc, /cleaned === "general-keybindings"/);
   assert.match(settingsSrc, /case "focus_settings_target":/);
   assert.match(settingsSrc, /dom\.hotkeyRecordBtn\.focus\(\)/);
+});
+
+test("app.js routes custom keybindings in O(1), updates footer/settings hints, and respects IME composition", () => {
+  const { app, postedMessages, typeText, pressKey, sendHost } = bootApp();
+  const customList = app.keybindings.all().map((entry) => {
+    if (entry.action_id === "panel.toggle_inline_preview") {
+      return {
+        ...entry,
+        current_canonical: "Ctrl+P",
+        current_label: "Ctrl+P",
+        current_keycaps: ["Ctrl", "P"],
+        match_key: "1:P",
+        is_customized: true,
+      };
+    }
+    if (entry.action_id === "panel.open_settings") {
+      return {
+        ...entry,
+        current_canonical: "Ctrl+;",
+        current_label: "Ctrl+;",
+        current_keycaps: ["Ctrl", ";"],
+        match_key: "1:;",
+        is_customized: true,
+      };
+    }
+    return entry;
+  });
+
+  typeText("plan");
+  sendHost(
+    baseStateUpdate({
+      query: "plan",
+      query_gen: 1,
+      results_gen: 1,
+      results: [makeFileRow("f1", "plan.txt", "C:\\plan.txt")],
+      keybindings: customList,
+    })
+  );
+
+  // Footer & settings button title dynamically reflect custom shortcuts.
+  assert.ok(app.dom.footerLegend.textContent.includes("Ctrl+P"));
+  assert.ok(!app.dom.footerLegend.textContent.includes("Ctrl+Y"));
+  assert.ok(app.dom.openSettingsBtn.title.includes("Ctrl+;"));
+
+  // Old Ctrl+Y no longer triggers inline preview; rebound Ctrl+P does.
+  postedMessages.length = 0;
+  pressKey("y", { code: "KeyY", ctrlKey: true });
+  assert.equal(postedMessages.length, 0);
+
+  pressKey("p", { code: "KeyP", ctrlKey: true });
+  assert.deepEqual(postedMessages.at(-1), { type: "toggle_inline_preview" });
+
+  // Rebound Ctrl+; opens settings.
+  postedMessages.length = 0;
+  pressKey(";", { code: "Semicolon", ctrlKey: true });
+  assert.deepEqual(postedMessages.at(-1), { type: "open_settings", tab: null });
+
+  // IME composition strictly suppresses custom shortcuts.
+  postedMessages.length = 0;
+  pressKey("p", { code: "KeyP", ctrlKey: true, isComposing: true });
+  assert.equal(postedMessages.length, 0);
+});
+
+test("settings-assist.js searches bilingual/pinyin settings, expands targets, and toggles contextual help popovers", () => {
+  const src = fs.readFileSync(path.join(UI_DIR, "settings-assist.js"), "utf8");
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const makeClassList = () => {
+    const set = new Set();
+    return {
+      add: (c) => set.add(c),
+      remove: (c) => set.delete(c),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (set.has(c)) set.delete(c);
+          else set.add(c);
+        } else if (force) set.add(c);
+        else set.delete(c);
+      },
+      contains: (c) => set.has(c),
+    };
+  };
+  const makeNode = (tag, id = "") => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const node = {
+      tagName: String(tag || "DIV").toUpperCase(),
+      id,
+      value: "",
+      hidden: false,
+      open: false,
+      textContent: "",
+      className: "",
+      dataset: {},
+      style: {},
+      children: [],
+      classList: makeClassList(),
+      scrolled: false,
+      get firstChild() {
+        return this.children[0] || null;
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        const i = this.children.indexOf(child);
+        if (i >= 0) this.children.splice(i, 1);
+        return child;
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.get(k) ?? null;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, evt = {}) {
+        for (const fn of listeners.get(type) || []) fn(evt);
+      },
+      querySelectorAll(sel) {
+        if (sel === ".search-result-item") {
+          return this.children.filter((c) => c.className.includes("search-result-item"));
+        }
+        return [];
+      },
+      contains(target) {
+        return target === this || this.children.includes(target);
+      },
+      closest(sel) {
+        if (sel.includes(".help-btn") && this.className.includes("help-btn")) return this;
+        return null;
+      },
+      scrollIntoView() {
+        this.scrolled = true;
+      },
+      getBoundingClientRect() {
+        return { left: 260, top: 120, right: 276, bottom: 136, width: 16, height: 16 };
+      },
+      focus() {},
+      select() {},
+    };
+    return node;
+  };
+
+  const searchInput = makeNode("input", "settings-search-input");
+  const searchClear = makeNode("button", "settings-search-clear");
+  const searchResults = makeNode("div", "settings-search-results");
+  searchResults.hidden = true;
+  const sidebarNav = makeNode("nav", "sidebar-nav");
+  const helpPopover = makeNode("div", "settings-help-popover");
+  helpPopover.hidden = true;
+  const kbDetails = makeNode("details", "panel-keybindings-details");
+  const kbAnchor = makeNode("div", "settings-sec-keybindings");
+  const helpBtn = makeNode("button", "help-shortcuts-btn");
+  helpBtn.className = "help-btn";
+  helpBtn.dataset.helpId = "help.shortcuts";
+
+  const byId = new Map([
+    ["settings-search-input", searchInput],
+    ["settings-search-clear", searchClear],
+    ["settings-search-results", searchResults],
+    ["sidebar-nav", sidebarNav],
+    ["settings-help-popover", helpPopover],
+    ["panel-keybindings-details", kbDetails],
+    ["settings-sec-keybindings", kbAnchor],
+  ]);
+
+  const fakeDoc = {
+    getElementById: (id) => byId.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes(".help-btn") ? [helpBtn] : []),
+    createElement: (tag) => makeNode(tag),
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+  const fakeWin = {
+    innerWidth: 960,
+    innerHeight: 700,
+    addEventListener: (type, fn) => {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    requestAnimationFrame: (cb) => cb(),
+  };
+
+  const sandbox = {
+    window: fakeWin,
+    document: fakeDoc,
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(src, sandbox, { filename: "settings-assist.js" });
+
+  const assist = fakeWin.LumenSettingsAssist;
+  assert.ok(assist, "LumenSettingsAssist should be exposed on window");
+
+  const navigatedTabs = [];
+  assist.init({
+    getLocaleIsZh: () => true,
+    onNavigate: (tab) => navigatedTabs.push(tab),
+    isRecordingShortcut: () => false,
+  });
+
+  assist.updateCatalog({
+    items: [
+      {
+        id: "general.panel_keybindings",
+        tab: "general",
+        anchor_id: "settings-sec-keybindings",
+        expand_target: "panel_keybindings",
+        title_zh: "自定义面板快捷键",
+        title_en: "Customize Panel Shortcuts",
+        summary_zh: "自定义预览、动作菜单、复制文件名/路径",
+        summary_en: "Customize preview and action shortcuts",
+        keywords: ["kjj", "keybindings", "快捷键"],
+      },
+      {
+        id: "index.mft_acceleration",
+        tab: "index",
+        anchor_id: "settings-sec-index-status",
+        expand_target: null,
+        title_zh: "NTFS MFT 加速扫描",
+        title_en: "NTFS MFT Acceleration",
+        summary_zh: "通过只读卷主文件表加速全盘索引",
+        summary_en: "Accelerate NTFS disk scans",
+        keywords: ["mft", "ntfs"],
+      },
+    ],
+    help: [
+      {
+        id: "help.shortcuts",
+        title_zh: "快捷键分层规则",
+        title_en: "Shortcut Safety Tiers",
+        body_zh: "可自由录制或互换面板快捷键。",
+        body_en: "Customize or swap panel shortcuts freely.",
+        tip_zh: "支持单按 Win 键。",
+        tip_en: "Supports standalone Win tap.",
+      },
+    ],
+  });
+
+  // 1. Live pinyin search updates sidebar results and hides nav tabs.
+  searchInput.value = "kjj";
+  searchInput.dispatch("input");
+  assert.equal(sidebarNav.hidden, true);
+  assert.equal(searchResults.hidden, false);
+  const resultBtns = searchResults.querySelectorAll(".search-result-item");
+  assert.equal(resultBtns.length, 1);
+  assert.equal(resultBtns[0].dataset.entryId, "general.panel_keybindings");
+
+  // 2. Pressing Enter navigates to target tab, expands details, scrolls, and highlights.
+  searchInput.dispatch("keydown", { key: "Enter", preventDefault() {}, stopPropagation() {} });
+  assert.deepEqual(navigatedTabs, ["general"]);
+  assert.equal(kbDetails.open, true);
+  assert.equal(kbAnchor.scrolled, true);
+  assert.equal(kbAnchor.classList.contains("is-search-highlight"), true);
+
+  // 3. Pressing Escape clears search and restores sidebar nav.
+  searchInput.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.equal(searchInput.value, "");
+  assert.equal(sidebarNav.hidden, false);
+  assert.equal(searchResults.hidden, true);
+
+  // 4. Clicking a `?` button opens the popover; Escape dismisses it cleanly.
+  for (const fn of docListeners.get("click") || []) {
+    fn({ target: helpBtn, preventDefault() {}, stopPropagation() {} });
+  }
+  assert.equal(helpPopover.hidden, false);
+  assert.equal(helpBtn.getAttribute("aria-expanded"), "true");
+  for (const fn of docListeners.get("keydown") || []) {
+    fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  }
+  assert.equal(helpPopover.hidden, true);
+  assert.equal(helpBtn.getAttribute("aria-expanded"), "false");
 });

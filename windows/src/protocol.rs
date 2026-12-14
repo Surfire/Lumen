@@ -90,6 +90,21 @@ pub enum UiToHost {
     SetHotKeyRecording {
         active: bool,
     },
+    SetPanelKeybindingRecording {
+        active: bool,
+    },
+    SetKeybinding {
+        action_id: String,
+        #[serde(default)]
+        chord: Option<String>,
+        #[serde(default)]
+        conflict_mode: Option<String>,
+    },
+    ResetKeybinding {
+        action_id: String,
+    },
+    ResetAllKeybindings,
+    DismissKeybindingConflict,
     ImeComposition {
         active: bool,
     },
@@ -434,6 +449,8 @@ pub enum HostToUi {
         force_query_sync: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search_diagnostic: Option<SearchDiagnostic>,
+        #[serde(default)]
+        keybindings: Vec<lumen_domain::keybindings::ResolvedKeybinding>,
     },
     /// Lightweight hot-path search results update avoiding cloning `captured_context`,
     /// `pinned_snippets`, and static shell chrome on every keystroke.
@@ -1049,6 +1066,16 @@ pub struct PinnedAppView {
     pub path: String,
 }
 
+/// Pending panel shortcut conflict surfaced in Settings for one-click Swap / Replace / Cancel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeybindingConflictView {
+    pub target_action_id: String,
+    pub candidate_canonical: String,
+    pub candidate_label: String,
+    pub existing_action_id: String,
+    pub can_swap: bool,
+}
+
 /// Complete settings state snapshot pushed to the native Settings WebView2 window.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1124,6 +1151,14 @@ pub struct SettingsSnapshot {
     pub pinned_apps: Vec<PinnedAppView>,
     #[serde(default)]
     pub backdrop_active: bool,
+    #[serde(default)]
+    pub keybindings: Vec<lumen_domain::keybindings::ResolvedKeybinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keybinding_conflict: Option<KeybindingConflictView>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybinding_external_conflicts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_catalog: Option<lumen_domain::settings_catalog::SettingsCatalogSnapshot>,
 }
 
 impl Default for SettingsSnapshot {
@@ -1183,6 +1218,10 @@ impl Default for SettingsSnapshot {
             custom_quicklinks: Vec::new(),
             pinned_apps: Vec::new(),
             backdrop_active: false,
+            keybindings: Vec::new(),
+            keybinding_conflict: None,
+            keybinding_external_conflicts: BTreeMap::new(),
+            settings_catalog: None,
         }
     }
 }
@@ -1669,6 +1708,7 @@ mod tests {
             results_gen: 11,
             force_query_sync: false,
             search_diagnostic: None,
+            keybindings: Vec::new(),
         };
 
         let preview_states = vec![
@@ -1879,6 +1919,10 @@ mod tests {
             custom_quicklinks: Vec::new(),
             pinned_apps: Vec::new(),
             backdrop_active: false,
+            keybindings: Vec::new(),
+            keybinding_conflict: None,
+            keybinding_external_conflicts: BTreeMap::new(),
+            settings_catalog: None,
         };
 
         let mut messages = vec![
@@ -2331,6 +2375,11 @@ mod tests {
                 UiToHost::RemoveFolderAlias { .. } => "remove_folder_alias",
                 UiToHost::SetHotKey { .. } => "set_hotkey",
                 UiToHost::SetHotKeyRecording { .. } => "set_hotkey_recording",
+                UiToHost::SetPanelKeybindingRecording { .. } => "set_panel_keybinding_recording",
+                UiToHost::SetKeybinding { .. } => "set_keybinding",
+                UiToHost::ResetKeybinding { .. } => "reset_keybinding",
+                UiToHost::ResetAllKeybindings => "reset_all_keybindings",
+                UiToHost::DismissKeybindingConflict => "dismiss_keybinding_conflict",
                 UiToHost::ImeComposition { .. } => "ime_composition",
                 UiToHost::PreviewSheetSelect { .. } => "preview_sheet_select",
                 UiToHost::PreviewPdfPage { .. } => "preview_pdf_page",

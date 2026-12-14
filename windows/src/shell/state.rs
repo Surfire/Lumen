@@ -46,6 +46,8 @@ pub struct HostCore {
     pub(super) ime_composing: bool,
     pub(super) hotkey_status: HotKeyStatus,
     pub(super) hotkey_recording: bool,
+    pub(super) panel_keybinding_recording: bool,
+    pub(super) pending_keybinding_conflict: Option<crate::protocol::KeybindingConflictView>,
     pub(super) system_dark_mode: bool,
     pub(super) system_locale: String,
     pub(super) locale: String,
@@ -244,6 +246,8 @@ impl HostCore {
             ime_composing: false,
             hotkey_status,
             hotkey_recording: false,
+            panel_keybinding_recording: false,
+            pending_keybinding_conflict: None,
             system_dark_mode: dark_mode,
             system_locale: locale,
             locale: resolved_locale,
@@ -1173,6 +1177,9 @@ impl HostCore {
         let mut results = self.results.clone();
         if let Ok(mut reg) = self.preview_registry.lock() {
             for row in &mut results {
+                if row.id == "hint:shortcuts" {
+                    row.subtitle = self.settings.format_shortcuts_legend(self.is_zh());
+                }
                 if let Some(uri) = row.icon_data_uri.as_deref()
                     && uri.starts_with("data:image/png;base64,")
                     && let Some(url) = reg.register_icon_data_uri(&row.id, uri)
@@ -1238,6 +1245,7 @@ impl HostCore {
             results_gen: self.results_gen,
             force_query_sync,
             search_diagnostic: self.search_diagnostic.clone(),
+            keybindings: self.settings.resolved_keybindings(),
         }
     }
 
@@ -1324,10 +1332,15 @@ impl HostCore {
                 .collect(),
         };
 
+        let resolved_keybindings = self.settings.resolved_keybindings();
+        let keybinding_external_conflicts = crate::hotkey::probe_external_keybinding_conflicts(
+            &resolved_keybindings,
+            self.settings.hotkey,
+        );
         SettingsSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             app_build: option_env!("LUMEN_BUILD_NUMBER")
-                .unwrap_or("78")
+                .unwrap_or("79")
                 .to_string(),
             theme_mode: self.settings.theme_mode.clone(),
             dark_mode: self.effective_dark_mode(),
@@ -1398,6 +1411,12 @@ impl HostCore {
                 })
                 .collect(),
             backdrop_active: self.settings_backdrop_active,
+            keybindings: resolved_keybindings,
+            keybinding_conflict: self.pending_keybinding_conflict.clone(),
+            keybinding_external_conflicts,
+            settings_catalog: Some(lumen_domain::settings_catalog::snapshot_for_platform(
+                lumen_domain::keybindings::Platform::Windows,
+            )),
         }
     }
 

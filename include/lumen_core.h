@@ -135,6 +135,19 @@ char *lumen_domain_snippet_expand_json(const char *request_json);
  * request_json: {"op"?:"parse_command"|"placement"|"auto_tile",...}. */
 char *lumen_domain_window_layout_json(const char *request_json);
 
+/* Config-time cross-platform shortcut registry, validation, conflict resolution, and swap
+ * engine via lumen-domain::keybindings (never called on per-keystroke hot paths).
+ * request_json: {"op":"resolve"|"set"|"reset_one"|"check_global_conflict",
+ *                "platform":"macos"|"windows","overrides"?:{action_id:str|null},
+ *                "global_hotkey"?:str,"action_id"?:str,"chord"?:str|null,
+ *                "conflict_mode"?:"reject"|"replace"|"swap","candidate_global"?:str}. */
+char *lumen_domain_keybindings_json(const char *request_json);
+
+/* Config-time cross-platform settings search catalog and contextual `?` help guidance
+ * via lumen-domain::settings_catalog (loaded once when Settings opens; never on hot paths).
+ * request_json: {"op":"snapshot"|"search","platform":"macos"|"windows","query"?:str}. */
+char *lumen_domain_settings_catalog_json(const char *request_json);
+
 /* Host ECDSA P-256 signature verification callback over decoded update payload bytes.
  * Return true iff sig_ptr[..sig_len] is a valid P-256 signature over payload_ptr[..payload_len]. */
 typedef bool (*LumenP256VerifyCallback)(

@@ -3179,6 +3179,50 @@ private func testSettingsCatalogSearchAndHelpCoverage() throws {
     }
 }
 
+@MainActor
+private func testRdpClipboardGuardAndPrereleaseMirrorParity() throws {
+    // 1. macOS ClipboardManager must skip eager background pasteboard reads for RDP clients
+    //    and Universal Clipboard remote items so Mac <-> Windows RDP sharing never stalls.
+    for rdpBundle in [
+        "com.microsoft.windowsapp",
+        "com.microsoft.rdc.macos",
+        "com.microsoft.rdc.osx",
+        "com.microsoft.rdc.osx.beta",
+        "com.apple.ScreenSharing",
+    ] {
+        try propCheck(
+            ClipboardManager.shouldSkipBackgroundCapture(types: [.string], frontmostBundleID: rdpBundle),
+            "Expected background capture skip when frontmost app is \(rdpBundle)"
+        )
+    }
+    try propCheck(
+        ClipboardManager.shouldSkipBackgroundCapture(
+            types: [.string, .init("com.apple.is-remote-clipboard")],
+            frontmostBundleID: "com.apple.TextEdit"
+        ),
+        "Expected background capture skip for com.apple.is-remote-clipboard marker"
+    )
+    try propCheck(
+        !ClipboardManager.shouldSkipBackgroundCapture(
+            types: [.string],
+            frontmostBundleID: "com.apple.TextEdit"
+        ),
+        "Normal local app text copy must continue capturing into clipboard history"
+    )
+
+    // 2. macOS LauncherUpdater prerelease fallback URL & mirror prefix parity with Windows updater.
+    try propCheck(
+        LauncherUpdater.prereleaseFeedRawURL == "https://raw.githubusercontent.com/Surfire/Lumen/update-feed/macos-prerelease.json",
+        "Unexpected prereleaseFeedRawURL: \(LauncherUpdater.prereleaseFeedRawURL)"
+    )
+    try propCheck(!LauncherUpdater.defaultMirrorPrefixes.isEmpty, "defaultMirrorPrefixes must be non-empty")
+    for prefix in LauncherUpdater.defaultMirrorPrefixes {
+        try propCheck(prefix.hasPrefix("https://") && prefix.hasSuffix("/"), "Invalid mirror prefix: \(prefix)")
+        let combined = URL(string: prefix + LauncherUpdater.prereleaseFeedRawURL)
+        try propCheck(combined != nil, "Combined prerelease mirror URL must parse: \(prefix)")
+    }
+}
+
 // MARK: - Entry Point
 
 @main
@@ -3257,6 +3301,9 @@ struct SwiftPropertyRunner {
         }
         try runSuite("Settings Catalog Search Parity & Contextual Help Coverage") {
             try testSettingsCatalogSearchAndHelpCoverage()
+        }
+        try runSuite("RDP Clipboard Bridge Guard & Prerelease Mirror Fallback Parity") {
+            try testRdpClipboardGuardAndPrereleaseMirrorParity()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

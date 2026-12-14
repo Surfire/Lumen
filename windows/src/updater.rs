@@ -57,6 +57,10 @@ pub const UPDATE_FEED_CDN_BASES: &[&str] = &[
     "https://cdn.jsdelivr.net/gh/Surfire/Lumen@update-feed/",
 ];
 
+/// Raw GitHub URL base for the signed `update-feed` branch (used behind GitHub mirror prefixes).
+pub const UPDATE_FEED_RAW_GITHUB_BASE: &str =
+    "https://raw.githubusercontent.com/Surfire/Lumen/update-feed/";
+
 /// Embedded ECDSA P-256 public key (65-byte uncompressed X9.63: `0x04 || X(32) || Y(32)`).
 pub const EMBEDDED_UPDATE_PUBKEY_X963: [u8; 65] = [
     0x04, 0x29, 0xf1, 0x7d, 0x5a, 0xb0, 0xa8, 0x30, 0x5a, 0x6d, 0x0f, 0x94, 0x90, 0x27, 0x7f, 0xb0,
@@ -148,6 +152,11 @@ pub fn localize_updater_error(err: &str, is_zh: bool) -> String {
         || lower.contains("cloud placeholder")
     {
         "已拒绝启动符号链接或云端占位安装包".to_string()
+    } else if lower.contains("0x80072efd")
+        || lower.contains("0x80072ee7")
+        || lower.contains("0x80072ee2")
+    {
+        format!("网络连接失败（请检查系统代理或防火墙设置）：{err}")
     } else {
         err.to_string()
     }
@@ -1204,6 +1213,36 @@ where
         }
     }
 
+    // Fall back through verified GitHub mirrors against the signed `update-feed` prerelease feed
+    // (mirroring Stable's resilience while strictly enforcing ECDSA P-256 + pinned release URL).
+    let never_cancel = AtomicBool::new(false);
+    let dynamic_mirrors = fetch_verified_mirrors_with_fetcher(
+        config.cdn_bases,
+        config.pubkey_x963,
+        &never_cancel,
+        &mut fetch_bytes,
+    );
+    let fallback_mirrors: Vec<String> = config
+        .mirror_prefixes
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let active_mirrors = dynamic_mirrors.unwrap_or(fallback_mirrors);
+    let raw_prerelease_url = format!("{UPDATE_FEED_RAW_GITHUB_BASE}windows-prerelease.json");
+    let raw_prerelease_sig_url = format!("{raw_prerelease_url}.sig");
+
+    for mirror in &active_mirrors {
+        let Ok(prefix) = sanitize_mirror_prefix(mirror) else {
+            continue;
+        };
+        let manifest_url = format!("{prefix}{raw_prerelease_url}");
+        let sig_url = format!("{prefix}{raw_prerelease_sig_url}");
+        match try_fetch_signed_manifest(&manifest_url, &sig_url, config, true, &mut fetch_bytes) {
+            Ok(verified) => return Ok(Some(verified)),
+            Err(err) => errors.push(format!("mirror({prefix}): {err:#}")),
+        }
+    }
+
     bail!(
         "all prerelease update sources failed: {}",
         errors.join("; ")
@@ -1839,6 +1878,8 @@ mod tests {
         let err_outcome = UpdateCheckOutcome::Error("manifest sha256 must be 64 hex".to_string());
         assert!(localized_update_status_message(&err_outcome, true).contains("检查更新失败"));
         assert!(localize_updater_error("SHA-256 mismatch for file", true).contains("SHA-256"));
+        let net_zh = localize_updater_error("WinHttpSendRequest failed: 0x80072EFD", true);
+        assert!(net_zh.contains("系统代理") && net_zh.contains("0x80072EFD"));
     }
 
     #[test]
@@ -2475,6 +2516,58 @@ mod tests {
         })
         .expect("empty releases list is valid");
         assert_eq!(none_result, None);
+    }
+
+    #[test]
+    fn fetch_manifest_with_fallback_prerelease_recovers_via_signed_github_mirrors_and_rejects_unpinned()
+     {
+        let cdn_bases = ["https://cdn1.example.com/feed/"];
+        let mirrors = ["https://gh-proxy.org/", "https://ghfast.top/"];
+        let cfg = ManifestFallbackConfig {
+            channel: UpdateChannel::Prerelease,
+            allow_loopback_http: false,
+            direct_stable_url: DEFAULT_UPDATE_FEED_URL,
+            direct_releases_api_url: DEFAULT_RELEASES_API_URL,
+            cdn_bases: &cdn_bases,
+            mirror_prefixes: &mirrors,
+            pubkey_x963: &TEST_P256_PUBKEY_X963,
+            current_version: "1.0.0",
+            current_build: "100",
+            highest_seen_seq: 0,
+        };
+
+        let raw_pre = format!("{UPDATE_FEED_RAW_GITHUB_BASE}windows-prerelease.json");
+        let mirror1_manifest = format!("https://gh-proxy.org/{raw_pre}");
+        let mirror1_sig = format!("{mirror1_manifest}.sig");
+        let mirror2_manifest = format!("https://ghfast.top/{raw_pre}");
+        let mirror2_sig = format!("{mirror2_manifest}.sig");
+
+        // Direct API + CDN all fail with 0x80072EFD; mirror #1 serves signed unpinned URL (rejected!);
+        // mirror #2 serves valid ECDSA P-256 signed prerelease manifest -> recovers cleanly!
+        let mut saw_mirror2 = false;
+        let manifest = fetch_manifest_with_fallback(&cfg, |url, _, _| {
+            if url == DEFAULT_RELEASES_API_URL || url.starts_with("https://cdn1.example.com/feed/")
+            {
+                anyhow::bail!("WinHttpSendRequest failed: 0x80072EFD");
+            } else if url == mirror1_manifest {
+                Ok(TEST_SIGNED_UNPINNED_MANIFEST.to_vec())
+            } else if url == mirror1_sig {
+                Ok(TEST_SIGNED_UNPINNED_SIG_B64.as_bytes().to_vec())
+            } else if url == mirror2_manifest {
+                saw_mirror2 = true;
+                Ok(TEST_SIGNED_PRERELEASE_MANIFEST.to_vec())
+            } else if url == mirror2_sig {
+                Ok(TEST_SIGNED_PRERELEASE_SIG_B64.as_bytes().to_vec())
+            } else {
+                anyhow::bail!("unexpected url: {url}")
+            }
+        })
+        .expect("prerelease should fall back to signed GitHub mirrors when direct API and CDN fail")
+        .expect("prerelease manifest should be Some");
+
+        assert!(saw_mirror2);
+        assert_eq!(manifest.version, "1.3.0-rc.1");
+        assert!(is_pinned_github_releases_url(&manifest.url));
     }
 
     #[test]

@@ -377,6 +377,7 @@ mod tests {
             "\"pick_file_for_diagnosis\"",
             "\"open_data_dir\"",
             "\"set_update_channel\"",
+            "\"copy_text\"",
             "\"save_custom_quicklink\"",
             "\"delete_custom_quicklink\"",
             "\"toggle_custom_quicklink_pin\"",
@@ -413,6 +414,7 @@ mod tests {
             "settings.js must construct DOM safely without innerHTML"
         );
         assert!(SETTINGS_HTML.contains("update-channel-select"));
+        assert!(SETTINGS_HTML.contains("update-copy-error-btn"));
         assert!(SETTINGS_HTML.contains("用爱和"));
         assert!(SETTINGS_HTML.contains("Built with love and"));
         assert!(SETTINGS_HTML.contains("Gemini"));

@@ -14,7 +14,34 @@ final class ClipboardManager: ObservableObject {
         .init("com.apple.is-sensitive"),
         .init("com.agilebits.onepassword"),
     ]
+    /// Remote-clipboard marker set by macOS Universal Clipboard / Handoff.
+    static let remoteClipboardTypes: Set<NSPasteboard.PasteboardType> = [
+        .init("com.apple.is-remote-clipboard"),
+    ]
+    /// Remote-desktop clients whose clipboard providers use lazy/promised network transfer;
+    /// eagerly reading their pasteboard items in background polling can stall RDP/VNC sync.
+    static let remoteDesktopBundleIdentifiers: Set<String> = [
+        "com.microsoft.rdc.macos",
+        "com.microsoft.rdc.osx",
+        "com.microsoft.rdc.osx.beta",
+        "com.microsoft.windowsapp",
+        "com.apple.screensharing",
+    ]
     private static let excludedTypes: Set<NSPasteboard.PasteboardType> = sensitiveClipboardTypes.union([internalType])
+
+    static func shouldSkipBackgroundCapture(
+        types: [NSPasteboard.PasteboardType],
+        frontmostBundleID: String?
+    ) -> Bool {
+        if !excludedTypes.isDisjoint(with: types) || !remoteClipboardTypes.isDisjoint(with: types) {
+            return true
+        }
+        if let bundleID = frontmostBundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           remoteDesktopBundleIdentifiers.contains(bundleID) {
+            return true
+        }
+        return false
+    }
     private static let enabledKey = "clipboard.enabled"
     private static let limitKey = "clipboard.retentionCount"
     private static let thumbnailCacheLimit = 32
@@ -425,13 +452,13 @@ final class ClipboardManager: ObservableObject {
         onPasteboardChanged?(pasteboard)
         imageWork?.cancel()
         // NSPasteboard.types is the union of the types of all items on the board.
-        guard let types = pasteboard.types, Self.excludedTypes.isDisjoint(with: types),
-              pasteboard.changeCount == count else { return nil }
-        let capturedAt = Date.now
-        // macOS doesn't expose the writer on NSPasteboard. The foreground app is a best-effort attribution.
         let source = NSWorkspace.shared.frontmostApplication
         let bundleID = source?.bundleIdentifier
         let appName = source?.localizedName
+        guard let types = pasteboard.types,
+              !Self.shouldSkipBackgroundCapture(types: types, frontmostBundleID: bundleID),
+              pasteboard.changeCount == count else { return nil }
+        let capturedAt = Date.now
         // Copied files win over the icon/preview bitmaps that Finder places beside them.
         if types.contains(.fileURL),
            let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],

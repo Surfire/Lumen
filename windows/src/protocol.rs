@@ -253,6 +253,9 @@ pub enum UiToHost {
         action: String,
         text: String,
     },
+    CopyText {
+        text: String,
+    },
     SetScriptsConfig {
         enabled: bool,
         #[serde(default)]
@@ -2420,6 +2423,7 @@ mod tests {
                 UiToHost::RunAiPrompt { .. } => "run_ai_prompt",
                 UiToHost::CancelAiPrompt => "cancel_ai_prompt",
                 UiToHost::ApplyAiResult { .. } => "apply_ai_result",
+                UiToHost::CopyText { .. } => "copy_text",
                 UiToHost::SetScriptsConfig { .. } => "set_scripts_config",
                 UiToHost::RefreshScripts => "refresh_scripts",
                 UiToHost::OpenDataDir => "open_data_dir",

@@ -4,7 +4,7 @@ use super::*;
 use crate::actions::{RecycleBinOutcome, open_validated_url, perform_deferred_shell_action};
 use crate::agent_window::AgentWindow;
 use crate::clipboard::{
-    CapturedClipboardPayload, capture_clipboard_payload_if_safe, is_current_clipboard_sensitive,
+    CapturedClipboardPayload, ClipboardUpdateCoalescer, capture_clipboard_for_background_update,
     last_internal_clipboard_seq, restore_clipboard_item_with_seq, write_clipboard_text_with_seq,
 };
 use crate::engine::EngineEvent;
@@ -100,6 +100,8 @@ const DEVICE_CHANGE_TIMER_ID: usize = 0x4C56;
 const DEVICE_CHANGE_DEBOUNCE_MS: u32 = 450;
 const IDLE_SUSPEND_TIMER_ID: usize = 0x4C57;
 const IDLE_SUSPEND_DELAY_MS: u32 = 5_000;
+const CLIPBOARD_DEBOUNCE_TIMER_ID: usize = 0x4C58;
+const CLIPBOARD_DEBOUNCE_MS: u32 = 120;
 const WM_APP_TRAY: u32 = WM_APP + 1;
 const WM_APP_WEB_MESSAGE: u32 = WM_APP + 2;
 const WM_APP_ENGINE_EVENT: u32 = WM_APP + 3;
@@ -845,6 +847,7 @@ pub(super) struct ShellRuntime {
     pub(super) last_engine_indexing: Cell<bool>,
     pub(super) last_bookmarks_refresh: Cell<Option<Instant>>,
     pub(super) last_inactive_hide_at: Cell<Option<Instant>>,
+    pub(super) clipboard_coalescer: RefCell<ClipboardUpdateCoalescer>,
     pub(super) last_active_hotkey: Cell<Option<HotKeyConfig>>,
     pub(super) user_data_dir: PathBuf,
     pub(super) dragging_panel: Cell<bool>,
@@ -1611,9 +1614,10 @@ impl ShellRuntime {
         }
     }
 
-    fn handle_clipboard_update(&self) {
+    fn schedule_clipboard_update(&self, hwnd: HWND) {
         let seq = unsafe { GetClipboardSequenceNumber() };
         if last_internal_clipboard_seq() == Some(seq) {
+            self.clipboard_coalescer.borrow_mut().mark_ignored(seq);
             if let Ok(mut core) = self.core.try_borrow_mut() {
                 core.mark_clipboard_self_write(seq, false);
             }
@@ -1630,13 +1634,47 @@ impl ShellRuntime {
         if !clipboard_enabled && !selection_enabled {
             return;
         }
-        let sensitive = is_current_clipboard_sensitive();
-        let payload = if !sensitive && clipboard_enabled {
-            capture_clipboard_payload_if_safe()
-        } else {
-            None
+        if !self.clipboard_coalescer.borrow_mut().on_update(seq) {
+            return;
+        }
+        // Debounce background clipboard inspection so remote-desktop bridges (`rdpclip.exe`)
+        // can complete clipboard synchronization at t=0ms without lock contention.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), CLIPBOARD_DEBOUNCE_TIMER_ID);
+            let _ = SetTimer(
+                Some(hwnd),
+                CLIPBOARD_DEBOUNCE_TIMER_ID,
+                CLIPBOARD_DEBOUNCE_MS,
+                None,
+            );
+        }
+    }
+
+    fn handle_clipboard_update(&self) {
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if last_internal_clipboard_seq() == Some(seq) {
+            self.clipboard_coalescer.borrow_mut().mark_ignored(seq);
+            if let Ok(mut core) = self.core.try_borrow_mut() {
+                core.mark_clipboard_self_write(seq, false);
+            }
+            return;
+        }
+        let Some(seq) = self.clipboard_coalescer.borrow_mut().take_ready(seq) else {
+            return;
         };
-        let source_app = if payload.is_some() {
+        let Ok((clipboard_enabled, selection_enabled)) = self.core.try_borrow().map(|core| {
+            (
+                core.settings().clipboard_enabled,
+                core.settings().selection_enabled,
+            )
+        }) else {
+            return;
+        };
+        if !clipboard_enabled && !selection_enabled {
+            return;
+        }
+        let capture = capture_clipboard_for_background_update(clipboard_enabled, selection_enabled);
+        let source_app = if capture.payload.is_some() {
             foreground_app_name()
         } else {
             None
@@ -1644,9 +1682,9 @@ impl ShellRuntime {
         let Ok(mut core) = self.core.try_borrow_mut() else {
             return;
         };
-        match payload {
+        match capture.payload {
             Some(CapturedClipboardPayload::Text(text)) => {
-                core.record_system_clipboard_change(seq, sensitive, Some(text), source_app);
+                core.record_system_clipboard_change(seq, capture.sensitive, Some(text), source_app);
             }
             Some(CapturedClipboardPayload::Image {
                 png_bytes,
@@ -1654,21 +1692,21 @@ impl ShellRuntime {
             }) => {
                 core.record_system_clipboard_image(
                     seq,
-                    sensitive,
+                    capture.sensitive,
                     png_bytes,
                     thumbnail_data_uri,
                     source_app,
                 );
             }
             Some(CapturedClipboardPayload::Files(paths)) => {
-                core.record_system_clipboard_files(seq, sensitive, paths, source_app);
+                core.record_system_clipboard_files(seq, capture.sensitive, paths, source_app);
             }
             None => {
-                core.record_system_clipboard_change(seq, sensitive, None, None);
+                core.record_system_clipboard_change(seq, capture.sensitive, None, None);
             }
         }
         drop(core);
-        if clipboard_enabled {
+        if clipboard_enabled && !capture.skipped_for_remote_bridge {
             self.push_settings_snapshot();
         }
     }
@@ -3056,6 +3094,8 @@ impl ShellRuntime {
         if let Some(mh) = self.main_hwnd() {
             unsafe {
                 let _ = KillTimer(Some(mh), DEVICE_CHANGE_TIMER_ID);
+                let _ = KillTimer(Some(mh), IDLE_SUSPEND_TIMER_ID);
+                let _ = KillTimer(Some(mh), CLIPBOARD_DEBOUNCE_TIMER_ID);
                 let _ = RemoveClipboardFormatListener(mh);
                 let _ = DestroyWindow(mh);
             }
@@ -3208,6 +3248,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         last_engine_indexing: Cell::new(false),
         last_bookmarks_refresh: Cell::new(None),
         last_inactive_hide_at: Cell::new(None),
+        clipboard_coalescer: RefCell::new(ClipboardUpdateCoalescer::default()),
         last_active_hotkey: Cell::new(None),
         user_data_dir: _user_data_dir_init.clone(),
         dragging_panel: Cell::new(false),
@@ -3504,7 +3545,7 @@ fn handle_main_message(
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {
-            runtime.handle_clipboard_update();
+            runtime.schedule_clipboard_update(hwnd);
             LRESULT(0)
         }
         WM_APP_SHOW_EXISTING => {
@@ -3840,6 +3881,13 @@ fn handle_main_message(
                     let _ = KillTimer(Some(hwnd), DEVICE_CHANGE_TIMER_ID);
                 }
                 runtime.spawn_refresh_external_volumes();
+                return LRESULT(0);
+            }
+            if wparam.0 == CLIPBOARD_DEBOUNCE_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), CLIPBOARD_DEBOUNCE_TIMER_ID);
+                }
+                runtime.handle_clipboard_update();
                 return LRESULT(0);
             }
             if wparam.0 == IDLE_SUSPEND_TIMER_ID {

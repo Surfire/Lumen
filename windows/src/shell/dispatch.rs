@@ -613,6 +613,18 @@ impl HostCore {
                 ]
             }
             UiToHost::ApplyAiResult { action, text } => self.handle_apply_ai_result(&action, text),
+            UiToHost::CopyText { text } => {
+                if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![HostEffect::CopyText {
+                        text,
+                        toast_message: Some(
+                            self.t("已复制到剪贴板", "Copied to clipboard").to_string(),
+                        ),
+                    }]
+                }
+            }
             UiToHost::SetScriptsConfig { enabled, folder } => {
                 {
                     let settings = self.settings_mut();

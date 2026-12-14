@@ -1576,11 +1576,117 @@ pub(crate) fn build_cf_hdrop_bytes(paths: &[String]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Policy decision for handling a background `WM_CLIPBOARDUPDATE` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundClipboardAction {
+    /// Do not call `OpenClipboard` or `GetClipboardData`; only record sequence/lock-free sensitivity.
+    SkipOpenClipboard,
+    /// Clipboard is owned by a remote-desktop bridge (e.g. `rdpclip.exe` / `CLIPBRDWNDCLASS`);
+    /// skip eager background `GetClipboardData` so RDP delayed rendering never deadlocks.
+    SkipRemoteDelayedRender,
+    /// Safe to acquire `OpenClipboard` once and capture clipboard content.
+    CaptureSingleOpen,
+}
+
+/// Returns `true` when the clipboard owner process name or Win32 window class identifies a
+/// remote-desktop / VM clipboard bridge using synchronous delayed rendering.
+pub fn is_remote_clipboard_bridge(
+    owner_process: Option<&str>,
+    owner_window_class: Option<&str>,
+) -> bool {
+    if let Some(cls) = owner_window_class {
+        let lower_cls = cls.trim().to_ascii_lowercase();
+        if lower_cls == "clipbrdwndclass" || lower_cls == "rdpclip" {
+            return true;
+        }
+    }
+    let Some(raw) = owner_process else {
+        return false;
+    };
+    let stem = raw
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
+    let bare = stem.strip_suffix(".exe").unwrap_or(&stem);
+    matches!(
+        bare,
+        "rdpclip"
+            | "mstsc"
+            | "msrdc"
+            | "clipsvr"
+            | "spice-vdagent"
+            | "vmtoolsd"
+            | "vboxtray"
+            | "prl_cc"
+            | "pcoip_client"
+            | "wfica32"
+            | "todesk"
+            | "sunloginclient"
+    )
+}
+
+/// Decides how a background `WM_CLIPBOARDUPDATE` handler should interact with the Windows clipboard.
+pub fn decide_background_clipboard_action(
+    clipboard_enabled: bool,
+    _selection_enabled: bool,
+    lockfree_sensitive: bool,
+    owner_process: Option<&str>,
+    owner_window_class: Option<&str>,
+    _is_remote_session: bool,
+) -> BackgroundClipboardAction {
+    if !clipboard_enabled || lockfree_sensitive {
+        return BackgroundClipboardAction::SkipOpenClipboard;
+    }
+    if is_remote_clipboard_bridge(owner_process, owner_window_class) {
+        return BackgroundClipboardAction::SkipRemoteDelayedRender;
+    }
+    BackgroundClipboardAction::CaptureSingleOpen
+}
+
+/// Coalesces rapid clipboard sequence bursts for debounced background processing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardUpdateCoalescer {
+    pending_seq: Option<u32>,
+    last_processed_seq: Option<u32>,
+}
+
+impl ClipboardUpdateCoalescer {
+    /// Records an incoming `WM_CLIPBOARDUPDATE` sequence number and returns `true` when
+    /// a debounce timer should be (re-)armed.
+    pub fn on_update(&mut self, seq: u32) -> bool {
+        if self.last_processed_seq == Some(seq) {
+            return false;
+        }
+        self.pending_seq = Some(seq);
+        true
+    }
+
+    /// Consumes the latest pending sequence when the debounce timer fires, returning `Some(seq)`
+    /// only if it has not already been processed.
+    pub fn take_ready(&mut self, current_seq: u32) -> Option<u32> {
+        let _ = self.pending_seq.take();
+        if self.last_processed_seq == Some(current_seq) {
+            return None;
+        }
+        self.last_processed_seq = Some(current_seq);
+        Some(current_seq)
+    }
+
+    /// Marks an internal self-write sequence as already handled so no timer/capture runs.
+    pub fn mark_ignored(&mut self, seq: u32) {
+        self.pending_seq = None;
+        self.last_processed_seq = Some(seq);
+    }
+}
+
 #[cfg(windows)]
 mod win32 {
     use super::{
-        ClipboardHistoryItem, MAX_DIB_DIM, MAX_DIB_PIXELS, MAX_IMAGE_PNG_BYTES, PNG_MAGIC,
-        THUMBNAIL_MAX_SIDE, build_cf_hdrop_bytes, default_lumen_data_dir, dib_to_rgba,
+        BackgroundClipboardAction, ClipboardHistoryItem, MAX_DIB_DIM, MAX_DIB_PIXELS,
+        MAX_IMAGE_PNG_BYTES, PNG_MAGIC, THUMBNAIL_MAX_SIDE, build_cf_hdrop_bytes,
+        decide_background_clipboard_action, default_lumen_data_dir, dib_to_rgba,
         encode_png_rgba_capped, make_png_thumbnail_data_uri, parse_cf_hdrop_bytes,
         record_internal_clipboard_seq, rgba_to_dib,
     };
@@ -1591,7 +1697,7 @@ mod win32 {
     use std::os::windows::fs::MetadataExt;
     use std::path::PathBuf;
     use windows::Win32::Foundation::{
-        GlobalFree, HANDLE, HGLOBAL, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+        CloseHandle, GlobalFree, HANDLE, HGLOBAL, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
     };
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
@@ -1602,15 +1708,23 @@ mod win32 {
         CoUninitialize,
     };
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+        RegisterClipboardFormatW, SetClipboardData,
     };
     use windows::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
     use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
     use windows::Win32::UI::Shell::SHCreateMemStream;
-    use windows_core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetSystemMetrics, GetWindowThreadProcessId, SM_REMOTESESSION,
+    };
+    use windows_core::{PCWSTR, PWSTR};
 
     const MAX_READ_UTF16_UNITS: usize = 1024 * 1024;
     const MAX_READ_DIB_BYTES: usize = 64 * 1024 * 1024;
@@ -1808,74 +1922,221 @@ mod win32 {
         Hdrop(Vec<u8>),
     }
 
-    /// Reads `CF_HDROP`, `CF_UNICODETEXT`, registered `"PNG"`, or `CF_DIBV5`/`CF_DIB` from the Windows
-    /// clipboard only after checking `is_sensitive_while_clipboard_open()` and sequence stability.
-    pub fn capture_clipboard_payload_if_safe() -> Option<CapturedClipboardPayload> {
-        let seq_before = unsafe { GetClipboardSequenceNumber() };
-        if unsafe { OpenClipboard(None) }.is_err() {
-            return None;
-        }
-        let guard = ClipboardGuard;
+    /// Result of inspecting the clipboard during a debounced background `WM_CLIPBOARDUPDATE`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct BackgroundClipboardCapture {
+        pub sensitive: bool,
+        pub payload: Option<CapturedClipboardPayload>,
+        pub skipped_for_remote_bridge: bool,
+    }
 
-        if is_sensitive_while_clipboard_open() {
-            return None;
+    struct ProcessHandleGuard(HANDLE);
+
+    impl Drop for ProcessHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn is_current_clipboard_sensitive_lockfree() -> bool {
+        let exclude = register_format("ExcludeClipboardContentFromMonitorProcessing");
+        if is_format_available(exclude) {
+            return true;
+        }
+        let viewer_ignore = register_format("Clipboard Viewer Ignore");
+        is_format_available(viewer_ignore)
+    }
+
+    fn current_clipboard_owner_info() -> (Option<String>, Option<String>) {
+        let Ok(owner_hwnd) = (unsafe { GetClipboardOwner() }) else {
+            return (None, None);
+        };
+        if owner_hwnd.0.is_null() {
+            return (None, None);
         }
 
-        let png_format = register_format("PNG");
-        let raw = if let Some(hdrop) =
-            read_clipboard_hglobal_bytes(u32::from(CF_HDROP.0), MAX_READ_HDROP_BYTES)
-        {
-            Some(RawClipboardCapture::Hdrop(hdrop))
-        } else if let Some(text) = read_clipboard_text_while_open().filter(|s| !s.trim().is_empty())
-        {
-            Some(RawClipboardCapture::Text(text))
-        } else if let Some(png) = (png_format != 0)
-            .then(|| read_clipboard_hglobal_bytes(png_format, MAX_IMAGE_PNG_BYTES))
-            .flatten()
-            .filter(|bytes| bytes.starts_with(PNG_MAGIC))
-        {
-            Some(RawClipboardCapture::Png(png))
-        } else if let Some(dibv5) =
-            read_clipboard_hglobal_bytes(u32::from(CF_DIBV5.0), MAX_READ_DIB_BYTES)
-        {
-            Some(RawClipboardCapture::Dib(dibv5))
+        let mut class_buf = [0u16; 128];
+        let class_len = unsafe { GetClassNameW(owner_hwnd, &mut class_buf) };
+        let owner_class = if class_len > 0 {
+            let s = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
         } else {
-            read_clipboard_hglobal_bytes(u32::from(CF_DIB.0), MAX_READ_DIB_BYTES)
-                .map(RawClipboardCapture::Dib)
+            None
         };
 
-        drop(guard);
-
-        if unsafe { GetClipboardSequenceNumber() } != seq_before {
-            return None;
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(owner_hwnd, Some(&mut pid));
         }
+        let owner_process = if pid != 0
+            && let Ok(handle) =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        {
+            let _guard = ProcessHandleGuard(handle);
+            let mut buf = [0u16; 512];
+            let mut size = buf.len() as u32;
+            if unsafe {
+                QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut size,
+                )
+            }
+            .is_ok()
+            {
+                let path = String::from_utf16_lossy(&buf[..size as usize]);
+                let trimmed = path.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        match raw? {
-            RawClipboardCapture::Text(text) => Some(CapturedClipboardPayload::Text(text)),
-            RawClipboardCapture::Hdrop(bytes) => {
-                parse_cf_hdrop_bytes(&bytes).map(CapturedClipboardPayload::Files)
-            }
-            RawClipboardCapture::Png(png_bytes) => {
-                let thumbnail_data_uri =
-                    decode_png_to_rgba_wic(&png_bytes)
-                        .ok()
-                        .and_then(|(width, height, rgba)| {
-                            make_png_thumbnail_data_uri(width, height, &rgba, THUMBNAIL_MAX_SIDE)
-                        });
-                Some(CapturedClipboardPayload::Image {
-                    png_bytes,
-                    thumbnail_data_uri,
-                })
-            }
-            RawClipboardCapture::Dib(dib) => {
-                let (width, height, rgba) = dib_to_rgba(&dib)?;
-                let png_bytes = encode_png_rgba_capped(width, height, &rgba, MAX_IMAGE_PNG_BYTES)?;
-                let thumbnail_data_uri =
-                    make_png_thumbnail_data_uri(width, height, &rgba, THUMBNAIL_MAX_SIDE);
-                Some(CapturedClipboardPayload::Image {
-                    png_bytes,
-                    thumbnail_data_uri,
-                })
+        (owner_process, owner_class)
+    }
+
+    /// Inspects and optionally captures the clipboard for a debounced background `WM_CLIPBOARDUPDATE`:
+    /// - Performs zero `OpenClipboard` calls when `clipboard_enabled == false`, lock-free sensitive
+    ///   markers are present, or the clipboard is owned by a remote desktop bridge (`rdpclip.exe`).
+    /// - Acquires `OpenClipboard` at most once when capturing, checking `CanIncludeInClipboardHistory`
+    ///   and reading payload inside the same short critical section.
+    pub fn capture_clipboard_for_background_update(
+        clipboard_enabled: bool,
+        selection_enabled: bool,
+    ) -> BackgroundClipboardCapture {
+        let lockfree_sensitive = is_current_clipboard_sensitive_lockfree();
+        let (owner_process, owner_class) = if clipboard_enabled && !lockfree_sensitive {
+            current_clipboard_owner_info()
+        } else {
+            (None, None)
+        };
+        let is_remote_session = unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 };
+
+        match decide_background_clipboard_action(
+            clipboard_enabled,
+            selection_enabled,
+            lockfree_sensitive,
+            owner_process.as_deref(),
+            owner_class.as_deref(),
+            is_remote_session,
+        ) {
+            BackgroundClipboardAction::SkipOpenClipboard => BackgroundClipboardCapture {
+                sensitive: lockfree_sensitive,
+                payload: None,
+                skipped_for_remote_bridge: false,
+            },
+            BackgroundClipboardAction::SkipRemoteDelayedRender => BackgroundClipboardCapture {
+                sensitive: false,
+                payload: None,
+                skipped_for_remote_bridge: true,
+            },
+            BackgroundClipboardAction::CaptureSingleOpen => {
+                let seq_before = unsafe { GetClipboardSequenceNumber() };
+                if unsafe { OpenClipboard(None) }.is_err() {
+                    return BackgroundClipboardCapture {
+                        sensitive: false,
+                        payload: None,
+                        skipped_for_remote_bridge: false,
+                    };
+                }
+                let guard = ClipboardGuard;
+
+                if is_sensitive_while_clipboard_open() {
+                    return BackgroundClipboardCapture {
+                        sensitive: true,
+                        payload: None,
+                        skipped_for_remote_bridge: false,
+                    };
+                }
+
+                let png_format = register_format("PNG");
+                let raw = if let Some(hdrop) =
+                    read_clipboard_hglobal_bytes(u32::from(CF_HDROP.0), MAX_READ_HDROP_BYTES)
+                {
+                    Some(RawClipboardCapture::Hdrop(hdrop))
+                } else if let Some(text) =
+                    read_clipboard_text_while_open().filter(|s| !s.trim().is_empty())
+                {
+                    Some(RawClipboardCapture::Text(text))
+                } else if let Some(png) = (png_format != 0)
+                    .then(|| read_clipboard_hglobal_bytes(png_format, MAX_IMAGE_PNG_BYTES))
+                    .flatten()
+                    .filter(|bytes| bytes.starts_with(PNG_MAGIC))
+                {
+                    Some(RawClipboardCapture::Png(png))
+                } else if let Some(dibv5) =
+                    read_clipboard_hglobal_bytes(u32::from(CF_DIBV5.0), MAX_READ_DIB_BYTES)
+                {
+                    Some(RawClipboardCapture::Dib(dibv5))
+                } else {
+                    read_clipboard_hglobal_bytes(u32::from(CF_DIB.0), MAX_READ_DIB_BYTES)
+                        .map(RawClipboardCapture::Dib)
+                };
+
+                drop(guard);
+
+                if unsafe { GetClipboardSequenceNumber() } != seq_before {
+                    return BackgroundClipboardCapture {
+                        sensitive: false,
+                        payload: None,
+                        skipped_for_remote_bridge: false,
+                    };
+                }
+
+                let payload = match raw {
+                    Some(RawClipboardCapture::Text(text)) => {
+                        Some(CapturedClipboardPayload::Text(text))
+                    }
+                    Some(RawClipboardCapture::Hdrop(bytes)) => {
+                        parse_cf_hdrop_bytes(&bytes).map(CapturedClipboardPayload::Files)
+                    }
+                    Some(RawClipboardCapture::Png(png_bytes)) => {
+                        let thumbnail_data_uri = decode_png_to_rgba_wic(&png_bytes).ok().and_then(
+                            |(width, height, rgba)| {
+                                make_png_thumbnail_data_uri(
+                                    width,
+                                    height,
+                                    &rgba,
+                                    THUMBNAIL_MAX_SIDE,
+                                )
+                            },
+                        );
+                        Some(CapturedClipboardPayload::Image {
+                            png_bytes,
+                            thumbnail_data_uri,
+                        })
+                    }
+                    Some(RawClipboardCapture::Dib(dib)) => {
+                        dib_to_rgba(&dib).and_then(|(width, height, rgba)| {
+                            let png_bytes =
+                                encode_png_rgba_capped(width, height, &rgba, MAX_IMAGE_PNG_BYTES)?;
+                            let thumbnail_data_uri = make_png_thumbnail_data_uri(
+                                width,
+                                height,
+                                &rgba,
+                                THUMBNAIL_MAX_SIDE,
+                            );
+                            Some(CapturedClipboardPayload::Image {
+                                png_bytes,
+                                thumbnail_data_uri,
+                            })
+                        })
+                    }
+                    None => None,
+                };
+                BackgroundClipboardCapture {
+                    sensitive: false,
+                    payload,
+                    skipped_for_remote_bridge: false,
+                }
             }
         }
     }
@@ -2067,8 +2328,9 @@ mod win32 {
 
 #[cfg(windows)]
 pub use win32::{
-    CapturedClipboardPayload, capture_clipboard_payload_if_safe, is_current_clipboard_sensitive,
-    read_clipboard_text_if_safe, restore_clipboard_item_with_seq, write_clipboard_text_with_seq,
+    BackgroundClipboardCapture, CapturedClipboardPayload, capture_clipboard_for_background_update,
+    is_current_clipboard_sensitive, read_clipboard_text_if_safe, restore_clipboard_item_with_seq,
+    write_clipboard_text_with_seq,
 };
 
 #[cfg(test)]
@@ -2716,5 +2978,100 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(store_path.parent().unwrap());
+    }
+
+    #[test]
+    fn background_clipboard_policy_skips_open_when_disabled_or_sensitive_or_rdp_bridge() {
+        // 1. Clipboard history disabled (even with selection_enabled=true) -> NEVER calls OpenClipboard!
+        assert_eq!(
+            decide_background_clipboard_action(
+                false,
+                true,
+                false,
+                Some(r"C:\Windows\System32\notepad.exe"),
+                Some("Notepad"),
+                false
+            ),
+            BackgroundClipboardAction::SkipOpenClipboard
+        );
+
+        // 2. Lock-free sensitive marker present -> NEVER calls OpenClipboard!
+        assert_eq!(
+            decide_background_clipboard_action(
+                true,
+                true,
+                true,
+                Some(r"C:\Program Files\1Password\1Password.exe"),
+                None,
+                false
+            ),
+            BackgroundClipboardAction::SkipOpenClipboard
+        );
+
+        // 3. RDP / VM clipboard bridges (by executable name OR CLIPBRDWNDCLASS across elevation) -> skip delayed rendering!
+        for proc_name in [
+            r"C:\Windows\System32\rdpclip.exe",
+            "RDPCLIP.EXE",
+            r"C:\Program Files\VMware\VMware Tools\vmtoolsd.exe",
+            "spice-vdagent.exe",
+            "VBoxTray.exe",
+        ] {
+            assert!(
+                is_remote_clipboard_bridge(Some(proc_name), None),
+                "expected remote bridge detection for {proc_name}"
+            );
+            assert_eq!(
+                decide_background_clipboard_action(true, true, false, Some(proc_name), None, true),
+                BackgroundClipboardAction::SkipRemoteDelayedRender
+            );
+        }
+        assert_eq!(
+            decide_background_clipboard_action(
+                true,
+                true,
+                false,
+                None,
+                Some("CLIPBRDWNDCLASS"),
+                true
+            ),
+            BackgroundClipboardAction::SkipRemoteDelayedRender
+        );
+
+        // 4. Local app copy with clipboard history enabled -> single OpenClipboard capture.
+        assert_eq!(
+            decide_background_clipboard_action(
+                true,
+                true,
+                false,
+                Some(r"C:\Windows\System32\notepad.exe"),
+                Some("Notepad"),
+                true
+            ),
+            BackgroundClipboardAction::CaptureSingleOpen
+        );
+    }
+
+    #[test]
+    fn clipboard_update_coalescer_collapses_bursts_and_ignores_self_writes() {
+        let mut coalescer = ClipboardUpdateCoalescer::default();
+
+        // Rapid burst (seq 10, 11, 12) arms timer and coalesces down to a single ready tick at seq 12.
+        assert!(coalescer.on_update(10));
+        assert!(coalescer.on_update(11));
+        assert!(coalescer.on_update(12));
+        assert_eq!(coalescer.take_ready(12), Some(12));
+
+        // Duplicate notification or duplicate timer tick for seq 12 is ignored.
+        assert!(!coalescer.on_update(12));
+        assert_eq!(coalescer.take_ready(12), None);
+
+        // Internal self-write (seq 13) clears pending work and suppresses subsequent timer ticks.
+        coalescer.mark_ignored(13);
+        assert!(!coalescer.on_update(13));
+        assert_eq!(coalescer.take_ready(13), None);
+
+        // Next external copy (seq 14) arms cleanly.
+        assert!(coalescer.on_update(14));
+        assert_eq!(coalescer.take_ready(14), Some(14));
     }
 }

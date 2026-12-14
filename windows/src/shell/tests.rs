@@ -5050,3 +5050,133 @@ fn move_selection_wraps_single_steps_and_clamps_page_steps() {
     let _ = core.handle_ui_message(UiToHost::MoveSelection { delta: -1_000_000 });
     assert_eq!(core.selected_index, 0);
 }
+
+#[test]
+fn user_flow_copy_text_lane2_rerank_pinning_and_settings_snapshot_completeness() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let root = temp.0.as_path();
+    let file_a = root.join("plan-a.txt");
+    let file_b = root.join("plan-b.txt");
+    let file_c = root.join("plan-c.txt");
+    fs::write(&file_a, "alpha").unwrap();
+    fs::write(&file_b, "beta").unwrap();
+    fs::write(&file_c, "gamma").unwrap();
+
+    let mut core = make_host_core(root);
+
+    // 1. CopyText IPC (used by Settings "Copy Error") emits HostEffect::CopyText with localized toast,
+    //    and empty payload is a safe no-op.
+    assert!(
+        core.handle_ui_message(UiToHost::CopyText {
+            text: String::new(),
+        })
+        .is_empty()
+    );
+    let copy_effs = core.handle_ui_message(UiToHost::CopyText {
+        text: "WinHttpSendRequest failed: 0x80072EFD".to_string(),
+    });
+    assert!(copy_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText { text, toast_message: Some(_) }
+            if text == "WinHttpSendRequest failed: 0x80072EFD"
+    )));
+
+    // 2. Lane-2 async re-ranking keeps user-navigated selection pinned to the same row ID
+    //    and enforces expected_id consistency on Enter activation.
+    let row = |id: &str, title: &str, p: &Path| ResultRow {
+        id: id.to_string(),
+        title: title.to_string(),
+        subtitle: root.display().to_string(),
+        path: Some(p.display().to_string()),
+        kind: ResultKind::File,
+        category_badge: Some("File".to_string()),
+        availability: Some("local".to_string()),
+        icon_data_uri: None,
+        symbol: Some("file".to_string()),
+        snippet: None,
+        pdf_page: None,
+        has_preview: true,
+        highlight_ranges: Vec::new(),
+    };
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "plan".to_string(),
+        scope_stack: Vec::new(),
+        mode: None,
+        query_gen: 1,
+    });
+    let search_gen = core.search_gen_handle().load(Ordering::Acquire);
+    let row_a = row("id:a", "plan-a.txt", &file_a);
+    let row_b = row("id:b", "plan-b.txt", &file_b);
+    let row_c = row("id:c", "plan-c.txt", &file_c);
+    let _ = core.handle_search_worker_event(SearchWorkerEvent::ResultsReady {
+        generation: search_gen,
+        rows: vec![row_a.clone(), row_b.clone(), row_c.clone()],
+        diagnostic: None,
+    });
+    assert_eq!(core.selected_index, 0);
+
+    // User presses ArrowDown once to select row_b (index 1).
+    let _ = core.handle_ui_message(UiToHost::MoveSelection { delta: 1 });
+    assert_eq!(core.selected_index, 1);
+    assert_eq!(core.results[core.selected_index].id, "id:b");
+
+    // Late Lane-2 results insert two higher-scored hits above row_a, moving row_b from index 1 -> 3!
+    let row_d = row("id:d", "plan-d-body.txt", &file_a);
+    let row_e = row("id:e", "plan-e-body.txt", &file_c);
+    let _ = core.handle_search_worker_event(SearchWorkerEvent::ResultsReady {
+        generation: search_gen,
+        rows: vec![row_d, row_e, row_a, row_b, row_c],
+        diagnostic: None,
+    });
+    assert_eq!(
+        core.selected_index, 3,
+        "Lane-2 re-ranking must keep selection pinned to id:b at its relocated index 3"
+    );
+    assert_eq!(core.results[core.selected_index].id, "id:b");
+
+    // Vanished expected_id is safely rejected; stale index 1 with matching expected_id: "id:b"
+    // automatically relocates to index 3 and activates file_b instead of row_e!
+    let vanished_act = core.handle_ui_message(UiToHost::Activate {
+        index: 3,
+        alternate: false,
+        expected_id: Some("id:vanished".to_string()),
+        results_gen: None,
+    });
+    assert!(
+        vanished_act.is_empty(),
+        "vanished expected_id must never activate a wrong row"
+    );
+    let relocated_act = core.handle_ui_message(UiToHost::Activate {
+        index: 1,
+        alternate: false,
+        expected_id: Some("id:b".to_string()),
+        results_gen: None,
+    });
+    let relocated_debug = format!("{relocated_act:?}");
+    assert!(
+        relocated_debug.contains("plan-b.txt") && !relocated_debug.contains("plan-c.txt"),
+        "matching expected_id must relocate from stale index 1 to index 3 and open plan-b.txt, got: {relocated_debug}"
+    );
+
+    // 3. SettingsSnapshot completeness contract: catalog + keybindings (Windows F4 default for floating preview).
+    let snap = core.settings_snapshot();
+    let catalog = snap
+        .settings_catalog
+        .as_ref()
+        .expect("settings_catalog must be populated");
+    assert!(
+        catalog.items.len() >= 18,
+        "settings_catalog.items must be populated"
+    );
+    assert!(
+        catalog.help.len() >= 14,
+        "settings_catalog.help must be populated"
+    );
+    let floating = snap
+        .keybindings
+        .iter()
+        .find(|k| k.action_id == "panel.toggle_floating_preview")
+        .expect("settings snapshot must include panel.toggle_floating_preview");
+    assert_eq!(floating.current_canonical.as_deref(), Some("F4"));
+    assert!(!floating.is_customized);
+}

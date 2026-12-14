@@ -1,0 +1,968 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../../..");
+const UI_DIR = path.resolve(__dirname, "..");
+
+const VOID_TAGS = new Set([
+  "AREA",
+  "BASE",
+  "BR",
+  "COL",
+  "EMBED",
+  "HR",
+  "IMG",
+  "INPUT",
+  "LINK",
+  "META",
+  "PARAM",
+  "SOURCE",
+  "TRACK",
+  "WBR",
+]);
+
+function createClassList(onChange) {
+  const set = new Set();
+  return {
+    add(...names) {
+      for (const n of names) if (n) set.add(String(n));
+      onChange?.();
+    },
+    remove(...names) {
+      for (const n of names) set.delete(String(n));
+      onChange?.();
+    },
+    toggle(name, force) {
+      const key = String(name);
+      let next;
+      if (force === undefined) {
+        if (set.has(key)) {
+          set.delete(key);
+          next = false;
+        } else {
+          set.add(key);
+          next = true;
+        }
+      } else if (force) {
+        set.add(key);
+        next = true;
+      } else {
+        set.delete(key);
+        next = false;
+      }
+      onChange?.();
+      return next;
+    },
+    contains(name) {
+      return set.has(String(name));
+    },
+    get _set() {
+      return set;
+    },
+    toString() {
+      return Array.from(set).join(" ");
+    },
+  };
+}
+
+function decodeHtmlEntities(raw) {
+  return String(raw)
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function dataAttrToCamel(name) {
+  return name
+    .slice(5)
+    .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+function matchesSimpleSelector(el, part) {
+  if (!el || el.nodeType !== 1) return false;
+  let rest = part.trim();
+  if (!rest) return false;
+
+  // Match optional leading tag name
+  const tagMatch = rest.match(/^[a-zA-Z][a-zA-Z0-9-]*/);
+  if (tagMatch) {
+    if (el.tagName !== tagMatch[0].toUpperCase()) return false;
+    rest = rest.slice(tagMatch[0].length);
+  }
+
+  // Match remaining #id, .class, [attr] / [attr="val"] tokens
+  const tokenRe = /(#[a-zA-Z0-9_-]+)|(\.[a-zA-Z0-9_-]+)|(\[([^\]]+)\])/g;
+  let consumed = 0;
+  let m;
+  while ((m = tokenRe.exec(rest)) !== null) {
+    if (m.index !== consumed) return false;
+    consumed = tokenRe.lastIndex;
+    if (m[1]) {
+      if (el.id !== m[1].slice(1)) return false;
+    } else if (m[2]) {
+      if (!el.classList.contains(m[2].slice(1))) return false;
+    } else if (m[4]) {
+      const expr = m[4].trim();
+      const eq = expr.indexOf("=");
+      if (eq < 0) {
+        if (!el.hasAttribute(expr)) return false;
+      } else {
+        const attrName = expr.slice(0, eq).trim();
+        const expected = expr
+          .slice(eq + 1)
+          .trim()
+          .replace(/^["']|["']$/g, "");
+        if (el.getAttribute(attrName) !== expected) return false;
+      }
+    }
+  }
+  return consumed === rest.length;
+}
+
+function matchesSelector(el, selector) {
+  const groups = String(selector || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const group of groups) {
+    // Support simple descendant selectors like ".tab-panel.active" or "section .foo"
+    const chain = group.split(/\s+/).filter(Boolean);
+    if (chain.length === 1) {
+      if (matchesSimpleSelector(el, chain[0])) return true;
+    } else if (chain.length > 1) {
+      if (!matchesSimpleSelector(el, chain[chain.length - 1])) continue;
+      let cur = el.parentNode;
+      let idx = chain.length - 2;
+      while (cur && idx >= 0) {
+        if (matchesSimpleSelector(cur, chain[idx])) idx -= 1;
+        cur = cur.parentNode;
+      }
+      if (idx < 0) return true;
+    }
+  }
+  return false;
+}
+
+function createFakeNode(tagName, ownerDoc) {
+  const listeners = new Map();
+  const attrs = new Map();
+  const style = {};
+  const node = {
+    nodeType: tagName === "#text" ? 3 : tagName === "#fragment" ? 11 : 1,
+    tagName: String(tagName || "DIV").toUpperCase(),
+    id: "",
+    dataset: {},
+    style,
+    hidden: false,
+    disabled: false,
+    checked: false,
+    open: false,
+    value: "",
+    title: "",
+    placeholder: "",
+    type: "",
+    name: "",
+    src: "",
+    href: "",
+    lang: "",
+    selectionStart: 0,
+    selectionEnd: 0,
+    scrollTop: 0,
+    scrollLeft: 0,
+    scrollWidth: 0,
+    scrollHeight: 0,
+    clientHeight: 600,
+    offsetHeight: 36,
+    parentNode: null,
+    childNodes: [],
+    _text: "",
+    _focusedCount: 0,
+    _scrolledCount: 0,
+    classList: createClassList(),
+    get className() {
+      return this.classList.toString();
+    },
+    set className(val) {
+      this.classList._set.clear();
+      for (const part of String(val || "").split(/\s+/)) {
+        if (part) this.classList.add(part);
+      }
+    },
+    get firstChild() {
+      return this.childNodes[0] || null;
+    },
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] || null;
+    },
+    get children() {
+      return this.childNodes.filter((c) => c.nodeType === 1);
+    },
+    get options() {
+      return this.querySelectorAll("option");
+    },
+    get textContent() {
+      if (this.nodeType === 3) return this._text;
+      if (this.childNodes.length === 0) return this._text;
+      return this.childNodes.map((c) => c.textContent).join("");
+    },
+    set textContent(val) {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      this._text = String(val ?? "");
+    },
+    get nodeValue() {
+      return this._text;
+    },
+    set nodeValue(val) {
+      this._text = String(val ?? "");
+    },
+    appendChild(child) {
+      if (!child) return child;
+      if (child.nodeType === 11) {
+        const moved = child.childNodes.slice();
+        child.childNodes = [];
+        for (const c of moved) {
+          c.parentNode = this;
+          this.childNodes.push(c);
+        }
+        return child;
+      }
+      if (child.parentNode && typeof child.remove === "function") {
+        child.remove();
+      }
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (!ref) return this.appendChild(child);
+      const idx = this.childNodes.indexOf(ref);
+      if (idx < 0) return this.appendChild(child);
+      if (child.parentNode && typeof child.remove === "function") {
+        child.remove();
+      }
+      child.parentNode = this;
+      this.childNodes.splice(idx, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    },
+    remove() {
+      if (!this.parentNode) return;
+      this.parentNode.removeChild(this);
+    },
+    replaceChildren(...nodes) {
+      this.textContent = "";
+      for (const n of nodes) this.appendChild(n);
+    },
+    setAttribute(k, v) {
+      const key = String(k);
+      const val = String(v);
+      attrs.set(key, val);
+      if (key === "class") this.className = val;
+      else if (key === "id") {
+        this.id = val;
+        if (ownerDoc && val) ownerDoc._byId.set(val, this);
+      } else if (key === "hidden") this.hidden = true;
+      else if (key === "disabled") this.disabled = true;
+      else if (key === "checked") this.checked = true;
+      else if (key === "open") this.open = true;
+      else if (key === "value") this.value = val;
+      else if (key === "title") this.title = val;
+      else if (key === "placeholder") this.placeholder = val;
+      else if (key === "type") this.type = val;
+      else if (key === "name") this.name = val;
+      else if (key.startsWith("data-")) {
+        this.dataset[dataAttrToCamel(key)] = val;
+      }
+    },
+    getAttribute(k) {
+      const key = String(k);
+      if (key === "class") return this.className;
+      if (key === "id") return this.id || null;
+      return attrs.has(key) ? attrs.get(key) : null;
+    },
+    removeAttribute(k) {
+      const key = String(k);
+      attrs.delete(key);
+      if (key === "hidden") this.hidden = false;
+      if (key === "disabled") this.disabled = false;
+      if (key === "open") this.open = false;
+    },
+    hasAttribute(k) {
+      return attrs.has(String(k));
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(event) {
+      const ev = Object.assign(
+        {
+          preventDefault() {},
+          stopPropagation() {},
+          target: this,
+          currentTarget: this,
+        },
+        event || {}
+      );
+      let stopped = false;
+      const origStop = ev.stopPropagation;
+      ev.stopPropagation = () => {
+        stopped = true;
+        origStop.call(ev);
+      };
+      let cur = this;
+      while (cur) {
+        ev.currentTarget = cur;
+        const list = (cur._listeners.get(ev.type) || []).slice();
+        for (const fn of list) fn.call(cur, ev);
+        if (stopped || !ev.bubbles) break;
+        cur = cur.parentNode;
+      }
+      return true;
+    },
+    click() {
+      this.dispatchEvent({ type: "click", bubbles: true });
+    },
+    focus() {
+      this._focusedCount += 1;
+      if (ownerDoc) ownerDoc.activeElement = this;
+    },
+    blur() {
+      if (ownerDoc && ownerDoc.activeElement === this) {
+        ownerDoc.activeElement = null;
+      }
+    },
+    select() {},
+    scrollIntoView() {
+      this._scrolledCount += 1;
+    },
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+    getBoundingClientRect() {
+      return { top: 80, left: 260, right: 280, bottom: 100, width: 20, height: 20 };
+    },
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (matchesSelector(cur, selector)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
+    querySelector(selector) {
+      return this.querySelectorAll(selector)[0] || null;
+    },
+    querySelectorAll(selector) {
+      const matches = [];
+      const visit = (cur) => {
+        for (const child of cur.childNodes) {
+          if (child.nodeType === 1) {
+            if (matchesSelector(child, selector)) matches.push(child);
+            visit(child);
+          }
+        }
+      };
+      visit(this);
+      return matches;
+    },
+    _listeners: listeners,
+  };
+  return node;
+}
+
+/**
+ * Parses the real `windows/ui/settings.html` body into our lightweight DOM tree
+ * so `settings.js` runs against genuine markup, IDs, data-i18n attributes, and `.help-btn` nodes.
+ */
+function parseHtmlIntoBody(html, body, ownerDoc) {
+  const bodyMatch = html.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+  const content = (bodyMatch ? bodyMatch[1] : html)
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<script[\s\S]*?<\/script>/gi, "");
+
+  const stack = [body];
+  const tokenRe = /<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>|<([a-zA-Z][a-zA-Z0-9-]*)([^>]*?)(\/?)>|([^<]+)/g;
+  let m;
+  while ((m = tokenRe.exec(content)) !== null) {
+    if (m[1]) {
+      const closing = m[1].toUpperCase();
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i].tagName === closing) {
+          stack.length = i;
+          break;
+        }
+      }
+    } else if (m[2]) {
+      const tag = m[2].toUpperCase();
+      const attrRaw = m[3] || "";
+      const selfClosing = m[4] === "/" || VOID_TAGS.has(tag);
+      const el = createFakeNode(tag, ownerDoc);
+      const attrRe = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      let am;
+      while ((am = attrRe.exec(attrRaw)) !== null) {
+        const attrName = am[1];
+        const attrVal = am[2] ?? am[3] ?? am[4] ?? "";
+        el.setAttribute(attrName, decodeHtmlEntities(attrVal));
+      }
+      stack[stack.length - 1].appendChild(el);
+      if (!selfClosing) {
+        stack.push(el);
+      }
+    } else if (m[5]) {
+      const text = decodeHtmlEntities(m[5]);
+      if (text.trim().length > 0) {
+        const tn = createFakeNode("#text", ownerDoc);
+        tn._text = text;
+        stack[stack.length - 1].appendChild(tn);
+      }
+    }
+  }
+}
+
+function bootRealSettingsApp({ hash = "", language = "zh-CN" } = {}) {
+  const byId = new Map();
+  const postedMessages = [];
+  const webviewListeners = [];
+  const windowListeners = new Map();
+
+  const document = {
+    _byId: byId,
+    documentElement: null,
+    head: null,
+    body: null,
+    activeElement: null,
+    getElementById(id) {
+      return byId.get(id) || null;
+    },
+    createElement(tag) {
+      return createFakeNode(tag, document);
+    },
+    createElementNS(_ns, tag) {
+      return createFakeNode(tag, document);
+    },
+    createTextNode(text) {
+      const n = createFakeNode("#text", document);
+      n._text = String(text ?? "");
+      return n;
+    },
+    createDocumentFragment() {
+      return createFakeNode("#fragment", document);
+    },
+    querySelector(sel) {
+      if (sel.startsWith("#") && !/[\s.\[]/.test(sel.slice(1))) {
+        return this.getElementById(sel.slice(1));
+      }
+      return this.body.querySelector(sel);
+    },
+    querySelectorAll(sel) {
+      return this.body.querySelectorAll(sel);
+    },
+    addEventListener(type, fn) {
+      this.documentElement.addEventListener(type, fn);
+    },
+    removeEventListener(type, fn) {
+      this.documentElement.removeEventListener(type, fn);
+    },
+    dispatchEvent(ev) {
+      return this.documentElement.dispatchEvent(ev);
+    },
+  };
+
+  document.documentElement = createFakeNode("HTML", document);
+  document.head = createFakeNode("HEAD", document);
+  document.body = createFakeNode("BODY", document);
+  document.documentElement.appendChild(document.head);
+  document.documentElement.appendChild(document.body);
+
+  const html = fs.readFileSync(path.join(UI_DIR, "settings.html"), "utf8");
+  parseHtmlIntoBody(html, document.body, document);
+
+  const locales = {
+    en: JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "locales/en.json"), "utf8")),
+    "zh-Hans": JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "locales/zh-Hans.json"), "utf8")),
+  };
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    JSON,
+    Map,
+    Set,
+    WeakMap,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Promise,
+    Error,
+    TypeError,
+    URL,
+    encodeURIComponent,
+    decodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    innerWidth: 960,
+    innerHeight: 720,
+    document,
+    navigator: {
+      language,
+      clipboard: { writeText: async () => {} },
+    },
+    location: { hash, href: "https://lumen-local.invalid/settings.html" + hash },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    requestAnimationFrame: (cb) => cb(Date.now()),
+    cancelAnimationFrame: () => {},
+    chrome: {
+      webview: {
+        postMessage(msg) {
+          postedMessages.push(JSON.parse(JSON.stringify(msg)));
+        },
+        addEventListener(type, fn) {
+          if (type === "message") webviewListeners.push(fn);
+        },
+      },
+    },
+    __LUMEN_LOCALES__: locales,
+    __LUMEN_TEST__: {},
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) windowListeners.set(type, []);
+      windowListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = windowListeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  const ctx = vm.createContext(sandbox);
+  for (const relPath of ["i18n.js", "keybindings.js", "settings-assist.js", "settings.js"]) {
+    const full = path.join(UI_DIR, relPath);
+    vm.runInContext(fs.readFileSync(full, "utf8"), ctx, { filename: full });
+  }
+
+  // Trigger real DOMContentLoaded boot sequence.
+  document.dispatchEvent({ type: "DOMContentLoaded", bubbles: false });
+
+  function sendHost(msg) {
+    for (const fn of webviewListeners) {
+      fn({ data: msg });
+    }
+  }
+
+  return {
+    settings: sandbox.window.__LUMEN_TEST__.settings,
+    window: sandbox.window,
+    document,
+    postedMessages,
+    sendHost,
+  };
+}
+
+function makeBaseSnapshot(overrides = {}) {
+  return Object.assign(
+    {
+      app_version: "0.12.1-rc.1",
+      app_build: "79",
+      theme_mode: "system",
+      dark_mode: false,
+      locale: "zh-Hans",
+      default_file_action: "open",
+      show_recent_files: true,
+      launch_at_login: false,
+      selection_enabled: true,
+      clipboard_enabled: false,
+      clipboard_limit: 50,
+      clipboard_count: 0,
+      clipboard_items: [],
+      bookmarks_enabled: true,
+      currency_auto_refresh: true,
+      currency_source: "bundled",
+      currency_updated_at: null,
+      currency_pair_count: 20,
+      hotkey_status: { active: true, shortcut: "Alt+Space", conflict: null },
+      keybindings: [
+        {
+          action_id: "panel.toggle_floating_preview",
+          category: "preview_actions",
+          current_canonical: null,
+          current_label: null,
+          current_keycaps: [],
+          default_canonical: "F4",
+          is_customized: true,
+        },
+        {
+          action_id: "panel.toggle_context_menu",
+          category: "preview_actions",
+          current_canonical: "Ctrl+K",
+          current_label: "Ctrl+K",
+          current_keycaps: ["Ctrl", "K"],
+          default_canonical: "Ctrl+K",
+          is_customized: false,
+        },
+        {
+          action_id: "panel.copy_path",
+          category: "copy_clipboard",
+          current_canonical: "Ctrl+Alt+C",
+          current_label: "Ctrl+Alt+C",
+          current_keycaps: ["Ctrl", "Alt", "C"],
+          default_canonical: "Ctrl+Alt+C",
+          is_customized: false,
+        },
+        {
+          action_id: "panel.copy_name",
+          category: "copy_clipboard",
+          current_canonical: "Ctrl+Shift+C",
+          current_label: "Ctrl+Shift+C",
+          current_keycaps: ["Ctrl", "Shift", "C"],
+          default_canonical: "Ctrl+Shift+C",
+          is_customized: false,
+        },
+      ],
+      keybinding_conflict: null,
+      keybinding_external_conflicts: {},
+      settings_catalog: {
+        items: [
+          {
+            id: "general.panel_keybindings",
+            tab: "general",
+            anchor_id: "settings-sec-keybindings",
+            expand_target: "panel_keybindings",
+            title_zh: "自定义面板快捷键",
+            title_en: "Customize Panel Shortcuts",
+            summary_zh: "自定义悬浮预览、动作菜单、复制路径快捷键",
+            summary_en: "Customize preview, actions, and copy shortcuts",
+            keywords: ["kjj", "keybindings", "快捷键"],
+          },
+          {
+            id: "about.updates",
+            tab: "about",
+            anchor_id: "settings-sec-updates",
+            expand_target: null,
+            title_zh: "软件更新与通道",
+            title_en: "Software Updates & Channel",
+            summary_zh: "检查正式版或 RC 测试版更新",
+            summary_en: "Check stable or RC prerelease updates",
+            keywords: ["update", "rc", "更新"],
+          },
+        ],
+        help: [
+          {
+            id: "help.shortcuts",
+            title_zh: "快捷键分层规则",
+            title_en: "Shortcut Safety Tiers",
+            body_zh: "面板快捷键仅在 Lumen 聚焦时生效。",
+            body_en: "Panel shortcuts apply only while Lumen is focused.",
+            tip_zh: "支持外部冲突检测。",
+            tip_en: "Includes external conflict detection.",
+          },
+        ],
+      },
+      index_status: {
+        ready: true,
+        indexing: false,
+        total_items: 100,
+        documents: 25,
+        placeholders: 0,
+        entries_unreadable: 0,
+        unverified: 0,
+        documents_not_read: 0,
+        watcher_state: "running",
+        watcher_error: null,
+        indexing_paused: false,
+      },
+      index_scope: {
+        index_roots: ["C:\\Users\\demo\\Documents"],
+        exclude_dirs: [],
+        content_roots: ["C:\\Users\\demo\\Documents"],
+        content_exclude_dirs: [],
+        content_extensions: ["pdf", "md"],
+        content_max_file_mb: 25,
+      },
+      external_volumes: [],
+      mft_acceleration_enabled: false,
+      mft_ntfs_volumes: [],
+      ocr_languages: [],
+      gemma_semantic_enabled: false,
+      embedding_backend: "gemma",
+      local_openai_url: "",
+      local_openai_model: "",
+      gemma_mirror: "auto",
+      gemma_status: { ready: false, downloading: false },
+      ai_providers: [],
+      active_ai_provider_id: null,
+      translation_target_lang: "zh",
+      folder_aliases: [],
+      custom_quicklinks: [],
+      quick_switch_pins: [],
+      snippets: [],
+      scripts_enabled: false,
+      scripts_folder: null,
+      scripts: [],
+      explorer_quicklook_enabled: false,
+      auto_check_updates: true,
+      update_channel: "prerelease",
+      update_status: {
+        state: "idle",
+        latest_version: null,
+        notes: null,
+        error: null,
+        checked_at: null,
+        download_url: null,
+        expected_sha256: null,
+        installer_path: null,
+        sha256_verified: false,
+      },
+      data_dir: "C:\\Users\\demo\\AppData\\Local\\Lumen",
+      is_portable: false,
+      file_diagnosis: null,
+    },
+    overrides
+  );
+}
+
+test("settings.js boots cleanly against real settings.html with zero missing DOM IDs", () => {
+  const { settings, postedMessages } = bootRealSettingsApp();
+  assert.ok(settings, "__LUMEN_TEST__.settings must be exposed");
+
+  const missingKeys = Object.entries(settings.dom)
+    .filter(([, el]) => el === null || el === undefined)
+    .map(([key]) => key);
+  assert.deepEqual(
+    missingKeys,
+    [],
+    `Every DOM element referenced in settings.js must exist in settings.html; missing: ${missingKeys.join(", ")}`
+  );
+
+  assert.deepEqual(postedMessages[0], { type: "request_settings_snapshot" });
+});
+
+test("settings.js renders update error banner, shows Copy Error button, and posts copy_text to host", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("about", false);
+  postedMessages.length = 0;
+
+  const errMsg =
+    "网络连接失败（请检查系统代理或防火墙设置）：all prerelease update sources failed: WinHttpSendRequest failed: 0x80072EFD";
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      update_status: {
+        state: "error",
+        error: errMsg,
+        checked_at: 1_765_700_000,
+        latest_version: null,
+        notes: null,
+        download_url: null,
+        expected_sha256: null,
+        installer_path: null,
+        sha256_verified: false,
+      },
+    }),
+  });
+
+  assert.equal(settings.dom.updateStatusBadge.textContent, "更新错误");
+  assert.equal(settings.dom.updateErrorBanner.hidden, false);
+  assert.equal(settings.dom.updateErrorBanner.textContent, errMsg);
+  assert.equal(settings.dom.updateErrorActions.hidden, false);
+
+  // Clicking "复制错误信息" posts native copy_text so Win32 clipboard + toast execute reliably even over RDP.
+  settings.dom.updateCopyErrorBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "copy_text",
+    text: errMsg,
+  });
+
+  // Clearing update error hides both the banner and the copy action row.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      update_status: {
+        state: "up_to_date",
+        error: null,
+        checked_at: 1_765_700_120,
+      },
+    }),
+  });
+  assert.equal(settings.dom.updateErrorBanner.hidden, true);
+  assert.equal(settings.dom.updateErrorActions.hidden, true);
+});
+
+test("settings.js shows Space (Browse) for Floating Preview, marks OS external conflicts, and wires keybinding swap", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp();
+  postedMessages.length = 0;
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      keybinding_external_conflicts: {
+        "panel.toggle_context_menu": "External OS/app global hotkey",
+      },
+      keybinding_conflict: {
+        target_action_id: "panel.copy_path",
+        existing_action_id: "panel.copy_name",
+        candidate_canonical: "Ctrl+Shift+C",
+        candidate_label: "Ctrl+Shift+C",
+        can_swap: true,
+      },
+    }),
+  });
+
+  // 1. Floating Preview displays Space + 浏览态 badge instead of "未设置" when direct chord is unbound.
+  const rows = settings.dom.panelKeybindingsList.querySelectorAll(".kb-row");
+  const floatingRow = rows.find((r) => r.dataset.actionId === "panel.toggle_floating_preview");
+  assert.ok(floatingRow, "Floating Preview row must render");
+  assert.ok(
+    floatingRow.textContent.includes("Space") && floatingRow.textContent.includes("浏览态"),
+    `Expected Space + 浏览态, got: ${floatingRow.textContent}`
+  );
+  assert.ok(
+    !floatingRow.textContent.includes("未设置"),
+    "Floating Preview must never say 未设置"
+  );
+
+  // 2. External conflict badge appears on conflicted row & summary banner enters warning state.
+  const actionsRow = rows.find((r) => r.dataset.actionId === "panel.toggle_context_menu");
+  assert.ok(actionsRow, "Toggle Context Menu row must render");
+  const extBadge = actionsRow.querySelector(".kb-ext-badge");
+  assert.ok(extBadge, "External conflict badge must render on conflicted row");
+  assert.equal(extBadge.textContent, "外部占用");
+  assert.equal(settings.dom.keybindingsExternalStatus.classList.contains("is-warn"), true);
+  assert.ok(settings.dom.keybindingsExternalStatus.textContent.includes("1"));
+
+  // 3. Internal conflict banner renders Swap button and posts conflict_mode: "swap".
+  assert.equal(settings.dom.keybindingConflictBanner.hidden, false);
+  const swapBtn = settings.dom.keybindingConflictBanner
+    .querySelectorAll("button")
+    .find((b) => b.textContent.includes("一键互换"));
+  assert.ok(swapBtn, "Swap button must render when can_swap is true");
+  swapBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "set_keybinding",
+    action_id: "panel.copy_path",
+    chord: "Ctrl+Shift+C",
+    conflict_mode: "swap",
+  });
+
+  // 4. When Floating Preview has default F4 bound, it renders F4 + "+ 浏览态 Space".
+  const defaultKb = makeBaseSnapshot().keybindings.map((entry) =>
+    entry.action_id === "panel.toggle_floating_preview"
+      ? {
+          ...entry,
+          current_canonical: "F4",
+          current_label: "F4",
+          current_keycaps: ["F4"],
+          is_customized: false,
+        }
+      : entry
+  );
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({ keybindings: defaultKb }),
+  });
+  const floatingDefaultRow = settings.dom.panelKeybindingsList
+    .querySelectorAll(".kb-row")
+    .find((r) => r.dataset.actionId === "panel.toggle_floating_preview");
+  assert.ok(
+    floatingDefaultRow.textContent.includes("F4") && floatingDefaultRow.textContent.includes("+ 浏览态 Space"),
+    `Expected F4 + 浏览态 Space, got: ${floatingDefaultRow.textContent}`
+  );
+});
+
+test("settings.js preserves all contextual ? help buttons across zh-Hans <-> en locale switches and supports search/deep-links", () => {
+  const { settings, document, sendHost } = bootRealSettingsApp();
+
+  const initialHelpButtons = document.querySelectorAll(".help-btn");
+  assert.ok(
+    initialHelpButtons.length >= 14,
+    `Expected >=14 .help-btn buttons in settings.html, got ${initialHelpButtons.length}`
+  );
+
+  // Switch zh-Hans -> en -> zh-Hans and ensure zero .help-btn nodes are clobbered by textContent writes.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({ locale: "en" }),
+  });
+  assert.equal(
+    document.querySelectorAll(".help-btn").length,
+    initialHelpButtons.length,
+    "Switching locale to English must preserve every .help-btn element"
+  );
+  assert.equal(settings.dom.updateCopyErrorBtn.textContent, "Copy Error");
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({ locale: "zh-Hans" }),
+  });
+  assert.equal(
+    document.querySelectorAll(".help-btn").length,
+    initialHelpButtons.length,
+    "Switching locale back to zh-Hans must preserve every .help-btn element"
+  );
+  assert.equal(settings.dom.updateCopyErrorBtn.textContent, "复制错误信息");
+
+  // Clicking a ? help button opens #settings-help-popover with localized copy.
+  const shortcutsHelpBtn = initialHelpButtons.find((b) => b.dataset.helpId === "help.shortcuts");
+  assert.ok(shortcutsHelpBtn, "Expected help.shortcuts button in settings.html");
+  shortcutsHelpBtn.click();
+  const popover = document.getElementById("settings-help-popover");
+  assert.equal(popover.hidden, false);
+  assert.ok(popover.textContent.includes("快捷键分层规则"));
+
+  // Deep-linking to general-keybindings switches to general tab and expands #panel-keybindings-details.
+  settings.setActiveTab("about", false);
+  assert.equal(settings.getActiveTab(), "about");
+  sendHost({ type: "focus_settings_target", tab: "general-keybindings" });
+  assert.equal(settings.getActiveTab(), "general");
+  assert.equal(settings.dom.panelKeybindingsDetails.open, true);
+
+  // Deep-linking to general-hotkey focuses #hotkey-record-btn.
+  const beforeFocus = settings.dom.hotkeyRecordBtn._focusedCount;
+  sendHost({ type: "focus_settings_target", tab: "general-hotkey" });
+  assert.equal(settings.dom.hotkeyRecordBtn._focusedCount, beforeFocus + 1);
+
+  // Settings search filters catalog by pinyin initials and navigates on Enter.
+  const searchInput = document.getElementById("settings-search-input");
+  const searchResults = document.getElementById("settings-search-results");
+  searchInput.value = "update";
+  searchInput.dispatchEvent({ type: "input", bubbles: true });
+  assert.equal(searchResults.hidden, false);
+  searchInput.dispatchEvent({ type: "keydown", key: "Enter", bubbles: true });
+  assert.equal(settings.getActiveTab(), "about");
+});

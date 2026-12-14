@@ -1478,10 +1478,12 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
 
-        // 1. Dead proxy alone fails with WinHttpSendRequest error (proving the dead proxy is genuinely hit).
+        // 1. Dead proxy alone fails with WinHttpSendRequest error (`<-loopback>` disables Windows
+        //    WinHTTP's implicit loopback bypass so `127.0.0.1` genuinely routes through `dead_port`,
+        //    reproducing the exact `0x80072EFD` failure remote hosts hit behind a dead proxy).
         let dead_only = [ProxyStrategy::NamedProxy {
             proxy: format!("127.0.0.1:{dead_port}"),
-            bypass: None,
+            bypass: Some("<-loopback>".to_string()),
         }];
         let dead_err = send_request_stream_with_proxy_attempts(
             &req,
@@ -1491,16 +1493,17 @@ mod tests {
             |_| Ok(true),
         )
         .expect_err("dead proxy without direct fallback must fail");
+        let dead_err_str = format!("{dead_err:#}");
         assert!(
-            format!("{dead_err:#}").contains("WinHttpSendRequest failed"),
-            "expected WinHttpSendRequest failure, got {dead_err:#}"
+            dead_err_str.contains("WinHttpSendRequest failed"),
+            "expected WinHttpSendRequest failure, got {dead_err_str}"
         );
 
         // 2. Dead proxy followed by DirectNoProxy automatically recovers and receives HTTP 200 body.
         let with_fallback = [
             ProxyStrategy::NamedProxy {
                 proxy: format!("127.0.0.1:{dead_port}"),
-                bypass: None,
+                bypass: Some("<-loopback>".to_string()),
             },
             ProxyStrategy::DirectNoProxy,
         ];

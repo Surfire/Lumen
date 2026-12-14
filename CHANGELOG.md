@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.12.1-rc.2（build 80）
+
+- **Windows WinHTTP 代理容错与双端 Prerelease 镜像兜底（PR #81）**：
+  - `windows/src/winhttp.rs` 新增系统 IE 代理与环境变量代理（`HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`）清洗管线，自动剔除 WinHTTP 不兼容的 `socks=` 段（常见于 Clash / Mihomo / v2rayN），对 `127.0.0.1` / `localhost` / `::1` 强制直连不走代理，并在代理返回可重试连接错误（`0x80072EFD` / `0x80072EE7` / `0x80072EE2` / `0x80072F78` / `0x80072F92`，绝不绕过 `0x80072F8F` TLS 证书校验错误）时自动降级直连（`WINHTTP_ACCESS_TYPE_NO_PROXY`），保留全链路诊断上下文。
+  - Windows 与 macOS `Prerelease` 更新通道对齐 `Stable` 兜底策略：直连 GitHub API 与 jsDelivr CDN 均不可达时，自动通过 ECDSA P-256 验签的 GitHub 镜像拉取 `update-feed/{windows,macos}-prerelease.json`（及 `.sig`），继续严格校验抗回滚 `seq` 与官方 GitHub Releases 域名；中文错误提示对 `0x80072EFD` 等连接码给出系统代理排查指引。
+- **Mac ↔ Windows RDP 剪贴板共享零竞争加固与可复制错误横幅（PR #81）**：
+  - Windows `WM_CLIPBOARDUPDATE` 改为 120ms 合并防抖定时器（`ClipboardUpdateCoalescer`），在 `t=0ms` 让位给 `rdpclip.exe` 无竞争同步；关闭剪贴板历史时仅执行无锁敏感格式检查（0 次 `OpenClipboard`）；开启剪贴板历史时合并为单次 `OpenClipboard`，并识别 `rdpclip.exe` / `CLIPBRDWNDCLASS` / `vmtoolsd.exe` / `spice-vdagent.exe` 等远程桥接宿主跳过后台 `GetClipboardData` 防止 RDP 延迟渲染死锁。
+  - macOS `ClipboardManager` 同步新增远程桌面客户端（Windows App / Microsoft Remote Desktop / Screen Sharing）与 `com.apple.is-remote-clipboard` 后台采集防护。
+  - Windows 设置页 `.alert-banner` 启用文本自由选中，并在软件更新错误横幅下新增「复制错误信息 / Copy Error」一键按钮（走原生 `UiToHost::CopyText` 写入剪贴板并弹 Toast）。
+- **用户可感知回归集成测试补齐（PR #81）**：
+  - 新增 Windows 原生真实 `TcpListener` WinHTTP `0x80072EFD` 死代理自动降级集成测试、Prerelease 镜像验签与未锁定域名拒收测试、RDP 剪贴板策略与防抖合并测试、真实解析 `settings.html` + `settings.js` 的 DOM 集成测试套件（`windows/ui/tests/settings-integration.test.mjs`）、Windows 启动器 Lane-2 异步重排与 `expected_id` 定位测试，以及 macOS RDP 防护与更新镜像对齐属性测试。
+
 ## 0.12.1-rc.1（build 79）
 
 - **全量自定义面板快捷键与实时冲突探测（macOS & Windows 双端）**：

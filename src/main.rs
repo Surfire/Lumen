@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use lumen::{
-    ContentFilter, GemmaModel, LocalOpenAiConfig, Mode, Model, ModelBackend, PdfHelperPolicy, Scope,
+    ContentFilter, FilenameFilter, GemmaModel, LocalOpenAiConfig, Mode, Model, ModelBackend,
+    PdfHelperPolicy, Scope,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -14,6 +15,10 @@ use std::{
 /// Parse the content filter at the CLI boundary. Omitted fields keep defaults.
 fn parse_content_filter(raw: &str) -> Result<ContentFilter, String> {
     serde_json::from_str(raw).map_err(|error| format!("invalid content filter JSON: {error}"))
+}
+
+fn parse_filename_filter(raw: &str) -> Result<FilenameFilter, String> {
+    serde_json::from_str(raw).map_err(|error| format!("invalid filename filter JSON: {error}"))
 }
 
 static STOP_STREAM: AtomicBool = AtomicBool::new(false);
@@ -287,50 +292,55 @@ struct ScopeArgs {
     /// Without it an explicit scope keeps the saved filter.
     #[arg(long, value_name = "JSON", value_parser = parse_content_filter)]
     content_filter_json: Option<ContentFilter>,
+    /// Exclude files by extension or folders by name from the entire index.
+    /// On its own this edits the saved scope. Pass {} to clear the exclusions.
+    #[arg(long, value_name = "JSON", value_parser = parse_filename_filter)]
+    filename_filter_json: Option<FilenameFilter>,
 }
 
 impl ScopeArgs {
-    /// An explicit scope without `--content-filter-json` keeps the saved
-    /// filter, so restarting the indexer never silently resets it.
-    fn into_scope(self, database: &Path) -> Scope {
-        let explicit = self.content_filter_json.is_some();
-        let mut scope = Scope::from(self);
-        if !explicit
-            && scope != Scope::default()
-            && let Some(saved) = lumen::open_read(database)
-                .ok()
-                .and_then(|conn| lumen::saved_index_scope(&conn).ok().flatten())
-        {
-            scope.content_filter = saved.content_filter;
-        }
-        scope
-    }
-}
-
-impl From<ScopeArgs> for Scope {
-    fn from(args: ScopeArgs) -> Self {
-        let pdf_helper_policy = if args.bundled_pdf_helper {
+    /// Keep the two filters independent across explicit scans and watcher restarts.
+    fn into_scope(self, database: &Path) -> Result<Scope> {
+        let pdf_helper_policy = if self.bundled_pdf_helper {
             Some(PdfHelperPolicy::Bundled)
         } else {
-            args.pdf_helper.as_ref().map(|_| PdfHelperPolicy::Manual)
+            self.pdf_helper.as_ref().map(|_| PdfHelperPolicy::Manual)
         };
         let content_roots =
-            (args.separate_content || !args.content_root.is_empty()).then_some(args.content_root);
+            (self.separate_content || !self.content_root.is_empty()).then_some(self.content_root);
         let documents = content_roots
             .as_ref()
-            .map_or(args.documents, |roots| !roots.is_empty());
-        Self {
-            roots: args.root,
-            allow: args.allow,
-            deny: args.deny,
+            .map_or(self.documents, |roots| !roots.is_empty());
+        let mut scope = Scope {
+            roots: self.root,
+            allow: self.allow,
+            deny: self.deny,
             documents,
             content_roots,
-            pdf_helper: args.pdf_helper,
+            pdf_helper: self.pdf_helper,
             pdf_helper_policy,
-            image_ocr: args.image_ocr,
-            image_ocr_helper: None,
-            content_filter: args.content_filter_json.unwrap_or_default(),
+            image_ocr: self.image_ocr,
+            ..Scope::default()
+        };
+        if scope == Scope::default() && self.filename_filter_json.is_some() {
+            scope = lumen::saved_index_scope(&lumen::open_read(database)?)?
+                .context("no saved scope; specify --root to start an index")?;
+        } else if let Some(saved) = lumen::open_read(database)
+            .ok()
+            .and_then(|conn| lumen::saved_index_scope(&conn).ok().flatten())
+        {
+            if scope != Scope::default() {
+                scope.content_filter = saved.content_filter;
+            }
+            scope.filename_filter = saved.filename_filter;
         }
+        if let Some(filter) = self.content_filter_json {
+            scope.content_filter = filter;
+        }
+        if let Some(filter) = self.filename_filter_json {
+            scope.filename_filter = filter;
+        }
+        Ok(scope)
     }
 }
 
@@ -857,7 +867,7 @@ fn main() -> Result<()> {
     match cli.command {
         Action::Index(args) => {
             let progress = scan_progress(args.progress)?;
-            let scope = args.into_scope(&db);
+            let scope = args.into_scope(&db)?;
             let stats = lumen::scan_with_progress(&db, &scope, progress.as_ref())?;
             drop(progress);
             println!("{}", serde_json::to_string_pretty(&stats)?);
@@ -869,7 +879,7 @@ fn main() -> Result<()> {
             // Keep the long-lived filesystem watcher on low priority / efficiency cores.
             lumen::set_background_process_priority();
             let progress = scan_progress(scope.progress)?;
-            let scope = scope.into_scope(&db);
+            let scope = scope.into_scope(&db)?;
             spawn_stdout_eof_watchdog();
             lumen::watch_with_launch_progress(
                 &db,
@@ -1154,20 +1164,11 @@ fn main() -> Result<()> {
             openai,
         } => {
             let conn = lumen::open_read(&db)?;
-            let mut report = match openai.config() {
+            let report = match openai.config() {
                 Some(config) => lumen::status_with_local_openai(&conn, &config)?,
                 None => lumen::status(&conn)?,
             };
-            if include_scope && let Some(scope) = lumen::saved_index_scope(&conn)? {
-                report["scope"] = json!({
-                    "roots": scope.roots,
-                    "allow": scope.allow,
-                    "deny": scope.deny,
-                    "documents": scope.documents,
-                    "content_roots": scope.content_roots,
-                    "content_filter": scope.content_filter,
-                });
-            }
+            let report = lumen::attach_scope(&conn, report, include_scope)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Action::Serve { check_access } => {

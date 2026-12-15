@@ -35,6 +35,7 @@ macOS (AppKit/SwiftUI · C FFI)        Windows (Win32 + WebView2 · Rust in-proc
 ### A. 扫描什么，拒绝什么
 
 - 默认自动发现本机可访问的本地卷，从规范化根集合开始。没有白名单时不是“无目录”；配置白名单后限制扫描范围，用户黑名单优先。系统伪卷、递归别名、外部网络挂载、应用私密索引与显式敏感位置不在普通默认扫描中，不因列表优先级意外重新纳入。维护拒绝原因计数，而非向用户展示其他账户的文件名。
+- 文件名排除规则独立于正文过滤。退出正在写入索引的应用后，运行 `lumen index --filename-filter-json '{"deny_extensions":["meta","byte"],"deny_folders":[".git"]}'` 可沿用已保存的扫描范围并重建主索引。扩展名仅匹配文件的最后一个扩展名，目录名按完整路径段匹配，均忽略 ASCII 大小写。例如 `.byte` 不会匹配 `.bytes`，`.git` 不会匹配 `.github`。原有隐私规则仍然生效。用 `lumen status --include-scope` 查看规则，传入 `--filename-filter-json '{}'` 清空自定义排除项。
 - macOS 不把 APFS 系统卷与 Data 视图重复计数；Windows 枚举本地固定卷并按卷独立保存和回放 USN 变更日志（单卷日志失效不拖累其他卷全扫）。文件身份采用卷 + 文件标识 + 代际元信息，展示路径是成员关系，不把路径规范化当成跟随符号链接的授权。
 - 事件通知用于调度，不能当成完整操作日志。`FSEvents` / `ReadDirectoryChangesW` 丢失、目录掉线或游标失效后，对受影响范围重扫并按批次提交，不能将暂时不可读当作已删除。
 

@@ -248,6 +248,47 @@ pub struct Scope {
     /// indexed. Filename search is never affected.
     #[serde(default, skip_serializing_if = "ContentFilter::is_default")]
     pub content_filter: ContentFilter,
+    /// Opt-in exclusions from the index itself, independent of content selection.
+    #[serde(default, skip_serializing_if = "FilenameFilter::is_empty")]
+    pub filename_filter: FilenameFilter,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FilenameFilter {
+    /// File extensions, with or without the leading dot.
+    pub deny_extensions: Vec<String>,
+    /// Bare directory names, matched as whole components at any depth.
+    pub deny_folders: Vec<String>,
+}
+
+impl FilenameFilter {
+    fn is_empty(&self) -> bool {
+        self.deny_extensions.is_empty() && self.deny_folders.is_empty()
+    }
+
+    fn excludes(&self, path: &Path, directory: bool) -> bool {
+        if !directory
+            && !self.deny_extensions.is_empty()
+            && let Some(ext) = path.extension().and_then(|s| s.to_str())
+            && !ext.is_empty()
+            && listed(&self.deny_extensions, ext)
+        {
+            return true;
+        }
+        // Watch events can arrive for a child without visiting its parents.
+        if self.deny_folders.is_empty() {
+            return false;
+        }
+        let folder = if directory { Some(path) } else { path.parent() };
+        folder.is_some_and(|dir| {
+            dir.components().any(|part| {
+                self.deny_folders
+                    .iter()
+                    .any(|name| part.as_os_str().eq_ignore_ascii_case(name.trim()))
+            })
+        })
+    }
 }
 
 /// Content-only selection rules. Every field is optional in JSON.
@@ -1516,7 +1557,8 @@ fn read_status_stamp(conn: &Connection) -> Result<Option<StatusStamp>> {
     }))
 }
 
-fn attach_scope(
+/// Add the public scope fields to an index status report when requested.
+pub fn attach_scope(
     conn: &Connection,
     mut report: serde_json::Value,
     include_scope: bool,
@@ -1530,6 +1572,9 @@ fn attach_scope(
             "content_roots": scope.content_roots,
             "content_filter": scope.content_filter,
         });
+        if !scope.filename_filter.is_empty() {
+            report["scope"]["filename_filter"] = serde_json::to_value(scope.filename_filter)?;
+        }
     }
     Ok(report)
 }

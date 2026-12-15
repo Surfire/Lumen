@@ -395,6 +395,7 @@ impl Coverage {
             image_ocr: scope.image_ocr,
             image_ocr_helper: None,
             content_filter: scope.content_filter.clone(),
+            filename_filter: scope.filename_filter.clone(),
         };
         let database = platform::filesystem_spelling(&database);
         let sidecars = INDEX_SIDECARS.map(|suffix| with_suffix(&database, suffix));
@@ -662,15 +663,18 @@ pub(super) fn restrict_scope(conn: &mut Connection, coverage: &Coverage) -> Resu
             scope.roots == coverage.scope.roots
                 && scope.allow == coverage.scope.allow
                 && scope.deny == coverage.scope.deny
+                && scope.filename_filter == coverage.scope.filename_filter
                 && !special_content_roots_changed(scope, &coverage.scope)
         });
     if !same_names {
-        let mut items = tx.prepare("SELECT id,path FROM item")?;
+        let mut items = tx.prepare("SELECT id,path,kind FROM item")?;
         let mut rows = items.query([])?;
         let mut exclude = tx.prepare("INSERT INTO stale VALUES(?)")?;
         while let Some(row) = rows.next()? {
-            let path: String = row.get(1)?;
-            if !coverage.contains(Path::new(&path)) {
+            let path = Path::new(row.get_ref(1)?.as_str()?);
+            let directory = row.get_ref(2)?.as_str()? == "directory";
+            if coverage.scope.filename_filter.excludes(path, directory) || !coverage.contains(path)
+            {
                 exclude.execute([row.get::<_, i64>(0)?])?;
             }
         }
@@ -1797,6 +1801,11 @@ fn visit_entry(
             (fast.directory, platform::classify(&path, fast.dataless))
         }
     };
+    if coverage.scope.filename_filter.excludes(&path, directory) {
+        stats.skipped += 1;
+        out.subtree = path == target;
+        return Ok(out);
+    }
     if availability == "placeholder" {
         stats.placeholders += 1;
     } else if availability == "provider_metadata_only" {

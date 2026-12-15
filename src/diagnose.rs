@@ -622,7 +622,10 @@ fn inspect_with_target(
     };
     let sidecars = INDEX_SIDECARS.map(|suffix| with_suffix(database, suffix));
     let ruled_out = |path: &Path| {
-        if scope.excludes(path) || is_index_path(path, database, &sidecars) {
+        if scope.excludes(path)
+            || scope.filename_filter.excludes(path, false)
+            || is_index_path(path, database, &sidecars)
+        {
             Some(Reason::Excluded)
         } else if !scope.roots.iter().any(|root| path.starts_with(root))
             || (!scope.allow.is_empty() && !scope.allow.iter().any(|allow| path.starts_with(allow)))

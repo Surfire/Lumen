@@ -1912,7 +1912,7 @@ impl EngineHandle {
         let content_filter = content_filter_from_view(&scope);
         let image_ocr = documents && scope.image_ocr;
 
-        let new_scope = Scope {
+        let mut new_scope = Scope {
             roots,
             allow,
             deny,
@@ -1936,6 +1936,8 @@ impl EngineHandle {
                 handle.pause_watcher();
 
                 let same_name_scope = handle.saved_scope().is_some_and(|prior| {
+                    // The settings view edits content filters, not filename exclusions.
+                    new_scope.filename_filter = prior.filename_filter;
                     prior.roots == new_scope.roots
                         && prior.allow == new_scope.allow
                         && prior.deny == new_scope.deny

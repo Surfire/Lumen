@@ -216,6 +216,7 @@ export type UiToHost =
   | { type: "set_show_recent_files"; enabled: boolean }
   | { type: "import_migration"; path?: string | null }
   | { type: "export_config_bundle"; path?: string | null }
+  | { type: "export_diagnostics_report"; path?: string | null }
   | { type: "set_launch_at_login"; enabled: boolean }
   | { type: "set_clipboard_config"; enabled: boolean; limit: number }
   | { type: "resolve_clipboard_migration"; keep_enabled: boolean; clear_history?: boolean }

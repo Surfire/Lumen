@@ -151,6 +151,10 @@ pub enum UiToHost {
         #[serde(default)]
         path: Option<String>,
     },
+    ExportDiagnosticsReport {
+        #[serde(default)]
+        path: Option<String>,
+    },
     SetLaunchAtLogin {
         enabled: bool,
     },
@@ -2397,6 +2401,7 @@ mod tests {
                 UiToHost::SetShowRecentFiles { .. } => "set_show_recent_files",
                 UiToHost::ImportMigration { .. } => "import_migration",
                 UiToHost::ExportConfigBundle { .. } => "export_config_bundle",
+                UiToHost::ExportDiagnosticsReport { .. } => "export_diagnostics_report",
                 UiToHost::SetLaunchAtLogin { .. } => "set_launch_at_login",
                 UiToHost::SetClipboardConfig { .. } => "set_clipboard_config",
                 UiToHost::ResolveClipboardMigration { .. } => "resolve_clipboard_migration",
@@ -2593,6 +2598,7 @@ mod tests {
             "set_show_recent_files",
             "import_migration",
             "export_config_bundle",
+            "export_diagnostics_report",
             "set_launch_at_login",
             "set_clipboard_config",
             "resolve_clipboard_migration",

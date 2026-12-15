@@ -12,7 +12,7 @@ const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
-fn is_regular_non_reparse_file(path: &Path) -> bool {
+pub(crate) fn is_regular_non_reparse_file(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };

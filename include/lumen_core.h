@@ -148,6 +148,12 @@ char *lumen_domain_keybindings_json(const char *request_json);
  * request_json: {"op":"snapshot"|"search","platform":"macos"|"windows","query"?:str}. */
 char *lumen_domain_settings_catalog_json(const char *request_json);
 
+/* On-demand redacted diagnostics report formatter via lumen-domain::diagnostics
+ * (invoked only on explicit user Export Diagnostics action; never on hot paths).
+ * request_json: serialized lumen_domain::diagnostics::DiagnosticsReport JSON.
+ * Reply carries {"result":{"report":str,"bytes":usize}} or {"error":str}. */
+char *lumen_domain_format_diagnostics_json(const char *request_json);
+
 /* Host ECDSA P-256 signature verification callback over decoded update payload bytes.
  * Return true iff sig_ptr[..sig_len] is a valid P-256 signature over payload_ptr[..payload_len]. */
 typedef bool (*LumenP256VerifyCallback)(

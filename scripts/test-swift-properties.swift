@@ -3138,7 +3138,7 @@ private func testSettingsCatalogSearchAndHelpCoverage() throws {
     try propCheck(store.search("mft").isEmpty, "macOS search for 'mft' must return empty")
 
     // Pinyin initials, Chinese, English, and multi-token search parity between Swift in-memory & Rust FFI.
-    let queries = ["kjj", "gemma 镜像", "1password", "快捷键", "alfred", "诊断"]
+    let queries = ["kjj", "gemma 镜像", "1password", "快捷键", "alfred", "诊断", "导出日志"]
     for q in queries {
         let localHits = store.search(q).map(\.id)
         let ffiHits = SettingsCatalogStore.ffiSearch(q, platform: "macos").map(\.id)
@@ -3242,6 +3242,80 @@ private func testRdpClipboardGuardAndPrereleaseMirrorParity() throws {
     )
 }
 
+@MainActor
+private func testDiagnosticsRingBufferAndRedactedExport() throws {
+    let diag = LauncherDiagnostics()
+    for i in 0..<(LauncherDiagnostics.maxEvents + 25) {
+        diag.record(level: "WARN", component: "gemma", message: "event-\(i)")
+    }
+    let snap = diag.snapshotEvents()
+    try propCheck(snap.count == LauncherDiagnostics.maxEvents, "Expected \(LauncherDiagnostics.maxEvents) ring events, got \(snap.count)")
+    try propCheck(snap.first?.message == "event-25", "FIFO eviction expected event-25 first, got \(snap.first?.message ?? "nil")")
+    try propCheck(snap.last?.message == "event-\(LauncherDiagnostics.maxEvents + 24)", "Expected newest event at tail")
+
+    // Multibyte UTF-8 message clamps cleanly within maxMessageBytes.
+    let utf8Diag = LauncherDiagnostics()
+    utf8Diag.record(level: "ERROR", component: "ocr", message: String(repeating: "诊断日志", count: 120))
+    let clampedMsg = utf8Diag.snapshotEvents().first?.message ?? ""
+    try propCheck(clampedMsg.utf8.count <= LauncherDiagnostics.maxMessageBytes, "Clamped UTF-8 message exceeded cap: \(clampedMsg.utf8.count)")
+    try propCheck(clampedMsg.hasSuffix("..."), "Oversized diagnostic message should end with '...'")
+
+    // FFI report formatting scrubs home directories, URL creds, Bearer tokens, and API keys.
+    let payload = DiagnosticsReportPayload(
+        generated_at: "2026-12-15T03:00:00Z",
+        app_version: "0.12.1-rc.3",
+        app_build: "81",
+        platform: "macos",
+        arch: LauncherDiagnostics.runningArch,
+        rosetta_translated: LauncherDiagnostics.isRosettaTranslated,
+        os_version: ProcessInfo.processInfo.operatingSystemVersionString,
+        cpu_model: LauncherDiagnostics.cpuModel,
+        cpu_cores: UInt32(max(1, ProcessInfo.processInfo.processorCount)),
+        cpu_features: LauncherDiagnostics.cpuFeatures,
+        ram_mb: LauncherDiagnostics.memorySummary.ramMB,
+        memory_tier: LauncherDiagnostics.memorySummary.tier,
+        gpu_summary: nil,
+        install_mode: "community ad-hoc",
+        home_hint: "/Users/secretuser",
+        sections: [
+            .init(
+                title: "Offline Gemma & Embeddings",
+                rows: [
+                    .init(label: "Last Error", value: "failed at /Users/secretuser/Library/Lumen/Gemma2 via https://u:p@proxy.local:7890 with Bearer topsecret999")
+                ]
+            )
+        ],
+        gemma_stderr_tail: "dyld: /Users/alice/runtime/libggml.dylib missing",
+        panic_log_tail: nil,
+        events: [
+            .init(ts_unix: 1_797_303_600, level: "ERROR", component: "gemma", message: "key sk-proj-1234567890abcdef rejected")
+        ]
+    )
+    let rendered = LauncherDiagnostics.formatViaFFI(payload)
+    try propCheck(rendered.contains("# Lumen Diagnostics Report (Redacted)"), "Missing report header")
+    try propCheck(rendered.contains("Platform: macos (\(LauncherDiagnostics.runningArch))"), "Missing platform/arch line")
+    try propCheck(rendered.contains("Rosetta 2 Translated:"), "Missing Rosetta 2 indicator")
+    try propCheck(!rendered.contains("secretuser"), "Leaked home_hint username")
+    try propCheck(!rendered.contains("alice"), "Leaked POSIX username in stderr tail")
+    try propCheck(!rendered.contains("topsecret999"), "Leaked Bearer token")
+    try propCheck(!rendered.contains("sk-proj-1234567890"), "Leaked API key")
+    try propCheck(!rendered.contains("u:p@"), "Leaked URL credentials")
+    try propCheck(rendered.contains("<HOME>/Library/Lumen/Gemma2"), "Expected <HOME> placeholder")
+    try propCheck(rendered.contains("Bearer <REDACTED>"), "Expected Bearer <REDACTED>")
+    try propCheck(rendered.contains("<REDACTED_KEY>"), "Expected <REDACTED_KEY>")
+
+    // Default filename & atomic file write.
+    let fileName = LauncherDiagnostics.defaultFileName(date: Date(timeIntervalSince1970: 1_797_303_600))
+    try propCheck(fileName == "Lumen-diagnostics-20261215-030000.txt", "Unexpected default diagnostics filename: \(fileName)")
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-diag-test-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let outURL = tmpDir.appendingPathComponent(fileName)
+    try LauncherDiagnostics.exportReport(rendered, to: outURL)
+    let saved = try String(contentsOf: outURL, encoding: .utf8)
+    try propCheck(saved == rendered, "Exported diagnostics file content must match rendered report exactly")
+}
+
 // MARK: - Entry Point
 
 @main
@@ -3323,6 +3397,9 @@ struct SwiftPropertyRunner {
         }
         try runSuite("RDP Clipboard Bridge Guard & Prerelease Mirror Fallback Parity") {
             try testRdpClipboardGuardAndPrereleaseMirrorParity()
+        }
+        try runSuite("Diagnostics Ring Buffer, Redacted FFI Report & Atomic Export") {
+            try testDiagnosticsRingBufferAndRedactedExport()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

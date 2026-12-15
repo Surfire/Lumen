@@ -329,6 +329,7 @@ pub enum HostEffect {
     PickFileForDiagnosis,
     PickMigrationImport,
     PickMigrationExport,
+    PickDiagnosticsExport,
     TriggerReindex,
     ApplyIndexScope(IndexScopeView),
     RequestContentScopePreview(IndexScopeView),

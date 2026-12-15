@@ -5180,3 +5180,124 @@ fn user_flow_copy_text_lane2_rerank_pinning_and_settings_snapshot_completeness()
     assert_eq!(floating.current_canonical.as_deref(), Some("F4"));
     assert!(!floating.is_customized);
 }
+
+#[test]
+fn diagnostics_report_exports_redacted_hardware_status_panic_tail_and_events() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // 1. Exporting with no path triggers the native folder picker effect.
+    let pick_effs = core.handle_ui_message(UiToHost::ExportDiagnosticsReport { path: None });
+    assert!(
+        pick_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::PickDiagnosticsExport)),
+        "expected PickDiagnosticsExport, got: {pick_effs:?}"
+    );
+
+    // 2. Low-frequency error handlers record into the ring buffer (including silent update checks).
+    let silent_effs = core.handle_update_check_completed_with_mode(
+        UpdateCheckOutcome::Error("https://u:pw@proxy.local/feed?token=tok_silent_99".into()),
+        true,
+    );
+    assert!(
+        silent_effs.is_empty(),
+        "silent update check errors must stay silent in UI"
+    );
+    let _ = core.handle_gemma_download_finished(
+        Err("failed writing C:\\Users\\Alice\\AppData\\Local\\Lumen\\Gemma2 with Bearer eyJsecret123".into()),
+        false,
+    );
+    core.record_diagnostic(
+        "ERROR",
+        "ai",
+        "key sk-proj-1234567890abcdef rejected for /Users/bob/private",
+    );
+
+    // 3. Regular local panic log tail is included and redacted.
+    let panic_path = core.data_dir.join("lumen-win-panic.log");
+    std::fs::write(
+        &panic_path,
+        "[1797303600] panic at src/main.rs:42: failed at C:\\Users\\Bob\\secret api_key=my_secret_key\n",
+    )
+    .expect("write local panic log");
+
+    // 4. Export into a directory creates `Lumen-diagnostics-*.txt` atomically.
+    let export_dir = temp.0.join("diag-out");
+    std::fs::create_dir_all(&export_dir).unwrap();
+    let dir_effs = core.handle_ui_message(UiToHost::ExportDiagnosticsReport {
+        path: Some(export_dir.to_string_lossy().into_owned()),
+    });
+    assert!(
+        dir_effs.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast {
+                is_error: false,
+                ..
+            })
+        )),
+        "expected non-error export toast, got: {dir_effs:?}"
+    );
+    let exported_file = std::fs::read_dir(&export_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("Lumen-diagnostics-") && n.ends_with(".txt"))
+        })
+        .expect("expected generated Lumen-diagnostics-*.txt in target directory");
+
+    let content = std::fs::read_to_string(&exported_file).expect("read exported diagnostics");
+    assert!(content.contains("# Lumen Diagnostics Report (Redacted)"));
+    assert!(content.contains("Platform: windows"));
+    assert!(content.contains("## Index & Watcher"));
+    assert!(content.contains("## HotKey & Environment"));
+    assert!(content.contains("## Offline Gemma & Embeddings"));
+    assert!(content.contains("## Updater"));
+    assert!(content.contains("## Recent Panic Log (Tail, Redacted)"));
+    assert!(content.contains("## Recent Lifecycle & Error Events"));
+    assert!(content.contains("<HOME>"));
+    assert!(content.contains("Bearer <REDACTED>"));
+    assert!(content.contains("<REDACTED_KEY>"));
+    assert!(content.contains("api_key=<REDACTED>"));
+    assert!(content.contains("token=<REDACTED>"));
+    assert!(
+        !content.contains("Alice"),
+        "leaked Windows username: {content}"
+    );
+    assert!(!content.contains("Bob"), "leaked panic username: {content}");
+    assert!(!content.contains("bob"), "leaked POSIX username: {content}");
+    assert!(
+        !content.contains("eyJsecret123"),
+        "leaked Bearer token: {content}"
+    );
+    assert!(
+        !content.contains("sk-proj-1234567890"),
+        "leaked API key: {content}"
+    );
+    assert!(
+        !content.contains("my_secret_key"),
+        "leaked api_key value: {content}"
+    );
+    assert!(
+        !content.contains("tok_silent_99"),
+        "leaked token param: {content}"
+    );
+    assert!(!content.contains("u:pw@"), "leaked URL password: {content}");
+
+    // 5. Symlinked panic log must be refused by OS-anchored non-reparse boundary.
+    #[cfg(unix)]
+    {
+        let sentinel = temp.0.join("external-secret.txt");
+        std::fs::write(&sentinel, "symlink-sentinel-do-not-read\n").unwrap();
+        std::fs::remove_file(&panic_path).unwrap();
+        std::os::unix::fs::symlink(&sentinel, &panic_path).unwrap();
+        let after_symlink = core.build_diagnostics_report();
+        assert!(
+            !after_symlink.contains("symlink-sentinel-do-not-read"),
+            "symlinked lumen-win-panic.log must never be read"
+        );
+    }
+}

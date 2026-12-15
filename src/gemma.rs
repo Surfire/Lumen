@@ -3,20 +3,20 @@ use crate::{
     model::{Role, Unencodable},
     semantic::http_pool,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 #[cfg(any(windows, test))]
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(any(unix, windows))]
 use std::process::{Child, Command, Stdio};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -68,6 +68,134 @@ const SLOT_CONTEXT: usize = 2048;
 pub(crate) const IMAGE_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(12);
 const IMAGE_CONCURRENCY: usize = 2;
+const STDERR_TAIL_LIMIT: usize = lumen_domain::diagnostics::MAX_EXCERPT_BYTES;
+
+fn last_stderr_slot() -> &'static Mutex<Option<String>> {
+    static SLOT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Returns the redacted trailing stderr excerpt from the most recent failed `llama-server`
+/// startup in this process, if any (cleared once a subsequent startup succeeds).
+pub fn last_runtime_stderr_excerpt() -> Option<String> {
+    last_stderr_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[cfg(any(unix, windows, test))]
+fn set_last_runtime_stderr_excerpt(excerpt: Option<String>) {
+    *last_stderr_slot().lock().unwrap_or_else(|e| e.into_inner()) = excerpt;
+}
+
+#[cfg(any(unix, windows, test))]
+struct StderrTailCollector {
+    shared: Arc<(Mutex<VecDeque<u8>>, Condvar, AtomicBool)>,
+}
+
+#[cfg(any(unix, windows, test))]
+impl StderrTailCollector {
+    fn spawn<R: Read + Send + 'static>(mut reader: R) -> Self {
+        let shared = Arc::new((
+            Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LIMIT)),
+            Condvar::new(),
+            AtomicBool::new(false),
+        ));
+        let bg = Arc::clone(&shared);
+        let _ = thread::Builder::new()
+            .name("lumen-gemma-stderr".to_string())
+            .spawn(move || {
+                let mut buf = [0_u8; 1024];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let (lock, _, _) = &*bg;
+                            let mut ring = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if n >= STDERR_TAIL_LIMIT {
+                                ring.clear();
+                                ring.extend(&buf[n - STDERR_TAIL_LIMIT..n]);
+                            } else {
+                                let overflow = ring
+                                    .len()
+                                    .saturating_add(n)
+                                    .saturating_sub(STDERR_TAIL_LIMIT);
+                                for _ in 0..overflow {
+                                    ring.pop_front();
+                                }
+                                ring.extend(&buf[..n]);
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let (lock, cvar, done) = &*bg;
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.store(true, Ordering::Release);
+                cvar.notify_all();
+            });
+        Self { shared }
+    }
+
+    fn snapshot(&self, wait: Duration) -> Option<String> {
+        let (lock, cvar, done) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !done.load(Ordering::Acquire) && !wait.is_zero() {
+            let deadline = Instant::now() + wait;
+            while !done.load(Ordering::Acquire) {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (next, res) = cvar
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+        if guard.is_empty() {
+            return None;
+        }
+        let bytes: Vec<u8> = guard.iter().copied().collect();
+        let text = String::from_utf8_lossy(&bytes).trim().to_string();
+        if text.is_empty() { None } else { Some(text) }
+    }
+}
+
+#[cfg(any(unix, windows, test))]
+fn record_and_format_startup_failure(base: &str, raw_stderr: Option<String>) -> anyhow::Error {
+    let home_hint = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok());
+    let redacted = raw_stderr
+        .map(|raw| lumen_domain::diagnostics::redact_diagnostic_text(&raw, home_hint.as_deref()))
+        .map(|s| lumen_domain::diagnostics::truncate_utf8_tail(&s, STDERR_TAIL_LIMIT))
+        .filter(|s| !s.trim().is_empty());
+    set_last_runtime_stderr_excerpt(redacted.clone());
+    let Some(excerpt) = redacted else {
+        return anyhow::anyhow!("{base}");
+    };
+    let tail_lines: Vec<&str> = excerpt
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if tail_lines.is_empty() {
+        anyhow::anyhow!("{base}")
+    } else {
+        let summary = lumen_domain::diagnostics::truncate_utf8_tail(&tail_lines.join(" | "), 220);
+        anyhow::anyhow!("{base}: {summary}")
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum GemmaBackend {
@@ -345,7 +473,7 @@ IFS= read -r owner || :
         let args =
             server_args_with_gpu_layers(&model, projector.as_deref(), &socket, gpu_layers, cpus);
         let mut command = Command::new("/bin/sh");
-        let child = command
+        let mut child = command
             .arg("-c")
             .arg(supervise)
             .arg("lumen-gemma-owner")
@@ -359,19 +487,26 @@ IFS= read -r owner || :
             .env("LLAMA_API_KEY", &worker.key)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .context("launch verified Gemma runtime")?;
+        let stderr_tail = child.stderr.take().map(StderrTailCollector::spawn);
         worker.owner = Some(child);
         let deadline = Instant::now() + START_TIMEOUT;
         while Instant::now() < deadline {
             let health_deadline = deadline.min(Instant::now() + Duration::from_millis(200));
             if let Ok((200, _)) = worker.request("GET /health", &[], health_deadline) {
+                set_last_runtime_stderr_excerpt(None);
                 return Ok(worker);
             }
             thread::sleep(Duration::from_millis(20));
         }
-        bail!("verified Gemma runtime did not become healthy before the startup deadline")
+        drop(worker);
+        let raw_stderr = stderr_tail.and_then(|c| c.snapshot(Duration::from_millis(120)));
+        Err(record_and_format_startup_failure(
+            "verified Gemma runtime did not become healthy before the startup deadline",
+            raw_stderr,
+        ))
     }
 
     #[cfg(windows)]
@@ -391,6 +526,7 @@ IFS= read -r owner || :
             &[GemmaBackend::CpuAvx2]
         };
 
+        let mut last_raw_stderr: Option<String> = None;
         for &backend in backends {
             let gpu_layers = match backend {
                 GemmaBackend::Vulkan => 99,
@@ -417,9 +553,10 @@ IFS= read -r owner || :
                     .env("LLAMA_API_KEY", &key)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                    .stderr(Stdio::piped());
                 apply_windows_runtime_env(&mut command, &runtime);
                 let mut child = command.spawn().context("launch verified Gemma runtime")?;
+                let stderr_tail = child.stderr.take().map(StderrTailCollector::spawn);
                 let job = match JobHandle::assign_child(&child) {
                     Ok(job) => job,
                     Err(error) => {
@@ -449,18 +586,28 @@ IFS= read -r owner || :
                     }
                     let health_deadline = deadline.min(Instant::now() + Duration::from_millis(200));
                     if let Ok((200, _)) = worker.request("GET /health", &[], health_deadline) {
+                        set_last_runtime_stderr_excerpt(None);
                         return Ok(worker);
                     }
                     thread::sleep(Duration::from_millis(20));
                 }
+                drop(worker);
+                if let Some(raw) = stderr_tail.and_then(|c| c.snapshot(Duration::from_millis(120)))
+                {
+                    last_raw_stderr = Some(raw);
+                }
                 if !exited_early {
-                    bail!(
-                        "verified Gemma runtime did not become healthy before the startup deadline"
-                    );
+                    return Err(record_and_format_startup_failure(
+                        "verified Gemma runtime did not become healthy before the startup deadline",
+                        last_raw_stderr,
+                    ));
                 }
             }
         }
-        bail!("verified Gemma runtime exited before becoming healthy")
+        Err(record_and_format_startup_failure(
+            "verified Gemma runtime exited before becoming healthy",
+            last_raw_stderr,
+        ))
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -3059,5 +3206,30 @@ mod tests {
         assert_eq!(worker.pool_idle_len(), 1);
         drop(worker);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn stderr_tail_collector_bounds_output_and_redacts_startup_errors() {
+        let mut big = "A".repeat(STDERR_TAIL_LIMIT * 2);
+        big.push_str(
+            "\ndyld: failed loading /Users/alice/Gemma2/libggml.dylib with Bearer tok_987654321\n",
+        );
+        let collector = StderrTailCollector::spawn(io::Cursor::new(big.into_bytes()));
+        let raw = collector.snapshot(Duration::from_secs(1)).unwrap();
+        assert!(raw.len() <= STDERR_TAIL_LIMIT);
+        assert!(raw.contains("libggml.dylib"));
+
+        let err = record_and_format_startup_failure("gemma startup failed", Some(raw));
+        let msg = err.to_string();
+        assert!(msg.contains("gemma startup failed"));
+        assert!(msg.contains("libggml.dylib"));
+        assert!(!msg.contains("alice"));
+        assert!(!msg.contains("tok_987654321"));
+
+        let stored = last_runtime_stderr_excerpt().unwrap();
+        assert!(stored.contains("<HOME>/Gemma2/libggml.dylib"));
+        assert!(stored.contains("Bearer <REDACTED>"));
+        set_last_runtime_stderr_excerpt(None);
+        assert!(last_runtime_stderr_excerpt().is_none());
     }
 }

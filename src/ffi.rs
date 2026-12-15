@@ -1344,6 +1344,29 @@ pub unsafe extern "C" fn lumen_domain_settings_catalog_json(
     })
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_domain_format_diagnostics_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    stateless_json_response(|| {
+        let mut report: lumen_domain::diagnostics::DiagnosticsReport =
+            serde_json::from_str(unsafe { input(request_json)? })?;
+        if report
+            .gemma_stderr_tail
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            report.gemma_stderr_tail = crate::gemma::last_runtime_stderr_excerpt();
+        }
+        let rendered = lumen_domain::diagnostics::render_diagnostics_report(&report);
+        let bytes = rendered.len();
+        Ok(serde_json::json!({
+            "report": rendered,
+            "bytes": bytes,
+        }))
+    })
+}
+
 pub type LumenP256VerifyCallback =
     unsafe extern "C" fn(*const u8, usize, *const u8, usize, *mut c_void) -> bool;
 
@@ -3266,5 +3289,40 @@ mod tests {
             hits.first().and_then(|v| v["id"].as_str()),
             Some("index.mft_acceleration")
         );
+    }
+
+    #[test]
+    fn lumen_domain_format_diagnostics_json_renders_and_redacts() {
+        let req = cjson(&json!({
+            "generated_at": "2026-12-15T03:00:00Z",
+            "app_version": "0.12.1-rc.3",
+            "app_build": "81",
+            "platform": "macos",
+            "arch": "x86_64",
+            "rosetta_translated": false,
+            "os_version": "macOS 14.7",
+            "cpu_model": "Intel Core i7",
+            "cpu_cores": 12,
+            "cpu_features": ["AVX2", "F16C"],
+            "ram_mb": 16384,
+            "memory_tier": "Balanced",
+            "home_hint": "/Users/testuser",
+            "events": [
+                {
+                    "ts_unix": 1797300000,
+                    "level": "ERROR",
+                    "component": "gemma",
+                    "message": "failed at /Users/testuser/Library/Lumen with Bearer secret_tok_12345"
+                }
+            ]
+        }));
+        let res = unsafe { reply(lumen_domain_format_diagnostics_json(req.as_ptr())) };
+        let text = res["result"]["report"].as_str().unwrap();
+        assert!(text.contains("Platform: macos (x86_64)"));
+        assert!(text.contains("Rosetta 2 Translated: no"));
+        assert!(!text.contains("testuser"));
+        assert!(!text.contains("secret_tok_12345"));
+        assert!(text.contains("<HOME>/Library/Lumen"));
+        assert!(text.contains("Bearer <REDACTED>"));
     }
 }

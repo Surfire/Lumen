@@ -540,6 +540,28 @@
                 <div id="scope-deny-list" class="well list-stack"></div>
               </div>
 
+              <details id="scope-filename-advanced" class="disclosure">
+                <summary class="summary-with-help">
+                  <span data-i18n-zh="高级排除规则（文件名索引）…" data-i18n-en="Advanced Filename Exclusions…">高级排除规则（文件名索引）…</span>
+                  <span id="scope-filename-filter-badge" class="badge badge-accent" hidden></span>
+                </summary>
+                <div class="disclosure-body">
+                  <div class="well form-stack">
+                    <div class="form-grid-2">
+                      <div class="field-group">
+                        <label for="scope-filename-deny-ext" class="field-label" data-i18n-zh="排除扩展名（不进入文件名搜索，逗号分隔）" data-i18n-en="Excluded Extensions (hidden from filename search)">排除扩展名（不进入文件名搜索，逗号分隔）</label>
+                        <input id="scope-filename-deny-ext" class="field-input" type="text" placeholder="meta, byte, tmp" />
+                      </div>
+                      <div class="field-group">
+                        <label for="scope-filename-deny-folders" class="field-label" data-i18n-zh="排除目录名（扫描根目录内任意层级，逗号分隔）" data-i18n-en="Excluded Folder Names (any depth below scan root)">排除目录名（扫描根目录内任意层级，逗号分隔）</label>
+                        <input id="scope-filename-deny-folders" class="field-input" type="text" placeholder="generated-cache, Temp" />
+                      </div>
+                    </div>
+                    <div class="row-sub" data-i18n-zh="匹配的扩展名（仅文件）与同名目录将从整个文件名及正文索引中彻底排除（例如 Unity 的 .meta 文件）。" data-i18n-en="Matching file extensions and folder names are excluded from both filename and content search (e.g. Unity .meta sidecars).">匹配的扩展名（仅文件）与同名目录将从整个文件名及正文索引中彻底排除（例如 Unity 的 .meta 文件）。</div>
+                  </div>
+                </div>
+              </details>
+
               <div class="apply-bar">
                 <span id="scope-dirty-pill" class="badge badge-warn" hidden data-i18n-zh="有未应用的更改" data-i18n-en="Unapplied changes">有未应用的更改</span>
                 <div class="btn-row">

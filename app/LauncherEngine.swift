@@ -265,6 +265,37 @@ struct ContentFilter: Codable, Equatable, Sendable {
     var arguments: [String] { ["--content-filter-json", json] }
 }
 
+/// Mirrors Rust `FilenameFilter` (`#[serde(default)]`); excludes matching extensions (files only)
+/// and folder names (below the deepest matching scan root) from the entire index.
+struct FilenameFilter: Codable, Equatable, Sendable {
+    var deny_extensions: [String] = []
+    var deny_folders: [String] = []
+
+    init() {}
+
+    init(deny_extensions: [String] = [], deny_folders: [String] = []) {
+        self.deny_extensions = deny_extensions
+        self.deny_folders = deny_folders
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        deny_extensions = try values.decodeIfPresent([String].self, forKey: .deny_extensions) ?? []
+        deny_folders = try values.decodeIfPresent([String].self, forKey: .deny_folders) ?? []
+    }
+
+    var isEmpty: Bool { deny_extensions.isEmpty && deny_folders.isEmpty }
+    var ruleCount: Int { deny_extensions.count + deny_folders.count }
+
+    var json: String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return (try? encoder.encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    }
+
+    var arguments: [String] { ["--filename-filter-json", json] }
+}
+
 /// `lumen preview-content-scope` reply: a read-only breakdown of already-indexed files under candidate roots.
 struct ContentScopePreview: Decodable, Equatable {
     struct Categories: Decodable, Equatable {
@@ -322,6 +353,8 @@ struct IndexScope: Decodable, Equatable {
     var content_roots: [String]? = nil
     /// nil keeps the engine's saved/default filter; a value is sent with `--content-filter-json`.
     var content_filter: ContentFilter? = nil
+    /// nil keeps the engine's saved filename exclusions; a value is sent with `--filename-filter-json`.
+    var filename_filter: FilenameFilter? = nil
 
     var contentFolders: [String] {
         get { content_roots ?? [] }
@@ -331,7 +364,10 @@ struct IndexScope: Decodable, Equatable {
     private var effectiveRoots: [String] { roots.isEmpty ? (allow.isEmpty ? ["/"] : allow) : roots }
 
     func sharesNameScope(with other: IndexScope) -> Bool {
-        Set(effectiveRoots) == Set(other.effectiveRoots) && Set(allow) == Set(other.allow) && Set(deny) == Set(other.deny)
+        Set(effectiveRoots) == Set(other.effectiveRoots)
+            && Set(allow) == Set(other.allow)
+            && Set(deny) == Set(other.deny)
+            && (filename_filter ?? FilenameFilter()) == (other.filename_filter ?? FilenameFilter())
     }
 
     var previouslyAuthorizedDocumentFolders: [String] {
@@ -369,11 +405,12 @@ struct IndexScope: Decodable, Equatable {
     var arguments: [String] {
         let name = allow.flatMap { ["--allow", $0] } + deny.flatMap { ["--deny", $0] }
         let filter = content_filter?.arguments ?? []
+        let filenameArgs = filename_filter?.arguments ?? []
         if let content_roots {
             return name + ["--separate-content"] + content_roots.flatMap { ["--content-root", $0] }
-                + (content_roots.isEmpty ? [] : ["--bundled-pdf-helper"]) + filter
+                + (content_roots.isEmpty ? [] : ["--bundled-pdf-helper"]) + filter + filenameArgs
         }
-        return name + (documents ? ["--documents", "--bundled-pdf-helper"] : []) + filter
+        return name + (documents ? ["--documents", "--bundled-pdf-helper"] : []) + filter + filenameArgs
     }
 
     var contentArguments: [String] {

@@ -82,13 +82,16 @@ fn validate_hit_input(path: &Path, kind: &str, availability: &str) -> Option<Pat
     absolute(path).ok()
 }
 
-fn symlink_target_excluded(target: &Path, scope: &Scope) -> bool {
+fn symlink_target_excluded(target: &Path, directory: bool, scope: &Scope) -> bool {
     scope
         .deny
         .iter()
         .any(|rule| crate::platform::denied_by(target, rule))
         || scope.is_sensitive_excluded(target)
         || scope.is_traversal_ancestor(target)
+        || scope
+            .filename_filter
+            .excludes(target, directory, &scope.roots)
 }
 
 fn verify_live_entry(
@@ -107,7 +110,7 @@ fn verify_live_entry(
     if file
         .symlink_target
         .as_deref()
-        .is_some_and(|target| symlink_target_excluded(target, scope))
+        .is_some_and(|target| symlink_target_excluded(target, kind == "directory", scope))
     {
         return None;
     }
@@ -623,7 +626,9 @@ fn inspect_with_target(
     let sidecars = INDEX_SIDECARS.map(|suffix| with_suffix(database, suffix));
     let ruled_out = |path: &Path| {
         if scope.excludes(path)
-            || scope.filename_filter.excludes(path, false)
+            || scope
+                .filename_filter
+                .excludes_folder(path, false, &scope.roots)
             || is_index_path(path, database, &sidecars)
         {
             Some(Reason::Excluded)
@@ -645,10 +650,16 @@ fn inspect_with_target(
     if let Some(reason) = ruled_out(&file.path) {
         return Diagnosis::blocked(reason);
     }
+    if scope
+        .filename_filter
+        .excludes(&file.path, false, &scope.roots)
+    {
+        return Diagnosis::blocked(Reason::Excluded);
+    }
     if file
         .symlink_target
         .as_deref()
-        .is_some_and(|target| symlink_target_excluded(target, &scope))
+        .is_some_and(|target| symlink_target_excluded(target, false, &scope))
     {
         return Diagnosis::blocked(Reason::Excluded);
     }

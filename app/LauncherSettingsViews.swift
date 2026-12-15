@@ -167,6 +167,18 @@ final class SettingsSession: ObservableObject {
         refreshContentPreview()
     }
 
+    var filenameFilter: FilenameFilter { scope.filename_filter ?? FilenameFilter() }
+
+    func updateFilenameFilter(_ change: (inout FilenameFilter) -> Void) {
+        var filter = filenameFilter
+        change(&filter)
+        var next = scope
+        // Keep an explicit empty filter when clearing a previously saved rule so `--filename-filter-json {}` is sent.
+        next.filename_filter = filter.isEmpty && baseline.filename_filter == nil ? nil : filter
+        guard next != scope else { return }
+        draft = next
+    }
+
     func excludeNoise(_ folder: ContentScopePreview.Subfolder) {
         updateContentFilter { filter in
             if !filter.deny_folders.contains(folder.path) { filter.deny_folders.append(folder.path) }
@@ -980,6 +992,23 @@ struct LauncherSettings: View {
                        constrainedEmpty: model.t("当前扫描根目录内的所有可访问位置。", "All accessible locations within the current scan roots."))
             LumenSettingsHairline()
             folderRows(.exclude, empty: model.t("没有手动排除的目录。", "No folders excluded manually."))
+            LumenSettingsHairline()
+            DisclosureGroup {
+                advancedFilenameExclusions
+            } label: {
+                HStack(spacing: 6) {
+                    Text(model.t("高级排除规则…", "Advanced exclusion rules…"))
+                    if session.filenameFilter.ruleCount > 0 {
+                        LumenStatusPill(
+                            text: model.t("已配置 \(session.filenameFilter.ruleCount) 项", "\(session.filenameFilter.ruleCount) active"),
+                            color: SettingsTheme.amber
+                        )
+                    }
+                }
+            }
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(SettingsTheme.textSecondary)
+            .accessibilityIdentifier("settings.filename.advanced")
         }
         .settingsSearchAnchor("settings-sec-filename-scope", highlighted: highlightedAnchorID)
         .disabled(!session.canEditScope)
@@ -1108,10 +1137,45 @@ struct LauncherSettings: View {
         .font(.system(size: 12.5))
     }
 
+    @ViewBuilder private var advancedFilenameExclusions: some View {
+        LumenSettingsWell(padding: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                CommaListField(
+                    title: model.t("排除扩展名（不进入文件名搜索）", "Exclude extensions (hidden from filename search)"),
+                    prompt: "meta, byte, tmp",
+                    values: session.filenameFilter.deny_extensions
+                ) { values in
+                    session.updateFilenameFilter { $0.deny_extensions = values.map(Self.extensionToken).filter { !$0.isEmpty } }
+                }
+                CommaListField(
+                    title: model.t("排除目录名（扫描根目录内任意层级）", "Exclude folder names (at any depth below scan root)"),
+                    prompt: "generated-cache, Temp",
+                    values: session.filenameFilter.deny_folders
+                ) { values in
+                    session.updateFilenameFilter {
+                        $0.deny_folders = values.map { Self.folderNameToken($0) }.filter { !$0.isEmpty }
+                    }
+                }
+                note(model.t(
+                    "匹配的扩展名（仅文件）与同名目录将从整个文件名及正文索引中彻底排除（例如 Unity 的 .meta 文件）。",
+                    "Matching file extensions and folder names are excluded from both filename and content search (e.g. Unity .meta sidecars)."
+                ))
+            }
+        }
+        .padding(.top, 6)
+        .font(.system(size: 12.5))
+    }
+
     private static func extensionToken(_ value: String) -> String {
         var token = value.lowercased()
         while token.hasPrefix(".") || token.hasPrefix("*") { token.removeFirst() }
         return token
+    }
+
+    private static func folderNameToken(_ value: String) -> String {
+        var token = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        while token.hasSuffix("/") || token.hasSuffix("\\") { token.removeLast() }
+        return token.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func filterToggle(_ title: String, _ key: WritableKeyPath<ContentFilter, Bool>) -> some View {

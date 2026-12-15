@@ -395,7 +395,7 @@ impl Coverage {
             image_ocr: scope.image_ocr,
             image_ocr_helper: None,
             content_filter: scope.content_filter.clone(),
-            filename_filter: scope.filename_filter.clone(),
+            filename_filter: scope.filename_filter.normalized(),
         };
         let database = platform::filesystem_spelling(&database);
         let sidecars = INDEX_SIDECARS.map(|suffix| with_suffix(&database, suffix));
@@ -673,7 +673,11 @@ pub(super) fn restrict_scope(conn: &mut Connection, coverage: &Coverage) -> Resu
         while let Some(row) = rows.next()? {
             let path = Path::new(row.get_ref(1)?.as_str()?);
             let directory = row.get_ref(2)?.as_str()? == "directory";
-            if coverage.scope.filename_filter.excludes(path, directory) || !coverage.contains(path)
+            if coverage
+                .scope
+                .filename_filter
+                .excludes(path, directory, &coverage.scope.roots)
+                || !coverage.contains(path)
             {
                 exclude.execute([row.get::<_, i64>(0)?])?;
             }
@@ -1740,7 +1744,12 @@ fn visit_entry(
                             .iter()
                             .any(|rule| platform::denied_by(&resolved.target, rule))
                             && !coverage.scope.is_sensitive_excluded(&resolved.target)
-                            && !coverage.scope.is_traversal_ancestor(&resolved.target) =>
+                            && !coverage.scope.is_traversal_ancestor(&resolved.target)
+                            && !coverage.scope.filename_filter.excludes(
+                                &resolved.target,
+                                resolved.metadata.is_dir(),
+                                &coverage.scope.roots,
+                            ) =>
                     {
                         symlink_entry = Some((m, resolved));
                         None
@@ -1801,7 +1810,11 @@ fn visit_entry(
             (fast.directory, platform::classify(&path, fast.dataless))
         }
     };
-    if coverage.scope.filename_filter.excludes(&path, directory) {
+    if coverage
+        .scope
+        .filename_filter
+        .excludes(&path, directory, &coverage.scope.roots)
+    {
         stats.skipped += 1;
         out.subtree = path == target;
         return Ok(out);
@@ -4463,5 +4476,151 @@ mod tests {
 
         let mac_denies = external_volume_default_denies(Path::new("/Volumes/Ext"), false);
         assert!(mac_denies.contains(&Path::new("/Volumes/Ext/dev").to_path_buf()));
+    }
+
+    #[test]
+    fn filename_filter_excludes_sidecars_preserves_matching_root_handles_symlinks_and_diagnose() {
+        let fixture = Fixture::new("filename-filter-full");
+        // Scan root itself is named `build` to verify `deny_folders: ["build"]` does NOT wipe the root!
+        let root = fixture.0.join("build");
+        let meta_dir = root.join("assets.meta");
+        let gen_cache = root.join("generated-cache");
+        let nested_build = root.join("sub").join("build");
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::create_dir_all(&gen_cache).unwrap();
+        fs::create_dir_all(&nested_build).unwrap();
+
+        let hero = root.join("hero.png");
+        let hero_meta = root.join("hero.png.meta");
+        let data_bytes = root.join("data.bytes");
+        let data_byte = root.join("data.byte");
+        let in_meta_dir = meta_dir.join("nested.txt");
+        let in_gen_cache = gen_cache.join("dump.txt");
+        let in_nested_build = nested_build.join("ignored.txt");
+
+        fs::write(&hero, b"png").unwrap();
+        fs::write(&hero_meta, b"guid: 123").unwrap();
+        fs::write(&data_bytes, b"bytes").unwrap();
+        fs::write(&data_byte, b"byte").unwrap();
+        fs::write(&in_meta_dir, b"dir ending in .meta stays indexed").unwrap();
+        fs::write(&in_gen_cache, b"generated cache").unwrap();
+        fs::write(&in_nested_build, b"nested build").unwrap();
+
+        #[cfg(unix)]
+        let symlink_to_meta = {
+            let link = root.join("alias.txt");
+            std::os::unix::fs::symlink(&hero_meta, &link).unwrap();
+            link
+        };
+        #[cfg(unix)]
+        let symlink_to_cache = {
+            let link = root.join("cache-link.txt");
+            std::os::unix::fs::symlink(&in_gen_cache, &link).unwrap();
+            link
+        };
+
+        let database = fixture.0.join("index.sqlite");
+        let base_scope = Scope {
+            roots: vec![root.clone()],
+            ..Scope::default()
+        };
+
+        let has = |list: &[String], p: &Path| list.iter().any(|s| s == p.to_str().unwrap());
+
+        // 1. Initial scan without filename_filter indexes everything.
+        scan(&database, &base_scope).unwrap();
+        let conn = super::super::open_read(&database).unwrap();
+        let initial = paths(&conn);
+        assert!(has(&initial, &hero_meta));
+        assert!(has(&initial, &in_gen_cache));
+        assert!(has(&initial, &in_nested_build));
+        drop(conn);
+
+        // 2. Scan with noisy/unnormalized filename_filter prunes excluded items, keeps root `build/`
+        //    and directory `assets.meta/`, and canonicalizes saved rules.
+        let filtered_scope = Scope {
+            roots: vec![root.clone()],
+            filename_filter: crate::FilenameFilter {
+                deny_extensions: vec![" .META ".into(), "meta".into(), "*.byte".into(), "".into()],
+                deny_folders: vec![
+                    "generated-cache/".into(),
+                    "BUILD\\".into(),
+                    "  ".into(),
+                    "build".into(),
+                ],
+            },
+            ..Scope::default()
+        };
+        scan(&database, &filtered_scope).unwrap();
+
+        let conn = super::super::open_read(&database).unwrap();
+        let saved = super::super::saved_index_scope(&conn).unwrap().unwrap();
+        assert_eq!(saved.filename_filter.deny_extensions, vec!["meta", "byte"]);
+        assert_eq!(
+            saved.filename_filter.deny_folders,
+            vec!["generated-cache", "BUILD"]
+        );
+
+        let indexed = paths(&conn);
+        assert!(
+            has(&indexed, &hero),
+            "normal file inside scan root named `build` must remain indexed"
+        );
+        assert!(
+            has(&indexed, &data_bytes),
+            "`.bytes` must not be matched by `byte`"
+        );
+        assert!(
+            has(&indexed, &in_meta_dir),
+            "directory ending in `.meta` must not be excluded by file extension rule"
+        );
+        assert!(!has(&indexed, &hero_meta));
+        assert!(!has(&indexed, &data_byte));
+        assert!(!has(&indexed, &in_gen_cache));
+        assert!(!has(&indexed, &in_nested_build));
+        #[cfg(unix)]
+        {
+            assert!(
+                !has(&indexed, &symlink_to_meta),
+                "symlink pointing to excluded extension must be excluded"
+            );
+            assert!(
+                !has(&indexed, &symlink_to_cache),
+                "symlink pointing into excluded folder must be excluded"
+            );
+        }
+        drop(conn);
+
+        // 3. Single-file diagnosis accurately reports excluded files vs NotFile for `.meta` directory.
+        use crate::diagnose::Reason;
+        assert_eq!(
+            crate::diagnose::diagnose(&database, &hero).name,
+            Reason::Indexed
+        );
+        assert_eq!(
+            crate::diagnose::diagnose(&database, &hero_meta).name,
+            Reason::Excluded
+        );
+        assert_eq!(
+            crate::diagnose::diagnose(&database, &in_gen_cache).name,
+            Reason::Excluded
+        );
+        assert_eq!(
+            crate::diagnose::diagnose(&database, &meta_dir).name,
+            Reason::NotFile,
+            "diagnosing a directory ending in `.meta` must report not_file, not excluded"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            crate::diagnose::diagnose(&database, &symlink_to_meta).name,
+            Reason::Excluded
+        );
+
+        // 4. Clearing filename_filter restores previously excluded files cleanly.
+        scan(&database, &base_scope).unwrap();
+        let conn = super::super::open_read(&database).unwrap();
+        let restored = paths(&conn);
+        assert!(has(&restored, &hero_meta));
+        assert!(has(&restored, &in_gen_cache));
     }
 }

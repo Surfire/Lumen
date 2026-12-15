@@ -3138,7 +3138,7 @@ private func testSettingsCatalogSearchAndHelpCoverage() throws {
     try propCheck(store.search("mft").isEmpty, "macOS search for 'mft' must return empty")
 
     // Pinyin initials, Chinese, English, and multi-token search parity between Swift in-memory & Rust FFI.
-    let queries = ["kjj", "gemma 镜像", "1password", "快捷键", "alfred", "诊断", "导出日志"]
+    let queries = ["kjj", "gemma 镜像", "1password", "快捷键", "alfred", "诊断", "导出日志", "meta", "排除扩展名"]
     for q in queries {
         let localHits = store.search(q).map(\.id)
         let ffiHits = SettingsCatalogStore.ffiSearch(q, platform: "macos").map(\.id)
@@ -3314,6 +3314,22 @@ private func testDiagnosticsRingBufferAndRedactedExport() throws {
     try LauncherDiagnostics.exportReport(rendered, to: outURL)
     let saved = try String(contentsOf: outURL, encoding: .utf8)
     try propCheck(saved == rendered, "Exported diagnostics file content must match rendered report exactly")
+
+    // FilenameFilter Codable, CLI arguments, and IndexScope.sharesNameScope parity.
+    let fnFilter = FilenameFilter(deny_extensions: ["meta", "byte"], deny_folders: ["generated-cache"])
+    try propCheck(!fnFilter.isEmpty && fnFilter.ruleCount == 3, "Expected ruleCount=3, got \(fnFilter.ruleCount)")
+    try propCheck(fnFilter.arguments.first == "--filename-filter-json", "Missing --filename-filter-json flag")
+    let decodedFilter = try JSONDecoder().decode(FilenameFilter.self, from: Data(fnFilter.json.utf8))
+    try propCheck(decodedFilter == fnFilter, "FilenameFilter JSON roundtrip mismatch")
+
+    var baseScope = IndexScope(roots: ["/Users/demo/project"], allow: [], deny: [], documents: false, content_roots: nil, content_filter: nil, filename_filter: nil)
+    var filteredScope = baseScope
+    filteredScope.filename_filter = fnFilter
+    try propCheck(!baseScope.sharesNameScope(with: filteredScope), "Changing filename_filter must invalidate sharesNameScope so full rescan runs")
+    try propCheck(filteredScope.arguments.contains("--filename-filter-json"), "IndexScope.arguments must include --filename-filter-json when set")
+    baseScope.filename_filter = FilenameFilter()
+    try propCheck(baseScope.sharesNameScope(with: IndexScope(roots: ["/Users/demo/project"])), "Explicit empty FilenameFilter equals nil for sharesNameScope")
+    try propCheck(baseScope.arguments.contains("--filename-filter-json"), "Explicit empty FilenameFilter must emit --filename-filter-json to clear saved rules")
 }
 
 // MARK: - Entry Point

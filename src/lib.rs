@@ -263,11 +263,48 @@ pub struct FilenameFilter {
 }
 
 impl FilenameFilter {
-    fn is_empty(&self) -> bool {
+    /// Returns `true` when no custom filename extension or folder exclusions are configured.
+    pub fn is_empty(&self) -> bool {
         self.deny_extensions.is_empty() && self.deny_folders.is_empty()
     }
 
-    fn excludes(&self, path: &Path, directory: bool) -> bool {
+    /// Canonicalizes extensions (trim, strip leading `.`/`*`, ASCII lowercase, dedup)
+    /// and bare folder names (trim, strip trailing slashes, drop empty, case-insensitive dedup).
+    pub fn normalized(&self) -> Self {
+        let mut deny_extensions = Vec::with_capacity(self.deny_extensions.len());
+        for raw in &self.deny_extensions {
+            let ext = raw
+                .trim()
+                .trim_start_matches(['.', '*'])
+                .trim()
+                .to_ascii_lowercase();
+            if !ext.is_empty() && !deny_extensions.iter().any(|e| e == &ext) {
+                deny_extensions.push(ext);
+            }
+        }
+        let mut deny_folders = Vec::with_capacity(self.deny_folders.len());
+        for raw in &self.deny_folders {
+            let folder = raw.trim().trim_end_matches(['/', '\\']).trim();
+            if !folder.is_empty()
+                && !deny_folders
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(folder))
+            {
+                deny_folders.push(folder.to_string());
+            }
+        }
+        Self {
+            deny_extensions,
+            deny_folders,
+        }
+    }
+
+    /// Returns `true` when `path` should be excluded from the entire filename & content catalog.
+    ///
+    /// Extension matching applies only to files; directory-name matching is evaluated strictly
+    /// below the deepest matching scan root in `roots` (matching `ContentFilter::excludes`) so a
+    /// scan root or user home directory whose own name matches a denied folder is never wiped.
+    pub(crate) fn excludes(&self, path: &Path, directory: bool, roots: &[PathBuf]) -> bool {
         if !directory
             && !self.deny_extensions.is_empty()
             && let Some(ext) = path.extension().and_then(|s| s.to_str())
@@ -276,16 +313,32 @@ impl FilenameFilter {
         {
             return true;
         }
+        self.excludes_folder(path, directory, roots)
+    }
+
+    /// Checks only directory-name exclusions below the deepest matching scan root in `roots`.
+    pub(crate) fn excludes_folder(&self, path: &Path, directory: bool, roots: &[PathBuf]) -> bool {
         // Watch events can arrive for a child without visiting its parents.
         if self.deny_folders.is_empty() {
             return false;
         }
-        let folder = if directory { Some(path) } else { path.parent() };
+        let relative = roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path);
+        let folder = if directory {
+            Some(relative)
+        } else {
+            relative.parent()
+        };
         folder.is_some_and(|dir| {
             dir.components().any(|part| {
-                self.deny_folders
-                    .iter()
-                    .any(|name| part.as_os_str().eq_ignore_ascii_case(name.trim()))
+                self.deny_folders.iter().any(|name| {
+                    let denied = name.trim().trim_end_matches(['/', '\\']).trim();
+                    !denied.is_empty() && part.as_os_str().eq_ignore_ascii_case(denied)
+                })
             })
         })
     }

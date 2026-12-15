@@ -5943,3 +5943,63 @@ fn v1_downgrade_fixture_cleanly_rebuilds_gemma_pending_queue() {
         .unwrap();
     assert_eq!(trigger_count, 4);
 }
+
+#[test]
+fn cli_filename_filter_json_persists_prunes_and_clears_without_losing_roots() {
+    let f = Fixture::new();
+    let root = f.0.join("project");
+    let cache = root.join("generated-cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(root.join("player.cs"), "class Player {}").unwrap();
+    fs::write(root.join("player.cs.meta"), "guid: abc").unwrap();
+    fs::write(root.join("level.bytes"), "binary").unwrap();
+    fs::write(cache.join("artifact.txt"), "cached").unwrap();
+
+    // 1. Initial scan indexes everything.
+    f.run(&["index", "--root", root.to_str().unwrap()]);
+    let initial_hits = f.run(&["query", "player", "--mode", "name"]);
+    let initial_names: Vec<&str> = initial_hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["name"].as_str())
+        .collect();
+    assert!(initial_names.contains(&"player.cs"));
+    assert!(initial_names.contains(&"player.cs.meta"));
+
+    // 2. Standalone --filename-filter-json preserves saved roots and prunes excluded entries.
+    f.run(&[
+        "index",
+        "--filename-filter-json",
+        r#"{"deny_extensions":["meta"],"deny_folders":["generated-cache"]}"#,
+    ]);
+    let status = f.run(&["status", "--include-scope"]);
+    assert_eq!(
+        status["scope"]["filename_filter"]["deny_extensions"],
+        serde_json::json!(["meta"])
+    );
+    assert_eq!(
+        status["scope"]["filename_filter"]["deny_folders"],
+        serde_json::json!(["generated-cache"])
+    );
+    let filtered_hits = f.run(&["query", "player", "--mode", "name"]);
+    let filtered_names: Vec<&str> = filtered_hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["name"].as_str())
+        .collect();
+    assert!(filtered_names.contains(&"player.cs"));
+    assert!(!filtered_names.contains(&"player.cs.meta"));
+    let cache_hits = f.run(&["query", "artifact", "--mode", "name"]);
+    assert!(cache_hits.as_array().unwrap().is_empty());
+    let bytes_hits = f.run(&["query", "level.bytes", "--mode", "name"]);
+    assert_eq!(bytes_hits.as_array().unwrap().len(), 1);
+
+    // 3. Passing `{}` clears custom exclusions and restores `.meta` and `artifact.txt`.
+    f.run(&["index", "--filename-filter-json", "{}"]);
+    let cleared_status = f.run(&["status", "--include-scope"]);
+    assert!(cleared_status["scope"].get("filename_filter").is_none());
+    let restored_hits = f.run(&["query", "player.cs.meta", "--mode", "name"]);
+    assert_eq!(restored_hits.as_array().unwrap().len(), 1);
+}

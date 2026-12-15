@@ -195,6 +195,10 @@
     scopeAllowExt: document.getElementById("scope-allow-ext"),
     scopeDenyExt: document.getElementById("scope-deny-ext"),
     scopeDenyFolders: document.getElementById("scope-deny-folders"),
+    scopeFilenameAdvanced: document.getElementById("scope-filename-advanced"),
+    scopeFilenameFilterBadge: document.getElementById("scope-filename-filter-badge"),
+    scopeFilenameDenyExt: document.getElementById("scope-filename-deny-ext"),
+    scopeFilenameDenyFolders: document.getElementById("scope-filename-deny-folders"),
     scopeAllowList: document.getElementById("scope-allow-list"),
     scopeDenyList: document.getElementById("scope-deny-list"),
     scopeRootsWrap: document.getElementById("scope-roots-wrap"),
@@ -561,6 +565,12 @@
       allow_extensions: Array.isArray(s.allow_extensions) ? [...s.allow_extensions] : [],
       deny_extensions: Array.isArray(s.deny_extensions) ? [...s.deny_extensions] : [],
       deny_folders: Array.isArray(s.deny_folders) ? [...s.deny_folders] : [],
+      filename_deny_extensions: Array.isArray(s.filename_deny_extensions)
+        ? [...s.filename_deny_extensions]
+        : [],
+      filename_deny_folders: Array.isArray(s.filename_deny_folders)
+        ? [...s.filename_deny_folders]
+        : [],
     };
   }
 
@@ -1826,6 +1836,20 @@
     }
     if (dom.scopeDenyFolders && document.activeElement !== dom.scopeDenyFolders) {
       dom.scopeDenyFolders.value = (scopeDraft.deny_folders || []).join(", ");
+    }
+    if (dom.scopeFilenameDenyExt && document.activeElement !== dom.scopeFilenameDenyExt) {
+      dom.scopeFilenameDenyExt.value = (scopeDraft.filename_deny_extensions || []).join(", ");
+    }
+    if (dom.scopeFilenameDenyFolders && document.activeElement !== dom.scopeFilenameDenyFolders) {
+      dom.scopeFilenameDenyFolders.value = (scopeDraft.filename_deny_folders || []).join(", ");
+    }
+    if (dom.scopeFilenameFilterBadge) {
+      const fnRuleCount =
+        (scopeDraft.filename_deny_extensions || []).length +
+        (scopeDraft.filename_deny_folders || []).length;
+      dom.scopeFilenameFilterBadge.hidden = fnRuleCount === 0;
+      dom.scopeFilenameFilterBadge.textContent =
+        fnRuleCount > 0 ? t(`已配置 ${fnRuleCount} 项`, `${fnRuleCount} active`) : "";
     }
 
     const ocr = snapshot.ocr_status || {};
@@ -3736,6 +3760,32 @@
       });
     }
 
+    if (dom.scopeFilenameDenyExt) {
+      dom.scopeFilenameDenyExt.addEventListener("input", () => {
+        scopeDraft.filename_deny_extensions = parseExtensionList(dom.scopeFilenameDenyExt.value);
+        scopeDirty = true;
+        dom.scopeDirtyPill.hidden = false;
+        dom.scopeRevertBtn.hidden = false;
+        renderIndexTab();
+      });
+      dom.scopeFilenameDenyExt.addEventListener("blur", () => {
+        dom.scopeFilenameDenyExt.value = (scopeDraft.filename_deny_extensions || []).join(", ");
+      });
+    }
+
+    if (dom.scopeFilenameDenyFolders) {
+      dom.scopeFilenameDenyFolders.addEventListener("input", () => {
+        scopeDraft.filename_deny_folders = parseFolderNameList(dom.scopeFilenameDenyFolders.value);
+        scopeDirty = true;
+        dom.scopeDirtyPill.hidden = false;
+        dom.scopeRevertBtn.hidden = false;
+        renderIndexTab();
+      });
+      dom.scopeFilenameDenyFolders.addEventListener("blur", () => {
+        dom.scopeFilenameDenyFolders.value = (scopeDraft.filename_deny_folders || []).join(", ");
+      });
+    }
+
     if (dom.addScopeRootsBtn) {
       dom.addScopeRootsBtn.addEventListener("click", () => {
         postToHost({ type: "pick_folder_for", target: "scope_roots" });
@@ -3767,6 +3817,12 @@
       }
       if (dom.scopeDenyFolders) {
         scopeDraft.deny_folders = parseFolderNameList(dom.scopeDenyFolders.value);
+      }
+      if (dom.scopeFilenameDenyExt) {
+        scopeDraft.filename_deny_extensions = parseExtensionList(dom.scopeFilenameDenyExt.value);
+      }
+      if (dom.scopeFilenameDenyFolders) {
+        scopeDraft.filename_deny_folders = parseFolderNameList(dom.scopeFilenameDenyFolders.value);
       }
       scopeDirty = false;
       postToHost({ type: "apply_index_scope", scope: cloneScope(scopeDraft) });

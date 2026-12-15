@@ -972,6 +972,10 @@ pub struct IndexScopeView {
     pub deny_extensions: Vec<String>,
     #[serde(default)]
     pub deny_folders: Vec<String>,
+    #[serde(default)]
+    pub filename_deny_extensions: Vec<String>,
+    #[serde(default)]
+    pub filename_deny_folders: Vec<String>,
 }
 
 impl Default for IndexScopeView {
@@ -991,6 +995,8 @@ impl Default for IndexScopeView {
             allow_extensions: Vec::new(),
             deny_extensions: Vec::new(),
             deny_folders: Vec::new(),
+            filename_deny_extensions: Vec::new(),
+            filename_deny_folders: Vec::new(),
         }
     }
 }

@@ -248,6 +248,100 @@ pub struct Scope {
     /// indexed. Filename search is never affected.
     #[serde(default, skip_serializing_if = "ContentFilter::is_default")]
     pub content_filter: ContentFilter,
+    /// Opt-in exclusions from the index itself, independent of content selection.
+    #[serde(default, skip_serializing_if = "FilenameFilter::is_empty")]
+    pub filename_filter: FilenameFilter,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FilenameFilter {
+    /// File extensions, with or without the leading dot.
+    pub deny_extensions: Vec<String>,
+    /// Bare directory names, matched as whole components at any depth.
+    pub deny_folders: Vec<String>,
+}
+
+impl FilenameFilter {
+    /// Returns `true` when no custom filename extension or folder exclusions are configured.
+    pub fn is_empty(&self) -> bool {
+        self.deny_extensions.is_empty() && self.deny_folders.is_empty()
+    }
+
+    /// Canonicalizes extensions (trim, strip leading `.`/`*`, ASCII lowercase, dedup)
+    /// and bare folder names (trim, strip trailing slashes, drop empty, case-insensitive dedup).
+    pub fn normalized(&self) -> Self {
+        let mut deny_extensions = Vec::with_capacity(self.deny_extensions.len());
+        for raw in &self.deny_extensions {
+            let ext = raw
+                .trim()
+                .trim_start_matches(['.', '*'])
+                .trim()
+                .to_ascii_lowercase();
+            if !ext.is_empty() && !deny_extensions.iter().any(|e| e == &ext) {
+                deny_extensions.push(ext);
+            }
+        }
+        let mut deny_folders = Vec::with_capacity(self.deny_folders.len());
+        for raw in &self.deny_folders {
+            let folder = raw.trim().trim_end_matches(['/', '\\']).trim();
+            if !folder.is_empty()
+                && !deny_folders
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(folder))
+            {
+                deny_folders.push(folder.to_string());
+            }
+        }
+        Self {
+            deny_extensions,
+            deny_folders,
+        }
+    }
+
+    /// Returns `true` when `path` should be excluded from the entire filename & content catalog.
+    ///
+    /// Extension matching applies only to files; directory-name matching is evaluated strictly
+    /// below the deepest matching scan root in `roots` (matching `ContentFilter::excludes`) so a
+    /// scan root or user home directory whose own name matches a denied folder is never wiped.
+    pub(crate) fn excludes(&self, path: &Path, directory: bool, roots: &[PathBuf]) -> bool {
+        if !directory
+            && !self.deny_extensions.is_empty()
+            && let Some(ext) = path.extension().and_then(|s| s.to_str())
+            && !ext.is_empty()
+            && listed(&self.deny_extensions, ext)
+        {
+            return true;
+        }
+        self.excludes_folder(path, directory, roots)
+    }
+
+    /// Checks only directory-name exclusions below the deepest matching scan root in `roots`.
+    pub(crate) fn excludes_folder(&self, path: &Path, directory: bool, roots: &[PathBuf]) -> bool {
+        // Watch events can arrive for a child without visiting its parents.
+        if self.deny_folders.is_empty() {
+            return false;
+        }
+        let relative = roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path);
+        let folder = if directory {
+            Some(relative)
+        } else {
+            relative.parent()
+        };
+        folder.is_some_and(|dir| {
+            dir.components().any(|part| {
+                self.deny_folders.iter().any(|name| {
+                    let denied = name.trim().trim_end_matches(['/', '\\']).trim();
+                    !denied.is_empty() && part.as_os_str().eq_ignore_ascii_case(denied)
+                })
+            })
+        })
+    }
 }
 
 /// Content-only selection rules. Every field is optional in JSON.
@@ -1516,7 +1610,8 @@ fn read_status_stamp(conn: &Connection) -> Result<Option<StatusStamp>> {
     }))
 }
 
-fn attach_scope(
+/// Add the public scope fields to an index status report when requested.
+pub fn attach_scope(
     conn: &Connection,
     mut report: serde_json::Value,
     include_scope: bool,
@@ -1530,6 +1625,9 @@ fn attach_scope(
             "content_roots": scope.content_roots,
             "content_filter": scope.content_filter,
         });
+        if !scope.filename_filter.is_empty() {
+            report["scope"]["filename_filter"] = serde_json::to_value(scope.filename_filter)?;
+        }
     }
     Ok(report)
 }

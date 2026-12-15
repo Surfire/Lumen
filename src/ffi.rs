@@ -364,18 +364,8 @@ unsafe fn request(
                 let openai = parse_local_openai(q.openai_url, q.openai_model)?;
                 let status = handle.with_aux_session(|session| match openai.as_ref() {
                     Some(cfg) => crate::diagnose::read_snapshot(&session.conn, |snapshot| {
-                        let mut report = crate::status_with_local_openai(snapshot, cfg)?;
-                        if include_scope && let Some(scope) = crate::saved_index_scope(snapshot)? {
-                            report["scope"] = serde_json::json!({
-                                "roots": scope.roots,
-                                "allow": scope.allow,
-                                "deny": scope.deny,
-                                "documents": scope.documents,
-                                "content_roots": scope.content_roots,
-                                "content_filter": scope.content_filter,
-                            });
-                        }
-                        Ok(report)
+                        let report = crate::status_with_local_openai(snapshot, cfg)?;
+                        crate::attach_scope(snapshot, report, include_scope)
                     }),
                     None => session.status(include_scope),
                 })?;

@@ -27,6 +27,8 @@ export interface IndexScopeView {
   extra_allow_ext?: string[];
   extra_deny_ext?: string[];
   extra_deny_folders?: string[];
+  filename_deny_extensions?: string[];
+  filename_deny_folders?: string[];
   image_ocr_enabled?: boolean;
   ocr_languages?: string[];
 }

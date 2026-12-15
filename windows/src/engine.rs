@@ -1843,6 +1843,8 @@ impl EngineHandle {
             allow_extensions: scope.content_filter.allow_extensions,
             deny_extensions: scope.content_filter.deny_extensions,
             deny_folders: scope.content_filter.deny_folders,
+            filename_deny_extensions: scope.filename_filter.deny_extensions,
+            filename_deny_folders: scope.filename_filter.deny_folders,
         }
     }
 
@@ -1910,6 +1912,7 @@ impl EngineHandle {
             Some(content_vec.clone())
         };
         let content_filter = content_filter_from_view(&scope);
+        let filename_filter = filename_filter_from_view(&scope);
         let image_ocr = documents && scope.image_ocr;
 
         let new_scope = Scope {
@@ -1920,6 +1923,7 @@ impl EngineHandle {
             content_roots,
             image_ocr,
             content_filter,
+            filename_filter,
             ..Scope::default()
         };
 
@@ -1939,6 +1943,7 @@ impl EngineHandle {
                     prior.roots == new_scope.roots
                         && prior.allow == new_scope.allow
                         && prior.deny == new_scope.deny
+                        && prior.filename_filter == new_scope.filename_filter
                 });
                 let result: Result<()> = if handle.db_path.exists()
                     && same_name_scope
@@ -3156,6 +3161,14 @@ fn content_filter_from_view(scope: &IndexScopeView) -> lumen::ContentFilter {
     }
 }
 
+fn filename_filter_from_view(scope: &IndexScopeView) -> lumen::FilenameFilter {
+    lumen::FilenameFilter {
+        deny_extensions: scope.filename_deny_extensions.clone(),
+        deny_folders: scope.filename_deny_folders.clone(),
+    }
+    .normalized()
+}
+
 fn normalize_volume_cmp(raw: &str) -> String {
     let trimmed = raw.trim().replace('/', "\\");
     let stripped = trimmed.trim_end_matches('\\');
@@ -4147,6 +4160,7 @@ mod tests {
             allow_extensions: vec!["rs".to_string(), "txt".to_string()],
             deny_extensions: vec!["tmp".to_string()],
             deny_folders: vec!["secret_cache".to_string()],
+            ..IndexScopeView::default()
         };
         engine
             .apply_scope_and_reindex(scope_view.clone(), move |evt| {
@@ -5310,6 +5324,117 @@ mod tests {
         assert!(
             !engine.content_drain.state.lock().unwrap().active,
             "live Windows drain worker must exit back to idle after converging"
+        );
+    }
+
+    #[test]
+    fn apply_scope_and_reindex_persists_updates_and_clears_filename_filter() {
+        let temp = make_temp_dir("filename-filter-view");
+        let root = temp.0.join("workspace");
+        let cache = root.join("generated-cache");
+        fs::create_dir_all(&cache).unwrap();
+        let kept = root.join("main.rs");
+        let meta = root.join("main.rs.meta");
+        let bytes = root.join("blob.bytes");
+        let cached = cache.join("temp.txt");
+        fs::write(&kept, "fn main() {}\n").unwrap();
+        fs::write(&meta, "guid: 1\n").unwrap();
+        fs::write(&bytes, "bytes\n").unwrap();
+        fs::write(&cached, "cache\n").unwrap();
+
+        let db_path = temp.0.join("index.sqlite");
+        let engine = EngineHandle::open(&db_path).expect("open handle");
+
+        let apply_and_wait = |view: IndexScopeView| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            engine
+                .apply_scope_and_reindex(view, move |evt| {
+                    let _ = tx.send(evt);
+                })
+                .expect("apply_scope_and_reindex");
+            let mut ready = false;
+            while let Ok(evt) = rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                if evt == EngineEvent::Ready {
+                    ready = true;
+                    break;
+                }
+                assert_ne!(evt, EngineEvent::ReindexFailed, "scope reindex failed");
+            }
+            assert!(ready, "expected EngineEvent::Ready");
+        };
+
+        // 1. Apply filename_filter via IndexScopeView.
+        apply_and_wait(IndexScopeView {
+            roots: vec![root.to_string_lossy().into_owned()],
+            filename_deny_extensions: vec![" .META ".into(), "byte".into()],
+            filename_deny_folders: vec!["generated-cache/".into()],
+            ..IndexScopeView::default()
+        });
+
+        let view = engine.current_scope_view();
+        assert_eq!(view.filename_deny_extensions, vec!["meta", "byte"]);
+        assert_eq!(view.filename_deny_folders, vec!["generated-cache"]);
+        let main_hits = engine.search("main.rs", Mode::Name, 10).unwrap();
+        assert!(main_hits.iter().any(|h| h.name == "main.rs"));
+        assert!(!main_hits.iter().any(|h| h.name == "main.rs.meta"));
+        assert!(
+            engine
+                .search("blob.bytes", Mode::Name, 10)
+                .unwrap()
+                .iter()
+                .any(|h| h.name == "blob.bytes")
+        );
+        assert!(
+            engine
+                .search("temp.txt", Mode::Name, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Content-only change preserves filename_filter on the fast content-scope path.
+        apply_and_wait(IndexScopeView {
+            roots: vec![root.to_string_lossy().into_owned()],
+            documents: true,
+            content_roots: vec![root.to_string_lossy().into_owned()],
+            filename_deny_extensions: vec!["meta".into(), "byte".into()],
+            filename_deny_folders: vec!["generated-cache".into()],
+            ..IndexScopeView::default()
+        });
+        let view_after_content = engine.current_scope_view();
+        assert_eq!(
+            view_after_content.filename_deny_extensions,
+            vec!["meta", "byte"]
+        );
+        assert_eq!(
+            view_after_content.filename_deny_folders,
+            vec!["generated-cache"]
+        );
+        assert!(
+            !engine
+                .search("main.rs.meta", Mode::Name, 10)
+                .unwrap()
+                .iter()
+                .any(|h| h.name == "main.rs.meta")
+        );
+
+        // 3. Clearing filename_filter triggers a name-scope rescan and restores `.meta`.
+        apply_and_wait(IndexScopeView {
+            roots: vec![root.to_string_lossy().into_owned()],
+            documents: true,
+            content_roots: vec![root.to_string_lossy().into_owned()],
+            filename_deny_extensions: Vec::new(),
+            filename_deny_folders: Vec::new(),
+            ..IndexScopeView::default()
+        });
+        let cleared = engine.current_scope_view();
+        assert!(cleared.filename_deny_extensions.is_empty());
+        assert!(cleared.filename_deny_folders.is_empty());
+        assert!(
+            engine
+                .search("main.rs.meta", Mode::Name, 10)
+                .unwrap()
+                .iter()
+                .any(|h| h.name == "main.rs.meta")
         );
     }
 }

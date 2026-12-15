@@ -1028,3 +1028,44 @@ test("settings.js renders Export Logs inside Advanced Maintenance, localizes it,
     path: null,
   });
 });
+
+test("settings.js renders Advanced Filename Exclusions, updates rule badge, and sends filename_deny_* in apply_index_scope", () => {
+  const { settings, postedMessages, sendHost } = bootRealSettingsApp();
+  settings.setActiveTab("index", false);
+  postedMessages.length = 0;
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({
+      locale: "zh-Hans",
+      index_scope: {
+        roots: ["C:\\Work\\UnityGame"],
+        allow: [],
+        deny: [],
+        documents: false,
+        content_roots: [],
+        filename_deny_extensions: ["meta"],
+        filename_deny_folders: ["generated-cache"],
+      },
+    }),
+  });
+
+  assert.equal(settings.dom.scopeFilenameDenyExt.value, "meta");
+  assert.equal(settings.dom.scopeFilenameDenyFolders.value, "generated-cache");
+  assert.equal(settings.dom.scopeFilenameFilterBadge.hidden, false);
+  assert.equal(settings.dom.scopeFilenameFilterBadge.textContent, "已配置 2 项");
+
+  // Edit filename exclusion inputs, verify dirty pill + live count badge, and apply.
+  settings.dom.scopeFilenameDenyExt.value = ".meta, byte";
+  settings.dom.scopeFilenameDenyExt.dispatchEvent({ type: "input", bubbles: true });
+  settings.dom.scopeFilenameDenyFolders.value = "generated-cache, Temp";
+  settings.dom.scopeFilenameDenyFolders.dispatchEvent({ type: "input", bubbles: true });
+  assert.equal(settings.dom.scopeDirtyPill.hidden, false);
+  assert.equal(settings.dom.scopeFilenameFilterBadge.textContent, "已配置 4 项");
+
+  settings.dom.scopeApplyBtn.click();
+  const applied = postedMessages.at(-1);
+  assert.equal(applied.type, "apply_index_scope");
+  assert.deepEqual(applied.scope.filename_deny_extensions, ["meta", "byte"]);
+  assert.deepEqual(applied.scope.filename_deny_folders, ["generated-cache", "Temp"]);
+});

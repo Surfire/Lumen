@@ -1,7 +1,7 @@
 {
-  "version": "0.12.1-rc.2",
-  "build": "80",
-  "sha256": "2e084cbad653fbaf5eed471d20f289eb3d9704d649dc12acffa779cc521df25b",
-  "url": "https://github.com/Surfire/Lumen/releases/download/v0.12.1-rc.2/Lumen-macos-arm64.zip",
-  "notes": "Lumen v0.12.1-rc.2 (macOS 14+ & Windows 11)"
+  "version": "0.12.1-rc.3",
+  "build": "81",
+  "sha256": "394e4d61c60b2456e8a4d32c87bece66911ddbadf29dbbafca9c0f02932c8636",
+  "url": "https://github.com/Surfire/Lumen/releases/download/v0.12.1-rc.3/Lumen-macos-universal.zip",
+  "notes": "Lumen v0.12.1-rc.3 (macOS 14+ & Windows 11)"
 }

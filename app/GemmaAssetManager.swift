@@ -14,16 +14,43 @@ struct GemmaAssetSpec: Decodable, Equatable, Sendable {
     let sha256: String
 }
 
+struct GemmaArchAssets: Decodable, Equatable, Sendable {
+    let archive: GemmaAssetSpec
+    let runtime: [String: GemmaAssetSpec]
+}
+
 struct GemmaAssetManifest: Decodable, Equatable, Sendable {
     let model: GemmaAssetSpec
     let image_projector: GemmaAssetSpec
     let archive: GemmaAssetSpec
     let runtime: [String: GemmaAssetSpec]
+    let macos_x86_64: GemmaArchAssets?
+
+    static var isIntelMac: Bool {
+        #if arch(x86_64)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    func resolvedArchive(intel: Bool = Self.isIntelMac) -> GemmaAssetSpec {
+        intel ? (macos_x86_64?.archive ?? archive) : archive
+    }
+
+    func resolvedRuntime(intel: Bool = Self.isIntelMac) -> [String: GemmaAssetSpec] {
+        intel ? (macos_x86_64?.runtime ?? runtime) : runtime
+    }
+
+    var activeArchive: GemmaAssetSpec { resolvedArchive() }
+    var activeRuntime: [String: GemmaAssetSpec] { resolvedRuntime() }
 
     var modelName: String { model.name ?? "embeddinggemma-2-Q8_0.gguf" }
     var projectorName: String { image_projector.name ?? "mmproj-embeddinggemma-2-Q8_0.gguf" }
-    var archiveName: String { archive.name ?? "llama-b11457-bin-macos-arm64.tar.gz" }
-    /// `llama-b11457-bin-macos-arm64.tar.gz` is published under the GitHub release tag `b11457`.
+    var archiveName: String {
+        activeArchive.name ?? (Self.isIntelMac ? "llama-b11457-bin-macos-x64.tar.gz" : "llama-b11457-bin-macos-arm64.tar.gz")
+    }
+    /// `llama-b11457-bin-macos-{arm64,x64}.tar.gz` is published under the GitHub release tag `b11457`.
     var runtimeTag: String {
         let parts = archiveName.split(separator: "-")
         return parts.count > 1 ? String(parts[1]) : "b11457"
@@ -118,7 +145,7 @@ final class GemmaAssetManager: ObservableObject {
         return min(1, Double(downloadedBytes) / Double(totalBytes))
     }
 
-    var textBytes: Int64 { manifest.map { $0.model.size + $0.archive.size } ?? 0 }
+    var textBytes: Int64 { manifest.map { $0.model.size + $0.activeArchive.size } ?? 0 }
     var imageBytes: Int64 { manifest?.image_projector.size ?? 0 }
 
     /// Cheap presence check (lstat + exact size); `lumen model-status --verify` owns the SHA-256 check.
@@ -199,7 +226,7 @@ final class GemmaAssetManager: ObservableObject {
     nonisolated static func textAssetsPresent(home: URL, manifest: GemmaAssetManifest) -> Bool {
         let runtime = home.appendingPathComponent("runtime", isDirectory: true)
         return regularFile(home.appendingPathComponent(manifest.modelName), size: manifest.model.size)
-            && manifest.runtime.allSatisfy { regularFile(runtime.appendingPathComponent($0.key), size: $0.value.size) }
+            && manifest.activeRuntime.allSatisfy { regularFile(runtime.appendingPathComponent($0.key), size: $0.value.size) }
     }
 
     /// The installed default projector, when present with its pinned size.
@@ -220,7 +247,7 @@ final class GemmaAssetManager: ObservableObject {
             switch Int64(info.st_size) {
             case manifest.model.size: found[.model] = url
             case manifest.image_projector.size: found[.imageProjector] = url
-            case manifest.archive.size: found[.runtimeArchive] = url
+            case manifest.activeArchive.size: found[.runtimeArchive] = url
             default: continue
             }
         }
@@ -268,7 +295,7 @@ final class GemmaAssetManager: ObservableObject {
     func importFiles(_ urls: [URL], completion: @escaping (Bool) -> Void = { _ in }) {
         guard let manifest, !busy else { return }
         let found = Self.classify(urls, manifest: manifest)
-        let runtimePresent = manifest.runtime.allSatisfy {
+        let runtimePresent = manifest.activeRuntime.allSatisfy {
             Self.regularFile(home.appendingPathComponent("runtime").appendingPathComponent($0.key), size: $0.value.size)
         }
         let modelPresent = Self.regularFile(home.appendingPathComponent(manifest.modelName), size: manifest.model.size)
@@ -377,7 +404,7 @@ final class GemmaAssetManager: ObservableObject {
         switch asset {
         case .model: return manifest.model
         case .imageProjector: return manifest.image_projector
-        case .runtimeArchive: return manifest.archive
+        case .runtimeArchive: return manifest.activeArchive
         }
     }
 
@@ -386,14 +413,16 @@ final class GemmaAssetManager: ObservableObject {
     /// Extracts only the pinned members with `/usr/bin/tar` (bsdtar rejects `..`, absolute paths, and
     /// writes through symlinks by default), then re-verifies every member before it can be installed.
     private nonisolated static func unpackRuntime(_ archive: URL, manifest: GemmaAssetManifest, staging: URL) throws -> URL {
-        guard let directory = manifest.archive.directory, !directory.isEmpty, !directory.contains("/"), directory != ".." else {
+        let activeArchive = manifest.activeArchive
+        let activeRuntime = manifest.activeRuntime
+        guard let directory = activeArchive.directory, !directory.isEmpty, !directory.contains("/"), directory != ".." else {
             throw failure("Invalid runtime manifest")
         }
         let extract = staging.appendingPathComponent("extract", isDirectory: true)
         let runtime = staging.appendingPathComponent("runtime", isDirectory: true)
         guard mkdir(extract.path, 0o700) == 0, mkdir(runtime.path, 0o700) == 0 else { throw failure("Could not stage the runtime") }
         var members: [String: String] = [:]
-        for (name, spec) in manifest.runtime {
+        for (name, spec) in activeRuntime {
             guard let member = spec.member, !member.isEmpty, !member.contains("/"), member != "..",
                   !name.isEmpty, !name.contains("/"), name != ".." else { throw failure("Invalid runtime manifest") }
             members[name] = "\(directory)/\(member)"
@@ -409,7 +438,7 @@ final class GemmaAssetManager: ObservableObject {
         tar.waitUntilExit()
         guard tar.terminationStatus == 0 else { throw failure("Could not unpack the runtime archive") }
         for (name, member) in members {
-            guard let spec = manifest.runtime[name] else { continue }
+            guard let spec = activeRuntime[name] else { continue }
             let source = extract.appendingPathComponent(member)
             guard verifyFileSHA256(at: source, expectedSHA256: spec.sha256, expectedSize: spec.size) else {
                 throw failure("Unexpected size or SHA-256 for runtime \(name)")

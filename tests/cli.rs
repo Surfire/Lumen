@@ -3617,8 +3617,13 @@ static int dataless_lstat(const char *path, struct stat *buf) {
 __attribute__((used, section("__DATA,__interpose")))
 static const struct { const void *replacement; const void *original; } hook = {dataless_lstat, lstat};
 "#).unwrap();
+        let cc_arch = if cfg!(target_arch = "x86_64") {
+            "x86_64"
+        } else {
+            "arm64"
+        };
         let compile = Command::new("cc")
-            .args(["-dynamiclib", "-o"])
+            .args(["-arch", cc_arch, "-dynamiclib", "-o"])
             .arg(&library)
             .arg(&source)
             .output()
@@ -4022,8 +4027,13 @@ static const struct { const void *replacement; const void *original; } hook = {p
 "#,
         )
         .unwrap();
+        let cc_arch = if cfg!(target_arch = "x86_64") {
+            "x86_64"
+        } else {
+            "arm64"
+        };
         let compile = Command::new("cc")
-            .args(["-dynamiclib", "-o"])
+            .args(["-arch", cc_arch, "-dynamiclib", "-o"])
             .arg(&library)
             .arg(&source)
             .output()
@@ -4269,8 +4279,13 @@ static const struct { const void *replacement; const void *original; } interpose
 "#,
         )
         .unwrap();
+        let cc_arch = if cfg!(target_arch = "x86_64") {
+            "x86_64"
+        } else {
+            "arm64"
+        };
         let cc = Command::new("cc")
-            .args(["-dynamiclib", "-o"])
+            .args(["-arch", cc_arch, "-dynamiclib", "-o"])
             .arg(&library)
             .arg(&source)
             .output()
@@ -4737,8 +4752,13 @@ static const struct { const void *replacement; const void *original; } interpose
 "#,
         )
         .unwrap();
+        let cc_arch = if cfg!(target_arch = "x86_64") {
+            "x86_64"
+        } else {
+            "arm64"
+        };
         let cc = Command::new("cc")
-            .args(["-dynamiclib", "-o"])
+            .args(["-arch", cc_arch, "-dynamiclib", "-o"])
             .arg(&library)
             .arg(&source)
             .output()

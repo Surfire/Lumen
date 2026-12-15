@@ -2,14 +2,82 @@
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
-SWIFT_TARGET="$(uname -m)-apple-macosx14.0"
-# Match the bundled SQLite C object to the app without changing Rust host proc-macro builds.
-RUST_TARGET="$(rustc --print host-tuple)"
-C_FLAGS="$(printenv "CFLAGS_$RUST_TARGET" || printenv "CFLAGS_$(printf '%s' "$RUST_TARGET" | tr '-' '_')" || :)"
-env "CFLAGS_$RUST_TARGET=$C_FLAGS -mmacosx-version-min=14.0" cargo build --locked --release "$@"
+HOST_ARCH="$(uname -m)"
+HOST_RUST_TARGET="$(rustc --print host-tuple)"
+LUMEN_ARCH="${LUMEN_ARCH:-$HOST_ARCH}"
+case "$LUMEN_ARCH" in
+    arm64|x86_64|universal) ;;
+    *)
+        echo "Unsupported LUMEN_ARCH='$LUMEN_ARCH' (expected arm64, x86_64, or universal)" >&2
+        exit 2
+        ;;
+esac
+
+rust_triple_for_arch() {
+    case "$1" in
+        arm64) printf '%s\n' "aarch64-apple-darwin" ;;
+        x86_64) printf '%s\n' "x86_64-apple-darwin" ;;
+        *) echo "Unsupported macOS architecture: $1" >&2; exit 2 ;;
+    esac
+}
+
+rust_dir_for_arch() {
+    triple="$(rust_triple_for_arch "$1")"
+    if [ "$triple" = "$HOST_RUST_TARGET" ]; then
+        printf '%s\n' "target/release"
+    else
+        printf '%s\n' "target/$triple/release"
+    fi
+}
+
+build_rust_slice() {
+    slice_arch="$1"
+    shift
+    triple="$(rust_triple_for_arch "$slice_arch")"
+    c_flags_var="CFLAGS_$(printf '%s' "$triple" | tr '-' '_')"
+    c_flags="$(printenv "CFLAGS_$triple" || printenv "$c_flags_var" || :)"
+    # Match the bundled SQLite C object to the app without changing Rust host proc-macro builds.
+    if [ "$triple" = "$HOST_RUST_TARGET" ]; then
+        env "CFLAGS_$triple=$c_flags -mmacosx-version-min=14.0" "$c_flags_var=$c_flags -mmacosx-version-min=14.0" \
+            cargo build --locked --release "$@"
+    else
+        env "CFLAGS_$triple=$c_flags -mmacosx-version-min=14.0" "$c_flags_var=$c_flags -mmacosx-version-min=14.0" \
+            cargo build --locked --release --target "$triple" "$@"
+    fi
+}
+
+binary_matches_arch() {
+    bin="$1"
+    mode="$2"
+    [ -x "$bin" ] || return 1
+    archs="$(/usr/bin/lipo -archs "$bin" 2>/dev/null || :)"
+    if [ "$mode" = "universal" ]; then
+        case " $archs " in
+            *" arm64 "*)
+                case " $archs " in
+                    *" x86_64 "*) return 0 ;;
+                esac
+                ;;
+        esac
+        return 1
+    fi
+    [ "$archs" = "$mode" ]
+}
+
 APP="${LUMEN_BUILD_APP_DIR:-$PWD/target/Lumen.app}"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/lumen "$APP/Contents/Resources/lumen"
+if [ "$LUMEN_ARCH" = "universal" ]; then
+    build_rust_slice arm64 "$@"
+    build_rust_slice x86_64 "$@"
+    ARM64_RUST_DIR="$(rust_dir_for_arch arm64)"
+    X64_RUST_DIR="$(rust_dir_for_arch x86_64)"
+    /usr/bin/lipo -create "$ARM64_RUST_DIR/lumen" "$X64_RUST_DIR/lumen" -output "$APP/Contents/Resources/lumen"
+    chmod 0755 "$APP/Contents/Resources/lumen"
+else
+    build_rust_slice "$LUMEN_ARCH" "$@"
+    SLICE_RUST_DIR="$(rust_dir_for_arch "$LUMEN_ARCH")"
+    cp "$SLICE_RUST_DIR/lumen" "$APP/Contents/Resources/lumen"
+fi
 # An incremental rebuild may still contain retired helpers.
 rm -f "$APP/Contents/Resources/lumen-extensions" "$APP/Contents/Resources/LumenLocalEmbedding" "$APP/Contents/Resources/local-bge.py"
 if [ ! -f "$APP/Contents/Resources/gemma-assets.json" ] || [ scripts/gemma-assets.json -nt "$APP/Contents/Resources/gemma-assets.json" ]; then
@@ -43,21 +111,64 @@ if [ "$SWIFT_OPT" = "-Onone" ]; then
     OPT_FLAG=-DLUMEN_SWIFT_UNOPTIMIZED
 fi
 SHARED_SWIFT_SOURCES="$(grep -Ev '^[[:space:]]*(#|$)' scripts/swift-sources.txt)"
-# The archive supplies SQLite for Rust and Swift's SQLite3 calls. Strip unused
-# archive code and dylibs (including the SQLite3 module's system autolink).
-# shellcheck disable=SC2086
-xcrun swiftc "$SWIFT_OPT" -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGET" -module-cache-path "$PWD/target/SwiftModuleCache" -parse-as-library \
-    -import-objc-header include/lumen_core.h target/release/liblumen.a -larchive \
-    -Xlinker -dead_strip -Xlinker -dead_strip_dylibs \
-    -framework DiskArbitration -framework IOKit -framework WebKit -framework Contacts -framework EventKit \
-    $SMOKE_FLAG $OPT_FLAG \
-    app/LumenApp.swift $SHARED_SWIFT_SOURCES $SMOKE_SOURCE -o "$APP/Contents/MacOS/Lumen"
-if [ ! -x "$APP/Contents/Resources/LumenPdfExtractor" ] || [ app/ExtractPdf.swift -nt "$APP/Contents/Resources/LumenPdfExtractor" ]; then
-    xcrun swiftc "$SWIFT_OPT" -swift-version 5 -target "$SWIFT_TARGET" -module-cache-path "$PWD/target/SwiftModuleCache" app/ExtractPdf.swift -o "$APP/Contents/Resources/LumenPdfExtractor"
+
+compile_swift_app() {
+    slice_arch="$1"
+    rust_lib="$2"
+    out_bin="$3"
+    # The archive supplies SQLite for Rust and Swift's SQLite3 calls. Strip unused
+    # archive code and dylibs (including the SQLite3 module's system autolink).
+    # shellcheck disable=SC2086
+    xcrun swiftc "$SWIFT_OPT" -j "$(sysctl -n hw.ncpu)" -swift-version 5 \
+        -target "${slice_arch}-apple-macosx14.0" \
+        -module-cache-path "$PWD/target/SwiftModuleCache/$slice_arch" -parse-as-library \
+        -import-objc-header include/lumen_core.h "$rust_lib" -larchive \
+        -Xlinker -dead_strip -Xlinker -dead_strip_dylibs \
+        -framework DiskArbitration -framework IOKit -framework WebKit -framework Contacts -framework EventKit \
+        $SMOKE_FLAG $OPT_FLAG \
+        app/LumenApp.swift $SHARED_SWIFT_SOURCES $SMOKE_SOURCE -o "$out_bin"
+}
+
+compile_swift_helper() {
+    slice_arch="$1"
+    src_file="$2"
+    out_bin="$3"
+    xcrun swiftc "$SWIFT_OPT" -swift-version 5 \
+        -target "${slice_arch}-apple-macosx14.0" \
+        -module-cache-path "$PWD/target/SwiftModuleCache/$slice_arch" \
+        "$src_file" -o "$out_bin"
+}
+
+build_helper_binary() {
+    src_file="$1"
+    dest_bin="$2"
+    helper_name="$(basename "$dest_bin")"
+    if binary_matches_arch "$dest_bin" "$LUMEN_ARCH" && [ ! "$src_file" -nt "$dest_bin" ]; then
+        return 0
+    fi
+    if [ "$LUMEN_ARCH" = "universal" ]; then
+        compile_swift_helper arm64 "$src_file" "$SLICE_WORK/arm64/$helper_name"
+        compile_swift_helper x86_64 "$src_file" "$SLICE_WORK/x86_64/$helper_name"
+        /usr/bin/lipo -create "$SLICE_WORK/arm64/$helper_name" "$SLICE_WORK/x86_64/$helper_name" -output "$dest_bin"
+        chmod 0755 "$dest_bin"
+    else
+        compile_swift_helper "$LUMEN_ARCH" "$src_file" "$dest_bin"
+    fi
+}
+
+if [ "$LUMEN_ARCH" = "universal" ]; then
+    SLICE_WORK="$(mktemp -d "${TMPDIR:-/tmp}/lumen-universal-slices.XXXXXXXX")"
+    trap 'rm -rf "$SLICE_WORK"' EXIT
+    mkdir -p "$SLICE_WORK/arm64" "$SLICE_WORK/x86_64"
+    compile_swift_app arm64 "$ARM64_RUST_DIR/liblumen.a" "$SLICE_WORK/arm64/Lumen"
+    compile_swift_app x86_64 "$X64_RUST_DIR/liblumen.a" "$SLICE_WORK/x86_64/Lumen"
+    /usr/bin/lipo -create "$SLICE_WORK/arm64/Lumen" "$SLICE_WORK/x86_64/Lumen" -output "$APP/Contents/MacOS/Lumen"
+    chmod 0755 "$APP/Contents/MacOS/Lumen"
+else
+    compile_swift_app "$LUMEN_ARCH" "$SLICE_RUST_DIR/liblumen.a" "$APP/Contents/MacOS/Lumen"
 fi
-if [ ! -x "$APP/Contents/Resources/LumenImageOcrExtractor" ] || [ app/ExtractImageOcr.swift -nt "$APP/Contents/Resources/LumenImageOcrExtractor" ]; then
-    xcrun swiftc "$SWIFT_OPT" -swift-version 5 -target "$SWIFT_TARGET" -module-cache-path "$PWD/target/SwiftModuleCache" app/ExtractImageOcr.swift -o "$APP/Contents/Resources/LumenImageOcrExtractor"
-fi
+build_helper_binary app/ExtractPdf.swift "$APP/Contents/Resources/LumenPdfExtractor"
+build_helper_binary app/ExtractImageOcr.swift "$APP/Contents/Resources/LumenImageOcrExtractor"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -68,8 +179,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
  <key>CFBundleName</key><string>Lumen</string>
  <key>CFBundleIconFile</key><string>Lumen.icns</string>
  <key>CFBundlePackageType</key><string>APPL</string>
- <key>CFBundleShortVersionString</key><string>0.12.1-rc.2</string>
- <key>CFBundleVersion</key><string>80</string>
+ <key>CFBundleShortVersionString</key><string>0.12.1-rc.3</string>
+ <key>CFBundleVersion</key><string>81</string>
  <key>LSMinimumSystemVersion</key><string>14.0</string>
  <key>LSUIElement</key><true/>
  <key>NSAppleEventsUsageDescription</key><string>Lumen uses macOS automation only when you run a system action such as Empty Trash or Toggle Dark Mode.</string>

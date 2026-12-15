@@ -380,8 +380,8 @@ def check_post_release(version: str) -> list[str]:
     )
     asset_names = {a["name"] for a in rel_data.get("assets", [])}
     required_assets = {
-        "Lumen-macos-arm64.dmg",
-        "Lumen-macos-arm64.zip",
+        "Lumen-macos-universal.dmg",
+        "Lumen-macos-universal.zip",
         f"Lumen-{version}-win64-setup.exe",
         f"Lumen-{version}-win64-portable.zip",
         "lumen-update.json",
@@ -477,9 +477,9 @@ def check_post_release(version: str) -> list[str]:
             sha_map[parts[1]] = parts[0].lower()
 
     if not is_prerelease:
-        mac_zip_sha = sha_map.get("Lumen-macos-arm64.zip", "")
+        mac_zip_sha = sha_map.get("Lumen-macos-universal.zip", "")
         win_setup_sha = sha_map.get(f"Lumen-{version}-win64-setup.exe", "")
-        expect(bool(mac_zip_sha), "SHA256SUMS.txt missing Lumen-macos-arm64.zip")
+        expect(bool(mac_zip_sha), "SHA256SUMS.txt missing Lumen-macos-universal.zip")
         expect(bool(win_setup_sha), f"SHA256SUMS.txt missing Lumen-{version}-win64-setup.exe")
 
         # 2a. Surfire/homebrew-tap live cask
@@ -487,6 +487,8 @@ def check_post_release(version: str) -> list[str]:
         if rc == 0:
             tap_rb = base64.b64decode(tap_b64).decode("utf-8")
             expect(f'version "{version}"' in tap_rb, f"Surfire/homebrew-tap Casks/lumen.rb is not at version {version}")
+            expect("Lumen-macos-universal.zip" in tap_rb, "Surfire/homebrew-tap Casks/lumen.rb url does not reference Lumen-macos-universal.zip")
+            expect("depends_on arch: :arm64" not in tap_rb, "Surfire/homebrew-tap Casks/lumen.rb still restricts depends_on arch: :arm64")
             if mac_zip_sha:
                 expect(f'sha256 "{mac_zip_sha}"' in tap_rb, "Surfire/homebrew-tap Casks/lumen.rb sha256 mismatch")
         else:
@@ -495,6 +497,8 @@ def check_post_release(version: str) -> list[str]:
         # 2b. In-repo Homebrew cask mirror
         repo_cask = read_text("packaging/homebrew/Casks/lumen.rb")
         expect(f'version "{version}"' in repo_cask, f"packaging/homebrew/Casks/lumen.rb is not at version {version}")
+        expect("Lumen-macos-universal.zip" in repo_cask, "packaging/homebrew/Casks/lumen.rb url does not reference Lumen-macos-universal.zip")
+        expect("depends_on arch: :arm64" not in repo_cask, "packaging/homebrew/Casks/lumen.rb still restricts depends_on arch: :arm64")
         if mac_zip_sha:
             expect(f'sha256 "{mac_zip_sha}"' in repo_cask, "packaging/homebrew/Casks/lumen.rb sha256 mismatch")
 

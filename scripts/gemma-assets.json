@@ -83,5 +83,72 @@
       "size": 1078,
       "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
     }
+  },
+  "macos_x86_64": {
+    "archive": {
+      "name": "llama-b11457-bin-macos-x64.tar.gz",
+      "directory": "llama-b11457",
+      "size": 11525345,
+      "sha256": "f807f15aa0d4d9947b9befd06b3ff4bd8ddd30775d7b4b4505c8d3c5f33f0014",
+      "commit": "5ad1c5da0ad7f6176256aad19134f0263",
+      "license": "MIT"
+    },
+    "runtime": {
+      "llama-server": {
+        "member": "llama-server",
+        "size": 20760,
+        "sha256": "cdf2d31e4b75714ebad37ffeb8f3d51e9a7be45daa6fd884a6a360abaee04091"
+      },
+      "libllama-server-impl.dylib": {
+        "member": "libllama-server-impl.dylib",
+        "size": 9570224,
+        "sha256": "e64415c4dc33b448f09a97da30a33d3adcf5a55722894c6c316b637420f1470b"
+      },
+      "libllama-common.0.dylib": {
+        "member": "libllama-common.0.6.0.dylib",
+        "size": 8230008,
+        "sha256": "67f565808e480939dfeeef9c487dda518b036cc4e7cf6f07ce1204ae47f9a328"
+      },
+      "libmtmd.0.dylib": {
+        "member": "libmtmd.0.6.0.dylib",
+        "size": 1498032,
+        "sha256": "c6a5d7ae5f9b6bff69b3a48c88c4bc4f76334a631ecc00f3ff9a1ad72046d7c5"
+      },
+      "libllama.0.dylib": {
+        "member": "libllama.0.6.0.dylib",
+        "size": 3586592,
+        "sha256": "53541a8e0a0fca3b8125ea29a11e36898806a77b3d39dec2571620d6a4034dad"
+      },
+      "libggml.0.dylib": {
+        "member": "libggml.0.26.0.dylib",
+        "size": 43336,
+        "sha256": "3f7450d973cf60c14f698685b1accb33515d6df4c3113b1e10388f7152586c73"
+      },
+      "libggml-cpu.0.dylib": {
+        "member": "libggml-cpu.0.26.0.dylib",
+        "size": 1629552,
+        "sha256": "10b37babb0b1acdfaf21979fc85a9670a46d9148f3675679b367cd650e1a28ae"
+      },
+      "libggml-blas.0.dylib": {
+        "member": "libggml-blas.0.26.0.dylib",
+        "size": 33688,
+        "sha256": "b9e086ee2d225bb4d7cbad20df1ad0ab4b19930b02a9dbaee3109a21259ebdf1"
+      },
+      "libggml-rpc.0.dylib": {
+        "member": "libggml-rpc.0.26.0.dylib",
+        "size": 197736,
+        "sha256": "c0cc52e648b4623c0a1c66b70c17bee5f19210bbdd93e1308e1f15c90d815542"
+      },
+      "libggml-base.0.dylib": {
+        "member": "libggml-base.0.26.0.dylib",
+        "size": 731544,
+        "sha256": "992944e7694a528f0781dac924406eadc9aa086d2bf6610e16726ee3228f0152"
+      },
+      "LICENSE": {
+        "member": "LICENSE",
+        "size": 1078,
+        "sha256": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+      }
+    }
   }
 }

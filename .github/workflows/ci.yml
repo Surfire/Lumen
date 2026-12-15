@@ -71,6 +71,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: x86_64-apple-darwin
 
       - name: Cache Cargo dependencies
         if: needs.scope.outputs.run_macos_rust == 'true' || needs.scope.outputs.run_macos_app == 'true'
@@ -88,6 +89,7 @@ jobs:
       - name: Build release app bundle and run headless smoke
         if: needs.scope.outputs.run_macos_app == 'true'
         env:
+          LUMEN_ARCH: universal
           LUMEN_SWIFT_OPT: -Onone
         run: |
           scripts/build-app.sh
@@ -106,6 +108,41 @@ jobs:
           printf 'CI packaging dry-run\n' > /tmp/lumen-ci-notes.txt
           LUMEN_ALLOW_UNSIGNED=1 LUMEN_PREBUILT_APP=target/Lumen.app scripts/package-release.sh /tmp/lumen-ci-dist /tmp/lumen-ci-notes.txt
           (cd /tmp/lumen-ci-dist && shasum -a 256 -c SHA256SUMS.txt)
+
+  verify-macos-intel:
+    needs: scope
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) && (needs.scope.outputs.run_macos_rust == 'true' || needs.scope.outputs.run_macos_app == 'true') }}
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lumen-cargo-intel
+
+      - name: Run Rust tests on Intel macOS
+        if: needs.scope.outputs.run_macos_rust == 'true'
+        run: cargo test --workspace --locked
+
+      - name: Build Intel app bundle and run headless smoke
+        if: needs.scope.outputs.run_macos_app == 'true'
+        env:
+          LUMEN_SWIFT_OPT: -Onone
+        run: |
+          scripts/build-app.sh
+          test -f target/Lumen.app/Contents/Resources/gemma-assets.json
+          python3 -B scripts/smoke-app.py
+
+      - name: Run Swift property tests on Intel macOS
+        if: needs.scope.outputs.run_macos_app == 'true'
+        env:
+          LUMEN_SWIFT_OPT: -Onone
+        run: sh scripts/run-swift-properties.sh
 
   verify-windows:
     needs: scope

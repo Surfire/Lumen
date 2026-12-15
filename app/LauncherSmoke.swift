@@ -8384,7 +8384,13 @@ final class LauncherSmoke {
         }
         try check(manifest.model.name == "embeddinggemma-2-Q8_0.gguf", "unexpected manifest model name")
         try check(manifest.image_projector.name == "mmproj-embeddinggemma-2-Q8_0.gguf", "unexpected manifest projector name")
-        try check(manifest.runtime.count == 12, "expected 12 pinned Gemma runtime entries, got \(manifest.runtime.count)")
+        try check(manifest.runtime.count == 12, "expected 12 pinned arm64 Gemma runtime entries, got \(manifest.runtime.count)")
+        try check(manifest.resolvedRuntime(intel: true).count == 11, "expected 11 pinned x86_64 Gemma runtime entries")
+        try check(manifest.resolvedArchive(intel: true).name == "llama-b11457-bin-macos-x64.tar.gz",
+                  "unexpected x86_64 Gemma archive name: \(String(describing: manifest.resolvedArchive(intel: true).name))")
+        let expectedActiveRuntimeCount = GemmaAssetManifest.isIntelMac ? 11 : 12
+        try check(manifest.activeRuntime.count == expectedActiveRuntimeCount,
+                  "expected \(expectedActiveRuntimeCount) active Gemma runtime entries, got \(manifest.activeRuntime.count)")
         for asset in GemmaAsset.allCases {
             for mirror in GemmaMirror.allCases {
                 guard let url = GemmaAssetManager.downloadURL(asset: asset, mirror: mirror, manifest: manifest) else {
@@ -8415,11 +8421,11 @@ final class LauncherSmoke {
         try check(!GemmaAssetManager.verifyFileSHA256(at: symlinkFile, expectedSHA256: helloSHA, expectedSize: 5),
                   "verifyFileSHA256 accepted symlink")
 
-        let archiveName = manifest.archive.name ?? "llama-b11457-bin-macos-arm64.tar.gz"
+        let archiveName = manifest.archiveName
         let fakeArchive = root.appendingPathComponent(archiveName)
         fm.createFile(atPath: fakeArchive.path, contents: nil)
         let archiveHandle = try FileHandle(forWritingTo: fakeArchive)
-        try archiveHandle.truncate(atOffset: UInt64(manifest.archive.size))
+        try archiveHandle.truncate(atOffset: UInt64(manifest.activeArchive.size))
         try archiveHandle.close()
         let wrongSizeArchive = root.appendingPathComponent("wrong-\(archiveName)")
         try Data("bad".utf8).write(to: wrongSizeArchive)

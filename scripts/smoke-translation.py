@@ -4,6 +4,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import platform
 import plistlib
 import runpy
 import subprocess
@@ -179,7 +180,8 @@ def main():
             }, metadata)
         sources = ["app/LumenI18n.swift", "app/LumenCommandCatalog.swift", "app/LumenQuickAnswer.swift", "app/TranslationClient.swift", "app/TranslationModel.swift", "app/TranslationPanel.swift",
                    "scripts/translation-smoke.swift"]
-        subprocess.run(["xcrun", "swiftc", "-O", "-swift-version", "5", "-target", "arm64-apple-macosx14.0",
+        swift_target = f"{platform.machine()}-apple-macosx14.0"
+        subprocess.run(["xcrun", "swiftc", "-O", "-swift-version", "5", "-target", swift_target,
                         "-parse-as-library", *sources, "-o", str(exe)], cwd=ROOT, check=True, timeout=60)
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             server.paths = []

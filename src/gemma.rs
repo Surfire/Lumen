@@ -95,11 +95,38 @@ struct Asset {
 }
 
 #[derive(Deserialize)]
+struct ArchRuntime {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    runtime: BTreeMap<String, Asset>,
+}
+
+#[derive(Deserialize)]
 struct Manifest {
     model: Asset,
     image_projector: Asset,
     #[cfg_attr(not(unix), allow(dead_code))]
     runtime: BTreeMap<String, Asset>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    #[serde(default)]
+    macos_x86_64: Option<ArchRuntime>,
+}
+
+#[cfg(unix)]
+impl Manifest {
+    fn macos_runtime_for_arch(&self, is_x86_64: bool) -> Result<&BTreeMap<String, Asset>> {
+        if is_x86_64 {
+            self.macos_x86_64
+                .as_ref()
+                .map(|arch| &arch.runtime)
+                .context("missing macos_x86_64 Gemma runtime manifest")
+        } else {
+            Ok(&self.runtime)
+        }
+    }
+
+    fn active_macos_runtime(&self) -> Result<&BTreeMap<String, Asset>> {
+        self.macos_runtime_for_arch(cfg!(target_arch = "x86_64"))
+    }
 }
 
 fn embedded_manifest() -> &'static Manifest {
@@ -198,8 +225,11 @@ impl GemmaModel {
         #[cfg(unix)]
         {
             ensure!(
-                cfg!(all(target_os = "macos", target_arch = "aarch64")),
-                "Gemma requires Apple Silicon macOS"
+                cfg!(all(
+                    target_os = "macos",
+                    any(target_arch = "aarch64", target_arch = "x86_64")
+                )),
+                "Gemma requires macOS (Apple Silicon or Intel)"
             );
             self.check_assets(embedded_manifest(), verify, projector)?;
             Ok(())
@@ -207,7 +237,7 @@ impl GemmaModel {
         #[cfg(not(any(unix, windows)))]
         {
             let _ = (verify, projector);
-            bail!("Gemma requires Apple Silicon macOS")
+            bail!("Gemma requires macOS or Windows")
         }
     }
 
@@ -234,7 +264,7 @@ impl GemmaModel {
             verify,
             &mut cache,
         )?);
-        for (name, expected) in &manifest.runtime {
+        for (name, expected) in manifest.active_macos_runtime()? {
             hashed += usize::from(asset(&runtime.join(name), expected, verify, &mut cache)?);
         }
         if let Some(projector) = projector {
@@ -288,6 +318,7 @@ impl GemmaModel {
         let private = PathBuf::from(format!("/private/tmp/lumen-gemma-{address}"));
         DirBuilder::new().mode(0o700).create(&private)?;
         let socket = private.join("worker.sock");
+        let (backend, gpu_layers) = macos_backend_and_gpu_layers(cfg!(target_arch = "x86_64"));
         let mut worker = GemmaWorker {
             owner: None,
             private: Some(private.clone()),
@@ -295,7 +326,7 @@ impl GemmaModel {
                 socket: socket.clone(),
                 pool: http_pool::HttpPool::new(PARALLEL_SLOTS),
             },
-            backend: GemmaBackend::Metal,
+            backend,
             key,
         };
         // The shell monitors the write end owned solely by Lumen. It reaps the
@@ -311,7 +342,8 @@ IFS= read -r owner || :
 "#;
         let cpus = thread::available_parallelism().map_or(4, |n| n.get());
         let model = self.home.join(MODEL_FILE);
-        let args = server_args(&model, projector.as_deref(), &socket, cpus);
+        let args =
+            server_args_with_gpu_layers(&model, projector.as_deref(), &socket, gpu_layers, cpus);
         let mut command = Command::new("/bin/sh");
         let child = command
             .arg("-c")
@@ -433,7 +465,7 @@ IFS= read -r owner || :
 
     #[cfg(not(any(unix, windows)))]
     fn start_profile(&self, _projector: Option<PathBuf>) -> Result<GemmaWorker> {
-        bail!("Gemma requires Apple Silicon macOS")
+        bail!("Gemma requires macOS or Windows")
     }
 }
 
@@ -514,19 +546,41 @@ fn build_server_args(
 }
 
 #[cfg(any(unix, test))]
-fn server_args(
+fn macos_backend_and_gpu_layers(is_x86_64: bool) -> (GemmaBackend, usize) {
+    if is_x86_64 {
+        // Official llama.cpp macos-x64 builds ship CPU + Accelerate BLAS without Metal.
+        (GemmaBackend::CpuAvx2, 0)
+    } else {
+        (GemmaBackend::Metal, 99)
+    }
+}
+
+#[cfg(any(unix, test))]
+fn server_args_with_gpu_layers(
     model: &Path,
     projector: Option<&Path>,
     socket: &Path,
+    gpu_layers: usize,
     cpus: usize,
 ) -> Vec<OsString> {
     build_server_args(
         model,
         projector,
         &["--host".into(), socket.as_os_str().to_owned()],
-        99,
+        gpu_layers,
         cpus,
     )
+}
+
+#[cfg(test)]
+fn server_args(
+    model: &Path,
+    projector: Option<&Path>,
+    socket: &Path,
+    cpus: usize,
+) -> Vec<OsString> {
+    let (_, gpu_layers) = macos_backend_and_gpu_layers(cfg!(target_arch = "x86_64"));
+    server_args_with_gpu_layers(model, projector, socket, gpu_layers, cpus)
 }
 
 #[cfg(any(windows, test))]
@@ -1571,7 +1625,7 @@ impl GemmaWorker {
 
     #[cfg(not(any(unix, windows, test)))]
     fn request(&self, _route: &str, _payload: &[u8], _deadline: Instant) -> Result<(u16, Vec<u8>)> {
-        bail!("Gemma requires Apple Silicon macOS or Windows")
+        bail!("Gemma requires macOS or Windows")
     }
 }
 
@@ -1730,6 +1784,9 @@ mod tests {
             model: expected(),
             image_projector: expected(),
             runtime: BTreeMap::new(),
+            macos_x86_64: Some(ArchRuntime {
+                runtime: BTreeMap::new(),
+            }),
         };
         let check = |manifest: &Manifest, verify, projector: Option<&Path>| {
             GemmaModel::installed(Some(&home))
@@ -1849,6 +1906,9 @@ mod tests {
                 sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
             },
             runtime: BTreeMap::new(),
+            macos_x86_64: Some(ArchRuntime {
+                runtime: BTreeMap::new(),
+            }),
         };
         let model = GemmaModel::installed(Some(&linked_home)).unwrap();
         assert_eq!(model.check_assets(&manifest, true, None).unwrap(), 1);
@@ -2206,7 +2266,14 @@ mod tests {
             flag(&text, "--ubatch-size").parse::<usize>().unwrap() >= SLOT_CONTEXT,
             "non-causal EmbeddingGemma requires --ubatch-size >= SLOT_CONTEXT"
         );
-        assert_eq!(flag(&text, "--gpu-layers"), "99");
+        assert_eq!(
+            flag(&text, "--gpu-layers"),
+            if cfg!(target_arch = "x86_64") {
+                "0"
+            } else {
+                "99"
+            }
+        );
         assert_eq!(flag(&text, "--parallel"), "2");
         assert_eq!(flag(&text, "--ctx-size"), "4096");
         assert_eq!(flag(&text, "--threads"), "2");
@@ -2230,6 +2297,52 @@ mod tests {
         );
         assert_eq!(flag(&low_cpu, "--threads"), "2");
         assert_eq!(flag(&low_cpu, "--threads-batch"), "2");
+    }
+
+    #[test]
+    fn macos_arch_manifest_and_backend_select_metal_on_arm64_and_cpu_on_x86_64() {
+        let flag = |args: &[OsString], name: &str| -> String {
+            let pos = args.iter().position(|a| a == name).unwrap();
+            args[pos + 1].to_string_lossy().into_owned()
+        };
+        assert_eq!(
+            macos_backend_and_gpu_layers(false),
+            (GemmaBackend::Metal, 99)
+        );
+        assert_eq!(
+            macos_backend_and_gpu_layers(true),
+            (GemmaBackend::CpuAvx2, 0)
+        );
+        let arm_args = server_args_with_gpu_layers(
+            Path::new("/tmp/model.gguf"),
+            None,
+            Path::new("/tmp/w.sock"),
+            macos_backend_and_gpu_layers(false).1,
+            8,
+        );
+        let x64_args = server_args_with_gpu_layers(
+            Path::new("/tmp/model.gguf"),
+            None,
+            Path::new("/tmp/w.sock"),
+            macos_backend_and_gpu_layers(true).1,
+            8,
+        );
+        assert_eq!(flag(&arm_args, "--gpu-layers"), "99");
+        assert_eq!(flag(&x64_args, "--gpu-layers"), "0");
+
+        #[cfg(unix)]
+        {
+            let manifest = embedded_manifest();
+            let arm_rt = manifest.macos_runtime_for_arch(false).unwrap();
+            let x64_rt = manifest.macos_runtime_for_arch(true).unwrap();
+            assert_eq!(arm_rt.len(), 12);
+            assert!(arm_rt.contains_key("libggml-metal.0.dylib"));
+            assert_eq!(x64_rt.len(), 11);
+            assert!(!x64_rt.contains_key("libggml-metal.0.dylib"));
+            assert!(x64_rt.contains_key("llama-server"));
+            assert!(x64_rt.contains_key("libggml-blas.0.dylib"));
+            assert!(x64_rt.contains_key("libggml-cpu.0.dylib"));
+        }
     }
 
     #[cfg(unix)]
@@ -2820,6 +2933,7 @@ mod tests {
                 sha256: sha_abc.into(),
             },
             runtime: BTreeMap::new(),
+            macos_x86_64: None,
         };
         let model = GemmaModel::installed(Some(&home)).unwrap();
         assert_eq!(

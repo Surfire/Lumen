@@ -61,6 +61,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: x86_64-apple-darwin
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -78,6 +79,7 @@ jobs:
       - name: Build release app bundle and verify readiness
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          LUMEN_ARCH: universal
         run: |
           scripts/build-app.sh
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
@@ -481,7 +483,7 @@ jobs:
             if [ "$IS_PRERELEASE" = "true" ]; then
               printf '> **Prerelease (`%s`)**: This release candidate is intended for verification before `%s` GA and is not published to Homebrew or Winget stable channels.\n\n' "$TAG" "${TAG%%-*}"
             fi
-            printf '#### macOS\n- **Requirements**: Apple Silicon Mac (`arm64`), macOS 14+\n- **Artifacts**: `Lumen-macos-arm64.dmg`, `Lumen-macos-arm64.zip`, `lumen-update.json`\n'
+            printf '#### macOS\n- **Requirements**: Apple Silicon (`arm64`) or Intel (`x86_64`, best-effort) Mac, macOS 14+\n- **Artifacts**: `Lumen-macos-universal.dmg`, `Lumen-macos-universal.zip`, `lumen-update.json`\n'
             if [ "$SIGNED" != "true" ]; then
               cat <<'BODY'
 
@@ -611,7 +613,7 @@ jobs:
           if not version or not re.fullmatch(r"[0-9a-f]{64}", sha256):
               raise SystemExit(f"Invalid manifest version/sha256: {version!r} / {sha256!r}")
           sums = pathlib.Path("release-assets/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
-          expected = f"{sha256}  Lumen-macos-arm64.zip"
+          expected = f"{sha256}  Lumen-macos-universal.zip"
           if expected not in sums:
               raise SystemExit(f"Expected entry missing in SHA256SUMS.txt: {expected}")
           cask_path = pathlib.Path("homebrew-tap/Casks/lumen.rb")
@@ -619,8 +621,12 @@ jobs:
           q = chr(34)
           text, v_count = re.subn(r"^(\s*version\s+)" + q + r"[^" + q + r"]*" + q, r"\g<1>" + q + version + q, text, count=1, flags=re.MULTILINE)
           text, s_count = re.subn(r"^(\s*sha256\s+)" + q + r"[^" + q + r"]*" + q, r"\g<1>" + q + sha256 + q, text, count=1, flags=re.MULTILINE)
+          text = text.replace("Lumen-macos-arm64.zip", "Lumen-macos-universal.zip")
+          text = re.sub(r"^\s*depends_on\s+arch:\s*:arm64\s*\n", "", text, flags=re.MULTILINE)
           if v_count != 1 or s_count != 1:
               raise SystemExit(f"Unexpected cask field replacement counts: version={v_count}, sha256={s_count}")
+          if "Lumen-macos-universal.zip" not in text:
+              raise SystemExit("Casks/lumen.rb does not reference Lumen-macos-universal.zip")
           cask_path.write_text(text, encoding="utf-8")
           print(f"Updated Casks/lumen.rb to v{version} ({sha256})")
           '

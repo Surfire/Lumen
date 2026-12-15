@@ -58,12 +58,26 @@ func recognizeImage(_ bytes: Data) -> (UInt8, Data) {
     request.recognitionLanguages = ["zh-Hans", "en-US"]
     request.automaticallyDetectsLanguage = true
     let handler = VNImageRequestHandler(cgImage: image, orientation: orientation)
+    let results: [VNRecognizedTextObservation]
     do {
         try handler.perform([request])
+        results = request.results ?? []
     } catch {
-        return (2, Data())
+        // Headless Intel macOS VMs and Rosetta 2 can fail neural `.accurate` Vision execution;
+        // fall back to `.fast` CPU recognition only when `.accurate` throws.
+        let fallback = VNRecognizeTextRequest()
+        fallback.recognitionLevel = .fast
+        let supported = Set((try? fallback.supportedRecognitionLanguages()) ?? [])
+        let languages = ["zh-Hans", "en-US"].filter { supported.isEmpty || supported.contains($0) }
+        fallback.recognitionLanguages = languages.isEmpty ? ["en-US"] : languages
+        do {
+            try handler.perform([fallback])
+            results = fallback.results ?? []
+        } catch {
+            return (2, Data())
+        }
     }
-    let text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+    let text = results.compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
     guard text.utf8.count <= maxText else { return (3, Data()) }
     return (0, Data(text.utf8))
 }

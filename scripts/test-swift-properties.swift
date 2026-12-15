@@ -3221,6 +3221,25 @@ private func testRdpClipboardGuardAndPrereleaseMirrorParity() throws {
         let combined = URL(string: prefix + LauncherUpdater.prereleaseFeedRawURL)
         try propCheck(combined != nil, "Combined prerelease mirror URL must parse: \(prefix)")
     }
+
+    // 3. Bundled scripts/gemma-assets.json must decode cleanly for both arm64 and x86_64 macOS.
+    let manifestURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("scripts/gemma-assets.json")
+    let manifestData = try Data(contentsOf: manifestURL)
+    let gemmaManifest = try JSONDecoder().decode(GemmaAssetManifest.self, from: manifestData)
+    let armArchive = gemmaManifest.resolvedArchive(intel: false)
+    let x64Archive = gemmaManifest.resolvedArchive(intel: true)
+    let armRuntime = gemmaManifest.resolvedRuntime(intel: false)
+    let x64Runtime = gemmaManifest.resolvedRuntime(intel: true)
+    try propCheck(armArchive.name == "llama-b11457-bin-macos-arm64.tar.gz", "Unexpected arm64 Gemma archive: \(String(describing: armArchive.name))")
+    try propCheck(x64Archive.name == "llama-b11457-bin-macos-x64.tar.gz", "Unexpected x86_64 Gemma archive: \(String(describing: x64Archive.name))")
+    try propCheck(armRuntime.count == 12 && armRuntime["libggml-metal.0.dylib"] != nil, "Expected 12 arm64 runtime entries including Metal")
+    try propCheck(x64Runtime.count == 11 && x64Runtime["libggml-metal.0.dylib"] == nil && x64Runtime["llama-server"] != nil,
+                  "Expected 11 x86_64 CPU/Accelerate runtime entries without Metal")
+    try propCheck(
+        gemmaManifest.activeRuntime.count == (GemmaAssetManifest.isIntelMac ? 11 : 12),
+        "Active Gemma runtime count mismatch for current architecture"
+    )
 }
 
 // MARK: - Entry Point

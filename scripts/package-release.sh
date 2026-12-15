@@ -25,7 +25,6 @@ if [ "$ALLOW_UNSIGNED" != "1" ]; then
 fi
 
 cd "$(dirname "$0")/.."
-[ "$(uname -m)" = arm64 ] || { echo "Package releases on Apple Silicon." >&2; exit 1; }
 work=$(mktemp -d "${TMPDIR:-/tmp}/lumen-release.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 app="$work/Lumen.app"
@@ -49,8 +48,22 @@ PY
         /usr/bin/python3 scripts/install-app.py sign-build "$app"
     fi
 else
-    LUMEN_SMOKE=0 LUMEN_BUILD_APP_DIR="$app" scripts/build-app.sh
+    LUMEN_ARCH=universal LUMEN_SMOKE=0 LUMEN_BUILD_APP_DIR="$app" scripts/build-app.sh
 fi
+
+# Verify every bundled executable contains both Apple Silicon (arm64) and Intel (x86_64) slices.
+for rel_bin in Contents/MacOS/Lumen Contents/Resources/lumen Contents/Resources/LumenPdfExtractor Contents/Resources/LumenImageOcrExtractor; do
+    archs="$(/usr/bin/lipo -archs "$app/$rel_bin" 2>/dev/null || :)"
+    case " $archs " in
+        *" arm64 "*)
+            case " $archs " in
+                *" x86_64 "*) ;;
+                *) echo "error: $rel_bin is missing x86_64 slice (found: $archs); rebuild with LUMEN_ARCH=universal" >&2; exit 1 ;;
+            esac
+            ;;
+        *) echo "error: $rel_bin is missing arm64 slice (found: $archs); rebuild with LUMEN_ARCH=universal" >&2; exit 1 ;;
+    esac
+done
 
 # Notarize public Developer ID releases before computing published digests.
 if [ "$ALLOW_UNSIGNED" != "1" ] && [ -n "${LUMEN_NOTARY_PROFILE:-}" ]; then
@@ -79,7 +92,7 @@ dmg_stage="$work/dmg-root"
 mkdir -p "$dmg_stage"
 /usr/bin/ditto "$app" "$dmg_stage/Lumen.app"
 ln -s /Applications "$dmg_stage/Applications"
-/usr/bin/hdiutil create -volname "Lumen" -srcfolder "$dmg_stage" -ov -format UDZO "$work/Lumen-macos-arm64.dmg" >/dev/null
+/usr/bin/hdiutil create -volname "Lumen" -srcfolder "$dmg_stage" -ov -format UDZO "$work/Lumen-macos-universal.dmg" >/dev/null
 
 /usr/bin/python3 - "$work" "$notes" <<'PY'
 import hashlib
@@ -94,7 +107,7 @@ import zipfile
 
 work, notes = map(Path, sys.argv[1:])
 app = work / 'Lumen.app'
-archive = work / 'Lumen-macos-arm64.zip'
+archive = work / 'Lumen-macos-universal.zip'
 with zipfile.ZipFile(archive, 'w') as zip:
     # Fixed timestamps, sorted UTF-8 paths, no host xattrs; preserve modes and symlinks.
     for path in [app, *sorted(app.rglob('*'))]:
@@ -123,7 +136,7 @@ manifest = dict(version=version, build=build, sha256=hash.hexdigest(),
 print(f'{archive.name} SHA-256: {manifest["sha256"]}')
 PY
 
-assets="Lumen-macos-arm64.dmg Lumen-macos-arm64.zip lumen-update.json"
+assets="Lumen-macos-universal.dmg Lumen-macos-universal.zip lumen-update.json"
 if [ "$ALLOW_UNSIGNED" != "1" ]; then
     # OpenSSL rejects keys that do not match the leaf certificate of the actual signed bundle.
     /usr/bin/codesign -d --extract-certificates="$work/cert-" "$app"

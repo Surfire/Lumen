@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.12.1-rc.3（build 81）
+
+- **macOS Universal 通用包（Apple Silicon `arm64` + Intel `x86_64`）支持（#83）**：
+  - `scripts/build-app.sh` 新增 `LUMEN_ARCH=arm64|x86_64|universal`（本地默认仍仅编译宿主单架构，零日常开发耗时增量）；`universal` 模式分别编译 `arm64` 与 `x86_64` 切片并通过 `lipo` 合并全部 4 个 Mach-O 可执行文件（`Lumen`、`lumen`、`LumenPdfExtractor`、`LumenImageOcrExtractor`）。
+  - `scripts/package-release.sh`、`.github/workflows/release.yml`、`scripts/check-release-readiness.py` 与 `packaging/homebrew/Casks/lumen.rb` 统一切换为 `Lumen-macos-universal.dmg` / `Lumen-macos-universal.zip`（最低系统版本仍为 macOS 14 Sonoma+，Intel Mac 以 Best-effort 社区方式支持）；打包脚本强制校验 4 个可执行文件同时具备双架构切片，老版本 App 内原位自动更新无缝兼容，且 GA 发布时自动迁移 Homebrew Tap 模板移除 `depends_on arch: :arm64`。
+  - `.github/workflows/ci.yml` 接入 Universal 构建/打包校验，并新增并行 `verify-macos-intel`（`macos-15-intel`）真实 Intel macOS CI 作业运行 Rust 单测、原生编译、无头烟雾与 Swift 属性测试。
+- **Intel Mac 离线 EmbeddingGemma 2 与图像 OCR 兼容加固（#83）**：
+  - `scripts/gemma-assets.json` 新增 `macos_x86_64` 校验清单，固定 `llama-b11457-bin-macos-x64.tar.gz` 及 11 个 CPU + Accelerate BLAS 运行时成员 SHA-256；`src/gemma.rs`、`app/GemmaAssetManager.swift` 与 `scripts/install-local-gemma.py` 按 CPU 架构自动选用对应运行时并在 Intel Mac 上以 `--gpu-layers 0`（CPU/Accelerate）运行（Apple Silicon 维持 Metal 加速零改动）。
+  - `app/ExtractImageOcr.swift` 在 Vision `.accurate` 抛错（常见于无 ANE/独显的 Intel VM 或 Rosetta 2）时自动回退 `.fast` CPU 识别，确保图像 OCR 与 CI 回归稳定通过。
+
 ## 0.12.1-rc.2（build 80）
 
 - **Windows WinHTTP 代理容错与双端 Prerelease 镜像兜底（PR #81）**：

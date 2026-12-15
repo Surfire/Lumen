@@ -64,14 +64,24 @@ def test_identity(work, keychain, tag):
     return hashlib.sha1(der).hexdigest()
 
 
-def bundle(work, version, identity=None, keychain=None):
+def bundle(work, version, identity=None, keychain=None, universal=False):
     app = work / f"Build {version}.app"
     executable = app / "Contents/MacOS/Lumen"
     resources = app / "Contents/Resources"
     executable.parent.mkdir(parents=True)
     resources.mkdir()
-    command("/usr/bin/xcrun", "clang", "-x", "c", "-", "-o", executable,
-            data=f"int main(void) {{return {version};}}\n".encode())
+    src = f"int main(void) {{return {version};}}\n".encode()
+    if universal:
+        slices = []
+        for arch in ("arm64", "x86_64"):
+            slice_path = work / f"build-{version}-{arch}"
+            command("/usr/bin/xcrun", "clang", "-arch", arch, "-mmacosx-version-min=14.0",
+                    "-x", "c", "-", "-o", slice_path, data=src)
+            slices.append(slice_path)
+        command("/usr/bin/lipo", "-create", *slices, "-output", executable)
+        executable.chmod(0o755)
+    else:
+        command("/usr/bin/xcrun", "clang", "-x", "c", "-", "-o", executable, data=src)
     for helper in installer.HELPERS:
         shutil.copy2(executable, resources / helper)
     with (app / "Contents/Info.plist").open("wb") as file:
@@ -114,7 +124,7 @@ def exercise(work, settings):
     )
     development = bundle(work, 1)
     first = bundle(work, 2, identity_a, keychain)
-    upgrade = bundle(work, 3, identity_a, keychain)
+    upgrade = bundle(work, 3, identity_a, keychain, universal=True)
     mismatch = bundle(work, 4, identity_b, keychain)
     restricted = work / "Restricted Build.app"
     command("/usr/bin/ditto", upgrade, restricted)

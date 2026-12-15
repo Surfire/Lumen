@@ -653,7 +653,7 @@ def _make_mock_assets(assets_dir: Path, version: str) -> None:
         "version": version,
         "build": "100",
         "sha256": "a" * 64,
-        "url": f"https://github.com/Surfire/Lumen/releases/download/v{version}/Lumen-macos-arm64.zip",
+        "url": f"https://github.com/Surfire/Lumen/releases/download/v{version}/Lumen-macos-universal.zip",
         "notes": f"Lumen v{version} macOS",
     }
     win_manifest = {

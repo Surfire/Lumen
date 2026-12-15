@@ -74,9 +74,9 @@ Lumen 支持 **macOS（Path B 社区签名 / Path A Developer ID 公证）** 与
 ## 二、macOS 签名与公证模式（Path B vs Path A）
 
 ### Path B：社区分发（无付费开发者账号，当前默认）
-CI 在 `macos-15` Runner 上执行 Rust 测试、纯 Release 构建、`smoke-app.py`，并调用 `LUMEN_ALLOW_UNSIGNED=1 scripts/package-release.sh` 产出并上传：
-- `Lumen-macos-arm64.dmg`（拖拽安装镜像）
-- `Lumen-macos-arm64.zip`（Homebrew Cask / CLI 压缩包）
+CI 在 `macos-15` Runner 上执行 Rust 测试、Universal（`arm64` + `x86_64`）纯 Release 构建、`smoke-app.py`，并调用 `LUMEN_ALLOW_UNSIGNED=1 scripts/package-release.sh` 产出并上传：
+- `Lumen-macos-universal.dmg`（Apple Silicon + Intel 通用拖拽安装镜像）
+- `Lumen-macos-universal.zip`（Homebrew Cask / CLI / 原位更新通用压缩包）
 - `lumen-update.json`（版本元数据清单）
 - `SHA256SUMS.txt`（全部 macOS + Windows 产物的 SHA-256 校验列表）
 
@@ -110,5 +110,5 @@ LUMEN_ALLOW_UNSIGNED=1 scripts/package-release.sh /tmp/lumen-dist /tmp/lumen-not
 
 ### Homebrew Tap 自动同步（`Surfire/homebrew-tap`）
 在 GitHub Repository Secrets 配置 `HOMEBREW_TAP_TOKEN`（授予 `Surfire/homebrew-tap` `Contents: Read and write` 权限的 Fine-grained PAT）：
-- **非预发布 GA 标签**：`Release` 工作流发布完成后自动从 `lumen-update.json` 与 `SHA256SUMS.txt` 读取 `version` 与 `Lumen-macos-arm64.zip` SHA-256，更新 `Surfire/homebrew-tap/Casks/lumen.rb`，执行 `ruby -c` 校验并自动推送至 `main`。
+- **非预发布 GA 标签**：`Release` 工作流发布完成后自动从 `lumen-update.json` 与 `SHA256SUMS.txt` 读取 `version` 与 `Lumen-macos-universal.zip` SHA-256，更新 `Surfire/homebrew-tap/Casks/lumen.rb`，执行 `ruby -c` 校验并自动推送至 `main`。
 - **预发布（`-rc.N` / `-beta.N`）或未配置 Token**：安全跳过同步，不影响主发版流水线。

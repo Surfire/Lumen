@@ -33,7 +33,7 @@ def make_pdf(path):
 
 
 def main():
-    subprocess.run(["codesign", "--verify", "--deep", "--strict", str(APP)], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", "--all-architectures", str(APP)], check=True)
     for retired in ("LumenLocalEmbedding", "local-bge.py", "lumen-extensions"):
         assert not os.path.lexists(RES / retired), f"retired resource still bundled: {retired}"
     with tempfile.TemporaryDirectory(prefix="lumen-app-smoke-", dir="/tmp") as d:

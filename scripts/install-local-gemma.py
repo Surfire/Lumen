@@ -43,9 +43,11 @@ def main():
     parser.add_argument('--archive', required=True, type=Path)
     parser.add_argument('--destination', type=Path, default=Path.home() / 'Library/Application Support/Lumen/Gemma2')
     args = parser.parse_args()
-    if (platform.system(), platform.machine()) != ('Darwin', 'arm64'):
-        parser.error('this runtime requires Apple Silicon macOS')
+    machine = platform.machine()
+    if platform.system() != 'Darwin' or machine not in ('arm64', 'x86_64'):
+        parser.error('this runtime requires macOS (Apple Silicon or Intel)')
     manifest = json.loads(Path(__file__).with_name('gemma-assets.json').read_text())
+    arch_manifest = manifest['macos_x86_64'] if machine == 'x86_64' else manifest
     destination = args.destination.absolute()
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.path.lexists(destination):
@@ -60,10 +62,10 @@ def main():
             copy_verified(source, assets / manifest['model']['name'], manifest['model'])
         verified_archive = staging / 'runtime.tar.gz'
         with args.archive.open('rb') as source:
-            copy_verified(source, verified_archive, manifest['archive'])
+            copy_verified(source, verified_archive, arch_manifest['archive'])
         with tarfile.open(verified_archive, 'r:gz') as archive:
-            for name, spec in manifest['runtime'].items():
-                member = archive.getmember(f"{manifest['archive']['directory']}/{spec['member']}")
+            for name, spec in arch_manifest['runtime'].items():
+                member = archive.getmember(f"{arch_manifest['archive']['directory']}/{spec['member']}")
                 if not member.isfile() or member.size != spec['size']:
                     raise ValueError(f'invalid archive member for {name}')
                 with archive.extractfile(member) as source:

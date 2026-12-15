@@ -43,7 +43,10 @@ pub use diagnose::{
     validate_hit,
 };
 pub use external::{VolumeStatus, forget_volume, index_volume, volumes};
-pub use gemma::{GemmaBackend, GemmaInstallStatus, GemmaModel, ID as GEMMA_MODEL_ID};
+pub use gemma::{
+    GemmaBackend, GemmaInstallStatus, GemmaModel, ID as GEMMA_MODEL_ID,
+    last_runtime_stderr_excerpt as gemma_last_runtime_stderr_excerpt,
+};
 pub use image_search::{
     ImageCoverage, ImageSearchSession, MODEL_ID as IMAGE_MODEL_ID, coverage as image_coverage,
     image_batch, image_scope, image_status,

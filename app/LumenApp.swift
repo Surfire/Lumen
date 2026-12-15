@@ -541,6 +541,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        LauncherDiagnostics.shared.record(
+            level: "INFO",
+            component: "app",
+            message: "started arch=\(LauncherDiagnostics.runningArch) rosetta=\(LauncherDiagnostics.isRosettaTranslated)"
+        )
         model.keybindings.onResolvedChanged = { [weak self] in self?.syncSettingsMenuKeyEquivalent() }
         inlinePreview.onQuickLookReady = { [weak self] in self?.updatePresentation() }
         commands.onCancelQuickAgent = { [weak self] in self?.agentStore.cancelLauncherQuickRun() }
@@ -840,6 +845,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             globalHotKey.disable()
             model.set(\.hotKey, to: nil)
             model.set(\.hotKeyIssue, to: error as? HotKeyIssue)
+            LauncherDiagnostics.shared.record(
+                level: "WARN",
+                component: "hotkey",
+                message: "register failed: \(String(describing: error))"
+            )
         }
     }
 
@@ -3295,7 +3305,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 disableShortcut: { [weak self] in self?.disableShortcut() },
                 onShortcutRecordingChanged: { [weak self] active in self?.setShortcutRecording(active) },
                 chooseDirectories: { [weak self] in self?.chooseSettingsDirectories($0) },
-                chooseDiagnosticFile: { [weak self] in self?.chooseDiagnosticFile() }
+                chooseDiagnosticFile: { [weak self] in self?.chooseDiagnosticFile() },
+                exportDiagnostics: { [weak self] in self?.exportDiagnosticsReport() }
             ))
             #if LUMEN_SMOKE
             if smoke == nil { window.center() }
@@ -3390,6 +3401,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func diagnoseFile(_ url: URL) {
         guard !clipboard.store.contains(url) else { model.clearFileDiagnosis(); return }
         model.diagnoseFile(url)
+    }
+
+    func exportDiagnosticsReport() -> String? {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = LauncherDiagnostics.defaultFileName()
+        panel.allowedContentTypes = [.plainText]
+        panel.title = model.t("导出脱敏诊断报告", "Export Redacted Diagnostics")
+        panel.message = model.t(
+            "报告仅包含版本、硬件架构、状态计数与脱敏错误日志，不含文件名、搜索词、剪贴板或密钥。",
+            "Includes version, hardware/arch, status counts, and redacted errors only — no file names, queries, clipboard, or keys."
+        )
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        let report = LauncherDiagnostics.buildReport(
+            model: model,
+            indexStatus: model.indexStatus,
+            updates: updateSettings,
+            volumes: externalVolumes,
+            gemmaAssets: GemmaAssetManager.shared
+        )
+        do {
+            try LauncherDiagnostics.exportReport(report, to: url)
+            return model.t("已导出脱敏诊断报告：\(url.lastPathComponent)", "Exported diagnostics report: \(url.lastPathComponent)")
+        } catch {
+            LauncherDiagnostics.shared.record(level: "ERROR", component: "diagnostics", message: "export failed: \(error.localizedDescription)")
+            return "error:" + model.t("导出失败：\(error.localizedDescription)", "Export failed: \(error.localizedDescription)")
+        }
     }
 
     func windowWillClose(_ notification: Notification) {

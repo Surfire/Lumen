@@ -1674,6 +1674,7 @@ final class UpdateSettings: ObservableObject {
             defer { busy = false }
             do { try await action() }
             catch {
+                LauncherDiagnostics.shared.record(level: "ERROR", component: "updater", message: error.localizedDescription)
                 if userInitiated { self.error = error.localizedDescription }
             }
         }

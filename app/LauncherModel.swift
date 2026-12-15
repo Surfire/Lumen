@@ -1777,6 +1777,11 @@ final class Launcher: ObservableObject {
             let status = try? JSONDecoder().decode(LocalModelStatus.self, from: response.output)
             let nextState: LocalModelState = response.succeeded && status?.available == true
                 ? .available : .unavailable(LocalModelProblem.classify(status?.diagnostic ?? response.diagnostic) ?? .verification)
+            let inspectDetail = (status?.diagnostic ?? response.diagnostic)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if case .unavailable = nextState, !inspectDetail.isEmpty {
+                LauncherDiagnostics.shared.record(level: "WARN", component: "gemma", message: "inspect: \(inspectDetail)")
+            }
             self.indexStatus.set(\.localModelState, to: nextState)
             if self.localModelState == .available { self.queueRelatedExcerpts() }
             else if self.textEmbeddingBackend.mode == .builtin || self.relatedSearchInFlightKind != .imageOnly {
@@ -1819,6 +1824,13 @@ final class Launcher: ObservableObject {
                 complete?(true)
                 self.queueRelatedExcerpts()
             } else {
+                let rawDetail = (status?.diagnostic ?? response.diagnostic)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                LauncherDiagnostics.shared.record(
+                    level: "ERROR",
+                    component: "gemma",
+                    message: "verify: \(rawDetail.isEmpty ? "verification failed" : rawDetail)"
+                )
                 let issue = LocalModelProblem.classify(status?.diagnostic ?? response.diagnostic) ?? .verification
                 self.indexStatus.set(\.localModelState, to: .unavailable(issue))
                 self.handleTextModelVerificationFailure()

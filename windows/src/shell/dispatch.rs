@@ -342,6 +342,12 @@ impl HostCore {
                     None => vec![HostEffect::PickMigrationExport],
                 }
             }
+            UiToHost::ExportDiagnosticsReport { path } => {
+                match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                    Some(raw_path) => self.export_diagnostics_report_to_path(Path::new(raw_path)),
+                    None => vec![HostEffect::PickDiagnosticsExport],
+                }
+            }
             UiToHost::SetLaunchAtLogin { enabled } => match set_launch_at_login_background(enabled)
             {
                 Ok(()) => {

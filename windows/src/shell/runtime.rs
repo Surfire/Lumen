@@ -2902,6 +2902,27 @@ impl ShellRuntime {
                         self.execute_effects(follow);
                     }
                 }
+                HostEffect::PickDiagnosticsExport => {
+                    let is_zh = self.core.borrow().is_zh();
+                    let title = if is_zh {
+                        "选择保存脱敏诊断报告的文件夹"
+                    } else {
+                        "Choose folder to save diagnostics report"
+                    };
+                    if let Some(dir) =
+                        SettingsWindow::pick_folder_dialog(self.settings_window.hwnd(), title)
+                    {
+                        let filename = lumen_domain::diagnostics::default_diagnostics_filename(
+                            current_unix_ms() / 1_000,
+                        );
+                        let follow = self.core.borrow_mut().handle_ui_message(
+                            UiToHost::ExportDiagnosticsReport {
+                                path: Some(dir.join(filename).to_string_lossy().into_owned()),
+                            },
+                        );
+                        self.execute_effects(follow);
+                    }
+                }
                 HostEffect::TriggerReindex => {
                     let engine = self.core.borrow().engine().clone();
                     let hwnd_raw = self.hwnd.get();

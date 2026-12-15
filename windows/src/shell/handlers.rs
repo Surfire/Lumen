@@ -1159,6 +1159,309 @@ impl HostCore {
         }
     }
 
+    /// Builds a redacted, GitHub-Issue-ready plain-text diagnostic report on demand.
+    ///
+    /// Strictly read-only and never invokes cloud-placeholder hydration or emits user paths/queries.
+    pub fn build_diagnostics_report(&self) -> String {
+        use lumen_domain::diagnostics::{
+            DiagnosticRow, DiagnosticSection, DiagnosticsReport, MAX_EXCERPT_BYTES,
+            format_utc_iso8601, render_diagnostics_report,
+        };
+
+        let now_secs = current_unix_ms() / 1_000;
+        let hw = cached_hardware_capability();
+        let total_ram_gb = lumen::effective_memory_gib();
+        let memory_tier = if total_ram_gb <= 10 {
+            "Low (<=10 GiB)"
+        } else if total_ram_gb <= 24 {
+            "Balanced (<=24 GiB)"
+        } else {
+            "High (>24 GiB)"
+        };
+        let gpu_summary = {
+            let gpu_name = hw.gpu_name.as_deref().unwrap_or("none detected");
+            format!(
+                "{gpu_name} (vram={} MiB, vulkan={}, backend={})",
+                hw.vram_mb,
+                if hw.vulkan_available { "yes" } else { "no" },
+                hw.recommended_backend
+            )
+        };
+        let mut cpu_features = Vec::new();
+        if hw.avx2_available {
+            cpu_features.push("AVX2".to_string());
+        }
+
+        let index_status = self.engine.cached_status();
+        let mut index_rows = vec![
+            DiagnosticRow::new("Ready", if index_status.ready { "yes" } else { "no" }),
+            DiagnosticRow::new("Indexing", if index_status.indexing { "yes" } else { "no" }),
+            DiagnosticRow::new(
+                "Indexing Paused",
+                if index_status.indexing_paused {
+                    "yes"
+                } else {
+                    "no"
+                },
+            ),
+            DiagnosticRow::new("Indexed Items", index_status.total_items.to_string()),
+            DiagnosticRow::new("Indexed Documents", index_status.documents.to_string()),
+            DiagnosticRow::new(
+                "Documents Not Read",
+                index_status.documents_not_read.to_string(),
+            ),
+            DiagnosticRow::new("Cloud Placeholders", index_status.placeholders.to_string()),
+            DiagnosticRow::new(
+                "Entries Unreadable",
+                index_status.entries_unreadable.to_string(),
+            ),
+            DiagnosticRow::new("Unverified Entries", index_status.unverified.to_string()),
+            DiagnosticRow::new("Watcher State", index_status.watcher_state.clone()),
+            DiagnosticRow::new(
+                "MFT Acceleration",
+                format!(
+                    "{} ({} NTFS volumes cached)",
+                    if self.settings.mft_acceleration_enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    self.cached_mft_volumes.len()
+                ),
+            ),
+        ];
+        if let Some(err) = index_status.watcher_error.as_deref() {
+            index_rows.push(DiagnosticRow::new("Watcher Error", err));
+        }
+        if let Some(cov) = index_status.content_coverage.as_ref() {
+            index_rows.push(DiagnosticRow::new(
+                "Content Coverage",
+                format!(
+                    "checked={}/{}, pending={}, failed={}, running={}, paused={}",
+                    cov.checked, cov.total, cov.pending, cov.failed, cov.running, cov.paused
+                ),
+            ));
+            if let Some(err) = cov.error.as_deref() {
+                index_rows.push(DiagnosticRow::new("Content Error", err));
+            }
+        }
+        if let Some(cov) = index_status.semantic_coverage.as_ref() {
+            index_rows.push(DiagnosticRow::new(
+                "Semantic Coverage",
+                format!(
+                    "chunks={}/{}, skipped={}, pending={}, limited={}, backend={}",
+                    cov.embedded_chunks,
+                    cov.chunk_limit,
+                    cov.skipped_chunks,
+                    cov.pending,
+                    cov.limited,
+                    cov.backend_label
+                ),
+            ));
+            if let Some(err) = cov.error.as_deref() {
+                index_rows.push(DiagnosticRow::new("Semantic Error", err));
+            }
+        }
+        if let Some(cov) = index_status.image_coverage.as_ref() {
+            index_rows.push(DiagnosticRow::new(
+                "Image Coverage",
+                format!(
+                    "vectors={}/{}, pending={}, limited={}, running={}",
+                    cov.vectors, cov.vector_limit, cov.pending, cov.limited, cov.running
+                ),
+            ));
+        }
+
+        let env_rows = vec![
+            DiagnosticRow::new("Global HotKey", self.hotkey_status.shortcut.clone()),
+            DiagnosticRow::new(
+                "Global HotKey Active",
+                if self.hotkey_status.active {
+                    "yes"
+                } else {
+                    "no"
+                },
+            ),
+            DiagnosticRow::new(
+                "Global HotKey Conflict",
+                self.hotkey_status
+                    .conflict
+                    .as_deref()
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+            DiagnosticRow::new("Locale", self.locale.clone()),
+            DiagnosticRow::new("Theme Mode", self.settings.theme_mode.clone()),
+            DiagnosticRow::new(
+                "Explorer QuickLook",
+                if self.settings.explorer_quicklook_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+            ),
+            DiagnosticRow::new(
+                "OCR Languages",
+                format!("{} installed", self.cached_ocr_languages.len()),
+            ),
+        ];
+
+        let gemma_home = self
+            .cached_gemma_home
+            .clone()
+            .unwrap_or_else(|| inspect_gemma_home(&self.gemma_home_dir()));
+        let (semantic_chunks, image_vectors) = self.cached_gemma_counts;
+        let mut gemma_rows = vec![
+            DiagnosticRow::new("Embedding Backend", self.settings.embedding_backend.clone()),
+            DiagnosticRow::new(
+                "Gemma Semantic Enabled",
+                if self.settings.gemma_semantic_enabled {
+                    "yes"
+                } else {
+                    "no"
+                },
+            ),
+            DiagnosticRow::new("Gemma Mirror", self.settings.effective_gemma_mirror()),
+            DiagnosticRow::new("Recommended Runtime", hw.recommended_backend.clone()),
+            DiagnosticRow::new(
+                "Assets Present",
+                format!(
+                    "model={}, projector={}, runtime={}",
+                    gemma_home.has_model, gemma_home.has_projector, gemma_home.has_runtime
+                ),
+            ),
+            DiagnosticRow::new(
+                "Cached Vectors",
+                format!("text_chunks={semantic_chunks}, images={image_vectors}"),
+            ),
+        ];
+        if let Some(msg) = self.gemma_status_msg.as_deref() {
+            gemma_rows.push(DiagnosticRow::new("Last Status", msg));
+        }
+
+        let channel_str = match self.settings.update_channel {
+            UpdateChannel::Stable => "stable",
+            UpdateChannel::Prerelease => "prerelease",
+        };
+        let updater_rows = vec![
+            DiagnosticRow::new("Channel", channel_str),
+            DiagnosticRow::new(
+                "Auto Check",
+                if self.settings.auto_check_updates {
+                    "yes"
+                } else {
+                    "no"
+                },
+            ),
+            DiagnosticRow::new("State", self.update_status.state.clone()),
+            DiagnosticRow::new(
+                "Latest Known Version",
+                self.update_status
+                    .latest_version
+                    .as_deref()
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+            DiagnosticRow::new(
+                "Last Error",
+                self.update_status
+                    .error
+                    .as_deref()
+                    .unwrap_or("none")
+                    .to_string(),
+            ),
+        ];
+
+        let home_hint = std::env::var("USERPROFILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()));
+        let panic_log_tail = read_safe_tail(
+            &self.data_dir.join("lumen-win-panic.log"),
+            MAX_EXCERPT_BYTES,
+        );
+
+        let report = DiagnosticsReport {
+            generated_at: format_utc_iso8601(now_secs),
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_build: Self::app_build_number().to_string(),
+            platform: "windows".to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            rosetta_translated: None,
+            os_version: format!("Windows ({})", std::env::consts::ARCH),
+            cpu_model: String::new(),
+            cpu_cores: std::thread::available_parallelism()
+                .ok()
+                .map(|n| n.get() as u32),
+            cpu_features,
+            ram_mb: Some(total_ram_gb.saturating_mul(1024)),
+            memory_tier: memory_tier.to_string(),
+            gpu_summary: Some(gpu_summary),
+            install_mode: Some(
+                if crate::paths::is_portable() {
+                    "portable"
+                } else {
+                    "standard"
+                }
+                .to_string(),
+            ),
+            home_hint,
+            sections: vec![
+                DiagnosticSection {
+                    title: "Index & Watcher".to_string(),
+                    rows: index_rows,
+                },
+                DiagnosticSection {
+                    title: "HotKey & Environment".to_string(),
+                    rows: env_rows,
+                },
+                DiagnosticSection {
+                    title: "Offline Gemma & Embeddings".to_string(),
+                    rows: gemma_rows,
+                },
+                DiagnosticSection {
+                    title: "Updater".to_string(),
+                    rows: updater_rows,
+                },
+            ],
+            gemma_stderr_tail: lumen::gemma_last_runtime_stderr_excerpt(),
+            panic_log_tail,
+            events: self.diagnostics.snapshot(),
+        };
+        render_diagnostics_report(&report)
+    }
+
+    pub(super) fn export_diagnostics_report_to_path(&self, target: &Path) -> Vec<HostEffect> {
+        let now_secs = current_unix_ms() / 1_000;
+        let out_path = if target.is_dir() {
+            target.join(lumen_domain::diagnostics::default_diagnostics_filename(
+                now_secs,
+            ))
+        } else {
+            target.to_path_buf()
+        };
+        let rendered = self.build_diagnostics_report();
+        match crate::security::write_private_atomic(&out_path, rendered.as_bytes()) {
+            Ok(()) => {
+                let path_str = out_path.to_string_lossy().into_owned();
+                let msg = if self.is_zh() {
+                    format!("已导出脱敏诊断报告：{path_str}")
+                } else {
+                    format!("Exported redacted diagnostics report: {path_str}")
+                };
+                vec![toast_info(msg)]
+            }
+            Err(err) => {
+                let msg = if self.is_zh() {
+                    format!("导出诊断报告失败：{err}")
+                } else {
+                    format!("Failed to export diagnostics report: {err}")
+                };
+                vec![toast_error(msg)]
+            }
+        }
+    }
+
     pub(super) fn persist_settings(&self) -> Vec<HostEffect> {
         if let Err(err) = self.settings.save(&self.settings_path) {
             vec![toast_error(if self.is_zh() {
@@ -2038,6 +2341,7 @@ impl HostCore {
                 )));
             }
             Err(err) => {
+                self.record_diagnostic("ERROR", "gemma-assets", format!("download failed: {err}"));
                 self.gemma_status_msg = Some(if self.is_zh() {
                     format!("下载失败：{err}")
                 } else {
@@ -2077,6 +2381,7 @@ impl HostCore {
                 }));
             }
             Err(err) => {
+                self.record_diagnostic("ERROR", "gemma", format!("indexing failed: {err}"));
                 self.gemma_status_msg = Some(err.clone());
                 self.push_settings_snapshot_into(&mut effects);
                 effects.push(toast_error(if self.is_zh() {
@@ -2180,6 +2485,11 @@ impl HostCore {
                 effects.push(toast_info(msg));
             }
             Err(err) => {
+                self.record_diagnostic(
+                    "ERROR",
+                    "gemma-assets",
+                    format!("offline import failed: {err}"),
+                );
                 let msg = if self.is_zh() {
                     format!("导入本地 Gemma 文件失败：{err}")
                 } else {
@@ -2245,6 +2555,11 @@ impl HostCore {
                 effects
             }
             UpdateCheckOutcome::Error(err) => {
+                self.record_diagnostic(
+                    "ERROR",
+                    "updater",
+                    format!("check failed (silent={silent}): {err}"),
+                );
                 if silent {
                     return Vec::new();
                 }
@@ -2283,6 +2598,7 @@ impl HostCore {
                 ]
             }
             Err(err) => {
+                self.record_diagnostic("ERROR", "updater", format!("download failed: {err}"));
                 let localized_err = localize_updater_error(&err, is_zh);
                 self.update_status.state = "error".to_string();
                 self.update_status.sha256_verified = false;
@@ -2299,4 +2615,26 @@ impl HostCore {
             }
         }
     }
+}
+
+/// Reads at most the trailing `max_bytes` of a local non-symlink/non-reparse file without
+/// triggering cloud-placeholder hydration.
+fn read_safe_tail(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if max_bytes == 0 || !crate::paths::is_regular_non_reparse_file(path) {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let to_read = (len as usize).min(max_bytes);
+    let offset = len.saturating_sub(to_read as u64);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::with_capacity(to_read);
+    file.take(to_read as u64).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf).trim().to_string();
+    (!text.is_empty()).then_some(text)
 }

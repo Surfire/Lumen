@@ -92,6 +92,7 @@ pub struct HostCore {
     pub(super) cold_selection_retried_in_show: bool,
     pub(super) recent_files_pending_in_show: bool,
     pub(super) search_diagnostic: Option<crate::protocol::SearchDiagnostic>,
+    pub(super) diagnostics: lumen_domain::diagnostics::DiagnosticRingBuffer,
 }
 
 impl HostCore {
@@ -295,7 +296,23 @@ impl HostCore {
             cold_selection_retried_in_show: false,
             recent_files_pending_in_show: false,
             search_diagnostic: None,
+            diagnostics: lumen_domain::diagnostics::DiagnosticRingBuffer::new(),
         };
+        core.record_diagnostic(
+            "INFO",
+            "startup",
+            format!(
+                "Lumen Windows {} (build {}) arch={} mode={}",
+                env!("CARGO_PKG_VERSION"),
+                Self::app_build_number(),
+                std::env::consts::ARCH,
+                if crate::paths::is_portable() {
+                    "portable"
+                } else {
+                    "standard"
+                },
+            ),
+        );
         if !core.settings.onboarding_completed
             && (core.engine.cached_status().total_items > 0
                 || !core.engine.cached_scope_view().content_roots.is_empty()
@@ -357,7 +374,25 @@ impl HostCore {
     }
 
     pub fn set_hotkey_status(&mut self, status: HotKeyStatus) {
+        if !status.active
+            && let Some(conflict) = status.conflict.as_deref()
+        {
+            self.record_diagnostic(
+                "WARN",
+                "hotkey",
+                format!("registration failed for {}: {conflict}", status.shortcut),
+            );
+        }
         self.hotkey_status = status;
+    }
+
+    pub(super) fn app_build_number() -> &'static str {
+        option_env!("LUMEN_BUILD_NUMBER").unwrap_or("82")
+    }
+
+    pub fn record_diagnostic(&mut self, level: &str, component: &str, message: impl AsRef<str>) {
+        let ts_unix = current_unix_ms() / 1_000;
+        self.diagnostics.push(ts_unix, level, component, message);
     }
 
     pub fn set_settings_window_visible(&mut self, visible: bool) {
@@ -414,6 +449,13 @@ impl HostCore {
         conflict_toast: String,
     ) -> Vec<HostEffect> {
         self.settings_mut().hotkey = previous;
+        if let Some(conflict) = status.conflict.as_deref() {
+            self.record_diagnostic(
+                "WARN",
+                "hotkey",
+                format!("rebind failed ({}): {conflict}", status.shortcut),
+            );
+        }
         self.hotkey_status = status;
         let mut effects = self.persist_settings();
         effects.push(toast_error(conflict_toast));
@@ -1339,9 +1381,7 @@ impl HostCore {
         );
         SettingsSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            app_build: option_env!("LUMEN_BUILD_NUMBER")
-                .unwrap_or("81")
-                .to_string(),
+            app_build: Self::app_build_number().to_string(),
             theme_mode: self.settings.theme_mode.clone(),
             dark_mode: self.effective_dark_mode(),
             locale: self.settings.locale.clone(),

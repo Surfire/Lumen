@@ -322,6 +322,7 @@
     diagnosisTextVal: document.getElementById("diagnosis-text-val"),
     diagnosisSemanticVal: document.getElementById("diagnosis-semantic-val"),
     diagnosisErrorBanner: document.getElementById("diagnosis-error-banner"),
+    diagnosticsExportBtn: document.getElementById("diagnostics-export-btn"),
     updateStatusBadge: document.getElementById("update-status-badge"),
     updateCurrentVersion: document.getElementById("update-current-version"),
     autoCheckUpdatesToggle: document.getElementById("auto-check-updates-toggle"),
@@ -4141,6 +4142,12 @@
     dom.diagnosisPickBtn.addEventListener("click", () => {
       postToHost({ type: "pick_file_for_diagnosis" });
     });
+
+    if (dom.diagnosticsExportBtn) {
+      dom.diagnosticsExportBtn.addEventListener("click", () => {
+        postToHost({ type: "export_diagnostics_report", path: null });
+      });
+    }
 
     dom.openDataDirBtn.addEventListener("click", () => {
       postToHost({ type: "open_data_dir" });

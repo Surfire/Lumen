@@ -346,6 +346,9 @@ final class GemmaAssetManager: ObservableObject {
                 self.phase = .idle
                 completion(true)
             case .failure(let error):
+                if !(error is CancellationError) && !Task.isCancelled {
+                    LauncherDiagnostics.shared.record(level: "ERROR", component: "gemma-assets", message: error.localizedDescription)
+                }
                 self.phase = error is CancellationError || Task.isCancelled ? .idle : .failed(error.localizedDescription)
                 completion(false)
             }

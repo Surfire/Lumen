@@ -60,3 +60,4 @@ app/TranslationModel.swift
 app/TranslationPanel.swift
 app/LauncherExternalVolumes.swift
 app/GemmaAssetManager.swift
+app/LauncherDiagnostics.swift

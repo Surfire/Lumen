@@ -966,3 +966,65 @@ test("settings.js preserves all contextual ? help buttons across zh-Hans <-> en 
   searchInput.dispatchEvent({ type: "keydown", key: "Enter", bubbles: true });
   assert.equal(settings.getActiveTab(), "about");
 });
+
+test("settings.js renders Export Logs inside Advanced Maintenance, localizes it, searches it, and posts export_diagnostics_report", () => {
+  const { settings, document, postedMessages, sendHost } = bootRealSettingsApp();
+  postedMessages.length = 0;
+
+  const base = makeBaseSnapshot();
+  const diagCatalog = {
+    ...base.settings_catalog,
+    items: [
+      ...base.settings_catalog.items,
+      {
+        id: "about.diagnostics",
+        tab: "about",
+        anchor_id: "settings-sec-diagnostics",
+        expand_target: "advanced_maintenance",
+        title_zh: "高级维护与导出诊断日志",
+        title_en: "Advanced Maintenance & Export Diagnostics",
+        summary_zh: "单文件索引诊断，并可一键导出脱敏诊断报告",
+        summary_en: "Single-file diagnosis and one-click redacted diagnostics export",
+        keywords: ["diagnostics", "log", "export", "导出日志", "诊断报告", "rizhi"],
+      },
+    ],
+  };
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({ locale: "zh-Hans", settings_catalog: diagCatalog }),
+  });
+
+  assert.ok(settings.dom.diagnosticsExportBtn, "#diagnostics-export-btn must be bound in settings.dom");
+  assert.equal(settings.dom.diagnosticsExportBtn.textContent, "导出日志…");
+
+  // Locale switch updates button label cleanly.
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({ locale: "en", settings_catalog: diagCatalog }),
+  });
+  assert.equal(settings.dom.diagnosticsExportBtn.textContent, "Export Logs…");
+
+  sendHost({
+    type: "settings_snapshot",
+    ...makeBaseSnapshot({ locale: "zh-Hans", settings_catalog: diagCatalog }),
+  });
+  assert.equal(settings.dom.diagnosticsExportBtn.textContent, "导出日志…");
+
+  // Searching "导出日志" switches to About and auto-expands #about-advanced-maintenance.
+  settings.setActiveTab("general", false);
+  settings.dom.aboutAdvancedMaintenance.open = false;
+  const searchInput = document.getElementById("settings-search-input");
+  searchInput.value = "导出日志";
+  searchInput.dispatchEvent({ type: "input", bubbles: true });
+  searchInput.dispatchEvent({ type: "keydown", key: "Enter", bubbles: true });
+  assert.equal(settings.getActiveTab(), "about");
+  assert.equal(settings.dom.aboutAdvancedMaintenance.open, true);
+
+  // Clicking Export Logs posts export_diagnostics_report to the native host.
+  settings.dom.diagnosticsExportBtn.click();
+  assert.deepEqual(postedMessages.at(-1), {
+    type: "export_diagnostics_report",
+    path: null,
+  });
+});

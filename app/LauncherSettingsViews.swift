@@ -222,7 +222,10 @@ struct LauncherSettings: View {
     var onShortcutRecordingChanged: (Bool) -> Void = { _ in }
     let chooseDirectories: (ScopeFolders) -> Void
     let chooseDiagnosticFile: () -> Void
+    var exportDiagnostics: () -> String? = { nil }
     @State private var confirmRebuild = false
+    @State private var diagnosticsExportMessage: String?
+    @State private var diagnosticsExportIsError = false
     @State private var advancedMaintenanceExpanded = false
     @State private var panelKeybindingsExpanded = false
     @State private var permissionsExpanded = false
@@ -1666,6 +1669,35 @@ struct LauncherSettings: View {
                                      statusColor: diagnosisColor(result.text))
                     LumenSettingsRow(label: model.t("语义", "Semantic"), value: diagnosisText(result.semantic),
                                      statusColor: diagnosisColor(result.semantic))
+                }
+            }
+            LumenSettingsHairline()
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.t("导出脱敏诊断报告", "Export Redacted Diagnostics"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(SettingsTheme.textPrimary)
+                        note(model.t("导出版本、硬件架构、状态计数与脱敏错误日志（不含文件名、搜索词、剪贴板或密钥），方便提交 Issue 排查。",
+                                     "Save version, hardware/arch, status counts, and redacted runtime error logs (no file names, queries, clipboard, or keys)."))
+                    }
+                    Spacer(minLength: 12)
+                    Button(model.t("导出日志…", "Export Logs…")) {
+                        if let feedback = exportDiagnostics() {
+                            diagnosticsExportIsError = feedback.hasPrefix("error:")
+                            diagnosticsExportMessage = feedback.hasPrefix("error:")
+                                ? String(feedback.dropFirst("error:".count))
+                                : feedback
+                        }
+                    }
+                    .buttonStyle(LumenSecondaryButtonStyle())
+                    .accessibilityIdentifier("settings.diagnostics.export")
+                }
+                if let msg = diagnosticsExportMessage {
+                    Text(msg)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(diagnosticsExportIsError ? SettingsTheme.red : SettingsTheme.green)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }

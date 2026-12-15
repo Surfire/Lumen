@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.12.1-rc.4（build 82）
+
+- **跨平台一键「导出脱敏诊断报告」高级功能（macOS & Windows 双端）**：
+  - 在共享 `crates/lumen-domain` 新增唯一诊断报告脱敏与排版引擎（`diagnostics.rs` + `lumen_domain_format_diagnostics_json` FFI）：采用固定上限内存环形缓冲（200 条 / 64 KiB，零热路径开销、零后台落盘线程），所有字段自动脱敏剔除用户主目录用户名（`/Users/<user>`、`/private/Users/<user>`、`/home/<user>`、`C:\Users\<user>`）、URL 账密、`Authorization: Bearer/Basic`、常见密钥参数及 `sk-`/`ghp_`/`AIza`/`AKIA` 前缀，且绝不包含搜索词、文件路径/名称、正文摘录与剪贴板记录。
+  - `src/gemma.rs` 新增有界 `4 KiB` 异步 stderr 尾部采集器：仅在 `llama-server` 启动失败时保存脱敏尾部并附加至报错摘要（健康就绪后清空），便于快速定位 Intel Mac（CPU + Accelerate）或 Windows（Vulkan/AVX2）离线模型启动故障。
+  - macOS 与 Windows 设置页「状态与关于 → 高级维护」折叠区新增「导出脱敏诊断报告 / 导出日志…」入口（支持设置搜索 `导出日志` / `诊断报告` / `rizhi` / `diagnostics` 直达展开）：按需采集版本/构建号、运行架构与 Rosetta 2 译码状态、CPU 型号与指令集（AVX2/F16C/FMA 或 NEON）、内存档位、GPU/Vulkan 状态、权限与热键状态、索引与外接卷/NTFS 计数、Gemma/更新状态、Windows 本地 `lumen-win-panic.log` 末尾 `4 KiB`（读取前执行非重解析/非云占位校验）及近期低频错误事件，原子保存为可直接附于 GitHub Issue 的纯文本报告。
+
 ## 0.12.1-rc.3（build 81）
 
 - **macOS Universal 通用包（Apple Silicon `arm64` + Intel `x86_64`）支持（#83）**：

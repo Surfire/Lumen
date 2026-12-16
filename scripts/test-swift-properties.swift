@@ -9,6 +9,10 @@ import SQLite3
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
+#if LUMEN_MODULAR_BUILD
+@testable import LumenCore
+private typealias WindowAttributes = LumenCore.WindowAttributes
+#endif
 
 // MARK: - Deterministic PRNG (SplitMix64) & Property Harness
 

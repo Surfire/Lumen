@@ -102,19 +102,24 @@ enum DocumentPreviewRenderer {
     private static func readBoundedUTF8(at url: URL, maxBytes: Int) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: maxBytes) else { return nil }
-        let bytes = [UInt8](data)
-        guard !bytes.isEmpty, !bytes.contains(0) else { return nil }
-        var end = bytes.count
-        if end == maxBytes {
-            var lead = end - 1
-            while lead >= 0, end - lead <= 3, bytes[lead] & 0xC0 == 0x80 { lead -= 1 }
-            if lead >= 0, bytes[lead] >= 0xC0 {
-                let needed = bytes[lead] >= 0xF0 ? 4 : (bytes[lead] >= 0xE0 ? 3 : 2)
-                if end - lead < needed { end = lead }
+        guard let data = try? handle.read(upToCount: maxBytes), !data.isEmpty else { return nil }
+        let validEnd = data.withUnsafeBytes { raw -> Int? in
+            guard let base = raw.baseAddress, raw.count > 0 else { return nil }
+            if memchr(base, 0, raw.count) != nil { return nil }
+            var end = raw.count
+            if end == maxBytes {
+                let ptr = base.assumingMemoryBound(to: UInt8.self)
+                var lead = end - 1
+                while lead >= 0, end - lead <= 3, ptr[lead] & 0xC0 == 0x80 { lead -= 1 }
+                if lead >= 0, ptr[lead] >= 0xC0 {
+                    let needed = ptr[lead] >= 0xF0 ? 4 : (ptr[lead] >= 0xE0 ? 3 : 2)
+                    if end - lead < needed { end = lead }
+                }
             }
+            return end
         }
-        return String(data: Data(bytes[..<end]), encoding: .utf8)
+        guard let end = validEnd else { return nil }
+        return String(data: end == data.count ? data : data.prefix(end), encoding: .utf8)
     }
 
     // MARK: - Markdown Renderer
@@ -1844,7 +1849,35 @@ private struct MarkdownMediaPrepass {
         self.isPending = isPending
     }
 
+    private static func hasMediaCandidate(_ text: String) -> Bool {
+        var copy = text
+        return copy.withUTF8 { buf -> Bool in
+            guard let base = buf.baseAddress, buf.count >= 2 else { return false }
+            let n = buf.count
+            if memchr(base, 0x21, n) != nil && text.contains("![") {
+                return true
+            }
+            guard memchr(base, 0x3C, n) != nil else { return false }
+            if (memchr(base, 0x69, n) != nil || memchr(base, 0x49, n) != nil)
+                && (memchr(base, 0x6D, n) != nil || memchr(base, 0x4D, n) != nil)
+                && text.range(of: "<img", options: [.caseInsensitive, .literal]) != nil
+            {
+                return true
+            }
+            if (memchr(base, 0x73, n) != nil || memchr(base, 0x53, n) != nil)
+                && (memchr(base, 0x6F, n) != nil || memchr(base, 0x4F, n) != nil)
+                && text.range(of: "<source", options: [.caseInsensitive, .literal]) != nil
+            {
+                return true
+            }
+            return false
+        }
+    }
+
     mutating func prepare(_ markdown: String) -> Result {
+        guard Self.hasMediaCandidate(markdown) else {
+            return Result(markdown: markdown, imageMap: [:], localResources: [:], htmlReplacements: [])
+        }
         let normalized = markdown
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -1884,11 +1917,7 @@ private struct MarkdownMediaPrepass {
     }
 
     private mutating func scanLine(_ line: String) -> String {
-        guard line.contains("![")
-                || line.range(of: "<img", options: .caseInsensitive) != nil
-                || line.range(of: "<source", options: .caseInsensitive) != nil else {
-            return line
-        }
+        guard Self.hasMediaCandidate(line) else { return line }
         let chars = Array(line)
         // O(N) precomputed bracket matching so adversarial repeated `![![...` never goes O(N^2).
         var closeBracket = [Int](repeating: -1, count: chars.count)

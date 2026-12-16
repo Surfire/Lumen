@@ -82,7 +82,7 @@ jobs:
   verify:
     needs: preflight
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.warm_only) && (needs.preflight.outputs.run_macos_rust == 'true' || needs.preflight.outputs.run_macos_app == 'true') }}
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       CFLAGS_aarch64_apple_darwin: -mmacosx-version-min=14.0
       CFLAGS_x86_64_apple_darwin: -mmacosx-version-min=14.0

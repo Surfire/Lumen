@@ -1675,15 +1675,19 @@ html[data-theme="dark"] .theme-icon-moon {
 
   .cmd-row {
     flex-wrap: wrap;
-    padding: 9px 10px;
+    padding: 8px 10px;
+    gap: 8px;
   }
 
   .cmd-row code {
-    flex: 1 1 calc(100% - 26px);
+    flex: 1 1 calc(100% - 22px);
+    min-width: 0;
     white-space: normal;
-    overflow-wrap: break-word;
-    font-size: 12px;
-    line-height: 1.45;
+    overflow-wrap: normal;
+    word-break: normal;
+    overflow-x: auto;
+    font-size: 11px;
+    line-height: 1.5;
   }
 
   .cmd-row .copy-btn {
@@ -1710,6 +1714,21 @@ html[data-theme="dark"] .theme-icon-moon {
   .lang-select {
     max-width: 112px;
     font-size: 12px;
+  }
+
+  .hero-tabs {
+    display: flex;
+    width: 100%;
+    gap: 4px;
+    padding: 3px;
+  }
+
+  .hero-tab {
+    flex: 1 1 auto;
+    padding: 7px 8px;
+    font-size: 12px;
+    white-space: nowrap;
+    text-align: center;
   }
 
   .artifact-row {

@@ -1,22 +1,44 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en" data-lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Lumen — macOS &amp; Windows 毫秒全盘搜、弹窗秒切与免费本地 AI</title>
-  <meta name="description" content="Lumen 是专为 macOS（Apple Silicon）与 Windows 11/10 打造的 MIT 开源原生极速启动器：百万文件 ~1 ms 秒搜、零云端回源本地 RAG 问答与 Markdown 渲染、8GB 低内存档、8 语原生界面、s:/m: 快捷过滤与电池级静音常驻。">
-  <meta name="color-scheme" content="light dark">
+  <title>Lumen — Millisecond Whole-Disk Search, Quick Switch &amp; Offline AI (macOS · Windows)</title>
+  <meta name="description" content="MIT open-source native Rust launcher. 0.79 ms across 1.67M files, 70.1 MiB RAM on macOS / 42.6 MiB on Windows, Open/Save Quick Switch, and offline PDF RAG.">
+  <meta name="color-scheme" content="dark light">
+  <link rel="canonical" href="https://surfire.github.io/Lumen/">
   <link rel="icon" type="image/png" href="./assets/readme/lumen-logo.png">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Lumen">
+  <meta property="og:url" content="https://surfire.github.io/Lumen/">
+  <meta property="og:title" content="Lumen — Millisecond Whole-Disk Search, Quick Switch &amp; Offline AI (macOS · Windows)">
+  <meta property="og:description" content="MIT open-source native Rust launcher. 0.79 ms across 1.67M files, 70.1 MiB RAM on macOS / 42.6 MiB on Windows, Open/Save Quick Switch, and offline PDF RAG.">
+  <meta property="og:image" content="https://surfire.github.io/Lumen/assets/readme/social-preview.png">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Lumen — Millisecond Whole-Disk Search, Quick Switch &amp; Offline AI">
+  <meta name="twitter:description" content="MIT open-source native Rust launcher for macOS 14+ &amp; Windows 10/11. 0.79 ms across 1.67M files, Quick Switch, and offline PDF RAG.">
+  <meta name="twitter:image" content="https://surfire.github.io/Lumen/assets/readme/social-preview.png">
+
   <link rel="stylesheet" href="./styles.css">
   <script>
     (function () {
       try {
+        var SUPPORTED = ["en", "zh-CN", "zh-TW", "ja", "ko", "de", "fr", "es", "pt-BR"];
+        var normalizeLang = function (raw) {
+          if (!raw) return null;
+          if (raw === "zh" || raw === "zh-Hans") return "zh-CN";
+          if (raw === "zh-Hant") return "zh-TW";
+          return SUPPORTED.indexOf(raw) !== -1 ? raw : null;
+        };
         var params = new URLSearchParams(window.location.search);
-        var qLang = params.get("lang");
-        var storedLang = localStorage.getItem("lumen-lang");
-        var lang = qLang === "en" || qLang === "zh" ? qLang : (storedLang === "en" || storedLang === "zh" ? storedLang : (/^zh\b/i.test(navigator.language || "") ? "zh" : "en"));
+        var qLang = normalizeLang(params.get("lang"));
+        var storedLang = normalizeLang(localStorage.getItem("lumen-lang"));
+        var lang = qLang || storedLang || "en";
         document.documentElement.dataset.lang = lang;
-        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+        document.documentElement.lang = lang;
+
         var qTheme = params.get("theme");
         var storedTheme = localStorage.getItem("lumen-theme");
         if (qTheme === "light" || qTheme === "dark") {
@@ -29,33 +51,39 @@
   </script>
 </head>
 <body>
-  <a class="skip-link" href="#main" data-i18n="skip">跳到主要内容</a>
+  <a class="skip-link" href="#main" data-i18n="skip">Skip to main content</a>
 
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="Lumen">
+      <a class="brand" href="#top" aria-label="Lumen home">
         <img src="./assets/readme/lumen-logo.png" alt="Lumen" width="30" height="30">
         <span class="brand-name">Lumen</span>
       </a>
 
       <nav class="site-nav" aria-label="Primary navigation">
-        <a href="#platforms" data-i18n="navPlatforms">双端原生</a>
-        <a href="#demos" data-i18n="navDemos">实机演示</a>
-        <a href="#pillars" data-i18n="navPillars">核心能力</a>
-        <a href="#benchmarks" data-i18n="navBenchmarks">性能实测</a>
-        <a href="#coexist" data-i18n="navCoexist">生态共存</a>
-        <a href="#privacy" data-i18n="navPrivacy">隐私底线</a>
+        <a href="#demos" data-i18n="navDemos">Demos</a>
+        <a href="#download" data-i18n="navDownload">Download</a>
+        <a href="#benchmarks" data-i18n="navBenchmarks">Benchmarks</a>
+        <a href="#privacy" data-i18n="navPrivacy">Privacy</a>
+        <a href="https://github.com/Surfire/Lumen/wiki" target="_blank" rel="noopener noreferrer" data-i18n="navDocs">Docs</a>
+        <a href="./SKILL.md">SKILL.md</a>
       </nav>
 
       <div class="header-actions">
-        <a class="icon-link" href="https://github.com/Surfire/Lumen" target="_blank" rel="noopener noreferrer">
-          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">
-            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
-          </svg>
-          <span>GitHub</span>
-        </a>
+        <label class="sr-only" for="lang-select" data-i18n="langSelectLabel">Language</label>
+        <select id="lang-select" class="lang-select" aria-label="Select language">
+          <option value="en">EN · English</option>
+          <option value="zh-CN">简中 · 简体中文</option>
+          <option value="zh-TW">繁中 · 繁體中文</option>
+          <option value="ja">日本語</option>
+          <option value="ko">한국어</option>
+          <option value="de">Deutsch</option>
+          <option value="fr">Français</option>
+          <option value="es">Español</option>
+          <option value="pt-BR">Português</option>
+        </select>
 
-        <button type="button" class="toggle-btn" id="theme-toggle" aria-label="切换浅色/深色外观">
+        <button type="button" class="toggle-btn" id="theme-toggle" aria-label="Toggle light or dark appearance">
           <svg class="theme-icon-sun" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
             <circle cx="10" cy="10" r="3.5"/>
             <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"/>
@@ -65,115 +93,152 @@
           </svg>
         </button>
 
-        <button type="button" class="toggle-btn lang-btn" id="lang-toggle" aria-label="Switch language">
-          <span id="lang-toggle-label">EN</span>
-        </button>
+        <a class="icon-link" href="https://github.com/Surfire/Lumen" target="_blank" rel="noopener noreferrer" aria-label="Surfire/Lumen on GitHub">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">
+            <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+          </svg>
+          <span class="github-label">GitHub</span>
+        </a>
       </div>
     </div>
   </header>
+
+  <div class="locale-notice" id="locale-notice" hidden>
+    <div class="container locale-notice-inner">
+      <span id="locale-notice-text"></span>
+      <a id="locale-readme-link" href="https://github.com/Surfire/Lumen/blob/main/README.md" target="_blank" rel="noopener noreferrer">README ↗</a>
+    </div>
+  </div>
 
   <main id="main">
     <section class="hero" id="top">
       <div class="container">
         <div class="hero-copy">
-          <div class="hero-meta">
-            <img src="./assets/readme/lumen-logo.png" alt="Lumen icon" width="44" height="44" class="hero-logo">
-            <div class="meta-text">
-              <span class="meta-badge" data-i18n="heroBadge">v0.12.0 · macOS 14+ &amp; Windows 11/10 · 8 语原生 · MIT 开源</span>
-              <span class="meta-stack" data-i18n="heroStack">Rust 共享内核 + macOS AppKit/SwiftUI &amp; Windows Win32/WebView2 原生外壳</span>
-            </div>
+          <div class="hero-badges">
+            <span class="meta-pill" data-i18n="heroBadge">v0.12.1 · macOS 14+ Universal &amp; Windows 10/11 · MIT Open Source</span>
+            <a class="bench-rank-badge" id="bench-rank-slot" href="#benchmarks" hidden data-slot="launcher-benchmark-rank" data-i18n="benchRankBadge">Benchmarked #1 fastest Mac file launcher →</a>
           </div>
 
-          <h1 class="hero-title" data-i18n="heroTitle">macOS 与 Windows 统一原生极速搜索 —— 百万秒搜与可控个人 AI 助手，全免费开源。</h1>
-          <p class="hero-subtitle" data-i18n="heroSubtitle">共享自研 Rust 增量、mmap 与统一词法融合内核，一套热键打通 Apple Silicon macOS 与 Windows 11/10：零阻塞热键唤起、中文双字零重建加速与可中断正文搜索、安全加固 ai 个人助手（快答改文件必先审批/持久 MCP 池/O(1) 流式渲染）、Windows 默认私密剪贴板与单键 Win 唤醒，以及强验签线性更新。</p>
+          <h1 class="hero-title" data-i18n="heroTitle">Zero-subscription whole-disk search, Open/Save Quick Switch &amp; offline AI.</h1>
+          <p class="hero-subtitle" data-i18n="heroSubtitle">Spotlight lags. Raycast paywalls AI. Everything skips macOS and previews. Lumen unifies them in native Rust—0.79 ms across 1.67M files, $0 forever.</p>
 
           <div class="hero-ctas">
-            <a class="btn btn-primary" href="https://github.com/Surfire/Lumen/releases/latest/download/Lumen-macos-arm64.dmg">
+            <a class="btn btn-primary" id="hero-primary-cta" href="https://github.com/Surfire/Lumen/releases/latest/download/Lumen-macos-universal.dmg">
               <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
               </svg>
-              <span data-i18n="ctaDownloadMac">下载 macOS 版 (.dmg)</span>
+              <span id="hero-primary-label" data-i18n="ctaMacPrimary">Download macOS Universal (.dmg)</span>
             </a>
-            <a class="btn btn-secondary" href="https://github.com/Surfire/Lumen/releases" target="_blank" rel="noopener noreferrer">
-              <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M10 3.2v9.4m0 0-3.6-3.6m3.6 3.6 3.6-3.6M4 15.8h12"/>
-              </svg>
-              <span data-i18n="ctaDownloadWin">下载 Windows 版 (安装版 / 便携版)</span>
+            <a class="btn btn-secondary" id="hero-secondary-cta" href="#download">
+              <span id="hero-secondary-label" data-i18n="ctaWinSecondary">Windows Setup (6.37 MB) / Portable</span>
             </a>
-            <a class="btn btn-secondary" href="https://github.com/Surfire/Lumen" target="_blank" rel="noopener noreferrer">
-              <span data-i18n="ctaRepo">查看 GitHub 源码</span>
-            </a>
+            <a class="btn btn-secondary" href="#download" data-i18n="ctaInstallGuide">Homebrew &amp; Gatekeeper Guide</a>
           </div>
 
-          <div class="brew-shell">
-            <div class="platform-tabs" role="tablist" aria-label="Install platform">
-              <button type="button" class="platform-tab is-active" id="tab-macos" role="tab" aria-selected="true" data-platform="macos">macOS 14+ (Apple Silicon)</button>
-              <button type="button" class="platform-tab" id="tab-windows" role="tab" aria-selected="false" data-platform="windows">Windows 11 / 10 (x64)</button>
+          <div class="skill-box" aria-label="AI agent setup command">
+            <div class="skill-box-head">
+              <span class="skill-box-label" data-i18n="skillLabel">Ask your AI agent to set it up</span>
+              <a class="skill-box-link" href="./SKILL.md">SKILL.md ↗</a>
             </div>
-            <div class="brew-row">
-              <span class="brew-prompt" id="install-prompt" aria-hidden="true">$</span>
-              <code id="brew-command">brew install --cask --no-quarantine surfire/tap/lumen</code>
-              <a class="win-exe-cta" id="win-exe-cta" href="https://github.com/Surfire/Lumen/releases/latest" target="_blank" rel="noopener noreferrer" hidden data-i18n="winDirectExe">直下 .exe</a>
-              <button type="button" class="copy-btn" id="copy-brew-btn" aria-live="polite">
+            <div class="cmd-row">
+              <span class="cmd-prompt" aria-hidden="true">&gt;</span>
+              <code id="skill-prompt-cmd">Read https://surfire.github.io/Lumen/SKILL.md and set up Lumen on this machine.</code>
+              <button type="button" class="copy-btn" data-copy-target="skill-prompt-cmd" aria-live="polite">
                 <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="6" y="6" width="9" height="9" rx="2"/>
                   <path d="M4 12H3.5A1.5 1.5 0 0 1 2 10.5v-7A1.5 1.5 0 0 1 3.5 2h7A1.5 1.5 0 0 1 12 3.5V4"/>
                 </svg>
-                <span id="copy-brew-label" data-i18n="copyBtn">复制命令</span>
+                <span class="copy-label" data-i18n="copyBtn">Copy</span>
               </button>
             </div>
-            <p class="brew-note" id="install-note" data-i18n="brewNoteMac">适用于 Apple Silicon（M1 及以上）与 macOS 14 Sonoma+，支持 App 内原位自动更新（正式版 / 测试版通道）。</p>
-            <details class="dev-note" id="mac-dev-note">
-              <summary data-i18n="devSigningSummary">开发者提示：更新后保留辅助功能与目录权限</summary>
-              <p data-i18n="devSigningBody">从源码本地构建或希望跨版本永久保留 macOS 辅助功能 / 目录授权时，可在源码目录执行一次 <code>scripts/setup-local-signing.sh</code> 配置本地自签名证书。</p>
-            </details>
           </div>
         </div>
 
-        <section class="lumen-sim-wrap" aria-label="Interactive Lumen command bar demo">
-          <div class="sim-presets" role="toolbar" aria-label="Try sample queries">
-            <span class="sim-presets-label" data-i18n="simTryLabel">试试输入或点击体验：</span>
-            <button type="button" class="sim-chip is-active" data-sim-query="xm"><code>xm</code> <span data-i18n="simPresetXm">拼音秒搜</span></button>
-            <button type="button" class="sim-chip" data-sim-query="s:>10mb"><code>s:&gt;10mb</code> <span data-i18n="simPresetSize">大小过滤</span></button>
-            <button type="button" class="sim-chip" data-sim-query="qa 总结"><code>qa 总结</code> <span data-i18n="simPresetQa">本地 RAG</span></button>
-            <button type="button" class="sim-chip" data-sim-query="tr"><code>tr</code> <span data-i18n="simPresetTr">划词翻译</span></button>
-            <button type="button" class="sim-chip" data-sim-query="win 21"><code>win 21</code> <span data-i18n="simPresetWin">窗口分屏</span></button>
+        <section class="hero-showcase" id="demos" aria-label="Lumen interactive demonstrations">
+          <div class="hero-tabs" role="tablist" aria-label="Demo view">
+            <button type="button" class="hero-tab is-active" id="hero-tab-demos" role="tab" aria-selected="true" aria-controls="hero-panel-demos" data-hero-tab="demos" data-i18n="heroTabDemos">Live Desktop Demos</button>
+            <button type="button" class="hero-tab" id="hero-tab-simulator" role="tab" aria-selected="false" aria-controls="hero-panel-simulator" data-hero-tab="simulator" data-i18n="heroTabSim">Interactive Command Bar</button>
           </div>
 
-          <div class="lumen-sim" id="lumen-sim">
-            <div class="sim-header">
-              <svg class="sim-search-icon" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
-                <circle cx="9" cy="9" r="5.5"/>
-                <path d="m16.5 16.5-3.4-3.4"/>
-              </svg>
-              <input
-                type="text"
-                id="sim-input"
-                class="sim-input"
-                value="xm"
-                autocomplete="off"
-                spellcheck="false"
-                aria-label="Try Lumen search query"
-                placeholder="输入拼音、s:>10mb、qa 总结、tr 或 win 21…">
-              <span class="sim-latency" id="sim-latency" aria-live="polite">0.79 ms</span>
-              <button type="button" class="sim-clear-btn" id="sim-clear" aria-label="Clear query" title="Esc">×</button>
+          <div class="hero-panel" id="hero-panel-demos" role="tabpanel" aria-labelledby="hero-tab-demos">
+            <div id="hero-demo-20s-slot" hidden data-upcoming-video="lumen-demo-20s-16x9.mp4"></div>
+
+            <div class="demo-grid">
+              <article class="demo-card">
+                <figure class="media-frame">
+                  <img src="./assets/readme/demo-quick-switch.gif" alt="Real screen capture: Open/Save Dialog Quick Switch jumping to a folder while keeping the filename intact" width="960" height="662">
+                </figure>
+                <div class="demo-caption">
+                  <h3 data-i18n="demo1Title">Open / Save Dialog Quick Switch</h3>
+                  <p data-i18n="demo1Desc">Summon inside Chrome, WeChat, or any Save panel to pin open Finder/Explorer folders or fuzzy-jump across disk—your Save-As filename stays untouched.</p>
+                </div>
+              </article>
+
+              <article class="demo-card">
+                <figure class="media-frame">
+                  <img src="./assets/readme/demo-selection-context.gif" alt="Real screen capture: Cross-app selection translation and Command+Return in-place replacement" width="960" height="662">
+                </figure>
+                <div class="demo-caption">
+                  <h3 data-i18n="demo2Title">Selection Pass-Through &amp; In-Place Replace</h3>
+                  <p data-i18n="demo2Desc">Grab selected text across native apps, browsers, or Electron/VS Code, type tr to translate, and hit ⌘↵ / Ctrl+↵ to replace in place.</p>
+                </div>
+              </article>
             </div>
 
-            <div class="sim-body">
-              <div class="sim-results" id="sim-results" role="listbox" aria-label="Simulated search results"></div>
-              <div class="sim-preview" id="sim-preview" aria-live="polite"></div>
-            </div>
+            <figure class="media-frame showcase-frame">
+              <img class="theme-dark-only" src="./assets/readme/search-dark.png" alt="Lumen visual-first search, Tab folder scope, and matched-page PDF preview showcase (dark mode)" width="2200" height="1320">
+              <img class="theme-light-only" src="./assets/readme/search-light.png" alt="Lumen visual-first search, Tab folder scope, and matched-page PDF preview showcase (light mode)" width="2200" height="1320">
+              <figcaption class="frame-caption" data-i18n="showcaseCaption">Real capture: Tab folder breadcrumb scoping, context actions, and inline amber-highlighted PDF preview (automatically syncs with Light/Dark theme).</figcaption>
+            </figure>
+          </div>
 
-            <div class="sim-footer">
-              <div class="sim-footer-keys">
-                <span class="sim-key"><kbd>↵</kbd> <span data-i18n="simKeyOpen">打开</span></span>
-                <span class="sim-key"><kbd>⌘Y</kbd> <span data-i18n="simKeyPreview">预览</span></span>
-                <span class="sim-key"><kbd>↑↓</kbd> <span data-i18n="simKeyMove">切换</span></span>
-                <span class="sim-key"><kbd>?</kbd> <span data-i18n="simKeyHelp">命令</span></span>
+          <div class="hero-panel" id="hero-panel-simulator" role="tabpanel" aria-labelledby="hero-tab-simulator" hidden>
+            <div class="lumen-sim-wrap">
+              <div class="sim-presets" role="toolbar" aria-label="Try sample queries">
+                <span class="sim-presets-label" data-i18n="simTryLabel">Try live or click a preset:</span>
+                <button type="button" class="sim-chip is-active" data-sim-query="xm"><code>xm</code> <span data-i18n="simPresetXm">Pinyin</span></button>
+                <button type="button" class="sim-chip" data-sim-query="s:>10mb"><code>s:&gt;10mb</code> <span data-i18n="simPresetSize">Size Filter</span></button>
+                <button type="button" class="sim-chip" data-sim-query="qa 总结"><code>qa 总结</code> <span data-i18n="simPresetQa">Local RAG</span></button>
+                <button type="button" class="sim-chip" data-sim-query="tr"><code>tr</code> <span data-i18n="simPresetTr">Translate</span></button>
+                <button type="button" class="sim-chip" data-sim-query="win 21"><code>win 21</code> <span data-i18n="simPresetWin">Window Tile</span></button>
               </div>
-              <div class="sim-footer-meta">
-                <img src="./assets/readme/lumen-logo.png" alt="" width="15" height="15" aria-hidden="true">
-                <span id="sim-status" data-i18n="simStatus">1,667,692 项全盘索引 · 0 云端下载</span>
+
+              <div class="lumen-sim" id="lumen-sim">
+                <div class="sim-header">
+                  <svg class="sim-search-icon" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true">
+                    <circle cx="9" cy="9" r="5.5"/>
+                    <path d="m16.5 16.5-3.4-3.4"/>
+                  </svg>
+                  <input
+                    type="text"
+                    id="sim-input"
+                    class="sim-input"
+                    value="xm"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="Try Lumen search query"
+                    placeholder="Type xm, s:>10mb, qa 总结, tr, or win 21…">
+                  <span class="sim-latency" id="sim-latency" aria-live="polite">0.79 ms</span>
+                  <button type="button" class="sim-clear-btn" id="sim-clear" aria-label="Clear query" title="Esc">×</button>
+                </div>
+
+                <div class="sim-body">
+                  <div class="sim-results" id="sim-results" role="listbox" aria-label="Simulated search results"></div>
+                  <div class="sim-preview" id="sim-preview" aria-live="polite"></div>
+                </div>
+
+                <div class="sim-footer">
+                  <div class="sim-footer-keys">
+                    <span class="sim-key"><kbd>↵</kbd> <span data-i18n="simKeyOpen">Open</span></span>
+                    <span class="sim-key"><kbd>⌘Y</kbd> <span data-i18n="simKeyPreview">Preview</span></span>
+                    <span class="sim-key"><kbd>↑↓</kbd> <span data-i18n="simKeyMove">Select</span></span>
+                    <span class="sim-key"><kbd>?</kbd> <span data-i18n="simKeyHelp">Commands</span></span>
+                  </div>
+                  <div class="sim-footer-meta">
+                    <img src="./assets/readme/lumen-logo.png" alt="" width="15" height="15" aria-hidden="true">
+                    <span id="sim-status" data-i18n="simStatus">1,667,692 indexed files · 0 cloud pulls</span>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -181,317 +246,408 @@
       </div>
     </section>
 
-    <section class="section section-alt" id="platforms">
+    <section class="section section-alt" id="download">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="platformsTitle">v0.12.0 双端原生：统一融合排序、中文双字加速、安全默认策略与单键 Win 唤醒</h2>
-          <p data-i18n="platformsLead">共享同一套 Rust 内存索引核、拼音分词、离线全文/向量引擎与零云盘拉取安全边界，分别以原生系统壳贴合各自平台习惯。</p>
+          <h2 data-i18n="downloadTitle">Zero-friction install &amp; SHA-256 verification</h2>
+          <p data-i18n="downloadLead">True native binaries for macOS 14+ (Universal) and Windows 10/11 x64—zero Electron runtime, zero telemetry, zero paywalls.</p>
         </div>
 
-        <div class="coexist-grid">
-          <article class="coexist-panel">
-            <div class="shortcut-row">
-              <span class="kbd-combo">⌘ Space / ⌥ Space</span>
-              <span class="role-tag" data-i18n="platMacTag">Apple Silicon · macOS 14+</span>
+        <div class="download-grid">
+          <article class="download-card" id="download-card-macos">
+            <div class="card-head">
+              <div>
+                <span class="platform-pill" data-i18n="macPill">macOS 14 Sonoma+ · Universal arm64 + x86_64</span>
+                <h3 data-i18n="macCardTitle">macOS (AppKit / SwiftUI + FSEvents)</h3>
+              </div>
+              <span class="detected-pill" id="mac-detected-pill" hidden data-i18n="detectedOS">Detected OS</span>
             </div>
-            <h3 data-i18n="platMacTitle">macOS 原生 AppKit / SwiftUI 体验</h3>
-            <p data-i18n="platMacBody">FSEvents 实时增量监听、⌘Y 内嵌预览与空格自适应浮窗、PDF 命中页高亮、系统文件弹窗 Quick Switch、横竖屏自适应分屏，以及支持本地签名重签的原位自动更新（保留系统授权）。</p>
+
+            <div class="install-block">
+              <div class="install-label" data-i18n="brewLabel">Homebrew Cask (Recommended · Skips quarantine)</div>
+              <div class="cmd-row">
+                <span class="cmd-prompt" aria-hidden="true">$</span>
+                <code id="cmd-brew">brew install --cask --no-quarantine surfire/tap/lumen</code>
+                <button type="button" class="copy-btn" data-copy-target="cmd-brew" aria-live="polite">
+                  <span class="copy-label" data-i18n="copyBtn">Copy</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="download-links">
+              <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Lumen/releases/latest/download/Lumen-macos-universal.dmg">Lumen-macos-universal.dmg</a>
+              <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Lumen/releases/latest/download/Lumen-macos-universal.zip">Lumen-macos-universal.zip</a>
+            </div>
+            <p class="card-note" data-i18n="macArchNote">v0.12.1+ ships Universal binaries (Apple Silicon arm64 primary + Intel x86_64 CI-verified community support). v0.12.0 is arm64-only.</p>
+
+            <div class="gatekeeper-box">
+              <div class="gatekeeper-head" data-i18n="gatekeeperTitle">macOS Gatekeeper Fix (Important for Direct .dmg Downloads)</div>
+              <p data-i18n="gatekeeperBody">Community builds are ad-hoc signed without paid Apple Developer ID notarization. If macOS blocks first launch after dragging to /Applications, run once:</p>
+              <div class="cmd-row cmd-row-compact">
+                <span class="cmd-prompt" aria-hidden="true">$</span>
+                <code id="cmd-xattr">xattr -dr com.apple.quarantine "/Applications/Lumen.app"</code>
+                <button type="button" class="copy-btn" data-copy-target="cmd-xattr" aria-live="polite">
+                  <span class="copy-label" data-i18n="copyBtn">Copy</span>
+                </button>
+              </div>
+              <p class="gatekeeper-sub" data-i18n="localSignNote">Optional: keep Accessibility &amp; folder grants across in-app auto-updates via <code>sh scripts/setup-local-signing.sh /Applications/Lumen.app</code>.</p>
+            </div>
           </article>
 
-          <article class="coexist-panel coexist-lumen">
-            <div class="shortcut-row">
-              <span class="kbd-combo kbd-accent">Alt+Space · Space QuickLook</span>
-              <span class="role-tag role-accent" data-i18n="platWinTag">Windows 11 / 10 · x64</span>
+          <article class="download-card" id="download-card-windows">
+            <div class="card-head">
+              <div>
+                <span class="platform-pill platform-pill-win" data-i18n="winPill">Windows 10 / 11 x64 · Edge WebView2</span>
+                <h3 data-i18n="winCardTitle">Windows (Win32 + WebView2 + NTFS MFT)</h3>
+              </div>
+              <span class="detected-pill" id="win-detected-pill" hidden data-i18n="detectedOS">Detected OS</span>
             </div>
-            <h3 data-i18n="platWinTitle">Windows 原生 Win32 + WebView2 体验</h3>
-            <p data-i18n="platWinBody">告别 Electron 臃肿。支持资源管理器按空格即开类 macOS QuickLook（图/音视频流/代码/Office/PDF）、连续滚动可缩放 PDF、无锁防抖 Ctrl+Y 秒切 Word、NTFS 多盘与 MFT 加速、免 UAC 安装与便携版（portable.flag）。</p>
-          </article>
-        </div>
-      </div>
-    </section>
 
-    <section class="section" id="demos">
-      <div class="container">
-        <div class="section-head">
-          <h2 data-i18n="demosTitle">官方导览视频与真实桌面录屏</h2>
-          <p data-i18n="demosLead">新手建议先花 3 分钟看官方上手导览，也可快速浏览 30 秒发布短片、60 秒深度评测与未经剪辑的真实桌面录屏（macOS 与 Windows 保持一致的键盘心智模型）。</p>
-        </div>
-
-        <div class="film-grid">
-          <article class="demo-item film-item film-featured" data-lang-only="zh">
-            <figure class="media-frame film-frame">
-              <video
-                id="film-onboarding"
-                controls
-                playsinline
-                preload="metadata"
-                poster="./assets/video/poster-v0.9.1-onboarding-zh.jpg"
-                src="./assets/video/lumen-v0.9.1-onboarding-zh-16x9.mp4"
-                aria-label="Lumen v0.9.1 3 分钟官方新手上手导览视频">
-              </video>
-            </figure>
-            <div class="demo-caption">
-              <div class="film-head film-head-between">
-                <div class="film-title-group">
-                  <span class="film-badge">3 分钟 · 新手必看导览</span>
-                  <h3>一个热键，一招就会：Lumen v0.9.1 官方新手导览</h3>
+            <div class="win-artifacts">
+              <div class="artifact-row">
+                <div>
+                  <strong data-i18n="winSetupTitle">Zero-UAC Per-User Setup (6.37 MB)</strong>
+                  <p data-i18n="winSetupDesc"><code>Lumen-&lt;version&gt;-win64-setup.exe</code> — installs with zero admin prompt and includes ECDSA P-256 verified auto-updates.</p>
                 </div>
-                <a class="film-ext-link" href="https://www.bilibili.com/video/BV1r3koznEvo/" target="_blank" rel="noopener noreferrer">
-                  <span>在 B 站观看</span>
-                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M5 11 11 5M6 5h5v5"/>
-                  </svg>
-                </a>
+                <a class="btn btn-primary btn-sm" href="https://github.com/Surfire/Lumen/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="getLatestBtn">Releases ↗</a>
               </div>
-              <p>作者原声 3 分钟带你从头用一遍：23 秒全景速览 + 8 章实操（⌥Space / Alt+Space 呼出、? 命令面板、167 万文件秒搜与 Tab 钻目录、⌘Y 预览、弹窗秒切、qa 问本地文件直跳 PDF 原页、img 离线搜图、tr 划词原位替换、ribao 短语、⌘K AI 工具与 Alfred / Raycast 搬家）。看完只记 3 个键：热键 · ? · Tab。</p>
-            </div>
-          </article>
 
-          <article class="demo-item film-item">
-            <figure class="media-frame film-frame">
-              <video
-                id="film-launch"
-                controls
-                playsinline
-                preload="metadata"
-                poster="./assets/video/poster-v0.9-launch-zh.jpg"
-                data-poster-zh="./assets/video/poster-v0.9-launch-zh.jpg"
-                data-poster-en="./assets/video/poster-v0.9-launch-en.jpg"
-                src="./assets/video/lumen-v0.9-launch-zh-16x9.mp4"
-                data-src-zh="./assets/video/lumen-v0.9-launch-zh-16x9.mp4"
-                data-src-en="./assets/video/lumen-v0.9-launch-en-16x9.mp4"
-                aria-label="Lumen v0.9.0 30 秒发布快览短片"
-                data-alt-zh="Lumen v0.9.0 30 秒发布快览短片"
-                data-alt-en="Lumen v0.9.0 30-second launch film">
-              </video>
-            </figure>
-            <div class="demo-caption">
-              <div class="film-head">
-                <span class="film-badge" data-i18n="film1Badge">30s · v0.9 发布快览</span>
-                <h3 data-i18n="film1Title">问问你的文件：v0.9.0 30 秒发布短片</h3>
+              <div class="artifact-row">
+                <div>
+                  <strong data-i18n="winPortableTitle">Portable Archive (6.67 MB)</strong>
+                  <p data-i18n="winPortableDesc"><code>Lumen-&lt;version&gt;-win64-portable.zip</code> — unzip anywhere; <code>portable.flag</code> stores index, settings, and models in local <code>data/</code> with zero registry writes.</p>
+                </div>
+                <a class="btn btn-secondary btn-sm" href="https://github.com/Surfire/Lumen/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="getZipBtn">ZIP ↗</a>
               </div>
-              <p data-i18n="film1Desc">30 秒速览本地目录 RAG 问答与 PDF 原页直跳、&lt;1 ms 召回与 0 云端下载、Alfred/Raycast 一键搬家、8 语原生体验、70 MB 低内存档与电池模式 265× 更安静（后台空闲 CPU 平均降低约 265 倍）。</p>
+            </div>
+
+            <div class="win-highlights">
+              <div class="gatekeeper-head" data-i18n="winHighlightsTitle">Built for Windows workflows</div>
+              <p data-i18n="winHighlightsBody">Optional single-key Win / RWin wake (clean tap suppresses Start Menu while keeping Win+E/D/L/V/Shift+S/Tab), toggleable File Explorer Space QuickLook, and Ctrl+Shift+Enter Run as Admin.</p>
             </div>
           </article>
+        </div>
 
-          <article class="demo-item film-item">
-            <figure class="media-frame film-frame">
-              <video
-                id="film-deepdive"
-                controls
-                playsinline
-                preload="metadata"
-                poster="./assets/video/poster-deepdive-zh.jpg"
-                data-poster-zh="./assets/video/poster-deepdive-zh.jpg"
-                data-poster-en="./assets/video/poster-deepdive-en.jpg"
-                src="./assets/video/lumen-v0.8-deepdive-zh-16x9.mp4"
-                data-src-zh="./assets/video/lumen-v0.8-deepdive-zh-16x9.mp4"
-                data-src-en="./assets/video/lumen-v0.8-deepdive-en-16x9.mp4"
-                aria-label="Lumen v0.8.0 60 秒全特性与竞品对比评测"
-                data-alt-zh="Lumen v0.8.0 60 秒全特性与竞品对比评测"
-                data-alt-en="Lumen v0.8.0 60-second deep dive and benchmark comparison">
-              </video>
-            </figure>
-            <div class="demo-caption">
-              <div class="film-head">
-                <span class="film-badge" data-i18n="film2Badge">60s · 深度评测</span>
-                <h3 data-i18n="film2Title">全特性演示 · Spotlight 对比 · 品类账单</h3>
+        <details class="verify-drawer">
+          <summary data-i18n="shaSummary">Verify release checksums against SHA256SUMS.txt before opening</summary>
+          <div class="verify-drawer-body">
+            <p class="verify-intro">
+              <span data-i18n="shaLead">Download <code>SHA256SUMS.txt</code> alongside the installer from</span>
+              <a href="https://github.com/Surfire/Lumen/releases/latest" target="_blank" rel="noopener noreferrer">GitHub Releases ↗</a>.
+            </p>
+            <div class="verify-cols">
+              <div>
+                <div class="install-label">macOS (Terminal)</div>
+                <div class="cmd-row cmd-row-compact">
+                  <span class="cmd-prompt" aria-hidden="true">$</span>
+                  <code id="cmd-sha-mac">shasum -a 256 -c SHA256SUMS.txt --ignore-missing</code>
+                  <button type="button" class="copy-btn" data-copy-target="cmd-sha-mac" aria-live="polite">
+                    <span class="copy-label" data-i18n="copyBtn">Copy</span>
+                  </button>
+                </div>
               </div>
-              <p data-i18n="film2Desc">完整拆解 PDF 命中页琥珀高亮、弹窗 Quick Switch、划词 tr 原位替换、永久短语库、实测 6 倍 p95 对比与隐私安全边界。</p>
+              <div>
+                <div class="install-label">Windows (PowerShell)</div>
+                <div class="cmd-row cmd-row-compact">
+                  <span class="cmd-prompt" aria-hidden="true">&gt;</span>
+                  <code id="cmd-sha-win">$e=(Select-String SHA256SUMS.txt -Pattern 'win64-setup\.exe').Line.Split()[0]; if((Get-FileHash .\Lumen-*-win64-setup.exe -Algorithm SHA256).Hash.ToLower() -ne $e.ToLower()){throw 'Mismatch!'}</code>
+                  <button type="button" class="copy-btn" data-copy-target="cmd-sha-win" aria-live="polite">
+                    <span class="copy-label" data-i18n="copyBtn">Copy</span>
+                  </button>
+                </div>
+              </div>
             </div>
-          </article>
-        </div>
-
-        <div class="demo-grid">
-          <article class="demo-item">
-            <figure class="media-frame">
-              <img src="./assets/readme/demo-quick-switch.gif" alt="打开/保存弹窗 Quick Switch 秒切目标目录实机录屏" data-alt-zh="打开/保存弹窗 Quick Switch 秒切目标目录实机录屏" data-alt-en="Real screen recording: Open/Save Dialog Quick Switch demo" width="960" height="662">
-            </figure>
-            <div class="demo-caption">
-              <h3 data-i18n="demo1Title">打开 / 保存弹窗秒切（Quick Switch）</h3>
-              <p data-i18n="demo1Desc">在 Chrome、微信、文本编辑等系统文件弹窗里呼出 Lumen，置顶访达开着的路径或全盘模糊搜目录，回车直切弹窗路径——另存为严格保留原文件名，零剪贴板污染。</p>
-            </div>
-          </article>
-
-          <article class="demo-item">
-            <figure class="media-frame">
-              <img src="./assets/readme/demo-selection-context.gif" alt="划词感知、即时翻译与 Command+Return 原位替换实机录屏" data-alt-zh="划词感知、即时翻译与 Command+Return 原位替换实机录屏" data-alt-en="Real screen recording: cross-app selection pass-through, translation, and in-place replace" width="960" height="662">
-            </figure>
-            <div class="demo-caption">
-              <h3 data-i18n="demo2Title">划词直通 &amp; ⌘↵ 原位替换</h3>
-              <p data-i18n="demo2Desc">支持原生应用、浏览器与 Electron / Antigravity 选区；直敲 tr 翻译后按 ⌘↵ 原位替换原文。剪贴板仅采纳运行期间 60 秒内新复制，用过或按 ⌘⇧⌫ 剥离即静默。</p>
-            </div>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section class="section section-alt" id="pillars">
-      <div class="container">
-        <div class="section-head">
-          <h2 data-i18n="pillarsTitle">三大核心支柱，把零散效率工具收进一个原生入口</h2>
-          <p data-i18n="pillarsLead">从找文件、看全文、切弹窗到翻译与搜图，全部基于统一 Rust 索引核与 AppKit/SwiftUI 原生界面。</p>
-        </div>
-
-        <div class="pillars-grid">
-          <article class="pillar">
-            <div class="pillar-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="11" cy="11" r="7"/>
-                <path d="m20 20-3.5-3.5M11 8v6M8 11h6"/>
-              </svg>
-            </div>
-            <h3 data-i18n="pillar1Title">~1 ms 全盘秒搜 &amp; 命中页精读预览</h3>
-            <p data-i18n="pillar1Body">彻底摆脱 Spotlight mds 假死与漏搜。开箱支持全拼、首字母与 vsc/wx/ps 缩写，按 ⌘Y 内嵌预览或按空格弹浮窗，直接渲染 Markdown、Word、多工作表 Excel 与琥珀色高亮的 PDF 命中页。</p>
-          </article>
-
-          <article class="pillar">
-            <div class="pillar-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7Z"/>
-                <path d="m10 13 4-4m0 0h-3m3 0v3"/>
-              </svg>
-            </div>
-            <h3 data-i18n="pillar2Title">弹窗 Quick Switch &amp; Tab 目录作用域</h3>
-            <p data-i18n="pillar2Body">在打开/保存面板一键跳入目标目录。日常搜索选中文件夹按 Tab 锁进带空格安全的面包屑作用域（Backspace 退级、Esc 退出），或用短别名限定项目，配合 ⌘K 复制真实文件实体与终端直达。</p>
-          </article>
-
-          <article class="pillar">
-            <div class="pillar-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/>
-                <circle cx="12" cy="12" r="3.5"/>
-              </svg>
-            </div>
-            <h3 data-i18n="pillar3Title">免费离线 AI + 60s 划词与永久短语</h3>
-            <p data-i18n="pillar3Body">内置 Gemma 2（支持 HF-Mirror）或对接本机回环 oMLX / Ollama，实现断网 qa 问答、tr 划词翻译与 img 以文搜图；独立永久常用短语库（{{date}} / {{clipboard}}）永不被剪贴板历史冲掉。</p>
-          </article>
-        </div>
-
-        <figure class="media-frame showcase-frame">
-          <img
-            id="search-preview-img"
-            src="./assets/readme/search-light.png"
-            data-src-light="./assets/readme/search-light.png"
-            data-src-dark="./assets/readme/search-dark.png"
-            alt="Lumen 全格式统一视觉预览与 PDF 命中页高亮展示"
-            data-alt-zh="Lumen 全格式统一视觉预览与 PDF 命中页高亮展示"
-            data-alt-en="Lumen visual-first search, Tab folder scope, and matched-page PDF preview showcase"
-            width="2200"
-            height="1320">
-          <figcaption class="frame-caption" data-i18n="showcaseCaption">实机截图：Tab 目录面包屑下钻、上下文操作菜单与 PDF 命中页琥珀色高亮内嵌预览（自动随系统深浅色切换）。</figcaption>
-        </figure>
+          </div>
+        </details>
       </div>
     </section>
 
     <section class="section" id="benchmarks">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="benchTitle">可复现的实测性能，诚实标明内存边界</h2>
-          <p data-i18n="benchLead">数据在 Apple Silicon（M5 Max · 128 GiB）通过仓库基准脚本实测，同时对 16GB / 24GB 主流内存机型自动做硬上限保护。</p>
+          <h2 data-i18n="benchTitle">Verified benchmarks with strictly separated layers</h2>
+          <p data-i18n="benchLead">Following docs/BENCHMARK.md, cold CLI timing (lumen query vs. mdfind), persistent daemon IPC, and in-memory engine scans are never conflated.</p>
         </div>
 
         <div class="stats-strip">
           <div class="stat-cell">
-            <div class="stat-value">0.79–0.93 ms</div>
-            <div class="stat-label" data-i18n="stat1Label">1,667,692 真实磁盘文件拼音/中文命中，空查询 1.75 ms 排空</div>
+            <div class="stat-value stat-win">6.00× p95</div>
+            <div class="stat-label" data-i18n="stat1Label">Faster cold CLI vs. Spotlight mdfind (7.76 ms vs. 46.51 ms)</div>
           </div>
           <div class="stat-cell">
-            <div class="stat-value">144.7 MiB</div>
-            <div class="stat-label" data-i18n="stat2Label">167 万全盘文件名引擎常驻内存（合成 100 万文件 137.6 MiB）</div>
+            <div class="stat-value">0.36 / 0.93 ms</div>
+            <div class="stat-label" data-i18n="stat2Label">500K-file 8GB engine p50 (macOS arm64 / Windows 11 x64 AVX2)</div>
           </div>
           <div class="stat-cell">
-            <div class="stat-value" data-i18n="stat3Val">快 6× p95</div>
-            <div class="stat-label" data-i18n="stat3Label">冷启动 CLI 7.76 ms 对比 Spotlight mdfind 46.51 ms；GUI 常驻 0.031 ms</div>
+            <div class="stat-value">70.1 / 42.6 MiB</div>
+            <div class="stat-label" data-i18n="stat3Label">Warm RAM @ 500K files (144.7 MiB for 1.67M real disk items)</div>
           </div>
           <div class="stat-cell">
-            <div class="stat-value">5.65 ms</div>
-            <div class="stat-label" data-i18n="stat4Label">699,050 × 768 维紧凑 f16 向量评分（1,024 MiB 向量内存，NEON 38× 加速）</div>
+            <div class="stat-value stat-win">0.0% idle</div>
+            <div class="stat-label" data-i18n="stat4Label">Steady watcher CPU on both OSes (~265× lower idle CPU; IDLEW -97%)</div>
           </div>
         </div>
 
-        <figure class="media-frame chart-frame">
-          <img
-            src="./assets/readme/benchmark-chart-zh.png"
-            data-src-zh="./assets/readme/benchmark-chart-zh.png"
-            data-src-en="./assets/readme/benchmark-chart-en.png"
-            alt="Lumen 与 Spotlight 实测检索耗时（Log10 对数刻度）及百万文件线性内存图表"
-            data-alt-zh="Lumen 与 Spotlight 实测检索耗时（Log10 对数刻度）及百万文件线性内存图表"
-            data-alt-en="Lumen vs Spotlight verified Log10 latency and linear RAM scaling chart"
-            width="2200"
-            height="980">
+        <figure class="svg-showcase">
+          <img class="theme-dark-only" src="./docs/assets/benchmark-dark.svg" width="920" height="530" alt="Lumen verified benchmarks: 6.00x faster p95 cold CLI vs Spotlight mdfind, 0.36 ms macOS / 0.93 ms Windows 500K-file engine latency inside 70.1 / 42.6 MiB RAM, and 0.0% steady idle CPU">
+          <img class="theme-light-only" src="./docs/assets/benchmark-light.svg" width="920" height="530" alt="Lumen verified benchmarks: 6.00x faster p95 cold CLI vs Spotlight mdfind, 0.36 ms macOS / 0.93 ms Windows 500K-file engine latency inside 70.1 / 42.6 MiB RAM, and 0.0% steady idle CPU">
         </figure>
 
-        <div class="memory-note">
-          <div class="memory-note-head">
-            <h3 data-i18n="memTitle">16GB / 24GB Apple Silicon 机型内存说明</h3>
-            <span class="memory-pill" data-i18n="memPill">动态物理内存预算</span>
+        <div id="bench-shootout-slot" hidden data-upcoming-slot="bench-shootout"></div>
+
+        <details class="verify-drawer">
+          <summary data-i18n="benchReproSummary">Inspect raw benchmark tables &amp; reproduce locally</summary>
+          <div class="verify-drawer-body">
+            <p class="verify-intro">
+              <a href="https://github.com/Surfire/Lumen/blob/main/docs/BENCHMARK.md" target="_blank" rel="noopener noreferrer">docs/BENCHMARK.md ↗</a> ·
+              <a href="https://github.com/Surfire/Lumen/blob/main/benchmarks/v0.5.1-spotlight.md" target="_blank" rel="noopener noreferrer">benchmarks/v0.5.1-spotlight.md ↗</a> ·
+              <a href="https://github.com/Surfire/Lumen/blob/main/benchmarks/v0.9-matrix.md" target="_blank" rel="noopener noreferrer">benchmarks/v0.9-matrix.md ↗</a>
+            </p>
+            <div class="cmd-row cmd-row-compact">
+              <span class="cmd-prompt" aria-hidden="true">$</span>
+              <code id="cmd-bench">cargo build --release --locked &amp;&amp; python3 scripts/benchmark.py --entries 500000 --profile 8gb</code>
+              <button type="button" class="copy-btn" data-copy-target="cmd-bench" aria-live="polite">
+                <span class="copy-label" data-i18n="copyBtn">Copy</span>
+              </button>
+            </div>
           </div>
-          <p data-i18n="memBody">如果只使用核心全盘秒搜、弹窗 Quick Switch、预览与常用短语，Lumen 仅加载文件名内存引擎，实测约 31–145 MiB（小于 64 GB 内存的 Mac 硬上限 256 MiB），16GB 机型毫无压力。开启可选离线语义与以文搜图后，向量缓存按物理内存自动按比例封顶：文本向量取物理内存 2.5%（16GB 约 410 MiB / 24GB 约 614 MiB，上限 1,024 MiB），图像向量取 1%（16GB 约 164 MiB / 24GB 约 246 MiB，上限 512 MiB），后台嵌入并随温控与电池自动降速静音。</p>
-        </div>
+        </details>
       </div>
     </section>
 
-    <section class="section section-alt" id="coexist">
+    <section class="section section-alt" id="privacy">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="coexistTitle">不必二选一：与 Raycast / Alfred 和平共存</h2>
-          <p data-i18n="coexistLead">不需要推翻你顺手的 SaaS 插件工作流。把专业的事留给各自擅长的入口。</p>
+          <h2 data-i18n="privacyTitle">Shared Rust architecture &amp; four hard privacy boundaries</h2>
+          <p data-i18n="privacyLead">Anchored in OS kernel flags, private file modes, and explicit user triggers—not promises in a terms-of-service page.</p>
         </div>
 
-        <div class="coexist-grid">
-          <div class="coexist-panel">
-            <div class="shortcut-row">
-              <span class="kbd-combo">⌘ Space</span>
-              <span class="role-tag" data-i18n="coexistOtherTag">保留 Raycast / Alfred</span>
-            </div>
-            <h3 data-i18n="coexistOtherTitle">继续处理你的云端与商店生态</h3>
-            <p data-i18n="coexistOtherBody">Linear、Jira、Notion、Figma、GitHub PR 通知与数百款社区 SaaS 扩展照常放在 ⌘Space，完全不用迁移习惯。</p>
-          </div>
-
-          <div class="coexist-panel coexist-lumen">
-            <div class="shortcut-row">
-              <span class="kbd-combo kbd-accent">⌥ Space</span>
-              <span class="role-tag role-accent" data-i18n="coexistLumenTag">绑定 Lumen</span>
-            </div>
-            <h3 data-i18n="coexistLumenTitle">接管全盘文件、弹窗与本地隐私工作流</h3>
-            <p data-i18n="coexistLumenBody">负责 Spotlight 经常漏搜的百万级全盘与中文拼音检索、打开/保存弹窗 Quick Switch、Office/PDF 原页预览、划词翻译替换，以及零外传的本地 AI 问答与搜图。</p>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="section" id="privacy">
-      <div class="container">
-        <div class="section-head">
-          <h2 data-i18n="privacyTitle">4 条写进工程边界的隐私与系统底线</h2>
-          <p data-i18n="privacyLead">不靠一纸免责声明，所有底线直接锚定在 macOS 内核标记与权限隔离上。</p>
-        </div>
+        <figure class="svg-showcase">
+          <img class="theme-dark-only" src="./docs/assets/architecture-privacy-dark.svg" width="920" height="560" alt="Lumen shared Rust architecture (lumen-domain, NameSoA mmap, hybrid FTS5+ANN RAG, native macOS AppKit/SwiftUI and Windows Win32/WebView2 shells) with four hard privacy boundaries">
+          <img class="theme-light-only" src="./docs/assets/architecture-privacy-light.svg" width="920" height="560" alt="Lumen shared Rust architecture (lumen-domain, NameSoA mmap, hybrid FTS5+ANN RAG, native macOS AppKit/SwiftUI and Windows Win32/WebView2 shells) with four hard privacy boundaries">
+        </figure>
 
         <div class="boundary-grid">
           <article class="boundary-item">
-            <div class="boundary-tag">SF_DATALESS · OneDrive Placeholder</div>
-            <h3 data-i18n="priv1Title">云盘占位文件零偷下载，NAS 不存密码</h3>
-            <p data-i18n="priv1Body">macOS 经由 NoMaterialization + SF_DATALESS、Windows 经由 OneDrive Recall-On-Data-Access 标记双端严守边界。仅在线云文件只建元数据索引，绝不静默拉取；外置盘与网络共享独立管理且不落盘凭据。</p>
+            <div class="boundary-tag" data-i18n="priv1Tag">01 · Zero Telemetry &amp; SHA-256 Affinity</div>
+            <h3 data-i18n="priv1Title">No accounts, tracking, or query history uploads</h3>
+            <p data-i18n="priv1Body">Zero analytics or background telemetry. Frecency is stored locally as irreversible SHA-256 hashes—never plaintext paths. AI requests leave your machine only when you press Return on tr or ai toward an endpoint you configured.</p>
           </article>
 
           <article class="boundary-item">
-            <div class="boundary-tag" data-i18n="priv2Tag">零遥测 · 100% 本地优先</div>
-            <h3 data-i18n="priv2Title">零账号绑定，无搜索记录上传</h3>
-            <p data-i18n="priv2Body">没有分析埋点、不收集搜索历史；使用频率偏好仅以本地不可逆哈希记录；AI 翻译与问答仅在你主动回车提交时发往你指定的本机回环或自定义端点。</p>
+            <div class="boundary-tag">02 · SF_DATALESS · RECALL_ON_DATA_ACCESS</div>
+            <h3 data-i18n="priv2Title">Zero silent cloud hydration</h3>
+            <p data-i18n="priv2Body">Online-only placeholders in iCloud Drive and OneDrive (SF_DATALESS + O_NOFOLLOW_ANY on macOS; FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS on Windows) are indexed strictly by metadata without triggering downloads.</p>
           </article>
 
           <article class="boundary-item">
-            <div class="boundary-tag" data-i18n="priv3Tag">密码框硬中止 · 60s 剪贴板</div>
-            <h3 data-i18n="priv3Title">敏感焦点立即退避，告别陈年剪贴板打扰</h3>
-            <p data-i18n="priv3Body">焦点处于密码框或 5 类密码管理器标记时立即硬中止，不碰选区也不碰剪贴板；后台仅看变更计数而不偷读正文，只接管运行期间最近 60 秒内新复制的纯文本。</p>
+            <div class="boundary-tag" data-i18n="priv3Tag">03 · Password Hard-Abort · Clipboard Opt-In</div>
+            <h3 data-i18n="priv3Title">Password-field abort &amp; clipboard off by default</h3>
+            <p data-i18n="priv3Body">Focused password fields and 5 password-manager markers hard-abort before touching selection or clipboard. Clipboard history ships off by default on both OSes, skips remote-desktop bridges (rdpclip.exe), and isolates 60s quick-pick from disk.</p>
           </article>
 
           <article class="boundary-item">
-            <div class="boundary-tag" data-i18n="priv4Tag">最小权限 · 按需授权</div>
-            <h3 data-i18n="priv4Title">核心搜索开箱即用，通讯录与日历默认关闭</h3>
-            <p data-i18n="priv4Body">全盘检索、文件预览、常用短语、词典与汇率无需额外隐私弹窗；仅弹窗 Quick Switch、划词与分屏请求一次辅助功能权限；通讯录、日历与提醒事项默认全关且零主动 TCC 弹窗。</p>
+            <div class="boundary-tag" data-i18n="priv4Tag">04 · ECDSA P-256 · Redacted Export</div>
+            <h3 data-i18n="priv4Title">Minimal permissions, signed updates &amp; redacted diagnostics</h3>
+            <p data-i18n="priv4Body">Search, previews, Snippets, Dictionary, and FX math require zero Accessibility prompts. Auto-updates verify ECDSA P-256 + SHA-256 envelopes against rollback, and v0.12.1+ adds 1-click redacted diagnostic export stripping usernames, tokens, and paths.</p>
           </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="workflows">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="workflowsTitle">Six core workflows unified in one shortcut</h2>
+          <p data-i18n="workflowsLead">Shared pure-Rust domain logic in crates/lumen-domain wrapped in native AppKit/SwiftUI on macOS and native Win32/WebView2 on Windows.</p>
+        </div>
+
+        <div class="workflows-grid">
+          <article class="workflow-card">
+            <span class="workflow-num">01</span>
+            <h3 data-i18n="wf1Title">Whole-Disk Rust Search &amp; Previews</h3>
+            <p data-i18n="wf1Body">Fuses filenames, pinyin/initials, camelCase, typos, CJK bigrams, and semantic vectors via RRF. Preview Markdown, Word/RTF, multi-sheet Excel, code, and amber-highlighted PDFs via ⌘Y / Ctrl+Y or Space.</p>
+          </article>
+
+          <article class="workflow-card">
+            <span class="workflow-num">02</span>
+            <h3 data-i18n="wf2Title">Quick Switch &amp; Tab Breadcrumbs</h3>
+            <p data-i18n="wf2Body">Pin active Finder/Explorer folders or jump across disk inside Open/Save panels without wiping your filename. Press Tab on any directory for space-safe drilling or ⌘K / Ctrl+K for AI tools, Terminal, and Admin launch.</p>
+          </article>
+
+          <article class="workflow-card">
+            <span class="workflow-num">03</span>
+            <h3 data-i18n="wf3Title">Single-Key Win &amp; Custom Keybindings</h3>
+            <p data-i18n="wf3Body">Bind single-tap Win / RWin wake on Windows without breaking Win+E/D/Shift+S, and customize panel action shortcuts (v0.12.1+) with live conflict detection and one-click reset.</p>
+          </article>
+
+          <article class="workflow-card">
+            <span class="workflow-num">04</span>
+            <h3 data-i18n="wf4Title">Selection Pass-Through &amp; Snippets</h3>
+            <p data-i18n="wf4Body">Grab selected text or up to 32 files across native apps, browsers, and Electron/VS Code. Type tr + ⌘↵ / Ctrl+↵ to replace in place; keep {{date}} / {{clipboard}} templates in permanent Snippets.</p>
+          </article>
+
+          <article class="workflow-card">
+            <span class="workflow-num">05</span>
+            <h3 data-i18n="wf5Title">Personal Agent 2.0 &amp; Offline RAG</h3>
+            <p data-i18n="wf5Body">Inline ai / qa answers cite clickable [1] file.pdf · P.12 pages; file edits stop at interactive approval diffs with Auto Safe backups. Supports 1-click Gemma 2, local oMLX/Ollama, MEMORY.md, SKILL.md, and Rust MCP.</p>
+          </article>
+
+          <article class="workflow-card">
+            <span class="workflow-num">06</span>
+            <h3 data-i18n="wf6Title">1-Click Migration, Tiling &amp; 8 Languages</h3>
+            <p data-i18n="wf6Body">Preview-import Alfred (.alfredsnippets / Web Searches) and Raycast Snippets/Quicklinks/Scripts without copying secrets; tile windows (win 21), convert currencies offline ($100 to cny), and switch across 8 UI languages.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="comparison">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="compareTitle">Honest comparison &amp; coexistence</h2>
+          <p data-i18n="compareLead">Keep Raycast or Alfred on ⌘Space for SaaS extensions and run Lumen on ⌥Space (or single-tap Win on Windows).</p>
+        </div>
+
+        <div class="table-scroll">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="cmpColCap">Capability</th>
+                <th scope="col" class="col-lumen">Lumen</th>
+                <th scope="col">Spotlight</th>
+                <th scope="col">Raycast</th>
+                <th scope="col">Alfred</th>
+                <th scope="col">Everything (Win)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row" data-i18n="cmpRowPlat">Platform</th>
+                <td class="col-lumen" data-i18n="cmpLumPlat">macOS 14+ &amp; Win 10/11</td>
+                <td data-i18n="cmpSpotPlat">macOS only</td>
+                <td data-i18n="cmpRayPlat">macOS + Win (beta/paid)</td>
+                <td data-i18n="cmpAlfPlat">macOS only</td>
+                <td data-i18n="cmpEvPlat">Windows only</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="cmpRowCost">License &amp; Cost</th>
+                <td class="col-lumen" data-i18n="cmpLumCost">MIT · $0 forever</td>
+                <td data-i18n="cmpSpotCost">Built-in OS</td>
+                <td data-i18n="cmpRayCost">Free core / Paid Pro &amp; AI</td>
+                <td data-i18n="cmpAlfCost">Paid Powerpack</td>
+                <td data-i18n="cmpEvCost">Freeware (closed)</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="cmpRowSpeed">Whole-disk speed &amp; RAM</th>
+                <td class="col-lumen" data-i18n="cmpLumSpeed">0.36–0.93 ms (42.6–70.1 MiB @ 500k)</td>
+                <td data-i18n="cmpSpotSpeed">Often slow on fresh/CJK</td>
+                <td data-i18n="cmpRaySpeed">Spotlight/basic index</td>
+                <td data-i18n="cmpAlfSpeed">Spotlight-backed</td>
+                <td data-i18n="cmpEvSpeed">Sub-ms NTFS MFT</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="cmpRowQs">Open/Save Quick Switch</th>
+                <td class="col-lumen" data-i18n="cmpLumQs">Built-in</td>
+                <td data-i18n="cmpNo">No</td>
+                <td data-i18n="cmpNo">No</td>
+                <td data-i18n="cmpNo">No</td>
+                <td data-i18n="cmpEvQs">Via Listary/3rd-party</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="cmpRowAi">Offline Local AI &amp; PDF RAG</th>
+                <td class="col-lumen" data-i18n="cmpLumAi">Built-in (Gemma 2 / Ollama)</td>
+                <td data-i18n="cmpSpotAi">Cloud/OS-tied</td>
+                <td data-i18n="cmpRayAi">Paid subscription / BYOK</td>
+                <td data-i18n="cmpAlfAi">Workflows only</td>
+                <td data-i18n="cmpNo">No</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="cmpRowQl">Explorer Space QuickLook</th>
+                <td class="col-lumen" data-i18n="cmpLumQl">Built-in (Windows)</td>
+                <td data-i18n="cmpSpotQl">macOS Finder only</td>
+                <td data-i18n="cmpNo">No</td>
+                <td data-i18n="cmpNo">No</td>
+                <td data-i18n="cmpEvQl">Via external QuickLook</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="cmpRowCjk">Native Chinese Pinyin/Bigram</th>
+                <td class="col-lumen" data-i18n="cmpLumCjk">Built-in</td>
+                <td data-i18n="cmpPartial">Partial</td>
+                <td data-i18n="cmpBasic">Basic</td>
+                <td data-i18n="cmpViaPlugins">Via plugins</td>
+                <td data-i18n="cmpExtPlugins">External plugins</td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="cmpRowSaas">500+ SaaS Integrations</th>
+                <td class="col-lumen" data-i18n="cmpLumSaas">No (MCP &amp; Quicklinks)</td>
+                <td data-i18n="cmpNo">No</td>
+                <td data-i18n="cmpRaySaas">Best-in-class</td>
+                <td data-i18n="cmpAlfSaas">Extensive workflows</td>
+                <td data-i18n="cmpNo">No</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="tradeoffs-box">
+          <h3 data-i18n="tradeoffsTitle">Tradeoffs &amp; when to pick something else</h3>
+          <ul>
+            <li data-i18n="tradeoff1"><strong>Pick Raycast or Alfred</strong> if your workflow revolves around hundreds of third-party SaaS extensions (Linear, Jira, Figma, Notion). Keep them on <code>⌘Space</code> and bind Lumen to <code>⌥Space</code> right beside them.</li>
+            <li data-i18n="tradeoff2"><strong>macOS Code Signing</strong>: Community builds are ad-hoc signed rather than Apple-notarized (install with <code>brew --no-quarantine</code> or run one-time <code>xattr</code>).</li>
+            <li data-i18n="tradeoff3"><strong>Linux Host</strong>: Not supported yet (macOS 14+ and Windows 10/11 x64 only).</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="faq">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="faqTitle">Frequently asked questions</h2>
+          <p data-i18n="faqLead">Clear answers on Gatekeeper signing, launcher coexistence, Windows hotkeys, cloud placeholders, and Intel Macs.</p>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary data-i18n="faq1Q">Why does macOS Gatekeeper warn on first launch when dragged from .dmg?</summary>
+            <p data-i18n="faq1A">Community releases are ad-hoc signed without a paid Apple Developer ID notarization certificate. Installing with <code>brew install --cask --no-quarantine surfire/tap/lumen</code> avoids the warning automatically, or run <code>xattr -dr com.apple.quarantine "/Applications/Lumen.app"</code> once after dragging from the <code>.dmg</code>.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq2Q">Can I keep Raycast or Alfred on ⌘Space?</summary>
+            <p data-i18n="faq2A">Yes. Keep Raycast or Alfred on <code>⌘Space</code> for cloud/SaaS extensions and bind Lumen to <code>⌥Space</code> for millisecond whole-disk search, Open/Save Quick Switch, previews, and offline AI. You can also preview-import Snippets, Quicklinks, and Scripts from Alfred/Raycast in Settings.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq3Q">Does single-key Win wake break Win+E, Win+D, or Win+Shift+S?</summary>
+            <p data-i18n="faq3A">No. Windows single-key Win/RWin wake uses a 3-state short-tap state machine that triggers only on a clean tap-and-release with no combo keys pressed—preserving <code>Win+E</code>, <code>Win+D</code>, <code>Win+L</code>, <code>Win+V</code>, <code>Win+Shift+S</code>, and <code>Win+Tab</code> while yielding cleanly across UIPI contexts.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq4Q">Does Lumen download my iCloud Drive or OneDrive online-only files?</summary>
+            <p data-i18n="faq4A">Never. Lumen checks OS kernel attributes before touching content: <code>SF_DATALESS</code> + <code>O_NOFOLLOW_ANY</code> on macOS and <code>FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS</code> / <code>RECALL_ON_OPEN</code> on Windows. Online-only placeholders stay metadata-only unless you explicitly open or fetch them.</p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq5Q">Does Lumen work on Intel Macs?</summary>
+            <p data-i18n="faq5A">Yes, starting in <code>v0.12.1+</code>. Release builds ship Universal <code>arm64</code> + <code>x86_64</code> binaries (Apple Silicon primary, Intel <code>x86_64</code> CI-verified community support) with CPU/Accelerate fallback for local Gemma 2 inference and OCR.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="surfire">
+      <div class="container">
+        <div class="surfire-card">
+          <div class="surfire-copy">
+            <span class="meta-pill" data-i18n="surfireTag">Also from Surfire · MIT Open Source</span>
+            <h2>
+              <a href="https://github.com/Surfire/Vela" target="_blank" rel="noopener noreferrer">Surfire/Vela ↗</a>
+            </h2>
+            <p data-i18n="surfireDesc">Open-source (MIT) non-blackout 120Hz second display &amp; zero-VPN remote desktop across macOS, Windows &amp; Android (including a native Desktop Viewer), with adaptive HiDPI virtual displays, Chinese IME Unicode bridge, biometric unlock, and QUIC/iroh P2P + USB-C transport.</p>
+          </div>
+          <a class="btn btn-secondary" href="https://github.com/Surfire/Vela" target="_blank" rel="noopener noreferrer" data-i18n="surfireBtn">Explore Vela on GitHub ↗</a>
         </div>
       </div>
     </section>
@@ -499,17 +655,32 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div class="footer-brand">
-        <img src="./assets/readme/lumen-logo.png" alt="Lumen" width="24" height="24">
-        <span data-i18n="footerBrand">Lumen v0.12.0 · MIT 开源 · 用 ♥ 与 Gemini 打造</span>
+      <div class="footer-top">
+        <div class="footer-brand">
+          <img src="./assets/readme/lumen-logo.png" alt="Lumen" width="24" height="24">
+          <span data-i18n="footerBrand">Lumen v0.12.1 · MIT License · Zero Telemetry</span>
+        </div>
+        <div class="footer-links">
+          <a href="./SKILL.md">SKILL.md</a>
+          <a href="https://github.com/Surfire/Lumen" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/Surfire/Lumen/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="footReleases">Releases</a>
+          <a href="https://github.com/Surfire/Lumen/wiki" target="_blank" rel="noopener noreferrer" data-i18n="footWiki">Wiki Docs</a>
+          <a href="https://github.com/Surfire/Lumen/discussions" target="_blank" rel="noopener noreferrer" data-i18n="footDiscussions">Discussions</a>
+          <a href="https://github.com/Surfire/Lumen/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" data-i18n="footChangelog">Changelog</a>
+          <a href="https://github.com/Surfire/Lumen/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+        </div>
       </div>
-      <div class="footer-links">
-        <a href="https://github.com/Surfire/Lumen" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="https://github.com/Surfire/Lumen/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="footReleases">下载 Releases</a>
-        <a href="https://github.com/Surfire/Lumen/discussions" target="_blank" rel="noopener noreferrer" data-i18n="footDiscussions">社区讨论 Discussions</a>
-        <a href="https://github.com/Surfire/Lumen/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer" data-i18n="footContributing">贡献指南</a>
-        <a href="https://github.com/Surfire/Lumen/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" data-i18n="footChangelog">更新日志</a>
-        <a href="https://github.com/Surfire/Lumen/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+      <div class="footer-i18n" aria-label="README languages">
+        <span class="footer-i18n-label" data-i18n="footerI18nLabel">README Translations:</span>
+        <a href="https://github.com/Surfire/Lumen/blob/main/README.md" target="_blank" rel="noopener noreferrer">English</a>
+        <a href="https://github.com/Surfire/Lumen/blob/main/docs/i18n/README.zh-CN.md" target="_blank" rel="noopener noreferrer">简体中文</a>
+        <a href="https://github.com/Surfire/Lumen/blob/main/docs/i18n/README.zh-TW.md" target="_blank" rel="noopener noreferrer">繁體中文</a>
+        <a href="https://github.com/Surfire/Lumen/blob/main/docs/i18n/README.ja.md" target="_blank" rel="noopener noreferrer">日本語</a>
+        <a href="https://github.com/Surfire/Lumen/blob/main/docs/i18n/README.ko.md" target="_blank" rel="noopener noreferrer">한국어</a>
+        <a href="https://github.com/Surfire/Lumen/blob/main/docs/i18n/README.de.md" target="_blank" rel="noopener noreferrer">Deutsch</a>
+        <a href="https://github.com/Surfire/Lumen/blob/main/docs/i18n/README.fr.md" target="_blank" rel="noopener noreferrer">Français</a>
+        <a href="https://github.com/Surfire/Lumen/blob/main/docs/i18n/README.es.md" target="_blank" rel="noopener noreferrer">Español</a>
+        <a href="https://github.com/Surfire/Lumen/blob/main/docs/i18n/README.pt-BR.md" target="_blank" rel="noopener noreferrer">Português</a>
       </div>
     </div>
   </footer>

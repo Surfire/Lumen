@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="530" viewBox="0 0 920 530" role="img" aria-label="Lumen Verified Benchmarks (Dark Theme)">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="1" y="1" width="918" height="528" rx="14" fill="#0D1117" stroke="#30363D" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="42" fill="#E6EDF3" font-size="20" font-weight="700" class="sans">Lumen Verified Benchmarks — Same-Layer &amp; 8GB Low-RAM</text>
+  <text x="32" y="64" fill="#8B949E" font-size="12" class="sans">Strictly separated layers per docs/BENCHMARK.md (100% Top-20 recall; zero private files)</text>
+  <rect x="734" y="24" width="154" height="28" rx="14" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="811" y="42" fill="#38BDF8" font-size="12" font-weight="600" text-anchor="middle" class="mono">MIT · Native Rust</text>
+
+  <!-- Card 1: Same-Layer CLI vs Spotlight -->
+  <rect x="32" y="86" width="418" height="198" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="48" y="112" fill="#E6EDF3" font-size="14" font-weight="700" class="sans">1. Cold CLI vs. macOS Spotlight (Same Layer)</text>
+  <text x="48" y="131" fill="#8B949E" font-size="11.5" class="sans">Apple M5 Max · 150 interleaved queries · 50 verified files</text>
+
+  <!-- Bar 1a: Spotlight -->
+  <text x="48" y="156" fill="#8B949E" font-size="12" class="sans">Spotlight (mdfind CLI) — p95</text>
+  <text x="434" y="156" fill="#E6EDF3" font-size="12" font-weight="600" text-anchor="end" class="mono">46.51 ms</text>
+  <rect x="48" y="164" width="386" height="14" rx="4" fill="#21262D"/>
+  <rect x="48" y="164" width="359" height="14" rx="4" fill="#484F58"/>
+
+  <!-- Bar 1b: Lumen CLI -->
+  <text x="48" y="202" fill="#E6EDF3" font-size="12" font-weight="600" class="sans">Lumen (lumen query CLI) — p95</text>
+  <text x="434" y="202" fill="#22C55E" font-size="12" font-weight="700" text-anchor="end" class="mono">7.76 ms (6.00x faster)</text>
+  <rect x="48" y="210" width="386" height="14" rx="4" fill="#21262D"/>
+  <rect x="48" y="210" width="60" height="14" rx="4" fill="#22C55E"/>
+
+  <!-- Separate Daemon Note -->
+  <rect x="48" y="242" width="386" height="28" rx="6" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="241" y="260" fill="#38BDF8" font-size="11" text-anchor="middle" class="mono">lumen serve daemon (separate): 0.031 ms p95 · 10.59 MiB</text>
+
+  <!-- Card 2: 500k Low-RAM Matrix -->
+  <rect x="470" y="86" width="418" height="198" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="486" y="112" fill="#E6EDF3" font-size="14" font-weight="700" class="sans">2. 500,000-File Low-RAM Engine (8GB Tier)</text>
+  <text x="486" y="131" fill="#8B949E" font-size="11.5" class="sans">LUMEN_RAM_TIER_GIB=8 (128 MiB cap) · 100% Top-20 recall</text>
+
+  <!-- Bar 2a: macOS -->
+  <text x="486" y="156" fill="#E6EDF3" font-size="12" class="sans">macOS arm64 (0.36 ms p50)</text>
+  <text x="872" y="156" fill="#38BDF8" font-size="12" font-weight="700" text-anchor="end" class="mono">70.1 MiB RSS</text>
+  <rect x="486" y="164" width="386" height="14" rx="4" fill="#21262D"/>
+  <rect x="486" y="164" width="211" height="14" rx="4" fill="#38BDF8"/>
+
+  <!-- Bar 2b: Windows -->
+  <text x="486" y="202" fill="#E6EDF3" font-size="12" class="sans">Windows 11 x64 AVX2 (0.93 ms p50)</text>
+  <text x="872" y="202" fill="#22C55E" font-size="12" font-weight="700" text-anchor="end" class="mono">42.6 MiB WS</text>
+  <rect x="486" y="210" width="386" height="14" rx="4" fill="#21262D"/>
+  <rect x="486" y="210" width="128" height="14" rx="4" fill="#22C55E"/>
+
+  <!-- 1.67M Disk Note -->
+  <rect x="486" y="242" width="386" height="28" rx="6" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="679" y="260" fill="#E6EDF3" font-size="11" text-anchor="middle" class="mono">1.67M real disk items: 0.79 ms pinyin · 144.7 MiB RAM</text>
+
+  <!-- Card 3: Subsystem Metrics -->
+  <rect x="32" y="300" width="856" height="192" rx="10" fill="#161B22" stroke="#30363D" stroke-width="1"/>
+  <text x="48" y="326" fill="#E6EDF3" font-size="14" font-weight="700" class="sans">3. Incremental Indexing, Filters, Quantized RAG &amp; Idle Efficiency</text>
+  <text x="48" y="344" fill="#8B949E" font-size="11.5" class="sans">Verified subsystem metrics from v0.9-matrix.md and CHANGELOG.md</text>
+
+  <!-- KPI 1 -->
+  <rect x="48" y="360" width="195" height="114" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="62" y="383" fill="#8B949E" font-size="11.5" font-weight="600" class="sans">Live Delta Patch</text>
+  <text x="62" y="416" fill="#22C55E" font-size="22" font-weight="700" class="mono">0.13-0.29 ms</text>
+  <text x="62" y="440" fill="#E6EDF3" font-size="11" class="sans">In-place item_delta</text>
+  <text x="62" y="458" fill="#8B949E" font-size="11" class="mono">disk_fallbacks == 0</text>
+
+  <!-- KPI 2 -->
+  <rect x="257" y="360" width="195" height="114" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="271" y="383" fill="#8B949E" font-size="11.5" font-weight="600" class="sans">SoA Filters (100K)</text>
+  <text x="271" y="416" fill="#38BDF8" font-size="22" font-weight="700" class="mono">0.28-0.42 ms</text>
+  <text x="271" y="440" fill="#E6EDF3" font-size="11" class="sans">s: / m: in-memory p50</text>
+  <text x="271" y="458" fill="#8B949E" font-size="11" class="mono">0 extra stat() calls</text>
+
+  <!-- KPI 3 -->
+  <rect x="466" y="360" width="195" height="114" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="480" y="383" fill="#8B949E" font-size="11.5" font-weight="600" class="sans">Quantized 768d RAG</text>
+  <text x="480" y="416" fill="#38BDF8" font-size="22" font-weight="700" class="mono">872 B/vec</text>
+  <text x="480" y="440" fill="#E6EDF3" font-size="11" class="sans">43.2% less RAM vs f16</text>
+  <text x="480" y="458" fill="#8B949E" font-size="11" class="mono">&gt;= 98% Top-10 recall</text>
+
+  <!-- KPI 4 -->
+  <rect x="675" y="360" width="197" height="114" rx="8" fill="#0D1117" stroke="#30363D" stroke-width="1"/>
+  <text x="689" y="383" fill="#8B949E" font-size="11.5" font-weight="600" class="sans">Idle Watcher CPU</text>
+  <text x="689" y="416" fill="#22C55E" font-size="22" font-weight="700" class="mono">0.0% steady</text>
+  <text x="689" y="440" fill="#E6EDF3" font-size="11" class="sans">~265x lower idle CPU</text>
+  <text x="689" y="458" fill="#8B949E" font-size="11" class="mono">IDLEW 491 -&gt; 14 (-97%)</text>
+
+  <!-- Footer -->
+  <text x="32" y="514" fill="#8B949E" font-size="11" class="mono">Source: Surfire/Lumen benchmarks/v0.5.1-spotlight.md, v0.9-matrix.md &amp; CHANGELOG.md · Reproduce: python3 scripts/benchmark.py</text>
+</svg>

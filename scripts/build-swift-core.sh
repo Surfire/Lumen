@@ -30,7 +30,7 @@ mkdir -p "$CORE_DIR" "$MODULE_CACHE"
 SHARED_SWIFT_SOURCES="$(grep -Ev '^[[:space:]]*(#|$)' scripts/swift-sources.txt)"
 
 FINGERPRINT="$({
-    xcrun swiftc --version
+    xcrun swiftc --version 2>&1
     xcrun --show-sdk-path
     printf 'ARCH=%s\nSWIFT_OPT=%s\n' "$ARCH" "$SWIFT_OPT"
     if [ "$#" -gt 0 ]; then
@@ -39,7 +39,7 @@ FINGERPRINT="$({
         done
     fi
     # shellcheck disable=SC2086
-    /usr/bin/shasum -a 256 scripts/swift-sources.txt include/lumen_core.h $SHARED_SWIFT_SOURCES
+    /usr/bin/shasum -a 256 scripts/swift-sources.txt include/lumen_core.h include/module.modulemap $SHARED_SWIFT_SOURCES
 } | /usr/bin/shasum -a 256 | awk '{print $1}')"
 
 STAMP="$CORE_DIR/fingerprint.sha256"
@@ -64,7 +64,7 @@ if [ "$#" -gt 0 ]; then
         -module-name LumenCore -parse-as-library \
         -emit-library -static -emit-module \
         -emit-module-path "$MOD_FILE" \
-        -import-objc-header include/lumen_core.h \
+        -I include -import-underlying-module \
         "$@" \
         $SHARED_SWIFT_SOURCES \
         -o "$LIB_FILE" >&2
@@ -75,7 +75,7 @@ else
         -module-name LumenCore -parse-as-library \
         -emit-library -static -emit-module \
         -emit-module-path "$MOD_FILE" \
-        -import-objc-header include/lumen_core.h \
+        -I include -import-underlying-module \
         $SHARED_SWIFT_SOURCES \
         -o "$LIB_FILE" >&2
 fi

@@ -85,8 +85,7 @@ if [ "$SWIFT_OPT" = "-Onone" ]; then
     xcrun swiftc "$SWIFT_OPT" -j "$(sysctl -n hw.ncpu)" -swift-version 5 -target "$SWIFT_TARGET" \
         -module-cache-path "$PWD/target/SwiftModuleCache/$ARCH" -parse-as-library \
         -DLUMEN_MODULAR_BUILD -DLUMEN_SWIFT_UNOPTIMIZED \
-        -I "$CORE_DIR" \
-        -import-objc-header include/lumen_core.h \
+        -I "$CORE_DIR" -I include \
         scripts/test-swift-properties.swift \
         -Xlinker -force_load -Xlinker "$CORE_DIR/libLumenCore.a" \
         "$RUST_LIB" -larchive \

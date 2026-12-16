@@ -1,0 +1,4 @@
+module LumenCore {
+    header "lumen_core.h"
+    export *
+}

@@ -175,8 +175,7 @@ compile_swift_app() {
             -target "${slice_arch}-apple-macosx14.0" \
             -module-cache-path "$PWD/target/SwiftModuleCache/$slice_arch" -parse-as-library \
             -DLUMEN_MODULAR_BUILD $OPT_FLAG \
-            -I "$core_dir" \
-            -import-objc-header include/lumen_core.h \
+            -I "$core_dir" -I include \
             app/LumenApp.swift \
             -Xlinker -force_load -Xlinker "$core_dir/libLumenCore.a" \
             "$rust_lib" -larchive \

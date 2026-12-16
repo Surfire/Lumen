@@ -1884,7 +1884,11 @@ private struct MarkdownMediaPrepass {
     }
 
     private mutating func scanLine(_ line: String) -> String {
-        guard line.contains("![") || line.contains("<") else { return line }
+        guard line.contains("![")
+                || line.range(of: "<img", options: .caseInsensitive) != nil
+                || line.range(of: "<source", options: .caseInsensitive) != nil else {
+            return line
+        }
         let chars = Array(line)
         // O(N) precomputed bracket matching so adversarial repeated `![![...` never goes O(N^2).
         var closeBracket = [Int](repeating: -1, count: chars.count)
@@ -2044,9 +2048,18 @@ private struct MarkdownMediaPrepass {
     ) -> (Int, String)? {
         let next = start + 1
         guard next < chars.count else { return nil }
-        var nameEnd = next
+        let first = chars[next]
+        guard first == "i" || first == "I" || first == "s" || first == "S" else { return nil }
+        var nameEnd = next + 1
         while nameEnd < chars.count && chars[nameEnd].isASCII && chars[nameEnd].isLetter {
             nameEnd += 1
+        }
+        let tagLen = nameEnd - next
+        if first == "i" || first == "I" {
+            guard tagLen == 3 else { return nil }
+        } else {
+            guard tagLen == 6,
+                  chars[next + 1] == "o" || chars[next + 1] == "O" else { return nil }
         }
         let lowerTag = String(chars[next..<nameEnd]).lowercased()
         guard lowerTag == "img" || lowerTag == "source" else { return nil }

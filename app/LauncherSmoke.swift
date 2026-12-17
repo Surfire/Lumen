@@ -1158,10 +1158,22 @@ final class LauncherSmoke {
         app.dismissSearch()
         app.toggleClipboardHistory()
         try check(app.commands.clipboardRows == history.items, "direct history opened with stale rows")
+        windowAdapter.trusted = false
+        let beforeDeniedPaste = pasteIntoPreviousAppCount
+        try key(kVK_Return, "\r", in: app)
+        try check(app.searchPresented && app.windowManagement.issue == .permissionRequired &&
+                  board.string(forType: .string) == "recent text" && pasteIntoPreviousAppCount == beforeDeniedPaste,
+                  "denied paste must keep history visible and offer the copied text")
         try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
         try check(app.commands.selectedClips.map(\.text) == ["recent text", "to be pruned"], "Shift range failed: \(app.commands.selectedClips.map(\.id)), rows \(history.items.map(\.id))")
         app.commands.chooseClipboard(history.items[1].id, toggle: true)
         app.commands.chooseClipboard(pinned.id, toggle: true)
+        try key(kVK_Return, "\r", in: app, throughPanel: true, flags: [.command])
+        try check(app.searchPresented && app.commands.selectedClips.map(\.text) == ["recent text", invoice] &&
+                  board.string(forType: .string) == "recent text\n" + invoice &&
+                  pasteIntoPreviousAppCount == beforeDeniedPaste,
+                  "denied modified Return lost the selection or sent a paste")
+        windowAdapter.trusted = true
         for flag: NSEvent.ModifierFlags in [.command, .control] {
             let count = pasteIntoPreviousAppCount
             try key(kVK_Return, "\r", in: app, throughPanel: true, flags: flag)

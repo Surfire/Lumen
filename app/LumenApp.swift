@@ -1756,7 +1756,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard case .clipboard(let filter) = commands.resolution,
               clipboard.copySelection(clips) else { return }
         let ids = Set(clips.map(\.id))
-        dismissAndPaste(promptForAccess: true) { [weak self] in
+        dismissAndPaste(fromHistory: true) { [weak self] in
             guard reopen, let self, !self.searchPresented else { return }
             self.toggleClipboardHistory()
             if !filter.isEmpty { self.setSearchFieldAndRoute(filter) }
@@ -1764,7 +1764,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
-    private func dismissAndPaste(promptForAccess: Bool = false, afterPaste: (() -> Void)? = nil) {
+    private func dismissAndPaste(fromHistory: Bool = false, afterPaste: (() -> Void)? = nil) {
+        // A replacement build may have lost Accessibility access. Keep the
+        // selection and offer a manual paste instead of silently closing.
+        windowManagement.refreshTrust()
+        if fromHistory && windowManagement.isTrusted != true {
+            contextActions.close()
+            windowManagement.issue = .permissionRequired
+            return
+        }
         let pid = lastFrontmostSnapshot?.pid
         dismissPanel(forPaste: true)
         #if LUMEN_SMOKE
@@ -1775,10 +1783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         #endif
         guard let pid, let target = NSRunningApplication(processIdentifier: pid) else { return }
-        guard AXIsProcessTrusted() else {
-            if promptForAccess { _ = WindowManagement.promptSystemAccessibilityTrust() }
-            return
-        }
+        guard windowManagement.isTrusted == true else { return }
         let board = targetPasteboard
         let change = board.changeCount
         func paste() {

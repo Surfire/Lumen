@@ -192,7 +192,8 @@ struct SearchWindow: View {
                 }
             }
             if windowManagement.issue == .permissionRequired {
-                WindowAccessibilityBanner(model: model, openSettings: windowManagement.openAccessibilitySettings)
+                WindowAccessibilityBanner(model: model, clipboard: state.mode == .clipboard,
+                                          openSettings: windowManagement.requestAccessibilityAccess)
                     .frame(height: WindowAccessibilityBanner.launcherHeight)
             }
             footer(for: state)
@@ -1475,6 +1476,7 @@ struct FolderAliasHeaderPill: View {
 struct WindowAccessibilityBanner: View {
     static let launcherHeight: CGFloat = 66
     let model: Launcher
+    let clipboard: Bool
     let openSettings: () -> Void
 
     var body: some View {
@@ -1482,7 +1484,11 @@ struct WindowAccessibilityBanner: View {
             Image(systemName: "accessibility").font(.title2).foregroundStyle(Color.accentColor)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(WindowActionIssue.permissionRequired.title(model)).font(.callout.weight(.semibold))
+                Text(clipboard
+                     ? model.t("已复制，可按 Esc 后用 ⌘V 粘贴。自动粘贴需要辅助功能权限。",
+                               "Copied. Press Esc, then ⌘V. Auto-paste needs Accessibility access.")
+                     : WindowActionIssue.permissionRequired.title(model))
+                    .font(.callout.weight(.semibold))
                 Text(model.t("请在「隐私与安全性」→「辅助功能」中启用 Lumen（更新或重签后如已开启，请先选中点「-」移除再重新添加）。",
                              "Enable Lumen in Privacy & Security → Accessibility (if already enabled after an update, remove with '-' and re-add)."))
                     .font(.caption).foregroundStyle(.secondary)

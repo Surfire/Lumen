@@ -327,12 +327,19 @@ struct SearchWindow: View {
             if case .contextMenu = overlay {
                 keyHint("↑↓", model.t("选择操作", "Select Action"))
                 keyHint("↵", model.t("执行", "Run"))
-            } else if let item = commands.selectedClipboardItem {
-                keyHint("↑↓", model.t("选择", "Select"))
-                keyHint("↵", model.t("复制", "Copy"))
-                if item.text == nil {
-                    keyHint(model.t("空格", "Space"), model.t("预览", "Preview"))
+            } else {
+                HStack(spacing: 8) {
+                    keyHint("⌃/⌘", model.t("点选多项", "Multi-click"))
+                    keyHint("⇧", model.t("连选", "Range"))
+                    keyHint("↵", model.t("粘贴 / 复制", "Paste / Copy"))
+                    keyHint("⌃/⌘↵", model.t("粘贴并返回", "Paste & return"))
+                    keyHint(model.t("图片", "image"), model.t("筛选", "Filter"))
+                    if commands.selectedClipboardItem?.isImage == true || commands.selectedClipboardItem?.isFile == true {
+                        keyHint("␣", model.t("预览", "Preview"))
+                    }
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 Button(action: toggleContextActions) {
                     keyHint(model.keybindings.label(for: .toggleContextMenu) ?? "", model.t("操作", "Actions"))
                 }

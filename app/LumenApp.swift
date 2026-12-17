@@ -1341,6 +1341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     }
 
     private func searchCommandAsFiles() {
+        browsingHistory = false
         literalCommand = searchText
         searchFieldAction()
         focusSearch()

@@ -3738,14 +3738,20 @@
     const floatLabel = window.LumenI18n ? window.LumenI18n.tKey("footer.float") : t("弹窗", "Float");
     const escActionLabel = emptyPanel ? t("关闭", "Close") : t("清空", "Clear");
     const kbSig = keybindings ? keybindings.signature() : "";
-    const footerKey = noResultsPanel
+    const history = state.panelMode === "clipboard";
+    const footerKey = history ? "history|" + state.locale : noResultsPanel
       ? `nores|${emptyPanel ? "empty" : "zero"}|${discoverLabel}|${escActionLabel}|${kbSig}`
       : `active|${state.locale || ""}|${scopeLabel}|${floatLabel}|${kbSig}`;
 
     if (footerKey !== lastFooterLegendKey) {
       lastFooterLegendKey = footerKey;
       dom.footerLegend.textContent = "";
-      if (noResultsPanel) {
+      if (history) {
+        dom.footerLegend.textContent = t(
+          "Ctrl 点选多项 · Shift 连选 · ↵ 粘贴/复制 · Ctrl+↵ 粘贴并返回 · 图片/image 筛选",
+          "Ctrl+click multi-select · Shift range · ↵ Paste/Copy · Ctrl+↵ Paste & return · image filter"
+        );
+      } else if (noResultsPanel) {
         const discoverBtn = document.createElement("button");
         discoverBtn.type = "button";
         discoverBtn.id = "footer-discover-btn";

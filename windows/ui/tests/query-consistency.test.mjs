@@ -1283,6 +1283,8 @@ test("direct clipboard opening keeps filters in history and resets on launcher w
   const { app, typeText, postedMessages, sendHost } = bootApp();
   sendHost(baseStateUpdate({ panel_mode: "clipboard", query: "", force_query_sync: true, results_gen: 10 }));
   assert.equal(app.dom.searchInput.value, "");
+  assert.match(app.dom.footerLegend.textContent, /↵ 粘贴\/复制/);
+  assert.match(app.dom.footerLegend.textContent, /Ctrl\+↵ 粘贴并返回/);
   typeText("invoice");
   assert.equal(postedMessages.at(-1).mode, "clipboard");
   assert.equal(postedMessages.at(-1).query, "invoice");

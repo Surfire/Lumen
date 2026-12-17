@@ -5352,3 +5352,27 @@ fn clipboard_shortcut_is_independent_and_keeps_target_while_filtering() {
     });
     assert_eq!(core.settings().clipboard_hotkey, None);
 }
+
+#[test]
+fn multi_clip_paste_uses_visible_order_and_rejects_stale_ids() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
+    for (seq, value) in [(301, "a"), (302, "b"), (303, "c")] {
+        core.record_system_clipboard_change(seq, false, Some(value.into()), None);
+    }
+    core.prepare_for_instant_show(123, None);
+    core.open_clipboard_history();
+    let ids = vec![core.results[2].id.clone(), core.results[0].id.clone()];
+    assert!(
+        core.paste_clips(ids.clone(), core.results_gen + 1)
+            .is_empty()
+    );
+    let effects = core.paste_clips(ids, core.results_gen);
+    assert!(
+        matches!(&effects[0], HostEffect::PasteClipboardItem { item, target_hwnd: 123 } if item.text.as_deref() == Some("c\r\na"))
+    );
+}

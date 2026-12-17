@@ -272,7 +272,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             self?.triggerContextQuickAction(slot: slot) ?? false
         }
         panel.onShiftNavigate = { [weak self] delta in
-            self?.handleShiftFileMultiSelect(delta: delta) ?? false
+            guard let self else { return false }
+            if self.commands.isClipboardCommand && !self.contextActions.isOpen {
+                self.commands.moveClipboard(delta, extend: true)
+                return true
+            }
+            return self.handleShiftFileMultiSelect(delta: delta)
         }
         panel.onAskAIWithSelectedFiles = { [weak self] in
             self?.askAIWithSelectedFiles() ?? false
@@ -359,7 +364,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             clipboard: clipboard,
             selectClipboard: { [weak self] id in
                 self?.panel.browsing = true
-                self?.commands.chooseClipboard(id)
+                let flags = NSApp.currentEvent?.modifierFlags ?? []
+                self?.commands.chooseClipboard(id, toggle: !flags.isDisjoint(with: [.control, .command]),
+                                               extend: flags.contains(.shift))
                 self?.focusSearch()
             },
             previewClipboard: { [weak self] item in
@@ -1738,7 +1745,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
 
     private func copyClipboardItem(_ id: Int64) {
         guard searchPresented, commands.isClipboardCommand, commands.clipboardSelection == id else { return }
-        if clipboard.copy(id: id) {
+        if clipboard.copySelection(commands.selectedClips) {
             dismissAndPaste(promptForAccess: true)
         }
     }

@@ -348,6 +348,32 @@ final class ClipboardManager: ObservableObject {
         return pasteboard.writeObjects([item])
     }
 
+    func copySelection(_ clips: [ClipboardItem]) -> Bool {
+        guard let first = clips.first else { return false }
+        if clips.count == 1 { return copy(id: first.id) }
+        if clips.allSatisfy({ $0.text != nil }) {
+            return Self.writeInternalString(clips.compactMap(\.text).joined(separator: "\n"), to: pasteboard)
+        }
+        // Preserve native file references and images for apps supporting multiple pasteboard items.
+        var payload: [NSPasteboardItem] = []
+        let store = self.store
+        for clip in clips {
+            let item = NSPasteboardItem()
+            guard item.setData(Data(), forType: Self.internalType) else { return false }
+            if let path = clip.filePath {
+                guard item.setString(URL(fileURLWithPath: path).absoluteString, forType: .fileURL) else { return false }
+            } else if let text = clip.text {
+                guard item.setString(text, forType: .string) else { return false }
+            } else {
+                guard let data = try? storeQueue.sync(execute: { try store.image(id: clip.id) }),
+                      item.setData(data, forType: .png) else { return false }
+            }
+            payload.append(item)
+        }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects(payload)
+    }
+
     @discardableResult func copy(id: Int64) -> Bool {
         guard let entry = items.first(where: { $0.id == id }) else { return false }
         do {

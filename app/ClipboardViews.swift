@@ -89,7 +89,7 @@ struct ClipboardHistoryView: View {
             ScrollView {
                 LazyVStack(spacing: 2) {
                     ForEach(commands.clipboardRows) { item in
-                        let selected = item.id == commands.clipboardSelection
+                        let selected = commands.selectedClipIDs.contains(item.id)
                         HStack(spacing: 9) {
                             if let path = item.filePath {
                                 Image(nsImage: Self.typeIcon(path))
@@ -144,7 +144,7 @@ struct ClipboardHistoryView: View {
         select(id)
         // Select on mouseUp without waiting to see if it becomes a double click.
         let event = NSApp.currentEvent
-        if event?.type == .leftMouseUp, event?.clickCount == 2 { copy() }
+        if event?.modifierFlags.intersection([.control, .command, .shift]).isEmpty == true, event?.type == .leftMouseUp, event?.clickCount == 2 { copy() }
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }

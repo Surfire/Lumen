@@ -1290,3 +1290,15 @@ test("direct clipboard opening keeps filters in history and resets on launcher w
   typeText("report");
   assert.equal(postedMessages.at(-1).mode, null);
 });
+
+test("Shift navigation selects a clipboard range and Enter pastes it in order", () => {
+  const { pressKey, sendHost, postedMessages } = bootApp();
+  const results = ["a", "b", "c"].map(id => ({ ...makeFileRow(id, id, id), kind: "clipboard_item" }));
+  sendHost(baseStateUpdate({ panel_mode: "clipboard", query: "", results, selected_index: 0,
+    force_query_sync: true, results_gen: 10 }));
+  pressKey("ArrowDown", { shiftKey: true });
+  pressKey("ArrowDown", { shiftKey: true });
+  pressKey("ArrowUp", { shiftKey: true });
+  pressKey("Enter");
+  assert.deepEqual(postedMessages.at(-1), { type: "paste_clips", ids: ["a", "b"], results_gen: 10 });
+});

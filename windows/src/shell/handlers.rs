@@ -1645,6 +1645,48 @@ impl HostCore {
         ]
     }
 
+    pub(super) fn paste_clips(&mut self, ids: Vec<String>, generation: u64) -> Vec<HostEffect> {
+        if !self.is_clipboard_panel_mode() || generation != self.results_gen || ids.is_empty() {
+            return Vec::new();
+        }
+        let clips: Vec<_> = self
+            .results
+            .iter()
+            .filter(|row| ids.contains(&row.id))
+            .filter_map(|row| self.clipboard.get_item(&row.id))
+            .collect();
+        if clips.len() != ids.len() {
+            return Vec::new();
+        }
+        let mut item = clips[0].clone();
+        if clips.len() > 1 {
+            let mut parts = Vec::new();
+            let as_text = clips.iter().any(|clip| clip.kind == "text");
+            for clip in clips {
+                if !clip.paths.is_empty() {
+                    parts.extend(clip.paths.iter().cloned());
+                } else if let Some(value) = clip.text.as_ref().or(clip.file_path.as_ref()) {
+                    parts.push(value.clone());
+                } else {
+                    return Vec::new();
+                }
+            }
+            if as_text {
+                item.kind = "text".into();
+                item.text = Some(parts.join("\r\n"));
+            } else {
+                item.kind = "files".into();
+                item.paths = parts;
+            }
+        }
+        self.mark_clipboard_consumed_or_stripped();
+        self.dismiss_transient_state();
+        vec![HostEffect::PasteClipboardItem {
+            item,
+            target_hwnd: self.last_foreground_hwnd,
+        }]
+    }
+
     pub(super) fn handle_clipboard_action(
         &mut self,
         action: &str,

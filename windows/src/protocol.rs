@@ -172,6 +172,10 @@ pub enum UiToHost {
         #[serde(default)]
         clear_history: bool,
     },
+    PasteClips {
+        ids: Vec<String>,
+        results_gen: u64,
+    },
     ClipboardAction {
         action: String,
         #[serde(default)]
@@ -2420,6 +2424,7 @@ mod tests {
                 UiToHost::SetLaunchAtLogin { .. } => "set_launch_at_login",
                 UiToHost::SetClipboardConfig { .. } => "set_clipboard_config",
                 UiToHost::ResolveClipboardMigration { .. } => "resolve_clipboard_migration",
+                UiToHost::PasteClips { .. } => "paste_clips",
                 UiToHost::ClipboardAction { .. } => "clipboard_action",
                 UiToHost::SetSelectionEnabled { .. } => "set_selection_enabled",
                 UiToHost::SetBookmarksEnabled { .. } => "set_bookmarks_enabled",

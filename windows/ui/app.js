@@ -602,6 +602,26 @@
     ];
   }
 
+  let clipSelection = null;
+  let clipAnchor = null;
+
+  function selectClip(index, event) {
+    const rows = state.results;
+    const id = rows[index].id;
+    const previous = rows[state.selectedIndex]?.id;
+    if (event.shiftKey) {
+      clipAnchor ??= previous;
+      const start = Math.max(0, rows.findIndex(r => r.id === clipAnchor));
+      clipSelection = new Set(rows.slice(Math.min(start, index), Math.max(start, index) + 1).map(r => r.id));
+    } else {
+      clipAnchor = id;
+      if (event.ctrlKey || event.metaKey) {
+        clipSelection ??= new Set([previous]);
+        if (!clipSelection.delete(id)) clipSelection.add(id);
+      } else clipSelection = null;
+    }
+  }
+
   function findSelectedClipboardItem() {
     if (state.panelMode !== "clipboard" || state.results.length === 0) return null;
     const row = state.results[state.selectedIndex];
@@ -1857,6 +1877,7 @@
   }
 
   function createResultRowNode(row, index, selected, isQuickSwitchSynth) {
+    if (clipSelection && row.kind === "clipboard_item") selected = clipSelection.has(row.id);
     const iconUri = sanitizeIconUri(row.icon_data_uri);
     const isClipImg = isClipboardImageRow(row, iconUri);
     const isClipFiles = isClipboardFilesRow(row);
@@ -2048,6 +2069,10 @@
         return;
       }
       const prevIdx = state.selectedIndex;
+      if (row.kind === "clipboard_item") {
+        selectClip(index, ev);
+        if (index === prevIdx) updateSelectedRowHighlight();
+      }
       if (selectableFile && ev && (ev.ctrlKey || ev.metaKey)) {
         ev.preventDefault();
         toggleSelectedFilePath(row.path);
@@ -2225,7 +2250,8 @@
     const rows = dom.resultsList.querySelectorAll(".result-row");
     rows.forEach((rowEl) => {
       const idx = Number(rowEl.dataset.index);
-      const isSel = idx === targetIndex;
+      const isSel = clipSelection && state.panelMode === "clipboard"
+        ? clipSelection.has(state.results[idx]?.id) : idx === targetIndex;
       rowEl.classList.toggle("is-selected", isSel);
       rowEl.setAttribute("aria-selected", isSel ? "true" : "false");
     });
@@ -3942,6 +3968,7 @@
     if (forceSync || !sameActiveQuery || state.results.length === 0) {
       state.navigatedSelection = false;
       state.multiSelectAnchorIndex = -1;
+      clipSelection = clipAnchor = null;
     }
 
     const hostSelectedIndex = typeof msg.selected_index === "number" ? msg.selected_index : 0;
@@ -5342,6 +5369,7 @@
     const isArrowUp = key === "ArrowUp" || e.code === "ArrowUp";
     if (
       (isArrowDown || isArrowUp) &&
+      state.panelMode !== "clipboard" &&
       e.shiftKey &&
       !e.ctrlKey &&
       !e.altKey &&
@@ -5385,6 +5413,22 @@
         postToHost({ type: "move_selection", delta });
       }
       return;
+    }
+
+    if (state.panelMode === "clipboard" && state.results.length) {
+      if (key === "Enter" && !e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && clipSelection) {
+        e.preventDefault();
+        const ids = state.results.filter(row => clipSelection.has(row.id)).map(row => row.id);
+        if (ids.length && !hasPendingQueryAck()) postToHost({ type: "paste_clips", ids, results_gen: state.resultsGen });
+        return;
+      }
+      if (e.shiftKey && (key === "ArrowDown" || key === "ArrowUp")) {
+        const next = state.selectedIndex + (key === "ArrowDown" ? 1 : -1);
+        if (!state.results[next]) { e.preventDefault(); return; }
+        selectClip(next, e);
+      } else if (["ArrowDown", "ArrowUp", "PageUp", "PageDown", "Home", "End"].includes(key)) {
+        clipSelection = clipAnchor = null;
+      }
     }
 
     // Selection navigation (ArrowUp / ArrowDown / PageUp / PageDown / Home / End)

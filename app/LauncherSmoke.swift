@@ -1155,6 +1155,18 @@ final class LauncherSmoke {
         }
         try check(history.items.map(\.text) == ["recent text", "to be pruned", invoice] && history.items.last?.pinned == true,
                   "LRU did not preserve the oldest pin")
+        app.dismissSearch()
+        app.toggleClipboardHistory()
+        try check(app.commands.clipboardRows == history.items, "direct history opened with stale rows")
+        try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
+        try check(app.commands.selectedClips.map(\.text) == ["recent text", "to be pruned"], "Shift range failed: \(app.commands.selectedClips.map(\.id)), rows \(history.items.map(\.id))")
+        app.commands.chooseClipboard(history.items[1].id, toggle: true)
+        app.commands.chooseClipboard(pinned.id, toggle: true)
+        try key(kVK_Return, "\r", in: app)
+        try check(board.string(forType: .string) == "recent text\n" + invoice && !app.searchPresented,
+                  "noncontiguous clipboard selection was not pasted in display order")
+        app.showSearch()
+        try type("cb ", into: app)
         let editorBefore = try editor(app)
         let image = NSImage(size: NSSize(width: 512, height: 256), flipped: false) { rect in
             NSColor.systemOrange.setFill()

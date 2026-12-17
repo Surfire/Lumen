@@ -2,7 +2,7 @@
 
 # Installation & 1-Minute Setup
 
-This guide covers installing **Lumen v0.12.0** on **macOS** and **Windows**, live 8-language UI switching, the 3-step first-run onboarding card, macOS System Permissions center, Windows standalone `Win`/`RWin` wake hotkey, 1-click migration, rollback-proof signed auto-updates, and preserving macOS permissions across upgrades.
+This guide covers installing **Lumen v0.12.1** on **macOS** and **Windows**, live 8-language UI switching, the 3-step first-run onboarding card, macOS System Permissions center, Windows standalone `Win`/`RWin` wake hotkey, 1-click migration, rollback-proof signed auto-updates, and preserving macOS permissions across upgrades.
 
 ---
 
@@ -10,7 +10,7 @@ This guide covers installing **Lumen v0.12.0** on **macOS** and **Windows**, liv
 
 | Platform | Minimum OS | Architecture & Native Stack |
 | :--- | :--- | :--- |
-| **macOS** | **macOS 14 Sonoma** or later | Apple Silicon (M1 or newer) · Rust core + native AppKit / SwiftUI |
+| **macOS** | **macOS 14 Sonoma** or later | Universal (Apple Silicon arm64 primary + Intel x86_64 community support) · Rust core + native AppKit / SwiftUI |
 | **Windows** | **Windows 10 (1809+) / Windows 11** | x64 · Rust core + native Win32 / Microsoft Edge WebView2 Evergreen Runtime |
 
 ---
@@ -20,7 +20,7 @@ This guide covers installing **Lumen v0.12.0** on **macOS** and **Windows**, liv
 ### macOS
 
 #### Option A: Direct Download (Recommended)
-1. Download **`Lumen-macos-arm64.dmg`** (or `.zip`) from [GitHub Releases](https://github.com/Surfire/Lumen/releases/latest).
+1. Download **`Lumen-macos-universal.dmg`** (or `.zip`) from [GitHub Releases](https://github.com/Surfire/Lumen/releases/latest).
 2. Optional checksum verification using `SHA256SUMS.txt` from the same release:
    ```sh
    shasum -a 256 -c SHA256SUMS.txt

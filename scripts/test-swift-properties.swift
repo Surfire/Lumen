@@ -3501,6 +3501,50 @@ private func testGlobalHotKeyDistinctSignaturesAndMutualConflict() throws {
     try propCheck(rejectedWhileSuspended, "Mutual conflict must still reject while hotkeys are suspended during recording")
     primary.resume()
     clipboard.resume()
+
+    // Reverse conflict check: Panel Keybindings -> Clipboard HotKey + probeExternalConflicts exclusion (Defect #3)
+    let kbSuite = "io.github.surfire.lumen.test.clipkb.\(UUID().uuidString)"
+    let kbDefaults = UserDefaults(suiteName: kbSuite)!
+    defer { kbDefaults.removePersistentDomain(forName: kbSuite) }
+    let kbStore = KeybindingStore(defaults: kbDefaults, globalHotKeyLabel: "⌥␣")
+
+    if case .failure(let issue) = kbStore.set(
+        action: .toggleInlinePreview,
+        chordSpec: "Ctrl+Shift+V",
+        globalHotKeyLabel: "⌥␣",
+        clipboardHotKeyLabel: "⌃⇧V"
+    ) {
+        try propCheck(issue.code == "conflicts_with_global_hot_key" && issue.global_label == "⌃⇧V",
+                      "Unexpected issue for panel->clipboard conflict: \(issue)")
+    } else {
+        try propCheck(false, "KeybindingStore.set allowed binding panel shortcut to active clipboardHotKey")
+    }
+
+    // importOverrides must skip entries colliding with clipboardHotKeyLabel
+    _ = kbStore.importOverrides([PanelShortcutAction.copyName.rawValue: "Ctrl+Shift+V"], globalHotKeyLabel: "⌥␣", clipboardHotKeyLabel: "⌃⇧V")
+    try propCheck(!KeybindingEventCodec.chordsMatch(kbStore.canonical(for: .copyName), "⌃⇧V"),
+                  "importOverrides allowed panel shortcut colliding with clipboardHotKey")
+
+    // resetAll must not restore a default binding that collides with active clipboardHotKey
+    kbStore.resetAll(globalHotKeyLabel: "⌥␣", clipboardHotKeyLabel: "⇧⌘C")
+    try propCheck(!KeybindingEventCodec.chordsMatch(kbStore.canonical(for: .copyPath), "⇧⌘C"),
+                  "resetAll restored default Cmd+Shift+C colliding with active clipboardHotKey")
+
+    // probeExternalConflicts excludes registered clipboardHotKey
+    let probeWithClipConflict = HotKey.probeExternalConflicts(
+        candidates: [(id: "clip-probe", code: keyB.code, modifiers: keyB.modifiers)],
+        excludingGlobalHotKey: keyA,
+        excludingClipboardHotKey: nil
+    )
+    let probeExcludingClip = HotKey.probeExternalConflicts(
+        candidates: [(id: "clip-probe", code: keyB.code, modifiers: keyB.modifiers)],
+        excludingGlobalHotKey: keyA,
+        excludingClipboardHotKey: keyB
+    )
+    try propCheck(probeWithClipConflict["clip-probe"] == .occupiedGlobally,
+                  "Expected occupiedGlobally when registered clipboardHotKey is not excluded: \(probeWithClipConflict)")
+    try propCheck(probeExcludingClip["clip-probe"] == nil,
+                  "probeExternalConflicts failed to exclude registered clipboardHotKey: \(probeExcludingClip)")
 }
 
 @MainActor

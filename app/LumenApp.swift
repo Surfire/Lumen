@@ -601,10 +601,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
         }.store(in: &cancellables)
         commands.$editingClipboardID.removeDuplicates().dropFirst().sink { [weak self] editID in
-            guard editID == nil else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.searchPresented, self.commands.isClipboardCommand else { return }
-                self.focusSearch()
+                if editID == nil {
+                    self.focusSearch()
+                } else {
+                    self.focusClipboardInlineEditor()
+                }
             }
         }.store(in: &cancellables)
         commands.$windowSelection.removeDuplicates().dropFirst().sink { [weak self] _ in
@@ -1375,6 +1378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                   let editor = searchField.currentEditor() as? NSTextView else { return }
             editor.insertText(item.fillText, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         case .clipboard:
+            if commands.isEditingClipboard { return }
             if let id = commands.clipboardSelection { copyClipboardItem(id) }
         case .missingArgument(let id) where id == "qa":
             let scope = model.activeScopedDirectory
@@ -1482,6 +1486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             updatePresentation()
             return true
         case #selector(NSResponder.insertNewline(_:)):
+            if commands.isEditingClipboard { return true }
             if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
                 if case .question = commands.resolution {
                     escalateOrOpenAgentWindow()
@@ -2182,6 +2187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         case (.clipboard, .contextMenu), (.search, .contextMenu):
             contextActions.run()
         case (.clipboard, _), (.commandCard, _):
+            if state.mode == .clipboard && commands.isEditingClipboard { return }
             activateCommand()
         case (.window, _):
             if let action = commands.selectedWindowAction { runAction(action) }
@@ -3570,6 +3576,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         updatePresentation()
     }
 
+    private func focusClipboardInlineEditor() {
+        guard searchPresented, commands.isClipboardCommand, commands.isEditingClipboard else { return }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let searchEditor = searchField.currentEditor()
+        func findEditableTextView(in view: NSView) -> NSTextView? {
+            if let tv = view as? NSTextView, tv !== searchEditor, tv.isEditable {
+                return tv
+            }
+            for subview in view.subviews {
+                if let found = findEditableTextView(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+        if let root = panel.contentView, let tv = findEditableTextView(in: root) {
+            if panel.firstResponder !== tv {
+                panel.makeFirstResponder(tv)
+            }
+        }
+    }
+
     private func saveActiveClipboardEditIfNeeded() -> Bool {
         guard searchPresented, commands.isClipboardCommand, let id = commands.editingClipboardID else { return false }
         let draft = commands.editingClipboardDraft
@@ -3631,7 +3659,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             configuredKey = key
             model.set(\.hotKey, to: globalHotKey.shortcut)
             model.set(\.hotKeyIssue, to: nil)
-            model.keybindings.refresh(globalHotKeyLabel: globalHotKey.shortcut?.label)
+            model.keybindings.refresh(globalHotKeyLabel: globalHotKey.shortcut?.label,
+                                      clipboardHotKeyLabel: clipboardHotKey.shortcut?.label)
             defaults?.set(try JSONEncoder().encode(key), forKey: "launcher.shortcut")
             defaults?.set(false, forKey: "launcher.shortcutDisabled")
         } catch {
@@ -3644,7 +3673,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         configuredKey = nil
         model.set(\.hotKey, to: nil)
         model.set(\.hotKeyIssue, to: nil)
-        model.keybindings.refresh(globalHotKeyLabel: nil)
+        model.keybindings.refresh(globalHotKeyLabel: nil,
+                                  clipboardHotKeyLabel: clipboardHotKey.shortcut?.label)
         defaults?.set(true, forKey: "launcher.shortcutDisabled")
     }
 
@@ -3661,6 +3691,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             configuredClipboardKey = key
             model.set(\.clipboardHotKey, to: clipboardHotKey.shortcut)
             model.set(\.clipboardHotKeyIssue, to: nil)
+            model.keybindings.refresh(globalHotKeyLabel: globalHotKey.shortcut?.label,
+                                      clipboardHotKeyLabel: clipboardHotKey.shortcut?.label)
             defaults?.set(try JSONEncoder().encode(key), forKey: Self.clipboardHotKeyDefaultsKey)
         } catch {
             model.set(\.clipboardHotKeyIssue, to: error as? HotKeyIssue)
@@ -3672,6 +3704,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         configuredClipboardKey = nil
         model.set(\.clipboardHotKey, to: nil)
         model.set(\.clipboardHotKeyIssue, to: nil)
+        model.keybindings.refresh(globalHotKeyLabel: globalHotKey.shortcut?.label,
+                                  clipboardHotKeyLabel: nil)
         defaults?.removeObject(forKey: Self.clipboardHotKeyDefaultsKey)
     }
 
@@ -3695,6 +3729,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                                     enforceDefaultCommaGuard: false)
             model.set(\.clipboardHotKey, to: clipboardHotKey.shortcut)
             model.set(\.clipboardHotKeyIssue, to: nil)
+            model.keybindings.refresh(globalHotKeyLabel: globalHotKey.shortcut?.label,
+                                      clipboardHotKeyLabel: clipboardHotKey.shortcut?.label)
         } catch {
             clipboardHotKey.disable()
             model.set(\.clipboardHotKey, to: nil)

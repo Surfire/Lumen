@@ -146,7 +146,8 @@ struct HotKey: Codable, Equatable {
     @MainActor
     static func probeExternalConflicts(
         candidates: [(id: String, code: UInt32, modifiers: UInt32)],
-        excludingGlobalHotKey: HotKey?
+        excludingGlobalHotKey: HotKey?,
+        excludingClipboardHotKey: HotKey? = nil
     ) -> [String: ExternalHotKeyConflict] {
         guard !candidates.isEmpty else { return [:] }
         var keysRef: Unmanaged<CFArray>?
@@ -166,6 +167,11 @@ struct HotKey: Codable, Equatable {
             if let global = excludingGlobalHotKey,
                global.code == item.code,
                global.modifiers == item.modifiers {
+                continue
+            }
+            if let clipboard = excludingClipboardHotKey,
+               clipboard.code == item.code,
+               clipboard.modifiers == item.modifiers {
                 continue
             }
             let probeKey = HotKey(code: item.code, modifiers: item.modifiers, key: "")

@@ -278,6 +278,7 @@ private struct ClipboardItemPreview: View {
     @State private var loadingThumbnail = true
     @State private var imageCaption: String?
     @State private var filePreview: ClipboardFilePreviewResult?
+    @FocusState private var isEditorFocused: Bool
 
     private var isEditableText: Bool { item.text != nil && item.filePath == nil }
     private var isEditing: Bool { isEditableText && commands.editingClipboardID == item.id }
@@ -308,8 +309,10 @@ private struct ClipboardItemPreview: View {
                                 .strokeBorder(LumenTheme.cardBorder, lineWidth: 1)
                         )
                         .frame(maxHeight: .infinity)
+                        .focused($isEditorFocused)
                         .accessibilityLabel(t("编辑剪贴板文本", "Edit Clipboard Text"))
                         .accessibilityIdentifier("clipboard-edit-textarea")
+                        .onAppear { isEditorFocused = true }
                     if let error = commands.editingClipboardError {
                         Text(error)
                             .font(.caption)
@@ -397,6 +400,9 @@ private struct ClipboardItemPreview: View {
             }
         }
         .padding(12)
+        .onChange(of: isEditing) { _, editing in
+            isEditorFocused = editing
+        }
     }
 
     @ViewBuilder private var previewActionButtons: some View {

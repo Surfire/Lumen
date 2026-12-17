@@ -1343,6 +1343,18 @@ final class LauncherSmoke {
         app.commands.beginClipboardEdit(betaClip)
         try check(app.commands.isEditingClipboard && app.commands.editingClipboardDraft == "beta clip",
                   "beginClipboardEdit did not enter inline edit mode")
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+        let searchFieldEditor = app.searchField.currentEditor()
+        try check(searchFieldEditor == nil || app.panel.firstResponder !== searchFieldEditor,
+                  "inline clipboard TextEditor did not take focus away from searchField")
+        // Plain Return while editing (both via panel and via searchField insertNewline guard) must NOT copy or close panel (Defect #5)
+        try key(kVK_Return, "\r", in: app, throughPanel: true)
+        try check(app.searchPresented && app.commands.isEditingClipboard,
+                  "Return while inline clipboard editing copied clip or closed launcher panel")
+        let dummyTextView = NSTextView()
+        try check(app.control(app.searchField, textView: dummyTextView, doCommandBy: #selector(NSResponder.insertNewline(_:))) &&
+                  app.searchPresented && app.commands.isEditingClipboard,
+                  "searchField insertNewline guard failed while inline clipboard editing")
         try key(kVK_Escape, "\u{1b}", in: app, throughPanel: true)
         try check(!app.commands.isEditingClipboard && app.searchPresented && app.commands.isClipboardCommand,
                   "Escape during clipboard inline edit closed panel instead of cancelling edit")

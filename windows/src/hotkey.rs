@@ -12,6 +12,8 @@ pub const MOD_WIN: u32 = 0x0008;
 pub const VK_LWIN: u32 = 0x5B;
 /// Win32 virtual-key code for the Right Windows key.
 pub const VK_RWIN: u32 = 0x5C;
+/// Distinct Win32 `RegisterHotKey` ID for the standalone global Clipboard History shortcut.
+pub const CLIPBOARD_HOTKEY_ID: i32 = 2;
 /// Maximum duration (ms) for a bare Windows key press-and-release to count as a tap.
 pub const MAX_WIN_TAP_HOLD_MS: u64 = 800;
 
@@ -773,6 +775,7 @@ impl Drop for WinTapRecorderGuard {
 pub fn probe_external_keybinding_conflicts(
     resolved: &[lumen_domain::keybindings::ResolvedKeybinding],
     active_global: HotKeyConfig,
+    active_clipboard_global: Option<HotKeyConfig>,
 ) -> std::collections::BTreeMap<String, String> {
     #[cfg(windows)]
     {
@@ -790,7 +793,7 @@ pub fn probe_external_keybinding_conflicts(
             let Some(cfg) = HotKeyConfig::parse(canonical) else {
                 continue;
             };
-            if cfg == active_global {
+            if cfg == active_global || active_clipboard_global == Some(cfg) {
                 continue;
             }
             let is_function_key = (0x70..=0x87).contains(&cfg.vk);
@@ -815,7 +818,7 @@ pub fn probe_external_keybinding_conflicts(
     }
     #[cfg(not(windows))]
     {
-        let _ = (resolved, active_global);
+        let _ = (resolved, active_global, active_clipboard_global);
         std::collections::BTreeMap::new()
     }
 }

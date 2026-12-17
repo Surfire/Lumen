@@ -241,6 +241,8 @@ pub struct WinSettings {
     pub folder_aliases: BTreeMap<String, PathBuf>,
     pub quick_switch_folders: Vec<QuickSwitchFolder>,
     pub hotkey: HotKeyConfig,
+    #[serde(default)]
+    pub clipboard_hotkey: Option<HotKeyConfig>,
     pub locale: Option<String>,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
@@ -315,6 +317,7 @@ impl Default for WinSettings {
             folder_aliases: BTreeMap::new(),
             quick_switch_folders: Vec::new(),
             hotkey: HotKeyConfig::default(),
+            clipboard_hotkey: None,
             locale: None,
             theme_mode: default_theme_mode(),
             clipboard_enabled: false,
@@ -475,6 +478,11 @@ impl WinSettings {
         }
         self.pinned_apps = cleaned_apps;
 
+        if let Some(clip_hk) = self.clipboard_hotkey
+            && (!clip_hk.is_valid() || clip_hk.is_standalone_win_key() || clip_hk == self.hotkey)
+        {
+            self.clipboard_hotkey = None;
+        }
         let global_chord = lumen_domain::keybindings::parse_global_hotkey_for_conflict(Some(
             &self.hotkey.format_shortcut(),
         ));
@@ -1821,6 +1829,48 @@ mod tests {
         assert!(!portable_migrated.clipboard_enabled);
         assert!(portable_migrated.clipboard_default_migrated);
         assert!(portable_migrated.clipboard_migration_pending);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_hotkey_roundtrip_legacy_compat_and_normalization() {
+        let dir =
+            std::env::temp_dir().join(format!("lumen-win-clip-hk-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy JSON without `clipboard_hotkey` defaults cleanly to None.
+        let legacy_path = dir.join("legacy.json");
+        fs::write(&legacy_path, r#"{"theme_mode":"dark"}"#).unwrap();
+        let legacy = WinSettings::load(&legacy_path).expect("legacy load");
+        assert_eq!(legacy.clipboard_hotkey, None);
+
+        // 2. Roundtrip persistence with valid clipboard_hotkey.
+        let rt_path = dir.join("roundtrip.json");
+        let clip_hk = HotKeyConfig::parse("Ctrl+Shift+V").unwrap();
+        let settings = WinSettings {
+            clipboard_hotkey: Some(clip_hk),
+            ..WinSettings::default()
+        };
+        settings.save(&rt_path).expect("save settings");
+        let loaded = WinSettings::load(&rt_path).expect("reload settings");
+        assert_eq!(loaded.clipboard_hotkey, Some(clip_hk));
+
+        // 3. Normalization drops standalone Win or collision with main hotkey.
+        let mut collided = WinSettings {
+            clipboard_hotkey: Some(WinSettings::default().hotkey),
+            ..WinSettings::default()
+        };
+        collided.normalize();
+        assert_eq!(collided.clipboard_hotkey, None);
+
+        let mut bare_win = WinSettings {
+            clipboard_hotkey: HotKeyConfig::parse("Win"),
+            ..WinSettings::default()
+        };
+        bare_win.normalize();
+        assert_eq!(bare_win.clipboard_hotkey, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

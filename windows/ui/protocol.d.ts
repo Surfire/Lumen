@@ -198,6 +198,7 @@ export type UiToHost =
   | { type: "set_folder_alias"; alias: string; path: string }
   | { type: "remove_folder_alias"; alias: string }
   | { type: "set_hotkey"; modifiers: number; vk: number }
+  | { type: "set_clipboard_hotkey"; shortcut?: string | null }
   | { type: "set_hotkey_recording"; active: boolean }
   | { type: "set_panel_keybinding_recording"; active: boolean }
   | { type: "set_keybinding"; action_id: string; chord?: string | null; conflict_mode?: "reject" | "replace" | "swap" | null }
@@ -223,6 +224,9 @@ export type UiToHost =
   | { type: "set_clipboard_config"; enabled: boolean; limit: number }
   | { type: "resolve_clipboard_migration"; keep_enabled: boolean; clear_history?: boolean }
   | { type: "clipboard_action"; action: string; id?: string | null }
+  | { type: "clipboard_edit_text"; id: string; text: string }
+  | { type: "clipboard_merge"; ids: string[]; separator: string; copy_after?: boolean }
+  | { type: "clipboard_delete_many"; ids: string[] }
   | { type: "set_selection_enabled"; enabled: boolean }
   | { type: "set_bookmarks_enabled"; enabled: boolean }
   | { type: "set_currency_auto_refresh"; enabled: boolean }

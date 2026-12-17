@@ -137,6 +137,10 @@
     clipboardMigrationClearBtn: document.getElementById("clipboard-migration-clear-btn"),
     clipboardMigrationDismissBtn: document.getElementById("clipboard-migration-dismiss-btn"),
     clipboardEnabledToggle: document.getElementById("clipboard-enabled-toggle"),
+    clipboardHotkeyKeycaps: document.getElementById("clipboard-hotkey-keycaps"),
+    clipboardHotkeyRecordBtn: document.getElementById("clipboard-hotkey-record-btn"),
+    clipboardHotkeyClearBtn: document.getElementById("clipboard-hotkey-clear-btn"),
+    clipboardHotkeyConflictBanner: document.getElementById("clipboard-hotkey-conflict-banner"),
     clipboardLimitRange: document.getElementById("clipboard-limit-range"),
     clipboardLimitInput: document.getElementById("clipboard-limit-input"),
     clipboardCountLabel: document.getElementById("clipboard-count-label"),
@@ -364,6 +368,7 @@
     launch_at_login: false,
     default_file_action: "open",
     hotkey_status: { active: true, shortcut: "Alt+Space", conflict: null },
+    clipboard_hotkey_status: null,
     hotkey_modifiers: MOD_ALT,
     hotkey_vk: 0x20,
     folder_aliases: {},
@@ -460,6 +465,7 @@
   let scopeDraft = cloneScope(snapshot.index_scope);
   let scopeDirty = false;
   let recordingHotkey = false;
+  let recordingClipboardHotkey = false;
   let pendingStandaloneWinVk = null;
   let isComposing = false;
   let confirmClearClipboard = false;
@@ -644,6 +650,9 @@
     if (next && recordingPanelActionId) {
       stopPanelKeybindingRecording(true);
     }
+    if (next && recordingClipboardHotkey) {
+      stopClipboardHotkeyRecording(true);
+    }
     const changed = recordingHotkey !== next;
     recordingHotkey = next;
     pendingStandaloneWinVk = null;
@@ -658,10 +667,34 @@
     setHotkeyRecording(false, notifyHost);
   }
 
+  function setClipboardHotkeyRecording(active, notifyHost = true) {
+    const next = Boolean(active);
+    if (next && recordingHotkey) {
+      stopHotkeyRecording(true);
+    }
+    if (next && recordingPanelActionId) {
+      stopPanelKeybindingRecording(true);
+    }
+    const changed = recordingClipboardHotkey !== next;
+    recordingClipboardHotkey = next;
+    renderClipboardHotkeySection();
+    if (notifyHost && changed) {
+      postToHost({ type: "set_panel_keybinding_recording", active: recordingClipboardHotkey });
+    }
+  }
+
+  function stopClipboardHotkeyRecording(notifyHost = true) {
+    if (!recordingClipboardHotkey) return;
+    setClipboardHotkeyRecording(false, notifyHost);
+  }
+
   function setPanelKeybindingRecording(actionId, notifyHost = true) {
     const next = actionId || null;
     if (next && recordingHotkey) {
       stopHotkeyRecording(true);
+    }
+    if (next && recordingClipboardHotkey) {
+      stopClipboardHotkeyRecording(true);
     }
     const wasActive = Boolean(recordingPanelActionId);
     const isActive = Boolean(next);
@@ -679,6 +712,7 @@
 
   function setActiveTab(tabName, updateHash) {
     stopHotkeyRecording();
+    stopClipboardHotkeyRecording();
     stopPanelKeybindingRecording();
     if (window.LumenSettingsAssist && typeof window.LumenSettingsAssist.closeHelpPopover === "function") {
       window.LumenSettingsAssist.closeHelpPopover();
@@ -958,6 +992,54 @@
 
     if (dom.cheatGlobalHotkey) {
       dom.cheatGlobalHotkey.textContent = shortcutText;
+    }
+  }
+
+  function renderClipboardHotkeySection() {
+    if (!dom.clipboardHotkeyKeycaps || !dom.clipboardHotkeyRecordBtn) return;
+    const status = snapshot.clipboard_hotkey_status || null;
+    const shortcutText = (status && status.shortcut) || "";
+
+    dom.clipboardHotkeyKeycaps.textContent = "";
+    if (recordingClipboardHotkey) {
+      dom.clipboardHotkeyKeycaps.classList.add("is-recording");
+      dom.clipboardHotkeyKeycaps.textContent = t(
+        "请按下组合键或功能键（Esc 取消）",
+        "Press a modifier combo or F-key (Esc cancels)"
+      );
+      dom.clipboardHotkeyRecordBtn.textContent = t("取消录制", "Cancel");
+    } else {
+      dom.clipboardHotkeyKeycaps.classList.remove("is-recording");
+      if (shortcutText) {
+        const tokens = shortcutText.split("+").filter(Boolean);
+        for (const tok of tokens) {
+          const kbd = document.createElement("kbd");
+          kbd.textContent = tok;
+          dom.clipboardHotkeyKeycaps.appendChild(kbd);
+        }
+      } else {
+        const unset = document.createElement("span");
+        unset.className = "hotkey-unset-label";
+        unset.textContent = t("未设置", "Not set");
+        dom.clipboardHotkeyKeycaps.appendChild(unset);
+      }
+      dom.clipboardHotkeyRecordBtn.textContent = t("录制…", "Record…");
+    }
+
+    if (dom.clipboardHotkeyClearBtn) {
+      dom.clipboardHotkeyClearBtn.textContent = t("清除", "Clear");
+      dom.clipboardHotkeyClearBtn.disabled = !shortcutText && !(status && status.conflict);
+    }
+
+    if (dom.clipboardHotkeyConflictBanner) {
+      const conflict = status && status.conflict;
+      if (conflict) {
+        dom.clipboardHotkeyConflictBanner.hidden = false;
+        dom.clipboardHotkeyConflictBanner.textContent = `${t("快捷键冲突：", "Shortcut conflict: ")}${conflict}`;
+      } else {
+        dom.clipboardHotkeyConflictBanner.hidden = true;
+        dom.clipboardHotkeyConflictBanner.textContent = "";
+      }
     }
   }
 
@@ -1267,6 +1349,7 @@
 
     dom.selectionEnabledToggle.checked = Boolean(snapshot.selection_enabled);
     dom.clipboardEnabledToggle.checked = Boolean(snapshot.clipboard_enabled);
+    renderClipboardHotkeySection();
 
     if (dom.clipboardMigrationBanner) {
       const migrationPending = Boolean(snapshot.clipboard_migration_pending);
@@ -3337,6 +3420,26 @@
       postToHost({ type: "set_hotkey", modifiers: MOD_ALT, vk: 0x20 });
     });
 
+    if (dom.clipboardHotkeyRecordBtn) {
+      dom.clipboardHotkeyRecordBtn.addEventListener("click", () => {
+        if (recordingClipboardHotkey) {
+          stopClipboardHotkeyRecording(true);
+        } else {
+          setClipboardHotkeyRecording(true, true);
+        }
+        if (dom.clipboardHotkeyKeycaps && typeof dom.clipboardHotkeyKeycaps.focus === "function") {
+          dom.clipboardHotkeyKeycaps.focus();
+        }
+      });
+    }
+
+    if (dom.clipboardHotkeyClearBtn) {
+      dom.clipboardHotkeyClearBtn.addEventListener("click", () => {
+        stopClipboardHotkeyRecording(true);
+        postToHost({ type: "set_clipboard_hotkey", shortcut: null });
+      });
+    }
+
     if (dom.keybindingsResetAllBtn) {
       dom.keybindingsResetAllBtn.addEventListener("click", () => {
         stopPanelKeybindingRecording(true);
@@ -3352,11 +3455,13 @@
 
     window.addEventListener("blur", () => {
       stopHotkeyRecording(true);
+      stopClipboardHotkeyRecording(true);
       stopPanelKeybindingRecording(true);
     });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
         stopHotkeyRecording(true);
+        stopClipboardHotkeyRecording(true);
         stopPanelKeybindingRecording(true);
       }
     });
@@ -3420,6 +3525,58 @@
           chord: spec,
           conflict_mode: "reject",
         });
+        return;
+      }
+      if (recordingClipboardHotkey) {
+        if (e.repeat) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        const key = String(e.key || "");
+        const code = String(e.code || "");
+        if (
+          MODIFIER_CODES.has(code) ||
+          key === "Control" ||
+          key === "Shift" ||
+          key === "Alt" ||
+          key === "AltGraph" ||
+          key === "Meta" ||
+          key === "OS"
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        if (code === "Escape" || key === "Escape") {
+          stopClipboardHotkeyRecording(true);
+          return;
+        }
+        let modifiers = 0;
+        if (e.altKey) modifiers |= MOD_ALT;
+        if (e.ctrlKey) modifiers |= MOD_CONTROL;
+        if (e.shiftKey) modifiers |= MOD_SHIFT;
+        if (e.metaKey) modifiers |= MOD_WIN;
+
+        const vk = domEventToVk(e);
+        if (!vk) {
+          showToast(t("不支持此按键，请使用字母、数字、空格或功能键。", "Unsupported key. Use letters, digits, Space, or F-keys."), true);
+          return;
+        }
+        const isFunctionKey = vk >= 0x70 && vk <= 0x87;
+        if (modifiers === 0 && !isFunctionKey) {
+          showToast(
+            t(
+              "请搭配 Ctrl / Alt / Shift / Win 修饰键，或使用功能键。",
+              "Combine with Ctrl, Alt, Shift, or Win, or use an F-key."
+            ),
+            true
+          );
+          return;
+        }
+        const shortcut = formatHotkeyString(modifiers, vk);
+        stopClipboardHotkeyRecording(false);
+        postToHost({ type: "set_clipboard_hotkey", shortcut });
         return;
       }
       if (!recordingHotkey) return;
@@ -4238,7 +4395,8 @@
       window.LumenSettingsAssist.init({
         getLocaleIsZh: () => isZh(),
         onNavigate: (tab) => setActiveTab(tab, true),
-        isRecordingShortcut: () => Boolean(recordingHotkey || recordingPanelActionId),
+        isRecordingShortcut: () =>
+          Boolean(recordingHotkey || recordingClipboardHotkey || recordingPanelActionId),
       });
     }
     applySettingsTarget(window.location.hash, false);

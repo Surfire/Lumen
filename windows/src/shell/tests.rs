@@ -5301,3 +5301,249 @@ fn diagnostics_report_exports_redacted_hardware_status_panic_tail_and_events() {
         );
     }
 }
+
+#[test]
+fn clipboard_hotkey_mutual_conflict_validation_and_toggle_ux() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // Enable clipboard history and record two items.
+    let _ = core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 100,
+    });
+    core.record_system_clipboard_change(
+        10,
+        false,
+        Some("first clip".into()),
+        Some("Notepad".into()),
+    );
+    core.record_system_clipboard_change(11, false, Some("second clip".into()), Some("Code".into()));
+
+    // 1. Standalone Win/RWin rejected for secondary clipboard hotkey.
+    let win_reject = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Win".into()),
+    });
+    assert!(win_reject.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert_eq!(core.clipboard_hotkey_config(), None);
+
+    // 2. Mutual conflict with default primary hotkey (Alt+Space) rejected.
+    let same_as_main = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Alt+Space".into()),
+    });
+    assert!(same_as_main.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert!(
+        !same_as_main
+            .iter()
+            .any(|e| matches!(e, HostEffect::RebindClipboardHotKey(_)))
+    );
+    assert_eq!(core.clipboard_hotkey_config(), None);
+
+    // 3. Valid clipboard hotkey (Ctrl+Shift+V) accepted, persisted, snapshot precedes rebind.
+    let valid_clip = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Ctrl+Shift+V".into()),
+    });
+    let snap_pos = valid_clip
+        .iter()
+        .position(|e| matches!(
+            e,
+            HostEffect::SendToSettings(HostToUi::SettingsSnapshot(s))
+                if s.clipboard_hotkey_status.as_ref().is_some_and(|st| st.shortcut == "Ctrl+Shift+V")
+        ))
+        .expect("SetClipboardHotKey must push SettingsSnapshot with Ctrl+Shift+V");
+    let rebind_pos = valid_clip
+        .iter()
+        .position(|e| matches!(
+            e,
+            HostEffect::RebindClipboardHotKey(Some(cfg)) if cfg.format_shortcut() == "Ctrl+Shift+V"
+        ))
+        .expect("SetClipboardHotKey must emit RebindClipboardHotKey");
+    assert!(snap_pos < rebind_pos);
+
+    // 4. Reverse mutual conflict: setting primary hotkey to Ctrl+Shift+V must be rejected.
+    let main_conflict = core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: crate::hotkey::MOD_CONTROL | crate::hotkey::MOD_SHIFT,
+        vk: b'V' as u32,
+    });
+    assert!(main_conflict.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+    assert!(
+        !main_conflict
+            .iter()
+            .any(|e| matches!(e, HostEffect::RebindHotKey(_)))
+    );
+    assert_eq!(core.hotkey_config().format_shortcut(), "Alt+Space");
+
+    // 5. Panel keybinding conflict with clipboard hotkey rejected.
+    let kb_conflict = core.handle_ui_message(UiToHost::SetKeybinding {
+        action_id: "panel.toggle_inline_preview".into(),
+        chord: Some("Ctrl+Shift+V".into()),
+        conflict_mode: Some("reject".into()),
+    });
+    assert!(kb_conflict.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+
+    // 6. Clearing clipboard hotkey with None unregisters and clears snapshot status.
+    let cleared = core.handle_ui_message(UiToHost::SetClipboardHotKey { shortcut: None });
+    assert!(
+        cleared
+            .iter()
+            .any(|e| matches!(e, HostEffect::RebindClipboardHotKey(None)))
+    );
+    assert_eq!(core.clipboard_hotkey_config(), None);
+    assert_eq!(core.settings_snapshot().clipboard_hotkey_status, None);
+
+    // 7. Toggle UX: hidden -> opens in clipboard mode; visible in search -> switches to clipboard;
+    //    visible in clipboard -> hides panel.
+    let open_effs = core.toggle_clipboard_hotkey(false, 0x7777);
+    assert!(core.is_clipboard_panel_mode());
+    assert!(open_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::StateUpdate {
+            query,
+            panel_mode,
+            force_query_sync: true,
+            clipboard_items,
+            ..
+        }) if query == "clip " && panel_mode == "clipboard" && clipboard_items.len() == 2
+    )));
+
+    let close_effs = core.toggle_clipboard_hotkey(true, 0x8888);
+    assert!(
+        close_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::HidePanel))
+    );
+
+    // Switch from visible search mode into clipboard mode preserves previous foreground HWND.
+    let _ = core.handle_ui_message(UiToHost::QueryChanged {
+        query: "hello".into(),
+        scope_stack: vec![],
+        mode: None,
+        query_gen: 1,
+    });
+    assert!(!core.is_clipboard_panel_mode());
+    let switch_effs = core.toggle_clipboard_hotkey(true, 0x9999);
+    assert!(core.is_clipboard_panel_mode());
+    assert!(
+        !switch_effs
+            .iter()
+            .any(|e| matches!(e, HostEffect::HidePanel))
+    );
+    assert_eq!(core.last_foreground_hwnd, 0x7777);
+}
+
+#[test]
+fn clipboard_edit_merge_and_delete_many_dispatch_end_to_end() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    let _ = core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 100,
+    });
+    core.record_system_clipboard_change(20, false, Some("alpha".into()), Some("AppA".into()));
+    core.record_system_clipboard_change(21, false, Some("beta".into()), Some("AppB".into()));
+    core.record_system_clipboard_files(
+        22,
+        false,
+        vec![r"C:\cloud\online-only.pdf".into()],
+        Some("Explorer".into()),
+    );
+    let _ = core.toggle_clipboard_hotkey(false, 0x1010);
+
+    let id_alpha = core
+        .clipboard
+        .items
+        .iter()
+        .find(|i| i.text.as_deref() == Some("alpha"))
+        .unwrap()
+        .id
+        .clone();
+    let id_beta = core
+        .clipboard
+        .items
+        .iter()
+        .find(|i| i.text.as_deref() == Some("beta"))
+        .unwrap()
+        .id
+        .clone();
+    let id_file = core
+        .clipboard
+        .items
+        .iter()
+        .find(|i| i.kind == "files")
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. Editing non-text item fails cleanly with error toast.
+    let edit_file = core.handle_ui_message(UiToHost::ClipboardEditText {
+        id: id_file.clone(),
+        text: "mutated".into(),
+    });
+    assert!(edit_file.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+    )));
+
+    // 2. Editing text item updates store, persists, refreshes state & settings.
+    let edit_ok = core.handle_ui_message(UiToHost::ClipboardEditText {
+        id: id_alpha.clone(),
+        text: "alpha-edited".into(),
+    });
+    assert_eq!(core.clipboard.get_text(&id_alpha), Some("alpha-edited"));
+    assert!(
+        edit_ok
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToUi(HostToUi::StateUpdate { .. })))
+    );
+    assert!(
+        edit_ok
+            .iter()
+            .any(|e| matches!(e, HostEffect::SendToSettings(HostToUi::SettingsSnapshot(_))))
+    );
+
+    // 3. Merging in caller order [id_alpha, id_file(skipped), id_beta] with copy_after=true
+    //    keeps originals, selects merged item, and emits HostEffect::CopyText.
+    let merge_effs = core.handle_ui_message(UiToHost::ClipboardMerge {
+        ids: vec![id_alpha.clone(), id_file.clone(), id_beta.clone()],
+        separator: "\n---\n".into(),
+        copy_after: true,
+    });
+    assert!(merge_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::CopyText { text, .. } if text == "alpha-edited\n---\nbeta"
+    )));
+    assert_eq!(
+        core.clipboard.items[0].text.as_deref(),
+        Some("alpha-edited\n---\nbeta")
+    );
+    assert!(core.clipboard.get_item(&id_alpha).is_some());
+    assert!(core.clipboard.get_item(&id_beta).is_some());
+
+    // 4. Batch delete removes selected entries and persists.
+    let del_effs = core.handle_ui_message(UiToHost::ClipboardDeleteMany {
+        ids: vec![id_alpha.clone(), id_file.clone()],
+    });
+    assert!(del_effs.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast {
+            is_error: false,
+            ..
+        })
+    )));
+    assert!(core.clipboard.get_item(&id_alpha).is_none());
+    assert!(core.clipboard.get_item(&id_file).is_none());
+    assert!(core.clipboard.get_item(&id_beta).is_some());
+}

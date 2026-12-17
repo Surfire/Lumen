@@ -45,6 +45,7 @@ pub struct HostCore {
     pub(super) script_arg_prompt_open: bool,
     pub(super) ime_composing: bool,
     pub(super) hotkey_status: HotKeyStatus,
+    pub(super) clipboard_hotkey_status: Option<HotKeyStatus>,
     pub(super) hotkey_recording: bool,
     pub(super) panel_keybinding_recording: bool,
     pub(super) pending_keybinding_conflict: Option<crate::protocol::KeybindingConflictView>,
@@ -199,6 +200,14 @@ impl HostCore {
             shortcut: normalized_settings.hotkey.format_shortcut(),
             conflict: None,
         };
+        let clipboard_hotkey_status =
+            normalized_settings
+                .clipboard_hotkey
+                .map(|cfg| HotKeyStatus {
+                    active: false,
+                    shortcut: cfg.format_shortcut(),
+                    conflict: None,
+                });
         let resolved_locale = normalized_settings
             .locale
             .clone()
@@ -246,6 +255,7 @@ impl HostCore {
             script_arg_prompt_open: false,
             ime_composing: false,
             hotkey_status,
+            clipboard_hotkey_status,
             hotkey_recording: false,
             panel_keybinding_recording: false,
             pending_keybinding_conflict: None,
@@ -373,6 +383,10 @@ impl HostCore {
         self.settings.hotkey
     }
 
+    pub fn clipboard_hotkey_config(&self) -> Option<HotKeyConfig> {
+        self.settings.clipboard_hotkey
+    }
+
     pub fn set_hotkey_status(&mut self, status: HotKeyStatus) {
         if !status.active
             && let Some(conflict) = status.conflict.as_deref()
@@ -384,6 +398,20 @@ impl HostCore {
             );
         }
         self.hotkey_status = status;
+    }
+
+    pub fn set_clipboard_hotkey_status(&mut self, status: Option<HotKeyStatus>) {
+        if let Some(ref st) = status
+            && !st.active
+            && let Some(conflict) = st.conflict.as_deref()
+        {
+            self.record_diagnostic(
+                "WARN",
+                "clipboard_hotkey",
+                format!("registration failed for {}: {conflict}", st.shortcut),
+            );
+        }
+        self.clipboard_hotkey_status = status;
     }
 
     pub(super) fn app_build_number() -> &'static str {
@@ -460,6 +488,29 @@ impl HostCore {
         let mut effects = self.persist_settings();
         effects.push(toast_error(conflict_toast));
         effects.push(self.state_update_effect());
+        self.push_settings_snapshot_into(&mut effects);
+        effects
+    }
+
+    pub fn handle_clipboard_hotkey_rebind_failed(
+        &mut self,
+        previous: Option<HotKeyConfig>,
+        status: Option<HotKeyStatus>,
+        conflict_toast: String,
+    ) -> Vec<HostEffect> {
+        self.settings_mut().clipboard_hotkey = previous;
+        if let Some(ref st) = status
+            && let Some(conflict) = st.conflict.as_deref()
+        {
+            self.record_diagnostic(
+                "WARN",
+                "clipboard_hotkey",
+                format!("rebind failed ({}): {conflict}", st.shortcut),
+            );
+        }
+        self.clipboard_hotkey_status = status;
+        let mut effects = self.persist_settings();
+        effects.push(toast_error(conflict_toast));
         self.push_settings_snapshot_into(&mut effects);
         effects
     }
@@ -887,6 +938,53 @@ impl HostCore {
         // `show_panel()` calls `reposition_and_resize_main()` before `execute_effects()`,
         // so emitting `ResizePanel` here would trigger a duplicate synchronous `SetWindowPos`.
         (self.show_generation, vec![self.state_update_effect()])
+    }
+
+    /// Prepares the launcher panel to open directly in Clipboard History mode (`"clip "`),
+    /// clearing transient overlays/cards and forcing query sync so the input focuses ready to filter.
+    pub fn prepare_for_clipboard_show(&mut self, foreground_hwnd: isize) -> (u64, Vec<HostEffect>) {
+        self.show_generation = self.show_generation.wrapping_add(1).max(1);
+        self.context_stripped_in_show = false;
+        self.dialog_dismissed_in_show = false;
+        self.cold_selection_retried_in_show = false;
+        self.recent_files_pending_in_show = false;
+        self.last_foreground_hwnd = foreground_hwnd;
+        self.captured_context = None;
+        self.ai_card_open = false;
+        self.script_card_open = false;
+        self.script_arg_prompt_open = false;
+        self.overlay = OverlayState::None;
+        self.context_items.clear();
+        self.preview_state = PreviewUiState::Hidden;
+        self.active_dialog = None;
+        self.quick_switch_folders.clear();
+        self.query = "clip ".to_string();
+        self.scope_stack.clear();
+        self.mode = Some("clipboard".to_string());
+        self.selected_index = 0;
+        self.refresh_results_with_options(false, true);
+        self.pending_force_query_sync.store(true, Ordering::Release);
+        (self.show_generation, vec![self.state_update_effect()])
+    }
+
+    /// Handles a standalone global Clipboard History hotkey trigger:
+    /// hides the panel if already visible in clipboard mode; otherwise opens/switches to clipboard mode.
+    pub fn toggle_clipboard_hotkey(
+        &mut self,
+        panel_visible: bool,
+        foreground_hwnd: isize,
+    ) -> Vec<HostEffect> {
+        if panel_visible && self.is_clipboard_panel_mode() {
+            return vec![HostEffect::HidePanel];
+        }
+        let target_hwnd = if panel_visible && self.last_foreground_hwnd != 0 {
+            self.last_foreground_hwnd
+        } else {
+            foreground_hwnd
+        };
+        let (_, mut effects) = self.prepare_for_clipboard_show(target_hwnd);
+        effects.push(HostEffect::ResizePanel);
+        effects
     }
 
     pub fn recent_files_pending_in_show(&self) -> bool {
@@ -1378,6 +1476,7 @@ impl HostCore {
         let keybinding_external_conflicts = crate::hotkey::probe_external_keybinding_conflicts(
             &resolved_keybindings,
             self.settings.hotkey,
+            self.settings.clipboard_hotkey,
         );
         SettingsSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1388,6 +1487,10 @@ impl HostCore {
             launch_at_login: get_launch_at_login(),
             default_file_action: self.settings.default_file_action,
             hotkey_status: Some(HotKeyStatusView::from(&self.hotkey_status)),
+            clipboard_hotkey_status: self
+                .clipboard_hotkey_status
+                .as_ref()
+                .map(HotKeyStatusView::from),
             hotkey_modifiers: self.settings.hotkey.modifiers,
             hotkey_vk: self.settings.hotkey.vk,
             hotkey_recording: self.hotkey_recording,

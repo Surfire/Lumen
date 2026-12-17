@@ -247,6 +247,23 @@
                   </label>
                 </div>
                 <div class="hairline"></div>
+                <div class="clipboard-hotkey-block">
+                  <div class="row-between">
+                    <div>
+                      <div class="row-label" data-i18n-zh="剪贴板快捷键" data-i18n-en="Clipboard Hotkey">剪贴板快捷键</div>
+                      <div class="row-sub" data-i18n-zh="按下后直接呼出或收起剪贴板历史；未设置则不注册全局快捷键。" data-i18n-en="Toggle Clipboard History directly from anywhere; leave unset to disable.">按下后直接呼出或收起剪贴板历史；未设置则不注册全局快捷键。</div>
+                    </div>
+                    <div class="hotkey-row">
+                      <div id="clipboard-hotkey-keycaps" class="keycaps" tabindex="0"></div>
+                      <div class="hotkey-actions">
+                        <button id="clipboard-hotkey-record-btn" class="btn btn-secondary" type="button" data-i18n-zh="录制…" data-i18n-en="Record…">录制…</button>
+                        <button id="clipboard-hotkey-clear-btn" class="btn btn-secondary" type="button" data-i18n-zh="清除" data-i18n-en="Clear">清除</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div id="clipboard-hotkey-conflict-banner" class="alert-banner alert-warn" hidden></div>
+                </div>
+                <div class="hairline"></div>
                 <div class="row-between">
                   <div>
                     <div class="row-label" data-i18n-zh="保留条数上限" data-i18n-en="Retention Limit">保留条数上限</div>

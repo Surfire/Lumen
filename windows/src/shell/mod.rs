@@ -205,6 +205,7 @@ pub enum HostEffect {
     ShowFloatingPreview(PreviewUiState),
     HideFloatingPreview,
     RebindHotKey(HotKeyConfig),
+    RebindClipboardHotKey(Option<HotKeyConfig>),
     SetHotKeyRecording(bool),
     SetPanelKeybindingRecording(bool),
     SyncQuickLookHook(bool),

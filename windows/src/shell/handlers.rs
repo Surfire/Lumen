@@ -1290,6 +1290,13 @@ impl HostCore {
                     .unwrap_or("none")
                     .to_string(),
             ),
+            DiagnosticRow::new(
+                "Clipboard HotKey",
+                self.clipboard_hotkey_status
+                    .as_ref()
+                    .map(|s| s.shortcut.clone())
+                    .unwrap_or_else(|| "none".to_string()),
+            ),
             DiagnosticRow::new("Locale", self.locale.clone()),
             DiagnosticRow::new("Theme Mode", self.settings.theme_mode.clone()),
             DiagnosticRow::new(
@@ -1821,6 +1828,108 @@ impl HostCore {
                 format!("Unsupported clipboard action: {other}")
             })],
         }
+    }
+
+    pub(super) fn handle_clipboard_edit_text(&mut self, id: &str, text: &str) -> Vec<HostEffect> {
+        match self.clipboard.update_text(id, text) {
+            Ok(Some(updated)) => {
+                if let Err(err) = self.save_clipboard_and_flush() {
+                    return vec![toast_error(if self.is_zh() {
+                        format!("保存剪贴板历史失败：{err}")
+                    } else {
+                        format!("Failed to save clipboard: {err}")
+                    })];
+                }
+                self.refresh_results();
+                if let Some(pos) = self.results.iter().position(|r| r.id == updated.id) {
+                    self.selected_index = pos;
+                }
+                vec![
+                    self.state_update_effect(),
+                    self.settings_snapshot_effect(),
+                    toast_info(self.t("已保存剪贴板修改", "Saved clipboard edit")),
+                ]
+            }
+            Ok(None) => vec![toast_error(
+                self.t("未找到该剪贴板条目", "Clipboard entry not found"),
+            )],
+            Err(reason) => {
+                let msg = if reason.contains("only text") {
+                    self.t(
+                        "仅文本类型的剪贴板条目支持编辑",
+                        "Only text clipboard items can be edited",
+                    )
+                } else {
+                    self.t("剪贴板文本不能为空", "Clipboard text cannot be empty")
+                };
+                vec![toast_error(msg)]
+            }
+        }
+    }
+
+    pub(super) fn handle_clipboard_merge(
+        &mut self,
+        ids: &[String],
+        separator: &str,
+        copy_after: bool,
+    ) -> Vec<HostEffect> {
+        let Some(merged) = self.clipboard.merge_texts(ids, separator) else {
+            return vec![toast_error(self.t(
+                "请至少选择 2 条文本剪贴板记录进行合并",
+                "Select at least 2 text clipboard entries to merge",
+            ))];
+        };
+        if let Err(err) = self.save_clipboard_and_flush() {
+            return vec![toast_error(if self.is_zh() {
+                format!("保存剪贴板历史失败：{err}")
+            } else {
+                format!("Failed to save clipboard: {err}")
+            })];
+        }
+        self.refresh_results();
+        if let Some(pos) = self.results.iter().position(|r| r.id == merged.id) {
+            self.selected_index = pos;
+        }
+        let mut effects = vec![self.state_update_effect(), self.settings_snapshot_effect()];
+        if copy_after {
+            self.mark_clipboard_consumed_or_stripped();
+            effects.push(HostEffect::CopyText {
+                text: merged.text.unwrap_or_default(),
+                toast_message: Some(
+                    self.t("已合并并复制到剪贴板", "Merged and copied to clipboard")
+                        .to_string(),
+                ),
+            });
+        } else {
+            effects.push(toast_info(
+                self.t("已合并剪贴板条目", "Merged clipboard entries"),
+            ));
+        }
+        effects
+    }
+
+    pub(super) fn handle_clipboard_delete_many(&mut self, ids: &[String]) -> Vec<HostEffect> {
+        let removed = self.clipboard.delete_many(ids);
+        if removed == 0 {
+            return Vec::new();
+        }
+        if let Err(err) = self.save_clipboard_and_flush() {
+            return vec![toast_error(if self.is_zh() {
+                format!("保存剪贴板历史失败：{err}")
+            } else {
+                format!("Failed to save clipboard: {err}")
+            })];
+        }
+        self.refresh_results();
+        vec![
+            self.state_update_effect(),
+            self.settings_snapshot_effect(),
+            toast_info(if self.is_zh() {
+                format!("已删除 {removed} 条剪贴板记录")
+            } else {
+                format!("Deleted {removed} clipboard entries")
+            }),
+        ]
     }
 
     pub(super) fn handle_volume_action(&mut self, action: &str, path: &str) -> Vec<HostEffect> {

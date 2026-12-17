@@ -58,8 +58,15 @@ struct HotKey: Codable, Equatable {
     func checkSystemShortcut(
         panelConflictAction: PanelShortcutAction?,
         panelConflictTitle: String?,
+        conflictingHotKey: HotKey? = nil,
+        conflictingHotKeyTitle: String? = nil,
         enforceDefaultCommaGuard: Bool = false
     ) throws {
+        if let conflictingHotKey,
+           conflictingHotKey.code == code,
+           conflictingHotKey.modifiers == modifiers {
+            throw HotKeyIssue.panelConflict(conflictingHotKeyTitle ?? "")
+        }
         if panelConflictAction == .openSettings { throw HotKeyIssue.app }
         if let panelConflictTitle { throw HotKeyIssue.panelConflict(panelConflictTitle) }
         if enforceDefaultCommaGuard, modifiers == UInt32(cmdKey), code == kVK_ANSI_Comma || key == "," {
@@ -208,27 +215,37 @@ enum HotKeyIssue: Error, Equatable {
 
 @MainActor
 final class GlobalHotKey {
+    nonisolated static let defaultSignature: OSType = 0x4c756d6e // Lumn
+    nonisolated static let clipboardSignature: OSType = 0x4c636c70 // Lclp
+
     private let action: () -> Void
     private var handler: EventHandlerRef?
     private var registration: EventHotKeyRef?
     private var serial: UInt32 = 0
     private var suspended = false
     private(set) var shortcut: HotKey?
-    private static let signature: OSType = 0x4c756d6e // Lumn
+    let signature: OSType
     var identifier: EventHotKeyID? {
-        shortcut.map { _ in EventHotKeyID(signature: Self.signature, id: serial) }
+        shortcut.map { _ in EventHotKeyID(signature: signature, id: serial) }
     }
 
-    init(action: @escaping () -> Void) { self.action = action }
+    init(signature: OSType = GlobalHotKey.defaultSignature, action: @escaping () -> Void) {
+        self.signature = signature
+        self.action = action
+    }
 
     func set(
         _ shortcut: HotKey,
         panelConflictAction: PanelShortcutAction? = nil,
         panelConflictTitle: String? = nil,
+        conflictingHotKey: HotKey? = nil,
+        conflictingHotKeyTitle: String? = nil,
         enforceDefaultCommaGuard: Bool = true
     ) throws {
         try shortcut.checkSystemShortcut(panelConflictAction: panelConflictAction,
                                          panelConflictTitle: panelConflictTitle,
+                                         conflictingHotKey: conflictingHotKey,
+                                         conflictingHotKeyTitle: conflictingHotKeyTitle,
                                          enforceDefaultCommaGuard: enforceDefaultCommaGuard)
         if !suspended, registration != nil,
            self.shortcut?.code == shortcut.code, self.shortcut?.modifiers == shortcut.modifiers {
@@ -240,7 +257,7 @@ final class GlobalHotKey {
         // Keep the working binding until the OS accepts its replacement.
         let next = serial &+ 1
         var candidate: EventHotKeyRef?
-        let identifier = EventHotKeyID(signature: Self.signature, id: next)
+        let identifier = EventHotKeyID(signature: signature, id: next)
         var status = RegisterEventHotKey(shortcut.code, shortcut.modifiers, identifier,
                                          GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &candidate)
         if status == eventHotKeyExistsErr, shortcut.hasDisabledSystemSymbolicEntry() {

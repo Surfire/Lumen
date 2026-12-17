@@ -67,10 +67,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private var catalog = LumenCommandCatalog()
     private var cancellables: Set<AnyCancellable> = []
     private let defaults: UserDefaults?
-    private(set) lazy var globalHotKey = GlobalHotKey { [weak self] in
+    private(set) lazy var globalHotKey = GlobalHotKey(signature: GlobalHotKey.defaultSignature) { [weak self] in
         guard let self else { return }
         if self.searchPresented && self.panel.isKeyWindow { self.dismissSearch() }
         else { self.showSearch() }
+    }
+    private(set) lazy var clipboardHotKey = GlobalHotKey(signature: GlobalHotKey.clipboardSignature) { [weak self] in
+        self?.toggleClipboardSearch()
     }
     private var statusItem: NSStatusItem?
     private var statusSymbol: String?
@@ -193,6 +196,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
     private var configuredKey: HotKey?
+    private var configuredClipboardKey: HotKey?
+    private static let clipboardHotKeyDefaultsKey = "lumen.clipboardHotKey"
     private var settingsMenuItem: NSMenuItem?
     private var activeShortcutRecorders = 0
     private var actionInFlight = false
@@ -260,7 +265,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.onNavigate = { [weak self] nav in self?.handleListNavigation(nav) ?? false }
         panel.onLeftArrow = { [weak self] in self?.handleContextMenuLeftArrow() ?? false }
         panel.onSettings = { [weak self] in self?.showSearchSettings() }
-        panel.onCommandReturn = { [weak self] in self?.replaceTranslationSelectionIfAvailable() ?? false }
+        panel.onCommandReturn = { [weak self] in
+            guard let self else { return false }
+            if self.saveActiveClipboardEditIfNeeded() { return true }
+            return self.replaceTranslationSelectionIfAvailable()
+        }
+        panel.isTextEditingActive = { [weak self] in
+            self?.commands.isEditingClipboard == true
+        }
         panel.onDismissContext = { [weak self] in
             guard let self, self.model.activeContext != nil else { return false }
             self.dismissSelectionContext()
@@ -541,6 +553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem?.button?.imagePosition = .imageLeading
         loadShortcut()
+        loadClipboardShortcut()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -585,6 +598,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 guard let self else { return }
                 if self.contextActions.isOpen, self.panelState.mode == .clipboard { self.contextActions.close() }
                 self.updatePresentation()
+            }
+        }.store(in: &cancellables)
+        commands.$editingClipboardID.removeDuplicates().dropFirst().sink { [weak self] editID in
+            guard editID == nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.searchPresented, self.commands.isClipboardCommand else { return }
+                self.focusSearch()
             }
         }.store(in: &cancellables)
         commands.$windowSelection.removeDuplicates().dropFirst().sink { [weak self] _ in
@@ -832,27 +852,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             model.personalDataStore.refreshAuthorizationStatuses()
         }
         #if LUMEN_SMOKE
-        guard smoke == nil, let configuredKey else { return }
-        #else
-        guard let configuredKey else { return }
+        guard smoke == nil else { return }
         #endif
-        do {
-            let conflictAction = model.keybindings.checkGlobalHotKeyConflict(configuredKey.label)
-            try globalHotKey.set(configuredKey,
-                                 panelConflictAction: conflictAction,
-                                 panelConflictTitle: conflictAction?.title(model),
-                                 enforceDefaultCommaGuard: false)
-            model.set(\.hotKey, to: globalHotKey.shortcut)
-            model.set(\.hotKeyIssue, to: nil)
-        } catch {
-            globalHotKey.disable()
-            model.set(\.hotKey, to: nil)
-            model.set(\.hotKeyIssue, to: error as? HotKeyIssue)
-            LauncherDiagnostics.shared.record(
-                level: "WARN",
-                component: "hotkey",
-                message: "register failed: \(String(describing: error))"
-            )
+        if let configuredKey {
+            do {
+                let conflictAction = model.keybindings.checkGlobalHotKeyConflict(configuredKey.label)
+                try globalHotKey.set(configuredKey,
+                                     panelConflictAction: conflictAction,
+                                     panelConflictTitle: conflictAction?.title(model),
+                                     conflictingHotKey: configuredClipboardKey,
+                                     conflictingHotKeyTitle: model.t("剪贴板快捷键", "Clipboard Hotkey"),
+                                     enforceDefaultCommaGuard: false)
+                model.set(\.hotKey, to: globalHotKey.shortcut)
+                model.set(\.hotKeyIssue, to: nil)
+            } catch {
+                globalHotKey.disable()
+                model.set(\.hotKey, to: nil)
+                model.set(\.hotKeyIssue, to: error as? HotKeyIssue)
+                LauncherDiagnostics.shared.record(
+                    level: "WARN",
+                    component: "hotkey",
+                    message: "register failed: \(String(describing: error))"
+                )
+            }
+        }
+        if let configuredClipboardKey {
+            do {
+                let conflictAction = model.keybindings.checkGlobalHotKeyConflict(configuredClipboardKey.label)
+                try clipboardHotKey.set(configuredClipboardKey,
+                                        panelConflictAction: conflictAction,
+                                        panelConflictTitle: conflictAction?.title(model),
+                                        conflictingHotKey: configuredKey,
+                                        conflictingHotKeyTitle: model.t("全局快捷键", "Global Shortcut"),
+                                        enforceDefaultCommaGuard: false)
+                model.set(\.clipboardHotKey, to: clipboardHotKey.shortcut)
+                model.set(\.clipboardHotKeyIssue, to: nil)
+            } catch {
+                clipboardHotKey.disable()
+                model.set(\.clipboardHotKey, to: nil)
+                model.set(\.clipboardHotKeyIssue, to: error as? HotKeyIssue)
+                LauncherDiagnostics.shared.record(
+                    level: "WARN",
+                    component: "hotkey",
+                    message: "clipboard register failed: \(String(describing: error))"
+                )
+            }
         }
     }
 
@@ -888,6 +932,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         imageSearch.stop(refreshStatus: false)
         externalVolumes.stop()
         globalHotKey.close()
+        clipboardHotKey.close()
         model.close()
     }
 
@@ -1180,6 +1225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if commands.visibleExecution != nil { commands.cancelExecution() }
         commands.update(.search, raw: "", catalog: catalog)
         commands.matchExecutables([], in: model, resetSelection: true)
+        commands.resetClipboardInteractionState()
         commands.updateClipboard([])
         literalCommand = nil
         contextActions.close()
@@ -1627,7 +1673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             contextActions.move(delta)
             return true
         case (.clipboard, _):
-            guard !commands.clipboardRows.isEmpty else { return false }
+            guard !commands.isEditingClipboard, !commands.clipboardRows.isEmpty else { return false }
             panel.browsing = true
             commands.moveClipboard(delta)
             return true
@@ -1708,7 +1754,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 translation.cancel()
                 return
             }
-        case .imageSetup, .clipboard, .window, .search:
+        case .clipboard:
+            if commands.isEditingClipboard {
+                commands.cancelClipboardEdit()
+                focusSearch()
+                return
+            }
+            if commands.clipboardMultiSelect {
+                commands.exitClipboardMultiSelect()
+                return
+            }
+        case .imageSetup, .window, .search:
             break
         }
         if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -3306,6 +3362,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 chooseQuicklinkFolder: { [weak self] in self?.chooseQuicklinkFolder($0) },
                 recordShortcut: { [weak self] in self?.recordShortcut($0) },
                 disableShortcut: { [weak self] in self?.disableShortcut() },
+                recordClipboardShortcut: { [weak self] in self?.recordClipboardShortcut($0) },
+                clearClipboardShortcut: { [weak self] in self?.clearClipboardShortcut() },
                 onShortcutRecordingChanged: { [weak self] active in self?.setShortcutRecording(active) },
                 chooseDirectories: { [weak self] in self?.chooseSettingsDirectories($0) },
                 chooseDiagnosticFile: { [weak self] in self?.chooseDiagnosticFile() },
@@ -3442,6 +3500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             settings.makeFirstResponder(nil)
             activeShortcutRecorders = 0
             globalHotKey.resume()
+            clipboardHotKey.resume()
             settingsSession.pendingSnippetContent = nil
             translation.endSettingsSession()
             model.clearFileDiagnosis()
@@ -3486,14 +3545,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return true
     }
 
+    @objc func toggleClipboardSearch() {
+        if searchPresented && commands.isClipboardCommand {
+            dismissSearch()
+        } else {
+            showClipboardSearch()
+        }
+    }
+
+    func showClipboardSearch() {
+        showSearch()
+        clipboard.loadHistory()
+        if let editor = searchField.currentEditor() as? NSTextView {
+            if editor.hasMarkedText() {
+                editor.unmarkText()
+            }
+            editor.insertText("clip ", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        } else {
+            searchField.stringValue = "clip "
+            searchFieldAction()
+            focusSearch()
+        }
+        commands.updateClipboard(clipboard.items, resetSelection: true)
+        updatePresentation()
+    }
+
+    private func saveActiveClipboardEditIfNeeded() -> Bool {
+        guard searchPresented, commands.isClipboardCommand, let id = commands.editingClipboardID else { return false }
+        let draft = commands.editingClipboardDraft
+        guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            commands.setClipboardEditError(model.t("内容不能为空。", "Text cannot be empty."))
+            return true
+        }
+        if clipboard.updateText(id: id, text: draft) {
+            commands.cancelClipboardEdit()
+            commands.updateClipboard(clipboard.items)
+            commands.chooseClipboard(id)
+            focusSearch()
+        } else {
+            commands.setClipboardEditError(model.t("无法保存更改。", "Could not save changes."))
+        }
+        return true
+    }
+
     func setShortcutRecording(_ active: Bool) {
         if active {
             activeShortcutRecorders += 1
             globalHotKey.suspend()
+            clipboardHotKey.suspend()
         } else {
             activeShortcutRecorders = max(0, activeShortcutRecorders - 1)
             if activeShortcutRecorders == 0 {
                 globalHotKey.resume()
+                clipboardHotKey.resume()
             }
         }
     }
@@ -3521,6 +3625,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             try globalHotKey.set(key,
                                  panelConflictAction: conflictAction,
                                  panelConflictTitle: conflictAction?.title(model),
+                                 conflictingHotKey: configuredClipboardKey,
+                                 conflictingHotKeyTitle: model.t("剪贴板快捷键", "Clipboard Hotkey"),
                                  enforceDefaultCommaGuard: false)
             configuredKey = key
             model.set(\.hotKey, to: globalHotKey.shortcut)
@@ -3540,6 +3646,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         model.set(\.hotKeyIssue, to: nil)
         model.keybindings.refresh(globalHotKeyLabel: nil)
         defaults?.set(true, forKey: "launcher.shortcutDisabled")
+    }
+
+    func recordClipboardShortcut(_ event: NSEvent) {
+        do {
+            let key = try HotKey(event: event)
+            let conflictAction = model.keybindings.checkGlobalHotKeyConflict(key.label)
+            try clipboardHotKey.set(key,
+                                    panelConflictAction: conflictAction,
+                                    panelConflictTitle: conflictAction?.title(model),
+                                    conflictingHotKey: configuredKey,
+                                    conflictingHotKeyTitle: model.t("全局快捷键", "Global Shortcut"),
+                                    enforceDefaultCommaGuard: false)
+            configuredClipboardKey = key
+            model.set(\.clipboardHotKey, to: clipboardHotKey.shortcut)
+            model.set(\.clipboardHotKeyIssue, to: nil)
+            defaults?.set(try JSONEncoder().encode(key), forKey: Self.clipboardHotKeyDefaultsKey)
+        } catch {
+            model.set(\.clipboardHotKeyIssue, to: error as? HotKeyIssue)
+        }
+    }
+
+    func clearClipboardShortcut() {
+        clipboardHotKey.disable()
+        configuredClipboardKey = nil
+        model.set(\.clipboardHotKey, to: nil)
+        model.set(\.clipboardHotKeyIssue, to: nil)
+        defaults?.removeObject(forKey: Self.clipboardHotKeyDefaultsKey)
+    }
+
+    private func loadClipboardShortcut() {
+        guard let saved = defaults?.data(forKey: Self.clipboardHotKeyDefaultsKey).flatMap({
+            try? JSONDecoder().decode(HotKey.self, from: $0)
+        }) else {
+            configuredClipboardKey = nil
+            model.set(\.clipboardHotKey, to: nil)
+            model.set(\.clipboardHotKeyIssue, to: nil)
+            return
+        }
+        configuredClipboardKey = saved
+        do {
+            let conflictAction = model.keybindings.checkGlobalHotKeyConflict(saved.label)
+            try clipboardHotKey.set(saved,
+                                    panelConflictAction: conflictAction,
+                                    panelConflictTitle: conflictAction?.title(model),
+                                    conflictingHotKey: configuredKey,
+                                    conflictingHotKeyTitle: model.t("全局快捷键", "Global Shortcut"),
+                                    enforceDefaultCommaGuard: false)
+            model.set(\.clipboardHotKey, to: clipboardHotKey.shortcut)
+            model.set(\.clipboardHotKeyIssue, to: nil)
+        } catch {
+            clipboardHotKey.disable()
+            model.set(\.clipboardHotKey, to: nil)
+            model.set(\.clipboardHotKeyIssue, to: error as? HotKeyIssue)
+        }
     }
 
     private func loadShortcut() {
@@ -3981,12 +4141,23 @@ final class SearchPanel: NSPanel {
     var onAskAIWithSelectedFiles: (() -> Bool)?
     var onFocusSearch: (() -> Void)?
     var onFloatingPreview: (() -> Bool)?
+    var isTextEditingActive: (() -> Bool)?
     var resolveKeybinding: ((NSEvent) -> PanelShortcutAction?)?
     override var canBecomeKey: Bool { true }
 
     private func handleCommand(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         guard event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+        if isTextEditingActive?() == true {
+            if modifiers == [.command],
+               event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter {
+                return onCommandReturn?() ?? false
+            }
+            if let action = resolveKeybinding?(event), action == .alternateAction {
+                return onCommandReturn?() ?? false
+            }
+            return false
+        }
         if modifiers == [.shift] {
             if event.keyCode == kVK_DownArrow, onShiftNavigate?(1) == true { return true }
             if event.keyCode == kVK_UpArrow, onShiftNavigate?(-1) == true { return true }
@@ -4046,15 +4217,17 @@ final class SearchPanel: NSPanel {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         if event.type == .keyDown, modifiers.isEmpty,
            (firstResponder as? NSTextView)?.hasMarkedText() != true {
-            if event.keyCode == kVK_Space, browsing, event.isARepeat || onSpace?() == true { return }
             if event.keyCode == kVK_Escape { onCancel?(); return }
-            if event.keyCode == kVK_DownArrow, onNavigate?(.step(1)) == true { return }
-            if event.keyCode == kVK_UpArrow, onNavigate?(.step(-1)) == true { return }
-            if event.keyCode == kVK_LeftArrow, onLeftArrow?() == true { return }
-            if event.keyCode == kVK_PageDown, onAnswerPage?(1) == true || onNavigate?(.page(1)) == true { return }
-            if event.keyCode == kVK_PageUp, onAnswerPage?(-1) == true || onNavigate?(.page(-1)) == true { return }
-            if event.keyCode == kVK_Home, onNavigate?(.home) == true { return }
-            if event.keyCode == kVK_End, onNavigate?(.end) == true { return }
+            if isTextEditingActive?() != true {
+                if event.keyCode == kVK_Space, browsing, event.isARepeat || onSpace?() == true { return }
+                if event.keyCode == kVK_DownArrow, onNavigate?(.step(1)) == true { return }
+                if event.keyCode == kVK_UpArrow, onNavigate?(.step(-1)) == true { return }
+                if event.keyCode == kVK_LeftArrow, onLeftArrow?() == true { return }
+                if event.keyCode == kVK_PageDown, onAnswerPage?(1) == true || onNavigate?(.page(1)) == true { return }
+                if event.keyCode == kVK_PageUp, onAnswerPage?(-1) == true || onNavigate?(.page(-1)) == true { return }
+                if event.keyCode == kVK_Home, onNavigate?(.home) == true { return }
+                if event.keyCode == kVK_End, onNavigate?(.end) == true { return }
+            }
         }
         super.sendEvent(event)
     }

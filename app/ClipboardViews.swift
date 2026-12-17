@@ -23,6 +23,14 @@ struct ClipboardHistoryView: View {
             HStack(spacing: 8) {
                 Label(t("剪贴板历史", "Clipboard History"), systemImage: "clipboard").font(.headline)
                 Spacer()
+                if !commands.clipboardRows.isEmpty {
+                    Button(commands.clipboardMultiSelect ? t("完成", "Done") : t("多选", "Select")) {
+                        commands.toggleClipboardMultiSelect()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("clipboard-toggle-multiselect")
+                }
                 Button(t("管理短语…", "Manage Snippets…")) {
                     onOpenSnippets?(nil)
                 }
@@ -35,7 +43,9 @@ struct ClipboardHistoryView: View {
                     }
                     .buttonStyle(.borderless)
                 }
-                ClipboardClearButton(clipboard: clipboard, chinese: chinese, short: true)
+                ClipboardClearButton(clipboard: clipboard, chinese: chinese, short: true) {
+                    commands.resetClipboardInteractionState()
+                }
             }
             .padding(.horizontal, 16).padding(.vertical, 9)
             if clipboard.failed {
@@ -66,12 +76,17 @@ struct ClipboardHistoryView: View {
                     rows.frame(maxWidth: .infinity)
                     Divider()
                     if let item = commands.selectedClipboardItem {
-                        ClipboardItemPreview(item: item, clipboard: clipboard, chinese: chinese, copy: copy,
+                        ClipboardItemPreview(item: item, commands: commands, clipboard: clipboard, chinese: chinese,
+                                             select: select, copy: copy,
                                              onOpenPreview: onOpenPreview,
                                              onSaveAsSnippet: { onOpenSnippets?($0) })
                             .id(item.id)
                             .frame(width: 330)
                     }
+                }
+                if commands.clipboardMultiSelect {
+                    Divider()
+                    batchToolbar
                 }
             }
         }
@@ -90,7 +105,24 @@ struct ClipboardHistoryView: View {
                 LazyVStack(spacing: 2) {
                     ForEach(commands.clipboardRows) { item in
                         let selected = item.id == commands.clipboardSelection
+                        let order = commands.clipboardMultiSelect ? commands.selectionOrder(for: item.id) : nil
                         HStack(spacing: 9) {
+                            if commands.clipboardMultiSelect {
+                                if let order {
+                                    Text("\(order)")
+                                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 18, height: 18)
+                                        .background(LumenTheme.amber, in: Circle())
+                                        .accessibilityHidden(true)
+                                } else {
+                                    Image(systemName: "circle")
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 18, height: 18)
+                                        .accessibilityHidden(true)
+                                }
+                            }
                             if let path = item.filePath {
                                 Image(nsImage: Self.typeIcon(path))
                                     .resizable().frame(width: 20, height: 20).accessibilityHidden(true)
@@ -112,8 +144,12 @@ struct ClipboardHistoryView: View {
                             if item.pinned { Image(systemName: "pin.fill").foregroundStyle(.secondary) }
                         }
                         .padding(.horizontal, 8).frame(height: 34)
-                        .background(selected ? LumenTheme.amber.opacity(0.17) : .clear,
-                                    in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous))
+                        .background(
+                            (order != nil || selected)
+                                ? LumenTheme.amber.opacity(order != nil ? 0.22 : 0.17)
+                                : .clear,
+                            in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous)
+                        )
                         .contentShape(Rectangle())
                         .onTapGesture { clickRow(item.id) }
                         .accessibilityElement(children: .combine)
@@ -140,7 +176,70 @@ struct ClipboardHistoryView: View {
         return NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data)
     }
 
+    private var batchToolbar: some View {
+        let selectedCount = commands.clipboardSelectedIDs.count
+        let textIDs = commands.selectedClipboardTextIDs
+        return HStack(spacing: 8) {
+            Text(t("已选 \(selectedCount) 项", "\(selectedCount) selected"))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("clipboard-batch-count")
+
+            Picker(t("分隔符", "Separator"), selection: $commands.clipboardMergeSeparator) {
+                Text(t("换行", "Newline")).tag(ClipboardMergeSeparator.newline)
+                Text(t("空行", "Blank Line")).tag(ClipboardMergeSeparator.blankLine)
+                Text(t("空格", "Space")).tag(ClipboardMergeSeparator.space)
+                Text(t("逗号", "Comma")).tag(ClipboardMergeSeparator.comma)
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .fixedSize()
+            .accessibilityIdentifier("clipboard-merge-separator")
+
+            Spacer(minLength: 4)
+
+            Button(t("合并并复制", "Merge & Copy")) {
+                if let merged = clipboard.mergeItems(
+                    ids: textIDs,
+                    separator: commands.clipboardMergeSeparator.rawValue,
+                    copyMerged: true
+                ) {
+                    commands.exitClipboardMultiSelect()
+                    commands.updateClipboard(clipboard.items)
+                    select(merged.id)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(textIDs.count < 2)
+            .accessibilityIdentifier("clipboard-merge-copy")
+
+            Button(t("删除所选", "Delete Selected"), role: .destructive) {
+                let ids = commands.clipboardSelectedIDs
+                commands.exitClipboardMultiSelect()
+                clipboard.removeMany(ids: ids)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(selectedCount == 0)
+            .accessibilityIdentifier("clipboard-batch-delete")
+
+            Button(t("完成", "Done")) {
+                commands.exitClipboardMultiSelect()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityIdentifier("clipboard-batch-done")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+
     private func clickRow(_ id: Int64) {
+        if commands.clipboardMultiSelect {
+            commands.toggleClipboardSelected(id)
+            return
+        }
         select(id)
         // Select on mouseUp without waiting to see if it becomes a double click.
         let event = NSApp.currentEvent
@@ -168,8 +267,10 @@ private struct ClipboardAliasBadge: View {
 @MainActor
 private struct ClipboardItemPreview: View {
     let item: ClipboardItem
+    @ObservedObject var commands: LauncherCommands
     let clipboard: ClipboardManager
     let chinese: Bool
+    let select: (Int64) -> Void
     let copy: () -> Void
     var onOpenPreview: ((ClipboardItem) -> Void)? = nil
     var onSaveAsSnippet: ((String) -> Void)? = nil
@@ -177,6 +278,9 @@ private struct ClipboardItemPreview: View {
     @State private var loadingThumbnail = true
     @State private var imageCaption: String?
     @State private var filePreview: ClipboardFilePreviewResult?
+
+    private var isEditableText: Bool { item.text != nil && item.filePath == nil }
+    private var isEditing: Bool { isEditableText && commands.editingClipboardID == item.id }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -192,7 +296,27 @@ private struct ClipboardItemPreview: View {
             Text(verbatim: item.sourceAppName ?? item.sourceBundleID ?? t("未知来源", "Unknown source"))
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 .help(item.sourceBundleID ?? "")
-            if let text = item.text {
+            if isEditing {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextEditor(text: $commands.editingClipboardDraft)
+                        .font(.system(size: 12.5))
+                        .scrollContentBackground(.hidden)
+                        .padding(6)
+                        .background(LumenTheme.inputBackground, in: RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: LumenTheme.cornerSM, style: .continuous)
+                                .strokeBorder(LumenTheme.cardBorder, lineWidth: 1)
+                        )
+                        .frame(maxHeight: .infinity)
+                        .accessibilityLabel(t("编辑剪贴板文本", "Edit Clipboard Text"))
+                        .accessibilityIdentifier("clipboard-edit-textarea")
+                    if let error = commands.editingClipboardError {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(LumenTheme.red)
+                    }
+                }
+            } else if let text = item.text {
                 LauncherScrollableText(text: text, label: t("剪贴板预览", "Clipboard Preview"),
                                        identifier: "clipboard-text-preview")
                     .frame(maxHeight: .infinity)
@@ -227,23 +351,86 @@ private struct ClipboardItemPreview: View {
                     }
                 }
             }
-            HStack(spacing: 6) {
-                Button(t("复制", "Copy"), action: copy)
-                if let text = item.text, let onSaveAsSnippet {
-                    Button(t("存为短语…", "Save as Snippet…")) {
-                        onSaveAsSnippet(text)
+            if isEditing {
+                HStack(spacing: 6) {
+                    Button(t("保存", "Save"), action: saveEdit)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(commands.editingClipboardDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("clipboard-edit-save")
+                    Button(t("取消", "Cancel")) {
+                        commands.cancelClipboardEdit()
                     }
-                    .accessibilityIdentifier("clipboard-save-as-snippet")
+                    .accessibilityIdentifier("clipboard-edit-cancel")
+                    Spacer()
+                    Text("⌘↩")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
                 }
-                if item.text == nil, let onOpenPreview {
-                    Button(t("预览", "Preview")) { onOpenPreview(item) }
+                .controlSize(.small)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) {
+                        previewActionButtons
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Button(t("复制", "Copy"), action: copy)
+                            if isEditableText {
+                                Button(t("编辑", "Edit")) { commands.beginClipboardEdit(item) }
+                                    .accessibilityIdentifier("clipboard-edit-button")
+                            }
+                            if item.text == nil, let onOpenPreview {
+                                Button(t("预览", "Preview")) { onOpenPreview(item) }
+                            }
+                            Button(item.pinned ? t("取消固定", "Unpin") : t("固定", "Pin")) { clipboard.togglePin(id: item.id) }
+                            Button(t("删除", "Delete"), role: .destructive) { clipboard.remove(id: item.id) }
+                        }
+                        if let text = item.text, let onSaveAsSnippet {
+                            Button(t("存为短语…", "Save as Snippet…")) {
+                                onSaveAsSnippet(text)
+                            }
+                            .accessibilityIdentifier("clipboard-save-as-snippet")
+                        }
+                    }
                 }
-                Button(item.pinned ? t("取消固定", "Unpin") : t("固定", "Pin")) { clipboard.togglePin(id: item.id) }
-                Button(t("删除", "Delete"), role: .destructive) { clipboard.remove(id: item.id) }
+                .controlSize(.small)
             }
-            .controlSize(.small)
         }
         .padding(12)
+    }
+
+    @ViewBuilder private var previewActionButtons: some View {
+        Button(t("复制", "Copy"), action: copy)
+        if isEditableText {
+            Button(t("编辑", "Edit")) { commands.beginClipboardEdit(item) }
+                .accessibilityIdentifier("clipboard-edit-button")
+        }
+        if let text = item.text, let onSaveAsSnippet {
+            Button(t("存为短语…", "Save as Snippet…")) {
+                onSaveAsSnippet(text)
+            }
+            .accessibilityIdentifier("clipboard-save-as-snippet")
+        }
+        if item.text == nil, let onOpenPreview {
+            Button(t("预览", "Preview")) { onOpenPreview(item) }
+        }
+        Button(item.pinned ? t("取消固定", "Unpin") : t("固定", "Pin")) { clipboard.togglePin(id: item.id) }
+        Button(t("删除", "Delete"), role: .destructive) { clipboard.remove(id: item.id) }
+    }
+
+    private func saveEdit() {
+        let draft = commands.editingClipboardDraft
+        guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            commands.setClipboardEditError(t("内容不能为空。", "Text cannot be empty."))
+            return
+        }
+        if clipboard.updateText(id: item.id, text: draft) {
+            commands.cancelClipboardEdit()
+            commands.updateClipboard(clipboard.items)
+            select(item.id)
+        } else {
+            commands.setClipboardEditError(t("无法保存更改。", "Could not save changes."))
+        }
     }
 
     @ViewBuilder private func filePreviewBody(_ path: String) -> some View {
@@ -333,8 +520,12 @@ private struct ClipboardItemPreview: View {
 
 @MainActor
 struct ClipboardSettingsView: View {
+    @ObservedObject var model: Launcher
     @ObservedObject var clipboard: ClipboardManager
     let chinese: Bool
+    var recordShortcut: (NSEvent) -> Void = { _ in }
+    var clearShortcut: () -> Void = {}
+    var onShortcutRecordingChanged: (Bool) -> Void = { _ in }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -373,6 +564,51 @@ struct ClipboardSettingsView: View {
                         .labelsHidden()
                         .fixedSize()
                     }
+
+                    LumenSettingsHairline()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(t("剪贴板快捷键", "Clipboard Hotkey"))
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(LumenTheme.textPrimary)
+                                Text(t("在任意应用中直接呼出或关闭剪贴板历史。",
+                                       "Summon or toggle Clipboard History directly from any app."))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(LumenTheme.textTertiary)
+                            }
+                            Spacer(minLength: 8)
+                            if let hotKey = model.clipboardHotKey {
+                                ShortcutKeycaps(label: hotKey.label)
+                                    .fixedSize()
+                                    .accessibilityIdentifier("settings.clipboard-shortcut.value")
+                            } else {
+                                Text(t("未设置", "Not Set"))
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(LumenTheme.textSecondary)
+                                    .accessibilityIdentifier("settings.clipboard-shortcut.value")
+                            }
+                            ShortcutControl(
+                                model: model,
+                                record: recordShortcut,
+                                onRecordingChanged: onShortcutRecordingChanged
+                            )
+                            .fixedSize()
+                            .accessibilityIdentifier("settings.clipboard-shortcut.record")
+                            Button(t("清除", "Clear"), action: clearShortcut)
+                                .buttonStyle(LumenSecondaryButtonStyle())
+                                .fixedSize()
+                                .disabled(model.clipboardHotKey == nil && model.clipboardHotKeyIssue == nil)
+                                .accessibilityIdentifier("settings.clipboard-shortcut.clear")
+                        }
+                        if let issue = model.clipboardHotKeyIssue {
+                            Label(issue.title(model), systemImage: "exclamationmark.circle")
+                                .font(.system(size: 12))
+                                .foregroundStyle(LumenTheme.amber)
+                                .accessibilityIdentifier("settings.clipboard-shortcut.issue")
+                        }
+                    }
                 }
             }
 
@@ -398,6 +634,7 @@ private struct ClipboardClearButton: View {
     let chinese: Bool
     var short = false
     var styled = false
+    var onClear: (() -> Void)? = nil
     @State private var confirm = false
 
     var body: some View {
@@ -414,7 +651,10 @@ private struct ClipboardClearButton: View {
             .disabled(clipboard.items.isEmpty && !clipboard.failed)
             .confirmationDialog(t("清除全部剪贴板历史（包括固定项目）？", "Clear all clipboard history, including pinned clips?"),
                                 isPresented: $confirm, titleVisibility: .visible) {
-                Button(t("全部清除", "Clear All"), role: .destructive, action: clipboard.clearAll)
+                Button(t("全部清除", "Clear All"), role: .destructive) {
+                    onClear?()
+                    clipboard.clearAll()
+                }
             }
     }
 

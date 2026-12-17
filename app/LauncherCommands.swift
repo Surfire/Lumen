@@ -204,6 +204,15 @@ enum PanelGeometry {
     }
 }
 
+enum ClipboardMergeSeparator: String, CaseIterable, Identifiable, Equatable {
+    case newline = "\n"
+    case blankLine = "\n\n"
+    case space = " "
+    case comma = ", "
+
+    var id: String { rawValue }
+}
+
 @MainActor
 final class LauncherCommands: ObservableObject {
     @Published private(set) var resolution: LumenCommandResolution = .search
@@ -211,6 +220,12 @@ final class LauncherCommands: ObservableObject {
     @Published private(set) var selection = 0
     @Published private(set) var clipboardRows: [ClipboardItem] = []
     @Published private(set) var clipboardSelection: Int64?
+    @Published var clipboardMultiSelect = false
+    @Published private(set) var clipboardSelectedIDs: [Int64] = []
+    @Published var clipboardMergeSeparator: ClipboardMergeSeparator = .newline
+    @Published private(set) var editingClipboardID: Int64?
+    @Published var editingClipboardDraft = ""
+    @Published private(set) var editingClipboardError: String?
     @Published private(set) var windowRows: [LaunchAction] = []
     @Published private(set) var windowSelection = 0
     @Published private(set) var answer: LumenQuickAnswer.State = .idle
@@ -251,8 +266,13 @@ final class LauncherCommands: ObservableObject {
     var isImageCommand: Bool { if case .image = resolution { return true }; return false }
     var isClipboardCommand: Bool { if case .clipboard = resolution { return true }; return false }
     var isWindowCommand: Bool { if case .window = resolution { return true }; return false }
+    var isEditingClipboard: Bool { editingClipboardID != nil }
     var selectedWindowAction: LaunchAction? { windowRows.indices.contains(windowSelection) ? windowRows[windowSelection] : nil }
     var selectedClipboardItem: ClipboardItem? { clipboardRows.first { $0.id == clipboardSelection } }
+    var selectedClipboardTextIDs: [Int64] {
+        let textIDs = Set(clipboardRows.filter { $0.text != nil && $0.filePath == nil }.map(\.id))
+        return clipboardSelectedIDs.filter { textIDs.contains($0) }
+    }
     var showsCard: Bool {
         switch resolution {
         case .discovery, .question, .web, .missingArgument, .argumentTooLong: return true
@@ -273,6 +293,7 @@ final class LauncherCommands: ObservableObject {
         if selection != 0 { selection = 0 }
         if webFailed { webFailed = false }
         if resolution != next { resolution = next }
+        if !isClipboardCommand { resetClipboardInteractionState() }
     }
 
     func matchExecutables(_ actions: [LaunchAction], in model: Launcher, resetSelection: Bool = false) {
@@ -380,10 +401,77 @@ final class LauncherCommands: ObservableObject {
         if resetSelection || selectedClipboardItem == nil {
             if clipboardSelection != rows.first?.id { clipboardSelection = rows.first?.id }
         }
+        let validIDs = Set(rows.map(\.id))
+        let prunedSelected = clipboardSelectedIDs.filter { validIDs.contains($0) }
+        if prunedSelected != clipboardSelectedIDs { clipboardSelectedIDs = prunedSelected }
+        if let editID = editingClipboardID,
+           !rows.contains(where: { $0.id == editID && $0.text != nil && $0.filePath == nil }) {
+            cancelClipboardEdit()
+        }
+        if rows.isEmpty {
+            resetClipboardInteractionState()
+        }
     }
 
     func chooseClipboard(_ id: Int64) {
-        if clipboardRows.contains(where: { $0.id == id }) { clipboardSelection = id }
+        if clipboardRows.contains(where: { $0.id == id }) {
+            if editingClipboardID != nil && editingClipboardID != id {
+                cancelClipboardEdit()
+            }
+            clipboardSelection = id
+        }
+    }
+
+    func beginClipboardEdit(_ item: ClipboardItem) {
+        guard let text = item.text, item.filePath == nil else { return }
+        if clipboardMultiSelect { exitClipboardMultiSelect() }
+        editingClipboardID = item.id
+        editingClipboardDraft = text
+        editingClipboardError = nil
+    }
+
+    func cancelClipboardEdit() {
+        if editingClipboardID != nil { editingClipboardID = nil }
+        if !editingClipboardDraft.isEmpty { editingClipboardDraft = "" }
+        if editingClipboardError != nil { editingClipboardError = nil }
+    }
+
+    func setClipboardEditError(_ message: String?) {
+        editingClipboardError = message
+    }
+
+    func toggleClipboardMultiSelect() {
+        if clipboardMultiSelect {
+            exitClipboardMultiSelect()
+        } else {
+            cancelClipboardEdit()
+            clipboardMultiSelect = true
+            clipboardSelectedIDs = []
+        }
+    }
+
+    func exitClipboardMultiSelect() {
+        if clipboardMultiSelect { clipboardMultiSelect = false }
+        if !clipboardSelectedIDs.isEmpty { clipboardSelectedIDs = [] }
+    }
+
+    func toggleClipboardSelected(_ id: Int64) {
+        guard clipboardRows.contains(where: { $0.id == id }) else { return }
+        if let idx = clipboardSelectedIDs.firstIndex(of: id) {
+            clipboardSelectedIDs.remove(at: idx)
+        } else {
+            clipboardSelectedIDs.append(id)
+        }
+        clipboardSelection = id
+    }
+
+    func selectionOrder(for id: Int64) -> Int? {
+        clipboardSelectedIDs.firstIndex(of: id).map { $0 + 1 }
+    }
+
+    func resetClipboardInteractionState() {
+        cancelClipboardEdit()
+        exitClipboardMultiSelect()
     }
 
     func moveClipboard(_ delta: Int) {

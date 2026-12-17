@@ -112,6 +112,16 @@ func propCheck(_ condition: @autoclosure () throws -> Bool, _ message: @autoclos
     gChecksPassed += 1
 }
 
+@inline(__always)
+func propUnwrap<T>(_ value: @autoclosure () throws -> T?, _ message: @autoclosure () -> String,
+                   file: StaticString = #file, line: UInt = #line) throws -> T {
+    guard let unwrapped = try value() else {
+        throw TestFailure(message: "FAIL [seed=\(String(format: "0x%016llx", gSeed)) \(file):\(line)] \(message())")
+    }
+    gChecksPassed += 1
+    return unwrapped
+}
+
 func makeTempDirectory(_ label: String) throws -> URL {
     let raw = FileManager.default.temporaryDirectory
         .appendingPathComponent("lumen-swift-prop-\(label)-\(UUID().uuidString)", isDirectory: true)
@@ -3336,6 +3346,247 @@ private func testDiagnosticsRingBufferAndRedactedExport() throws {
     try propCheck(baseScope.arguments.contains("--filename-filter-json"), "Explicit empty FilenameFilter must emit --filename-filter-json to clear saved rules")
 }
 
+@MainActor
+private func testClipboardEditingMergeAndBatchDelete() async throws {
+    let dir = try makeTempDirectory("clip-edit-merge")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = ClipboardStore(directory: dir, limit: 20)
+
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    let item1 = try propUnwrap(store.upsertText("first line", capturedAt: t0, bundleID: "com.apple.Notes", appName: "Notes")?.item, "insert item1")
+    let item2 = try propUnwrap(store.upsertText("second line", capturedAt: t0.addingTimeInterval(1), bundleID: "com.apple.Notes", appName: "Notes")?.item, "insert item2")
+    let item3 = try propUnwrap(store.upsertText("third line", capturedAt: t0.addingTimeInterval(2), bundleID: nil, appName: nil)?.item, "insert item3")
+    let fileClip = try propUnwrap(store.upsertFile("/tmp/nonexistent-cloud-placeholder.pdf", capturedAt: t0.addingTimeInterval(3), bundleID: "com.apple.finder", appName: "Finder")?.item, "insert fileClip")
+    let validPNG = try makeValidPNG(width: 4, height: 4)
+    let imageClip = try propUnwrap(store.upsertImage(validPNG, thumbnail: validPNG, capturedAt: t0.addingTimeInterval(4), bundleID: nil, appName: nil)?.item, "insert imageClip")
+
+    // 1. updateText edits text and preserves pinned + alias
+    _ = try store.setTemplateMetadata(id: item1.id, alias: "sig", pinned: true)
+    let edited1 = try propUnwrap(store.updateText(id: item1.id, text: "first line edited"), "updateText failed")
+    try propCheck(edited1.id == item1.id && edited1.text == "first line edited", "updateText text mismatch")
+    try propCheck(edited1.pinned && edited1.alias == "sig", "updateText must preserve pinned and alias")
+
+    // Empty/whitespace text rejected without mutating original
+    try propCheck(try store.updateText(id: item1.id, text: "   \n\t ") == nil, "updateText accepted whitespace-only text")
+    try propCheck(try store.items().first(where: { $0.id == item1.id })?.text == "first line edited", "rejected edit mutated original")
+
+    // Non-text items (file & image) strictly refused (cloud-placeholder boundary)
+    try propCheck(try store.updateText(id: fileClip.id, text: "hack") == nil, "updateText must refuse file clips")
+    try propCheck(try store.updateText(id: imageClip.id, text: "hack") == nil, "updateText must refuse image clips")
+
+    // Duplicate digest dedup: editing item2 to match item1's text merges pinned & alias cleanly without crashing
+    let deduped = try propUnwrap(store.updateText(id: item2.id, text: "first line edited"), "updateText duplicate dedup failed")
+    try propCheck(deduped.id == item2.id && deduped.text == "first line edited", "dedup updated item mismatch")
+    try propCheck(deduped.pinned && deduped.alias == "sig", "dedup must preserve pinned=A||B and alias from duplicate")
+    let afterDedup = try store.items()
+    try propCheck(!afterDedup.contains(where: { $0.id == item1.id }), "duplicate row was not removed on collision")
+    try propCheck(afterDedup.filter { $0.text == "first line edited" }.count == 1, "duplicate text rows remained")
+
+    // 2. mergeTexts preserves EXACT selection order, skips non-text, keeps originals intact
+    let item4 = try propUnwrap(store.upsertText("alpha", capturedAt: t0.addingTimeInterval(5), bundleID: nil, appName: nil)?.item, "insert alpha")
+    let item5 = try propUnwrap(store.upsertText("beta", capturedAt: t0.addingTimeInterval(6), bundleID: nil, appName: nil)?.item, "insert beta")
+    // Order is [item5, fileClip, item3, imageClip, item4] -> skips file & image, preserves beta, third line, alpha
+    let merged = try propUnwrap(store.mergeTexts(ids: [item5.id, fileClip.id, item3.id, imageClip.id, item4.id], separator: " | "), "mergeTexts failed")
+    try propCheck(merged.text == "beta | third line | alpha", "mergeTexts did not preserve exact order or separator: got \(merged.text ?? "nil")")
+    let afterMerge = try store.items()
+    try propCheck(afterMerge.contains(where: { $0.id == item5.id && $0.text == "beta" }), "mergeTexts must keep originals intact (item5)")
+    try propCheck(afterMerge.contains(where: { $0.id == item3.id && $0.text == "third line" }), "mergeTexts must keep originals intact (item3)")
+    try propCheck(afterMerge.contains(where: { $0.id == item4.id && $0.text == "alpha" }), "mergeTexts must keep originals intact (item4)")
+
+    // Requires >= 2 distinct valid text items
+    try propCheck(try store.mergeTexts(ids: [item4.id], separator: "\n") == nil, "mergeTexts accepted 1 item")
+    try propCheck(try store.mergeTexts(ids: [item4.id, item4.id], separator: "\n") == nil, "mergeTexts accepted duplicate single ID")
+    try propCheck(try store.mergeTexts(ids: [item4.id, fileClip.id, imageClip.id], separator: "\n") == nil, "mergeTexts accepted <2 text items")
+
+    // 3. removeMany deletes batch cleanly in one transaction
+    let deletedIDs = try store.removeMany(ids: [item3.id, fileClip.id, 999_999])
+    try propCheck(deletedIDs == [item3.id, fileClip.id], "removeMany returned unexpected IDs: \(deletedIDs)")
+    let afterBatchDelete = try store.items()
+    try propCheck(!afterBatchDelete.contains(where: { $0.id == item3.id || $0.id == fileClip.id }), "removeMany left deleted items behind")
+    try propCheck(afterBatchDelete.contains(where: { $0.id == item4.id && $0.text == "alpha" }), "removeMany deleted unrelated item")
+
+    // 4. ClipboardManager integration: mergeItems writes via internal pasteboard (no loop capture) + updateText + removeMany
+    let mgrDir = try makeTempDirectory("clip-mgr-edit")
+    defer { try? FileManager.default.removeItem(at: mgrDir) }
+    let suiteName = "io.github.surfire.lumen.test.clipedit.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let pasteboard = NSPasteboard.withUniqueName()
+    let center = NotificationCenter()
+    let manager = ClipboardManager(
+        defaults: defaults,
+        pasteboard: pasteboard,
+        directory: mgrDir,
+        automaticPolling: false,
+        sessionCenter: center,
+        isConsoleSessionActive: { true }
+    )
+    manager.setEnabled(true)
+    manager.start()
+    defer { manager.stop() }
+
+    pasteboard.clearContents()
+    pasteboard.setString("one", forType: .string)
+    _ = manager.poll()
+    pasteboard.clearContents()
+    pasteboard.setString("two", forType: .string)
+    _ = manager.poll()
+    try propCheck(manager.items.count == 2, "manager expected 2 captured items, got \(manager.items.count)")
+    let idTwo = manager.items[0].id
+    let idOne = manager.items[1].id
+
+    try propCheck(manager.updateText(id: idOne, text: "one-updated"), "manager.updateText failed")
+    try propCheck(manager.items.first(where: { $0.id == idOne })?.text == "one-updated", "manager.items did not reflect updateText")
+
+    let mergedItem = try propUnwrap(manager.mergeItems(ids: [idOne, idTwo], separator: "\n", copyMerged: true), "manager.mergeItems failed")
+    try propCheck(mergedItem.text == "one-updated\ntwo", "manager.mergeItems text mismatch")
+    try propCheck(pasteboard.string(forType: .string) == "one-updated\ntwo", "mergeItems did not copy merged text")
+    try propCheck(pasteboard.types?.contains(ClipboardManager.internalType) == true, "mergeItems must use writeInternalString")
+    // Subsequent poll must ignore our internal write and not create a duplicate
+    try propCheck(manager.poll() == nil, "poll() must not re-capture internal merged pasteboard write")
+    try propCheck(manager.items.count == 3, "internal merged write caused unexpected item count: \(manager.items.count)")
+
+    manager.removeMany(ids: [idOne, idTwo])
+    try propCheck(manager.items.map(\.id) == [mergedItem.id], "manager.removeMany did not prune deleted items cleanly")
+}
+
+@MainActor
+private func testGlobalHotKeyDistinctSignaturesAndMutualConflict() throws {
+    let primary = GlobalHotKey(signature: GlobalHotKey.defaultSignature) {}
+    let clipboard = GlobalHotKey(signature: GlobalHotKey.clipboardSignature) {}
+    defer {
+        primary.close()
+        clipboard.close()
+    }
+    try propCheck(primary.signature != clipboard.signature, "GlobalHotKey signatures must be distinct")
+
+    let keyA = HotKey(code: UInt32(kVK_F11), modifiers: UInt32(controlKey | optionKey | shiftKey), key: "F11")
+    let keyB = HotKey(code: UInt32(kVK_F12), modifiers: UInt32(controlKey | optionKey | shiftKey), key: "F12")
+
+    // Mutual conflict check: clipboard rejects primary's key, primary rejects clipboard's key
+    var clipRejectedPrimary = false
+    do {
+        try clipboard.set(keyA, conflictingHotKey: keyA, conflictingHotKeyTitle: "Global Shortcut", enforceDefaultCommaGuard: false)
+    } catch HotKeyIssue.panelConflict(let title) {
+        clipRejectedPrimary = (title == "Global Shortcut")
+    }
+    try propCheck(clipRejectedPrimary, "Clipboard hotkey must reject primary hotkey conflict")
+
+    var primaryRejectedClip = false
+    do {
+        try primary.set(keyB, conflictingHotKey: keyB, conflictingHotKeyTitle: "Clipboard Hotkey", enforceDefaultCommaGuard: false)
+    } catch HotKeyIssue.panelConflict(let title) {
+        primaryRejectedClip = (title == "Clipboard Hotkey")
+    }
+    try propCheck(primaryRejectedClip, "Primary hotkey must reject clipboard hotkey conflict")
+
+    // Registering distinct shortcuts yields distinct EventHotKeyID signatures
+    try primary.set(keyA, conflictingHotKey: keyB, conflictingHotKeyTitle: "Clipboard Hotkey", enforceDefaultCommaGuard: false)
+    try clipboard.set(keyB, conflictingHotKey: keyA, conflictingHotKeyTitle: "Global Shortcut", enforceDefaultCommaGuard: false)
+    let idA = try propUnwrap(primary.identifier, "primary EventHotKeyID missing")
+    let idB = try propUnwrap(clipboard.identifier, "clipboard EventHotKeyID missing")
+    try propCheck(idA.signature == GlobalHotKey.defaultSignature, "primary signature mismatch")
+    try propCheck(idB.signature == GlobalHotKey.clipboardSignature, "clipboard signature mismatch")
+    try propCheck(idA.signature != idB.signature, "primary and clipboard EventHotKeyID signatures collided")
+
+    // Even when both are suspended (as during Settings shortcut recording), mutual conflict still rejects
+    primary.suspend()
+    clipboard.suspend()
+    var rejectedWhileSuspended = false
+    do {
+        try clipboard.set(keyA, conflictingHotKey: keyA, conflictingHotKeyTitle: "Global Shortcut", enforceDefaultCommaGuard: false)
+    } catch HotKeyIssue.panelConflict {
+        rejectedWhileSuspended = true
+    }
+    try propCheck(rejectedWhileSuspended, "Mutual conflict must still reject while hotkeys are suspended during recording")
+    primary.resume()
+    clipboard.resume()
+}
+
+@MainActor
+private func testAgentStoreSessionActivityIndicators() throws {
+    let dir = try makeTempDirectory("agent-indicators")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let bridge = AgentBridge(
+        agentDbPath: dir.appendingPathComponent("agent.db").path,
+        indexDbPath: dir.appendingPathComponent("index.db").path,
+        agentHomeDir: dir.path,
+        scriptsDir: dir.appendingPathComponent("scripts").path
+    )
+    let store = AgentStore(bridge: bridge, resolveProvider: { _, _ in nil })
+    defer { store.shutdown() }
+
+    try propCheck(store.runningSessionIDs.isEmpty && store.pendingApprovalSessionIDs.isEmpty, "initial indicator sets must be empty")
+
+    // Run 1 starts on existing session sess-1
+    store.registerLiveRun(runID: "run-1", sessionID: "sess-1", makeActive: true)
+    try propCheck(store.runningSessionIDs == ["sess-1"], "sess-1 should be running")
+    try propCheck(store.pendingApprovalSessionIDs.isEmpty, "pendingApprovalSessionIDs should be empty before approval")
+
+    // Run 2 starts without sessionID yet, then receives runStarted with sess-2
+    store.registerLiveRun(runID: "run-2", sessionID: nil, makeActive: false)
+    try propCheck(store.runningSessionIDs == ["sess-1"], "unnamed run must not add empty session ID")
+    store.handleWorkspaceEvent(.runStarted(runID: "run-2", sessionID: "sess-2", mode: "workspace_agent"))
+    try propCheck(store.runningSessionIDs == ["sess-1", "sess-2"], "both sess-1 and sess-2 should be running")
+
+    // Approval required on run-1
+    let approval = AgentApprovalPrompt(
+        approval_id: "appr-1",
+        run_id: "run-1",
+        session_id: "sess-1",
+        tool_call_id: "tc-1",
+        tool_name: "run_shell",
+        risk_level: "L2",
+        title: "Run command",
+        summary: "echo hi",
+        args_json: "{}",
+        diff_preview: nil,
+        command_preview: "echo hi",
+        cwd: nil,
+        requires_terminal_handoff: false,
+        timeout_secs: nil
+    )
+    store.handleWorkspaceEvent(.approvalRequired(prompt: approval))
+    try propCheck(store.pendingApprovalSessionIDs == ["sess-1"], "sess-1 must show pending approval")
+    try propCheck(store.runningSessionIDs == ["sess-1", "sess-2"], "runningSessionIDs must remain intact during approval")
+
+    // Submitting approval clears pendingApprovalSessionIDs while keeping sess-1 running
+    store.submitApproval("allow_once")
+    try propCheck(store.pendingApprovalSessionIDs.isEmpty, "submitApproval must clear pendingApprovalSessionIDs")
+    try propCheck(store.runningSessionIDs == ["sess-1", "sess-2"], "sess-1 stays running after submitApproval")
+
+    // turnDone removes sess-1 from runningSessionIDs
+    store.handleWorkspaceEvent(.turnDone(runID: "run-1", sessionID: "sess-1", answer: "done", citations: [], usage: nil, transient: nil, cancelled: false))
+    try propCheck(store.runningSessionIDs == ["sess-2"], "turnDone must clear sess-1 running badge")
+
+    // error removes sess-2 from runningSessionIDs
+    store.handleWorkspaceEvent(.error(runID: "run-2", sessionID: "sess-2", code: "err", message: "boom"))
+    try propCheck(store.runningSessionIDs.isEmpty, "error must clear sess-2 running badge")
+
+    // shutdown clears any remaining running/approval indicators
+    store.registerLiveRun(runID: "run-3", sessionID: "sess-3", makeActive: true)
+    let approval3 = AgentApprovalPrompt(
+        approval_id: "appr-3",
+        run_id: "run-3",
+        session_id: "sess-3",
+        tool_call_id: "tc-3",
+        tool_name: "write_file",
+        risk_level: "L1",
+        title: "Write file",
+        summary: "foo.txt",
+        args_json: "{}",
+        diff_preview: nil,
+        command_preview: nil,
+        cwd: nil,
+        requires_terminal_handoff: false,
+        timeout_secs: nil
+    )
+    store.handleWorkspaceEvent(.approvalRequired(prompt: approval3))
+    try propCheck(store.runningSessionIDs == ["sess-3"] && store.pendingApprovalSessionIDs == ["sess-3"], "sess-3 should be running and pending approval")
+    store.shutdown()
+    try propCheck(store.runningSessionIDs.isEmpty && store.pendingApprovalSessionIDs.isEmpty, "shutdown must clear all indicator sets")
+}
+
 // MARK: - Entry Point
 
 @main
@@ -3420,6 +3671,15 @@ struct SwiftPropertyRunner {
         }
         try runSuite("Diagnostics Ring Buffer, Redacted FFI Report & Atomic Export") {
             try testDiagnosticsRingBufferAndRedactedExport()
+        }
+        try await runAsyncSuite("ClipboardStore Edit, Merge & Batch Delete + Manager Loop Guard") {
+            try await testClipboardEditingMergeAndBatchDelete()
+        }
+        try runSuite("GlobalHotKey Distinct EventHotKeyID Signatures & Mutual Conflict Rejection") {
+            try testGlobalHotKeyDistinctSignaturesAndMutualConflict()
+        }
+        try runSuite("AgentStore Running & Pending-Approval Sidebar Indicators") {
+            try testAgentStoreSessionActivityIndicators()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

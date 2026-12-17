@@ -134,6 +134,8 @@ final class AgentStore: ObservableObject {
     @Published var activeSkillSlug: String?
 
     @Published private(set) var activeRunID: String?
+    @Published private(set) var runningSessionIDs: Set<String> = []
+    @Published private(set) var pendingApprovalSessionIDs: Set<String> = []
     @Published private(set) var streamingText = ""
     @Published private(set) var streamingThinking = ""
     @Published private(set) var liveTools: [LiveToolActivity] = []
@@ -316,6 +318,35 @@ final class AgentStore: ObservableObject {
         }
     }
 
+    private func syncSessionActivityIndicators() {
+        var nextRunning = Set<String>()
+        var nextPendingApproval = Set<String>()
+        for run in runsByID.values {
+            guard let sid = run.sessionID, !sid.isEmpty else { continue }
+            nextRunning.insert(sid)
+            if run.pendingApproval != nil {
+                nextPendingApproval.insert(sid)
+            }
+        }
+        if runningSessionIDs != nextRunning {
+            runningSessionIDs = nextRunning
+        }
+        if pendingApprovalSessionIDs != nextPendingApproval {
+            pendingApprovalSessionIDs = nextPendingApproval
+        }
+    }
+
+    func registerLiveRun(runID: String, sessionID: String?, makeActive: Bool = true) {
+        runsByID[runID] = LiveRunState(runID: runID, sessionID: sessionID)
+        if makeActive {
+            activeRunID = runID
+            if let sessionID, !sessionID.isEmpty {
+                activeSessionID = sessionID
+            }
+        }
+        syncSessionActivityIndicators()
+    }
+
     private func syncVisibleLiveState(forSessionID sessionID: String?) {
         flushPendingDeltas()
         if let sid = sessionID,
@@ -358,6 +389,7 @@ final class AgentStore: ObservableObject {
         if let rid = activeRunID, let run = runsByID[rid], run.sessionID == nil {
             bridge.cancelRun(rid)
             runsByID.removeValue(forKey: rid)
+            syncSessionActivityIndicators()
         }
         activeSessionID = nil
         activeRunID = nil
@@ -532,8 +564,7 @@ final class AgentStore: ObservableObject {
                     self?.handleWorkspaceEvent(event)
                 }
             }
-            runsByID[runID] = LiveRunState(runID: runID, sessionID: activeSessionID)
-            activeRunID = runID
+            registerLiveRun(runID: runID, sessionID: activeSessionID, makeActive: true)
         } catch {
             errorBanner = error.localizedDescription
         }
@@ -607,6 +638,7 @@ final class AgentStore: ObservableObject {
         guard let prompt = pendingApproval else { return }
         pendingApproval = nil
         runsByID[prompt.run_id]?.pendingApproval = nil
+        syncSessionActivityIndicators()
         terminalHandoffCopied = false
         _ = bridge.submitApproval(runID: prompt.run_id, approvalID: prompt.approval_id, decision: decision, note: note)
     }
@@ -632,13 +664,14 @@ final class AgentStore: ObservableObject {
             bridge.cancelRun(rid)
         }
         runsByID.removeAll()
+        syncSessionActivityIndicators()
         cancelActiveRun()
         bridge.close()
     }
 
     // MARK: - Event Handling
 
-    private func handleQuickOrEscalatedEvent(_ event: AgentEventPayload) {
+    func handleQuickOrEscalatedEvent(_ event: AgentEventPayload) {
         // Once escalated to window, hand off all subsequent events cleanly to workspace handler.
         if quickRunID == nil {
             handleWorkspaceEvent(event)
@@ -652,6 +685,7 @@ final class AgentStore: ObservableObject {
             quickRunID = nil
             clearQuickCallbacks()
             runsByID[runID] = LiveRunState(runID: runID, sessionID: sessionID)
+            syncSessionActivityIndicators()
             activeRunID = runID
             activeSessionID = sessionID
             streamingText = ""
@@ -691,13 +725,14 @@ final class AgentStore: ObservableObject {
         }
     }
 
-    private func handleWorkspaceEvent(_ event: AgentEventPayload) {
+    func handleWorkspaceEvent(_ event: AgentEventPayload) {
         switch event {
         case .runStarted(let runID, let sid, _):
             guard var run = runsByID[runID] else { return }
             if let sid {
                 run.sessionID = sid
                 runsByID[runID] = run
+                syncSessionActivityIndicators()
                 if runID == activeRunID {
                     activeSessionID = sid
                 }
@@ -705,8 +740,10 @@ final class AgentStore: ObservableObject {
             }
         case .textDelta(let runID, let sid, let delta):
             guard var run = runsByID[runID] else { return }
+            var sessionAssigned = false
             if let sid, run.sessionID == nil {
                 run.sessionID = sid
+                sessionAssigned = true
                 if runID == activeRunID && activeSessionID == nil {
                     activeSessionID = sid
                 }
@@ -718,6 +755,9 @@ final class AgentStore: ObservableObject {
             } else {
                 run.streamingText += delta
                 runsByID[runID] = run
+            }
+            if sessionAssigned {
+                syncSessionActivityIndicators()
             }
         case .thinkingDelta(let runID, _, let delta):
             guard var run = runsByID[runID] else { return }
@@ -758,8 +798,12 @@ final class AgentStore: ObservableObject {
             }
         case .approvalRequired(let prompt):
             guard var run = runsByID[prompt.run_id] else { return }
+            if run.sessionID == nil, !prompt.session_id.isEmpty {
+                run.sessionID = prompt.session_id
+            }
             run.pendingApproval = prompt
             runsByID[prompt.run_id] = run
+            syncSessionActivityIndicators()
             if prompt.run_id == activeRunID {
                 pendingApproval = prompt
                 terminalHandoffCopied = false
@@ -816,6 +860,7 @@ final class AgentStore: ObservableObject {
             }
         case .turnDone(let runID, let sid, _, _, _, _, _):
             guard let finished = runsByID.removeValue(forKey: runID) else { return }
+            syncSessionActivityIndicators()
             let targetSID = sid ?? finished.sessionID
             if runID == activeRunID {
                 flushPendingDeltas()
@@ -833,6 +878,7 @@ final class AgentStore: ObservableObject {
             loadSessions()
         case .error(let runID, let sid, _, let message):
             guard let failed = runsByID.removeValue(forKey: runID) else { return }
+            syncSessionActivityIndicators()
             let targetSID = sid ?? failed.sessionID
             if runID == activeRunID {
                 flushPendingDeltas()

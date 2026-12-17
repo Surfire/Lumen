@@ -231,6 +231,8 @@ struct LauncherSettings: View {
     let chooseQuicklinkFolder: (@escaping (URL) -> Void) -> Void
     let recordShortcut: (NSEvent) -> Void
     let disableShortcut: () -> Void
+    var recordClipboardShortcut: (NSEvent) -> Void = { _ in }
+    var clearClipboardShortcut: () -> Void = {}
     var onShortcutRecordingChanged: (Bool) -> Void = { _ in }
     let chooseDirectories: (ScopeFolders) -> Void
     let chooseDiagnosticFile: () -> Void
@@ -837,7 +839,14 @@ struct LauncherSettings: View {
         }
 
         LumenSettingsCard(title: model.t("剪贴板历史", "Clipboard History"), icon: "clipboard", helpID: "help.clipboard_privacy") {
-            ClipboardSettingsView(clipboard: clipboard, chinese: model.zh)
+            ClipboardSettingsView(
+                model: model,
+                clipboard: clipboard,
+                chinese: model.zh,
+                recordShortcut: recordClipboardShortcut,
+                clearShortcut: clearClipboardShortcut,
+                onShortcutRecordingChanged: onShortcutRecordingChanged
+            )
         }
         .settingsSearchAnchor("settings-sec-clipboard", highlighted: highlightedAnchorID)
         .onAppear { clipboard.loadHistory() }
@@ -2342,7 +2351,7 @@ private extension IndexWork {
 }
 
 @MainActor
-private extension HotKeyIssue {
+extension HotKeyIssue {
     func title(_ model: Launcher) -> String {
         switch self {
         case .invalid: return model.t("请将 ⌘、⌃ 或 ⌥ 与字母、数字、符号或空格组合。",
@@ -2352,8 +2361,8 @@ private extension HotKeyIssue {
         case .app: return model.t("⌘, 用于打开 Lumen 设置。请选择其他快捷键。",
                                   "⌘, opens Lumen Settings. Choose a different shortcut.")
         case .panelConflict(let actionName):
-            return model.t("此快捷键已用于面板内「\(actionName)」。请选择其他快捷键或先修改该面板快捷键。",
-                           "This shortcut is already used by “\(actionName)”. Choose another or rebind that action first.")
+            return model.t("此快捷键已用于「\(actionName)」。请选择其他快捷键或先修改该快捷键。",
+                           "This shortcut is already used by “\(actionName)”. Choose another or rebind it first.")
         case .occupied: return model.t("此快捷键已被注册。请录制其他组合。",
                                        "This shortcut is already registered. Choose another combination.")
         case .registration(let status):

@@ -230,8 +230,6 @@ impl AgentWindow {
             "turn_done" | "error" => {
                 if let Some(id) = run_id {
                     self.inner.active_runs.borrow_mut().remove(id);
-                } else {
-                    self.inner.active_runs.borrow_mut().clear();
                 }
             }
             _ => {}
@@ -890,5 +888,79 @@ mod tests {
         win.close_and_destroy();
         assert!(!win.has_active_run());
         assert!(!win.is_ready());
+    }
+
+    #[test]
+    fn empty_run_id_error_preserves_other_active_runs() {
+        let win = AgentWindow::new();
+        win.note_agent_event(
+            &serde_json::json!({
+                "type": "run_started",
+                "run_id": "run-1",
+                "session_id": "sess-1",
+                "mode": "workspace_agent"
+            })
+            .to_string(),
+        );
+        win.note_agent_event(
+            &serde_json::json!({
+                "type": "run_started",
+                "run_id": "run-2",
+                "session_id": "sess-2",
+                "mode": "workspace_agent"
+            })
+            .to_string(),
+        );
+        assert!(win.has_active_run());
+        assert!(!win.should_suspend_on_hide());
+
+        // An error with an empty or missing run_id (e.g. no_provider / start_failed)
+        // must NOT strip existing active runs from tracking.
+        for err_ev in [
+            serde_json::json!({
+                "type": "error",
+                "run_id": "",
+                "code": "no_provider",
+                "message": "Configure an AI provider first"
+            }),
+            serde_json::json!({
+                "type": "error",
+                "code": "start_failed",
+                "message": "Failed to launch new run"
+            }),
+        ] {
+            let action = win.note_agent_event(&err_ev.to_string());
+            assert!(!action.requires_foreground_approval);
+            assert!(win.has_active_run());
+            assert!(!win.should_suspend_on_hide());
+        }
+
+        // Finishing run-2 removes only run-2; run-1 still keeps active_runs non-empty.
+        win.note_agent_event(
+            &serde_json::json!({
+                "type": "turn_done",
+                "run_id": "run-2",
+                "session_id": "sess-2",
+                "answer": "done",
+                "cancelled": false
+            })
+            .to_string(),
+        );
+        assert!(win.has_active_run());
+        assert!(!win.should_suspend_on_hide());
+
+        // Finishing run-1 finally empties active_runs and re-enables idle suspend.
+        win.note_agent_event(
+            &serde_json::json!({
+                "type": "error",
+                "run_id": "run-1",
+                "session_id": "sess-1",
+                "code": "cancelled",
+                "message": "Cancelled"
+            })
+            .to_string(),
+        );
+        assert!(!win.has_active_run());
+        assert!(win.should_suspend_on_hide());
     }
 }

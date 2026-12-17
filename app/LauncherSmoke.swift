@@ -1290,6 +1290,10 @@ final class LauncherSmoke {
         }
         try type("", into: app)
         try type("cb ", into: app)
+        for filter in ["图片", "IMAGE"] {
+            try check(ClipboardItem.filtered([fileClip, jpegClip], for: filter) == [jpegClip],
+                      "image filtering should include captured images only")
+        }
         try await until("clipboard rich clips loaded into cb rows") {
             app.commands.clipboardRows.contains { $0.id == jpegClip.id } &&
                 app.commands.clipboardRows.contains { $0.id == fileClip.id } &&

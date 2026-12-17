@@ -305,6 +305,9 @@ struct ClipboardItem: Identifiable, Equatable, Sendable {
     static func filtered(_ items: [ClipboardItem], for query: String) -> [ClipboardItem] {
         guard !query.isEmpty else { return items }
         let folded = fold(query)
+        if ["图片", "image"].contains(folded.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            return items.filter(\.isImage)
+        }
         guard !folded.isEmpty else { return [] }
         let needleBytes = Array(folded.utf8)
         let (needLow, needHigh, needNonAscii) = SearchField.presenceMask(needleBytes)

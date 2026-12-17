@@ -688,6 +688,15 @@ impl ClipboardHistoryStore {
             return Vec::new();
         }
         let needle = query.trim().to_lowercase();
+        if matches!(needle.as_str(), "图片" | "image") {
+            return self
+                .items
+                .iter()
+                .filter(|item| item.kind == "image")
+                .take(limit)
+                .map(ClipboardHistoryItem::to_view)
+                .collect();
+        }
         if needle.is_empty() {
             return self
                 .items
@@ -2776,6 +2785,9 @@ mod tests {
         assert_eq!(fs::read(&file_a).unwrap(), png_a);
         assert_eq!(store.get_item(&item_a.id).unwrap().id, item_a.id);
 
+        for query in ["图片", "IMAGE"] {
+            assert_eq!(store.search(query, 10)[0].id, item_a.id);
+        }
         let view_a = item_a.to_view();
         assert_eq!(view_a.kind, "image");
         assert_eq!(view_a.image_data_uri, thumb_a);

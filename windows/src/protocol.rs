@@ -86,6 +86,11 @@ pub enum UiToHost {
         modifiers: u32,
         vk: u32,
     },
+    #[serde(rename = "set_clipboard_hotkey")]
+    SetClipboardHotKey {
+        modifiers: u32,
+        vk: u32,
+    },
     #[serde(rename = "set_hotkey_recording")]
     SetHotKeyRecording {
         active: bool,
@@ -1103,6 +1108,7 @@ pub struct SettingsSnapshot {
     pub default_file_action: DefaultFileAction,
     pub hotkey_status: Option<HotKeyStatusView>,
     pub hotkey_modifiers: u32,
+    pub clipboard_hotkey: Option<String>,
     pub hotkey_vk: u32,
     #[serde(default)]
     pub hotkey_recording: bool,
@@ -1186,6 +1192,7 @@ impl Default for SettingsSnapshot {
             default_file_action: DefaultFileAction::default(),
             hotkey_status: None,
             hotkey_modifiers: 0,
+            clipboard_hotkey: None,
             hotkey_vk: 0,
             hotkey_recording: false,
             folder_aliases: BTreeMap::new(),
@@ -1780,6 +1787,7 @@ mod tests {
                 conflict: None,
             }),
             hotkey_modifiers: 0x0001,
+            clipboard_hotkey: None,
             hotkey_vk: 0x20,
             hotkey_recording: false,
             folder_aliases: BTreeMap::from([(
@@ -2386,6 +2394,7 @@ mod tests {
                 UiToHost::SetDefaultFileAction { .. } => "set_default_file_action",
                 UiToHost::SetFolderAlias { .. } => "set_folder_alias",
                 UiToHost::RemoveFolderAlias { .. } => "remove_folder_alias",
+                UiToHost::SetClipboardHotKey { .. } => "set_clipboard_hotkey",
                 UiToHost::SetHotKey { .. } => "set_hotkey",
                 UiToHost::SetHotKeyRecording { .. } => "set_hotkey_recording",
                 UiToHost::SetPanelKeybindingRecording { .. } => "set_panel_keybinding_recording",

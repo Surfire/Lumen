@@ -95,6 +95,7 @@ const TRAY_NIN_SELECT: u32 = 0x0400;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 
+const CLIPBOARD_HOTKEY_ID: i32 = 0x4C56;
 const HOTKEY_ID: i32 = 0x4C55;
 const DEVICE_CHANGE_TIMER_ID: usize = 0x4C56;
 const DEVICE_CHANGE_DEBOUNCE_MS: u32 = 450;
@@ -818,6 +819,7 @@ pub(super) struct ShellRuntime {
     pub(super) agent_tx: Sender<AgentUiMsg>,
     pub(super) active_quick_agent_run: RefCell<Option<(Arc<lumen::agent::AgentRuntime>, String)>>,
     pub(super) tray: RefCell<TrayController>,
+    clipboard_hotkey: RefCell<Option<HotKeyRegistration>>,
     pub(super) hotkey: RefCell<Option<HotKeyRegistration>>,
     pub(super) hotkey_recorder: RefCell<Option<WinTapRecorderGuard>>,
     pub(super) window_controller: RefCell<WindowController>,
@@ -921,6 +923,7 @@ impl ShellRuntime {
         if active {
             // Pause active wake hotkey while recording so tapping the current shortcut does not
             // toggle the launcher mid-recording, and arm low-level capture for standalone Win taps.
+            *self.clipboard_hotkey.borrow_mut() = None;
             *self.hotkey.borrow_mut() = None;
             *self.hotkey_recorder.borrow_mut() = None;
             if let Ok(guard) = WinTapRecorderGuard::install(hwnd, WM_APP_WIN_TAP_RECORDED) {
@@ -938,6 +941,7 @@ impl ShellRuntime {
     fn set_panel_keybinding_recording(self: &Rc<Self>, active: bool) {
         if active {
             // Pause active wake hotkey while recording an in-panel shortcut (no Win-tap hook needed).
+            *self.clipboard_hotkey.borrow_mut() = None;
             *self.hotkey.borrow_mut() = None;
             return;
         }
@@ -957,6 +961,7 @@ impl ShellRuntime {
         let prev_cfg = self.last_active_hotkey.get();
         // Drop any active recorder guard and previous registration before binding the new shortcut.
         *self.hotkey_recorder.borrow_mut() = None;
+        *self.clipboard_hotkey.borrow_mut() = None;
         *self.hotkey.borrow_mut() = None;
         let reg = HotKeyRegistration::register_with_win_tap(
             Some(hwnd),
@@ -964,6 +969,14 @@ impl ShellRuntime {
             config,
             WM_APP_WIN_TAP_HOTKEY,
         );
+        let clipboard_key = self.core.borrow().settings().clipboard_hotkey;
+        if let Some(key) = clipboard_key {
+            let binding = HotKeyRegistration::register(Some(hwnd), CLIPBOARD_HOTKEY_ID, key);
+            if let Some(error) = binding.status().conflict.clone() {
+                self.send_toast(error, true);
+            }
+            *self.clipboard_hotkey.borrow_mut() = Some(binding);
+        }
         let mut status = reg.status().clone();
         if !status.active {
             if self.core.borrow().is_zh()
@@ -3095,6 +3108,7 @@ impl ShellRuntime {
         if let Some(mut rec) = self.hotkey_recorder.borrow_mut().take() {
             rec.uninstall();
         }
+        self.clipboard_hotkey.borrow_mut().take();
         if let Some(mut hk) = self.hotkey.borrow_mut().take() {
             hk.unregister();
         }
@@ -3240,6 +3254,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         agent_tx,
         active_quick_agent_run: RefCell::new(None),
         tray: RefCell::new(TrayController::new()),
+        clipboard_hotkey: RefCell::new(None),
         hotkey: RefCell::new(None),
         hotkey_recorder: RefCell::new(None),
         window_controller: RefCell::new(WindowController::new()),
@@ -3540,6 +3555,17 @@ fn handle_main_message(
         WM_HOTKEY => {
             if wparam.0 == HOTKEY_ID as usize {
                 runtime.toggle_panel();
+            } else if wparam.0 == CLIPBOARD_HOTKEY_ID as usize {
+                let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+                if visible && runtime.core.borrow().is_clipboard_panel_mode() {
+                    runtime.hide_panel();
+                } else {
+                    if !visible {
+                        runtime.show_panel();
+                    }
+                    let effects = runtime.core.borrow_mut().open_clipboard_history();
+                    runtime.execute_effects(effects);
+                }
             }
             LRESULT(0)
         }

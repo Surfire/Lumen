@@ -999,7 +999,14 @@ impl HostCore {
         vec![self.state_update_effect(), HostEffect::ResizePanel]
     }
 
-    /// Computes logical `(width, height)` for the current launcher panel state.
+    pub fn open_clipboard_history(&mut self) -> Vec<HostEffect> {
+        self.dismiss_transient_state();
+        self.mode = Some("clipboard".into());
+        self.refresh_results();
+        self.pending_force_query_sync.store(true, Ordering::Release);
+        vec![self.state_update_effect(), HostEffect::ResizePanel]
+    }
+
     pub fn is_clipboard_panel_mode(&self) -> bool {
         self.active_dialog.is_none()
             && (self.mode.as_deref() == Some("clipboard")
@@ -1019,6 +1026,7 @@ impl HostCore {
             && matches!(self.overlay, OverlayState::None)
     }
 
+    /// Computes logical `(width, height)` for the current launcher panel state.
     pub fn current_logical_size(&self) -> (i32, i32) {
         let has_banner = self.file_dialog_banner().is_some();
         let empty_query = self.query.trim().is_empty() && self.scope_stack.is_empty();
@@ -1389,6 +1397,10 @@ impl HostCore {
             default_file_action: self.settings.default_file_action,
             hotkey_status: Some(HotKeyStatusView::from(&self.hotkey_status)),
             hotkey_modifiers: self.settings.hotkey.modifiers,
+            clipboard_hotkey: self
+                .settings
+                .clipboard_hotkey
+                .map(|key| key.format_shortcut()),
             hotkey_vk: self.settings.hotkey.vk,
             hotkey_recording: self.hotkey_recording,
             folder_aliases: self

@@ -69,6 +69,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if self.searchPresented && self.panel.isKeyWindow { self.dismissSearch() }
         else { self.showSearch() }
     }
+    private(set) lazy var clipboardHotKey = GlobalHotKey(signature: 0x4c436c70) { [weak self] in
+        self?.toggleClipboardHistory()
+    }
+    private var browsingHistory = false
+    private var pasteActivation: AnyCancellable?
     private var statusItem: NSStatusItem?
     private var statusSymbol: String?
     private(set) var statusMenu: NSMenu?
@@ -538,6 +543,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem?.button?.imagePosition = .imageLeading
         loadShortcut()
+        if let data = defaults?.data(forKey: "clipboard.shortcut"),
+           let key = try? JSONDecoder().decode(HotKey.self, from: data) {
+            configureClipboardShortcut { key }
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -885,10 +894,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         imageSearch.stop(refreshStatus: false)
         externalVolumes.stop()
         globalHotKey.close()
+        clipboardHotKey.close()
         model.close()
     }
 
     @objc func showSearch() {
+        pasteActivation = nil
         let firstShow = !searchPresented
         let frontmostSnapshot: FrontmostAppSnapshot?
         let shouldCaptureSelection: Bool
@@ -927,7 +938,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         (panel.contentView as? SearchBackdrop)?.refreshTransparency()
         geometryController.present(panel, firstShow: firstShow, instant: isSmokeRun)
         focusSearch()
-        if firstShow {
+        if firstShow && !browsingHistory {
             scheduleAsyncContextProbe(
                 frontmost: frontmostSnapshot,
                 shouldCaptureSelection: shouldCaptureSelection,
@@ -1161,11 +1172,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         return false
     }
 
-    @objc func dismissSearch() {
+    @objc func dismissSearch() { dismissPanel(forPaste: false) }
+
+    private func dismissPanel(forPaste: Bool) {
         guard searchPresented else { return }
         geometryController.flushPendingSaveIfNeeded(for: panel, isPresented: searchPresented)
         searchPresentationGeneration &+= 1
         let dismissGeneration = searchPresentationGeneration
+        browsingHistory = false
         searchPresented = false
         model.setSearchPresented(false)
         windowManagement.issue = nil
@@ -1195,7 +1209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let allowDeactivate = !isSmokeRun
         geometryController.dismiss(
             panel,
-            instant: isSmokeRun,
+            instant: forPaste || isSmokeRun,
             isStillDismissed: { [weak self] in
                 guard let self else { return false }
                 return !self.searchPresented && self.searchPresentationGeneration == dismissGeneration
@@ -1248,13 +1262,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             commands.closeDefinition()
         }
         let inDirectoryScope = model.activeScopedDirectory != nil
-        let routed = CommandRouter.resolve(
-            raw: text,
-            literalCommand: literalCommand,
-            inDirectoryScope: inDirectoryScope,
-            activeContext: model.activeContext,
-            catalog: catalog
-        )
+        let routed = browsingHistory
+            ? CommandRouter.Resolution(command: .clipboard(text), translationCommand: nil, preservesDirectoryScope: false)
+            : CommandRouter.resolve(
+                raw: text,
+                literalCommand: literalCommand,
+                inDirectoryScope: inDirectoryScope,
+                activeContext: model.activeContext,
+                catalog: catalog
+            )
         let next = routed.command
         let translationCommand = routed.translationCommand
         if priorRaw != text || previousCommand != next {
@@ -1723,20 +1739,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
     private func copyClipboardItem(_ id: Int64) {
         guard searchPresented, commands.isClipboardCommand, commands.clipboardSelection == id else { return }
         if clipboard.copy(id: id) {
-            dismissSearch()
-            pasteIntoPreviousAppIfPermitted()
+            dismissAndPaste(promptForAccess: true)
         }
     }
 
-    private func pasteIntoPreviousAppIfPermitted() {
+    private func dismissAndPaste(promptForAccess: Bool = false) {
+        let pid = lastFrontmostSnapshot?.pid
+        dismissPanel(forPaste: true)
         #if LUMEN_SMOKE
         if let smoke {
             smoke.pasteIntoPreviousAppCount += 1
             return
         }
         #endif
-        guard AXIsProcessTrusted() else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) {
+        guard let pid, let target = NSRunningApplication(processIdentifier: pid) else { return }
+        guard AXIsProcessTrusted() else {
+            if promptForAccess { _ = WindowManagement.promptSystemAccessibilityTrust() }
+            return
+        }
+        let board = targetPasteboard
+        let change = board.changeCount
+        func paste() {
+            guard target.isActive, board.changeCount == change else { return }
             guard let source = CGEventSource(stateID: .combinedSessionState),
                   let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
                   let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
@@ -1744,15 +1768,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             }
             down.flags = .maskCommand
             up.flags = .maskCommand
-            down.post(tap: .cgAnnotatedSessionEventTap)
-            up.post(tap: .cgAnnotatedSessionEventTap)
+            down.postToPid(pid)
+            up.postToPid(pid)
         }
+        if target.isActive { paste(); return }
+        pasteActivation = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .first()
+            .sink { _ in paste() }
+        if !target.activate() { pasteActivation = nil }
     }
 
     private func showClipboardActions() {
         guard let clip = commands.selectedClipboardItem else { return }
         var items: [ContextActions.Item] = [
-            .init(id: "copy-clip", title: model.t("复制", "Copy"), symbol: "doc.on.doc") { [weak self] in
+            .init(id: "copy-clip", title: model.t("粘贴", "Paste"), symbol: "doc.on.doc") { [weak self] in
                 self?.copyClipboardItem(clip.id)
             },
             .init(id: "pin-clip", title: clip.pinned ? model.t("取消固定", "Unpin") : model.t("固定", "Pin"),
@@ -2161,8 +2190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             let expanded = model.snippets.expand(snippet, liveClipboardText: clipboard.currentPasteboardPreviewText())
             if ClipboardManager.writeInternalString(expanded, to: targetPasteboard) {
                 model.snippets.noteUsed(snippet.id)
-                dismissSearch()
-                pasteIntoPreviousAppIfPermitted()
+                dismissAndPaste()
             } else {
                 model.openingFailed()
             }
@@ -3302,6 +3330,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 chooseImageProjector: { [weak self] in self?.chooseImageResource(folder: false) },
                 chooseQuicklinkFolder: { [weak self] in self?.chooseQuicklinkFolder($0) },
                 recordShortcut: { [weak self] in self?.recordShortcut($0) },
+                recordClipboardShortcut: { [weak self] event in
+                    self?.configureClipboardShortcut { try HotKey(event: event) }
+                },
+                disableClipboardShortcut: { [weak self] in
+                    self?.clipboardHotKey.disable()
+                    self?.model.clipboardHotKey = nil
+                    self?.model.clipboardShortcutIssue = nil
+                    self?.defaults?.removeObject(forKey: "clipboard.shortcut")
+                },
                 disableShortcut: { [weak self] in self?.disableShortcut() },
                 onShortcutRecordingChanged: { [weak self] active in self?.setShortcutRecording(active) },
                 chooseDirectories: { [weak self] in self?.chooseSettingsDirectories($0) },
@@ -3439,6 +3476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             settings.makeFirstResponder(nil)
             activeShortcutRecorders = 0
             globalHotKey.resume()
+            clipboardHotKey.resume()
             settingsSession.pendingSnippetContent = nil
             translation.endSettingsSession()
             model.clearFileDiagnosis()
@@ -3478,8 +3516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             return false
         }
         translation.noteCopied()
-        dismissSearch()
-        pasteIntoPreviousAppIfPermitted()
+        dismissAndPaste()
         return true
     }
 
@@ -3487,10 +3524,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         if active {
             activeShortcutRecorders += 1
             globalHotKey.suspend()
+            clipboardHotKey.suspend()
         } else {
             activeShortcutRecorders = max(0, activeShortcutRecorders - 1)
             if activeShortcutRecorders == 0 {
                 globalHotKey.resume()
+                clipboardHotKey.resume()
             }
         }
     }
@@ -3509,6 +3548,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         guard state.mode == .search, case .file(let hit) = model.selectedResult else { return false }
         togglePreview(hit, native: true, allowCloudDownload: true)
         return true
+    }
+
+    func configureClipboardShortcut(_ makeKey: () throws -> HotKey) {
+        do {
+            let key = try makeKey()
+            let conflict = model.keybindings.checkGlobalHotKeyConflict(key.label)
+            try clipboardHotKey.set(key, panelConflictAction: conflict,
+                                    panelConflictTitle: conflict?.title(model), enforceDefaultCommaGuard: false)
+            model.clipboardHotKey = key
+            model.clipboardShortcutIssue = nil
+            defaults?.set(try JSONEncoder().encode(key), forKey: "clipboard.shortcut")
+        } catch {
+            model.clipboardShortcutIssue = error as? HotKeyIssue
+        }
+    }
+
+    func toggleClipboardHistory() {
+        if searchPresented && panel.isKeyWindow && commands.isClipboardCommand {
+            dismissSearch()
+            return
+        }
+        browsingHistory = true
+        showSearch()
+        model.clearDirectoryScope()
+        model.clearFileDialogContext()
+        model.setActiveContext(nil)
+        setSearchFieldAndRoute("")
     }
 
     func recordShortcut(_ event: NSEvent) {

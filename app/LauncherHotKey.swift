@@ -214,12 +214,15 @@ final class GlobalHotKey {
     private var serial: UInt32 = 0
     private var suspended = false
     private(set) var shortcut: HotKey?
-    private static let signature: OSType = 0x4c756d6e // Lumn
+    private let signature: OSType
     var identifier: EventHotKeyID? {
-        shortcut.map { _ in EventHotKeyID(signature: Self.signature, id: serial) }
+        shortcut.map { _ in EventHotKeyID(signature: signature, id: serial) }
     }
 
-    init(action: @escaping () -> Void) { self.action = action }
+    init(signature: OSType = 0x4c756d6e, action: @escaping () -> Void) {
+        self.signature = signature
+        self.action = action
+    }
 
     func set(
         _ shortcut: HotKey,
@@ -240,7 +243,7 @@ final class GlobalHotKey {
         // Keep the working binding until the OS accepts its replacement.
         let next = serial &+ 1
         var candidate: EventHotKeyRef?
-        let identifier = EventHotKeyID(signature: Self.signature, id: next)
+        let identifier = EventHotKeyID(signature: signature, id: next)
         var status = RegisterEventHotKey(shortcut.code, shortcut.modifiers, identifier,
                                          GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &candidate)
         if status == eventHotKeyExistsErr, shortcut.hasDisabledSystemSymbolicEntry() {

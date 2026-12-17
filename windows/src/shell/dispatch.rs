@@ -145,13 +145,34 @@ impl HostCore {
                 }));
                 effects
             }
-            UiToHost::SetHotKey { modifiers, vk } => {
+            UiToHost::SetHotKey { modifiers, vk }
+            | UiToHost::SetClipboardHotKey { modifiers, vk } => {
+                let clipboard = matches!(msg, UiToHost::SetClipboardHotKey { .. });
+                if clipboard && vk == 0 {
+                    self.settings_mut().clipboard_hotkey = None;
+                    let mut effects = self.persist_settings();
+                    effects.push(HostEffect::RebindHotKey(self.settings.hotkey));
+                    effects.push(self.settings_snapshot_effect());
+                    return effects;
+                }
                 let clean_mods = modifiers & 0x000F;
                 let candidate = HotKeyConfig {
                     modifiers: clean_mods,
                     vk,
                 };
-                if !candidate.is_valid() {
+                if (clipboard && candidate == self.settings.hotkey)
+                    || (!clipboard && Some(candidate) == self.settings.clipboard_hotkey)
+                {
+                    return vec![
+                        toast_error(if self.is_zh() {
+                            "全局快捷键已占用"
+                        } else {
+                            "Global shortcut already assigned"
+                        }),
+                        self.settings_snapshot_effect(),
+                    ];
+                }
+                if !candidate.is_valid() || (clipboard && candidate.is_standalone_win_key()) {
                     let msg = if self.is_zh() {
                         "快捷键无效，请使用组合键、单按 Win / RWin 键或功能键"
                     } else {
@@ -183,6 +204,13 @@ impl HostCore {
                 }
                 self.hotkey_recording = false;
                 self.pending_keybinding_conflict = None;
+                if clipboard {
+                    self.settings_mut().clipboard_hotkey = Some(candidate);
+                    let mut effects = self.persist_settings();
+                    effects.push(HostEffect::RebindHotKey(self.settings.hotkey));
+                    effects.push(self.settings_snapshot_effect());
+                    return effects;
+                }
                 self.settings_mut().hotkey = candidate;
                 self.hotkey_status = HotKeyStatus {
                     active: false,
@@ -1386,6 +1414,9 @@ impl HostCore {
     }
 
     pub(super) fn build_schedule_async_search_effect(&self, generation: u64) -> Option<HostEffect> {
+        if self.is_clipboard_panel_mode() {
+            return None;
+        }
         let state = QueryState {
             query: self.query.clone(),
             scope_stack: self.scope_stack.clone(),

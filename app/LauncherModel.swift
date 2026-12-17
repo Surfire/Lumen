@@ -186,6 +186,8 @@ final class Launcher: ObservableObject {
     @Published private(set) var searchNotice: LauncherNotice?
     @Published private(set) var canSearchFlag = false
     @Published var hotKey: HotKey?
+    @Published var clipboardHotKey: HotKey?
+    @Published var clipboardShortcutIssue: HotKeyIssue?
     @Published var hotKeyIssue: HotKeyIssue?
     let localeState: LumenLocaleState
     @Published var language: String {

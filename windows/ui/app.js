@@ -3918,6 +3918,7 @@
     state.scopeStack = nextScopeStack;
     state.results = nextResults;
     state.panelMode = msg.panel_mode || "search";
+    if (forceSync) state.directClipboard = state.panelMode === "clipboard" && q === "";
     state.clipboardItems = Array.isArray(msg.clipboard_items) ? msg.clipboard_items : [];
     state.showOnboarding = Boolean(msg.show_onboarding);
     state.searchDiagnostic =
@@ -4196,7 +4197,7 @@
       type: "query_changed",
       query,
       scope_stack: state.scopeStack,
-      mode: null,
+      mode: state.directClipboard ? "clipboard" : null,
       query_gen: clientQueryGen,
     });
   }

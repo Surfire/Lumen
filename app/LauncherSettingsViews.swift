@@ -230,6 +230,8 @@ struct LauncherSettings: View {
     let chooseImageProjector: () -> Void
     let chooseQuicklinkFolder: (@escaping (URL) -> Void) -> Void
     let recordShortcut: (NSEvent) -> Void
+    let recordClipboardShortcut: (NSEvent) -> Void
+    let disableClipboardShortcut: () -> Void
     let disableShortcut: () -> Void
     var onShortcutRecordingChanged: (Bool) -> Void = { _ in }
     let chooseDirectories: (ScopeFolders) -> Void
@@ -917,6 +919,22 @@ struct LauncherSettings: View {
                         .buttonStyle(LumenSecondaryButtonStyle())
                         .fixedSize()
                         .disabled(model.hotKey == nil && model.hotKeyIssue == nil)
+                }
+                wellKicker(model.t("剪贴板历史快捷键", "Clipboard History Shortcut"))
+                HStack(spacing: 6) {
+                    if let key = model.clipboardHotKey {
+                        ShortcutKeycaps(label: key.label)
+                    } else {
+                        Text(model.t("未设置", "Off"))
+                    }
+                    Spacer(minLength: 4)
+                    ShortcutControl(model: model, record: recordClipboardShortcut, onRecordingChanged: onShortcutRecordingChanged)
+                    Button(model.t("停用", "Disable"), action: disableClipboardShortcut)
+                        .buttonStyle(LumenSecondaryButtonStyle())
+                        .disabled(model.clipboardHotKey == nil && model.clipboardShortcutIssue == nil)
+                }
+                if let issue = model.clipboardShortcutIssue {
+                    Label(issue.title(model), systemImage: "exclamationmark.circle")
                 }
             }
         }

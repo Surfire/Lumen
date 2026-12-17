@@ -1069,3 +1069,13 @@ test("settings.js renders Advanced Filename Exclusions, updates rule badge, and 
   assert.deepEqual(applied.scope.filename_deny_extensions, ["meta", "byte"]);
   assert.deepEqual(applied.scope.filename_deny_folders, ["generated-cache", "Temp"]);
 });
+
+test("clipboard shortcut recorder sends an independent binding and supports disabling it", () => {
+  const { document, postedMessages } = bootRealSettingsApp();
+  document.getElementById("clipboard-hotkey-record").click();
+  document.dispatchEvent({ type: "keydown", code: "KeyV", key: "v", ctrlKey: true, altKey: true });
+  assert.deepEqual(postedMessages.at(-1), { type: "set_clipboard_hotkey", modifiers: 3, vk: 86 });
+  document.getElementById("clipboard-hotkey-off").click();
+  assert.deepEqual(postedMessages.at(-1), { type: "set_clipboard_hotkey", modifiers: 0, vk: 0 });
+  assert.ok(!postedMessages.some(msg => msg.type === "set_hotkey"));
+});

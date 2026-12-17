@@ -119,7 +119,7 @@ struct ClipboardHistoryView: View {
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .accessibilityAction { select(item.id) }
-                        .accessibilityAction(named: Text(t("复制", "Copy"))) {
+                        .accessibilityAction(named: Text(t("粘贴", "Paste"))) {
                             select(item.id)
                             copy()
                         }
@@ -228,7 +228,7 @@ private struct ClipboardItemPreview: View {
                 }
             }
             HStack(spacing: 6) {
-                Button(t("复制", "Copy"), action: copy)
+                Button(t("粘贴", "Paste"), action: copy)
                 if let text = item.text, let onSaveAsSnippet {
                     Button(t("存为短语…", "Save as Snippet…")) {
                         onSaveAsSnippet(text)

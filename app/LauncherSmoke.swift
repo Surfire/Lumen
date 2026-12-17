@@ -1221,10 +1221,13 @@ final class LauncherSmoke {
                   "clipboard storage permissions were not private")
         try check(try ClipboardStore(directory: store.directory).items() == history.items,
                   "a reopened store lost entries, metadata, or pins")
-        app.showSearch()
-        try type("cb", into: app)
+        app.toggleClipboardHistory()
+        try check(app.commands.isClipboardCommand && app.searchField.stringValue.isEmpty,
+                  "direct history did not open with an empty filter")
         try key(kVK_DownArrow, "\u{f701}", in: app)
+        let pasteCount = pasteIntoPreviousAppCount
         try key(kVK_Return, "\r", in: app)
+        try check(pasteIntoPreviousAppCount == pasteCount + 1, "history Return did not request paste")
         try check(!app.searchPresented && board.data(forType: .png) == png && board.types?.contains(ClipboardManager.internalType) == true,
                   "Return did not copy the bounded PNG with the internal marker")
         try write(String(repeating: "界", count: 16_384))
@@ -7876,6 +7879,13 @@ final class LauncherSmoke {
         else { throw Failure("cannot register isolated hotkey fixture: \(String(describing: app.model.hotKeyIssue))") }
         defer { app.disableShortcut() }
 
+        app.configureClipboardShortcut { HotKey(code: UInt32(kVK_ANSI_J), modifiers: modifiers, key: "J") }
+        guard var historyID = app.clipboardHotKey.identifier else {
+            throw Failure("cannot register clipboard shortcut")
+        }
+        defer { app.clipboardHotKey.disable() }
+        try check(identifier.signature != historyID.signature, "global shortcut events share an identifier")
+
         var occupied: EventHotKeyRef?
         let status = RegisterEventHotKey(UInt32(kVK_ANSI_X), modifiers, EventHotKeyID(signature: 0x54657374, id: 1),
                                          GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &occupied)
@@ -7908,6 +7918,12 @@ final class LauncherSmoke {
         if app.panel.isKeyWindow { app.panel.resignKey() }
         try check(SendEventToEventTarget(carbon, GetApplicationEventTarget()) == noErr && app.searchPresented,
                   "a missing release event suppressed the next shortcut")
+        try check(SetEventParameter(carbon, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                    MemoryLayout<EventHotKeyID>.size, &historyID) == noErr, "cannot set clipboard ID")
+        try check(SendEventToEventTarget(carbon, GetApplicationEventTarget()) == noErr &&
+                  app.commands.isClipboardCommand, "clipboard hotkey did not switch the open launcher to history")
+        app.dismissSearch()
+        app.showSearch()
     }
 
     private func verifyAccessibilitySettingsButton(in app: AppDelegate) async throws {

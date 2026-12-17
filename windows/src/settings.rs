@@ -241,6 +241,7 @@ pub struct WinSettings {
     pub folder_aliases: BTreeMap<String, PathBuf>,
     pub quick_switch_folders: Vec<QuickSwitchFolder>,
     pub hotkey: HotKeyConfig,
+    pub clipboard_hotkey: Option<HotKeyConfig>,
     pub locale: Option<String>,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
@@ -315,6 +316,7 @@ impl Default for WinSettings {
             folder_aliases: BTreeMap::new(),
             quick_switch_folders: Vec::new(),
             hotkey: HotKeyConfig::default(),
+            clipboard_hotkey: None,
             locale: None,
             theme_mode: default_theme_mode(),
             clipboard_enabled: false,

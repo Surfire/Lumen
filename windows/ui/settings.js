@@ -459,6 +459,7 @@
 
   let scopeDraft = cloneScope(snapshot.index_scope);
   let scopeDirty = false;
+  let recordingClipboard = false;
   let recordingHotkey = false;
   let pendingStandaloneWinVk = null;
   let isComposing = false;
@@ -645,11 +646,13 @@
       stopPanelKeybindingRecording(true);
     }
     const changed = recordingHotkey !== next;
+    const clipboard = recordingClipboard;
     recordingHotkey = next;
+    if (!next) recordingClipboard = false;
     pendingStandaloneWinVk = null;
     renderHotkeySection();
     if (notifyHost && changed) {
-      postToHost({ type: "set_hotkey_recording", active: recordingHotkey });
+      postToHost({ type: clipboard ? "set_panel_keybinding_recording" : "set_hotkey_recording", active: recordingHotkey });
     }
   }
 
@@ -929,7 +932,13 @@
       formatHotkeyString(resolvedMods, resolvedVk);
 
     dom.hotkeyKeycaps.textContent = "";
-    if (recordingHotkey) {
+    const clipButton = document.getElementById("clipboard-hotkey-record");
+    if (clipButton) {
+      clipButton.textContent = recordingClipboard ? t("取消录制", "Cancel") : t("录制…", "Record…");
+      document.getElementById("clipboard-hotkey-value").textContent = recordingClipboard
+        ? t("按下组合键", "Press shortcut") : snapshot.clipboard_hotkey || t("未设置", "Off");
+    }
+    if (recordingHotkey && !recordingClipboard) {
       dom.hotkeyKeycaps.classList.add("is-recording");
       dom.hotkeyKeycaps.textContent = t(
         "请按下快捷键，支持单按 Win 键（Esc 取消）",
@@ -3142,7 +3151,7 @@
         ) {
           window.LumenSettingsAssist.updateCatalog(snapshot.settings_catalog);
         }
-        if (recordingHotkey && snapshot.hotkey_recording === false) {
+        if (recordingHotkey && !recordingClipboard && snapshot.hotkey_recording === false) {
           recordingHotkey = false;
           pendingStandaloneWinVk = null;
         }
@@ -3318,6 +3327,15 @@
       postToHost({ type: "set_launch_at_login", enabled: dom.launchAtLoginToggle.checked });
     });
 
+    document.getElementById("clipboard-hotkey-record")?.addEventListener("click", () => {
+      if (recordingHotkey) return stopHotkeyRecording(true);
+      recordingClipboard = true;
+      setHotkeyRecording(true);
+    });
+    document.getElementById("clipboard-hotkey-off")?.addEventListener("click", () => {
+      stopHotkeyRecording(true);
+      postToHost({ type: "set_clipboard_hotkey", modifiers: 0, vk: 0 });
+    });
     dom.hotkeyRecordBtn.addEventListener("click", () => {
       setHotkeyRecording(!recordingHotkey, true);
       if (recordingHotkey) {
@@ -3484,12 +3502,13 @@
         return;
       }
 
-      setHotkeyRecording(false, false);
-      postToHost({ type: "set_hotkey", modifiers, vk });
+      const clipboard = recordingClipboard;
+      setHotkeyRecording(false, clipboard);
+      postToHost({ type: clipboard ? "set_clipboard_hotkey" : "set_hotkey", modifiers, vk });
     }, true);
 
     document.addEventListener("keyup", (e) => {
-      if (!recordingHotkey || pendingStandaloneWinVk === null) return;
+      if (recordingClipboard || !recordingHotkey || pendingStandaloneWinVk === null) return;
       const code = String(e.code || "");
       const key = String(e.key || "");
       const releasedVk =

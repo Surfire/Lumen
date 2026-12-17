@@ -766,6 +766,10 @@ fn evaluate_search_core(
         .or(services.settings.locale.as_deref())
         .is_some_and(|loc| loc.to_ascii_lowercase().starts_with("zh"));
 
+    if state.mode.as_deref() == Some("clipboard") {
+        return (clipboard_rows(raw_trimmed, services, is_zh), None);
+    }
+
     let active_scope = state.scope_stack.last().map(|c| c.path.as_str());
 
     if raw_trimmed.is_empty() && active_scope.is_none() {
@@ -808,13 +812,8 @@ fn evaluate_search_core(
         ) {
             return (vec![quicklink], None);
         }
-        if let Some(rows) = match_clipboard_command(
-            raw_trimmed,
-            services.clipboard,
-            services.settings.clipboard_enabled,
-            is_zh,
-        ) {
-            return (rows, None);
+        if let Some(filter) = split_command_prefix(raw_trimmed, &["cb", "clip", "剪贴板"]) {
+            return (clipboard_rows(filter, services, is_zh), None);
         }
         if let Some(rows) = match_snippet_command(raw_trimmed, services.snippets, is_zh) {
             return (rows, None);
@@ -2054,26 +2053,19 @@ fn collapse_single_line(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn match_clipboard_command(
-    raw: &str,
-    clipboard: Option<&ClipboardHistoryStore>,
-    enabled: bool,
-    is_zh: bool,
-) -> Option<Vec<ResultRow>> {
-    let rest = split_command_prefix(raw, &["cb", "clip", "剪贴板"])?;
-    if !enabled {
-        return Some(Vec::new());
-    }
-    let Some(store) = clipboard else {
-        return Some(Vec::new());
+fn clipboard_rows(rest: &str, services: &SearchServicesOpt<'_>, is_zh: bool) -> Vec<ResultRow> {
+    let Some(store) = services
+        .clipboard
+        .filter(|_| services.settings.clipboard_enabled)
+    else {
+        return Vec::new();
     };
     let terms: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
-    let rows = store
+    store
         .search(rest, 50)
         .into_iter()
         .map(|item| clipboard_item_to_row(item, &terms, is_zh))
-        .collect();
-    Some(rows)
+        .collect()
 }
 
 fn clipboard_item_to_row(item: ClipboardItemView, terms: &[String], is_zh: bool) -> ResultRow {

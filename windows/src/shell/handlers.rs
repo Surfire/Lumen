@@ -825,6 +825,7 @@ impl HostCore {
 
         self.recent_files_pending_in_show = false;
         if self.settings.show_recent_files
+            && !self.is_clipboard_panel_mode()
             && self.active_dialog.is_none()
             && self.query.trim().is_empty()
             && self.scope_stack.is_empty()

@@ -1278,3 +1278,15 @@ test("settings-assist.js searches bilingual/pinyin settings, expands targets, an
   assert.equal(helpPopover.hidden, true);
   assert.equal(helpBtn.getAttribute("aria-expanded"), "false");
 });
+
+test("direct clipboard opening keeps filters in history and resets on launcher wake", () => {
+  const { app, typeText, postedMessages, sendHost } = bootApp();
+  sendHost(baseStateUpdate({ panel_mode: "clipboard", query: "", force_query_sync: true, results_gen: 10 }));
+  assert.equal(app.dom.searchInput.value, "");
+  typeText("invoice");
+  assert.equal(postedMessages.at(-1).mode, "clipboard");
+  assert.equal(postedMessages.at(-1).query, "invoice");
+  sendHost(baseStateUpdate({ panel_mode: "search", query: "", force_query_sync: true, results_gen: 11 }));
+  typeText("report");
+  assert.equal(postedMessages.at(-1).mode, null);
+});

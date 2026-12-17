@@ -5301,3 +5301,54 @@ fn diagnostics_report_exports_redacted_hardware_status_panic_tail_and_events() {
         );
     }
 }
+
+#[test]
+fn clipboard_shortcut_is_independent_and_keeps_target_while_filtering() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let launcher = core.hotkey_config();
+    let key = HotKeyConfig {
+        modifiers: 3,
+        vk: 0x56,
+    };
+    core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        modifiers: key.modifiers,
+        vk: key.vk,
+    });
+    assert_eq!(core.settings().clipboard_hotkey, Some(key));
+    assert_eq!(core.hotkey_config(), launcher);
+    core.handle_ui_message(UiToHost::SetHotKey {
+        modifiers: key.modifiers,
+        vk: key.vk,
+    });
+    assert_eq!(core.hotkey_config(), launcher);
+    core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
+    core.record_system_clipboard_change(301, false, Some("abc invoice".into()), None);
+    core.record_system_clipboard_change(302, false, Some("other".into()), None);
+    core.prepare_for_instant_show(123, None);
+    core.open_clipboard_history();
+    assert_eq!(core.results.len(), 2);
+    assert!(
+        matches!(core.state_update_message(), HostToUi::StateUpdate { query, panel_mode, .. } if query.is_empty() && panel_mode == "clipboard")
+    );
+    core.handle_query_changed("abc".into(), vec![], Some("clipboard".into()), 1);
+    assert!(core.is_clipboard_panel_mode());
+    assert_eq!(core.last_foreground_hwnd, 123);
+    assert_eq!(core.results.len(), 1);
+    let effects = core.handle_ui_message(UiToHost::Activate {
+        index: 0,
+        alternate: false,
+        expected_id: None,
+        results_gen: None,
+    });
+    assert!(effects.iter().any(|effect| matches!(effect, HostEffect::PasteClipboardItem { item, target_hwnd: 123 } if item.text.as_deref() == Some("abc invoice"))));
+    assert!(!core.is_clipboard_panel_mode());
+    core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        modifiers: 0,
+        vk: 0,
+    });
+    assert_eq!(core.settings().clipboard_hotkey, None);
+}

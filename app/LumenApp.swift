@@ -3,6 +3,9 @@ import ApplicationServices
 import Carbon
 import Combine
 import SwiftUI
+#if LUMEN_MODULAR_BUILD
+@testable import LumenCore
+#endif
 
 @main
 struct LumenApp {

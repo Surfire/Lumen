@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.12.1（build 83）
+
+- **全量自定义面板快捷键、设置项实时搜索与方向键选区稳定性（PR #80）**：共享 `crates/lumen-domain` 快捷键注册表与冲突互换引擎、OS 原生冲突探测（macOS `CopySymbolicHotKeys`/`RegisterEventHotKey`、Windows `RegisterHotKey`）、双端设置侧栏实时搜索（支持中英/全拼/首字母）与 `?` 说明气泡、搜索结果方向键首尾循环与防跳转修复。
+- **Windows WinHTTP 代理容错、双端 Prerelease 镜像兜底与 RDP 剪贴板零竞争加固（PR #81）**：清洗 `socks=` 代理与回环直连并在可重试连接错误（如 `0x80072EFD`）时自动降级直连（严守 TLS 校验证书红线）；双端 Prerelease 通道接入 ECDSA P-256 签名镜像兜底；Windows 120ms 剪贴板合并防抖与双端远程桌面宿主（`rdpclip.exe` / Microsoft Remote Desktop）跳过后台采集，并新增可复制错误横幅与回归集成测试。
+- **macOS Universal 通用包（Apple Silicon `arm64` + Intel `x86_64`）支持（PR #83 / #84）**：发布包统一切换为 `Lumen-macos-universal.dmg` / `.zip`（macOS 14 Sonoma+，Apple Silicon 主力 + Intel `x86_64` CI 验证社区支持），补齐 `macos_x86_64` Gemma 2 CPU/Accelerate 校验清单、Vision OCR `.fast` 自动回退及并行 `verify-macos-intel` CI 门禁。
+- **跨平台一键「导出脱敏诊断报告」（PR #85）**：共享 `crates/lumen-domain` 环形缓冲与自动脱敏引擎（剥离用户名、URL 账密、`Authorization` 头与密钥前缀，绝不包含搜索词、文件路径/正文与剪贴板记录），新增 `llama-server` 启动失败 4 KiB 脱敏 stderr 尾部采集及双端设置页「高级维护 → 导出脱敏诊断报告」入口。
+- **跨平台文件名排除过滤规则（PR #86）**：支持在 macOS / Windows 设置页「文件名搜索范围 → 高级文件名排除」与 CLI 持久化排除指定目录名与扩展名，严格限定于扫描根目录下方评估并在全量扫描、实时监听、1 级软链接与单文件诊断链路统一生效。
+- **English-first 8 语种文档、`SKILL.md` 与官网改版（PR #88）**：主 `README.md` 升级为 English-first 展示门面，提供 8 语种本地化 README、面向 AI Agent 一键安装的 `SKILL.md` 与新版官网（`site/`）。
+- **可复现黑盒 macOS 启动器基准评测框架（PR #89）**：新增 `benchmarks/launcher-bench` 可复现黑盒评测工具链（固定语料、iCloud 占位保护检测、同步信号测量与报告渲染，不含任何未经实测的竞品数据）。
+
 ## 0.12.1-rc.4（build 82）
 
 - **跨平台一键「导出脱敏诊断报告」高级功能（macOS & Windows 双端）**：

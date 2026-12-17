@@ -2,7 +2,7 @@
 
 # 快速安装与 1 分钟上手
 
-本指南涵盖 **macOS** 与 **Windows** 双平台的安装方式、8 语实时动态切换界面、3 步首次启动轻引导、系统权限中心、Windows 单键 `Win`/`RWin` 唤醒、一键迁移以及防回滚 ECDSA P-256 签名自动更新说明，适用于 **Lumen v0.12.0**。
+本指南涵盖 **macOS** 与 **Windows** 双平台的安装方式、8 语实时动态切换界面、3 步首次启动轻引导、系统权限中心、Windows 单键 `Win`/`RWin` 唤醒、一键迁移以及防回滚 ECDSA P-256 签名自动更新说明，适用于 **Lumen v0.12.1**。
 
 > **更喜欢看视频上手？** 推荐先看 3 分钟作者原声导览：[**▶ Lumen v0.9.1 官方新手导览视频（B 站）**](https://www.bilibili.com/video/BV1r3koznEvo/)（或在 [官网主页](https://surfire.github.io/Lumen/#demos) 免登录直接播放）——23 秒全景速览 + 8 章手把手拆解全部高频快捷键，看完只记 3 个键（热键 · `?` · `Tab`）。
 
@@ -12,7 +12,7 @@
 
 | 平台 | 最低要求 | 架构与运行栈 |
 | :--- | :--- | :--- |
-| **macOS** | **macOS 14 Sonoma** 及以上 | Apple Silicon（M1 及以上）· Rust 核心 + 原生 AppKit / SwiftUI |
+| **macOS** | **macOS 14 Sonoma** 及以上 | Universal（Apple Silicon `arm64` 主力 + Intel `x86_64` 社区支持）· Rust 核心 + 原生 AppKit / SwiftUI |
 | **Windows** | **Windows 10（1809+） / Windows 11** | x64 · Rust 核心 + 原生 Win32 / Edge WebView2 Evergreen Runtime |
 
 ---
@@ -22,7 +22,7 @@
 ### 1. macOS 安装
 
 #### 方式 A：直接下载 DMG / ZIP（推荐）
-1. 前往 [GitHub Releases](https://github.com/Surfire/Lumen/releases/latest) 下载 **`Lumen-macos-arm64.dmg`**（或 `.zip`）。
+1. 前往 [GitHub Releases](https://github.com/Surfire/Lumen/releases/latest) 下载 **`Lumen-macos-universal.dmg`**（或 `.zip`）。
 2. 可选：使用同页的 `SHA256SUMS.txt` 校验完整性：
    ```sh
    shasum -a 256 -c SHA256SUMS.txt

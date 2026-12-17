@@ -892,3 +892,86 @@ test("deleting a session with an active run cancels that run and removes it with
   assert.equal(state.activeSessionId, "sess-2");
   assert.equal(dom.btnStop.hidden, false);
 });
+
+test("pre-run_started error with non-empty run_id clears pendingStarts for drafts and background sessions", async () => {
+  const h = createAgentHarness();
+  const { agent, postedMessages, emitAgentEvent, flushMicrotasks, upsertSession } = h;
+  const { dom, state, runsById } = agent;
+
+  upsertSession("sess-1", "Active Run", [{ id: 1, role: "user", content: "Task 1" }]);
+  upsertSession("sess-2", "Idle Session", [{ id: 2, role: "user", content: "Old msg" }]);
+
+  // Start healthy run-1 on sess-1.
+  dom.composerInput.value = "Task 1";
+  dom.btnSend.click();
+  emitAgentEvent({ type: "run_started", run_id: "run-1", session_id: "sess-1", mode: "workspace_agent" });
+  await flushMicrotasks();
+
+  // Case 1: New draft fails before run_started with non-empty run_id and session_id: null.
+  dom.btnNewSession.click();
+  dom.composerInput.value = "Failing draft";
+  dom.btnSend.click();
+  assert.equal(dom.btnSend.disabled, true);
+  assert.equal(state.pendingStarts.length, 1);
+
+  emitAgentEvent({
+    type: "error",
+    run_id: "run-draft-fail",
+    code: "create_session_failed",
+    message: "Failed to create session",
+  });
+  await flushMicrotasks();
+
+  assert.equal(state.pendingStarts.length, 0);
+  assert.equal(dom.btnSend.disabled, false);
+  assert.equal(dom.errorBanner.hidden, false);
+  assert.equal(dom.errorText.textContent, "Failed to create session");
+  assert.equal(runsById.has("run-1"), true);
+
+  // Case 2: Start in existing sess-2, switch back to sess-1 before run_started, then sess-2 fails pre-run_started.
+  await agent.selectSession("sess-2");
+  dom.composerInput.value = "Will fail claim_session";
+  dom.btnSend.click();
+  assert.equal(dom.btnSend.disabled, true);
+  assert.equal(state.pendingStarts.length, 1);
+
+  await agent.selectSession("sess-1");
+  dom.errorBanner.hidden = true;
+  dom.errorText.textContent = "";
+
+  emitAgentEvent({
+    type: "error",
+    run_id: "run-s2-fail",
+    session_id: "sess-2",
+    code: "claim_session_failed",
+    message: "Session already locked",
+  });
+  await flushMicrotasks();
+
+  // Background pendingStart cleared without hijacking sess-1's banner or Stop button.
+  assert.equal(state.pendingStarts.length, 0);
+  assert.equal(dom.errorBanner.hidden, true);
+  assert.equal(dom.btnStop.hidden, false);
+  assert.equal(runsById.has("run-1"), true);
+
+  // Switching back to sess-2 must allow submitting again (not permanently disabled).
+  await agent.selectSession("sess-2");
+  assert.equal(dom.btnSend.hidden, false);
+  assert.equal(dom.btnSend.disabled, false);
+
+  // Case 3: Trailing error for an unknown/deleted session_id does NOT steal an unrelated draft pendingStart.
+  dom.btnNewSession.click();
+  postedMessages.length = 0;
+  dom.composerInput.value = "Fresh draft";
+  dom.btnSend.click();
+  assert.equal(state.pendingStarts.length, 1);
+  emitAgentEvent({
+    type: "error",
+    run_id: "run-deleted-old",
+    session_id: "sess-deleted",
+    code: "cancelled",
+    message: "Cancelled",
+  });
+  assert.equal(state.pendingStarts.length, 1);
+  assert.equal(dom.btnSend.disabled, true);
+});

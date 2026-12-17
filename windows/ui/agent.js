@@ -310,21 +310,25 @@
       if (exactIdx >= 0) {
         return state.pendingStarts.splice(exactIdx, 1)[0];
       }
-      const draftIdx = state.pendingStarts.findIndex((p) => p.sessionId === null);
-      if (draftIdx >= 0) {
-        return state.pendingStarts.splice(draftIdx, 1)[0];
+    }
+    const draftIdx = state.pendingStarts.findIndex((p) => p.sessionId === null);
+    if (draftIdx >= 0) {
+      return state.pendingStarts.splice(draftIdx, 1)[0];
+    }
+    return null;
+  }
+
+  function consumePendingStartForPreRunError(sessionId) {
+    if (sessionId) {
+      const exactIdx = state.pendingStarts.findIndex((p) => p.sessionId === sessionId);
+      if (exactIdx >= 0) {
+        return state.pendingStarts.splice(exactIdx, 1)[0];
       }
       return null;
     }
-    const curDraftIdx = state.pendingStarts.findIndex(
-      (p) => p.sessionId === null && p.draftToken === state.draftToken
-    );
-    if (curDraftIdx >= 0) {
-      return state.pendingStarts.splice(curDraftIdx, 1)[0];
-    }
-    const anyDraftIdx = state.pendingStarts.findIndex((p) => p.sessionId === null);
-    if (anyDraftIdx >= 0) {
-      return state.pendingStarts.splice(anyDraftIdx, 1)[0];
+    const draftIdx = state.pendingStarts.findIndex((p) => p.sessionId === null);
+    if (draftIdx >= 0) {
+      return state.pendingStarts.splice(draftIdx, 1)[0];
     }
     return null;
   }
@@ -1799,9 +1803,20 @@
         }
         const failed = state.runsById.get(runId);
         if (!failed) {
-          if (ev.session_id && ev.session_id === state.activeSessionId) {
-            clearPendingStartForError(ev.session_id);
+          const evSessionId = ev.session_id || null;
+          const matchedPending = consumePendingStartForPreRunError(evSessionId);
+          const isVisiblePending = Boolean(
+            matchedPending &&
+              (matchedPending.sessionId !== null
+                ? matchedPending.sessionId === state.activeSessionId
+                : state.activeSessionId === null && matchedPending.draftToken === state.draftToken)
+          );
+          const isVisibleSession = Boolean(evSessionId && evSessionId === state.activeSessionId);
+          if (matchedPending || isVisibleSession) {
             updateRunControls();
+            renderSessions();
+          }
+          if (isVisiblePending || isVisibleSession) {
             showError(ev.message || "Agent error");
           }
           break;

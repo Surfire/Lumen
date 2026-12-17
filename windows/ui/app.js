@@ -5416,10 +5416,12 @@
     }
 
     if (state.panelMode === "clipboard" && state.results.length) {
-      if (key === "Enter" && !e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && clipSelection) {
+      const reopen = e.ctrlKey || e.metaKey;
+      if (key === "Enter" && !e.altKey && !e.shiftKey && (reopen || clipSelection)) {
         e.preventDefault();
-        const ids = state.results.filter(row => clipSelection.has(row.id)).map(row => row.id);
-        if (ids.length && !hasPendingQueryAck()) postToHost({ type: "paste_clips", ids, results_gen: state.resultsGen });
+        const selected = clipSelection ?? new Set([state.results[state.selectedIndex]?.id]);
+        const ids = state.results.filter(row => selected.has(row.id)).map(row => row.id);
+        if (!e.repeat && ids.length && !hasPendingQueryAck()) postToHost({ type: "paste_clips", ids, results_gen: state.resultsGen, reopen });
         return;
       }
       if (e.shiftKey && (key === "ArrowDown" || key === "ArrowUp")) {

@@ -1299,6 +1299,8 @@ test("Shift navigation selects a clipboard range and Enter pastes it in order", 
   pressKey("ArrowDown", { shiftKey: true });
   pressKey("ArrowDown", { shiftKey: true });
   pressKey("ArrowUp", { shiftKey: true });
-  pressKey("Enter");
-  assert.deepEqual(postedMessages.at(-1), { type: "paste_clips", ids: ["a", "b"], results_gen: 10 });
+  for (const ctrlKey of [true, false]) {
+    pressKey("Enter", { ctrlKey });
+    assert.deepEqual(postedMessages.at(-1), { type: "paste_clips", ids: ["a", "b"], results_gen: 10, reopen: ctrlKey });
+  }
 });

@@ -1645,7 +1645,12 @@ impl HostCore {
         ]
     }
 
-    pub(super) fn paste_clips(&mut self, ids: Vec<String>, generation: u64) -> Vec<HostEffect> {
+    pub(super) fn paste_clips(
+        &mut self,
+        ids: Vec<String>,
+        generation: u64,
+        reopen: bool,
+    ) -> Vec<HostEffect> {
         if !self.is_clipboard_panel_mode() || generation != self.results_gen || ids.is_empty() {
             return Vec::new();
         }
@@ -1680,6 +1685,12 @@ impl HostCore {
             }
         }
         self.mark_clipboard_consumed_or_stripped();
+        if reopen {
+            return vec![HostEffect::PasteAndReturn {
+                item,
+                target_hwnd: self.last_foreground_hwnd,
+            }];
+        }
         self.dismiss_transient_state();
         vec![HostEffect::PasteClipboardItem {
             item,

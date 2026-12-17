@@ -455,7 +455,11 @@ impl HostCore {
                 }
                 effects
             }
-            UiToHost::PasteClips { ids, results_gen } => self.paste_clips(ids, results_gen),
+            UiToHost::PasteClips {
+                ids,
+                results_gen,
+                reopen,
+            } => self.paste_clips(ids, results_gen, reopen),
             UiToHost::ClipboardAction { action, id } => self.handle_clipboard_action(&action, id),
             UiToHost::SetSelectionEnabled { enabled } => {
                 self.settings_mut().selection_enabled = enabled;

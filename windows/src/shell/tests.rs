@@ -5368,10 +5368,19 @@ fn multi_clip_paste_uses_visible_order_and_rejects_stale_ids() {
     core.open_clipboard_history();
     let ids = vec![core.results[2].id.clone(), core.results[0].id.clone()];
     assert!(
-        core.paste_clips(ids.clone(), core.results_gen + 1)
+        core.paste_clips(ids.clone(), core.results_gen + 1, false)
             .is_empty()
     );
-    let effects = core.paste_clips(ids, core.results_gen);
+    let repeat = core.paste_clips(ids.clone(), core.results_gen, true);
+    assert!(matches!(
+        &repeat[0],
+        HostEffect::PasteAndReturn {
+            target_hwnd: 123,
+            ..
+        }
+    ));
+    assert!(core.is_clipboard_panel_mode());
+    let effects = core.paste_clips(ids, core.results_gen, false);
     assert!(
         matches!(&effects[0], HostEffect::PasteClipboardItem { item, target_hwnd: 123 } if item.text.as_deref() == Some("c\r\na"))
     );

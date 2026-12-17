@@ -391,6 +391,14 @@ final class LauncherCommands: ObservableObject {
         }
     }
 
+    func restoreClipboardSelection(_ ids: Set<Int64>, focus: Int64) {
+        let visible = ids.intersection(clipboardRows.map(\.id))
+        guard let first = clipboardRows.first(where: { visible.contains($0.id) }) else { return }
+        selectedClipIDs = visible
+        clipboardSelection = visible.contains(focus) ? focus : first.id
+        clipAnchor = clipboardSelection
+    }
+
     func chooseClipboard(_ id: Int64, toggle: Bool = false, extend: Bool = false) {
         guard let end = clipboardRows.firstIndex(where: { $0.id == id }) else { return }
         if extend {

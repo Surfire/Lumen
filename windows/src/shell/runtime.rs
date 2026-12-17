@@ -819,6 +819,7 @@ pub(super) struct ShellRuntime {
     pub(super) agent_tx: Sender<AgentUiMsg>,
     pub(super) active_quick_agent_run: RefCell<Option<(Arc<lumen::agent::AgentRuntime>, String)>>,
     pub(super) tray: RefCell<TrayController>,
+    returning_to_history: Cell<bool>,
     clipboard_hotkey: RefCell<Option<HotKeyRegistration>>,
     pub(super) hotkey: RefCell<Option<HotKeyRegistration>>,
     pub(super) hotkey_recorder: RefCell<Option<WinTapRecorderGuard>>,
@@ -2061,7 +2062,9 @@ impl ShellRuntime {
         match restore_clipboard_item_with_seq(item) {
             Ok(seq) => {
                 self.core.borrow_mut().mark_clipboard_self_write(seq, true);
-                self.hide_panel();
+                if !self.returning_to_history.get() {
+                    self.hide_panel();
+                }
                 if target_hwnd != 0 {
                     let target = HWND(target_hwnd as *mut core::ffi::c_void);
                     if unsafe { IsWindow(Some(target)).as_bool() }
@@ -2781,6 +2784,19 @@ impl ShellRuntime {
                 HostEffect::PasteText { text, target_hwnd } => {
                     self.paste_text_into_target(&text, target_hwnd);
                 }
+                HostEffect::PasteAndReturn { item, target_hwnd } => {
+                    self.returning_to_history.set(true);
+                    self.paste_clipboard_item_into_target(&item, target_hwnd);
+                    if let Some(hwnd) = self.main_hwnd() {
+                        unsafe {
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                        if let Some(wv) = self.main_webview.borrow().as_ref() {
+                            let _ = wv.focus();
+                        }
+                    }
+                    self.returning_to_history.set(false);
+                }
                 HostEffect::PasteClipboardItem { item, target_hwnd } => {
                     self.paste_clipboard_item_into_target(&item, target_hwnd);
                 }
@@ -3254,6 +3270,7 @@ pub fn run_desktop_shell(start_hidden: bool) -> Result<()> {
         agent_tx,
         active_quick_agent_run: RefCell::new(None),
         tray: RefCell::new(TrayController::new()),
+        returning_to_history: Cell::new(false),
         clipboard_hotkey: RefCell::new(None),
         hotkey: RefCell::new(None),
         hotkey_recorder: RefCell::new(None),
@@ -3844,6 +3861,7 @@ fn handle_main_message(
                     .unwrap_or(false);
                 let other = HWND(lparam.0 as *mut core::ffi::c_void);
                 if !ime_composing
+                    && !runtime.returning_to_history.get()
                     && !runtime.dragging_panel.get()
                     && !runtime.dragging_file.get()
                     && !runtime.is_main_or_floating_family(other)

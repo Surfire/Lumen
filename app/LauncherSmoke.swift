@@ -1162,6 +1162,13 @@ final class LauncherSmoke {
         try check(app.commands.selectedClips.map(\.text) == ["recent text", "to be pruned"], "Shift range failed: \(app.commands.selectedClips.map(\.id)), rows \(history.items.map(\.id))")
         app.commands.chooseClipboard(history.items[1].id, toggle: true)
         app.commands.chooseClipboard(pinned.id, toggle: true)
+        for flag: NSEvent.ModifierFlags in [.command, .control] {
+            let count = pasteIntoPreviousAppCount
+            try key(kVK_Return, "\r", in: app, throughPanel: true, flags: flag)
+            try check(pasteIntoPreviousAppCount == count + 1 && app.searchPresented &&
+                      app.commands.selectedClips.map(\.text) == ["recent text", invoice],
+                      "modified Return lost the history selection")
+        }
         try key(kVK_Return, "\r", in: app)
         try check(board.string(forType: .string) == "recent text\n" + invoice && !app.searchPresented,
                   "noncontiguous clipboard selection was not pasted in display order")

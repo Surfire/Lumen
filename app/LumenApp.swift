@@ -262,6 +262,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.onNavigate = { [weak self] nav in self?.handleListNavigation(nav) ?? false }
         panel.onLeftArrow = { [weak self] in self?.handleContextMenuLeftArrow() ?? false }
         panel.onSettings = { [weak self] in self?.showSearchSettings() }
+        panel.onPasteAndReturn = { [weak self] repeatKey in
+            guard let self, self.commands.isClipboardCommand, !self.contextActions.isOpen,
+                  let id = self.commands.clipboardSelection else { return false }
+            if !repeatKey { self.copyClipboardItem(id, reopen: true) }
+            return true
+        }
         panel.onCommandReturn = { [weak self] in self?.replaceTranslationSelectionIfAvailable() ?? false }
         panel.onDismissContext = { [weak self] in
             guard let self, self.model.activeContext != nil else { return false }
@@ -1743,19 +1749,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
     }
 
-    private func copyClipboardItem(_ id: Int64) {
+    private func copyClipboardItem(_ id: Int64, reopen: Bool = false) {
         guard searchPresented, commands.isClipboardCommand, commands.clipboardSelection == id else { return }
-        if clipboard.copySelection(commands.selectedClips) {
-            dismissAndPaste(promptForAccess: true)
+        let clips = commands.selectedClips
+        guard case .clipboard(let filter) = commands.resolution,
+              clipboard.copySelection(clips) else { return }
+        let ids = Set(clips.map(\.id))
+        dismissAndPaste(promptForAccess: true) { [weak self] in
+            guard reopen, let self, !self.searchPresented else { return }
+            self.toggleClipboardHistory()
+            if !filter.isEmpty { self.setSearchFieldAndRoute(filter) }
+            self.commands.restoreClipboardSelection(ids, focus: id)
         }
     }
 
-    private func dismissAndPaste(promptForAccess: Bool = false) {
+    private func dismissAndPaste(promptForAccess: Bool = false, afterPaste: (() -> Void)? = nil) {
         let pid = lastFrontmostSnapshot?.pid
         dismissPanel(forPaste: true)
         #if LUMEN_SMOKE
         if let smoke {
             smoke.pasteIntoPreviousAppCount += 1
+            afterPaste?()
             return
         }
         #endif
@@ -1777,6 +1791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             up.flags = .maskCommand
             down.postToPid(pid)
             up.postToPid(pid)
+            if let afterPaste { DispatchQueue.main.async { afterPaste() } }
         }
         if target.isActive { paste(); return }
         pasteActivation = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
@@ -4044,6 +4059,7 @@ final class SearchPanel: NSPanel {
     var onNavigate: ((PanelListNavigation) -> Bool)?
     var onLeftArrow: (() -> Bool)?
     var onSettings: (() -> Void)?
+    var onPasteAndReturn: ((Bool) -> Bool)?
     var onCommandReturn: (() -> Bool)?
     var onDismissContext: (() -> Bool)?
     var onContextQuickAction: ((Int) -> Bool)?
@@ -4057,6 +4073,9 @@ final class SearchPanel: NSPanel {
     private func handleCommand(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         guard event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true else { return false }
+        if (modifiers == [.command] || modifiers == [.control]),
+           (event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter),
+           onPasteAndReturn?(event.isARepeat) == true { return true }
         if modifiers == [.shift] {
             if event.keyCode == kVK_DownArrow, onShiftNavigate?(1) == true { return true }
             if event.keyCode == kVK_UpArrow, onShiftNavigate?(-1) == true { return true }

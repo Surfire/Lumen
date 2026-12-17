@@ -173,6 +173,8 @@ pub enum UiToHost {
         clear_history: bool,
     },
     PasteClips {
+        #[serde(default)]
+        reopen: bool,
         ids: Vec<String>,
         results_gen: u64,
     },

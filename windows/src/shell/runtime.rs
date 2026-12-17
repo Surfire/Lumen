@@ -933,20 +933,7 @@ impl ShellRuntime {
             return;
         }
         *self.hotkey_recorder.borrow_mut() = None;
-        if !self.shutting_down.get() {
-            if self.hotkey.borrow().is_none() {
-                let cfg = self.core.borrow().hotkey_config();
-                self.register_hotkey(cfg);
-            }
-            let clip_cfg = if self.clipboard_hotkey.borrow().is_none() {
-                self.core.borrow().clipboard_hotkey_config()
-            } else {
-                None
-            };
-            if let Some(clip_cfg) = clip_cfg {
-                self.register_clipboard_hotkey(Some(clip_cfg));
-            }
-        }
+        self.ensure_global_hotkeys_registered();
     }
 
     fn set_panel_keybinding_recording(self: &Rc<Self>, active: bool) {
@@ -956,19 +943,34 @@ impl ShellRuntime {
             *self.clipboard_hotkey.borrow_mut() = None;
             return;
         }
-        let main_recording = self.core.borrow().hotkey_recording;
-        if !self.shutting_down.get() && !main_recording {
-            if self.hotkey.borrow().is_none() {
-                let cfg = self.core.borrow().hotkey_config();
-                self.register_hotkey(cfg);
-            }
-            let clip_cfg = if self.clipboard_hotkey.borrow().is_none() {
-                self.core.borrow().clipboard_hotkey_config()
-            } else {
-                None
-            };
-            if let Some(clip_cfg) = clip_cfg {
-                self.register_clipboard_hotkey(Some(clip_cfg));
+        self.ensure_global_hotkeys_registered();
+    }
+
+    /// Restores any paused global hotkeys (main launcher and/or standalone clipboard) once
+    /// shortcut recording is inactive and the shell is not shutting down.
+    fn ensure_global_hotkeys_registered(self: &Rc<Self>) {
+        if self.shutting_down.get() {
+            return;
+        }
+        let (recording, main_cfg, clip_cfg) = {
+            let core = self.core.borrow();
+            (
+                core.hotkey_recording || core.panel_keybinding_recording,
+                core.hotkey_config(),
+                core.clipboard_hotkey_config(),
+            )
+        };
+        if recording {
+            return;
+        }
+        let needs_main = self.hotkey.borrow().is_none();
+        if needs_main {
+            self.register_hotkey(main_cfg);
+        }
+        if let Some(clip) = clip_cfg {
+            let needs_clip = self.clipboard_hotkey.borrow().is_none();
+            if needs_clip {
+                self.register_clipboard_hotkey(Some(clip));
             }
         }
     }
@@ -1038,6 +1040,7 @@ impl ShellRuntime {
                         toast,
                     );
                     self.execute_effects_without_rebind(effects);
+                    self.ensure_global_hotkeys_registered();
                     return;
                 }
                 *self.hotkey.borrow_mut() = Some(prev_reg);
@@ -1054,21 +1057,7 @@ impl ShellRuntime {
         }
         let state_msg = self.core.borrow().state_update_message();
         self.send_to_ui(state_msg);
-        let restore_clip = if !self.shutting_down.get() && self.clipboard_hotkey.borrow().is_none()
-        {
-            let core = self.core.borrow();
-            if !core.hotkey_recording && !core.panel_keybinding_recording {
-                core.clipboard_hotkey_config()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(clip_cfg) = restore_clip {
-            self.register_clipboard_hotkey(Some(clip_cfg));
-            return;
-        }
+        self.ensure_global_hotkeys_registered();
         self.push_settings_snapshot();
     }
 
@@ -1082,20 +1071,7 @@ impl ShellRuntime {
         let Some(config) = config else {
             self.last_active_clipboard_hotkey.set(None);
             self.core.borrow_mut().set_clipboard_hotkey_status(None);
-            let restore_main = if !self.shutting_down.get() && self.hotkey.borrow().is_none() {
-                let core = self.core.borrow();
-                if !core.hotkey_recording && !core.panel_keybinding_recording {
-                    Some(core.hotkey_config())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(main_cfg) = restore_main {
-                self.register_hotkey(main_cfg);
-                return;
-            }
+            self.ensure_global_hotkeys_registered();
             self.push_settings_snapshot();
             return;
         };
@@ -1153,6 +1129,7 @@ impl ShellRuntime {
                             toast,
                         );
                     self.execute_effects_without_rebind(effects);
+                    self.ensure_global_hotkeys_registered();
                     return;
                 }
                 *self.clipboard_hotkey.borrow_mut() = Some(prev_reg);
@@ -1170,20 +1147,7 @@ impl ShellRuntime {
         if let Some(conflict) = status.conflict {
             self.send_toast(conflict, true);
         }
-        let restore_main = if !self.shutting_down.get() && self.hotkey.borrow().is_none() {
-            let core = self.core.borrow();
-            if !core.hotkey_recording && !core.panel_keybinding_recording {
-                Some(core.hotkey_config())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(main_cfg) = restore_main {
-            self.register_hotkey(main_cfg);
-            return;
-        }
+        self.ensure_global_hotkeys_registered();
         self.push_settings_snapshot();
     }
 
@@ -1799,6 +1763,10 @@ impl ShellRuntime {
             let is_zh = self.core.borrow().is_zh();
             show_fatal_error_dialog(Some(hwnd), is_zh, &err);
             return;
+        }
+        if already_visible {
+            self.cancel_active_quick_agent_run();
+            self.hide_floating_preview(false);
         }
         let effects = {
             let mut core = self.core.borrow_mut();

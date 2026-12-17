@@ -491,6 +491,26 @@ impl WinSettings {
             &self.keybindings,
             global_chord,
         );
+        if let Some(clip_hk) = self.clipboard_hotkey
+            && let Some(clip_chord) = lumen_domain::keybindings::parse_global_hotkey_for_conflict(
+                Some(&clip_hk.format_shortcut()),
+            )
+        {
+            self.keybindings = lumen_domain::keybindings::normalize_overrides(
+                lumen_domain::keybindings::Platform::Windows,
+                &self.keybindings,
+                Some(clip_chord),
+            );
+            if lumen_domain::keybindings::find_panel_conflict_for_global(
+                lumen_domain::keybindings::Platform::Windows,
+                &self.keybindings,
+                clip_chord,
+            )
+            .is_some()
+            {
+                self.clipboard_hotkey = None;
+            }
+        }
     }
 
     /// Resolves all customizable Windows panel keybindings against `lumen-domain::keybindings`.
@@ -1871,6 +1891,48 @@ mod tests {
         };
         bare_win.normalize();
         assert_eq!(bare_win.clipboard_hotkey, None);
+
+        // 4. Normalization resolves panel keybinding collisions with clipboard_hotkey:
+        //    - custom panel override colliding with clipboard_hotkey is dropped, keeping clipboard_hotkey
+        let mut custom_panel_collision = WinSettings {
+            clipboard_hotkey: HotKeyConfig::parse("Ctrl+Shift+V"),
+            keybindings: BTreeMap::from([(
+                "panel.toggle_inline_preview".to_string(),
+                Some("Ctrl+Shift+V".to_string()),
+            )]),
+            ..WinSettings::default()
+        };
+        custom_panel_collision.normalize();
+        assert_eq!(
+            custom_panel_collision.clipboard_hotkey,
+            HotKeyConfig::parse("Ctrl+Shift+V")
+        );
+        assert!(
+            !custom_panel_collision
+                .keybindings
+                .contains_key("panel.toggle_inline_preview"),
+            "colliding custom panel override must be dropped"
+        );
+
+        //    - untouched default panel chord (Ctrl+Y) colliding with clipboard_hotkey drops clipboard_hotkey
+        let mut default_panel_collision = WinSettings {
+            clipboard_hotkey: HotKeyConfig::parse("Ctrl+Y"),
+            ..WinSettings::default()
+        };
+        default_panel_collision.normalize();
+        assert_eq!(default_panel_collision.clipboard_hotkey, None);
+
+        //    - clipboard_hotkey on Ctrl+Y is preserved when the panel action was explicitly unbound
+        let mut unbound_panel_ok = WinSettings {
+            clipboard_hotkey: HotKeyConfig::parse("Ctrl+Y"),
+            keybindings: BTreeMap::from([("panel.toggle_inline_preview".to_string(), None)]),
+            ..WinSettings::default()
+        };
+        unbound_panel_ok.normalize();
+        assert_eq!(
+            unbound_panel_ok.clipboard_hotkey,
+            HotKeyConfig::parse("Ctrl+Y")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -157,7 +157,10 @@ impl HostCore {
                     } else {
                         "Invalid shortcut: use a modifier combo, standalone Win / RWin key, or F-key"
                     };
-                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                    let mut effects = self.finish_hotkey_recording_effects();
+                    effects.push(toast_error(msg));
+                    effects.push(self.settings_snapshot_effect());
+                    return effects;
                 }
                 if self.settings.clipboard_hotkey == Some(candidate) {
                     let msg = if self.is_zh() {
@@ -165,7 +168,10 @@ impl HostCore {
                     } else {
                         "This shortcut is already assigned to Global Clipboard History. Choose another or change the clipboard hotkey first."
                     };
-                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                    let mut effects = self.finish_hotkey_recording_effects();
+                    effects.push(toast_error(msg));
+                    effects.push(self.settings_snapshot_effect());
+                    return effects;
                 }
                 if let Some(chord) = lumen_domain::keybindings::parse_global_hotkey_for_conflict(
                     Some(&candidate.format_shortcut()),
@@ -187,9 +193,13 @@ impl HostCore {
                             "This shortcut is already assigned to “{action_name}”. Choose another or rebind that action first."
                         )
                     };
-                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                    let mut effects = self.finish_hotkey_recording_effects();
+                    effects.push(toast_error(msg));
+                    effects.push(self.settings_snapshot_effect());
+                    return effects;
                 }
                 self.hotkey_recording = false;
+                self.panel_keybinding_recording = false;
                 self.pending_keybinding_conflict = None;
                 self.settings_mut().hotkey = candidate;
                 self.hotkey_status = HotKeyStatus {
@@ -224,7 +234,10 @@ impl HostCore {
                     } else {
                         "Invalid clipboard shortcut: use a modifier combo or F-key"
                     };
-                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                    let mut effects = self.finish_hotkey_recording_effects();
+                    effects.push(toast_error(msg));
+                    effects.push(self.settings_snapshot_effect());
+                    return effects;
                 };
                 if candidate.is_standalone_win_key() {
                     let msg = if self.is_zh() {
@@ -232,7 +245,10 @@ impl HostCore {
                     } else {
                         "Standalone Win / RWin tap is reserved for the main launcher hotkey. Use a modifier combo or F-key for Clipboard History."
                     };
-                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                    let mut effects = self.finish_hotkey_recording_effects();
+                    effects.push(toast_error(msg));
+                    effects.push(self.settings_snapshot_effect());
+                    return effects;
                 }
                 if candidate == self.settings.hotkey {
                     let msg = if self.is_zh() {
@@ -240,7 +256,10 @@ impl HostCore {
                     } else {
                         "This shortcut is already assigned to the main launcher hotkey. Choose a different combination."
                     };
-                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                    let mut effects = self.finish_hotkey_recording_effects();
+                    effects.push(toast_error(msg));
+                    effects.push(self.settings_snapshot_effect());
+                    return effects;
                 }
                 if let Some(chord) = lumen_domain::keybindings::parse_global_hotkey_for_conflict(
                     Some(&candidate.format_shortcut()),
@@ -262,7 +281,10 @@ impl HostCore {
                             "This shortcut is already assigned to “{action_name}”. Choose another or rebind that action first."
                         )
                     };
-                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                    let mut effects = self.finish_hotkey_recording_effects();
+                    effects.push(toast_error(msg));
+                    effects.push(self.settings_snapshot_effect());
+                    return effects;
                 }
                 self.hotkey_recording = false;
                 self.panel_keybinding_recording = false;
@@ -305,6 +327,33 @@ impl HostCore {
             } => self.handle_set_keybinding(&action_id, chord.as_deref(), conflict_mode.as_deref()),
             UiToHost::ResetKeybinding { action_id } => self.handle_reset_keybinding(&action_id),
             UiToHost::ResetAllKeybindings => {
+                if let Some(clip_hk) = self.settings.clipboard_hotkey
+                    && let Some(clip_chord) =
+                        lumen_domain::keybindings::parse_global_hotkey_for_conflict(Some(
+                            &clip_hk.format_shortcut(),
+                        ))
+                    && let Some(conflict_action) =
+                        lumen_domain::keybindings::find_panel_conflict_for_global(
+                            lumen_domain::keybindings::Platform::Windows,
+                            &std::collections::BTreeMap::new(),
+                            clip_chord,
+                        )
+                {
+                    let action_name =
+                        Self::localized_keybinding_action_name(conflict_action, self.is_zh());
+                    let msg = if self.is_zh() {
+                        format!(
+                            "恢复默认将与全局剪贴板快捷键（{}）和「{action_name}」冲突，请先修改或清除剪贴板快捷键",
+                            clip_hk.format_shortcut()
+                        )
+                    } else {
+                        format!(
+                            "Resetting defaults conflicts with global Clipboard Hotkey ({}) on “{action_name}”. Change or clear the clipboard hotkey first.",
+                            clip_hk.format_shortcut()
+                        )
+                    };
+                    return vec![toast_error(msg), self.settings_snapshot_effect()];
+                }
                 self.pending_keybinding_conflict = None;
                 self.settings_mut().keybindings.clear();
                 let mut effects = self.persist_settings();
@@ -2557,6 +2606,19 @@ impl HostCore {
             }
             .to_string(),
         }
+    }
+
+    fn finish_hotkey_recording_effects(&mut self) -> Vec<HostEffect> {
+        let mut effects = Vec::new();
+        if self.hotkey_recording {
+            self.hotkey_recording = false;
+            effects.push(HostEffect::SetHotKeyRecording(false));
+        }
+        if self.panel_keybinding_recording {
+            self.panel_keybinding_recording = false;
+            effects.push(HostEffect::SetPanelKeybindingRecording(false));
+        }
+        effects
     }
 
     fn handle_set_keybinding(

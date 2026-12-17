@@ -5547,3 +5547,116 @@ fn clipboard_edit_merge_and_delete_many_dispatch_end_to_end() {
     assert!(core.clipboard.get_item(&id_file).is_none());
     assert!(core.clipboard.get_item(&id_beta).is_some());
 }
+
+#[test]
+fn rejected_hotkey_rebind_resumes_recording_and_reset_all_guards_clipboard_hotkey() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+
+    // Bind a valid clipboard hotkey (Ctrl+Shift+V).
+    let _ = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Ctrl+Shift+V".into()),
+    });
+
+    // 1. Every rejected SetHotKey while hotkey_recording=true MUST clear flag & emit SetHotKeyRecording(false).
+    for rejected in [
+        // Invalid (unmodified letter)
+        UiToHost::SetHotKey {
+            modifiers: 0,
+            vk: b'A' as u32,
+        },
+        // Mutual conflict with clipboard hotkey (Ctrl+Shift+V)
+        UiToHost::SetHotKey {
+            modifiers: crate::hotkey::MOD_CONTROL | crate::hotkey::MOD_SHIFT,
+            vk: b'V' as u32,
+        },
+        // Panel conflict (Ctrl+Y default inline preview)
+        UiToHost::SetHotKey {
+            modifiers: crate::hotkey::MOD_CONTROL,
+            vk: b'Y' as u32,
+        },
+    ] {
+        let _ = core.handle_ui_message(UiToHost::SetHotKeyRecording { active: true });
+        assert!(core.hotkey_recording);
+        let effs = core.handle_ui_message(rejected);
+        assert!(
+            !core.hotkey_recording,
+            "rejected SetHotKey must clear hotkey_recording"
+        );
+        assert!(
+            effs.iter()
+                .any(|e| matches!(e, HostEffect::SetHotKeyRecording(false))),
+            "rejected SetHotKey must emit SetHotKeyRecording(false) to restore paused global hotkeys: {effs:?}"
+        );
+    }
+
+    // 2. Every rejected SetClipboardHotKey while panel_keybinding_recording=true MUST clear flag & emit SetPanelKeybindingRecording(false).
+    for rejected in [
+        UiToHost::SetClipboardHotKey {
+            shortcut: Some("NotAKey".into()),
+        },
+        UiToHost::SetClipboardHotKey {
+            shortcut: Some("Win".into()),
+        },
+        UiToHost::SetClipboardHotKey {
+            shortcut: Some("Alt+Space".into()),
+        },
+        UiToHost::SetClipboardHotKey {
+            shortcut: Some("Ctrl+Y".into()),
+        },
+    ] {
+        let _ = core.handle_ui_message(UiToHost::SetPanelKeybindingRecording { active: true });
+        assert!(core.panel_keybinding_recording);
+        let effs = core.handle_ui_message(rejected);
+        assert!(
+            !core.panel_keybinding_recording,
+            "rejected SetClipboardHotKey must clear panel_keybinding_recording"
+        );
+        assert!(
+            effs.iter()
+                .any(|e| matches!(e, HostEffect::SetPanelKeybindingRecording(false))),
+            "rejected SetClipboardHotKey must emit SetPanelKeybindingRecording(false) to restore paused global hotkeys: {effs:?}"
+        );
+    }
+
+    // 3. ResetAllKeybindings rejects if a restored default collides with active clipboard_hotkey.
+    let _ = core.handle_ui_message(UiToHost::SetKeybinding {
+        action_id: "panel.toggle_inline_preview".into(),
+        chord: None,
+        conflict_mode: Some("reject".into()),
+    });
+    let bind_ctrl_y = core.handle_ui_message(UiToHost::SetClipboardHotKey {
+        shortcut: Some("Ctrl+Y".into()),
+    });
+    assert!(bind_ctrl_y.iter().any(|e| matches!(
+        e,
+        HostEffect::RebindClipboardHotKey(Some(cfg)) if cfg.format_shortcut() == "Ctrl+Y"
+    )));
+
+    let blocked_reset = core.handle_ui_message(UiToHost::ResetAllKeybindings);
+    assert!(
+        blocked_reset.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )),
+        "ResetAllKeybindings must reject when a default panel chord collides with clipboard_hotkey"
+    );
+    assert!(
+        core.settings()
+            .keybindings
+            .contains_key("panel.toggle_inline_preview"),
+        "existing non-colliding keybinding overrides must be preserved on rejected reset"
+    );
+
+    // Clearing clipboard_hotkey allows ResetAllKeybindings to succeed cleanly.
+    let _ = core.handle_ui_message(UiToHost::SetClipboardHotKey { shortcut: None });
+    let ok_reset = core.handle_ui_message(UiToHost::ResetAllKeybindings);
+    assert!(ok_reset.iter().any(|e| matches!(
+        e,
+        HostEffect::SendToUi(HostToUi::Toast {
+            is_error: false,
+            ..
+        })
+    )));
+    assert!(core.settings().keybindings.is_empty());
+}

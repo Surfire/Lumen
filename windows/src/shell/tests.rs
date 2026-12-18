@@ -2690,7 +2690,7 @@ fn m5_rag_scoped_qa_emits_citations_and_citation_preview_jumps_to_pdf_page() {
         .unwrap();
     writer
         .execute(
-            "INSERT INTO content_fts(rowid,body) VALUES(999,?1)",
+            "INSERT INTO content_fts(rowid,normalized) VALUES(999,?1)",
             rusqlite::params![full_norm],
         )
         .unwrap();

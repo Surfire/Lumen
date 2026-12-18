@@ -3,7 +3,9 @@
 use crate::protocol::{TranslationProviderView, TranslationStateView};
 use anyhow::{Context, Result, bail, ensure};
 use lumen::LocalHttpPolicy;
-use lumen::local_openai::{ValidatedEndpoint, validate_local_http_url};
+use lumen::local_openai::{
+    ValidatedEndpoint, validate_local_http_url, validate_local_http_url_syntax,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -72,26 +74,12 @@ impl ValidatedAiEndpoint {
     }
 }
 
-/// Validates an OpenAI-compatible provider base URL under the default strict loopback policy.
-///
-/// - Local endpoints are validated via `lumen::local_openai::validate_local_http_url`
-///   (`http://127.0.0.1`, `http://localhost`, `http://[::1]`), rejecting `unix://` sockets
-///   and non-loopback `http://` hosts.
-/// - Remote endpoints MUST use `https://`.
-pub fn validate_endpoint(raw: &str) -> Result<ValidatedAiEndpoint> {
-    validate_endpoint_with_policy(raw, LocalHttpPolicy::LoopbackOnly)
+enum EndpointPreamble<'a> {
+    Https(ValidatedAiEndpoint),
+    LocalHttp(&'a str),
 }
 
-/// Validates an OpenAI-compatible provider base URL under an explicit [`LocalHttpPolicy`].
-///
-/// - Remote endpoints MUST use `https://`.
-/// - Plaintext `http://` endpoints are validated via `lumen::local_openai::validate_local_http_url`
-///   (loopback-only by default, or RFC 1918 / IPv6 ULA / `.local` mDNS when opted in, with
-///   DNS-resolved IP enforcement and zero `unix://` support).
-pub fn validate_endpoint_with_policy(
-    raw: &str,
-    policy: LocalHttpPolicy,
-) -> Result<ValidatedAiEndpoint> {
+fn validate_endpoint_preamble(raw: &str) -> Result<EndpointPreamble<'_>> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "AI endpoint URL must not be empty");
     ensure!(
@@ -128,30 +116,70 @@ pub fn validate_endpoint_with_policy(
         );
         let (host, port) = parse_https_authority(authority)?;
         let base_path = normalize_https_base_path(raw_path)?;
-        return Ok(ValidatedAiEndpoint::Https {
+        return Ok(EndpointPreamble::Https(ValidatedAiEndpoint::Https {
             host,
             port,
             base_path,
-        });
+        }));
     }
 
     if scheme.eq_ignore_ascii_case("unix") {
         bail!("unix:// socket endpoints are not supported for AI providers");
     }
 
-    match validate_local_http_url(trimmed, policy)? {
-        ValidatedEndpoint::Http {
-            host,
-            addrs,
-            base_path,
-        } => Ok(ValidatedAiEndpoint::LocalHttp {
-            host,
-            addrs,
-            base_path,
-        }),
-        ValidatedEndpoint::Unix { .. } => {
-            bail!("unix:// socket endpoints are not supported for AI providers")
-        }
+    Ok(EndpointPreamble::LocalHttp(trimmed))
+}
+
+/// Validates an OpenAI-compatible provider base URL syntactically under `policy` without
+/// performing synchronous DNS/mDNS resolution (suitable for foreground Settings save).
+///
+/// - Remote endpoints MUST use `https://`.
+/// - Plaintext `http://` endpoints are validated via `validate_local_http_url_syntax`
+///   (loopback-only by default, or RFC 1918 / IPv6 ULA / `.local` mDNS when opted in).
+/// - Rejects `unix://` sockets, public HTTP hosts, and malformed URLs.
+pub fn validate_endpoint_syntax_with_policy(raw: &str, policy: LocalHttpPolicy) -> Result<()> {
+    match validate_endpoint_preamble(raw)? {
+        EndpointPreamble::Https(_) => Ok(()),
+        EndpointPreamble::LocalHttp(trimmed) => validate_local_http_url_syntax(trimmed, policy),
+    }
+}
+
+/// Validates an OpenAI-compatible provider base URL under the default strict loopback policy.
+///
+/// - Local endpoints are validated via `lumen::local_openai::validate_local_http_url`
+///   (`http://127.0.0.1`, `http://localhost`, `http://[::1]`), rejecting `unix://` sockets
+///   and non-loopback `http://` hosts.
+/// - Remote endpoints MUST use `https://`.
+pub fn validate_endpoint(raw: &str) -> Result<ValidatedAiEndpoint> {
+    validate_endpoint_with_policy(raw, LocalHttpPolicy::LoopbackOnly)
+}
+
+/// Validates an OpenAI-compatible provider base URL under an explicit [`LocalHttpPolicy`].
+///
+/// - Remote endpoints MUST use `https://`.
+/// - Plaintext `http://` endpoints are validated via `lumen::local_openai::validate_local_http_url`
+///   (loopback-only by default, or RFC 1918 / IPv6 ULA / `.local` mDNS when opted in, with
+///   DNS-resolved IP enforcement and zero `unix://` support).
+pub fn validate_endpoint_with_policy(
+    raw: &str,
+    policy: LocalHttpPolicy,
+) -> Result<ValidatedAiEndpoint> {
+    match validate_endpoint_preamble(raw)? {
+        EndpointPreamble::Https(ep) => Ok(ep),
+        EndpointPreamble::LocalHttp(trimmed) => match validate_local_http_url(trimmed, policy)? {
+            ValidatedEndpoint::Http {
+                host,
+                addrs,
+                base_path,
+            } => Ok(ValidatedAiEndpoint::LocalHttp {
+                host,
+                addrs,
+                base_path,
+            }),
+            ValidatedEndpoint::Unix { .. } => {
+                bail!("unix:// socket endpoints are not supported for AI providers")
+            }
+        },
     }
 }
 
@@ -1317,6 +1345,24 @@ mod tests {
         assert!(validate_endpoint_with_policy("http://0.0.0.0:11434/v1", lan).is_err());
         assert!(validate_endpoint_with_policy("http://example.com/v1", lan).is_err());
         assert!(validate_endpoint_with_policy("unix:///tmp/ollama.sock", lan).is_err());
+
+        // Syntax-only validation accepts offline .local mDNS hosts without DNS when opted in,
+        // rejects them under LoopbackOnly, and always rejects public/metadata HTTP and unix://.
+        assert!(
+            validate_endpoint_syntax_with_policy(
+                "http://offline-nas-test.local:11434/v1",
+                LocalHttpPolicy::LoopbackOnly
+            )
+            .is_err()
+        );
+        assert!(
+            validate_endpoint_syntax_with_policy("http://offline-nas-test.local:11434/v1", lan)
+                .is_ok()
+        );
+        assert!(validate_endpoint_syntax_with_policy("http://8.8.8.8:11434/v1", lan).is_err());
+        assert!(validate_endpoint_syntax_with_policy("http://169.254.169.254/v1", lan).is_err());
+        assert!(validate_endpoint_syntax_with_policy("unix:///tmp/ollama.sock", lan).is_err());
+        assert!(validate_endpoint_syntax_with_policy("https://api.openai.com/v1", lan).is_ok());
 
         assert_eq!(
             parse_ai_query("tr en: hello world", true, "simplified_chinese"),

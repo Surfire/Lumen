@@ -5842,3 +5842,80 @@ fn issue_94_double_tap_hotkey_dispatch_rebind_and_clipboard_guard() {
     )));
     assert_eq!(core.hotkey_config(), HotKeyConfig::default());
 }
+
+#[test]
+fn issue_93_save_ai_provider_accepts_offline_mdns_local_without_dns() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.set_settings_window_visible(true);
+
+    // 1. With allow_lan_http == false, offline .local endpoint is rejected immediately.
+    let rejected_default = core.handle_ui_message(UiToHost::SaveAiProvider {
+        id: None,
+        name: "Offline NAS".to_string(),
+        base_url: "http://offline-nas-test.local:11434/v1".to_string(),
+        model: "qwen3".to_string(),
+        api_format: Some("openai_chat".to_string()),
+        api_key: None,
+        clear_api_key: false,
+        set_active: true,
+    });
+    assert!(
+        rejected_default.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+        )),
+        "offline .local HTTP must be rejected when allow_lan_http is false"
+    );
+    assert!(core.settings().ai_providers.is_empty());
+
+    // 2. With allow_lan_http == true, offline .local endpoint saves cleanly without blocking DNS.
+    let _ = core.handle_ui_message(UiToHost::SetAllowLanHttp { enabled: true });
+    let saved_mdns = core.handle_ui_message(UiToHost::SaveAiProvider {
+        id: None,
+        name: "Offline NAS".to_string(),
+        base_url: "http://offline-nas-test.local:11434/v1".to_string(),
+        model: "qwen3".to_string(),
+        api_format: Some("openai_chat".to_string()),
+        api_key: None,
+        clear_api_key: false,
+        set_active: true,
+    });
+    assert!(
+        saved_mdns.iter().any(|e| matches!(
+            e,
+            HostEffect::SendToUi(HostToUi::Toast {
+                is_error: false,
+                ..
+            })
+        )),
+        "offline .local HTTP must succeed on save via syntax-only validation when allow_lan_http is true"
+    );
+    assert_eq!(
+        core.settings()
+            .active_ai_provider()
+            .map(|p| p.base_url.as_str()),
+        Some("http://offline-nas-test.local:11434/v1")
+    );
+
+    // 3. Public IP and cloud metadata HTTP remain rejected even when allow_lan_http == true.
+    for bad_url in ["http://8.8.8.8:11434/v1", "http://169.254.169.254/v1"] {
+        let rej = core.handle_ui_message(UiToHost::SaveAiProvider {
+            id: None,
+            name: "Blocked".to_string(),
+            base_url: bad_url.to_string(),
+            model: "qwen3".to_string(),
+            api_format: Some("openai_chat".to_string()),
+            api_key: None,
+            clear_api_key: false,
+            set_active: false,
+        });
+        assert!(
+            rej.iter().any(|e| matches!(
+                e,
+                HostEffect::SendToUi(HostToUi::Toast { is_error: true, .. })
+            )),
+            "{bad_url} must remain rejected even when allow_lan_http is true"
+        );
+    }
+}

@@ -1974,7 +1974,7 @@ impl HostCore {
             ))];
         }
         let policy = lumen::LocalHttpPolicy::from_allow_lan(self.settings.allow_lan_http);
-        if let Err(err) = validate_endpoint_with_policy(&base_url, policy) {
+        if let Err(err) = validate_endpoint_syntax_with_policy(&base_url, policy) {
             return vec![toast_error(err.to_string())];
         }
         let saved = self.settings_mut().upsert_ai_provider(

@@ -253,8 +253,10 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
  <key>NSContactsUsageDescription</key><string>Lumen searches your local Contacts only after you explicitly turn on Contacts search in Settings.</string>
  <key>NSCalendarsFullAccessUsageDescription</key><string>Lumen searches your upcoming Calendar events and meeting links only after you explicitly turn on Calendar search in Settings.</string>
  <key>NSRemindersFullAccessUsageDescription</key><string>Lumen searches and lets you complete your Reminders only after you explicitly turn on Reminders search in Settings.</string>
+ <key>NSLocalNetworkUsageDescription</key><string>Lumen connects to local network AI or embedding servers only after you explicitly turn on Allow Local Network HTTP in Settings.</string>
  <key>NSAppTransportSecurity</key>
  <dict>
+  <key>NSAllowsLocalNetworking</key><true/>
   <key>NSExceptionDomains</key>
   <dict>
    <key>127.0.0.1</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>

@@ -1755,9 +1755,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         let clips = commands.selectedClips
         guard case .clipboard(let filter) = commands.resolution,
               clipboard.copySelection(clips) else { return }
+        guard reopen else { dismissAndPaste(fromHistory: true); return }
         let ids = Set(clips.map(\.id))
         dismissAndPaste(fromHistory: true) { [weak self] in
-            guard reopen, let self, !self.searchPresented else { return }
+            guard let self, !self.searchPresented else { return }
             self.toggleClipboardHistory()
             if !filter.isEmpty { self.setSearchFieldAndRoute(filter) }
             self.commands.restoreClipboardSelection(ids, focus: id)
@@ -1775,35 +1776,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         }
         let pid = lastFrontmostSnapshot?.pid
         dismissPanel(forPaste: true)
-        #if LUMEN_SMOKE
-        if let smoke {
-            smoke.pasteIntoPreviousAppCount += 1
-            afterPaste?()
-            return
-        }
-        #endif
-        guard let pid, let target = NSRunningApplication(processIdentifier: pid) else { return }
-        guard windowManagement.isTrusted == true else { return }
+        let generation = searchPresentationGeneration
         let board = targetPasteboard
         let change = board.changeCount
+        let target = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+
         func paste() {
-            guard target.isActive, board.changeCount == change else { return }
-            guard let source = CGEventSource(stateID: .combinedSessionState),
-                  let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
-                  let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else {
+            guard let afterPaste else {
+                #if LUMEN_SMOKE
+                if let smoke { smoke.pasteIntoPreviousAppCount += 1; return }
+                #endif
+                guard let target, target.isActive, board.changeCount == change else { return }
+                Self.postPaste(to: target.processIdentifier)
                 return
             }
-            down.flags = .maskCommand
-            up.flags = .maskCommand
-            down.postToPid(pid)
-            up.postToPid(pid)
-            if let afterPaste { DispatchQueue.main.async { afterPaste() } }
+            // The nonactivating panel still takes keyboard focus when it returns.
+            // Finish the target's Paste action before making the panel key again.
+            Task { @MainActor [weak self] in
+                guard let self, self.searchPresentationGeneration == generation,
+                      board.changeCount == change else { return }
+                #if LUMEN_SMOKE
+                if let smoke {
+                    guard smoke.pasteReceiver.readSelection(from: board, type: .string) else { return }
+                    smoke.pasteIntoPreviousAppCount += 1
+                }
+                #endif
+                if let target, !self.isSmokeRun {
+                    await self.pasteBeforeReturning(to: target, generation: generation, change: change)
+                    guard target.isActive else { return }
+                }
+                guard self.searchPresentationGeneration == generation else { return }
+                afterPaste()
+            }
         }
+        #if LUMEN_SMOKE
+        if smoke != nil { paste(); return }
+        #endif
+        guard let target, windowManagement.isTrusted == true else { return }
         if target.isActive { paste(); return }
         pasteActivation = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
             .first()
             .sink { _ in paste() }
         if !target.activate() { pasteActivation = nil }
+    }
+
+    private func pasteBeforeReturning(to target: NSRunningApplication, generation: UInt64, change: Int) async {
+        let pid = target.processIdentifier
+        let command = await Task.detached(priority: .userInitiated) {
+            LiveSelectionAXSystemBridge().pasteMenuItem(for: pid)
+        }.value
+        guard target.isActive, searchPresentationGeneration == generation,
+              targetPasteboard.changeCount == change else { return }
+        if let command {
+            let result = await Task.detached(priority: .userInitiated) {
+                guard let item = command.axElement else { return AXError.invalidUIElement }
+                return AXUIElementPerformAction(item, kAXPressAction as CFString)
+            }.value
+            // A timeout may mean the app already accepted the action. Never paste twice.
+            if result == .success || result == .cannotComplete { return }
+        }
+        guard target.isActive, searchPresentationGeneration == generation,
+              targetPasteboard.changeCount == change else { return }
+        Self.postPaste(to: pid)
+        await Task.yield()
+    }
+
+    private static func postPaste(to pid: pid_t) {
+        guard let source = CGEventSource(stateID: .privateState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false) else { return }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.postToPid(pid)
+        up.postToPid(pid)
     }
 
     private func showClipboardActions() {

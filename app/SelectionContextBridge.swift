@@ -268,6 +268,29 @@ struct LiveSelectionAXSystemBridge: SelectionAXSystemBridge {
         ) == .success
     }
 
+    /// Resolve the standard unmodified Command-V item regardless of menu language.
+    /// AX encodes Command implicitly, so zero excludes Shift, Control, Option and NoCommand.
+    func pasteMenuItem(for pid: pid_t) -> SelectionAXNode? {
+        guard let app = applicationElement(for: pid),
+              let bar = elementAttribute(kAXMenuBarAttribute, of: app),
+              let headings = elementArrayAttribute(kAXChildrenAttribute, of: bar) else { return nil }
+        let keys = [kAXMenuItemCmdCharAttribute, kAXMenuItemCmdModifiersAttribute, kAXEnabledAttribute] as CFArray
+        for heading in headings {
+            guard let menu = elementArrayAttribute(kAXChildrenAttribute, of: heading)?.first,
+                  let items = elementArrayAttribute(kAXChildrenAttribute, of: menu) else { continue }
+            for item in items {
+                guard let element = item.axElement else { continue }
+                var values: CFArray?
+                guard AXUIElementCopyMultipleAttributeValues(element, keys, [], &values) == .success,
+                      let fields = values as? [Any], fields.count == 3,
+                      (fields[0] as? String)?.lowercased() == "v",
+                      (fields[1] as? NSNumber)?.intValue == 0 else { continue }
+                return fields[2] as? Bool == true ? item : nil
+            }
+        }
+        return nil
+    }
+
     private func rawAttribute(_ attribute: String, of node: SelectionAXNode) -> CFTypeRef? {
         guard let element = node.axElement else { return nil }
         var value: CFTypeRef?

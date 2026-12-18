@@ -42,6 +42,7 @@ final class LauncherSmoke {
     var wasActivated = false
     var dispatchedQuicklinks: [URL] = []
     var pasteIntoPreviousAppCount = 0
+    let pasteReceiver = NSTextView()
     var openedInTerminal: [(directory: URL, terminal: URL)] = []
     var preferredTerminalOverride: URL?
     var openedWith: [(file: URL, application: URL)] = []
@@ -1174,9 +1175,16 @@ final class LauncherSmoke {
                   pasteIntoPreviousAppCount == beforeDeniedPaste,
                   "denied modified Return lost the selection or sent a paste")
         windowAdapter.trusted = true
-        for flag: NSEvent.ModifierFlags in [.command, .control] {
+        pasteReceiver.string = ""
+        var expectedText = ""
+        // Distinct Return presses without any intervening Command flagsChanged event.
+        for flag: NSEvent.ModifierFlags in [.command, .command, .command, .control] {
             let count = pasteIntoPreviousAppCount
             try key(kVK_Return, "\r", in: app, throughPanel: true, flags: flag)
+            try check(!app.searchPresented, "history reclaimed focus before the paste receiver ran")
+            try await until("history did not reopen after paste") { app.searchPresented }
+            expectedText += "recent text\n" + invoice
+            try check(pasteReceiver.string == expectedText, "continuous modified Return lost or duplicated text")
             try check(pasteIntoPreviousAppCount == count + 1 && app.searchPresented &&
                       app.commands.selectedClips.map(\.text) == ["recent text", invoice],
                       "modified Return lost the history selection")

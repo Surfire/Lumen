@@ -15,6 +15,10 @@ use lumen_domain::{
         parse_open_er_json,
     },
     crypto::{base64_decode_strict, base64_encode, sha256_hex},
+    double_tap::{
+        DEFAULT_MAX_TAP_HOLD_MS, DEFAULT_MAX_TAP_INTERVAL_MS, DEFAULT_TRIGGER_COOLDOWN_MS,
+        DoubleTapAction, DoubleTapEventKind, DoubleTapModifier, DoubleTapPhase, DoubleTapState,
+    },
     frecency::{FrecencyStore, MAX_GLOBAL_ENTRIES, MAX_QUERY_ENTRIES},
     snippets::{
         LocalDateTime, MAX_SNIPPET_CONTENT_BYTES, MAX_TEMPLATE_CLIPBOARD_BYTES, SnippetLibrary,
@@ -693,4 +697,238 @@ fn property_inv71_and_inv72_exhaustive_grid_sweep() {
             }
         }
     }
+}
+
+#[test]
+fn double_tap_state_machine_and_canonical_codec_invariants() {
+    // 1. C-ABI POD layout and discriminant bijections
+    assert_eq!(std::mem::size_of::<DoubleTapState>(), 64);
+    assert_eq!(std::mem::align_of::<DoubleTapState>(), 8);
+    assert_eq!(DEFAULT_MAX_TAP_HOLD_MS, 300);
+    assert_eq!(DEFAULT_MAX_TAP_INTERVAL_MS, 350);
+    assert_eq!(DEFAULT_TRIGGER_COOLDOWN_MS, 250);
+
+    for v in 0u8..=16 {
+        if let Some(m) = DoubleTapModifier::from_u8(v) {
+            assert_eq!(m.as_u8(), v);
+        }
+        if let Some(e) = DoubleTapEventKind::from_u8(v) {
+            assert_eq!(e.as_u8(), v);
+        }
+        if let Some(a) = DoubleTapAction::from_u8(v) {
+            assert_eq!(a.as_u8(), v);
+        }
+        if let Some(p) = DoubleTapPhase::from_u8(v) {
+            assert_eq!(p.as_u8(), v);
+        }
+    }
+
+    // 2. Canonical codec round-trip invariants for every modifier
+    for &modifier in DoubleTapModifier::ALL {
+        let win = modifier.canonical_windows();
+        let mac = modifier.canonical_macos();
+        let glyph = modifier.display_macos();
+        assert_eq!(DoubleTapModifier::parse_canonical(win), Some(modifier));
+        assert_eq!(DoubleTapModifier::parse_canonical(mac), Some(modifier));
+        assert_eq!(DoubleTapModifier::parse_canonical(glyph), Some(modifier));
+        assert_eq!(
+            DoubleTapModifier::parse_canonical(&win.to_ascii_lowercase()),
+            Some(modifier)
+        );
+        assert_eq!(
+            DoubleTapModifier::parse_canonical(&mac.to_ascii_uppercase()),
+            Some(modifier)
+        );
+        // Serde snake_case round-trip & bare-name compatibility
+        let serialized = serde_json::to_string(&modifier).unwrap();
+        let bare = serialized.trim_matches('"');
+        assert_eq!(DoubleTapModifier::parse_modifier_name(bare), Some(modifier));
+        assert_eq!(DoubleTapModifier::parse_canonical(bare), None);
+        assert_eq!(
+            serde_json::from_str::<DoubleTapModifier>(&serialized).unwrap(),
+            modifier
+        );
+    }
+
+    // 3. Exhaustive interruption-suppression property:
+    // Inserting an Interrupt at ANY position inside a valid double-tap MUST prevent Trigger.
+    let valid_seq = [
+        (DoubleTapEventKind::TargetDown, 1000u64),
+        (DoubleTapEventKind::TargetUp, 1050),
+        (DoubleTapEventKind::TargetDown, 1150),
+        (DoubleTapEventKind::TargetUp, 1200),
+    ];
+    for &modifier in DoubleTapModifier::ALL {
+        // Baseline without interrupt triggers exactly once at the final event
+        let mut baseline = DoubleTapState::new(modifier);
+        let baseline_triggers: Vec<usize> = valid_seq
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(ev, ts))| {
+                (baseline.step(ev, ts, false) == DoubleTapAction::Trigger).then_some(i)
+            })
+            .collect();
+        assert_eq!(baseline_triggers, vec![3]);
+
+        // Interrupt inserted after step 0 (during tap 1), after step 1 (between taps),
+        // or after step 2 (during tap 2) MUST yield zero triggers.
+        for insert_after in 0..3 {
+            let mut st = DoubleTapState::new(modifier);
+            let mut triggers = 0usize;
+            for (i, &(ev, ts)) in valid_seq.iter().enumerate() {
+                if st.step(ev, ts, false) == DoubleTapAction::Trigger {
+                    triggers += 1;
+                }
+                if i == insert_after {
+                    let intr_ts = ts + 10;
+                    if st.step(DoubleTapEventKind::Interrupt, intr_ts, false)
+                        == DoubleTapAction::Trigger
+                    {
+                        triggers += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                triggers, 0,
+                "Interrupt after step {insert_after} must suppress trigger for {modifier:?}"
+            );
+        }
+    }
+
+    // 4. Exhaustive timing grid sweep over (hold1, gap, hold2) checking exact boundary contract
+    let hold_samples = [0u64, 1, 150, 299, 300, 301, 500];
+    let gap_samples = [0u64, 1, 150, 349, 350, 351, 600];
+    for &h1 in &hold_samples {
+        for &gap in &gap_samples {
+            for &h2 in &hold_samples {
+                let mut st = DoubleTapState::new(DoubleTapModifier::Control);
+                let t0 = 10_000u64;
+                let t1 = t0 + h1;
+                let t2 = t1 + gap;
+                let t3 = t2 + h2;
+                assert_eq!(
+                    st.step(DoubleTapEventKind::TargetDown, t0, false),
+                    DoubleTapAction::None
+                );
+                assert_eq!(
+                    st.step(DoubleTapEventKind::TargetUp, t1, false),
+                    DoubleTapAction::None
+                );
+                assert_eq!(
+                    st.step(DoubleTapEventKind::TargetDown, t2, false),
+                    DoubleTapAction::None
+                );
+                let action = st.step(DoubleTapEventKind::TargetUp, t3, false);
+                let should_trigger = h1 <= DEFAULT_MAX_TAP_HOLD_MS
+                    && gap <= DEFAULT_MAX_TAP_INTERVAL_MS
+                    && h2 <= DEFAULT_MAX_TAP_HOLD_MS;
+                assert_eq!(
+                    action == DoubleTapAction::Trigger,
+                    should_trigger,
+                    "timing mismatch for h1={h1}, gap={gap}, h2={h2}"
+                );
+
+                // If gap > max_interval_ms AND h2 <= max_hold_ms, tap 2 became a fresh tap 1,
+                // so a quick 3rd tap 200ms later MUST trigger!
+                if !should_trigger && h2 <= DEFAULT_MAX_TAP_HOLD_MS {
+                    let t4 = t3 + 200;
+                    let t5 = t4 + 40;
+                    assert_eq!(
+                        st.step(DoubleTapEventKind::TargetDown, t4, false),
+                        DoubleTapAction::None
+                    );
+                    let third = st.step(DoubleTapEventKind::TargetUp, t5, false);
+                    assert_eq!(
+                        third,
+                        DoubleTapAction::Trigger,
+                        "re-armed 3rd tap should trigger for h1={h1}, gap={gap}, h2={h2}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Deterministic pseudo-random property fuzz across 10,000 events verifying global invariants:
+    //    - Trigger ONLY occurs on TargetUp with other_modifier_or_mouse_down == false
+    //    - After Trigger, phase is always Idle and has_triggered == 1
+    //    - Every pair of Triggers is separated by >= cooldown_ms (monotonic clock)
+    //    - A Trigger never occurs if an Interrupt happened since the tap-1 TargetDown
+    let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let mut st = DoubleTapState::new(DoubleTapModifier::Super);
+    let mut now = 0u64;
+    let mut last_trigger_seen: Option<u64> = None;
+    let mut trigger_count = 0usize;
+    let mut interrupt_in_gesture = false;
+    let mut other_in_gesture = false;
+    for _ in 0..25_000 {
+        let dt = match next_u64() % 5 {
+            0 => 0,
+            1 => 25,
+            2 => 100,
+            3 => 260,
+            _ => 400,
+        };
+        now += dt;
+        let event = match next_u64() % 5 {
+            0 | 1 => DoubleTapEventKind::TargetDown,
+            2 | 3 => DoubleTapEventKind::TargetUp,
+            _ => DoubleTapEventKind::Interrupt,
+        };
+        let other = (next_u64() % 8) == 0;
+
+        let prev_phase = st.current_phase().unwrap();
+        let action = st.step(event, now, other);
+        let new_phase = st.current_phase().expect("phase must remain valid");
+
+        if new_phase == DoubleTapPhase::FirstDown && prev_phase != DoubleTapPhase::FirstDown {
+            interrupt_in_gesture = false;
+            other_in_gesture = other;
+        } else {
+            if event == DoubleTapEventKind::Interrupt {
+                interrupt_in_gesture = true;
+            }
+            if other {
+                other_in_gesture = true;
+            }
+        }
+
+        if action == DoubleTapAction::Trigger {
+            trigger_count += 1;
+            assert_eq!(prev_phase, DoubleTapPhase::SecondDown);
+            assert_eq!(event, DoubleTapEventKind::TargetUp);
+            assert!(
+                !other,
+                "Trigger must never fire with other modifier/mouse down"
+            );
+            assert!(
+                !other_in_gesture,
+                "Trigger must never fire if other modifier/mouse was down during gesture"
+            );
+            assert!(
+                !interrupt_in_gesture,
+                "Trigger must never fire if Interrupt occurred during gesture"
+            );
+            assert_eq!(new_phase, DoubleTapPhase::Idle);
+            assert_eq!(st.has_triggered, 1);
+            assert_eq!(st.last_trigger_ms, now);
+            if let Some(prev_t) = last_trigger_seen {
+                assert!(
+                    now - prev_t >= DEFAULT_TRIGGER_COOLDOWN_MS,
+                    "Cooldown violated: prev={prev_t}, now={now}"
+                );
+            }
+            last_trigger_seen = Some(now);
+        }
+    }
+    assert!(
+        trigger_count > 50,
+        "fuzz sweep should exercise many valid triggers, got {trigger_count}"
+    );
 }

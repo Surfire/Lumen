@@ -3858,6 +3858,324 @@ private func testBatteryDeferralStatusLaneAndStreamYield() async throws {
                   "streamEmbeddings yielded before threshold (\(emittedBatches) < \(Launcher.streamContentYieldBatchThreshold))")
 }
 
+// MARK: - Suite 24: Issue #93 Opt-In Private LAN HTTP Policy
+
+@MainActor
+private func testOptInLanHttpEndpointPolicy() throws {
+    // 1. Loopback URLs always accepted regardless of allowLanHttp.
+    let alwaysValidEmbedding = [
+        "http://127.0.0.1:8000/v1",
+        "http://127.0.0.1:11434",
+        "http://localhost:11434/v1",
+        "http://[::1]:8000/v1",
+        "unix:///tmp/omlx.sock",
+    ]
+    for url in alwaysValidEmbedding {
+        try propCheck(TextEmbeddingBackendConfig.isLoopbackEndpointURL(url),
+                      "isLoopbackEndpointURL rejected valid loopback URL: \(url)")
+        try propCheck(TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: false),
+                      "isAllowedEndpointURL(false) rejected loopback URL: \(url)")
+        try propCheck(TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: true),
+                      "isAllowedEndpointURL(true) rejected loopback URL: \(url)")
+    }
+
+    // 2. Private LAN (RFC 1918, IPv6 ULA, IPv4-mapped RFC 1918, mDNS *.local) rejected by default, accepted when opted in.
+    let lanOnlyValid = [
+        "http://10.0.0.5:8000/v1",
+        "http://172.16.0.1:11434",
+        "http://172.31.255.254:8000/v1",
+        "http://192.168.1.50:11434/v1",
+        "http://[fc00::1]:8000/v1",
+        "http://[fd12:3456:789a::1]:11434/v1",
+        "http://[::ffff:192.168.1.10]:8000/v1",
+        "http://ollama.local:11434/v1",
+        "http://mac-studio.local:8000",
+        "http://my-node-1.lab.local:8080/v1",
+    ]
+    for url in lanOnlyValid {
+        try propCheck(!TextEmbeddingBackendConfig.isLoopbackEndpointURL(url),
+                      "isLoopbackEndpointURL must reject LAN URL: \(url)")
+        try propCheck(!TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: false),
+                      "isAllowedEndpointURL(false) must reject LAN URL: \(url)")
+        try propCheck(TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: true),
+                      "isAllowedEndpointURL(true) must accept LAN URL: \(url)")
+    }
+
+    // 3. Public IPs, IMDS/link-local, 0.0.0.0, public domains, userinfo, query, fragment, malformed hosts ALWAYS rejected.
+    let alwaysRejected = [
+        "",
+        "https://api.openai.com/v1",
+        "https://192.168.1.50:8000/v1",
+        "http://8.8.8.8:8000/v1",
+        "http://1.1.1.1/v1",
+        "http://172.15.255.255:8000/v1",
+        "http://172.32.0.1:8000/v1",
+        "http://192.169.1.1:8000/v1",
+        "http://100.64.0.1:8000/v1",
+        "http://169.254.169.254/latest/meta-data",
+        "http://0.0.0.0:8000/v1",
+        "http://[::]:8000/v1",
+        "http://[fe80::1]:8000/v1",
+        "http://[2001:db8::1]:8000/v1",
+        "http://api.openai.com/v1",
+        "http://ollama.local.evil.com:11434/v1",
+        "http://.local:11434/v1",
+        "http://bad..local:11434/v1",
+        "http://-bad.local:11434/v1",
+        "http://bad-.local:11434/v1",
+        "http://user:pass@192.168.1.50:8000/v1",
+        "http://192.168.1.50:8000/v1?token=1",
+        "http://192.168.1.50:8000/v1#frag",
+        "http://192.168.1.50:8000/v1/../secret",
+        "http://192.168.1.50:/v1",
+        "http://192.168.1.50:0/v1",
+        "http://010.0.0.1:8000/v1",
+        "http://10.1:8000/v1",
+        "unix://relative.sock",
+        "unix:///tmp/../evil.sock",
+    ]
+    for url in alwaysRejected {
+        try propCheck(!TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: false),
+                      "isAllowedEndpointURL(false) accepted unsafe URL: \(url)")
+        try propCheck(!TextEmbeddingBackendConfig.isAllowedEndpointURL(url, allowLanHttp: true),
+                      "isAllowedEndpointURL(true) accepted unsafe URL: \(url)")
+    }
+
+    // 4. Cross-check Swift syntax validator against live Rust FFI `lumen_rpc_json` (`validate_local_http`).
+    let ffiParityCases: [(String, Bool)] = [
+        ("http://127.0.0.1:8000/v1", false),
+        ("http://192.168.1.50:11434/v1", false),
+        ("http://192.168.1.50:11434/v1", true),
+        ("http://[fd12:3456::1]:8000/v1", true),
+        ("http://ollama.local:11434/v1", true),
+        ("http://169.254.169.254/latest/meta-data", true),
+        ("http://0.0.0.0:8000/v1", true),
+        ("http://8.8.8.8:8000/v1", true),
+        ("http://user:pass@192.168.1.50:8000/v1", true),
+        ("http://192.168.1.50:8000/v1?q=1", true),
+    ]
+    for (idx, item) in ffiParityCases.enumerated() {
+        let reqObj: [String: Any] = [
+            "id": idx + 1,
+            "op": "validate_local_http",
+            "url": item.0,
+            "allow_lan_http": item.1,
+        ]
+        let reqData = try JSONSerialization.data(withJSONObject: reqObj)
+        let reqStr = String(data: reqData, encoding: .utf8)!
+        let replyPtr = reqStr.withCString { lumen_rpc_json(nil, $0) }
+        try propCheck(replyPtr != nil, "lumen_rpc_json(validate_local_http) returned NULL for \(item.0)")
+        defer { lumen_string_free(replyPtr) }
+        let replyData = Data(String(cString: replyPtr!).utf8)
+        let replyJSON = try JSONSerialization.jsonObject(with: replyData) as? [String: Any]
+        let resultObj = replyJSON?["result"] as? [String: Any]
+        let rustValid = resultObj?["valid"] as? Bool
+        let swiftValid = TextEmbeddingBackendConfig.isAllowedEndpointURL(item.0, allowLanHttp: item.1)
+        try propCheck(rustValid == swiftValid,
+                      "Swift/Rust validate_local_http mismatch for \(item.0) (allowLan=\(item.1)): swift=\(swiftValid), rust=\(String(describing: rustValid))")
+    }
+
+    // 5. CLI arguments & LauncherEngine propagation.
+    let lanBackend = TextEmbeddingBackendConfig(mode: .localOpenAI, baseURL: "http://192.168.1.50:11434/v1", model: "bge-m3")
+    try propCheck(!lanBackend.isValidLocalOpenAI, "default isValidLocalOpenAI must reject LAN URL")
+    try propCheck(lanBackend.openAICliArguments.isEmpty, "default openAICliArguments must be empty for LAN URL")
+    try propCheck(lanBackend.isValidLocalOpenAI(allowLanHttp: true), "LAN backend must be valid when allowLanHttp=true")
+    try propCheck(
+        lanBackend.openAICliArguments(allowLanHttp: true) == ["--openai-url", "http://192.168.1.50:11434/v1", "--openai-model", "bge-m3", "--allow-lan-http"],
+        "openAICliArguments(allowLanHttp: true) did not append --allow-lan-http"
+    )
+
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("lumen-lan-prop-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let suite = "io.github.surfire.lumen.prop.lan.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let eng = LauncherEngine(executable: URL(fileURLWithPath: "/usr/bin/true"), database: tmp.appendingPathComponent("lan.sqlite"))
+    let launcher = Launcher(engine: eng, defaults: defaults, locale: "en")
+    defer { launcher.close() }
+    try propCheck(!launcher.allowLanHttp, "allowLanHttp must default to false")
+    try propCheck(!eng.allowLanHttp, "engine.allowLanHttp must default to false")
+    launcher.setAllowLanHttp(true)
+    try propCheck(launcher.allowLanHttp && eng.allowLanHttp, "setAllowLanHttp(true) did not propagate to engine")
+    try propCheck(defaults.bool(forKey: TextEmbeddingBackendConfig.allowLanHttpDefaultsKey),
+                  "allowLanHttp did not persist under \(TextEmbeddingBackendConfig.allowLanHttpDefaultsKey)")
+    eng.setTextEmbeddingBackend(lanBackend)
+    try propCheck(eng.embedArguments(stream: false).contains("--allow-lan-http"),
+                  "embedArguments missing --allow-lan-http when opted in")
+    try propCheck(eng.modelStatusArguments(verify: true).contains("--allow-lan-http"),
+                  "modelStatusArguments missing --allow-lan-http when opted in")
+    try propCheck(eng.semanticServeArguments().contains("--allow-lan-http"),
+                  "semanticServeArguments missing --allow-lan-http when opted in")
+    try propCheck(eng.diagnoseArguments(path: "/tmp/a.pdf").contains("--allow-lan-http"),
+                  "diagnoseArguments missing --allow-lan-http when opted in")
+
+    // 6. TranslationEndpoint & AgentProviderPayload.
+    try propCheck((try? TranslationEndpoint("https://api.openai.com/v1", allowLanHttp: false)) != nil,
+                  "TranslationEndpoint rejected HTTPS URL")
+    try propCheck((try? TranslationEndpoint("http://192.168.1.50:11434/v1", allowLanHttp: false)) == nil,
+                  "TranslationEndpoint(allowLanHttp: false) must reject LAN HTTP")
+    let lanEp = try TranslationEndpoint("http://192.168.1.50:11434", allowLanHttp: true)
+    try propCheck(lanEp.url.absoluteString == "http://192.168.1.50:11434/v1",
+                  "TranslationEndpoint LAN normalization failed: \(lanEp.url.absoluteString)")
+    let ulaEp = try TranslationEndpoint("http://[fd12:3456::1]:8000", allowLanHttp: true)
+    try propCheck(ulaEp.url.absoluteString == "http://[fd12:3456::1]:8000/v1",
+                  "TranslationEndpoint IPv6 ULA normalization failed: \(ulaEp.url.absoluteString)")
+    let mdnsEp = try TranslationEndpoint("http://ollama.local:11434/v1", allowLanHttp: true)
+    try propCheck(mdnsEp.url.absoluteString == "http://ollama.local:11434/v1",
+                  "TranslationEndpoint mDNS .local normalization failed: \(mdnsEp.url.absoluteString)")
+    try propCheck((try? TranslationEndpoint("http://169.254.169.254/v1", allowLanHttp: true)) == nil,
+                  "TranslationEndpoint(allowLanHttp: true) must still reject IMDS IP")
+    try propCheck((try? TranslationEndpoint("http://8.8.8.8:8000/v1", allowLanHttp: true)) == nil,
+                  "TranslationEndpoint(allowLanHttp: true) must still reject public IP")
+
+    let payload = AgentProviderPayload(
+        id: "p1", name: "LAN Ollama", base_url: "http://192.168.1.50:11434/v1",
+        model: "qwen2.5", api_key: nil, api_format: "openai_chat", allow_lan_http: true
+    )
+    let encodedPayload = try JSONEncoder().encode(payload)
+    let payloadJSON = try JSONSerialization.jsonObject(with: encodedPayload) as? [String: Any]
+    try propCheck(payloadJSON?["allow_lan_http"] as? Bool == true,
+                  "AgentProviderPayload must serialize allow_lan_http=true")
+}
+
+// MARK: - Suite 25: Issue #94 Double-Tap Modifier Hotkey & Shared Rust C FFI
+
+@MainActor
+private func testDoubleTapModifierHotKeyAndFFI() throws {
+    // 1. HotKey Codable round-trip + backward compatibility with legacy JSON lacking `doubleTap`.
+    let legacyJSON = Data(#"{"code":49,"modifiers":2048,"key":"␣"}"#.utf8)
+    let decodedLegacy = try JSONDecoder().decode(HotKey.self, from: legacyJSON)
+    try propCheck(decodedLegacy == HotKey.standard && decodedLegacy.doubleTap == nil && decodedLegacy.label == "⌥␣",
+                  "Legacy HotKey JSON failed to decode cleanly: \(decodedLegacy)")
+
+    let expectedCases: [(DoubleTapModifier, UInt8, String, UInt16, UInt16)] = [
+        (.control, UInt8(LUMEN_DT_MOD_CONTROL), "⌃⌃", 59, 62),
+        (.option, UInt8(LUMEN_DT_MOD_ALT), "⌥⌥", 58, 61),
+        (.shift, UInt8(LUMEN_DT_MOD_SHIFT), "⇧⇧", 56, 60),
+        (.command, UInt8(LUMEN_DT_MOD_SUPER), "⌘⌘", 55, 54),
+    ]
+    for (mod, expectedFFI, expectedLabel, leftCode, rightCode) in expectedCases {
+        try propCheck(mod.ffiValue == expectedFFI, "Wrong FFI value for \(mod)")
+        try propCheck(mod.label == expectedLabel, "Wrong label for \(mod)")
+        try propCheck(mod.keyCodes.contains(leftCode) && mod.keyCodes.contains(rightCode),
+                      "Missing left/right keyCodes for \(mod)")
+
+        let hk = HotKey.doubleTap(mod)
+        try propCheck(hk.doubleTap == mod && hk.label == expectedLabel && hk.code == 0 && hk.modifiers == 0,
+                      "HotKey.doubleTap(\(mod)) fields mismatch")
+        let encoded = try JSONEncoder().encode(hk)
+        let roundTripped = try JSONDecoder().decode(HotKey.self, from: encoded)
+        try propCheck(roundTripped == hk, "HotKey.doubleTap(\(mod)) Codable round-trip mismatch")
+
+        // checkSystemShortcut allows double-tap without Carbon conflict unless conflictingHotKey matches same double-tap.
+        try hk.checkSystemShortcut(panelConflictAction: .openSettings, panelConflictTitle: "Settings",
+                                   conflictingHotKey: HotKey.standard, conflictingHotKeyTitle: "Standard")
+        var sameConflictRejected = false
+        do {
+            try hk.checkSystemShortcut(panelConflictAction: nil, panelConflictTitle: nil,
+                                       conflictingHotKey: hk, conflictingHotKeyTitle: "Clipboard")
+        } catch HotKeyIssue.panelConflict(let title) where title == "Clipboard" {
+            sameConflictRejected = true
+        }
+        try propCheck(sameConflictRejected, "Identical double-tap conflict was not rejected for \(mod)")
+
+        // Standard shortcut with keyCode 0 (kVK_ANSI_A) + Cmd must NOT falsely collide with double-tap (code 0, mod 0).
+        let cmdA = HotKey(code: 0, modifiers: UInt32(cmdKey), key: "A")
+        try cmdA.checkSystemShortcut(panelConflictAction: nil, panelConflictTitle: nil,
+                                     conflictingHotKey: hk, conflictingHotKeyTitle: "DoubleTap")
+
+        // 2. Drive real Rust `lumen_double_tap_step` C FFI via DoubleTapDetector: valid double-tap (mixed L/R + CapsLock on).
+        var detector = DoubleTapDetector(modifier: mod)
+        let flag = mod.modifierFlag
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [flag, .capsLock], mouseButtonsDown: false, nowMs: 1_000),
+                      "Tap 1 down must not trigger for \(mod)")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [.capsLock], mouseButtonsDown: false, nowMs: 1_080),
+                      "Tap 1 up must not trigger for \(mod)")
+        try propCheck(!detector.handleFlagsChanged(keyCode: rightCode, modifierFlags: [flag, .capsLock], mouseButtonsDown: false, nowMs: 1_180),
+                      "Tap 2 down must not trigger for \(mod)")
+        try propCheck(detector.handleFlagsChanged(keyCode: rightCode, modifierFlags: [.capsLock], mouseButtonsDown: false, nowMs: 1_240),
+                      "Clean double-tap failed to trigger for \(mod)")
+
+        // Triple-tap within cooldown (<250ms after t=1240) must NOT trigger.
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [flag], mouseButtonsDown: false, nowMs: 1_310),
+                      "Cooldown tap down must not trigger for \(mod)")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [], mouseButtonsDown: false, nowMs: 1_360),
+                      "Cooldown tap up must not trigger for \(mod)")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [flag], mouseButtonsDown: false, nowMs: 1_410),
+                      "Triple-tap follow-up down must not trigger during cooldown for \(mod)")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [], mouseButtonsDown: false, nowMs: 1_450),
+                      "Triple-tap within cooldown wrongly triggered for \(mod)")
+
+        // Clean double-tap AFTER cooldown (>=250ms after t=1240 -> t=1600) triggers again.
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [flag], mouseButtonsDown: false, nowMs: 1_600),
+                      "Post-cooldown tap 1 down")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [], mouseButtonsDown: false, nowMs: 1_650),
+                      "Post-cooldown tap 1 up")
+        try propCheck(!detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [flag], mouseButtonsDown: false, nowMs: 1_720),
+                      "Post-cooldown tap 2 down")
+        try propCheck(detector.handleFlagsChanged(keyCode: leftCode, modifierFlags: [], mouseButtonsDown: false, nowMs: 1_780),
+                      "Post-cooldown clean double-tap did not trigger for \(mod)")
+    }
+
+    // 3. False-trigger rejections: Ctrl+C -> Ctrl+V, Ctrl+Click, other modifier, long hold, slow gap.
+    var ctrl = DoubleTapDetector(modifier: .control)
+    // Ctrl+C then Ctrl+V
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 2_000), "Ctrl+C down")
+    try propCheck(!ctrl.handleInterrupt(modifierFlags: [.control], mouseButtonsDown: false, nowMs: 2_030), "C keyDown interrupt")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 2_080), "Ctrl+C up")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 2_150), "Ctrl+V down")
+    try propCheck(!ctrl.handleInterrupt(modifierFlags: [.control], mouseButtonsDown: false, nowMs: 2_180), "V keyDown interrupt")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 2_230), "Ctrl+V must never trigger")
+
+    // Ctrl+Click
+    ctrl.reset()
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 3_000), "Ctrl down")
+    try propCheck(!ctrl.handleInterrupt(modifierFlags: [.control], mouseButtonsDown: true, nowMs: 3_040), "Mouse down")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 3_090), "Ctrl up after click")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 3_150), "Second Ctrl down")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 3_200), "Ctrl+Click + Ctrl must never trigger")
+
+    // Other modifier between taps (Ctrl -> Shift -> Ctrl)
+    ctrl.reset()
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 4_000), "Tap 1 down")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 4_050), "Tap 1 up")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 56, modifierFlags: [.shift], mouseButtonsDown: false, nowMs: 4_090), "Shift down interrupt")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 56, modifierFlags: [], mouseButtonsDown: false, nowMs: 4_120), "Shift up")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 4_160), "Ctrl down after shift")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 4_210), "Ctrl -> Shift -> Ctrl must not trigger")
+
+    // Long hold (> 300ms)
+    ctrl.reset()
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 5_000), "Long hold down")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 5_380), "Long hold up (380ms)")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 5_440), "Tap 2 down after long hold")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 5_490), "Long hold + tap must not trigger")
+
+    // Slow gap (> 350ms)
+    ctrl.reset()
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 6_000), "Tap 1 down")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 6_060), "Tap 1 up")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [.control], mouseButtonsDown: false, nowMs: 6_480), "Slow tap 2 down (420ms gap)")
+    try propCheck(!ctrl.handleFlagsChanged(keyCode: 59, modifierFlags: [], mouseButtonsDown: false, nowMs: 6_530), "Slow gap must not trigger")
+
+    // 4. GlobalHotKey monitor lifecycle (set / suspend / resume / disable / close).
+    let ghk = GlobalHotKey(signature: GlobalHotKey.defaultSignature) {}
+    defer { ghk.close() }
+    try ghk.set(.doubleTap(.option))
+    try propCheck(ghk.shortcut == .doubleTap(.option), "GlobalHotKey.shortcut not set to doubleTap(.option)")
+    try propCheck(ghk.identifier == nil, "Double-tap GlobalHotKey must not expose a Carbon EventHotKeyID")
+    try propCheck(ghk.hasActiveDoubleTapMonitors, "Double-tap GlobalHotKey did not install NSEvent monitors")
+    ghk.suspend()
+    try propCheck(!ghk.hasActiveDoubleTapMonitors, "suspend() did not remove double-tap NSEvent monitors")
+    try propCheck(ghk.shortcut == .doubleTap(.option), "suspend() must preserve shortcut for resume()")
+    ghk.resume()
+    try propCheck(ghk.hasActiveDoubleTapMonitors, "resume() did not reinstall double-tap NSEvent monitors")
+    ghk.disable()
+    try propCheck(!ghk.hasActiveDoubleTapMonitors && ghk.shortcut == nil, "disable() did not tear down double-tap state")
+}
+
 // MARK: - Entry Point
 
 @main
@@ -3954,6 +4272,12 @@ struct SwiftPropertyRunner {
         }
         try await runAsyncSuite("Battery-First Heavy Work Deferral, statusLane Isolation & Stream Content Yield") {
             try await testBatteryDeferralStatusLaneAndStreamYield()
+        }
+        try runSuite("Issue #93 Opt-In Private LAN HTTP Policy & Rust FFI Parity") {
+            try testOptInLanHttpEndpointPolicy()
+        }
+        try runSuite("Issue #94 Double-Tap Modifier HotKey Codable, Rust C FFI & Lifecycle") {
+            try testDoubleTapModifierHotKeyAndFFI()
         }
 
         print("ALL SWIFT PROPERTY SUITES PASSED: suites=\(gSuitesPassed) assertions=\(gChecksPassed)")

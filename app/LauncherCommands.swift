@@ -1027,14 +1027,18 @@ struct LauncherCommandCard: View {
                 return t("请求失败。检查模型和服务设置后可重试。", "Request failed. Check the model and provider settings, then retry.")
             }
             guard let active = provider.provider, provider.answerWithSavedProvider() != nil,
-                  let endpoint = try? TranslationEndpoint(active.endpoint) else {
+                  let endpoint = try? TranslationEndpoint(active.endpoint, allowLanHttp: provider.allowLanHttp) else {
                 return t("请先选择提供商和模型。", "Choose a provider and model first.")
             }
             let host = endpoint.url.host() ?? ""
             let local = ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)
+            let isLan = !local && endpoint.url.scheme?.lowercased() == "http"
+                && TextEmbeddingBackendConfig.isAllowedLocalHTTPHost(host, allowLanHttp: provider.allowLanHttp)
             let destination = local
                 ? t("本机 · \(active.name)", "On this Mac · \(active.name)")
-                : "\(active.name) · \(host)"
+                : isLan
+                    ? t("局域网 · \(active.name) (\(host))", "LAN · \(active.name) (\(host))")
+                    : "\(active.name) · \(host)"
             if commands.answer == .loading { return t("正在等待 \(destination)…", "Waiting for \(destination)…") }
             if let contextBadge, !contextBadge.isEmpty {
                 return tr("rag.scoped_ready_hint", ["destination": destination])

@@ -1173,5 +1173,16 @@
   "agent.backup_available": "可還原",
   "settings.battery.paused_notice": "使用電池時已暫停 AI 語意索引",
   "settings.battery.continue_button": "使用電池時仍繼續",
-  "settings.battery.continuing_notice": "正在使用電池繼續 AI 索引（節能降頻模式）"
+  "settings.battery.continuing_notice": "正在使用電池繼續 AI 索引（節能降頻模式）",
+  "settings.network.allow_lan_http_title": "允許區域網路 / 內網 HTTP 端點",
+  "settings.network.allow_lan_http_desc": "允許透過明文 http:// 連線至私有區域網路 IP（RFC 1918、IPv6 ULA）或 *.local mDNS 主機上的本地 AI 與嵌入服務。公網 IP 與雲端中繼資料位址仍會被攔截。",
+  "settings.hotkey.double_tap_label": "雙擊修飾鍵喚起",
+  "settings.hotkey.double_tap_none": "標準快速鍵",
+  "settings.hotkey.double_tap_ctrl": "雙擊 Ctrl",
+  "settings.hotkey.double_tap_alt": "雙擊 Alt",
+  "settings.hotkey.double_tap_option": "雙擊 Option",
+  "settings.hotkey.double_tap_shift": "雙擊 Shift",
+  "settings.hotkey.double_tap_cmd": "雙擊 Command",
+  "settings.hotkey.double_tap_win": "雙擊 Win",
+  "settings.hotkey.double_tap_accessibility_hint": "建議授予輔助使用權限，以便在全域偵測雙擊修飾鍵時可靠排除 Ctrl+C / Cmd+C 等組合鍵。"
 }

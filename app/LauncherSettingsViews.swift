@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import ServiceManagement
 import SwiftUI
 
@@ -230,6 +231,7 @@ struct LauncherSettings: View {
     let chooseImageProjector: () -> Void
     let chooseQuicklinkFolder: (@escaping (URL) -> Void) -> Void
     let recordShortcut: (NSEvent) -> Void
+    var selectDoubleTapShortcut: (DoubleTapModifier?) -> Void = { _ in }
     let disableShortcut: () -> Void
     var recordClipboardShortcut: (NSEvent) -> Void = { _ in }
     var clearClipboardShortcut: () -> Void = {}
@@ -927,8 +929,104 @@ struct LauncherSettings: View {
                         .fixedSize()
                         .disabled(model.hotKey == nil && model.hotKeyIssue == nil)
                 }
+
+                Divider().overlay(SettingsTheme.hairline)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(model.tr("settings.hotkey.double_tap_label"))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(SettingsTheme.textTertiary)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 5) {
+                            doubleTapStandardChip
+                            ForEach(DoubleTapModifier.allCases) { mod in
+                                doubleTapModifierChip(mod)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 5) {
+                                doubleTapStandardChip
+                                doubleTapModifierChip(.control)
+                                doubleTapModifierChip(.option)
+                            }
+                            HStack(spacing: 5) {
+                                doubleTapModifierChip(.shift)
+                                doubleTapModifierChip(.command)
+                            }
+                        }
+                    }
+                }
+
+                if model.hotKey?.doubleTap != nil, !(windowManagement.isTrusted ?? AXIsProcessTrusted()) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.shield")
+                            .font(.system(size: 12))
+                            .foregroundStyle(SettingsTheme.amber)
+                            .padding(.top, 1)
+                            .accessibilityHidden(true)
+                        Text(model.tr("settings.hotkey.double_tap_accessibility_hint"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SettingsTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 6)
+                        Button(model.t("辅助功能设置…", "Accessibility…")) {
+                            windowManagement.openAccessibilitySettings()
+                        }
+                        .buttonStyle(LumenSecondaryButtonStyle())
+                        .fixedSize()
+                        .accessibilityIdentifier("settings.shortcut.double-tap.accessibility")
+                    }
+                    .padding(.top, 2)
+                }
             }
         }
+    }
+
+    private var doubleTapStandardChip: some View {
+        doubleTapOptionChip(
+            title: model.tr("settings.hotkey.double_tap_none"),
+            selected: model.hotKey?.doubleTap == nil,
+            identifier: "settings.shortcut.double-tap.none"
+        ) {
+            selectDoubleTapShortcut(nil)
+        }
+    }
+
+    private func doubleTapModifierChip(_ mod: DoubleTapModifier) -> some View {
+        doubleTapOptionChip(
+            title: model.tr(mod.titleKey),
+            selected: model.hotKey?.doubleTap == mod,
+            identifier: "settings.shortcut.double-tap.\(mod.rawValue)"
+        ) {
+            selectDoubleTapShortcut(mod)
+        }
+    }
+
+    private func doubleTapOptionChip(
+        title: String,
+        selected: Bool,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? SettingsTheme.amber : SettingsTheme.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule().fill(selected ? SettingsTheme.amber.opacity(0.14) : SettingsTheme.cardBackground)
+                )
+                .overlay(
+                    Capsule().strokeBorder(selected ? SettingsTheme.amber.opacity(0.35) : SettingsTheme.wellBorder, lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier(identifier)
     }
 
     // MARK: - Index & Scope
@@ -1425,6 +1523,9 @@ struct LauncherSettings: View {
             TranslationSettingsView(model: translation, chinese: model.zh)
         }
         .settingsSearchAnchor("settings-sec-ai-providers", highlighted: highlightedAnchorID)
+        .onChange(of: model.allowLanHttp) { _, _ in
+            translation.syncAllowLanHttp()
+        }
     }
 
     private var imageModelCard: some View {

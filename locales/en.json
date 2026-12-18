@@ -1173,5 +1173,16 @@
   "agent.backup_available": "Backup",
   "settings.battery.paused_notice": "Paused AI indexing on battery power",
   "settings.battery.continue_button": "Continue on Battery",
-  "settings.battery.continuing_notice": "Continuing AI indexing on battery (energy-saving mode)"
+  "settings.battery.continuing_notice": "Continuing AI indexing on battery (energy-saving mode)",
+  "settings.network.allow_lan_http_title": "Allow LAN / private-network HTTP",
+  "settings.network.allow_lan_http_desc": "Allow plaintext http:// local AI and embedding servers on private LAN IPs (RFC 1918, IPv6 ULA) or *.local mDNS hosts. Public IPs and cloud metadata remain blocked.",
+  "settings.hotkey.double_tap_label": "Double-tap trigger",
+  "settings.hotkey.double_tap_none": "Standard shortcut",
+  "settings.hotkey.double_tap_ctrl": "Double-Ctrl",
+  "settings.hotkey.double_tap_alt": "Double-Alt",
+  "settings.hotkey.double_tap_option": "Double-Option",
+  "settings.hotkey.double_tap_shift": "Double-Shift",
+  "settings.hotkey.double_tap_cmd": "Double-Cmd",
+  "settings.hotkey.double_tap_win": "Double-Win",
+  "settings.hotkey.double_tap_accessibility_hint": "Grant Accessibility permission so Lumen can reliably cancel global shortcuts like Ctrl+C / Cmd+C during double-tap detection."
 }

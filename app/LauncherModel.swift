@@ -220,6 +220,7 @@ final class Launcher: ObservableObject {
     @Published var appearanceMode: AppearanceMode
     @Published var fileDefaultAction: FileDefaultAction
     @Published var textEmbeddingBackend: TextEmbeddingBackendConfig
+    @Published var allowLanHttp: Bool
     @Published var showRecentFiles: Bool {
         didSet {
             guard showRecentFiles != oldValue else { return }
@@ -580,7 +581,7 @@ final class Launcher: ObservableObject {
     var relatedExcerptsLabel: String { t("相关原文", "Related Excerpts") }
     var canBuildEmbeddings: Bool {
         canSearch && !scopePending && !contentRunning && indexWork == nil && localModelState != .checking && embeddingState != .verifying &&
-            (textEmbeddingBackend.mode == .builtin || textEmbeddingBackend.isValidLocalOpenAI) &&
+            (textEmbeddingBackend.mode == .builtin || textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp)) &&
             gemmaCoverage?.documents_enabled == true && gemmaCoverage?.pending == true && gemmaCoverage?.limited == false
     }
 
@@ -607,8 +608,11 @@ final class Launcher: ObservableObject {
         self.personalDataStore = personalDataStore ?? PersonalDataStore(defaults: storeDefaults)
         self.definitionLookup = definitionLookup ?? { LauncherSystemActions.dictionaryDefinition($0) }
         let loadedBackend = TextEmbeddingBackendConfig.load(from: defaults)
+        let loadedAllowLanHttp = TextEmbeddingBackendConfig.loadAllowLanHttp(from: defaults)
         self.textEmbeddingBackend = loadedBackend
+        self.allowLanHttp = loadedAllowLanHttp
         engine.setTextEmbeddingBackend(loadedBackend)
+        engine.setAllowLanHttp(loadedAllowLanHttp)
         let frecency = LauncherFrecency(defaults: defaults)
         self.frecency = frecency
         shortcuts = ShortcutLibrary(defaults: defaults)
@@ -712,7 +716,7 @@ final class Launcher: ObservableObject {
                 if let report = self.report(from: response) {
                     self.publish(report)
                     self.acceptCoverage(from: report, includeGemma: self.textEmbeddingBackend.mode == .builtin)
-                    if self.textEmbeddingBackend.isValidLocalOpenAI {
+                    if self.textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: self.allowLanHttp) {
                         self.refreshCoverage()
                     }
                 } else {
@@ -1588,7 +1592,7 @@ final class Launcher: ObservableObject {
 
     private func relatedSearchKind(directCount: Int) -> RelatedSearchKind? {
         guard !scopePending, activeScopedDirectory == nil, activeAliasFolder == nil else { return nil }
-        let textBackendConfigured = textEmbeddingBackend.mode == .builtin || textEmbeddingBackend.isValidLocalOpenAI
+        let textBackendConfigured = textEmbeddingBackend.mode == .builtin || textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp)
         let textReady = textEmbeddingBackend.mode == .builtin || canUseLocalTextModel
         if textBackendConfigured && textReady && gemmaCoverage?.hasResults == true &&
             Self.qualifiesForRelatedExcerpts(query, directCount: directCount) {
@@ -1731,14 +1735,35 @@ final class Launcher: ObservableObject {
         refreshCoverage()
     }
 
+    func setAllowLanHttp(_ allow: Bool) {
+        guard allowLanHttp != allow else { return }
+        allowLanHttp = allow
+        TextEmbeddingBackendConfig.saveAllowLanHttp(allow, to: defaults)
+        engine.setAllowLanHttp(allow)
+        if textEmbeddingBackend.mode == .localOpenAI {
+            cancelModelCheck()
+            if modelInspection?.isRunning == true {
+                modelInspection?.terminate()
+                modelInspection = nil
+            }
+            indexStatus.set(\.localModelState, to: .unchecked)
+            verifyLocalModel()
+            refreshCoverage()
+        }
+    }
+
     func fetchOpenAIEmbeddingModels(url: String) async -> Result<[String], SearchFailure> {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isLoopbackEndpointURL(trimmedURL) else {
-            return .failure(SearchFailure(t("仅支持本机回环地址。", "Only loopback addresses are supported.")))
+        guard TextEmbeddingBackendConfig.isAllowedEndpointURL(trimmedURL, allowLanHttp: allowLanHttp) else {
+            let message = allowLanHttp
+                ? t("仅支持本机回环、私有局域网 HTTP 或 unix:// 地址。", "Only loopback, private LAN HTTP, or unix:// addresses are supported.")
+                : t("仅支持本机回环地址。", "Only loopback addresses are supported.")
+            return .failure(SearchFailure(message))
         }
         struct ModelsReply: Decodable { let models: [String] }
+        let allowLan = allowLanHttp
         return await withCheckedContinuation { continuation in
-            _ = engine.fetchOpenAIModels(url: trimmedURL) { [weak self] response in
+            _ = engine.fetchOpenAIModels(url: trimmedURL, allowLanHttp: allowLan) { [weak self] response in
                 if response.succeeded, let decoded = try? JSONDecoder().decode(ModelsReply.self, from: response.output) {
                     continuation.resume(returning: .success(decoded.models))
                 } else {
@@ -1755,11 +1780,15 @@ final class Launcher: ObservableObject {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         let probeConfig = TextEmbeddingBackendConfig(mode: .localOpenAI, baseURL: trimmedURL, model: trimmedModel)
-        guard probeConfig.isValidLocalOpenAI else {
-            return .failure(SearchFailure(t("请填写有效的本机回环地址和模型 ID。", "Enter a valid loopback endpoint URL and model ID.")))
+        let allowLan = allowLanHttp
+        guard probeConfig.isValidLocalOpenAI(allowLanHttp: allowLan) else {
+            let message = allowLan
+                ? t("请填写有效的本机或局域网 HTTP 端点地址和模型 ID。", "Enter a valid loopback or private LAN endpoint URL and model ID.")
+                : t("请填写有效的本机回环地址和模型 ID。", "Enter a valid loopback endpoint URL and model ID.")
+            return .failure(SearchFailure(message))
         }
         return await withCheckedContinuation { continuation in
-            _ = engine.run(["model-status"] + probeConfig.openAICliArguments + ["--verify"], priority: .userInitiated) { [weak self] response in
+            _ = engine.run(["model-status"] + probeConfig.openAICliArguments(allowLanHttp: allowLan) + ["--verify"], priority: .userInitiated) { [weak self] response in
                 if let status = try? JSONDecoder().decode(LocalModelStatus.self, from: response.output) {
                     continuation.resume(returning: .success(status))
                 } else {
@@ -1773,7 +1802,7 @@ final class Launcher: ObservableObject {
     }
 
     private func inspectLocalResources() {
-        if textEmbeddingBackend.mode == .localOpenAI && !textEmbeddingBackend.isValidLocalOpenAI {
+        if textEmbeddingBackend.mode == .localOpenAI && !textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp) {
             indexStatus.set(\.localModelState, to: .unavailable(.verification))
             if relatedSearchInFlightKind != .imageOnly {
                 set(\.semanticBusy, to: false)
@@ -1800,7 +1829,7 @@ final class Launcher: ObservableObject {
 
     func verifyLocalModel(then complete: ((Bool) -> Void)? = nil) {
         guard localModelState != .checking else { return }
-        if textEmbeddingBackend.mode == .localOpenAI && !textEmbeddingBackend.isValidLocalOpenAI {
+        if textEmbeddingBackend.mode == .localOpenAI && !textEmbeddingBackend.isValidLocalOpenAI(allowLanHttp: allowLanHttp) {
             indexStatus.set(\.localModelState, to: .unavailable(.verification))
             handleTextModelVerificationFailure()
             complete?(false)

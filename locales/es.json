@@ -1173,5 +1173,16 @@
   "agent.backup_available": "Respaldo",
   "settings.battery.paused_notice": "Indexación de IA en pausa con batería",
   "settings.battery.continue_button": "Continuar con batería",
-  "settings.battery.continuing_notice": "Continuando la indexación de IA con batería (modo de ahorro de energía)"
+  "settings.battery.continuing_notice": "Continuando la indexación de IA con batería (modo de ahorro de energía)",
+  "settings.network.allow_lan_http_title": "Permitir HTTP en LAN / red privada",
+  "settings.network.allow_lan_http_desc": "Permite servidores locales de IA y embeddings por http:// sin cifrar en IP privadas LAN (RFC 1918, IPv6 ULA) o hosts mDNS *.local. Las IP públicas y los metadatos en la nube siguen bloqueados.",
+  "settings.hotkey.double_tap_label": "Activación por doble pulsación",
+  "settings.hotkey.double_tap_none": "Atajo estándar",
+  "settings.hotkey.double_tap_ctrl": "Doble Ctrl",
+  "settings.hotkey.double_tap_alt": "Doble Alt",
+  "settings.hotkey.double_tap_option": "Doble Opción",
+  "settings.hotkey.double_tap_shift": "Doble Mayús",
+  "settings.hotkey.double_tap_cmd": "Doble Cmd",
+  "settings.hotkey.double_tap_win": "Doble Win",
+  "settings.hotkey.double_tap_accessibility_hint": "Concede el permiso de Accesibilidad para que Lumen descarte de forma fiable atajos globales como Ctrl+C / Cmd+C durante la detección de doble pulsación."
 }

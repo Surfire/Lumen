@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-// MARK: - Loopback Endpoint Validation & Config
+// MARK: - Loopback & Opt-In Private LAN Endpoint Validation & Config
 
 /// Validates that an embedding endpoint strictly targets loopback HTTP (`127.0.0.1`, `[::1]`, `localhost`)
 /// or a local absolute `unix:///path/to.sock` socket, matching Rust `local_openai::validate_loopback_url`.
@@ -18,6 +18,7 @@ struct TextEmbeddingBackendConfig: Codable, Equatable, Sendable {
     }
 
     static let defaultsKey = "launcher.textEmbeddingBackend.v1"
+    static let allowLanHttpDefaultsKey = LocalHttpEndpointPolicy.allowLanHttpDefaultsKey
     static let defaultBaseURL = "http://127.0.0.1:8000/v1"
 
     var mode: Mode
@@ -54,12 +55,32 @@ struct TextEmbeddingBackendConfig: Codable, Equatable, Sendable {
     }
 
     var isValidLocalOpenAI: Bool {
-        mode == .localOpenAI && Self.isLoopbackEndpointURL(trimmedBaseURL) && hasValidModelName
+        isValidLocalOpenAI(allowLanHttp: false)
+    }
+
+    func isValidLocalOpenAI(allowLanHttp: Bool) -> Bool {
+        mode == .localOpenAI && Self.isAllowedEndpointURL(trimmedBaseURL, allowLanHttp: allowLanHttp) && hasValidModelName
     }
 
     var openAICliArguments: [String] {
-        guard isValidLocalOpenAI else { return [] }
-        return ["--openai-url", trimmedBaseURL, "--openai-model", trimmedModel]
+        openAICliArguments(allowLanHttp: false)
+    }
+
+    func openAICliArguments(allowLanHttp: Bool) -> [String] {
+        guard isValidLocalOpenAI(allowLanHttp: allowLanHttp) else { return [] }
+        var args = ["--openai-url", trimmedBaseURL, "--openai-model", trimmedModel]
+        if allowLanHttp {
+            args.append("--allow-lan-http")
+        }
+        return args
+    }
+
+    static func loadAllowLanHttp(from defaults: UserDefaults?) -> Bool {
+        LocalHttpEndpointPolicy.loadAllowLanHttp(from: defaults)
+    }
+
+    static func saveAllowLanHttp(_ allow: Bool, to defaults: UserDefaults?) {
+        LocalHttpEndpointPolicy.saveAllowLanHttp(allow, to: defaults)
     }
 
     static func load(from defaults: UserDefaults?) -> TextEmbeddingBackendConfig {
@@ -76,39 +97,19 @@ struct TextEmbeddingBackendConfig: Codable, Equatable, Sendable {
     }
 
     static func isLoopbackEndpointURL(_ raw: String) -> Bool {
-        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value.utf8.count <= 1_024,
-              !value.contains(where: isControlScalar),
-              !value.contains("?"), !value.contains("#"), !value.contains("@") else {
-            return false
-        }
+        isAllowedEndpointURL(raw, allowLanHttp: false)
+    }
 
-        let lower = value.lowercased()
-        if lower.hasPrefix("unix://") {
-            let path = String(value.dropFirst("unix://".count))
-            guard path.hasPrefix("/"), path.count > 1,
-                  !path.split(separator: "/").contains(where: { $0 == ".." }) else {
-                return false
-            }
-            return true
-        }
+    /// Validates an `http://` (or `unix://`) local embedding/AI endpoint URL against `allowLanHttp`.
+    /// Delegates to `LocalHttpEndpointPolicy` (single source of truth shared with TranslationClient).
+    static func isAllowedEndpointURL(_ raw: String, allowLanHttp: Bool) -> Bool {
+        LocalHttpEndpointPolicy.isAllowedEndpointURL(raw, allowLanHttp: allowLanHttp)
+    }
 
-        guard let parts = URLComponents(string: value),
-              let scheme = parts.scheme?.lowercased(), scheme == "http",
-              parts.user == nil, parts.password == nil,
-              parts.query == nil, parts.fragment == nil,
-              let host = parts.host?.lowercased(), !host.isEmpty else {
-            return false
-        }
-        if let port = parts.port, !(1...65_535).contains(port) {
-            return false
-        }
-        // Reject malformed empty ports such as "http://127.0.0.1:/v1".
-        if let afterScheme = value.range(of: "://")?.upperBound {
-            let authority = String(value[afterScheme...].prefix(while: { $0 != "/" }))
-            if authority.hasSuffix(":") { return false }
-        }
-        return ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host)
+    /// Validates an already-extracted host string (unbracketed or bracketed IPv6 literal,
+    /// strict IPv4 literal, or hostname) for plaintext `http://` under `allowLanHttp`.
+    static func isAllowedLocalHTTPHost(_ host: String, allowLanHttp: Bool) -> Bool {
+        LocalHttpEndpointPolicy.isAllowedLocalHTTPHost(host, allowLanHttp: allowLanHttp)
     }
 
     private static func isControlScalar(_ ch: Character) -> Bool {
@@ -141,7 +142,11 @@ struct TextEmbeddingEngineCard: View {
     }
 
     private var urlValid: Bool {
-        TextEmbeddingBackendConfig.isLoopbackEndpointURL(draft.baseURL)
+        TextEmbeddingBackendConfig.isAllowedEndpointURL(draft.baseURL, allowLanHttp: model.allowLanHttp)
+    }
+
+    private var draftValidLocalOpenAI: Bool {
+        draft.isValidLocalOpenAI(allowLanHttp: model.allowLanHttp)
     }
 
     private var activeMatchesDraft: Bool {
@@ -161,7 +166,7 @@ struct TextEmbeddingEngineCard: View {
     }
 
     private var canApplyLocalOpenAI: Bool {
-        draft.isValidLocalOpenAI && !testingConnection && !fetchingModels && !activeMatchesDraft
+        draftValidLocalOpenAI && !testingConnection && !fetchingModels && !activeMatchesDraft
     }
 
     private var canSwitchToBuiltin: Bool {
@@ -225,6 +230,30 @@ struct TextEmbeddingEngineCard: View {
             }
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(SettingsTheme.textSecondary)
+
+            LumenSettingsWell(padding: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.tr("settings.network.allow_lan_http_title"))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(SettingsTheme.textPrimary)
+                        Text(model.tr("settings.network.allow_lan_http_desc"))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SettingsTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle(
+                        model.tr("settings.network.allow_lan_http_title"),
+                        isOn: Binding(
+                            get: { model.allowLanHttp },
+                            set: { model.setAllowLanHttp($0) }
+                        )
+                    )
+                    .labelsHidden()
+                    .accessibilityIdentifier("settings.network.allow-lan-http")
+                }
+            }
         }
         .onAppear {
             syncFromModel()
@@ -336,7 +365,12 @@ struct TextEmbeddingEngineCard: View {
 
             // Endpoint URL
             VStack(alignment: .leading, spacing: 5) {
-                Text(model.t("服务端点（仅本机回环）", "ENDPOINT URL (LOOPBACK ONLY)").uppercased())
+                Text(
+                    (model.allowLanHttp
+                        ? model.t("服务端点（本机回环或局域网内网）", "ENDPOINT URL (LOOPBACK OR PRIVATE LAN)")
+                        : model.t("服务端点（仅本机回环）", "ENDPOINT URL (LOOPBACK ONLY)")
+                    ).uppercased()
+                )
                     .font(.system(size: 10, weight: .semibold))
                     .tracking(0.8)
                     .foregroundStyle(SettingsTheme.textTertiary)
@@ -344,7 +378,7 @@ struct TextEmbeddingEngineCard: View {
                     TextField(
                         model.t("服务端点", "Endpoint URL"),
                         text: $draft.baseURL,
-                        prompt: Text(verbatim: "http://127.0.0.1:8000/v1")
+                        prompt: Text(verbatim: model.allowLanHttp ? "http://192.168.1.50:11434/v1" : "http://127.0.0.1:8000/v1")
                     )
                     .lumenWellField()
                     .accessibilityIdentifier("settings.embedding.openai-url")
@@ -357,10 +391,16 @@ struct TextEmbeddingEngineCard: View {
                     .accessibilityIdentifier("settings.embedding.fetch-models")
                 }
                 if !draft.trimmedBaseURL.isEmpty && !urlValid {
-                    Text(model.t(
-                        "仅允许本机回环 HTTP（127.0.0.1、localhost、[ ::1 ]）或 unix:///abs/path.sock；禁止 HTTPS 与局域网/公网地址。",
-                        "Loopback HTTP only (http://127.0.0.1, localhost, [::1]) or unix:///abs/path.sock. HTTPS and remote hosts are rejected."
-                    ))
+                    Text(model.allowLanHttp
+                        ? model.t(
+                            "允许本机回环、私有局域网 HTTP（10.x / 172.16–31.x / 192.168.x、[fc00::/7]、*.local）或 unix:///abs/path.sock；仍禁止公网地址与云元数据地址（169.254.x）。",
+                            "Allows loopback, private LAN HTTP (10.x, 172.16–31.x, 192.168.x, [fc00::/7], *.local), or unix:///abs/path.sock. Public hosts and link-local/metadata addresses (169.254.x) remain rejected."
+                        )
+                        : model.t(
+                            "仅允许本机回环 HTTP（127.0.0.1、localhost、[ ::1 ]）或 unix:///abs/path.sock；如需连接局域网服务，请先开启下方「允许局域网 / 内网 HTTP 端点」。",
+                            "Loopback HTTP only (http://127.0.0.1, localhost, [::1]) or unix:///abs/path.sock. Enable \"Allow LAN / Private-Network HTTP\" below to connect to private LAN hosts."
+                        )
+                    )
                     .font(.system(size: 11))
                     .foregroundStyle(SettingsTheme.red)
                     .fixedSize(horizontal: false, vertical: true)
@@ -436,7 +476,7 @@ struct TextEmbeddingEngineCard: View {
                     }
                 }
                 .buttonStyle(LumenSecondaryButtonStyle())
-                .disabled(!draft.isValidLocalOpenAI || testingConnection || fetchingModels)
+                .disabled(!draftValidLocalOpenAI || testingConnection || fetchingModels)
                 .accessibilityIdentifier("settings.embedding.test")
 
                 if fetchingModels {
@@ -461,10 +501,16 @@ struct TextEmbeddingEngineCard: View {
                         .foregroundStyle(SettingsTheme.amber)
                         .padding(.top, 1)
                         .accessibilityHidden(true)
-                    Text(model.t(
-                        "仅连接本机回环地址（127.0.0.1 / localhost / [::1] / unix://），文档正文绝不离开本机。如需鉴权请设置环境变量 LUMEN_EMBEDDING_API_KEY。以文搜图仍独立由内置 Gemma 2 多模态模型驱动。",
-                        "Strictly loopback-only (127.0.0.1, localhost, [::1], or unix://) so document text never leaves this Mac. Set LUMEN_EMBEDDING_API_KEY in the environment if your server requires auth. Image search remains independently powered by built-in Gemma 2."
-                    ))
+                    Text(model.allowLanHttp
+                        ? model.t(
+                            "已开启局域网 / 内网 HTTP 端点（允许 RFC1918 内网 IP、IPv6 ULA 与 *.local），仍拒绝公网与云元数据地址。如需鉴权请设置环境变量 LUMEN_EMBEDDING_API_KEY。以文搜图仍独立由内置 Gemma 2 多模态模型驱动。",
+                            "Private LAN HTTP is enabled (RFC1918, IPv6 ULA, and *.local); public hosts and cloud metadata remain blocked. Set LUMEN_EMBEDDING_API_KEY in the environment if your server requires auth. Image search remains independently powered by built-in Gemma 2."
+                        )
+                        : model.t(
+                            "仅连接本机回环地址（127.0.0.1 / localhost / [::1] / unix://），文档正文绝不离开本机。如需鉴权请设置环境变量 LUMEN_EMBEDDING_API_KEY。以文搜图仍独立由内置 Gemma 2 多模态模型驱动。",
+                            "Strictly loopback-only (127.0.0.1, localhost, [::1], or unix://) so document text never leaves this Mac. Set LUMEN_EMBEDDING_API_KEY in the environment if your server requires auth. Image search remains independently powered by built-in Gemma 2."
+                        )
+                    )
                     .font(.system(size: 11.5))
                     .foregroundStyle(SettingsTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -502,7 +548,7 @@ struct TextEmbeddingEngineCard: View {
 
     private func fetchModels() {
         let targetURL = draft.trimmedBaseURL
-        guard TextEmbeddingBackendConfig.isLoopbackEndpointURL(targetURL) else { return }
+        guard TextEmbeddingBackendConfig.isAllowedEndpointURL(targetURL, allowLanHttp: model.allowLanHttp) else { return }
         fetchingModels = true
         fetchError = nil
         Task { @MainActor in
@@ -527,7 +573,7 @@ struct TextEmbeddingEngineCard: View {
     private func testConnection() {
         let targetURL = draft.trimmedBaseURL
         let targetModel = draft.trimmedModel
-        guard draft.isValidLocalOpenAI else { return }
+        guard draftValidLocalOpenAI else { return }
         testingConnection = true
         fetchError = nil
         Task { @MainActor in
@@ -573,7 +619,7 @@ struct TextEmbeddingEngineCard: View {
     }
 
     private func applyDraft() {
-        guard draft.isValidLocalOpenAI else { return }
+        guard draftValidLocalOpenAI else { return }
         var next = TextEmbeddingBackendConfig(
             mode: .localOpenAI,
             baseURL: draft.trimmedBaseURL,

@@ -118,7 +118,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                     base_url: resolved.endpointURL,
                     model: resolved.provider.model,
                     api_key: resolved.apiKey,
-                    api_format: resolved.provider.resolvedApiFormat
+                    api_format: resolved.provider.resolvedApiFormat,
+                    allow_lan_http: self.model.allowLanHttp
                 )
             },
             listProviders: { [weak self] in
@@ -3370,6 +3371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
                 chooseImageProjector: { [weak self] in self?.chooseImageResource(folder: false) },
                 chooseQuicklinkFolder: { [weak self] in self?.chooseQuicklinkFolder($0) },
                 recordShortcut: { [weak self] in self?.recordShortcut($0) },
+                selectDoubleTapShortcut: { [weak self] in self?.selectDoubleTapShortcut($0) },
                 disableShortcut: { [weak self] in self?.disableShortcut() },
                 recordClipboardShortcut: { [weak self] in self?.recordClipboardShortcut($0) },
                 clearClipboardShortcut: { [weak self] in self?.clearClipboardShortcut() },
@@ -3665,6 +3667,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             model.keybindings.refresh(globalHotKeyLabel: globalHotKey.shortcut?.label,
                                       clipboardHotKeyLabel: clipboardHotKey.shortcut?.label)
             defaults?.set(try JSONEncoder().encode(key), forKey: "launcher.shortcut")
+            defaults?.set(false, forKey: "launcher.shortcutDisabled")
+        } catch {
+            model.set(\.hotKeyIssue, to: error as? HotKeyIssue)
+        }
+    }
+
+    func selectDoubleTapShortcut(_ modifier: DoubleTapModifier?) {
+        if let modifier {
+            do {
+                let key = HotKey.doubleTap(modifier)
+                let conflictAction = model.keybindings.checkGlobalHotKeyConflict(key.label)
+                try globalHotKey.set(key,
+                                     panelConflictAction: conflictAction,
+                                     panelConflictTitle: conflictAction?.title(model),
+                                     conflictingHotKey: configuredClipboardKey,
+                                     conflictingHotKeyTitle: model.t("剪贴板快捷键", "Clipboard Hotkey"),
+                                     enforceDefaultCommaGuard: false)
+                configuredKey = key
+                model.set(\.hotKey, to: globalHotKey.shortcut)
+                model.set(\.hotKeyIssue, to: nil)
+                model.keybindings.refresh(globalHotKeyLabel: globalHotKey.shortcut?.label,
+                                          clipboardHotKeyLabel: clipboardHotKey.shortcut?.label)
+                defaults?.set(try JSONEncoder().encode(key), forKey: "launcher.shortcut")
+                defaults?.set(false, forKey: "launcher.shortcutDisabled")
+            } catch {
+                model.set(\.hotKeyIssue, to: error as? HotKeyIssue)
+            }
+            return
+        }
+
+        // Switching back to standard shortcut mode from a double-tap trigger restores `.standard`.
+        guard configuredKey?.doubleTap != nil || model.hotKey?.doubleTap != nil else { return }
+        let fallback = HotKey.standard
+        do {
+            let conflictAction = model.keybindings.checkGlobalHotKeyConflict(fallback.label)
+            try globalHotKey.set(fallback,
+                                 panelConflictAction: conflictAction,
+                                 panelConflictTitle: conflictAction?.title(model),
+                                 conflictingHotKey: configuredClipboardKey,
+                                 conflictingHotKeyTitle: model.t("剪贴板快捷键", "Clipboard Hotkey"),
+                                 enforceDefaultCommaGuard: false)
+            configuredKey = fallback
+            model.set(\.hotKey, to: globalHotKey.shortcut)
+            model.set(\.hotKeyIssue, to: nil)
+            model.keybindings.refresh(globalHotKeyLabel: globalHotKey.shortcut?.label,
+                                      clipboardHotKeyLabel: clipboardHotKey.shortcut?.label)
+            defaults?.set(try JSONEncoder().encode(fallback), forKey: "launcher.shortcut")
             defaults?.set(false, forKey: "launcher.shortcutDisabled")
         } catch {
             model.set(\.hotKeyIssue, to: error as? HotKeyIssue)

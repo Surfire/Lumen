@@ -1721,16 +1721,42 @@ impl HostCore {
         }]
     }
 
-    pub(super) fn finish_clipboard_removal(&mut self) -> Vec<HostEffect> {
+    pub(super) fn finish_clipboard_removal(
+        &mut self,
+        cleanup_count: Option<usize>,
+    ) -> Vec<HostEffect> {
         if let Err(err) = self.save_clipboard_and_flush() {
-            return vec![toast_error(if self.is_zh() {
+            let message = if self.is_zh() {
                 format!("保存剪贴板历史失败：{err}")
             } else {
                 format!("Failed to save clipboard: {err}")
-            })];
+            };
+            return if cleanup_count.is_some() {
+                vec![
+                    HostEffect::SendToSettings(HostToUi::Toast {
+                        message,
+                        is_error: true,
+                    }),
+                    self.settings_snapshot_effect(),
+                ]
+            } else {
+                vec![toast_error(message)]
+            };
         }
         self.refresh_results();
-        vec![self.state_update_effect(), self.settings_snapshot_effect()]
+        let mut effects = vec![self.state_update_effect(), self.settings_snapshot_effect()];
+        if let Some(count) = cleanup_count {
+            let message = if self.is_zh() {
+                format!("已清理 {count} 条记录")
+            } else {
+                format!("Removed {count} clips")
+            };
+            effects.push(HostEffect::SendToSettings(HostToUi::Toast {
+                message,
+                is_error: false,
+            }));
+        }
+        effects
     }
 
     pub(super) fn handle_clipboard_action(
@@ -1860,7 +1886,7 @@ impl HostCore {
                 if !self.clipboard.delete(&target_id) {
                     return Vec::new();
                 }
-                self.finish_clipboard_removal()
+                self.finish_clipboard_removal(None)
             }
             "clear_all" => {
                 self.clipboard.clear_all();

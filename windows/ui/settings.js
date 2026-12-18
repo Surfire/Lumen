@@ -467,6 +467,37 @@
   let pendingStandaloneWinVk = null;
   let isComposing = false;
   let confirmClearClipboard = false;
+  let countRequest = 0;
+
+  function cleanupFilter() {
+    const cutoff = new Date();
+    const age = dom.clipAge.value;
+    if (age === "month") {
+      const day = cutoff.getDate();
+      cutoff.setDate(0);
+      cutoff.setDate(Math.min(day, cutoff.getDate()));
+    } else if (age !== "all") {
+      cutoff.setDate(cutoff.getDate() - Number(age));
+    }
+    return { kind: dom.clipKind.value, before_ms: age === "all" ? Number.MAX_SAFE_INTEGER : cutoff.getTime() };
+  }
+
+  function showCleanupCount(count) {
+    dom.clipboardCountLabel.textContent = count == null
+      ? t("统计中…", "Counting…")
+      : t(`符合条件 ${count} 条`, `${count} matching clips`);
+    dom.clipboardClearBtn.disabled = dom.clipboardClearConfirmBtn.disabled = !count;
+  }
+
+  function refreshCleanupCount() {
+    countRequest++;
+    if (!snapshot.clipboard_items?.some(item => !item.pinned)) {
+      showCleanupCount(0);
+      return;
+    }
+    showCleanupCount(null);
+    postToHost({ type: "count_clips", request_id: countRequest, ...cleanupFilter() });
+  }
   let editingProviderId = null;
   let editingSnippetId = null;
   let editingQuicklinkId = null;
@@ -1299,16 +1330,13 @@
     }
 
     const clipItems = Array.isArray(snapshot.clipboard_items) ? snapshot.clipboard_items : [];
-    dom.clipboardCountLabel.textContent = window.LumenI18n
-      ? window.LumenI18n.tKey("clipboard.recorded_count", { count: clipItems.length })
-      : t(`当前已记录 ${clipItems.length} 条`, `${clipItems.length} recorded entries`);
+    if (!confirmClearClipboard) refreshCleanupCount();
     dom.clipboardItemsSummary.textContent = `${t(
       "查看最近剪贴板记录",
       "Inspect Recent Clipboard Entries"
     )} (${clipItems.length})`;
 
     dom.clipboardClearBtn.hidden = confirmClearClipboard;
-    dom.clipboardClearBtn.disabled = !clipItems.some(item => !item.pinned);
     dom.clipAge.disabled = dom.clipKind.disabled = confirmClearClipboard;
     dom.clipboardClearConfirmBtn.hidden = !confirmClearClipboard;
     dom.clipboardClearCancelBtn.hidden = !confirmClearClipboard;
@@ -3149,6 +3177,10 @@
         break;
       }
 
+      case "clip_count":
+        if (msg.request_id === countRequest) showCleanupCount(msg.count);
+        break;
+
       case "settings_snapshot": {
         snapshot = Object.assign({}, snapshot, msg);
         if (
@@ -3636,6 +3668,8 @@
       postToHost({ type: "set_clip_delete_confirmation", enabled: dom.clipDeleteConfirm.checked });
     });
 
+    dom.clipAge.addEventListener("change", refreshCleanupCount);
+    dom.clipKind.addEventListener("change", refreshCleanupCount);
     dom.clipboardClearBtn.addEventListener("click", () => {
       confirmClearClipboard = true;
       renderGeneralTab();
@@ -3648,17 +3682,7 @@
 
     dom.clipboardClearConfirmBtn.addEventListener("click", () => {
       confirmClearClipboard = false;
-      const cutoff = new Date();
-      const age = dom.clipAge.value;
-      if (age === "month") {
-        const day = cutoff.getDate();
-        cutoff.setDate(0);
-        cutoff.setDate(Math.min(day, cutoff.getDate()));
-      } else if (age !== "all") {
-        cutoff.setDate(cutoff.getDate() - Number(age));
-      }
-      postToHost({ type: "clean_clips", kind: dom.clipKind.value,
-        before_ms: age === "all" ? Number.MAX_SAFE_INTEGER : cutoff.getTime() });
+      postToHost({ type: "clean_clips", ...cleanupFilter() });
       renderGeneralTab();
     });
 

@@ -78,7 +78,10 @@ final class ClipboardManager: ObservableObject {
     @Published private(set) var pendingDeletion: Set<Int64> = []
     @Published var skipNextConfirmation = false
     @Published private(set) var limit: Int
-    @Published private(set) var items: [ClipboardItem] = []
+    let cleanupChanged = PassthroughSubject<Void, Never>()
+    @Published private(set) var items: [ClipboardItem] = [] {
+        didSet { cleanupChanged.send() }
+    }
     @Published private(set) var failed = false
     let store: ClipboardStore
     private let storeQueue = DispatchQueue(label: "io.github.surfire.lumen.clipboard.store", qos: .userInitiated)
@@ -261,25 +264,37 @@ final class ClipboardManager: ObservableObject {
         let store = self.store
         let date = Date.now
         performStoreWork({ try store.notePasted(ids: ids, at: date) }) { manager, result in
-            if case .failure = result { manager.failed = true }
+            switch result {
+            case .success: manager.cleanupChanged.send()
+            case .failure: manager.failed = true
+            }
         }
     }
 
-    func clean(age: ClipboardStore.Age, kind: ClipboardStore.Kind) {
-        removeMatching { try $0.clean(age: age, kind: kind) }
+    func cleanupCount(age: ClipboardStore.Age, kind: ClipboardStore.Kind, completion: @escaping (Int?) -> Void) {
+        let store = self.store
+        performStoreWork({ try store.cleanupCount(age: age, kind: kind) }) { _, result in
+            completion(try? result.get())
+        }
     }
 
-    private func removeMatching(_ work: @escaping @Sendable (ClipboardStore) throws -> Set<Int64>) {
+    func clean(age: ClipboardStore.Age, kind: ClipboardStore.Kind, completion: @escaping (Int?) -> Void) {
+        removeMatching(completion: completion) { try $0.clean(age: age, kind: kind) }
+    }
+
+    private func removeMatching(completion: ((Int?) -> Void)? = nil, _ work: @escaping @Sendable (ClipboardStore) throws -> Set<Int64>) {
         let store = self.store
         let generation = clearGeneration
         performStoreWork({ try work(store) }) { manager, result in
-            guard manager.clearGeneration == generation else { return }
+            guard manager.clearGeneration == generation else { completion?(nil); return }
             switch result {
             case .success(let ids):
                 manager.items.removeAll { ids.contains($0.id) }
                 manager.evictThumbnails(ids: ids)
+                completion?(ids.count)
             case .failure:
                 manager.failed = true
+                completion?(nil)
             }
         }
     }

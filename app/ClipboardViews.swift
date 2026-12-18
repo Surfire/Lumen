@@ -356,6 +356,24 @@ struct ClipboardSettingsView: View {
     @State private var age = ClipboardStore.Age.week
     @State private var kind = ClipboardStore.Kind.all
     @State private var confirmingCleanup = false
+    @State private var matchCount: Int?
+    @State private var removedCount: Int?
+    @State private var counting = true
+    @State private var cleaning = false
+    @State private var countRequest = 0
+
+    private func refreshCount(reset: Bool = false) {
+        if reset { removedCount = nil }
+        countRequest += 1
+        let request = countRequest
+        counting = true
+        clipboard.cleanupCount(age: age, kind: kind) { count in
+            guard countRequest == request else { return }
+            matchCount = count
+            counting = false
+        }
+    }
+
     @ObservedObject var clipboard: ClipboardManager
     let chinese: Bool
 
@@ -404,7 +422,17 @@ struct ClipboardSettingsView: View {
 
             LumenSettingsWell(padding: 12) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(t("手动清理", "Manual Cleanup")).font(.headline)
+                    HStack {
+                        Text(t("手动清理", "Manual Cleanup")).font(.headline)
+                        Spacer()
+                        if counting {
+                            Text(t("统计中…", "Counting…"))
+                        } else if let matchCount {
+                            Text(t("符合条件 \(matchCount) 条", "\(matchCount) matching clips")).monospacedDigit()
+                        } else {
+                            Text(t("无法统计记录", "Count unavailable"))
+                        }
+                    }
                     Text(t("按上次粘贴时间清理，未粘贴过的按记录时间计算。保留固定项目，不删除原文件。",
                            "Uses the last paste time, or capture time if never pasted. Keeps pinned clips and original files."))
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -423,14 +451,30 @@ struct ClipboardSettingsView: View {
                         }
                         Button(t("清理…", "Clean Up…")) { confirmingCleanup = true }
                             .buttonStyle(LumenSecondaryButtonStyle())
-                            .disabled(!clipboard.items.contains { !$0.pinned })
+                            .disabled(counting || (matchCount ?? 0) == 0)
                             .confirmationDialog(t("清理符合条件的未固定记录？", "Remove matching unpinned clips?"),
                                                 isPresented: $confirmingCleanup, titleVisibility: .visible) {
-                                Button(t("清理", "Clean Up"), role: .destructive) { clipboard.clean(age: age, kind: kind) }
+                                Button(t("清理", "Clean Up"), role: .destructive) {
+                                    cleaning = true
+                                    removedCount = nil
+                                    clipboard.clean(age: age, kind: kind) { removed in
+                                        removedCount = removed
+                                        cleaning = false
+                                    }
+                                }
                             }
+                    }
+                    .disabled(cleaning)
+                    if let removedCount {
+                        Label(t("已清理 \(removedCount) 条记录", "Removed \(removedCount) clips"),
+                              systemImage: "checkmark.circle").font(.callout).foregroundStyle(.secondary)
                     }
                 }
             }
+            .onAppear { refreshCount() }
+            .onChange(of: age) { refreshCount(reset: true) }
+            .onChange(of: kind) { refreshCount(reset: true) }
+            .onReceive(clipboard.cleanupChanged) { refreshCount() }
 
             if clipboard.failed {
                 Text(t("无法更新剪贴板历史。", "Could not update clipboard history."))

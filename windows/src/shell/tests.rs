@@ -5425,10 +5425,25 @@ fn manual_cleanup_preserves_pins_and_checks_kind_and_paste_age_together() {
     let png = crate::clipboard::encode_png_rgba(2, 2, &[255u8; 16]).unwrap();
     let image = core.clipboard.record_image(&png, None, None, 20).unwrap();
     core.note_clips_pasted(std::slice::from_ref(&recent.id), 100);
-    core.handle_ui_message(UiToHost::CleanClips {
+    let preview = core.handle_ui_message(UiToHost::CountClips {
+        request_id: 42,
         before_ms: 80,
         kind: "text".into(),
     });
+    assert!(matches!(
+        &preview[..],
+        [HostEffect::SendToSettings(HostToUi::ClipCount {
+            request_id: 42,
+            count: 1
+        })]
+    ));
+    assert!(core.clipboard.get_item(&old.id).is_some());
+    let result = core.handle_ui_message(UiToHost::CleanClips {
+        before_ms: 80,
+        kind: "text".into(),
+    });
+    assert!(result.iter().any(|effect| matches!(effect,
+        HostEffect::SendToSettings(HostToUi::Toast { message, is_error: false }) if message.contains('1'))));
     assert!(core.clipboard.get_item(&old.id).is_none());
     assert!(core.clipboard.get_item(&image.id).is_some());
     assert_eq!(

@@ -462,19 +462,33 @@ impl HostCore {
                 effects.push(self.settings_snapshot_effect());
                 effects
             }
+            UiToHost::CountClips {
+                request_id,
+                before_ms,
+                kind,
+            } => {
+                let count = self
+                    .clipboard
+                    .items
+                    .iter()
+                    .filter(|item| item.matches_cleanup(before_ms, &kind))
+                    .count();
+                vec![HostEffect::SendToSettings(HostToUi::ClipCount {
+                    request_id,
+                    count,
+                })]
+            }
             UiToHost::CleanClips { before_ms, kind } => {
-                self.clipboard.remove_matching(|item| {
-                    !item.pinned
-                        && (kind == "all" || item.kind == kind)
-                        && item.last_pasted_ms.unwrap_or(item.captured_at_ms) < before_ms
-                });
-                self.finish_clipboard_removal()
+                let removed = self
+                    .clipboard
+                    .remove_matching(|item| item.matches_cleanup(before_ms, &kind));
+                self.finish_clipboard_removal(Some(removed))
             }
             UiToHost::DeleteClips { ids } => {
                 let ids: std::collections::HashSet<_> = ids.into_iter().collect();
                 self.clipboard
                     .remove_matching(|item| ids.contains(&item.id));
-                self.finish_clipboard_removal()
+                self.finish_clipboard_removal(None)
             }
             UiToHost::PasteClips {
                 ids,

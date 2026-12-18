@@ -1486,10 +1486,24 @@ final class LauncherSmoke {
         try store.togglePin(id: pin.id)
         try store.notePasted(ids: [pasted.id, path.id], at: now.addingTimeInterval(-10 * 86400))
         let reopened = ClipboardStore(directory: dir)
+        try check(try reopened.cleanupCount(age: .month, kind: .text, now: now) == 1 &&
+                  reopened.cleanupCount(age: .week, kind: .all, now: now) == 3 &&
+                  reopened.cleanupCount(age: .all, kind: .image, now: now) == 0 &&
+                  reopened.cleanupCount(age: .all, kind: .all, now: now) == 4,
+                  "cleanup count included pins, ignored last paste or mutated history")
         try check(try reopened.clean(age: .month, kind: .text, now: now) == [text.id], "month/type or pin mismatch")
         try check(try reopened.clean(age: .days15, kind: .all, now: now).isEmpty, "lost last paste time on restart")
         try check(try reopened.clean(age: .week, kind: .file, now: now) == [path.id] &&
                   FileManager.default.fileExists(atPath: file.path), "file cleanup changed the original or missed its record")
+        let manager = ClipboardManager(defaults: translationPreferences!, pasteboard: filePasteboard,
+                                       directory: dir, automaticPolling: false)
+        manager.loadHistory()
+        var count: Int?
+        manager.cleanupCount(age: .week, kind: .text) { count = $0 }
+        try check(count == 1, "expected one eligible text before paste")
+        manager.notePasted([pasted.id])
+        manager.clean(age: .week, kind: .text) { count = $0 }
+        try check(count == 0, "cleanup reported stale preview count instead of actual removals")
         try check(try reopened.clean(age: .all, kind: .all) == [fresh.id, pasted.id] &&
                   reopened.items().map(\.id) == [pin.id], "clear matching did not preserve exactly the pin")
     }

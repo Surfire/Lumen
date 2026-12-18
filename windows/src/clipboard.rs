@@ -337,6 +337,12 @@ fn format_files_preview(paths: &[String], fallback_file_path: Option<&str>) -> S
 }
 
 impl ClipboardHistoryItem {
+    pub fn matches_cleanup(&self, before_ms: u64, kind: &str) -> bool {
+        !self.pinned
+            && (kind == "all" || self.kind == kind)
+            && self.last_pasted_ms.unwrap_or(self.captured_at_ms) < before_ms
+    }
+
     /// Converts this stored entry to its UI-facing view model.
     pub fn to_view(&self) -> ClipboardItemView {
         let preview = if let Some(text) = &self.text {

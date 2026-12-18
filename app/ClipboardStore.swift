@@ -661,24 +661,40 @@ final class ClipboardStore: @unchecked Sendable {
         }
     }
 
-    func clean(age: Age, kind: Kind, now: Date = .now) throws -> Set<Int64> {
+    private func cleanupQuery<T>(age: Age, kind: Kind, now: Date, countOnly: Bool, empty: T,
+                                 read: (OpaquePointer) throws -> T) throws -> T {
         try lock.withLock {
-            guard let db = try databaseLocked() else { return [] }
-            var sql = "DELETE FROM clips WHERE pinned = 0"
+            guard let db = try databaseLocked() else { return empty }
+            var sql = countOnly ? "SELECT COUNT(*) FROM clips" : "DELETE FROM clips"
+            sql += " WHERE pinned = 0"
             switch kind {
             case .image: sql += " AND image IS NOT NULL"
             case .text: sql += " AND text IS NOT NULL"
             case .file: sql += " AND file_path IS NOT NULL"
             case .all: break
             }
-            let cutoff = age.cutoff(at: now)
             if age != .all { sql += " AND COALESCE(last_pasted, captured) < ?1" }
-            return try statement(db, sql + " RETURNING id") { row in
-                if let cutoff { try requireOK(sqlite3_bind_double(row, 1, cutoff.timeIntervalSince1970)) }
-                var removed = Set<Int64>()
-                while try next(row) { removed.insert(sqlite3_column_int64(row, 0)) }
-                return removed
+            if !countOnly { sql += " RETURNING id" }
+            return try statement(db, sql) { row in
+                if let cutoff = age.cutoff(at: now) {
+                    try requireOK(sqlite3_bind_double(row, 1, cutoff.timeIntervalSince1970))
+                }
+                return try read(row)
             }
+        }
+    }
+
+    func cleanupCount(age: Age, kind: Kind, now: Date = .now) throws -> Int {
+        try cleanupQuery(age: age, kind: kind, now: now, countOnly: true, empty: 0) { row in
+            try next(row) ? Int(sqlite3_column_int64(row, 0)) : 0
+        }
+    }
+
+    func clean(age: Age, kind: Kind, now: Date = .now) throws -> Set<Int64> {
+        try cleanupQuery(age: age, kind: kind, now: now, countOnly: false, empty: []) { row in
+            var removed = Set<Int64>()
+            while try next(row) { removed.insert(sqlite3_column_int64(row, 0)) }
+            return removed
         }
     }
 

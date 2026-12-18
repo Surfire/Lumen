@@ -175,6 +175,11 @@ pub enum UiToHost {
     SetClipDeleteConfirmation {
         enabled: bool,
     },
+    CountClips {
+        request_id: u64,
+        before_ms: u64,
+        kind: String,
+    },
     CleanClips {
         before_ms: u64,
         kind: String,
@@ -528,6 +533,10 @@ pub enum HostToUi {
     ContextMenuUpdate {
         open: bool,
         items: Vec<ContextActionItem>,
+    },
+    ClipCount {
+        request_id: u64,
+        count: usize,
     },
     Toast {
         message: String,
@@ -2444,6 +2453,7 @@ mod tests {
                 UiToHost::SetClipboardConfig { .. } => "set_clipboard_config",
                 UiToHost::ResolveClipboardMigration { .. } => "resolve_clipboard_migration",
                 UiToHost::SetClipDeleteConfirmation { .. } => "set_clip_delete_confirmation",
+                UiToHost::CountClips { .. } => "count_clips",
                 UiToHost::CleanClips { .. } => "clean_clips",
                 UiToHost::DeleteClips { .. } => "delete_clips",
                 UiToHost::PasteClips { .. } => "paste_clips",
@@ -2532,6 +2542,7 @@ mod tests {
                 HostToUi::SelectionUpdate { .. } => "selection_update",
                 HostToUi::IconsPatched { .. } => "icons_patched",
                 HostToUi::ContextMenuUpdate { .. } => "context_menu_update",
+                HostToUi::ClipCount { .. } => "clip_count",
                 HostToUi::Toast { .. } => "toast",
                 HostToUi::IndexStatusUpdate { .. } => "index_status_update",
                 HostToUi::SettingsSnapshot(_) => "settings_snapshot",

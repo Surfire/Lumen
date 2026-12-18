@@ -1302,6 +1302,10 @@ test("Shift navigation selects a clipboard range and Enter pastes it in order", 
   pressKey("ArrowDown", { shiftKey: true });
   pressKey("ArrowDown", { shiftKey: true });
   pressKey("ArrowUp", { shiftKey: true });
+  const beforeSpace = postedMessages.length;
+  results[1].category_badge = "图片";
+  pressKey(" ");
+  assert.equal(postedMessages.length, beforeSpace);
   for (const ctrlKey of [true, false]) {
     pressKey("Enter", { ctrlKey });
     assert.deepEqual(postedMessages.at(-1), { type: "paste_clips", ids: ["a", "b"], results_gen: 10, reopen: ctrlKey });

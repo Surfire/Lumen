@@ -213,6 +213,11 @@ final class LauncherCommands: ObservableObject {
     @Published private(set) var clipboardSelection: Int64?
     @Published private(set) var selectedClipIDs: Set<Int64> = []
     private var clipAnchor: Int64?
+    var previewableClip: ClipboardItem? {
+        guard selectedClipIDs.count == 1, let id = selectedClipIDs.first,
+              let item = clipboardRows.first(where: { $0.id == id }), item.text == nil else { return nil }
+        return item
+    }
     var selectedClips: [ClipboardItem] { clipboardRows.filter { selectedClipIDs.contains($0.id) } }
     @Published private(set) var windowRows: [LaunchAction] = []
     @Published private(set) var windowSelection = 0

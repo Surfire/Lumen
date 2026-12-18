@@ -1362,6 +1362,12 @@ final class LauncherSmoke {
                 app.commands.clipboardRows.contains { $0.id == fileClip.id } &&
                 app.commands.clipboardSelection == jpegClip.id
         }
+        try key(kVK_DownArrow, "\u{f701}", in: app, throughPanel: true, flags: [.shift])
+        try key(kVK_Space, " ", in: app, throughPanel: true)
+        try check(app.commands.selectedClips.count == 2 && app.commands.previewableClip == nil &&
+                  app.localPreview == nil && app.searchField.stringValue == "cb ",
+                  "Space previewed a multi-selection or changed its filter")
+        app.commands.chooseClipboard(jpegClip.id)
         // Navigating rows enters browse mode so Space toggles floating preview for files and images.
         try key(kVK_DownArrow, "\u{f701}", in: app)
         try check(app.commands.clipboardSelection == fileClip.id && app.panel.browsing,

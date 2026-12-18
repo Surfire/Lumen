@@ -5294,6 +5294,11 @@
     const isSpaceKey = e.code === "Space" || key === " ";
     const inputFocused = document.activeElement === dom.searchInput;
     const noModifiers = !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey;
+    if (state.panelMode === "clipboard" && clipSelection?.size > 1 &&
+        ((isSpaceKey && noModifiers && state.navigatedSelection) || matchedAction === "panel.toggle_floating_preview")) {
+      e.preventDefault();
+      return;
+    }
     const canSpacePreview =
       noModifiers &&
       isSpaceKey &&

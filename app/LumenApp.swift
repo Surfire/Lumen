@@ -280,6 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
         panel.onShiftNavigate = { [weak self] delta in
             guard let self else { return false }
             if self.commands.isClipboardCommand && !self.contextActions.isOpen {
+                self.panel.browsing = true
                 self.commands.moveClipboard(delta, extend: true)
                 return true
             }
@@ -309,7 +310,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard let self else { return false }
             let state = self.panelState
             if case .contextMenu = state.overlay { return false }
-            if state.mode == .clipboard, let clip = self.commands.selectedClipboardItem, clip.text == nil {
+            if state.mode == .clipboard, self.commands.selectedClipIDs.count > 1 { return true }
+            if state.mode == .clipboard, let clip = self.commands.previewableClip {
                 if self.localPreview != nil { self.closeLocalPreview() }
                 else { self.previewClipboardItem(clip) }
                 return true
@@ -3254,7 +3256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             guard let data = try? store.image(id: expectedID), let image = NSImage(data: data) else { return }
             await MainActor.run { [weak self] in
                 guard let self, self.searchPresented, self.commands.isClipboardCommand,
-                      self.commands.clipboardSelection == expectedID,
+                      self.commands.previewableClip?.id == expectedID,
                       let preview = LocalPreviewPanel(image: image, title: self.model.t("剪贴板图片", "Clipboard Image"),
                                                       maxSize: metrics.maxSize, backingScale: metrics.scale) else { return }
                 self.presentLocalPreview(preview, on: metrics.visible)
@@ -3614,7 +3616,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTe
             closeLocalPreview()
             return true
         }
-        if state.mode == .clipboard, let clip = commands.selectedClipboardItem, clip.text == nil {
+        if state.mode == .clipboard, let clip = commands.previewableClip {
             previewClipboardItem(clip)
             return true
         }

@@ -334,7 +334,7 @@ struct SearchWindow: View {
                     keyHint("⇧", model.t("连选", "Range"))
                     keyHint("↵", model.t("粘贴 / 复制", "Paste / Copy"))
                     keyHint("⌃/⌘↵", model.t("粘贴并返回", "Paste & return"))
-                    if commands.selectedClipboardItem?.isImage == true || commands.selectedClipboardItem?.isFile == true {
+                    if commands.previewableClip != nil {
                         keyHint("␣", model.t("预览", "Preview"))
                     }
                 }

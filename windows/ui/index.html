@@ -296,14 +296,6 @@
           </div>
           <ul id="clipboard-detail-files" class="clipboard-detail-files" hidden></ul>
         </div>
-        <div class="clipboard-detail-actions">
-          <button id="clipboard-copy-btn" class="panel-btn panel-btn--primary" type="button">复制 (Shift+Enter)</button>
-          <button id="clipboard-preview-btn" class="panel-btn" type="button" hidden>放大预览 (Ctrl+Y)</button>
-          <button id="clipboard-save-snippet-btn" class="panel-btn" type="button">存为短语…</button>
-          <button id="clipboard-pin-btn" class="panel-btn" type="button">置顶</button>
-          <button id="clipboard-delete-btn" class="panel-btn panel-btn--danger" type="button">删除</button>
-          <button id="clipboard-clear-unpinned-btn" class="panel-btn" type="button">清空未置顶</button>
-        </div>
       </aside>
 
       <!-- Right Inline Preview Split Pane -->
@@ -404,6 +396,12 @@
       </section>
     </main>
 
+    <dialog id="clip-delete-dialog">
+      <strong id="clip-delete-title"></strong>
+      <label><input id="clip-delete-skip" type="checkbox"><span id="clip-delete-label"></span></label>
+      <button id="clip-delete-cancel" class="panel-btn" type="button">取消</button>
+      <button id="clip-delete-accept" class="panel-btn panel-btn--danger" type="button" autofocus>删除</button>
+    </dialog>
     <!-- Ephemeral Toast -->
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
@@ -427,6 +425,7 @@
           <span class="legend-sep">·</span>
           <span class="legend-item"><kbd>Ctrl+K</kbd><span>动作</span></span>
         </div>
+        <button id="clipboard-delete-btn" class="panel-btn panel-btn--danger" type="button" hidden>删除 Del</button>
         <button id="open-settings-btn" class="footer-settings-btn" type="button" title="设置 (Ctrl+,)" aria-label="设置 (Ctrl+,)" data-aria-zh="设置 (Ctrl+,)" data-aria-en="Settings (Ctrl+,)">
           <svg viewBox="0 0 16 16" aria-hidden="true">
             <path d="M8 2.4l1.1 1.6 1.9-.3.5 1.8 1.7.9-.7 1.8.7 1.8-1.7.9-.5 1.8-1.9-.3L8 13.6l-1.1-1.6-1.9.3-.5-1.8-1.7-.9.7-1.8-.7-1.8 1.7-.9.5-1.8 1.9.3L8 2.4Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>

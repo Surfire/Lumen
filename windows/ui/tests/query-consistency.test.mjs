@@ -144,6 +144,8 @@ function createFakeNode(tagName, id = "") {
       if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
       this.parentNode = null;
     },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
     replaceChildren(...nodes) {
       this.textContent = "";
       for (const n of nodes) this.appendChild(n);
@@ -1327,4 +1329,23 @@ test("clipboard detail shows selected text and image in visible order, then retu
   assert.equal(body.children[2].textContent, "last");
   pressKey("ArrowDown");
   assert.equal(body.textContent, "first");
+});
+
+test("Delete confirms exactly the selected clips, Escape cancels and Enter honors suppression", () => {
+  const { app, pressKey, postedMessages, sendHost } = bootApp();
+  const results = ["a", "b", "c"].map(id => ({ ...makeFileRow(id, id, id), kind: "clipboard_item" }));
+  sendHost(baseStateUpdate({ panel_mode: "clipboard", results, selected_index: 0, force_query_sync: true }));
+  pressKey("ArrowDown", { shiftKey: true });
+  pressKey("Delete");
+  assert.equal(app.dom.deleteDialog.open, true);
+  pressKey("Escape");
+  assert.equal(app.dom.deleteDialog.open, false);
+  assert.ok(!postedMessages.some(m => m.type === "delete_clips"));
+  pressKey("Delete");
+  app.dom.deleteSkip.checked = true;
+  pressKey("Enter");
+  assert.deepEqual(postedMessages.slice(-2), [
+    { type: "set_clip_delete_confirmation", enabled: false },
+    { type: "delete_clips", ids: ["a", "b"] }
+  ]);
 });

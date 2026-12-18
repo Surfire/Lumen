@@ -111,12 +111,11 @@
     clipboardDetailImageWrap: document.getElementById("clipboard-detail-image-wrap"),
     clipboardDetailImage: document.getElementById("clipboard-detail-image"),
     clipboardDetailFiles: document.getElementById("clipboard-detail-files"),
-    clipboardCopyBtn: document.getElementById("clipboard-copy-btn"),
-    clipboardPreviewBtn: document.getElementById("clipboard-preview-btn"),
-    clipboardSaveSnippetBtn: document.getElementById("clipboard-save-snippet-btn"),
-    clipboardPinBtn: document.getElementById("clipboard-pin-btn"),
     clipboardDeleteBtn: document.getElementById("clipboard-delete-btn"),
-    clipboardClearUnpinnedBtn: document.getElementById("clipboard-clear-unpinned-btn"),
+    deleteDialog: document.getElementById("clip-delete-dialog"),
+    deleteSkip: document.getElementById("clip-delete-skip"),
+    deleteAccept: document.getElementById("clip-delete-accept"),
+    deleteCancel: document.getElementById("clip-delete-cancel"),
     previewPane: document.getElementById("preview-pane"),
     previewFormatBadge: document.getElementById("preview-format-badge"),
     previewTitle: document.getElementById("preview-title"),
@@ -314,6 +313,11 @@
   }
 
   function postToHost(msg) {
+    if (msg.type === "run_context_action" && msg.action_id === "clipboard_delete") {
+      postToHost({ type: "toggle_context_menu" });
+      requestClipDeletion();
+      return;
+    }
     if (hasWebViewBridge()) {
       window.chrome.webview.postMessage(msg);
     }
@@ -3434,15 +3438,10 @@
     dom.clipboardDetailFiles.textContent = "";
 
     const multiple = selection.length > 1;
-    for (const button of [dom.clipboardSaveSnippetBtn, dom.clipboardPinBtn, dom.clipboardDeleteBtn]) {
-      button.hidden = multiple;
-    }
     if (multiple) {
       dom.clipboardDetailSource.textContent = t(`已选 ${selection.length} 项`, `${selection.length} selected`);
       dom.clipboardDetailTime.textContent = "";
       dom.clipboardDetailAlias.hidden = dom.clipboardDetailPinned.hidden = true;
-      dom.clipboardPreviewBtn.hidden = true;
-      dom.clipboardCopyBtn.textContent = t("粘贴", "Paste");
       const body = dom.clipboardDetailText;
       body.hidden = false;
       body.replaceChildren();
@@ -3464,7 +3463,6 @@
     const imgUri = sanitizeIconUri(item.image_data_uri);
     const paths = Array.isArray(item.paths) ? item.paths.filter(Boolean) : [];
     const isImageKind = kindLower.includes("img") || kindLower.includes("image");
-    const isFilesKind = paths.length > 0 || kindLower.includes("file");
     if (imgUri) {
       dom.clipboardDetailImageWrap.hidden = false;
       dom.clipboardDetailImage.src = imgUri;
@@ -3492,34 +3490,11 @@
       const inlineClipKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
       dom.clipboardDetailText.textContent = isImageKind
         ? (inlineClipKey
-            ? t(`剪贴板图片已保存，按 ${inlineClipKey} 或点击下方「放大预览」查看完整图像。`, `Clipboard image captured. Press ${inlineClipKey} or click Preview below for full view.`)
-            : t("剪贴板图片已保存，点击下方「放大预览」查看完整图像。", "Clipboard image captured. Click Preview below for full view."))
+            ? t(`剪贴板图片已保存，按 ${inlineClipKey} 查看完整图像。`, `Clipboard image captured. Press ${inlineClipKey} for full view.`)
+            : t("剪贴板图片已保存，使用空格键查看完整图像。", "Clipboard image captured. Press Space for full view."))
         : (item.text || item.preview || "");
     }
 
-    const snippetContent =
-      item.text ||
-      (paths.length > 0 ? paths.join("\n") : "") ||
-      item.preview ||
-      "";
-    const clipCopyKey = kbLabel("panel.clipboard_quick_action", "Shift+↵");
-    const clipPreviewKey = kbLabel("panel.toggle_inline_preview", "Ctrl+Y");
-    dom.clipboardCopyBtn.textContent = clipCopyKey
-      ? t(`复制 (${clipCopyKey})`, `Copy (${clipCopyKey})`)
-      : t("复制", "Copy");
-    if (dom.clipboardPreviewBtn) {
-      dom.clipboardPreviewBtn.hidden = !(Boolean(imgUri) || isImageKind || isFilesKind);
-      dom.clipboardPreviewBtn.textContent = clipPreviewKey
-        ? t(`放大预览 (${clipPreviewKey})`, `Preview (${clipPreviewKey})`)
-        : t("放大预览", "Preview");
-    }
-    dom.clipboardSaveSnippetBtn.textContent = t("存为短语…", "Save as Snippet…");
-    dom.clipboardSaveSnippetBtn.disabled = !snippetContent.trim();
-    dom.clipboardPinBtn.textContent = item.pinned
-      ? t("取消置顶", "Unpin")
-      : t("置顶", "Pin");
-    dom.clipboardDeleteBtn.textContent = t("删除", "Delete");
-    dom.clipboardClearUnpinnedBtn.textContent = t("清空未置顶", "Clear Unpinned");
   }
 
   function currentContextTargetPath() {
@@ -3772,6 +3747,8 @@
     const escActionLabel = emptyPanel ? t("关闭", "Close") : t("清空", "Clear");
     const kbSig = keybindings ? keybindings.signature() : "";
     const history = state.panelMode === "clipboard";
+    dom.clipboardDeleteBtn.hidden = !history || !state.results.length || isContextMenuOpen();
+    dom.clipboardDeleteBtn.textContent = t("删除 Del", "Delete Del");
     const footerKey = history ? "history|" + state.locale : noResultsPanel
       ? `nores|${emptyPanel ? "empty" : "zero"}|${discoverLabel}|${escActionLabel}|${kbSig}`
       : `active|${state.locale || ""}|${scopeLabel}|${floatLabel}|${kbSig}`;
@@ -3938,6 +3915,7 @@
     state.capturedContext = msg.captured_context || null;
     state.pinnedSnippets = Array.isArray(msg.pinned_snippets) ? msg.pinned_snippets : [];
     state.clipboardMigrationPending = Boolean(msg.clipboard_migration_pending);
+    state.skipClipDeleteConfirmation = Boolean(msg.skip_clip_delete_confirmation);
     if (typeof msg.show_onboarding === "boolean") {
       state.showOnboarding =
         Boolean(msg.show_onboarding) &&
@@ -4107,6 +4085,7 @@
 
         applyAmbientStateFields(msg);
         if (forceSync) {
+          if (pendingClipDeletion) finishClipDeletion(false);
           applyAcceptedQueryPayload(msg, true);
           renderAll();
           break;
@@ -4980,57 +4959,43 @@
     });
   }
 
-  if (dom.clipboardCopyBtn) {
-    dom.clipboardCopyBtn.addEventListener("click", () => {
-      const ids = state.results.filter(row => clipSelection?.has(row.id)).map(row => row.id);
-      if (ids.length > 1) {
-        if (!hasPendingQueryAck()) postToHost({ type: "paste_clips", ids, results_gen: state.resultsGen, reopen: false });
-        return;
-      }
-      const item = ids.length ? findSelectedClipboardItem(state.results.findIndex(row => row.id === ids[0])) : findSelectedClipboardItem();
-      if (!item) return;
-      postToHost({ type: "clipboard_action", action: "copy", id: item.id });
-    });
+  let pendingClipDeletion = null;
+
+  function selectedClipIds() {
+    const selected = clipSelection ?? new Set([state.results[state.selectedIndex]?.id]);
+    return state.results.filter(row => selected.has(row.id)).map(row => row.id);
   }
 
-  if (dom.clipboardPreviewBtn) {
-    dom.clipboardPreviewBtn.addEventListener("click", () => {
-      postToHost({ type: "toggle_inline_preview" });
-    });
+  function requestClipDeletion() {
+    const ids = selectedClipIds();
+    if (!ids.length || hasPendingQueryAck()) return;
+    if (state.skipClipDeleteConfirmation) {
+      postToHost({ type: "delete_clips", ids });
+      return;
+    }
+    pendingClipDeletion = ids;
+    dom.deleteSkip.checked = false;
+    document.getElementById("clip-delete-title").textContent =
+      t(`删除选中的 ${ids.length} 条记录？`, `Delete ${ids.length} selected clip(s)?`);
+    document.getElementById("clip-delete-label").textContent = t("下次不再提示", "Don’t ask again");
+    dom.deleteAccept.textContent = t("删除", "Delete");
+    dom.deleteCancel.textContent = t("取消", "Cancel");
+    dom.deleteDialog.showModal();
   }
 
-  if (dom.clipboardSaveSnippetBtn) {
-    dom.clipboardSaveSnippetBtn.addEventListener("click", () => {
-      const item = findSelectedClipboardItem();
-      if (!item) return;
-      const paths = Array.isArray(item.paths) ? item.paths.filter(Boolean) : [];
-      const content = item.text || (paths.length > 0 ? paths.join("\n") : "") || item.preview || "";
-      if (!content.trim()) return;
-      postToHost({ type: "open_snippets_with_prefill", content });
-    });
+  function finishClipDeletion(confirm) {
+    const ids = pendingClipDeletion;
+    pendingClipDeletion = null;
+    dom.deleteDialog.close();
+    if (!confirm || !ids) return;
+    if (dom.deleteSkip.checked) postToHost({ type: "set_clip_delete_confirmation", enabled: false });
+    postToHost({ type: "delete_clips", ids });
   }
 
-  if (dom.clipboardPinBtn) {
-    dom.clipboardPinBtn.addEventListener("click", () => {
-      const item = findSelectedClipboardItem();
-      if (!item) return;
-      postToHost({ type: "clipboard_action", action: "toggle_pin", id: item.id });
-    });
-  }
-
-  if (dom.clipboardDeleteBtn) {
-    dom.clipboardDeleteBtn.addEventListener("click", () => {
-      const item = findSelectedClipboardItem();
-      if (!item) return;
-      postToHost({ type: "clipboard_action", action: "delete", id: item.id });
-    });
-  }
-
-  if (dom.clipboardClearUnpinnedBtn) {
-    dom.clipboardClearUnpinnedBtn.addEventListener("click", () => {
-      postToHost({ type: "clipboard_action", action: "clear_unpinned", id: null });
-    });
-  }
+  dom.clipboardDeleteBtn.addEventListener("click", requestClipDeletion);
+  dom.deleteAccept.addEventListener("click", () => finishClipDeletion(true));
+  dom.deleteCancel.addEventListener("click", () => finishClipDeletion(false));
+  dom.deleteDialog.addEventListener("cancel", () => finishClipDeletion(false));
 
   dom.openSettingsBtn.addEventListener("click", () => {
     postToHost({ type: "open_settings", tab: null });
@@ -5052,6 +5017,21 @@
     }
 
     const key = e.key;
+    if (pendingClipDeletion) {
+      if (key === "Enter" || key === "Escape") {
+        e.preventDefault();
+        if (!e.repeat) finishClipDeletion(key === "Enter");
+      }
+      return;
+    }
+    if (state.panelMode === "clipboard" && !isContextMenuOpen() &&
+        !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey &&
+        (key === "Delete" || key === "Backspace") &&
+        (state.navigatedSelection || !dom.searchInput.value)) {
+      e.preventDefault();
+      if (!e.repeat) requestClipDeletion();
+      return;
+    }
     const matchedAction = kbMatch(e);
 
     // Open Settings (customizable, default Ctrl+,)
@@ -5468,8 +5448,7 @@
       const reopen = e.ctrlKey || e.metaKey;
       if (key === "Enter" && !e.altKey && !e.shiftKey && (reopen || clipSelection)) {
         e.preventDefault();
-        const selected = clipSelection ?? new Set([state.results[state.selectedIndex]?.id]);
-        const ids = state.results.filter(row => selected.has(row.id)).map(row => row.id);
+        const ids = selectedClipIds();
         if (!e.repeat && ids.length && !hasPendingQueryAck()) postToHost({ type: "paste_clips", ids, results_gen: state.resultsGen, reopen });
         return;
       }

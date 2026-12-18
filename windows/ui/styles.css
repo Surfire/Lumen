@@ -2557,16 +2557,15 @@ kbd {
   text-overflow: ellipsis;
 }
 
-.clipboard-detail-actions {
-  flex: 0 0 auto;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  padding: 8px 12px;
-  border-top: 1px solid var(--border);
+#clip-delete-dialog {
+  color: var(--text);
   background: var(--surface-elevated);
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
 }
+#clip-delete-dialog label { display: block; margin: 16px 0; }
+#clip-delete-dialog::backdrop { background: rgb(0 0 0 / 28%); }
 
 /* Windows 11 Acrylic Backdrop Translucent Surfaces */
 html.backdrop-active,

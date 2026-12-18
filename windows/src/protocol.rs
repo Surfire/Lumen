@@ -172,6 +172,12 @@ pub enum UiToHost {
         #[serde(default)]
         clear_history: bool,
     },
+    SetClipDeleteConfirmation {
+        enabled: bool,
+    },
+    DeleteClips {
+        ids: Vec<String>,
+    },
     PasteClips {
         #[serde(default)]
         reopen: bool,
@@ -455,6 +461,8 @@ pub enum HostToUi {
         clipboard_items: Vec<ClipboardItemView>,
         #[serde(default)]
         clipboard_migration_pending: bool,
+        #[serde(default)]
+        skip_clip_delete_confirmation: bool,
         #[serde(default)]
         backdrop_active: bool,
         #[serde(default)]
@@ -1123,6 +1131,8 @@ pub struct SettingsSnapshot {
     pub clipboard_enabled: bool,
     #[serde(default)]
     pub clipboard_migration_pending: bool,
+    #[serde(default)]
+    pub skip_clip_delete_confirmation: bool,
     pub clipboard_limit: usize,
     pub clipboard_items: Vec<ClipboardItemView>,
     pub selection_enabled: bool,
@@ -1205,6 +1215,7 @@ impl Default for SettingsSnapshot {
             quick_switch_folders: Vec::new(),
             clipboard_enabled: false,
             clipboard_migration_pending: false,
+            skip_clip_delete_confirmation: false,
             clipboard_limit: 0,
             clipboard_items: Vec::new(),
             selection_enabled: false,
@@ -1728,6 +1739,7 @@ mod tests {
             theme_mode: "dark".to_string(),
             clipboard_items: Vec::new(),
             clipboard_migration_pending: false,
+            skip_clip_delete_confirmation: false,
             backdrop_active: false,
             show_onboarding: false,
             query_gen: 7,
@@ -1807,6 +1819,7 @@ mod tests {
             }],
             clipboard_enabled: true,
             clipboard_migration_pending: false,
+            skip_clip_delete_confirmation: false,
             clipboard_limit: 250,
             clipboard_items: vec![ClipboardItemView {
                 id: "clip-1".to_string(),
@@ -2426,6 +2439,8 @@ mod tests {
                 UiToHost::SetLaunchAtLogin { .. } => "set_launch_at_login",
                 UiToHost::SetClipboardConfig { .. } => "set_clipboard_config",
                 UiToHost::ResolveClipboardMigration { .. } => "resolve_clipboard_migration",
+                UiToHost::SetClipDeleteConfirmation { .. } => "set_clip_delete_confirmation",
+                UiToHost::DeleteClips { .. } => "delete_clips",
                 UiToHost::PasteClips { .. } => "paste_clips",
                 UiToHost::ClipboardAction { .. } => "clipboard_action",
                 UiToHost::SetSelectionEnabled { .. } => "set_selection_enabled",

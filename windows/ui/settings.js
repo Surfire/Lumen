@@ -136,6 +136,7 @@
     clipboardMigrationKeepBtn: document.getElementById("clipboard-migration-keep-btn"),
     clipboardMigrationClearBtn: document.getElementById("clipboard-migration-clear-btn"),
     clipboardMigrationDismissBtn: document.getElementById("clipboard-migration-dismiss-btn"),
+    clipDeleteConfirm: document.getElementById("clip-delete-confirm"),
     clipboardEnabledToggle: document.getElementById("clipboard-enabled-toggle"),
     clipboardLimitRange: document.getElementById("clipboard-limit-range"),
     clipboardLimitInput: document.getElementById("clipboard-limit-input"),
@@ -1276,6 +1277,7 @@
 
     dom.selectionEnabledToggle.checked = Boolean(snapshot.selection_enabled);
     dom.clipboardEnabledToggle.checked = Boolean(snapshot.clipboard_enabled);
+    dom.clipDeleteConfirm.checked = !snapshot.skip_clip_delete_confirmation;
 
     if (dom.clipboardMigrationBanner) {
       const migrationPending = Boolean(snapshot.clipboard_migration_pending);
@@ -1418,7 +1420,9 @@
         delBtn.className = "btn btn-secondary btn-sm";
         delBtn.textContent = t("删除", "Delete");
         delBtn.addEventListener("click", () => {
-          postToHost({ type: "clipboard_action", action: "delete", id: item.id });
+          if (snapshot.skip_clip_delete_confirmation || window.confirm(t("删除此记录？", "Delete this clip?"))) {
+            postToHost({ type: "clipboard_action", action: "delete", id: item.id });
+          }
         });
 
         actions.appendChild(pinBtn);
@@ -3623,6 +3627,10 @@
 
     dom.clipboardLimitInput.addEventListener("change", () => {
       commitClipboardLimit(dom.clipboardLimitInput.value);
+    });
+
+    dom.clipDeleteConfirm.addEventListener("change", () => {
+      postToHost({ type: "set_clip_delete_confirmation", enabled: dom.clipDeleteConfirm.checked });
     });
 
     dom.clipboardClearBtn.addEventListener("click", () => {

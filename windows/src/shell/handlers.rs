@@ -1713,6 +1713,18 @@ impl HostCore {
         }]
     }
 
+    pub(super) fn finish_clipboard_removal(&mut self) -> Vec<HostEffect> {
+        if let Err(err) = self.save_clipboard_and_flush() {
+            return vec![toast_error(if self.is_zh() {
+                format!("保存剪贴板历史失败：{err}")
+            } else {
+                format!("Failed to save clipboard: {err}")
+            })];
+        }
+        self.refresh_results();
+        vec![self.state_update_effect(), self.settings_snapshot_effect()]
+    }
+
     pub(super) fn handle_clipboard_action(
         &mut self,
         action: &str,
@@ -1832,15 +1844,7 @@ impl HostCore {
                 if !self.clipboard.delete(&target_id) {
                     return Vec::new();
                 }
-                if let Err(err) = self.save_clipboard_and_flush() {
-                    return vec![toast_error(if self.is_zh() {
-                        format!("保存剪贴板历史失败：{err}")
-                    } else {
-                        format!("Failed to save clipboard: {err}")
-                    })];
-                }
-                self.refresh_results();
-                vec![self.state_update_effect(), self.settings_snapshot_effect()]
+                self.finish_clipboard_removal()
             }
             "clear_all" => {
                 self.clipboard.clear_all();

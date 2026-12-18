@@ -657,10 +657,14 @@ impl ClipboardHistoryStore {
 
     /// Removes all unpinned entries while keeping pinned entries intact.
     pub fn clear_unpinned(&mut self) -> usize {
+        self.remove_matching(|item| !item.pinned)
+    }
+
+    pub fn remove_matching(&mut self, matches: impl Fn(&ClipboardHistoryItem) -> bool) -> usize {
         let mut removed = Vec::new();
         let mut kept = Vec::with_capacity(self.items.len());
         for item in self.items.drain(..) {
-            if item.pinned {
+            if !matches(&item) {
                 kept.push(item);
             } else {
                 removed.push(item);

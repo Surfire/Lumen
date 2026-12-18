@@ -455,6 +455,19 @@ impl HostCore {
                 }
                 effects
             }
+            UiToHost::SetClipDeleteConfirmation { enabled } => {
+                self.settings_mut().skip_clip_delete_confirmation = !enabled;
+                let mut effects = self.persist_settings();
+                effects.push(self.state_update_effect());
+                effects.push(self.settings_snapshot_effect());
+                effects
+            }
+            UiToHost::DeleteClips { ids } => {
+                let ids: std::collections::HashSet<_> = ids.into_iter().collect();
+                self.clipboard
+                    .remove_matching(|item| ids.contains(&item.id));
+                self.finish_clipboard_removal()
+            }
             UiToHost::PasteClips {
                 ids,
                 results_gen,

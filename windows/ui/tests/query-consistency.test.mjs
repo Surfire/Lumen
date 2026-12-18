@@ -1285,6 +1285,7 @@ test("direct clipboard opening keeps filters in history and resets on launcher w
   assert.equal(app.dom.searchInput.value, "");
   assert.match(app.dom.footerLegend.textContent, /↵ 粘贴\/复制/);
   assert.match(app.dom.footerLegend.textContent, /Ctrl\+↵ 粘贴并返回/);
+  assert.doesNotMatch(app.dom.footerLegend.textContent, /图片|image/i);
   typeText("invoice");
   assert.equal(postedMessages.at(-1).mode, "clipboard");
   assert.equal(postedMessages.at(-1).query, "invoice");

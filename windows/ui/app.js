@@ -3781,8 +3781,8 @@
       dom.footerLegend.textContent = "";
       if (history) {
         dom.footerLegend.textContent = t(
-          "Ctrl 点选多项 · Shift 连选 · ↵ 粘贴/复制 · Ctrl+↵ 粘贴并返回 · 图片/image 筛选",
-          "Ctrl+click multi-select · Shift range · ↵ Paste/Copy · Ctrl+↵ Paste & return · image filter"
+          "Ctrl 点选多项 · Shift 连选 · ↵ 粘贴/复制 · Ctrl+↵ 粘贴并返回",
+          "Ctrl+click multi-select · Shift range · ↵ Paste/Copy · Ctrl+↵ Paste & return"
         );
       } else if (noResultsPanel) {
         const discoverBtn = document.createElement("button");

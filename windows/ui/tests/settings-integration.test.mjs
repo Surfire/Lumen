@@ -1079,3 +1079,29 @@ test("clipboard shortcut recorder sends an independent binding and supports disa
   assert.deepEqual(postedMessages.at(-1), { type: "set_clipboard_hotkey", modifiers: 0, vk: 0 });
   assert.ok(!postedMessages.some(msg => msg.type === "set_hotkey"));
 });
+
+test("clipboard cleanup combines age and kind and waits for explicit confirmation", () => {
+  const { document, sendHost, postedMessages } = bootRealSettingsApp();
+  sendHost({ type: "settings_snapshot", ...makeBaseSnapshot({
+    clipboard_items: [{ id: "clip1", kind: "text", text: "example", pinned: false }],
+    skip_clip_delete_confirmation: true
+  }) });
+  const get = id => document.getElementById(id);
+  assert.equal(get("clip-delete-confirm").checked, false);
+  get("clip-delete-confirm").checked = true;
+  get("clip-delete-confirm").dispatchEvent({ type: "change" });
+  assert.deepEqual(postedMessages.at(-1), { type: "set_clip_delete_confirmation", enabled: true });
+  get("clip-age").value = "15";
+  get("clip-kind").value = "image";
+  get("clipboard-clear-btn").click();
+  assert.ok(!postedMessages.some(msg => msg.type === "clean_clips"));
+  const start = new Date();
+  start.setDate(start.getDate() - 15);
+  get("clipboard-clear-confirm-btn").click();
+  const end = new Date();
+  end.setDate(end.getDate() - 15);
+  const msg = postedMessages.at(-1);
+  assert.equal(msg.type, "clean_clips");
+  assert.equal(msg.kind, "image");
+  assert.ok(msg.before_ms >= start.getTime() && msg.before_ms <= end.getTime());
+});

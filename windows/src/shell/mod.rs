@@ -306,6 +306,7 @@ pub enum HostEffect {
         selected_paths: Vec<String>,
     },
     PasteText {
+        clip_ids: Vec<String>,
         text: String,
         target_hwnd: isize,
     },
@@ -315,10 +316,12 @@ pub enum HostEffect {
         reopen: bool,
     },
     PasteAndReturn {
+        clip_ids: Vec<String>,
         item: ClipboardHistoryItem,
         target_hwnd: isize,
     },
     PasteClipboardItem {
+        clip_ids: Vec<String>,
         item: ClipboardHistoryItem,
         target_hwnd: isize,
     },

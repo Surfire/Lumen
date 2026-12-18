@@ -269,10 +269,31 @@
                 </div>
                 <div class="hairline"></div>
                 <div class="row-between">
+                  <span class="row-sub" data-i18n-zh="按上次粘贴时间清理，未粘贴过的按记录时间计算。保留置顶记录和原文件。" data-i18n-en="Uses last paste time or capture time if never pasted. Keeps pinned clips and original files.">按上次粘贴时间清理，未粘贴过的按记录时间计算。保留置顶记录和原文件。</span>
+                </div>
+                <div class="row-between">
+                  <label><span data-i18n-zh="时间" data-i18n-en="Age">时间</span>
+                    <select id="clip-age" class="field-input">
+                      <option value="7" data-i18n-zh="7 天以前" data-i18n-en="Older than 7 days">7 天以前</option>
+                      <option value="15" data-i18n-zh="15 天以前" data-i18n-en="Older than 15 days">15 天以前</option>
+                      <option value="month" data-i18n-zh="1 个月以前" data-i18n-en="Older than 1 month">1 个月以前</option>
+                      <option value="all" data-i18n-zh="全部" data-i18n-en="All">全部</option>
+                    </select>
+                  </label>
+                  <label><span data-i18n-zh="类型" data-i18n-en="Type">类型</span>
+                    <select id="clip-kind" class="field-input">
+                      <option value="all" data-i18n-zh="全部" data-i18n-en="All">全部</option>
+                      <option value="image" data-i18n-zh="图片" data-i18n-en="Images">图片</option>
+                      <option value="text" data-i18n-zh="文本" data-i18n-en="Text">文本</option>
+                      <option value="files" data-i18n-zh="文件" data-i18n-en="Files">文件</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="row-between">
                   <span id="clipboard-count-label" class="row-sub"></span>
                   <div class="btn-row">
-                    <button id="clipboard-clear-btn" class="btn btn-secondary" type="button" data-i18n-zh="清空剪贴板历史…" data-i18n-en="Clear Clipboard…">清空剪贴板历史…</button>
-                    <button id="clipboard-clear-confirm-btn" class="btn btn-danger" type="button" hidden data-i18n-zh="确认全部清除" data-i18n-en="Confirm Clear All">确认全部清除</button>
+                    <button id="clipboard-clear-btn" class="btn btn-secondary" type="button" data-i18n-zh="清理符合条件的记录…" data-i18n-en="Clean Up Matching Clips…">清理符合条件的记录…</button>
+                    <button id="clipboard-clear-confirm-btn" class="btn btn-danger" type="button" hidden data-i18n-zh="确认清理" data-i18n-en="Confirm Cleanup">确认清理</button>
                     <button id="clipboard-clear-cancel-btn" class="btn btn-secondary" type="button" hidden data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
                   </div>
                 </div>

@@ -274,6 +274,8 @@ pub struct ClipboardHistoryItem {
     pub alias: Option<String>,
     #[serde(default, alias = "captured_at")]
     pub captured_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pasted_ms: Option<u64>,
 }
 
 fn default_text_kind() -> String {
@@ -487,6 +489,7 @@ impl ClipboardHistoryStore {
             pinned: false,
             alias: None,
             captured_at_ms: now_ms,
+            last_pasted_ms: None,
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
@@ -560,6 +563,7 @@ impl ClipboardHistoryStore {
             pinned: false,
             alias: None,
             captured_at_ms: now_ms,
+            last_pasted_ms: None,
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();
@@ -624,6 +628,7 @@ impl ClipboardHistoryStore {
             pinned: false,
             alias: None,
             captured_at_ms: now_ms,
+            last_pasted_ms: None,
         };
         self.items.insert(0, item.clone());
         self.prune_unpinned_to_limit();

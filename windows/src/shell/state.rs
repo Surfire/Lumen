@@ -623,6 +623,19 @@ impl HostCore {
         tracker.fresh_text(self.settings.selection_enabled, Instant::now(), read_text)
     }
 
+    #[cfg(any(windows, test))]
+    pub(super) fn note_clips_pasted(&mut self, ids: &[String], now: u64) {
+        if ids.is_empty() {
+            return;
+        }
+        for item in &mut self.clipboard.items {
+            if ids.contains(&item.id) {
+                item.last_pasted_ms = Some(now);
+            }
+        }
+        self.schedule_clipboard_save();
+    }
+
     pub(super) fn schedule_clipboard_save(&self) {
         self.clipboard_writer.enqueue(
             self.clipboard.path().to_path_buf(),

@@ -476,7 +476,11 @@ impl HostCore {
                     let target_hwnd = self.last_foreground_hwnd;
                     self.dismiss_transient_state();
                     return vec![
-                        HostEffect::PasteClipboardItem { item, target_hwnd },
+                        HostEffect::PasteClipboardItem {
+                            clip_ids: vec![item.id.clone()],
+                            item,
+                            target_hwnd,
+                        },
                         HostEffect::HideFloatingPreview,
                         HostEffect::HidePanel,
                     ];
@@ -497,6 +501,7 @@ impl HostCore {
                 self.dismiss_transient_state();
                 vec![
                     HostEffect::PasteText {
+                        clip_ids: vec![id],
                         text: resolved,
                         target_hwnd,
                     },
@@ -1635,6 +1640,7 @@ impl HostCore {
         self.dismiss_transient_state();
         vec![
             HostEffect::PasteText {
+                clip_ids: vec![],
                 text: expanded,
                 target_hwnd,
             },
@@ -1702,12 +1708,14 @@ impl HostCore {
         self.mark_clipboard_consumed_or_stripped();
         if reopen {
             return vec![HostEffect::PasteAndReturn {
+                clip_ids: ids,
                 item,
                 target_hwnd: self.last_foreground_hwnd,
             }];
         }
         self.dismiss_transient_state();
         vec![HostEffect::PasteClipboardItem {
+            clip_ids: ids,
             item,
             target_hwnd: self.last_foreground_hwnd,
         }]
@@ -1747,7 +1755,11 @@ impl HostCore {
                     let target_hwnd = self.last_foreground_hwnd;
                     self.dismiss_transient_state();
                     return vec![
-                        HostEffect::PasteClipboardItem { item, target_hwnd },
+                        HostEffect::PasteClipboardItem {
+                            clip_ids: vec![item.id.clone()],
+                            item,
+                            target_hwnd,
+                        },
                         HostEffect::HideFloatingPreview,
                         HostEffect::HidePanel,
                         self.state_update_effect(),
@@ -1763,7 +1775,11 @@ impl HostCore {
                 let target_hwnd = self.last_foreground_hwnd;
                 self.dismiss_transient_state();
                 vec![
-                    HostEffect::PasteText { text, target_hwnd },
+                    HostEffect::PasteText {
+                        clip_ids: vec![target_id],
+                        text,
+                        target_hwnd,
+                    },
                     HostEffect::HideFloatingPreview,
                     HostEffect::HidePanel,
                     self.state_update_effect(),

@@ -5344,7 +5344,7 @@ fn clipboard_shortcut_is_independent_and_keeps_target_while_filtering() {
         expected_id: None,
         results_gen: None,
     });
-    assert!(effects.iter().any(|effect| matches!(effect, HostEffect::PasteClipboardItem { item, target_hwnd: 123 } if item.text.as_deref() == Some("abc invoice"))));
+    assert!(effects.iter().any(|effect| matches!(effect, HostEffect::PasteClipboardItem { item, target_hwnd: 123, clip_ids } if clip_ids == std::slice::from_ref(&item.id) && item.text.as_deref() == Some("abc invoice"))));
     assert!(!core.is_clipboard_panel_mode());
     core.handle_ui_message(UiToHost::SetClipboardHotKey {
         modifiers: 0,
@@ -5382,7 +5382,7 @@ fn multi_clip_paste_uses_visible_order_and_rejects_stale_ids() {
     assert!(core.is_clipboard_panel_mode());
     let effects = core.paste_clips(ids, core.results_gen, false);
     assert!(
-        matches!(&effects[0], HostEffect::PasteClipboardItem { item, target_hwnd: 123 } if item.text.as_deref() == Some("c\r\na"))
+        matches!(&effects[0], HostEffect::PasteClipboardItem { item, target_hwnd: 123, clip_ids } if clip_ids.len() == 2 && item.text.as_deref() == Some("c\r\na"))
     );
 }
 
@@ -5412,4 +5412,33 @@ fn mixed_clip_paste_keeps_image_instead_of_substituting_media_path() {
             if *again == reopen && clips.len() == 2 && clips[0].kind == "image" && clips[1].text.as_deref() == Some("caption"))
         );
     }
+}
+
+#[test]
+fn manual_cleanup_preserves_pins_and_checks_kind_and_paste_age_together() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    let old = core.clipboard.record_text("old", 10).unwrap();
+    let pin = core.clipboard.record_text("pinned", 20).unwrap();
+    core.clipboard.toggle_pin(&pin.id);
+    let recent = core.clipboard.record_text("recent", 30).unwrap();
+    let png = crate::clipboard::encode_png_rgba(2, 2, &[255u8; 16]).unwrap();
+    let image = core.clipboard.record_image(&png, None, None, 20).unwrap();
+    core.note_clips_pasted(std::slice::from_ref(&recent.id), 100);
+    core.handle_ui_message(UiToHost::CleanClips {
+        before_ms: 80,
+        kind: "text".into(),
+    });
+    assert!(core.clipboard.get_item(&old.id).is_none());
+    assert!(core.clipboard.get_item(&image.id).is_some());
+    assert_eq!(
+        core.clipboard.get_item(&recent.id).unwrap().last_pasted_ms,
+        Some(100)
+    );
+    core.handle_ui_message(UiToHost::CleanClips {
+        before_ms: u64::MAX,
+        kind: "all".into(),
+    });
+    assert_eq!(core.clipboard.items.len(), 1);
+    assert_eq!(core.clipboard.items[0].id, pin.id);
 }

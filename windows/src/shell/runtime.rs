@@ -746,7 +746,7 @@ fn release_held_modifiers() {
     }
 }
 
-fn send_ctrl_v() {
+fn send_ctrl_v() -> bool {
     release_held_modifiers();
     let inputs = [
         keyboard_input(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
@@ -754,9 +754,7 @@ fn send_ctrl_v() {
         keyboard_input(VK_V, KEYEVENTF_KEYUP),
         keyboard_input(VK_CONTROL, KEYEVENTF_KEYUP),
     ];
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
 }
 
 static LAST_EXTERNAL_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -2024,39 +2022,6 @@ impl ShellRuntime {
         }
     }
 
-    fn paste_text_into_target(&self, text: &str, target_hwnd: isize) {
-        let is_zh = self.core.borrow().is_zh();
-        match write_clipboard_text_with_seq(text) {
-            Ok(seq) => {
-                self.core.borrow_mut().mark_clipboard_self_write(seq, true);
-                self.hide_panel();
-                if target_hwnd != 0 {
-                    let target = HWND(target_hwnd as *mut core::ffi::c_void);
-                    if unsafe { IsWindow(Some(target)).as_bool() }
-                        && wait_for_foreground_hwnd(target)
-                    {
-                        send_ctrl_v();
-                        return;
-                    }
-                }
-                let msg = if is_zh {
-                    "已复制到剪贴板（目标窗口未就绪，请按 Ctrl+V 粘贴）"
-                } else {
-                    "Copied to clipboard (press Ctrl+V to paste)"
-                };
-                self.send_toast(msg, false);
-            }
-            Err(err) => {
-                let msg = if is_zh {
-                    format!("写入剪贴板失败：{err}")
-                } else {
-                    format!("Failed to write clipboard: {err}")
-                };
-                self.send_toast(msg, true);
-            }
-        }
-    }
-
     fn restore_history_focus(&self) {
         if let Some(hwnd) = self.main_hwnd() {
             unsafe {
@@ -2073,16 +2038,22 @@ impl ShellRuntime {
         result: anyhow::Result<u32>,
         target_hwnd: isize,
         reopen: bool,
+        clip_ids: &[String],
     ) {
         self.returning_to_history.set(reopen);
-        self.deliver_clipboard_paste(result, target_hwnd);
+        self.deliver_clipboard_paste(result, target_hwnd, clip_ids);
         if reopen {
             self.restore_history_focus();
             self.returning_to_history.set(false);
         }
     }
 
-    fn deliver_clipboard_paste(&self, result: anyhow::Result<u32>, target_hwnd: isize) {
+    fn deliver_clipboard_paste(
+        &self,
+        result: anyhow::Result<u32>,
+        target_hwnd: isize,
+        clip_ids: &[String],
+    ) {
         let is_zh = self.core.borrow().is_zh();
         match result {
             Ok(seq) => {
@@ -2095,7 +2066,11 @@ impl ShellRuntime {
                     if unsafe { IsWindow(Some(target)).as_bool() }
                         && wait_for_foreground_hwnd(target)
                     {
-                        send_ctrl_v();
+                        if send_ctrl_v() {
+                            self.core
+                                .borrow_mut()
+                                .note_clips_pasted(clip_ids, current_unix_ms());
+                        }
                         return;
                     }
                 }
@@ -2806,8 +2781,17 @@ impl ShellRuntime {
                 } => {
                     self.spawn_run_script(entry, argument, selected_paths);
                 }
-                HostEffect::PasteText { text, target_hwnd } => {
-                    self.paste_text_into_target(&text, target_hwnd);
+                HostEffect::PasteText {
+                    text,
+                    target_hwnd,
+                    clip_ids,
+                } => {
+                    self.finish_clipboard_paste(
+                        write_clipboard_text_with_seq(&text),
+                        target_hwnd,
+                        false,
+                        &clip_ids,
+                    );
                 }
                 HostEffect::PasteMixed {
                     clips,
@@ -2818,20 +2802,31 @@ impl ShellRuntime {
                         crate::clipboard::write_mixed_selection(&clips),
                         target_hwnd,
                         reopen,
+                        &clips.iter().map(|clip| clip.id.clone()).collect::<Vec<_>>(),
                     );
                 }
-                HostEffect::PasteAndReturn { item, target_hwnd } => {
+                HostEffect::PasteAndReturn {
+                    item,
+                    target_hwnd,
+                    clip_ids,
+                } => {
                     self.finish_clipboard_paste(
                         restore_clipboard_item_with_seq(&item),
                         target_hwnd,
                         true,
+                        &clip_ids,
                     );
                 }
-                HostEffect::PasteClipboardItem { item, target_hwnd } => {
+                HostEffect::PasteClipboardItem {
+                    item,
+                    target_hwnd,
+                    clip_ids,
+                } => {
                     self.finish_clipboard_paste(
                         restore_clipboard_item_with_seq(&item),
                         target_hwnd,
                         false,
+                        &clip_ids,
                     );
                 }
                 HostEffect::CopyText {

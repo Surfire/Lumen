@@ -175,6 +175,10 @@ pub enum UiToHost {
     SetClipDeleteConfirmation {
         enabled: bool,
     },
+    CleanClips {
+        before_ms: u64,
+        kind: String,
+    },
     DeleteClips {
         ids: Vec<String>,
     },
@@ -2440,6 +2444,7 @@ mod tests {
                 UiToHost::SetClipboardConfig { .. } => "set_clipboard_config",
                 UiToHost::ResolveClipboardMigration { .. } => "resolve_clipboard_migration",
                 UiToHost::SetClipDeleteConfirmation { .. } => "set_clip_delete_confirmation",
+                UiToHost::CleanClips { .. } => "clean_clips",
                 UiToHost::DeleteClips { .. } => "delete_clips",
                 UiToHost::PasteClips { .. } => "paste_clips",
                 UiToHost::ClipboardAction { .. } => "clipboard_action",

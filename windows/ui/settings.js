@@ -141,6 +141,8 @@
     clipboardLimitRange: document.getElementById("clipboard-limit-range"),
     clipboardLimitInput: document.getElementById("clipboard-limit-input"),
     clipboardCountLabel: document.getElementById("clipboard-count-label"),
+    clipAge: document.getElementById("clip-age"),
+    clipKind: document.getElementById("clip-kind"),
     clipboardClearBtn: document.getElementById("clipboard-clear-btn"),
     clipboardClearConfirmBtn: document.getElementById("clipboard-clear-confirm-btn"),
     clipboardClearCancelBtn: document.getElementById("clipboard-clear-cancel-btn"),
@@ -1306,7 +1308,8 @@
     )} (${clipItems.length})`;
 
     dom.clipboardClearBtn.hidden = confirmClearClipboard;
-    dom.clipboardClearBtn.disabled = clipItems.length === 0;
+    dom.clipboardClearBtn.disabled = !clipItems.some(item => !item.pinned);
+    dom.clipAge.disabled = dom.clipKind.disabled = confirmClearClipboard;
     dom.clipboardClearConfirmBtn.hidden = !confirmClearClipboard;
     dom.clipboardClearCancelBtn.hidden = !confirmClearClipboard;
 
@@ -3645,7 +3648,17 @@
 
     dom.clipboardClearConfirmBtn.addEventListener("click", () => {
       confirmClearClipboard = false;
-      postToHost({ type: "clipboard_action", action: "clear_all", id: null });
+      const cutoff = new Date();
+      const age = dom.clipAge.value;
+      if (age === "month") {
+        const day = cutoff.getDate();
+        cutoff.setDate(0);
+        cutoff.setDate(Math.min(day, cutoff.getDate()));
+      } else if (age !== "all") {
+        cutoff.setDate(cutoff.getDate() - Number(age));
+      }
+      postToHost({ type: "clean_clips", kind: dom.clipKind.value,
+        before_ms: age === "all" ? Number.MAX_SAFE_INTEGER : cutoff.getTime() });
       renderGeneralTab();
     });
 

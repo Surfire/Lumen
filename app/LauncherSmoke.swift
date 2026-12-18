@@ -11342,6 +11342,7 @@ final class LauncherSmoke {
         let cbTexts = recognizedStrings(in: cbLight).joined(separator: " ")
         try check((cbTexts.contains("管理短语") || cbTexts.contains("Manage Snippets")) &&
                   (cbTexts.contains("删除") || cbTexts.contains("Delete")) &&
+                  !cbTexts.contains("全部清除") && !cbTexts.contains("Clear All") &&
                   !cbTexts.contains("存为短语") && !cbTexts.contains("Save as Snippet"),
                   "ClipboardHistoryView did not move actions out of the preview (recognized: \(cbTexts))")
 

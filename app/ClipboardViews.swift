@@ -33,7 +33,6 @@ struct ClipboardHistoryView: View {
                     }
                     .buttonStyle(.borderless)
                 }
-                ClipboardClearButton(clipboard: clipboard, chinese: chinese, short: true)
             }
             .padding(.horizontal, 16).padding(.vertical, 9)
             if clipboard.failed {
@@ -439,35 +438,6 @@ struct ClipboardSettingsView: View {
                     .foregroundStyle(LumenTheme.red)
             }
         }
-    }
-
-    private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }
-}
-
-@MainActor
-private struct ClipboardClearButton: View {
-    @ObservedObject var clipboard: ClipboardManager
-    let chinese: Bool
-    var short = false
-    var styled = false
-    @State private var confirm = false
-
-    var body: some View {
-        if styled {
-            button
-                .buttonStyle(LumenSecondaryButtonStyle())
-        } else {
-            button
-        }
-    }
-
-    private var button: some View {
-        Button(short ? t("全部清除…", "Clear All…") : t("清除剪贴板历史…", "Clear Clipboard History…")) { confirm = true }
-            .disabled(clipboard.items.isEmpty && !clipboard.failed)
-            .confirmationDialog(t("清除全部剪贴板历史（包括固定项目）？", "Clear all clipboard history, including pinned clips?"),
-                                isPresented: $confirm, titleVisibility: .visible) {
-                Button(t("全部清除", "Clear All"), role: .destructive, action: clipboard.clearAll)
-            }
     }
 
     private func t(_ zh: String, _ en: String) -> String { L10n.pick(zh, en, chinese: chinese) }

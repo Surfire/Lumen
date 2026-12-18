@@ -1663,6 +1663,21 @@ impl HostCore {
         if clips.len() != ids.len() {
             return Vec::new();
         }
+        if clips.iter().any(|clip| clip.kind == "image")
+            && clips.iter().any(|clip| clip.kind == "text")
+        {
+            let clips = clips.into_iter().cloned().collect();
+            let target_hwnd = self.last_foreground_hwnd;
+            self.mark_clipboard_consumed_or_stripped();
+            if !reopen {
+                self.dismiss_transient_state();
+            }
+            return vec![HostEffect::PasteMixed {
+                clips,
+                target_hwnd,
+                reopen,
+            }];
+        }
         let mut item = clips[0].clone();
         if clips.len() > 1 {
             let mut parts = Vec::new();

@@ -1690,6 +1690,61 @@ impl ClipboardUpdateCoalescer {
     }
 }
 
+#[cfg(any(windows, test))]
+fn mixed_formats(
+    clips: &[ClipboardHistoryItem],
+    read_png: impl Fn(&ClipboardHistoryItem) -> Result<Vec<u8>>,
+) -> Result<(String, String)> {
+    let mut fragment = String::new();
+    let mut plain = Vec::new();
+    for (index, clip) in clips.iter().enumerate() {
+        if index != 0 {
+            fragment.push_str("<br>");
+        }
+        if clip.kind == "image" {
+            fragment.push_str(&format!(
+                "<img src='data:image/png;base64,{}'>",
+                base64_encode(&read_png(clip)?)
+            ));
+        } else {
+            let text = if clip.paths.is_empty() {
+                clip.text
+                    .as_ref()
+                    .or(clip.file_path.as_ref())
+                    .context("missing clipboard text")?
+                    .clone()
+            } else {
+                clip.paths.join("\r\n")
+            };
+            fragment.push_str(
+                &text
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace("\r\n", "\n")
+                    .replace('\n', "<br>"),
+            );
+            plain.push(text);
+        }
+    }
+    // CF_HTML offsets count UTF-8 bytes from the start of the fixed-width header.
+    let header = |start: usize, end: usize, first: usize, last: usize| {
+        format!(
+            "Version:1.0\r\nStartHTML:{start:010}\r\nEndHTML:{end:010}\r\nStartFragment:{first:010}\r\nEndFragment:{last:010}\r\n"
+        )
+    };
+    let prefix = "<html><body><!--StartFragment-->";
+    let suffix = "<!--EndFragment--></body></html>";
+    let start = header(0, 0, 0, 0).len();
+    let first = start + prefix.len();
+    let last = first + fragment.len();
+    let offsets = header(start, last + suffix.len(), first, last);
+    Ok((
+        format!("{offsets}{prefix}{fragment}{suffix}\0"),
+        plain.join("\r\n"),
+    ))
+}
+
 #[cfg(windows)]
 mod win32 {
     use super::{
@@ -2151,6 +2206,24 @@ mod win32 {
     }
 
     fn write_clipboard_bytes_with_seq(format: u32, bytes: &[u8]) -> Result<u32> {
+        write_formats(&[(format, bytes)])
+    }
+
+    fn write_formats(formats: &[(u32, &[u8])]) -> Result<u32> {
+        unsafe { OpenClipboard(None) }.context("OpenClipboard failed")?;
+        let guard = ClipboardGuard;
+        unsafe { EmptyClipboard() }.context("EmptyClipboard failed")?;
+        for &(format, bytes) in formats {
+            set_format(format, bytes)?;
+        }
+        // OS owns `hmem` after SetClipboardData succeeds; close before reading sequence number.
+        drop(guard);
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        record_internal_clipboard_seq(seq);
+        Ok(seq)
+    }
+
+    fn set_format(format: u32, bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             bail!("clipboard payload cannot be empty");
         }
@@ -2168,21 +2241,6 @@ mod win32 {
             let _ = GlobalUnlock(hmem);
         }
 
-        if let Err(err) = unsafe { OpenClipboard(None) } {
-            unsafe {
-                let _ = GlobalFree(Some(hmem));
-            }
-            return Err(err).context("OpenClipboard failed");
-        }
-        let guard = ClipboardGuard;
-
-        if let Err(err) = unsafe { EmptyClipboard() } {
-            unsafe {
-                let _ = GlobalFree(Some(hmem));
-            }
-            return Err(err).context("EmptyClipboard failed");
-        }
-
         if let Err(err) = unsafe { SetClipboardData(format, Some(HANDLE(hmem.0))) } {
             unsafe {
                 let _ = GlobalFree(Some(hmem));
@@ -2190,11 +2248,7 @@ mod win32 {
             return Err(err).context("SetClipboardData failed");
         }
 
-        // OS owns `hmem` after SetClipboardData succeeds; close before reading sequence number.
-        drop(guard);
-        let seq = unsafe { GetClipboardSequenceNumber() };
-        record_internal_clipboard_seq(seq);
-        Ok(seq)
+        Ok(())
     }
 
     /// Writes `text` as `CF_UNICODETEXT` to the Windows clipboard and returns the new
@@ -2266,6 +2320,61 @@ mod win32 {
             != 0
     }
 
+    fn read_clip_png(item: &ClipboardHistoryItem) -> Result<Vec<u8>> {
+        let path = item
+            .file_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                default_lumen_data_dir()
+                    .join("clipboard-media")
+                    .join(format!("{}.png", item.id))
+            });
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("clipboard media missing at {}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!("clipboard media is not a regular file: {}", path.display());
+        }
+        if is_windows_cloud_placeholder_attrs(meta.file_attributes()) {
+            bail!(
+                "refusing to read cloud placeholder clipboard media: {}",
+                path.display()
+            );
+        }
+        if meta.len() == 0 || meta.len() > MAX_IMAGE_PNG_BYTES as u64 {
+            bail!(
+                "clipboard media size out of bounds ({} bytes): {}",
+                meta.len(),
+                path.display()
+            );
+        }
+        let png_bytes = fs::read(&path)
+            .with_context(|| format!("failed to read clipboard media at {}", path.display()))?;
+        if png_bytes.len() > MAX_IMAGE_PNG_BYTES || !png_bytes.starts_with(PNG_MAGIC) {
+            bail!("clipboard media is not a valid PNG: {}", path.display());
+        }
+        Ok(png_bytes)
+    }
+
+    pub fn write_mixed_selection(clips: &[ClipboardHistoryItem]) -> Result<u32> {
+        let (html, plain) = super::mixed_formats(clips, read_clip_png)?;
+        let format = register_format("HTML Format");
+        if format == 0 {
+            bail!("could not register HTML Format");
+        }
+        let wide = to_wide_null(&plain);
+        let text = unsafe {
+            std::slice::from_raw_parts(
+                wide.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(wide.as_slice()),
+            )
+        };
+        write_formats(&[
+            (format, html.as_bytes()),
+            (u32::from(CF_UNICODETEXT.0), text),
+        ])
+    }
+
     /// Restores a [`ClipboardHistoryItem`] (`"text"`, `"image"`, or `"files"`) onto the
     /// Windows clipboard and records the internal sequence number to prevent self-reingestion.
     pub fn restore_clipboard_item_with_seq(item: &ClipboardHistoryItem) -> Result<u32> {
@@ -2278,39 +2387,7 @@ mod win32 {
                 write_clipboard_text_with_seq(text)
             }
             "image" => {
-                let path = item
-                    .file_path
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| {
-                        default_lumen_data_dir()
-                            .join("clipboard-media")
-                            .join(format!("{}.png", item.id))
-                    });
-                let meta = fs::symlink_metadata(&path)
-                    .with_context(|| format!("clipboard media missing at {}", path.display()))?;
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    bail!("clipboard media is not a regular file: {}", path.display());
-                }
-                if is_windows_cloud_placeholder_attrs(meta.file_attributes()) {
-                    bail!(
-                        "refusing to read cloud placeholder clipboard media: {}",
-                        path.display()
-                    );
-                }
-                if meta.len() == 0 || meta.len() > MAX_IMAGE_PNG_BYTES as u64 {
-                    bail!(
-                        "clipboard media size out of bounds ({} bytes): {}",
-                        meta.len(),
-                        path.display()
-                    );
-                }
-                let png_bytes = fs::read(&path).with_context(|| {
-                    format!("failed to read clipboard media at {}", path.display())
-                })?;
-                if png_bytes.len() > MAX_IMAGE_PNG_BYTES || !png_bytes.starts_with(PNG_MAGIC) {
-                    bail!("clipboard media is not a valid PNG: {}", path.display());
-                }
+                let png_bytes = read_clip_png(item)?;
                 let (width, height, rgba) = decode_png_to_rgba_wic(&png_bytes)?;
                 let dib = rgba_to_dib(width, height, &rgba)
                     .context("failed to convert PNG pixels to CF_DIB")?;
@@ -2339,7 +2416,7 @@ mod win32 {
 pub use win32::{
     BackgroundClipboardCapture, CapturedClipboardPayload, capture_clipboard_for_background_update,
     is_current_clipboard_sensitive, read_clipboard_text_if_safe, restore_clipboard_item_with_seq,
-    write_clipboard_text_with_seq,
+    write_clipboard_text_with_seq, write_mixed_selection,
 };
 
 #[cfg(test)]
@@ -2756,6 +2833,34 @@ mod tests {
         let capped = encode_png_rgba_capped(300, 200, &alpha_rgba, 32 * 1024).expect("capped png");
         assert!(capped.len() <= 32 * 1024);
         assert!(capped.starts_with(PNG_MAGIC));
+    }
+
+    #[test]
+    fn mixed_clipboard_preserves_image_and_unicode_fragment_offsets() {
+        let path = unique_temp_path("mixed");
+        let mut store = ClipboardHistoryStore::load(&path, 20).unwrap();
+        let png = encode_png_rgba(2, 2, &[255u8; 16]).unwrap();
+        let first = store.record_text("前<&", 1).unwrap();
+        let image = store.record_image(&png, None, None, 2).unwrap();
+        let last = store.record_text("后", 3).unwrap();
+        let (html, plain) = mixed_formats(&[first, image, last], |item| {
+            Ok(fs::read(item.file_path.as_ref().unwrap())?)
+        })
+        .unwrap();
+        let offset = |key: &str| {
+            html.split_once(key).unwrap().1[..10]
+                .parse::<usize>()
+                .unwrap()
+        };
+        assert_eq!(
+            &html[offset("StartFragment:")..offset("EndFragment:")],
+            format!(
+                "前&lt;&amp;<br><img src='data:image/png;base64,{}'><br>后",
+                base64_encode(&png)
+            )
+        );
+        assert_eq!(plain, "前<&\r\n后");
+        store.clear_unpinned();
     }
 
     #[test]

@@ -5385,3 +5385,31 @@ fn multi_clip_paste_uses_visible_order_and_rejects_stale_ids() {
         matches!(&effects[0], HostEffect::PasteClipboardItem { item, target_hwnd: 123 } if item.text.as_deref() == Some("c\r\na"))
     );
 }
+
+#[test]
+fn mixed_clip_paste_keeps_image_instead_of_substituting_media_path() {
+    let temp = create_smoke_temp_dir().unwrap();
+    let mut core = make_host_core(&temp.0);
+    core.handle_ui_message(UiToHost::SetClipboardConfig {
+        enabled: true,
+        limit: 50,
+    });
+    core.record_system_clipboard_change(301, false, Some("caption".into()), None);
+    let png = crate::clipboard::encode_png_rgba(2, 2, &[255u8; 16]).unwrap();
+    core.record_system_clipboard_image(302, false, png, None, None);
+    core.prepare_for_instant_show(123, None);
+    core.open_clipboard_history();
+    for reopen in [true, false] {
+        let ids = core
+            .results
+            .iter()
+            .rev()
+            .map(|row| row.id.clone())
+            .collect();
+        let effects = core.paste_clips(ids, core.results_gen, reopen);
+        assert!(
+            matches!(&effects[..], [HostEffect::PasteMixed { clips, target_hwnd: 123, reopen: again }]
+            if *again == reopen && clips.len() == 2 && clips[0].kind == "image" && clips[1].text.as_deref() == Some("caption"))
+        );
+    }
+}

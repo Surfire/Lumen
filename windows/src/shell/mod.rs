@@ -309,6 +309,11 @@ pub enum HostEffect {
         text: String,
         target_hwnd: isize,
     },
+    PasteMixed {
+        clips: Vec<ClipboardHistoryItem>,
+        target_hwnd: isize,
+        reopen: bool,
+    },
     PasteAndReturn {
         item: ClipboardHistoryItem,
         target_hwnd: isize,

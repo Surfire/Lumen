@@ -2057,9 +2057,34 @@ impl ShellRuntime {
         }
     }
 
-    fn paste_clipboard_item_into_target(&self, item: &ClipboardHistoryItem, target_hwnd: isize) {
+    fn restore_history_focus(&self) {
+        if let Some(hwnd) = self.main_hwnd() {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            if let Some(wv) = self.main_webview.borrow().as_ref() {
+                let _ = wv.focus();
+            }
+        }
+    }
+
+    fn finish_clipboard_paste(
+        &self,
+        result: anyhow::Result<u32>,
+        target_hwnd: isize,
+        reopen: bool,
+    ) {
+        self.returning_to_history.set(reopen);
+        self.deliver_clipboard_paste(result, target_hwnd);
+        if reopen {
+            self.restore_history_focus();
+            self.returning_to_history.set(false);
+        }
+    }
+
+    fn deliver_clipboard_paste(&self, result: anyhow::Result<u32>, target_hwnd: isize) {
         let is_zh = self.core.borrow().is_zh();
-        match restore_clipboard_item_with_seq(item) {
+        match result {
             Ok(seq) => {
                 self.core.borrow_mut().mark_clipboard_self_write(seq, true);
                 if !self.returning_to_history.get() {
@@ -2784,21 +2809,30 @@ impl ShellRuntime {
                 HostEffect::PasteText { text, target_hwnd } => {
                     self.paste_text_into_target(&text, target_hwnd);
                 }
+                HostEffect::PasteMixed {
+                    clips,
+                    target_hwnd,
+                    reopen,
+                } => {
+                    self.finish_clipboard_paste(
+                        crate::clipboard::write_mixed_selection(&clips),
+                        target_hwnd,
+                        reopen,
+                    );
+                }
                 HostEffect::PasteAndReturn { item, target_hwnd } => {
-                    self.returning_to_history.set(true);
-                    self.paste_clipboard_item_into_target(&item, target_hwnd);
-                    if let Some(hwnd) = self.main_hwnd() {
-                        unsafe {
-                            let _ = SetForegroundWindow(hwnd);
-                        }
-                        if let Some(wv) = self.main_webview.borrow().as_ref() {
-                            let _ = wv.focus();
-                        }
-                    }
-                    self.returning_to_history.set(false);
+                    self.finish_clipboard_paste(
+                        restore_clipboard_item_with_seq(&item),
+                        target_hwnd,
+                        true,
+                    );
                 }
                 HostEffect::PasteClipboardItem { item, target_hwnd } => {
-                    self.paste_clipboard_item_into_target(&item, target_hwnd);
+                    self.finish_clipboard_paste(
+                        restore_clipboard_item_with_seq(&item),
+                        target_hwnd,
+                        false,
+                    );
                 }
                 HostEffect::CopyText {
                     text,
